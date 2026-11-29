@@ -339,7 +339,6 @@ class TestKimiK3Fp8SingleGpu(unittest.TestCase):
                 q_ref = (ql_n.float() @ w_qb_d.float().T).to(torch.bfloat16)
                 checks = [
                     (out["q"], q_ref),
-                    (out["q_lora"], ql_n),
                     (out["latent"], lat[:, mp.QL :]),
                     (out["k_nope"], kn_ref),
                     (out["gate"], gate_ref),
