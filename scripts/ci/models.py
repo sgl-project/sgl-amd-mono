@@ -358,6 +358,7 @@ MODELS = {
         "paths": {},
         "kernel_tests": [
             "test/kernels/test_kimi_k31_k1_ring.py",
+            "test/kernels/test_kimi_k31_mla_pre_wide_replay.py",
             "test/kernels/test_kimi_k3_k1.py",
         ],
         "e2e_tests": [],
@@ -373,6 +374,7 @@ MODELS = {
                 "torchrun --nproc-per-node 8 test/kernels/kimi_k31/layer_bench.py --L 6 --rows 96,288"
                 " --nvb-a 2 --write-a --nvb-m 3 --restart --front-map --up-norm"
             ),
+            "torchrun --nproc-per-node 8 test/kernels/kimi_k31/dsa_post_bench.py --rows 12,24,48 --L 6 --flush 256",
         ],
         "evals": [],
         "concurrency": [],
