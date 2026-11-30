@@ -23,7 +23,6 @@ distinct from the same layer's one step earlier; words 1-5 are the guard block.
 
 from __future__ import annotations
 
-import inspect
 import os
 import struct
 from pathlib import Path
@@ -33,6 +32,7 @@ import torch
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.muse_spark.gfx1250.config import (
     HEAD_DIM,
     HIDDEN,
@@ -109,6 +109,9 @@ USE_KERNELS = os.environ.get("SGLANG_AMD_MONO_MUSE_KERNELS", "1") == "1"
 # an MXFP4 layer's attention, K2, K3 and the next layer's K1 as one launch (the
 # default); SGLANG_AMD_MONO_MUSE_LAYER=0: the four launches
 USE_LAYER = os.environ.get("SGLANG_AMD_MONO_MUSE_LAYER", "1") == "1"
+# contiguous MXFP4 layers (1..60) in one persistent multi-layer launch for plain decode (q_len == 1);
+# SGLANG_AMD_MONO_MUSE_LOOP=0: fall back to one launch per layer
+USE_LOOP = os.environ.get("SGLANG_AMD_MONO_MUSE_LOOP", "1") == "1"
 # SGLANG_AMD_MONO_MUSE_SKIP=1: a timing diagnostic, the MXFP4 layers skipped (garbage
 # output): the step's cost outside the kernel layers
 SKIP_LAYERS = os.environ.get("SGLANG_AMD_MONO_MUSE_SKIP", "0") == "1"
@@ -147,24 +150,6 @@ def no_capture(what: str) -> None:
     """Raise inside a CUDA graph capture: builds, binds and allocations run eagerly."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(f"Muse Spark monokernels: {what} inside a graph capture")
-
-
-def compile_only(launch) -> None:
-    """Compile a launch for this process without running it (FlyDSL's compile-only
-    mode, for the one call); the first real call then only loads the code."""
-    from flydsl.utils.env import CompileEnvManager
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    var = CompileEnvManager.options["compile_only"].env_var
-    old = os.environ.get(var)
-    os.environ[var] = "1"
-    try:
-        launch(*([0] * len(names)), stream=torch.cuda.current_stream())
-    finally:
-        if old is None:
-            os.environ.pop(var, None)
-        else:
-            os.environ[var] = old
 
 
 def _ensure_writable_flydsl_cache() -> None:
@@ -244,6 +229,7 @@ class MuseMonoRunner:
         self.rank, self.npes, self.device = rank, npes, torch.device(device)
         self.use_kernels = USE_KERNELS
         self.use_layer = USE_LAYER
+        self.use_loop = USE_LOOP and USE_LAYER
         # the pooler / unpooler as FP8 copies when every kernel layer carries them
         self.fp8_dense = all(
             v.w_pool_fp8 is not None and v.w_unpool_fp8 is not None
@@ -321,6 +307,9 @@ class MuseMonoRunner:
         self._k2: dict = {}
         self._k3: dict = {}
         self._layer: dict = {}
+        self._layer_loop: dict = {}
+        self._desc_table_pshard = None
+        self._desc_table_full = None
         self.backend = None
         self.pool = None
         self.caches = None  # per layer: (k cache ptr, v cache ptr, is a sliding layer)
@@ -452,6 +441,50 @@ class MuseMonoRunner:
                 )  # fmt: skip
             )
         return self._layer[key]
+
+    def layer_loop_kernel(self, rows: int, q_len: int):
+        key = (rows, q_len, self.kv_rows, self.swa_rows)
+        if key not in self._layer_loop:
+            from sgl_amd_mono.muse_spark.gfx1250.layer import (
+                LayerLoopBuild,
+                build_layer_loop,
+            )
+
+            no_capture(f"the {rows}-row persistent layer loop first reached")
+            self._layer_loop[key] = build_layer_loop(
+                LayerLoopBuild(
+                    tokens=rows,
+                    q_len=q_len,
+                    npes=self.npes,
+                    fault_site=self.fault_site,
+                    fault_after=self.fault_after,
+                    trace=bool(TRACE_DIR),
+                    fp8_dense=self.fp8_dense,
+                    tpx=self.tpx,
+                    defer_k1=DEFER_K1,
+                    xq_pre=XQ_PRE,
+                    ug_dyn=UG_DYN,
+                    pshard=self._pshard(rows),
+                    kv_rows=self.kv_rows,
+                    swa_rows=self.swa_rows,
+                    kv5d=self.kv5d,
+                    plan_in=ATTN_PLAN,
+                )
+            )
+        return self._layer_loop[key]
+
+    def can_loop_layer(self, i: int, rows: int, q_len: int) -> bool:
+        """Whether layer ``i`` can participate in a persistent multi-layer loop launch."""
+        return (
+            self.use_loop
+            and self.use_kernels
+            and q_len == 1
+            and i < len(self.modules) - 1
+            and self.views[i].kind == "mxfp4"
+            and self.merged(i, rows, q_len)
+            and self._next_k1(i)
+            and self._kind(i, rows, q_len) == ""
+        )
 
     def _pf_note(self, i: int, rows: int, kernel) -> None:
         """After an EAGER merged launch of layer i (its kernel now loaded): if layer i - 1 was a merged launch, its
@@ -596,6 +629,15 @@ class MuseMonoRunner:
                     compile_only(
                         self.layer_kernel(rows, q_len, next_k1, kind, bf16_exp=bf16_exp)
                     )
+                if (
+                    self.use_loop
+                    and q_len == 1
+                    and any(
+                        self.can_loop_layer(i, rows, q_len)
+                        for i in range(len(self.views))
+                    )
+                ):
+                    compile_only(self.layer_loop_kernel(rows, q_len))
         if not (self.use_layer and rows % q_len == 0):
             compile_only(self.k2_kernel(rows))
             compile_only(self.k3_kernel(rows))
@@ -713,6 +755,8 @@ class MuseMonoRunner:
             self.pool_rows = [
                 v.w_pool[self.rank * n : (self.rank + 1) * n].contiguous() if self._k2_layer(v) else None for v in self.views
             ]  # fmt: skip
+        if self.use_loop:
+            self._build_desc_tables()
         if TRACE_DIR:
             # the pinned host buffers before any capture (no host allocation inside
             # one); the save thread is CPU-only, so it may run through the captures
@@ -1021,6 +1065,183 @@ class MuseMonoRunner:
             block_n=64, block_k=128, split_k=4, pre_bf16=pre_norm_dtype is torch.bfloat16, num_warps=16,
         )  # fmt: skip
         return stream, attn_input
+
+    def _build_desc_tables(self) -> None:
+        """Build static per-layer descriptor tables on GPU once at ``bind`` (zero weight
+        copies, ~16 KB per table; one for sharded pooler <= 16 rows, one for full pooler)."""
+        from sgl_amd_mono.muse_spark.gfx1250.layer import pack_layer_desc
+
+        def make_table(use_pshard: bool):
+            entries = []
+            last_idx = len(self.modules) - 1
+            for i, L in enumerate(self.views):
+                if L.kind != "mxfp4" or not self._next_k1(i):
+                    entries.append(None)
+                    continue
+                k_cache, v_cache, is_swa = self.caches[i]
+                L1 = self.views[i + 1]
+                k_cache1, v_cache1, is_swa1 = self.caches[i + 1]
+                cos_sin1 = L1.cos_sin if L1.cos_sin is not None else self.any_cos_sin
+                w_pool = (
+                    self.pool_rows[i]
+                    if use_pshard
+                    else (L.w_pool_fp8 if self.fp8_dense else L.w_pool)
+                )
+                w13, s13, w2, s2 = self._experts(i)
+                scale = float(self.modules[i].self_attn.attn.scaling)
+                entries.append(
+                    {
+                        "k_cache": k_cache,
+                        "v_cache": v_cache,
+                        "page_table": 0,  # selected dynamically from full_pt / swa_pt by is_swa
+                        "w_o": _ptr(L.w_o),
+                        "alpha": _ptr(L.alpha),
+                        "beta": _ptr(L.beta),
+                        "pre_w": _ptr(L.pre_w),
+                        "w_router": _ptr(L.w_router),
+                        "bias": _ptr(L.bias),
+                        "w_pool": _ptr(w_pool),
+                        "xn_w": _ptr(L.xn_w),
+                        "w13": w13,
+                        "s13": s13,
+                        "w2": w2,
+                        "s2": s2,
+                        "pen_w": _ptr(L.pen_w),
+                        "pfw": _ptr(L.pfw),
+                        "alpha2": _ptr(L.alpha2),
+                        "beta2": _ptr(L.beta2),
+                        "npw": _ptr(L.npw),
+                        "w_unpool": _ptr(
+                            L.w_unpool_fp8 if self.fp8_dense else L.w_unpool
+                        ),
+                        "w1": _ptr(L1.w_qkvg),
+                        "cos_sin1": _ptr(cos_sin1),
+                        "k_cache1": k_cache1,
+                        "v_cache1": v_cache1,
+                        "window": self.windows[i],
+                        "is_swa": int(is_swa),
+                        "scale_bits": _f32_bits(scale),
+                        "last_in": int(i == last_idx),
+                        "use_rope1": int(L1.use_rope),
+                        "use_swa1": int(is_swa1),
+                    }
+                )
+            return pack_layer_desc(entries, self.device)
+
+        if self.pshard:
+            self._desc_table_pshard = make_table(True)
+        self._desc_table_full = make_table(False)
+
+    def launch_loop(
+        self,
+        *,
+        start: int,
+        end: int,
+        rows: int,
+        q_len: int,
+        positions,
+        forward_batch,
+        stream,
+        attn_input,
+    ):
+        """Execute contiguous MXFP4 layers ``[start .. end)`` in ONE persistent kernel launch."""
+        if self.pool is None:
+            raise RuntimeError("Muse Spark monokernels: launch_loop before bind")
+        if not (
+            stream.dtype == torch.float32
+            and stream.is_contiguous()
+            and tuple(stream.shape) == (rows, HIDDEN)
+        ):
+            raise RuntimeError(
+                f"Muse Spark launch_loop: stream {tuple(stream.shape)} {stream.dtype}"
+            )
+        if not (
+            attn_input.dtype == torch.bfloat16
+            and attn_input.is_contiguous()
+            and tuple(attn_input.shape) == (rows, HIDDEN)
+        ):
+            raise RuntimeError(
+                f"Muse Spark launch_loop: attention input {tuple(attn_input.shape)} {attn_input.dtype}"
+            )
+        slots = forward_batch.out_cache_loc
+        if slots.dtype not in (torch.int32, torch.int64) or slots.numel() < rows:
+            raise RuntimeError(
+                f"Muse Spark launch_loop: out_cache_loc {slots.dtype} {tuple(slots.shape)}"
+            )
+        if SKIP_LAYERS:
+            return stream, attn_input
+        if TRACE_DIR:
+            self._trace_shape = (rows, q_len)
+        cur = torch.cuda.current_stream()
+        m = self.swa_map
+        if ATTN_PLAN:
+            if self._plan_layer < 0:
+                self._plan_layer = next(
+                    j for j, v in enumerate(self.views) if self._k2_layer(v)
+                )
+            if start <= self._plan_layer < end:
+                lens = forward_batch.seq_lens
+                self.plan_kernel(rows, q_len)(
+                    _ptr(lens), int(lens.dtype == torch.int64),
+                    q_len if forward_batch.forward_mode.is_target_verify() else 0,
+                    max(self.windows), 0, _ptr(self.scratch_attn), stream=cur,
+                )  # fmt: skip
+        if self._k1_done != start:
+            L0 = self.views[start]
+            k_cache0, v_cache0, is_swa0 = self.caches[start]
+            cos_sin0 = L0.cos_sin if L0.cos_sin is not None else self.any_cos_sin
+            self.k1_kernel(rows)(
+                _ptr(attn_input), _ptr(L0.w_qkvg), _ptr(cos_sin0), _ptr(positions), _ptr(slots), _ptr(m),
+                k_cache0, v_cache0, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
+                _ptr(self.scratch_k1), _ptr(self.epoch), start, int(L0.use_rope), int(is_swa0),
+                int(slots.dtype == torch.int64), int(m.dtype == torch.int64), stream=cur,
+            )  # fmt: skip
+        self._k1_done = -1
+        fwd = self.backend.forward_metadata
+        full_table, swa_table = fwd.kv_indices, fwd.swa_page_table
+        if swa_table is None and not any(self.caches[k][2] for k in range(start, end)):
+            swa_table = full_table
+        for tag_name, tbl in (
+            ("kv_indices", full_table),
+            ("swa_page_table", swa_table),
+        ):
+            if (
+                tbl is None
+                or tbl.dtype != torch.int32
+                or tbl.dim() != 2
+                or not tbl.is_contiguous()
+            ):
+                raise RuntimeError(
+                    f"K-attn loop {tag_name}: {None if tbl is None else (tbl.dtype, tuple(tbl.shape))}"
+                )
+        lens = forward_batch.seq_lens
+        if lens.dtype not in (torch.int32, torch.int64) or lens.numel() * q_len < rows:
+            raise RuntimeError(
+                f"K-attn loop: seq_lens {lens.dtype} {tuple(lens.shape)}"
+            )
+        extra = q_len if forward_batch.forward_mode.is_target_verify() else 0
+        desc_table = (
+            self._desc_table_pshard if self._pshard(rows) else self._desc_table_full
+        )
+        local_start = int(self.modules[start].mlp.local_expert_start)
+        kern = self.layer_loop_kernel(rows, q_len)
+        kern(
+            _ptr(self.epoch), _ptr(desc_table), _ptr(self.q), _ptr(self.o), _ptr(self.g),
+            _ptr(lens), _ptr(self.scratch_attn), _ptr(self.scratch_k1),
+            _ptr(full_table), _ptr(swa_table),
+            self.peers.local, _ptr(self.peers.addresses),
+            _ptr(stream), _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
+            _ptr(self.attn_in), _ptr(self.scratch_k3),
+            _ptr(positions), _ptr(slots), _ptr(m), _ptr(self.k), _ptr(self.v),
+            start, end, self.rank, local_start,
+            full_table.shape[1], full_table.numel() * 4,
+            swa_table.shape[1], swa_table.numel() * 4,
+            int(lens.dtype == torch.int64), extra, 0,
+            int(slots.dtype == torch.int64), int(m.dtype == torch.int64),
+            stream=cur,
+        )  # fmt: skip
+        self._k1_done = end
+        return stream, self.attn_in[:rows]
 
     def end_step(self) -> None:
         """The next step's epoch, enqueued after this step's last launch."""

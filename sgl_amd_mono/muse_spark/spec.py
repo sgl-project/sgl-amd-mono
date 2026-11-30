@@ -420,7 +420,33 @@ class _Built:
         captured = 0
         check = self.check and not torch.cuda.is_current_stream_capturing()
         live = forward_batch.out_cache_loc[:rows] > 0 if check else None
-        for i in range(len(m.layers)):
+        capture_set = set(m.layers_to_capture) if aux is not None else set()
+        use_loop = (
+            not check
+            and not capture_set
+            and getattr(r, "use_loop", False)
+            and q_len == 1
+        )
+        i = 0
+        n_layers = len(m.layers)
+        while i < n_layers:
+            if use_loop and r.can_loop_layer(i, rows, q_len):
+                j = i + 1
+                while j < n_layers and r.can_loop_layer(j, rows, q_len):
+                    j += 1
+                if j - i >= 2:
+                    stream, attn_input = r.launch_loop(
+                        start=i,
+                        end=j,
+                        rows=rows,
+                        q_len=q_len,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        stream=stream,
+                        attn_input=attn_input,
+                    )
+                    i = j
+                    continue
             pre_norm_dtype = torch.bfloat16 if i == last else None
             ref = self._reference(i, positions, forward_batch, stream, attn_input, pre_norm_dtype) if check else None  # fmt: skip
             kv_ref = self._kv_rows(i, forward_batch, rows) if check else None
@@ -435,14 +461,13 @@ class _Built:
                 _log_check(i, live, (stream, attn_input), ref)
                 _log_kv_check(i, live, self._kv_rows(i, forward_batch, rows), kv_ref)
                 self._attn_check(i, rows, q_len, forward_batch, q_i)
-            if (
-                aux is not None and i in m.layers_to_capture
-            ):  # set after attach: read per step
+            if aux is not None and i in capture_set:  # set after attach: read per step
                 # packed as the list's concatenation would be, rounded to bf16 by the copy
                 aux[
                     :, captured * stream.shape[1] : (captured + 1) * stream.shape[1]
                 ].copy_(stream)
                 captured += 1
+            i += 1
         r.end_step()
         return attn_input, aux
 

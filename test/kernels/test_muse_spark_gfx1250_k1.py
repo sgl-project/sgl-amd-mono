@@ -197,35 +197,17 @@ def test_k1_matches_the_fused_kernel_math(rows, rope, swa, slot64):
 
 @pytest.mark.parametrize("rows", [8, 16, 32, 64])
 def test_every_width_compiles(rows):
+    from sgl_amd_mono.common.precompile import compile_only
     from sgl_amd_mono.muse_spark.gfx1250.layer import K1Build, build_k1
 
     compile_only(build_k1(K1Build(tokens=rows)))
 
 
 def test_a_fault_site_compiles():
+    from sgl_amd_mono.common.precompile import compile_only
     from sgl_amd_mono.muse_spark.gfx1250.layer import K1Build, build_k1
 
     compile_only(build_k1(K1Build(tokens=8, fault_site=1, fault_after=1)))
-
-
-def compile_only(launch) -> None:
-    """Compile a launch without running it (FlyDSL's compile-only mode, for the one call)."""
-    import inspect
-    import os
-
-    from flydsl.utils.env import CompileEnvManager
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    var = CompileEnvManager.options["compile_only"].env_var
-    old = os.environ.get(var)
-    os.environ[var] = "1"
-    try:
-        launch(*([0] * len(names)), stream=torch.cuda.current_stream())
-    finally:
-        if old is None:
-            os.environ.pop(var, None)
-        else:
-            os.environ[var] = old
 
 
 @pytest.mark.parametrize("rows", [8, 16, 32, 64])

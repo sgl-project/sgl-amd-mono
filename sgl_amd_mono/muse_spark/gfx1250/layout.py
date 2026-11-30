@@ -53,7 +53,7 @@ GEMV_TASKS = GEMV_GROUPS * K_PARTS  # exactly one a CTA
 SECOND_TASKS = GEMV_TASKS - BLOCKS  # 0
 HEAD_TASKS = LOCAL_Q_HEADS + 2 * LOCAL_KV_HEADS  # 20: a CTA a q, k or v head
 GATE_TASKS = Q_K // HEAD_DIM  # 16: the gate rows' part sums, 64 rows a task
-HT0 = min(32, BLOCKS - HEAD_TASKS - GATE_TASKS)  # the first head task's CTA
+HT0 = 0  # the first head task's CTA (0..S-1 have 0 GEMV tiles, S..35 have 3 GEMV tiles)
 GT0 = HT0 + HEAD_TASKS  # the first gate task's CTA
 QT0 = GT0 + GATE_TASKS  # the first CTA with a second GEMV task (none: SECOND_TASKS 0)
 ELEMS = 4  # a head task lane's dims: 16 lanes x 4 = HEAD_DIM, two RoPE pairs
@@ -78,13 +78,15 @@ def token_passes(s: int) -> int:
 
 def k1_scratch_layout() -> dict:
     """K1's scratch regions, name -> (byte offset, bytes), sized for MAX_TOKENS:
-    the K parts' fp32 partials (a pair a (part, token, row)) and, in a merged
-    launch, a flag a token for its x."""
+    the K parts' fp32 partials (a pair a (part, token, row)), in a merged
+    launch a flag a token for its x, and in a persistent multi-layer loop a flag
+    per head / gate CTA for K1 -> Attention hand-off."""
     return pair_layout(
         [
             ("k1_part", PARTS * MAX_TOKENS * QKVG_ROWS),
             ("k1_xflag", MAX_TOKENS * 8),
             ("k1_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
+            ("k1_done", (HEAD_TASKS + GATE_TASKS) * 8),
         ],
         align=256,
     )
@@ -170,14 +172,12 @@ def kattn_scratch_layout(tokens: int, q_len: int) -> dict:
 
 
 def kattn_lds_bytes(nt: int) -> int:
-    """The LDS of a task of ``nt`` row tiles: Q and the merge jobs' reduction, then the
-    larger of the chunk loop's K / V ring and page ids, and the key-split tree (they
-    alias)."""
+    """The LDS of a task of ``nt`` row tiles: Q, then the larger of the chunk loop's
+    K / V ring and page ids, and the key-split tree (they alias)."""
     qs = nt * 16 * ATTN_Q_PITCH * 2
-    red = THREADS * 10 * 4
     ring = (
         WAVES * ATTN_RING_DEPTH * (2 * ATTN_KEY_TILES * 16 * HEAD_DIM + 64)
     )  # (K, V) x 2 pages x 16 keys x 64 fp8 a chunk, the V skew
     ids = ATTN_IDS * 4
     comb = WAVES * nt * 16 * ATTN_PART_ROW * 4
-    return qs + red + max(ring + ids, comb)
+    return qs + max(ring + ids, comb)

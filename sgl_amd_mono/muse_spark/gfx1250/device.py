@@ -11,7 +11,7 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu, rocdl
+from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.arch import WAVE
@@ -185,7 +185,11 @@ def poll_flags(c, regions, first=0, sync=True):
         assert off <= THREADS, off
     if const_expr(sync):
         # (``sync`` False: the caller's next barrier and ``acquire_loads`` close the wait)
-        gpu.barrier()
+        # Use workgroup LDS/signal-wait barrier rather than gpu.barrier() so unrelated
+        # in-flight HBM weight prefetches (e.g. plan_pw_loads, unp_w_loads) do not drain.
+        rocdl.s_wait_dscnt(0)
+        rocdl.s_barrier_signal(-1)
+        rocdl.s_barrier_wait(-1)
         acquire_loads()
 
 
@@ -251,27 +255,29 @@ def async_copy4(gaddr, lds_addr, policy: int = 0):
     rocdl.global_load_async_to_lds_b32(g, lp, 0, aux=_aux(policy))
 
 
-def async_copy16_at(lds_reg, g64, off: int):
+def async_copy16_at(lds_reg, g64, off: int, nt: bool = False):
     """``global_load_async_to_lds_b128`` as written: 16 B a lane, LDS[``lds_reg`` + ``off``] <- memory[``g64`` +
     ``off``] (the instruction adds its one offset field to both addresses; ``lds_reg`` an i32 and ``g64`` an i64
     lane value, taken as they are: nothing is rebuilt around the copy). Counted by ``wait_lds_dma``."""
     assert 0 <= off < (1 << 20), off
+    th = " th:TH_LOAD_NT" if nt else ""
     llvm.inline_asm(
         None,
         [as_ir_value(fx.Int32(lds_reg)), as_ir_value(fx.Int64(g64))],
-        f"global_load_async_to_lds_b128 $0, $1, off offset:{off}",
+        f"global_load_async_to_lds_b128 $0, $1, off offset:{off}{th}",
         "v,v",
         has_side_effects=True,
     )
 
 
-def async_copy4_at(lds_reg, g64, off: int):
+def async_copy4_at(lds_reg, g64, off: int, nt: bool = False):
     """``global_load_async_to_lds_b32`` as written: 4 B a lane, ``async_copy16_at``'s rules."""
     assert 0 <= off < (1 << 20), off
+    th = " th:TH_LOAD_NT" if nt else ""
     llvm.inline_asm(
         None,
         [as_ir_value(fx.Int32(lds_reg)), as_ir_value(fx.Int64(g64))],
-        f"global_load_async_to_lds_b32 $0, $1, off offset:{off}",
+        f"global_load_async_to_lds_b32 $0, $1, off offset:{off}{th}",
         "v,v",
         has_side_effects=True,
     )
@@ -326,6 +332,23 @@ def gstore_raw(addr, value, align: int):
         ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr))
     ).result
     llvm.StoreOp(as_ir_value(value), ptr, alignment=align)
+
+
+def gstore_dev(addr, value, align: int):
+    """Device-scope store (``scope:SCOPE_DEV``, L2-coherent across CTAs) of 8 B (``align == 8``)
+    or 2 B (``align == 2``) at the 64-bit global address ``addr`` (Int64)."""
+    ptr = llvm.IntToPtrOp(
+        ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr))
+    ).result
+    ity = T.i64 if align == 8 else ir.IntegerType.get_signless(16)
+    bits = llvm.BitcastOp(ity, as_ir_value(value)).result
+    llvm.StoreOp(
+        bits,
+        ptr,
+        alignment=align,
+        ordering=llvm.AtomicOrdering.monotonic,
+        syncscope="agent",
+    )
 
 
 PF_LINE = 128  # bytes one prefetch lane covers (a GL2 line)

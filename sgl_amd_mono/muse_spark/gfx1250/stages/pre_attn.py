@@ -69,11 +69,13 @@ from sgl_amd_mono.muse_spark.gfx1250.device import (
     FLAG_STRIDE,
     PF_LINE,
     async_copy16,
+    gstore_dev,
     gstore_raw,
     l2_prefetch_gvs,
     lds_addr,
     lds_load16,
     poll_flags,
+    release_stores,
     stamp,
     wait_lds_dma,
 )
@@ -103,6 +105,7 @@ from sgl_amd_mono.muse_spark.gfx1250.layout import (
     token_passes,
     token_tiles,
 )
+from sgl_amd_mono.muse_spark.gfx1250.stages.ffn import lds_barrier
 
 KV5_PAGE = 64  # keys a page of the bf16 vectorized_5d cache (``stage_head``)
 KV5_HEAD_BYTES = KV5_PAGE * HEAD_DIM * 2  # a (page, head) of K or of V
@@ -193,7 +196,7 @@ def ring_copy(c, buf, row0, k0):
     w = fx.Int64(c["args"]["w"])
     for j in range_constexpr(ROWS):
         g = w + fx.Int64(((row0 + j) * HIDDEN + k0) * 2) + fx.Int64(lane * 16)
-        async_copy16(g, buf + j * ROW_BYTES + (lane ^ j) * 16)
+        async_copy16(g, buf + j * ROW_BYTES + (lane ^ j) * 16, CM_NT)
 
 
 def ring_frag(c, buf, kc):
@@ -305,7 +308,7 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
                     + lane * ACC
                 ),
             )
-    gpu.barrier()
+    lds_barrier()
     stamp(c, 5)  # every wave's accumulators in LDS
     # the partials of the part: thread (row of the tiles, token), summed in wave order
     n_out = n * ROWS * S
@@ -332,7 +335,8 @@ def stage_gemv_ring(c, kpart, row0s, cnt, issued: int = 0):
             for j in range_constexpr(1, n):
                 row0 = (it == j).select(row0s[j], row0)
             put(part, (kpart * MAX_TOKENS + tk) * QKVG_ROWS + row0 + rt, v)
-    gpu.barrier()  # the LDS is reused by the next task / stage
+    if const_expr(SECOND_TASKS > 0):
+        lds_barrier()  # the LDS is reused by the next task / stage
 
 
 @flyc.jit
@@ -413,9 +417,13 @@ def spread_tiles(c, bid):
         late = late | ((bid >= a0) & (bid < a0 + n))
     n_early = BLOCKS // K_PARTS - total
     j = bid // K_PARTS - below
-    lo = j * T // n_early
-    hi = (j + 1) * T // n_early
-    return lo, late.select(fx.Int32(0), hi - lo)
+    q = fx.Int32(T) // n_early
+    rem = fx.Int32(T) - q * n_early
+    cut = n_early - rem
+    in_lo = j < cut
+    lo = in_lo.select(j * q, cut * q + (j - cut) * (q + 1))
+    cnt_j = in_lo.select(q, q + 1)
+    return lo, late.select(fx.Int32(0), cnt_j)
 
 
 def spread_max_tiles(late) -> int:
@@ -599,14 +607,17 @@ def half_sum(poll, part, tk, pb):
 
 
 @flyc.jit
-def stage_head(c, h):
+def stage_head(c, h, dev_store: bool = False):
     """Head task ``h`` (q heads, then k heads, then v heads): every token's head
     from the halves' partials, token ``tid / 16`` (+ 32 a pass) on 16 lanes of
     ``ELEMS`` dims each. q and k: the per-head norm (q then the query scale) and
-    RoPE; k and v: the fp8 cache write."""
+    RoPE; k and v: the fp8 cache write. ``dev_store``: device-scope stores for a
+    persistent multi-layer loop (followed by ``release_stores`` and a ``k1_done`` flag)."""
     S, tid, lane = c["S"], c["tid"], c["lane"]
     poll, part = c["poll"], c["part"]
     a = c["args"]
+    store_cm = CM_DEV if dev_store else 0
+    gstore = gstore_dev if dev_store else gstore_raw
     is_q = h < LOCAL_Q_HEADS
     is_k = (h >= LOCAL_Q_HEADS) & (h < LOCAL_Q_HEADS + LOCAL_KV_HEADS)
     kv_head = is_k.select(h - LOCAL_Q_HEADS, h - LOCAL_Q_HEADS - LOCAL_KV_HEADS)
@@ -688,15 +699,24 @@ def stage_head(c, h):
             ]
             vec = fx.Vector.from_elements(out, fx.Float32).to(fx.BFloat16)
             if is_q:
-                bo.buffer_store(vec, rsrc(a["q_out"]), tk * Q_K + h * HEAD_DIM + d0)
+                bo.buffer_store(
+                    vec,
+                    rsrc(a["q_out"]),
+                    tk * Q_K + h * HEAD_DIM + d0,
+                    cache_modifier=store_cm,
+                )
             else:
                 if is_k:
                     bo.buffer_store(
-                        vec, rsrc(a["k_out"]), tk * KV_K + kv_head * HEAD_DIM + d0
+                        vec,
+                        rsrc(a["k_out"]),
+                        tk * KV_K + kv_head * HEAD_DIM + d0,
                     )
                 else:
                     bo.buffer_store(
-                        vec, rsrc(a["v_out"]), tk * KV_K + kv_head * HEAD_DIM + d0
+                        vec,
+                        rsrc(a["v_out"]),
+                        tk * KV_K + kv_head * HEAD_DIM + d0,
                     )
                 if const_expr(KV5):
                     if slot >= 0:
@@ -708,7 +728,7 @@ def stage_head(c, h):
                             * KV5_HEAD_BYTES
                         )
                         if is_k:
-                            gstore_raw(
+                            gstore(
                                 fx.Int64(a["k_cache"])
                                 + hb
                                 + fx.Int64(
@@ -719,7 +739,7 @@ def stage_head(c, h):
                             )
                         else:
                             for j in range_constexpr(ELEMS):
-                                gstore_raw(
+                                gstore(
                                     fx.Int64(a["v_cache"])
                                     + hb
                                     + fx.Int64(
@@ -753,29 +773,36 @@ def stage_head(c, h):
                     if const_expr(KV_ROWS > 0 or SWA_ROWS > 0):
                         idx = (use_swa != 0).select(idx_swa, idx_full)
                     if is_k:
-                        bo.buffer_store(packed, rsrc(a["k_cache"]), idx)
+                        bo.buffer_store(
+                            packed, rsrc(a["k_cache"]), idx, cache_modifier=store_cm
+                        )
                     else:
-                        bo.buffer_store(packed, rsrc(a["v_cache"]), idx)
+                        bo.buffer_store(
+                            packed, rsrc(a["v_cache"]), idx, cache_modifier=store_cm
+                        )
 
 
 @flyc.jit
-def stage_gate(c, g):
+def stage_gate(c, g, dev_store: bool = False):
     """Gate task ``g``: rows ``G_OFF + 64 g`` .. of every token from the halves'
     partials, rounded once, out as bf16 (the o_gate of q head ``g``)."""
     S, tid, lane = c["S"], c["tid"], c["lane"]
     poll, part = c["poll"], c["part"]
     g_out = rsrc(c["args"]["g_out"])
+    store_cm = CM_DEV if dev_store else 0
     d0 = (lane % 16) * ELEMS
     for p in range_constexpr(token_passes(S)):
         tk = tid // TOKEN_LANES + p * TOKENS_PER_PASS
         if tk < S:
             e = half_sum(poll, part, tk, G_OFF + g * HEAD_DIM + d0)
             vec = fx.Vector.from_elements(list(e), fx.Float32).to(fx.BFloat16)
-            bo.buffer_store(vec, g_out, tk * Q_K + g * HEAD_DIM + d0)
+            bo.buffer_store(
+                vec, g_out, tk * Q_K + g * HEAD_DIM + d0, cache_modifier=store_cm
+            )
 
 
 @flyc.jit
-def run_k1(c, bid, x_flag=None):
+def run_k1(c, bid, x_flag=None, done_flag=None):
     """K1's stages on this CTA: its GEMV task, then its head or gate task. ``x_flag`` (a mailbox region): x was written earlier in this
     launch (the previous layer's boundary), flagged a token each; the first task's
     weights go out before the wait. In that launch the boundary CTAs and the active
@@ -819,7 +846,15 @@ def run_k1(c, bid, x_flag=None):
             stage_gemv(c, t2 // K_PARTS, t2 % K_PARTS, extra)
     elif const_expr(x_flag is not None):
         if cnt > 0:
-            stage_gemv_ring(c, bid % K_PARTS, rows, cnt, min(RING, len(rows)))
+            if const_expr(2 <= S <= 4 and len(rows) == G_TILES + 1):
+                if cnt == G_TILES:
+                    stage_gemv_ring(
+                        c, bid % K_PARTS, rows[:G_TILES], G_TILES, min(RING, G_TILES)
+                    )
+                else:
+                    stage_gemv_ring(c, bid % K_PARTS, rows, cnt, min(RING, len(rows)))
+            else:
+                stage_gemv_ring(c, bid % K_PARTS, rows, cnt, min(RING, len(rows)))
     else:
         stage_gemv(c, bid // K_PARTS, bid % K_PARTS, first)
     if const_expr(SECOND_TASKS > 0):
@@ -827,10 +862,23 @@ def run_k1(c, bid, x_flag=None):
             q = BLOCKS + bid - QT0  # the tasks past one a CTA, on idle CTAs
             stage_gemv(c, q // K_PARTS, q % K_PARTS)
     stamp(c, 2)  # the GEMV task(s) done
+    dev_store = done_flag is not None
     if (bid >= HT0) & (bid < HT0 + HEAD_TASKS):
-        stage_head(c, bid - HT0)
+        stage_head(c, bid - HT0, dev_store=dev_store)
+        if const_expr(dev_store):
+            release_stores()
+            lds_barrier()
+            if c["tid"] == 0:
+                c["put"](done_flag, (bid - HT0) * FLAG_STRIDE, fx.Int32(1))
     if (bid >= GT0) & (bid < GT0 + GATE_TASKS):
-        stage_gate(c, bid - GT0)
+        stage_gate(c, bid - GT0, dev_store=dev_store)
+        if const_expr(dev_store):
+            release_stores()
+            lds_barrier()
+            if c["tid"] == 0:
+                c["put"](
+                    done_flag, (HEAD_TASKS + (bid - GT0)) * FLAG_STRIDE, fx.Int32(1)
+                )
     stamp(c, 3)  # the head / gate task done (end)
 
 
