@@ -419,3 +419,171 @@ def test_k1_declines_a_request_scoped_replayssm_ring(monkeypatch):
 
     assert run(request_ring=True) == (None, None)
     assert run(request_ring=False) != (None, None)
+
+
+def test_mla_build_accepts_quark_fp8_without_indexer(monkeypatch, caplog):
+    import torch
+    from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
+
+    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+    from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
+
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel",
+        lambda: SimpleNamespace(attn_dcp_size=1),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.layers.quantization.fp8_utils.use_aiter_bpreshuffle_gemm",
+        lambda rows: True,
+    )
+
+    def fp8_lin(rows, cols):
+        scheme = QuarkW8A8Fp8(
+            {"qscheme": "per_channel"},
+            {"qscheme": "per_channel", "is_dynamic": True},
+        )
+        return SimpleNamespace(
+            weight=torch.zeros(rows, cols, dtype=torch.float8_e4m3fn).t(),
+            weight_scale=torch.ones(rows, 1, dtype=torch.float32),
+            scheme=scheme,
+        )
+
+    def make_layer(g_bf16=False, with_indexer=False):
+        g_proj = (
+            SimpleNamespace(weight=torch.zeros(mp.GATE, HIDDEN, dtype=torch.bfloat16))
+            if g_bf16
+            else fp8_lin(mp.GATE, HIDDEN)
+        )
+        attn = SimpleNamespace(
+            fused_qkv_a_proj_with_mqa=fp8_lin(mp.LATW, HIDDEN),
+            g_proj=g_proj,
+            q_b_proj=fp8_lin(mp.QB, mp.QL),
+            q_a_layernorm=SimpleNamespace(
+                weight=torch.ones(mp.QL, dtype=torch.bfloat16), variance_epsilon=1e-6
+            ),
+            kv_a_layernorm=SimpleNamespace(
+                weight=torch.ones(mp.KV, dtype=torch.bfloat16), variance_epsilon=1e-6
+            ),
+            w_kc=torch.zeros(mp.NHQ, mp.QN, mp.KV, dtype=torch.bfloat16),
+            w_scale=1.0,
+            indexer=SimpleNamespace() if with_indexer else None,
+        )
+        return SimpleNamespace(
+            layer_id=3,
+            prev_valid_blocks=2,
+            is_block_write_layer=True,
+            self_attention_res_norm=SimpleNamespace(
+                weight=torch.ones(HIDDEN, dtype=torch.bfloat16), variance_epsilon=1e-5
+            ),
+            self_attention_res_proj=SimpleNamespace(
+                weight=torch.ones(1, HIDDEN, dtype=torch.bfloat16)
+            ),
+            input_layernorm=SimpleNamespace(
+                weight=torch.ones(HIDDEN, dtype=torch.bfloat16), variance_epsilon=1e-5
+            ),
+            self_attn=attn,
+        )
+
+    key, weights = k3._mla_build(make_layer(), 8)
+    assert key.has_indexer is False
+    # a layer whose attention has no indexer attribute at all builds the same way
+    bare = make_layer()
+    del bare.self_attn.indexer
+    assert k3._mla_build(bare, 8)[0].has_indexer is False
+    assert key.qkv_fmt == wfmt.FP8_SHUFFLED
+    assert key.qb_fmt == wfmt.FP8_SHUFFLED
+    assert weights["w_qkv_s"].numel() == mp.LATW
+    assert weights["w_g_s"].numel() == mp.GATE
+    assert weights["w_qb_s"].numel() == mp.QB
+
+    import logging
+
+    biased = make_layer()
+    biased.self_attn.g_proj.bias = torch.zeros(mp.GATE, dtype=torch.bfloat16)
+    with caplog.at_level(logging.INFO):
+        assert k3._mla_build(biased, 8) is None
+        assert k3._mla_build(make_layer(g_bf16=True), 8) is None
+        assert k3._mla_build(make_layer(with_indexer=True), 8) is None
+    assert "w_qkv format" in caplog.text
+    assert "g_proj has a bias" in caplog.text
+
+    # a bf16 layer with an indexer builds; a bias on any indexer projection falls back
+    def bf_lin(rows, cols):
+        return SimpleNamespace(
+            weight=torch.zeros(rows, cols, dtype=torch.bfloat16), bias=None
+        )
+
+    def indexed(bias_on=None):
+        layer = make_layer()
+        attn = layer.self_attn
+        attn.fused_qkv_a_proj_with_mqa = bf_lin(mp.LATW, HIDDEN)
+        attn.g_proj = bf_lin(mp.GATE, HIDDEN)
+        attn.q_b_proj = bf_lin(mp.QB, mp.QL)
+        attn.indexer = SimpleNamespace(
+            wk=bf_lin(mp.IK, HIDDEN),
+            weights_proj=bf_lin(mp.IW, HIDDEN),
+            wq_b=bf_lin(mp.IQ, mp.QL),
+        )
+        if bias_on:
+            getattr(attn.indexer, bias_on).bias = torch.zeros(1, dtype=torch.bfloat16)
+        return layer
+
+    assert k3._mla_build(indexed(), 8)[0].has_indexer is True
+    with caplog.at_level(logging.INFO):
+        for m in ("wk", "weights_proj", "wq_b"):
+            assert k3._mla_build(indexed(m), 8) is None, m
+    assert "biased ['wq_b']" in caplog.text
+    # an indexer-free candidate without q_b_proj falls back with the reason
+    no_qb = make_layer()
+    del no_qb.self_attn.q_b_proj
+    with caplog.at_level(logging.INFO):
+        assert k3._mla_build(no_qb, 8) is None
+    assert "q_b_proj is missing" in caplog.text
+    assert "indexer layers require bf16" in caplog.text
+
+
+def test_mla_pre_launch_refuses_an_indexer_layer_without_its_outputs(monkeypatch):
+    """With an indexer, stages 1 and 2 write its projections: with every other operand
+    valid, each missing indexer buffer stops the launch before dispatch."""
+    import pytest
+    import torch
+
+    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
+    from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
+
+    dispatched = []
+    monkeypatch.setattr(mp, "build", lambda key: "launcher")
+    monkeypatch.setattr(mp, "_run_compiled", lambda *a: dispatched.append(a))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: "stream")
+
+    def bf(*shape):
+        return torch.empty(*shape, dtype=torch.bfloat16)
+
+    key = mp.MlaPreBuild(tokens=8, nblocks=3)
+    assert key.has_indexer
+    w = dict(
+        ares_nw=bf(HIDDEN), ares_qk=bf(HIDDEN), in_nw=bf(HIDDEN),
+        w_qkv=bf(mp.LATW, HIDDEN), w_g=bf(mp.GATE, HIDDEN), w_qb=bf(mp.QB, mp.QL),
+        w_k=bf(mp.IK, HIDDEN), w_p=bf(mp.IW, HIDDEN), w_iq=bf(mp.IQ, mp.QL),
+        q_nw=bf(mp.QL), kv_nw=bf(mp.KV),
+    )  # fmt: skip
+    full = dict(
+        q=bf(8, mp.QB), latent=bf(8, mp.KV + mp.ROPE), k_nope=bf(8, mp.KV),
+        q_lora=bf(8, mp.QL), gate=bf(8, mp.GATE),
+        idx_q=bf(8, mp.IQ), idx_k=bf(8, mp.IK), idx_w=bf(8, mp.IW),
+    )  # fmt: skip
+    kw = dict(prefix=bf(8, HIDDEN), blocks=bf(8, 8, HIDDEN), w=w, scratch=bf(1),
+              layer=3, epoch=torch.zeros(1, dtype=torch.int32))  # fmt: skip
+    mp.mla_pre_launch(key, out=full, **kw)
+    assert len(dispatched) == 1
+    for gone in ("idx_q", "idx_k", "idx_w"):
+        out = {n: t for n, t in full.items() if n != gone}
+        with pytest.raises(AssertionError, match=f"lacks \\['{gone}'\\]"):
+            mp.mla_pre_launch(key, out=out, **kw)
+        # a buffer with too few rows, or the wrong columns, is refused as well
+        cols = full[gone].shape[1]
+        for bad in (bf(7, cols), bf(8, cols + 32)):
+            with pytest.raises(AssertionError, match=gone):
+                mp.mla_pre_launch(key, out={**full, gone: bad}, **kw)
+    assert len(dispatched) == 1
