@@ -360,11 +360,12 @@ RING_W_BYTES = (
 )  # a wave's ring (dn: twice the chunks, one super-row each)
 
 
-def k3_lds_floats() -> dict:
+def k3_lds_floats(bf16_exp: bool = False) -> dict:
     """K3's LDS, name -> floats (ints for the plan), independent of the width."""
+    use_ring = K3_WAVE == 2 or bf16_exp
     return {
         # (the LDS ring build reduces nothing across waves: fin / unpool use one slot)
-        "red": (1 if K3_WAVE == 2 else RED_SLOTS) * RED_SLOT_FLOATS,
+        "red": (1 if use_ring else RED_SLOTS) * RED_SLOT_FLOATS,
         # a tile's FP8 columns + their scales; the unpool passes' rows
         "xcol": max(XS_BASE + TILE_COLS * XSW, XS_LDS_MAX * UNP_PITCH),
         "misc": max(UNP_ROWS * XS_LDS_MAX, 2 * WAVES * TILE_COLS),  # dn's wave partials
@@ -377,18 +378,18 @@ def k3_lds_floats() -> dict:
         "nt": 4,
         "pw": MOE_HIDDEN
         // 2,  # the post-expert norm weight (bf16 pairs), staged by the plan
-        "ring": WAVES * RING_W_BYTES // 4 if K3_WAVE == 2 else 4,
+        "ring": WAVES * RING_W_BYTES // 4 if use_ring else 4,
     }
 
 
-def k3_lds_bytes(tokens: int) -> int:
-    return 4 * sum(k3_lds_floats().values())
+def k3_lds_bytes(tokens: int, bf16_exp: bool = False) -> int:
+    return 4 * sum(k3_lds_floats(bf16_exp).values())
 
 
-def k3_lds(tokens: int):
+def k3_lds(tokens: int, bf16_exp: bool = False):
     """K3's LDS: the tiles' accumulators, a tile's staged columns (also the
     unpool passes' rows), the reductions, the step's plan."""
-    f = k3_lds_floats()
+    f = k3_lds_floats(bf16_exp)
     n_red, n_xcol, n_misc, n_sums = f["red"], f["xcol"], f["misc"], f["sums"]
     n_pick_of, n_cnt_of, n_start_of = f["pick_of"], f["cnt_of"], f["start_of"]
     n_tile_of, n_nt, n_pw, n_ring = f["tile_of"], f["nt"], f["pw"], f["ring"]
@@ -2350,6 +2351,276 @@ def stage_dn_a(c, n_tiles):
         stage_dn_r(c, n_tiles)
 
 
+def dn_tile_slot(bid, n_tiles):
+    """Zero-idle single-tile dn assignment over all ``BLOCKS`` CTAs: the first
+    ``rem = BLOCKS % n_tiles`` tiles get ``cpt + 1`` CTAs and the rest get ``cpt``,
+    so every CTA works strictly one tile (zero double ``stage_mid_q``, zero idle CTAs)."""
+    nt_pos = fx.max(n_tiles, fx.Int32(1))
+    cpt = fx.Int32(BLOCKS) // nt_pos
+    rem = fx.Int32(BLOCKS) - cpt * nt_pos
+    split = rem * (cpt + 1)
+    in_hi = bid < split
+    ti = in_hi.select(bid // (cpt + 1), rem + (bid - split) // cpt)
+    sub_ = in_hi.select(bid % (cpt + 1), (bid - split) % cpt)
+    my_cpt = in_hi.select(cpt + 1, cpt)
+    return ti, sub_, my_cpt
+
+
+# ---------------------------------------------------------------- bf16 experts in place (layers 0 / 61)
+BF_SLICE = 128  # bytes per K=64 bf16 chunk per row (8 x 16 B = 1 cache line)
+BF_K_CHUNKS = MOE_HIDDEN // 64  # 64 chunks of 64 bf16 (two K=32 wmma_bf16 steps each)
+BF_TILE_BYTES = 16 * BF_SLICE  # 2048 B per 16-row tile
+BF_DEPTH = 2  # 2 chunks x 2 tiles x 2048 B = 8192 B <= RING_W_BYTES (8704 B)
+UG_T_BF = INTER // 16  # 256 ug items per column tile (16 gate + 16 up rows each)
+assert BF_DEPTH * 2 * BF_TILE_BYTES <= RING_W_BYTES and BF_K_CHUNKS % BF_DEPTH == 0
+
+
+def bf16_pair_copy(c, b0, b1, pitch: int, kc, slot):
+    """Async copy K=64 chunk ``kc`` of two 16-row bf16 tiles (``b0``, ``b1``) into ``slot``
+    with XOR-8 bank swizzle (4 x async_copy16 per tile, 8 total, 100% cache-line coalesced)."""
+    lane = c["lane"]
+    ch = lane % 8
+    r0 = lane // 8
+    for ti, base in enumerate((b0, b1)):
+        for i in range_constexpr(4):
+            r = 4 * i + r0
+            async_copy16(
+                base + fx.Int64(r * pitch + kc * BF_SLICE + ch * 16),
+                slot + ti * BF_TILE_BYTES + r * BF_SLICE + ((ch ^ (r % 8)) * 16),
+            )
+
+
+def bf16_pair_prologue(c, a0, a1, pitch: int):
+    """Issue the first BF_DEPTH chunks of a 2-tile bf16 pair into this wave's ring."""
+    ring0 = lds_addr(c["ring"]) + c["wave"] * RING_W_BYTES
+    b0, b1 = uniform64(a0), uniform64(a1)
+    for kc in range_constexpr(BF_DEPTH):
+        bf16_pair_copy(c, b0, b1, pitch, fx.Int32(kc), ring0 + kc * (2 * BF_TILE_BYTES))
+
+
+def bf16_pair_frag(c, slot, ti: int, s: int):
+    """WMMA A operand for tile ``ti`` (0 / 1), K-step ``s`` (0 / 1) from bank-swizzled ``slot``."""
+    lane = c["lane"]
+    m, h = lane % 16, lane // 16
+    c0 = 4 * s + 2 * h
+    base = slot + ti * BF_TILE_BYTES + m * BF_SLICE
+    a = lds_load16(base + ((c0 ^ (m % 8)) * 16))
+    b = lds_load16(base + (((c0 + 1) ^ (m % 8)) * 16))
+    return cat([a, b]).bitcast(fx.BFloat16)
+
+
+@flyc.jit
+def stream_bf16_pair(c, a0, a1, pitch: int, xcol, col, issued=False, nxt=None):
+    """Full-K product of two 16-row bf16 tiles (``a0``, ``a1``) with LDS column ``col``
+    in ``xcol`` (pitch ``UNP_PITCH`` floats) through this wave's async LDS ring."""
+    h = c["lane"] // 16
+    ring0 = lds_addr(c["ring"]) + c["wave"] * RING_W_BYTES
+    sb = 2 * BF_TILE_BYTES
+    per = 8
+    b0, b1 = uniform64(a0), uniform64(a1)
+    if const_expr(not issued):
+        bf16_pair_prologue(c, b0, b1, pitch)
+    nb0, nb1 = (
+        (uniform64(nxt[0]), uniform64(nxt[1]))
+        if const_expr(nxt is not None)
+        else (None, None)
+    )
+    acc0 = fx.Vector.filled(ACC, 0.0, fx.Float32)
+    acc1 = fx.Vector.filled(ACC, 0.0, fx.Float32)
+    for blk_k in range(0, BF_K_CHUNKS - BF_DEPTH, BF_DEPTH):
+        for sn in range_constexpr(BF_DEPTH):
+            kc = blk_k + sn
+            slot = ring0 + sn * sb
+            wait_lds_dma((BF_DEPTH - 1) * per)
+            for s in range_constexpr(2):
+                k0 = kc * 64 + s * 32 + 16 * h
+                at = xcol + (col * UNP_PITCH + k0 // 2)
+                bv = cat(
+                    [
+                        fx.ptr_load(at, result_type=_v(4)),
+                        fx.ptr_load(at + 4, result_type=_v(4)),
+                    ]
+                ).bitcast(fx.BFloat16)
+                acc0 = wmma_bf16(bf16_pair_frag(c, slot, 0, s), bv, acc0)
+                acc1 = wmma_bf16(bf16_pair_frag(c, slot, 1, s), bv, acc1)
+            rocdl.s_wait_dscnt(0)
+            rocdl.sched_barrier(0)
+            bf16_pair_copy(c, b0, b1, pitch, kc + BF_DEPTH, slot)
+    for sn in range_constexpr(BF_DEPTH):
+        kc = BF_K_CHUNKS - BF_DEPTH + sn
+        slot = ring0 + sn * sb
+        rem = (BF_DEPTH - 1) if nxt is not None else (BF_DEPTH - 1 - sn)
+        wait_lds_dma(rem * per)
+        for s in range_constexpr(2):
+            k0 = kc * 64 + s * 32 + 16 * h
+            at = xcol + (col * UNP_PITCH + k0 // 2)
+            bv = cat(
+                [
+                    fx.ptr_load(at, result_type=_v(4)),
+                    fx.ptr_load(at + 4, result_type=_v(4)),
+                ]
+            ).bitcast(fx.BFloat16)
+            acc0 = wmma_bf16(bf16_pair_frag(c, slot, 0, s), bv, acc0)
+            acc1 = wmma_bf16(bf16_pair_frag(c, slot, 1, s), bv, acc1)
+        if const_expr(nxt is not None):
+            rocdl.s_wait_dscnt(0)
+            rocdl.sched_barrier(0)
+            bf16_pair_copy(c, nb0, nb1, pitch, fx.Int32(sn), slot)
+    return acc0, acc1
+
+
+@flyc.jit
+def stage_x_bf16(c):
+    """Stage all S <= 16 bf16 expert input rows ``xin`` into ``xcol`` (pitch ``UNP_PITCH``)."""
+    S, tid, wave, xcol = c["S"], c["tid"], c["wave"], c["xcol"]
+    xin = c["args"]["xin"]
+    for i in range_constexpr(S):
+        lds_dma_16(
+            xin + fx.Int64(i * (MOE_HIDDEN * 2)),
+            xcol + (i * UNP_PITCH + wave * WAVE * 4),
+            tid * 16,
+            CM_DEV,
+        )
+    wait_lds_dma(0)
+    lds_barrier()
+
+
+def ug_bf16_addrs(c, q, n_tiles):
+    """BF16 ug item ``q``'s (e, col0, n, blk16, gate_addr, up_addr)."""
+    blk16 = q % UG_T_BF
+    e, col0, n = tile_info(c, q // UG_T_BF, n_tiles)
+    base = c["args"]["w13"] + fx.Int64(e) * (2 * INTER * MOE_HIDDEN * 2)
+    ag = base + fx.Int64(blk16 * 16 * (MOE_HIDDEN * 2))
+    au = base + fx.Int64((INTER + blk16 * 16) * (MOE_HIDDEN * 2))
+    return e, col0, n, blk16, ag, au
+
+
+def dn_bf16_addrs(c, ti, blk, n_tiles):
+    """BF16 dn item (tile ``ti``, 32-row block ``blk``)'s (e, col0, n, addr0, addr1)."""
+    e, col0, n = tile_info(c, ti, n_tiles)
+    base = c["args"]["w2"] + fx.Int64(e) * (MOE_HIDDEN * INTER * 2)
+    a0 = base + fx.Int64(blk * 32 * (INTER * 2))
+    a1 = a0 + fx.Int64(16 * (INTER * 2))
+    return e, col0, n, a0, a1
+
+
+@flyc.jit
+def stage_ug_bf16(c, n_tiles):
+    """BF16-expert ug stage (layers 0 / 61, S <= 16): contiguous item range across ``BLOCKS`` CTAs,
+    1 wave = 1 item (16 gate + 16 up rows), SwiGLU mids published to ``k3_mid`` as bf16 pairs."""
+    S, bid, lane = c["S"], c["bid"], c["lane"]
+    N, h = lane % 16, lane // 16
+    put_bf = c["put_bf"]
+    TU = n_tiles * UG_T_BF
+    q0, n_items = item_range(bid, TU)
+    end = q0 + n_items
+    last = fx.max(TU - 1, fx.Int32(0))
+    max_items = cdiv(cdiv(min(LOCAL_EXPERTS, S * TOP_K) * UG_T_BF, BLOCKS), WAVES)
+    qs = [q0 + wave_slot(c) + WAVES * i for i in range(max_items)]
+    if qs[0] < end:
+        _, _, _, _, ag0, au0 = ug_bf16_addrs(c, qs[0], n_tiles)
+        bf16_pair_prologue(c, ag0, au0, MOE_HIDDEN * 2)
+    stage_x_bf16(c)
+    for i in range_constexpr(max_items):
+        if qs[i] < end:
+            e, col0, n, blk16, ag, au = ug_bf16_addrs(c, qs[i], n_tiles)
+            if const_expr(i + 1 < max_items):
+                _, _, _, _, nag, nau = ug_bf16_addrs(
+                    c, fx.min(qs[i + 1], last), n_tiles
+                )
+                nxt = (nag, nau)
+            else:
+                nxt = None
+            acc_g, acc_u = stream_bf16_pair(
+                c,
+                ag,
+                au,
+                MOE_HIDDEN * 2,
+                c["xcol"],
+                lane_token(c, e, col0, n),
+                issued=True,
+                nxt=nxt,
+            )
+            mids = [
+                silu_mul(fx.Float32(acc_g[k]), fx.Float32(acc_u[k])) for k in range(8)
+            ]
+            if N < n:
+                p = pick_at(c, e, col0 + N)
+                for g in range_constexpr(2):
+                    put_bf(
+                        c["mid"],
+                        p * INTER + blk16 * 16 + 8 * h + 4 * g,
+                        mids[4 * g : 4 * g + 4],
+                    )
+    wait_lds_dma(0)
+
+
+@flyc.jit
+def stage_mid_bf16(c, e, col0, n):
+    """Poll expert tile (e, col0, n)'s bf16 mids from ``k3_mid`` into ``xcol`` (pitch ``UNP_PITCH``)."""
+    S, tid, xcol, poll, mid = c["S"], c["tid"], c["xcol"], c["poll"], c["mid"]
+    TC = tile_cols(S)
+    for c0 in range_constexpr(0, TC, 4):
+        m = min(4, TC - c0)
+        specs = [
+            (
+                mid,
+                pick_at(c, e, col0 + fx.min(fx.Int32(c0 + dc), n - 1)) * (INTER // 2)
+                + tid * 4
+                + 2 * j,
+                2,
+            )
+            for dc in range(m)
+            for j in range(2)
+        ]
+        got = poll(specs, batch=2 * m)
+        for dc in range_constexpr(m):
+            if fx.Int32(c0 + dc) < n:
+                ws = [
+                    got[2 * dc][0],
+                    got[2 * dc][1],
+                    got[2 * dc + 1][0],
+                    got[2 * dc + 1][1],
+                ]
+                fx.ptr_store(
+                    fx.Vector.from_elements(ws, fx.Int32).bitcast(fx.Float32),
+                    xcol + ((c0 + dc) * UNP_PITCH + tid * 4),
+                )
+    lds_barrier()
+
+
+@flyc.jit
+def stage_dn_bf16(c, n_tiles):
+    """BF16-expert zero-idle single-tile dn stage (layers 0 / 61, S <= 16): feeds ``dn_epilogue``."""
+    bid = c["bid"]
+    ti, sub_, my_cpt = dn_tile_slot(bid, n_tiles)
+    tic = fx.min(ti, fx.max(n_tiles - 1, fx.Int32(0)))
+    blks = [sub_ + my_cpt * (wave_slot(c) + WAVES * i) for i in range(K3W_ITEMS)]
+    lds_barrier()  # every wave is done with xcol and its ring
+    if (ti < n_tiles) & (blks[0] < DN_T):
+        _, _, _, a0, a1 = dn_bf16_addrs(c, tic, blks[0], n_tiles)
+        bf16_pair_prologue(c, a0, a1, INTER * 2)
+    if ti < n_tiles:
+        e, col0, n = tile_info(c, ti, n_tiles)
+        stage_mid_bf16(c, e, col0, n)
+        col = fx.min(c["lane"] % 16, n - 1)
+        for i in range_constexpr(K3W_ITEMS):
+            if blks[i] < DN_T:
+                _, _, _, a0, a1 = dn_bf16_addrs(c, ti, blks[i], n_tiles)
+                if const_expr(i + 1 < K3W_ITEMS):
+                    _, _, _, na0, na1 = dn_bf16_addrs(
+                        c, ti, fx.min(blks[i + 1], fx.Int32(DN_T - 1)), n_tiles
+                    )
+                    nxt = (na0, na1)
+                else:
+                    nxt = None
+                acc0, acc1 = stream_bf16_pair(
+                    c, a0, a1, INTER * 2, c["xcol"], col, issued=True, nxt=nxt
+                )
+                dn_epilogue(c, [acc0, acc1], e, col0, n, blks[i])
+    wait_lds_dma(0)
+
+
 @flyc.jit
 def fin_push_first(c, t, col, vals, act, owner, rs):
     """The fin task's first push form: an active thread stores its columns to the ranks in turn (itself too);
@@ -2855,7 +3126,10 @@ def run_k3(
         else []
     )
     early = (
-        PF_EXP and K3_WAVE == 2 and route_flag is not None
+        PF_EXP
+        and K3_WAVE == 2
+        and route_flag is not None
+        and not c.get("bf16_exp", False)
     )  # the routing's wait apart (``stage_ug_pre``)
     if const_expr(route_flag is not None):
         c["pw_loads"] = plan_pw_loads(
@@ -2895,7 +3169,14 @@ def run_k3(
         stage_ug_pre(c, n_tiles)
         poll_flags(c, [(xin_flag, 0, S, FLAG_STRIDE)] + res_flags)
         stamp(c, 18)  # the expert input arrived (PF_EXP)
-    if const_expr(K3_WAVE == 2):
+    if const_expr(c.get("bf16_exp", False)):
+        assert S <= XS_LDS_MAX, f"bf16_exp supports S <= {XS_LDS_MAX}, got {S}"
+        if n_tiles > 0:
+            stage_ug_bf16(c, n_tiles)
+        stamp(c, 3)  # this CTA's ug items done
+        if n_tiles > 0:
+            stage_dn_bf16(c, n_tiles)
+    elif const_expr(K3_WAVE == 2):
         assert c["xq_pre"], (
             "the wave-owned expert items read the staged MX FP8 x (xq_pre)"
         )

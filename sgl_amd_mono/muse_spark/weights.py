@@ -547,6 +547,9 @@ class LayerViews(msgspec.Struct, frozen=True):
             kind = "mxfp4"
         elif kind == "mxfp4":
             w13, s13, w2, s2 = experts.w13_weight.data, experts.w13_weight_scale.data, experts.w2_weight.data, experts.w2_weight_scale.data  # fmt: skip
+        elif kind == "bf16" and GFX1250:
+            w13, w2 = experts.w13_weight.data, experts.w2_weight.data
+            s13 = s2 = None
         else:
             w13 = s13 = w2 = s2 = None
         alpha, beta = _gate_coefficients(

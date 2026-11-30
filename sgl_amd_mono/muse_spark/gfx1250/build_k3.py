@@ -48,6 +48,7 @@ class K3Build(msgspec.Struct, frozen=True):
     defer_k1: bool = False  # the boundary publishes a token's two norm scalars (``k3_nscal``) for the next K1
     xq_pre: bool = False  # the expert input's MXFP4 blocks come from K2 (``xinq`` arg), staged once for every token
     ug_dyn: bool = False  # the ug items past each CTA's first from a launch-wide queue (``k3_ugq``; merged + xq_pre)
+    bf16_exp: bool = False  # bf16 experts in place (layers 0 and 61: w13 [E, 2I, H], w2 [E, H, I] bf16)
 
 
 def k3_context(
@@ -113,6 +114,7 @@ def k3_context(
         "defer_k1": key.defer_k1,
         "xq_pre": key.xq_pre,
         "ug_dyn": key.ug_dyn,
+        "bf16_exp": key.bf16_exp,
         "start_of": lds.start_of.ptr,
     }
     for region, (off, _) in layout.items():
@@ -151,13 +153,14 @@ def build_k3(key: K3Build):
         d=int(key.defer_k1),
         xq=int(key.xq_pre),
         u=int(key.ug_dyn),
+        **({"bf": 1} if key.bf16_exp else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout = ffn.k3_scratch_layout()
     sym_layout = ffn.k3_sym_layout(npes)
     sym_bytes = scratch_bytes(sym_layout)
-    Lds = ffn.k3_lds(S)
+    Lds = ffn.k3_lds(S, bf16_exp=key.bf16_exp)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k3(

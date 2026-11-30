@@ -455,6 +455,7 @@ class LayerBuild(msgspec.Struct, frozen=True):
     kv5d: bool = False  # bf16 KV in SGLang's vectorized_5d layout, 64-key pages (K1Build / KAttnBuild.kv5d)
     pf: bool = False  # before the next K1, warm each XCD's L2 with the next layer's kernel code (code_prefetch)
     plan_in: bool = False  # the attention's partition plan comes from the plan launch (KAttnBuild.plan_in)
+    bf16_exp: bool = False  # bf16 experts in place (layers 0 and 61: K3Build.bf16_exp)
 
 
 # The code prefetch's table, past K1's scratch: entry (tokens, layer) = the code (address, bytes) of the kernel the
@@ -530,7 +531,7 @@ def build_layer(key: LayerBuild):
         and QL in (1, 8)
         and 1 <= W <= guard.FLAG_WORDS
     )
-    name = kernel_symbol("muse_spark_layer", s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16), u=int(key.ug_dyn and key.xq_pre and S == 16), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}))  # fmt: skip
+    name = kernel_symbol("muse_spark_layer", s=S, q=QL, w=W, n=int(next_k1), l=int(last), f=key.fault_site, t=int(key.trace), p8=int(key.fp8_dense), x=int(key.tpx), d=int(key.defer_k1 and next_k1), xq=int(key.xq_pre and S <= 16 and not key.bf16_exp), u=int(key.ug_dyn and key.xq_pre and S == 16 and not key.bf16_exp), ps=int(key.pshard), ks=int(key.kshard), **({"k": key.kind} if key.kind else {}), **({"hm": key.kv_rows} if key.kv_rows else {}), **({"hs": key.swa_rows} if key.swa_rows else {}), **({"kv": 5} if key.kv5d else {}), **({"pf": 1} if key.pf and next_k1 else {}), **({"pl": 1} if key.plan_in else {}), **({"bf": 1} if key.bf16_exp else {}))  # fmt: skip
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after, tr = key.fault_site, key.fault_after, key.trace
     defer = key.defer_k1 and next_k1
@@ -556,7 +557,7 @@ def build_layer(key: LayerBuild):
         kv5d=key.kv5d,
         plan_in=key.plan_in,
     )
-    xq = key.xq_pre and S <= 16
+    xq = key.xq_pre and S <= 16 and not key.bf16_exp
     assert not key.pshard or (W == 8 and not key.fp8_dense), (
         "the sharded pooler: TP 8, bf16"
     )
@@ -574,7 +575,18 @@ def build_layer(key: LayerBuild):
     )
     ugd = key.ug_dyn and xq and S >= 16  # (it pays from 16 rows on: more items a CTA)
     k3_key = K3Build(
-        S, W, last, fault_site, fault_after, tr, key.fp8_dense, key.tpx, defer, xq, ugd
+        S,
+        W,
+        last,
+        fault_site,
+        fault_after,
+        tr,
+        key.fp8_dense,
+        key.tpx,
+        defer,
+        xq,
+        ugd,
+        key.bf16_exp,
     )
     k1_layout, ka_layout = k1_scratch_layout(), kattn_scratch_layout(S, QL)
     k2_layout, k3_layout = k2_scratch_layout(), ffn.k3_scratch_layout()
@@ -583,7 +595,11 @@ def build_layer(key: LayerBuild):
     ALoop, ATree = attention.kattn_lds(
         min(ka_key.nt, (attn_rows(QL) + 15) // 16), key.kv5d
     )
-    K2Lds, K3Lds, K1Lds = post_attn.k2_lds(S), ffn.k3_lds(S), pre_attn.k1_lds(S)
+    K2Lds, K3Lds, K1Lds = (
+        post_attn.k2_lds(S),
+        ffn.k3_lds(S, bf16_exp=key.bf16_exp),
+        pre_attn.k1_lds(S),
+    )
 
     @fx.struct
     class PfLds:

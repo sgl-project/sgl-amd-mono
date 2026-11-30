@@ -131,6 +131,8 @@ PSHARD = os.environ.get("SGLANG_AMD_MONO_MUSE_PSHARD", "1") == "1"
 # the bf16-expert layers (0 and 61) on K1 / the attention / K2, then SGLang's bf16 experts and FFN boundary
 # (=0: SGLang's whole layer)
 BF16_K2 = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"
+# the bf16-expert layers (0 and 61) as a full merged mono launch (attention + K2 + bf16 K3 + next K1) for S <= 16
+BF16_MONO = os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_MONO", "1") == "1"
 # with BF16_K2 and TP experts, the bf16-expert layers' slices as FP8 with power-of-two group scales (a numerics
 # change; =0: bf16 slices)
 # gfx1250: off (TP-expert FP8 slices are copies and a numerics change)
@@ -412,37 +414,44 @@ class MuseMonoRunner:
             )
         return self._k3[rows]
 
-    def layer_kernel(self, rows: int, q_len: int, next_k1: bool, kind: str = ""):
-        if (rows, q_len, next_k1, kind, self.kv_rows, self.swa_rows) not in self._layer:
+    def layer_kernel(
+        self,
+        rows: int,
+        q_len: int,
+        next_k1: bool,
+        kind: str = "",
+        bf16_exp: bool = False,
+    ):
+        key = (rows, q_len, next_k1, kind, bf16_exp, self.kv_rows, self.swa_rows)
+        if key not in self._layer:
             from sgl_amd_mono.muse_spark.gfx1250.layer import LayerBuild, build_layer
 
             no_capture(f"the {rows}-row layer launch first reached")
-            self._layer[(rows, q_len, next_k1, kind, self.kv_rows, self.swa_rows)] = (
-                build_layer(
-                    LayerBuild(
-                        tokens=rows,
-                        q_len=q_len,
-                        npes=self.npes,
-                        next_k1=next_k1,
-                        fault_site=self.fault_site,
-                        fault_after=self.fault_after,
-                        trace=bool(TRACE_DIR),
-                        fp8_dense=self.fp8_dense,
-                        tpx=self.tpx,
-                        defer_k1=DEFER_K1,
-                        xq_pre=XQ_PRE,
-                        ug_dyn=UG_DYN,
-                        pshard=self._pshard(rows),
-                        kind=kind,
-                        kv_rows=self.kv_rows,
-                        swa_rows=self.swa_rows,
-                        kv5d=self.kv5d,
-                        pf=CODE_PREFETCH,
-                        plan_in=ATTN_PLAN,
-                    )  # fmt: skip
-                )
+            self._layer[key] = build_layer(
+                LayerBuild(
+                    tokens=rows,
+                    q_len=q_len,
+                    npes=self.npes,
+                    next_k1=next_k1,
+                    fault_site=self.fault_site,
+                    fault_after=self.fault_after,
+                    trace=bool(TRACE_DIR),
+                    fp8_dense=self.fp8_dense,
+                    tpx=self.tpx,
+                    defer_k1=DEFER_K1,
+                    xq_pre=XQ_PRE,
+                    ug_dyn=UG_DYN,
+                    pshard=self._pshard(rows),
+                    kind=kind,
+                    kv_rows=self.kv_rows,
+                    swa_rows=self.swa_rows,
+                    kv5d=self.kv5d,
+                    pf=CODE_PREFETCH,
+                    plan_in=ATTN_PLAN,
+                    bf16_exp=bf16_exp,
+                )  # fmt: skip
             )
-        return self._layer[(rows, q_len, next_k1, kind, self.kv_rows, self.swa_rows)]
+        return self._layer[key]
 
     def _pf_note(self, i: int, rows: int, kernel) -> None:
         """After an EAGER merged launch of layer i (its kernel now loaded): if layer i - 1 was a merged launch, its
@@ -507,7 +516,7 @@ class MuseMonoRunner:
             self.rank,
             self.npes,
             group,
-            bf16=BF16_K2,
+            bf16=BF16_K2 or BF16_MONO,
             bf16_fp8=BF16_FP8,
         )
         torch.cuda.synchronize(self.device)
@@ -539,17 +548,27 @@ class MuseMonoRunner:
                 )
             return tuple(_ptr(t) for t in w)
         L = self.views[i]
-        return (_ptr(L.w13), _ptr(L.s13), _ptr(L.w2), _ptr(L.s2))
+        return (
+            _ptr(L.w13),
+            0 if L.s13 is None else _ptr(L.s13),
+            _ptr(L.w2),
+            0 if L.s2 is None else _ptr(L.s2),
+        )
 
     @staticmethod
     def _k2_layer(view) -> bool:
-        """Whether a layer's K2 runs as a launch (MXFP4 layers, and the bf16-expert ones under BF16_K2)."""
-        return view.kind == "mxfp4" or BF16_K2
+        """Whether a layer's K2 runs as a launch (MXFP4 layers, and the bf16-expert ones under BF16_K2 / BF16_MONO)."""
+        return view.kind == "mxfp4" or BF16_K2 or BF16_MONO
 
     def merged(self, i: int, rows: int, q_len: int) -> bool:
         """Layer ``i`` runs as one launch (the attention, K2, K3 and, when the next
         layer takes the kernels too, its K1)."""
-        return self.use_layer and self.views[i].kind == "mxfp4" and rows % q_len == 0
+        L = self.views[i]
+        return (
+            self.use_layer
+            and (L.kind == "mxfp4" or (BF16_MONO and not self.tpx and rows <= 16))
+            and rows % q_len == 0
+        )
 
     def _next_k1(self, i: int) -> bool:
         return i + 1 < len(self.views) and self._k2_layer(self.views[i + 1])
@@ -565,16 +584,25 @@ class MuseMonoRunner:
                 compile_only(self.plan_kernel(rows, q_len))
             compile_only(self.kattn_kernel(rows, q_len))
             if self.use_layer:
-                for next_k1, kind in {
-                    (self._next_k1(i), self._kind(i, rows, q_len))
+                for next_k1, kind, bf16_exp in {
+                    (
+                        self._next_k1(i),
+                        self._kind(i, rows, q_len),
+                        self.views[i].kind == "bf16",
+                    )
                     for i in range(len(self.views))
-                    if self.views[i].kind == "mxfp4"
+                    if self.merged(i, rows, q_len)
                 }:
-                    compile_only(self.layer_kernel(rows, q_len, next_k1, kind))
+                    compile_only(
+                        self.layer_kernel(rows, q_len, next_k1, kind, bf16_exp=bf16_exp)
+                    )
         if not (self.use_layer and rows % q_len == 0):
             compile_only(self.k2_kernel(rows))
             compile_only(self.k3_kernel(rows))
-        elif BF16_K2 and any(v.kind != "mxfp4" for v in self.views):
+        elif any(
+            not self.merged(i, rows, q_len) and self._k2_layer(self.views[i])
+            for i in range(len(self.views))
+        ):
             compile_only(self.k2_kernel(rows))
 
     # ---------------------------------------------------------------- caches
@@ -810,7 +838,7 @@ class MuseMonoRunner:
         layer's attention input)."""
         L = self.views[i]
         kernels = self.use_kernels and rows % q_len == 0
-        if not (kernels and (L.kind == "mxfp4" or BF16_K2)):
+        if not (kernels and self._k2_layer(L)):
             out = self.modules[i](
                 positions, stream, forward_batch, attn_input=attn_input,
                 ffn_boundary=self.boundaries[i], pre_norm_dtype=pre_norm_dtype,
@@ -847,7 +875,7 @@ class MuseMonoRunner:
         if ATTN_PLAN:
             if self._plan_layer < 0:
                 self._plan_layer = next(
-                    j for j, v in enumerate(self.views) if v.kind == "mxfp4" or BF16_K2
+                    j for j, v in enumerate(self.views) if self._k2_layer(v)
                 )
             if i == self._plan_layer:
                 # the step's attention plan, ahead of its first kernel launch (every step reaches this layer once,
@@ -868,12 +896,16 @@ class MuseMonoRunner:
         last = i == len(self.modules) - 1
         if self.merged(i, rows, q_len):
             next_k1 = self._next_k1(i)
+            bf16_exp = L.kind == "bf16"
             L1 = self.views[i + 1] if next_k1 else L
             k_cache1, v_cache1, is_swa1 = (
                 self.caches[i + 1] if next_k1 else self.caches[i]
             )
             cos_sin1 = L1.cos_sin if L1.cos_sin is not None else self.any_cos_sin
-            self.layer_kernel(rows, q_len, next_k1, self._kind(i, rows, q_len))(
+            kern = self.layer_kernel(
+                rows, q_len, next_k1, self._kind(i, rows, q_len), bf16_exp=bf16_exp
+            )
+            kern(
                 _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
                 _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta), _ptr(L.pre_w),
                 _ptr(L.w_router), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
@@ -889,11 +921,7 @@ class MuseMonoRunner:
             if next_k1:
                 self._k1_done = i + 1
             if CODE_PREFETCH:
-                self._pf_note(
-                    i,
-                    rows,
-                    self.layer_kernel(rows, q_len, next_k1, self._kind(i, rows, q_len)),
-                )
+                self._pf_note(i, rows, kern)
             return stream, self.attn_in[:rows]
         self.kattn_kernel(rows, q_len)(
             _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
