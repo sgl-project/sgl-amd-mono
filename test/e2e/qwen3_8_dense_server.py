@@ -41,3 +41,7 @@ def args(tp: int) -> list:
         "--tool-call-parser",
         "qwen3_coder",
     ]
+
+
+# the CI's server (scripts/ci/models.py): TP2, the larger row cap
+ARGS = args(2)
