@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import re
 import struct
 from typing import Any
@@ -338,6 +339,18 @@ SGLANG_READS = {
         "compress_ratio",
     ),
     "srt/configs/model_config.py": ("context_len",),
+    # SGLANG_AMD_MONO_DSV41_ENGRAM_SPLIT (``_engram_kv``): wkv's column slices on the
+    # aiter MXFP8 route, its weight / scales as Fp8LinearMethod leaves them on gfx950
+    "kernels/ops/gemm/mxfp8_aiter_gfx95.py": (
+        "aiter_mxfp8_blockscaled_linear",
+        "aiter_mxfp8_blockscaled_linear(weight_preshuffled)",
+        "aiter_preshuffle_supported",
+    ),
+    "srt/layers/quantization/fp8_hip.py": (
+        '"weight_scale_mx_e8m0"',
+        "mxfp8_aiter_preshuffled",
+    ),
+    "srt/layers/quantization/fp8.py": ("block_fp8_mxfp8_ready",),
     # a token-parallel step's rows from their owners (``_gather_rows``)
     "srt/distributed/parallel_state.py": (
         "get_tp_group",
@@ -785,6 +798,31 @@ def _boundary_out(layer, defer_post, x, residual, post, comb, pre):
     return layer.hc_post(x, residual, post, comb), pre, None
 
 
+# SGLANG_AMD_MONO_DSV41_ENGRAM_SPLIT: the widest step (rows) a TP size splits Engram's wkv
+# at; past it the slices' GEMMs plus the all-gather cost more than the whole GEMM (MI355X)
+ENGRAM_SPLIT_ROWS = {2: 12, 4: 24}
+# ... and the widest (rows, all Engram layers) it takes in one GEMM, a TP size
+ENGRAM_ONE_GEMM_ROWS = {4: 12}
+# SGLANG_AMD_MONO_DSV41_ENGRAM_SPLIT_CHECK=1 (eager steps only): each split kv against
+# SGLang's wkv on the same rows, logged every 50 Engram writes
+_ENGRAM_SPLIT_CHECK = os.environ.get("SGLANG_AMD_MONO_DSV41_ENGRAM_SPLIT_CHECK") == "1"
+_engram_checked = [0, 0, 0.0]
+
+
+def _check_engram_kv(kv, ref) -> None:
+    _engram_checked[0] += 1
+    _engram_checked[1] += int(not torch.equal(kv, ref))
+    rel = (
+        (kv.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-30)
+    ).item()
+    _engram_checked[2] = max(_engram_checked[2], rel)
+    if _engram_checked[0] % 50 == 0:
+        logger.info(
+            "DSV4.1 Engram split check: %d of %d kv differ from SGLang's wkv (max rel %.3g)",
+            _engram_checked[1], _engram_checked[0], _engram_checked[2],
+        )  # fmt: skip
+
+
 def _launch(
     runner,
     L,
@@ -1199,6 +1237,7 @@ class _Built:
         if m.engram_hasher is not None:
             hash_ids = m.engram_hasher(input_ids, forward_batch)
             engram_rows = self._engram_rows(hash_ids)
+        engram_kv = self._engram_kv(engram_rows)
         aux = None if m.dspark_layers_to_capture is None else []
         plan.state["dspark_aux"] = aux
         pending, pre = (None, hc_broadcast(x, m.hc_mult), None, None), None
@@ -1211,7 +1250,9 @@ class _Built:
                 # image rows bypass Engram on every step, as in SGLang (its gate keeps
                 # them): a graph cannot branch on mm inputs
                 pending = (None, self._engram(i, engram, pending, hash_ids, engram_rows,
-                                              input_ids, forward_batch), None, None)  # fmt: skip
+                                              input_ids, forward_batch,
+                                              engram_kv.get(engram.layer_hash_index)),
+                           None, None)  # fmt: skip
             nxt = m.layers[i + 1] if i + 1 < m.end_layer else None
             # an Engram layer reads the settled residual: a post owed into it only where
             # its gate's launch takes the post; the last layer's owed to the head's combine
@@ -1247,10 +1288,12 @@ class _Built:
         return (hidden, pre_hc_head), packed
 
     def _engram(
-        self, i, engram, pending, hash_ids, engram_rows, input_ids, forward_batch
-    ):
+        self, i, engram, pending, hash_ids, engram_rows, input_ids, forward_batch,
+        kv=None,
+    ):  # fmt: skip
         """Layer i's Engram write on the residual ``pending`` (x, residual, post, comb)
-        settles to: the previous layer's owed post (x not None) in the gate's launch."""
+        settles to: the previous layer's owed post (x not None) in the gate's launch.
+        ``kv``: its wkv projection where ``_engram_kv`` made it."""
         from sglang.srt.layers.engram import engram_gate
 
         m = self.model
@@ -1266,7 +1309,10 @@ class _Built:
                 input_ids=input_ids,
             )
         # Engram.forward on the staged rows
-        kv, _ = engram.wkv(rows.flatten(-2))
+        if kv is None:
+            kv, _ = engram.wkv(rows.flatten(-2))
+        elif _ENGRAM_SPLIT_CHECK and not torch.cuda.is_current_stream_capturing():
+            _check_engram_kv(kv, engram.wkv(rows.flatten(-2))[0])
         if pending[0] is not None:
             return fused.post_gate(engram, m.layers[i - 1], pending, kv, input_ids)
         return engram_gate(
@@ -1279,6 +1325,107 @@ class _Built:
             input_ids if engram.image_token_id is not None else None,
             engram.image_token_id,
         )
+
+    def _engram_kv(self, engram_rows: dict) -> dict:
+        """SGLANG_AMD_MONO_DSV41_ENGRAM_SPLIT=1: every Engram layer's wkv projection of
+        the step's staged rows, each rank its 1 / TP of the output columns, one
+        all-gather for all layers: ``wkv`` is a ReplicatedLinear, so otherwise every
+        rank reads the whole fp8 weight. Up to ``ENGRAM_ONE_GEMM_ROWS`` rows (both layers)
+        one GEMM takes every layer's rows against every layer's slice (the blocks across
+        layers go unused: the weight bytes are the cost); past it a GEMM a layer. The
+        same GEMM on column slices: bitwise. Empty (SGLang's wkv in ``_engram``) past
+        ``ENGRAM_SPLIT_ROWS`` rows, where the slices stop paying for the gather."""
+        from sgl_amd_mono.deepseek_v41.glue import flag
+
+        if not engram_rows or not flag("SGLANG_AMD_MONO_DSV41_ENGRAM_SPLIT", "0"):
+            return {}
+        r = self.runner
+        stack, keys = getattr(self, "_engram_stack", (None, None))
+        if stack is None or r.tp < 2 or stack.shape[1] > ENGRAM_SPLIT_ROWS.get(r.tp, 0):
+            return {}
+        slices = self._engram_slices()
+        if slices is None:
+            return {}
+        from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+            aiter_mxfp8_blockscaled_linear,
+        )
+        from sglang.srt.distributed import get_tp_group
+
+        L, T = stack.shape[:2]
+        rows = stack.view(L * T, -1)
+        n = slices[keys[0]][0].shape[0]
+        if L * T <= ENGRAM_ONE_GEMM_ROWS.get(r.tp, 0) and "all" in slices:
+            w, sc, shuffled = slices["all"]
+            # [L T, L n]: layer j's rows times layer j's slice on the diagonal
+            parts = aiter_mxfp8_blockscaled_linear(
+                rows, w, sc, weight_preshuffled=shuffled
+            )
+            every = get_tp_group().all_gather(parts, dim=0).view(r.tp, L, T, L, n)
+            kv = torch.diagonal(every, dim1=1, dim2=3).permute(3, 1, 0, 2)
+        else:
+            parts = torch.cat(
+                [
+                    aiter_mxfp8_blockscaled_linear(
+                        rows[j * T : (j + 1) * T], *slices[k][:2],
+                        weight_preshuffled=slices[k][2],
+                    )
+                    for j, k in enumerate(keys)
+                ],
+                1,
+            )  # [T, L n]  # fmt: skip
+            every = get_tp_group().all_gather(parts, dim=0)  # [tp T, L n], rank-major
+            kv = every.view(r.tp, T, L, n).permute(2, 1, 0, 3)
+        kv = kv.contiguous()  # [L, T, tp, n]
+        return {k: kv[j].view(T, r.tp * n) for j, k in enumerate(keys)}
+
+    def _engram_slices(self) -> dict | None:
+        """This rank's rows of each Engram layer's wkv weight and scales, by hash layer
+        (views, made once), or None where a layer's wkv is not on the aiter MXFP8 route."""
+        if hasattr(self, "_engram_slice_views"):
+            return self._engram_slice_views
+        from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+            aiter_preshuffle_supported,
+        )
+
+        r, m = self.runner, self.model
+        out = {}
+        for i in range(m.start_layer, m.end_layer):
+            e = m.layers[i].engram
+            if e is None:
+                continue
+            lin = e.wkv
+            w, s = lin.weight, getattr(lin, "weight_scale_mx_e8m0", None)
+            shuffled = bool(getattr(lin, "mxfp8_aiter_preshuffled", False))
+            N, K = w.shape
+            n = N // r.tp
+            if (
+                s is None
+                or not getattr(lin, "block_fp8_mxfp8_ready", False)
+                or w.dtype != torch.float8_e4m3fn
+                or N % (32 * r.tp)
+                or tuple(s.shape) != (N // 32, K // 32)
+                or (shuffled and not aiter_preshuffle_supported(n, K))
+            ):
+                out = None
+                break
+            lo = r.rank * n
+            out[e.layer_hash_index] = (
+                w[lo : lo + n],
+                s[lo // 32 : (lo + n) // 32],
+                shuffled,
+            )
+        if out and ENGRAM_ONE_GEMM_ROWS.get(r.tp, 0):
+            if torch.cuda.is_current_stream_capturing():
+                return None  # its copies are made on an eager step, never in a graph
+            # every layer's slice in one weight, in ``_engram_stack``'s layer order
+            parts = [out[k] for k in sorted(out)]
+            out["all"] = (
+                torch.cat([p[0] for p in parts]).contiguous(),
+                torch.cat([p[1] for p in parts]).contiguous(),
+                parts[0][2],
+            )
+        self._engram_slice_views = out
+        return out
 
     def _engram_rows(self, hash_ids) -> dict:
         """Every Engram layer's rows of the step by hash layer, staged ahead of the
@@ -1359,6 +1506,8 @@ class _Built:
         else:
             # integer addition keeps every bf16 bit, on NCCL
             inplace_all_reduce(out.view(torch.int32), group_name=group.unique_name)
+        # every layer's rows in one [layers, T, cols, dim] buffer (``_engram_kv``)
+        self._engram_stack = (out, [e.layer_hash_index for e in engrams])
         return {e.layer_hash_index: out[k] for k, e in enumerate(engrams)}
 
     def _layer(
