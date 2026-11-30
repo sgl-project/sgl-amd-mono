@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 
 import torch
 
@@ -47,6 +48,10 @@ SGLANG_READS = {
         "gather_and_crop_vocab",
         "project_through_lm_head",
     ),
+    # SGLANG_AMD_MONO_DSV41_DRAFT_HEAD_MXFP8 (``_mxfp8_head``)
+    "kernels/ops/gemm/mxfp8_aiter_gfx95.py": ("aiter_mxfp8_blockscaled_linear",),
+    "srt/runtime_context.py": ("get_spec",),
+    "srt/arg_groups/fields/spec.py": ("speculative_dspark_lm_head_dtype",),
     "srt/speculative/dspark_components/dspark_draft.py": (
         "draft_markov_block",
         "draft_markov_block(markov_head)",
@@ -87,6 +92,66 @@ class _Entries:
 
     def summary(self) -> str:
         return "the sampled DSpark draft's Markov block"
+
+
+# SGLANG_AMD_MONO_DSV41_DRAFT_HEAD_MXFP8=1: the draft's base logits from an MXFP8 copy of
+# the target lm_head shard (32 x 32 blocks, E8M0 scales; aiter's blockscale GEMM) at up to
+# this many rows: one 16-row tile of aiter's kernel, which reads half the bf16 head's
+# bytes (MI355X TP4 24 vs 51-54 us, TP2 60-65 vs 95-100 at 5-16 rows; past 16 rows each
+# tile re-reads the weight and it loses). Only the draft's proposals change; the verify
+# head, and so the output distribution, keep the bf16 head.
+DRAFT_HEAD_MXFP8_ROWS = 16
+_MXFP8_HEAD = os.environ.get("SGLANG_AMD_MONO_DSV41_DRAFT_HEAD_MXFP8") == "1"
+
+
+def _mxfp8_weight(weight: torch.Tensor, chunk: int = 4096):
+    """bf16 [N, K] -> (e4m3 [N, K], E8M0 codes [N / 32, K / 32]): each 32 x 32 block
+    scaled by the power of two that puts its largest magnitude at or below 448."""
+    n, k = weight.shape
+    q = torch.empty(n, k, dtype=torch.float8_e4m3fn, device=weight.device)
+    codes = torch.empty(n // 32, k // 32, dtype=torch.uint8, device=weight.device)
+    for r0 in range(0, n, chunk):
+        r1 = min(n, r0 + chunk)
+        blk = weight[r0:r1].float().view((r1 - r0) // 32, 32, k // 32, 32)
+        amax = blk.abs().amax(dim=(1, 3)).clamp(min=2.0**-120)
+        e = torch.ceil(torch.log2(amax / 448.0))
+        q[r0:r1] = (
+            (blk / torch.exp2(e)[:, None, :, None])
+            .clamp(-448.0, 448.0)
+            .view(r1 - r0, k)
+            .to(torch.float8_e4m3fn)
+        )
+        codes[r0 // 32 : r1 // 32] = (e + 127).to(torch.uint8)
+    return q, codes
+
+
+def _mxfp8_head(hidden: torch.Tensor, lm_head) -> torch.Tensor | None:
+    """``project_through_lm_head`` from the MXFP8 copy, or None where it does not apply
+    (knob off, wider steps, a quantized or non-bf16 head, SGLang's own head dtype)."""
+    if not _MXFP8_HEAD or not 0 < hidden.shape[0] <= DRAFT_HEAD_MXFP8_ROWS:
+        return None
+    from sglang.srt.runtime_context import get_spec
+
+    w = lm_head.weight
+    if (
+        w.dtype != torch.bfloat16
+        or w.dim() != 2
+        or w.shape[0] % 32
+        or w.shape[1] % 32
+        or get_spec().speculative_dspark_lm_head_dtype is not None
+    ):
+        return None
+    cache = lm_head.__dict__.get("_mono_mxfp8_head")
+    if cache is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None  # quantized on an eager step, never in a graph
+        cache = _mxfp8_weight(w)
+        lm_head.__dict__["_mono_mxfp8_head"] = cache
+    from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+        aiter_mxfp8_blockscaled_linear,
+    )
+
+    return aiter_mxfp8_blockscaled_linear(hidden.to(torch.bfloat16), *cache)
 
 
 def install(model, deadline_s: float) -> None:
@@ -199,7 +264,10 @@ class _Sampler:
         )
 
         x_post_hc = model.collapse_hc_head(hidden_states)
-        logits = project_through_lm_head(tail[1].view_as(x_post_hc), model.lm_head)
+        normed = tail[1].view_as(x_post_hc)
+        logits = _mxfp8_head(normed, model.lm_head)
+        if logits is None:
+            logits = project_through_lm_head(normed, model.lm_head)
         if not model._opt_markov_w2_tp_shard:
             logits = gather_and_crop_vocab(logits, model.lm_head)
         return logits, x_post_hc
