@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k31 import wide
 from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
@@ -69,14 +70,16 @@ def test_dsa_launch_args_zero_copy_and_partial_bucket_isolation() -> None:
 
     z = lambda *s, dt=torch.bfloat16: torch.zeros(*s, dtype=dt)
     pk = SimpleNamespace(
+        o_fmt=wfmt.BF16,
         w=dict(
             wo=z(wide.H, wide.KO),
+            wo_s=None,
             cw_m=z(wide.H, dt=torch.float32),
             w_ln=z(wide.H),
             wf=z(wide.NF, wide.H),
             bias=z(wide.E, dt=torch.float32),
             w_sd=z(wide.H, wide.SI),
-        )
+        ),
     )
     bufs = dict(
         core=torch.ones(b, wide.KO, dtype=torch.bfloat16),
@@ -102,14 +105,15 @@ def test_dsa_launch_args_zero_copy_and_partial_bucket_isolation() -> None:
     args = w._dsa_launch_args(pk, b, bufs, core_full, pfx_full, cur=1, slot=2)
     col0 = 2 * rank * wide.SL
     assert args[0] == core_full.data_ptr()
-    assert args[2] == pfx_full.data_ptr() + col0
-    assert args[15] == bufs["lat_p"][1].data_ptr()
-    assert args[17] == bufs["cnt_dsa"].data_ptr()
-    assert args[18] == bufs["scratch_dsa"].data_ptr()
-    assert args[18] != bufs["scratch"].data_ptr()
-    assert args[19] == w.peers_dsa[b].addresses.data_ptr()
-    assert args[19] != w.peers[b].addresses.data_ptr()
-    assert args[23] == b * wide.H * 2 - col0
+    assert args[3] == pfx_full.data_ptr() + col0
+    assert args[16] == bufs["lat_p"][1].data_ptr()
+    assert args[2] == 0  # a bf16 o_proj has no FP8 scale
+    assert args[18] == bufs["cnt_dsa"].data_ptr()
+    assert args[19] == bufs["scratch_dsa"].data_ptr()
+    assert args[19] != bufs["scratch"].data_ptr()
+    assert args[20] == w.peers_dsa[b].addresses.data_ptr()
+    assert args[20] != w.peers[b].addresses.data_ptr()
+    assert args[24] == b * wide.H * 2 - col0
 
     # 2. Partial bucket (rows < b) with strided prefix: copies & zeroes tail rows of bufs["core"]
     core_part = torch.randn(rows, wide.KO, dtype=torch.bfloat16)
@@ -118,9 +122,9 @@ def test_dsa_launch_args_zero_copy_and_partial_bucket_isolation() -> None:
     assert args2[0] == bufs["core"].data_ptr()
     assert torch.equal(bufs["core"][:rows], core_part)
     assert torch.count_nonzero(bufs["core"][rows:]) == 0
-    assert args2[2] == bufs["pout"][0].data_ptr() + col0
+    assert args2[3] == bufs["pout"][0].data_ptr() + col0
     assert torch.equal(bufs["pout"][0][:rows, w.cols], pfx_strided[:, w.cols])
-    assert args2[23] == rows * wide.H * 2 - col0
+    assert args2[24] == rows * wide.H * 2 - col0
 
 
 def _fake_dsa_layer(
@@ -157,7 +161,7 @@ def _fake_dsa_layer(
         w_sd = w_sd.T.contiguous().T
     attn = SimpleNamespace(
         use_output_gate=output_gate,
-        o_proj=SimpleNamespace(weight=wo),
+        o_proj=SimpleNamespace(weight=wo, bias=None),
     )
     if has_pre_o_proj:
         attn.forward_pre_o_proj = lambda *a, **k: None
@@ -170,7 +174,7 @@ def _fake_dsa_layer(
     )
     mlp = SimpleNamespace(
         shared_experts=SimpleNamespace(
-            act_fn=act_fn, down_proj=SimpleNamespace(weight=w_sd)
+            act_fn=act_fn, down_proj=SimpleNamespace(weight=w_sd, bias=None)
         )
     )
     return SimpleNamespace(
@@ -285,3 +289,39 @@ def test_dsa_post_factory_builds_launcher_on_cpu() -> None:
     for go_bad in (Gemm(16, 128, 1, 8, 3), Gemm(16, 192, 1, 8, 4)):
         with pytest.raises(AssertionError):
             dp.plan(16, go_bad, gf, gs, wide.NF, nvb_m=1)
+
+
+def test_dsa_post_takes_a_quark_fp8_o_proj(monkeypatch) -> None:
+    """Kimi-K3's Quark FP8 o_proj: dsa_post builds an FP8 o_proj variant (with the wide aux16
+    sort past SORT_MAX_ROWS rows), and _dsa_fusable accepts the layer."""
+    from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
+
+    _, _, go, gf, gs = _gemms(288, 6)
+    launch_fp8, _ = dp.dsa_post(
+        288,
+        go,
+        gf,
+        gs,
+        wide.NF,
+        nvb_m=3,
+        launches=23,
+        sort="aux16",
+        o_fmt=wfmt.FP8_SHUFFLED,
+    )
+    assert callable(launch_fp8)
+    with pytest.raises(AssertionError):
+        dp.dsa_post(288, go, gf, gs, wide.NF, nvb_m=3, launches=23, sort="sgl")
+
+    layer = _fake_dsa_layer()
+    scheme = QuarkW8A8Fp8(
+        {"qscheme": "per_channel"}, {"qscheme": "per_channel", "is_dynamic": True}
+    )
+    layer.self_attn.o_proj = SimpleNamespace(
+        weight=torch.zeros((wide.H, wide.KO), dtype=torch.float8_e4m3fn).t(),
+        weight_scale=torch.ones(wide.H, dtype=torch.float32),
+        scheme=scheme,
+        bias=None,
+    )
+    monkeypatch.setattr(wide, "_tail_fusable", lambda _l: True)
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
+    assert wide._dsa_fusable(layer) is True

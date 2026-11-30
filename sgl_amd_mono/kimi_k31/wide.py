@@ -135,6 +135,8 @@ SGLANG_READS = {
     # the layer's place in the state pool
     "srt/layers/attention/hybrid_linear_attn_backend.py": ("state_layer",),
     "srt/mem_cache/kv/router.py": ("view_layer_id",),
+    # the non-ReplaySSM state (per-token snapshots) and the host-only request ring
+    "srt/mem_cache/memory_pool.py": ("intermediate_ssm", "replayssm_request_ring"),
 }
 
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
@@ -312,10 +314,14 @@ def _launch_sort(b):
     if not (
         os.environ.get("SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT", "1") == "1"
         and os.environ.get("SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK", "1") == "1"
-        and b <= mf.SORT_MAX_ROWS
     ):
         return None
-    return presort.sort_kind()
+    kind = presort.sort_kind()
+    # the routed experts read the sort only when a step fills its bucket (rows == b); every
+    # bucket is a width its L serves (unit tested), so a full step reaches each one
+    if kind is None or b > mf.sort_max_rows(kind):
+        return None
+    return kind
 
 
 def _sort_views(buf, m, kind="sgl"):
@@ -454,6 +460,8 @@ class _Layer:
     layout already fits; the front rows and the folded up projection are copies)."""
 
     def __init__(self, backbone, i, rank, tails):
+        from sgl_amd_mono.kimi_k3 import spec as k3_spec
+        from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
         from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
 
         bf = torch.bfloat16
@@ -464,14 +472,18 @@ class _Layer:
         self.write = bool(layer.is_block_write_layer)
         self.nvb = layer.prev_valid_blocks
         r = rank
+        # bf16 or Quark FP8 (merged or split) in_proj, and a bf16 or Quark FP8 o_proj
+        self.ip_fmt, w_ip, w_ip_scale, w_ip_fab, w_fb = k1_mod._in_proj_operands(attn)
+        self.ip_split = w_ip_fab is not None
+        self.o_fmt, wo, w_o_scale = k3_spec._o_proj_operands(attn.o_proj)
         self.w = dict(
-            w_ip=attn._qkvgbfa_layer.weight,
+            w_ip=w_ip,
             cw_a=(
                 layer.self_attention_res_norm.weight.float()
                 * layer.self_attention_res_proj.weight.view(H).float()
             ).contiguous(),
             w_in=layer.input_layernorm.weight,
-            wo=attn.o_proj.weight,
+            wo=wo,
             cw_m=(
                 layer.mlp_res_norm.weight.float()
                 * layer.mlp_res_proj.weight.view(H).float()
@@ -496,11 +508,14 @@ class _Layer:
                     prev.routed_expert_up_proj.weight, prev.routed_expert_norm.weight, r
                 )
         self.kda_w = dict(
-            w_fb=attn.f_b_proj.weight,
+            w_fb=w_fb,
             conv_w=attn.qkv_conv1d.weight.squeeze(1),
             a_log=attn.A_log.detach().reshape(-1).contiguous(),
             dt_bias=attn.dt_bias,
             on_w=attn.o_norm.weight.data.to(bf).contiguous(),
+            w_ip_scale=w_ip_scale,
+            w_ip_fab=w_ip_fab,
+            w_o_scale=w_o_scale,
         )
         self.eps = layer.input_layernorm.variance_epsilon
         self.onorm_eps = float(attn.o_norm.eps)
@@ -580,7 +595,13 @@ def _dsa_fusable(layer) -> bool:
         or getattr(layer, "mlp_res_proj", None) is None
     ):
         return False
-    wo = getattr(getattr(attn, "o_proj", None), "weight", None)
+    from sgl_amd_mono.kimi_k3.spec import _o_proj_operands
+
+    try:
+        # a contiguous bf16 or Quark FP8 [H, KO] o_proj without a bias
+        _o_proj_operands(attn.o_proj)
+    except (AttributeError, ValueError):
+        return False
     ln = getattr(layer, "post_attention_layernorm", None)
     w_ln = getattr(ln, "weight", None)
     res_norm = layer.mlp_res_norm
@@ -591,12 +612,7 @@ def _dsa_fusable(layer) -> bool:
     act_fn = getattr(shared, "act_fn", None)
     w_sd = getattr(getattr(shared, "down_proj", None), "weight", None)
     return (
-        wo is not None
-        and getattr(attn.o_proj, "bias", None) is None
-        and wo.dtype == torch.bfloat16
-        and tuple(wo.shape) == (H, KO)
-        and wo.is_contiguous()
-        and w_ln is not None
+        w_ln is not None
         and w_ln.dtype == torch.bfloat16
         and tuple(w_ln.shape) == (H,)
         and w_ln.is_contiguous()
@@ -1140,11 +1156,14 @@ class _DSALayer:
     """A fusable DSA layer's weights as ``dsa_post`` (and optionally ``mla_pre_wide``) reads them."""
 
     def __init__(self, backbone, i, rank):
+        from sgl_amd_mono.kimi_k3.spec import _o_proj_operands
+
         layer = backbone.layers[i]
         attn, moe = layer.self_attn, layer.mlp
         self.i, self.layer, self.moe = i, layer, moe
         self.nvb = layer.prev_valid_blocks
         self.eps = layer.post_attention_layernorm.variance_epsilon
+        self.o_fmt, wo, wo_s = _o_proj_operands(attn.o_proj)  # bf16 or Quark FP8
         self.mla_pre = _mla_pre_fusable(layer)
         self.mla_pre_qb = None
         self.q_eps = (
@@ -1154,7 +1173,8 @@ class _DSALayer:
             float(attn.kv_a_layernorm.variance_epsilon) if self.mla_pre else 1e-6
         )
         self.w = dict(
-            wo=attn.o_proj.weight,
+            wo=wo,
+            wo_s=wo_s,
             cw_m=(
                 layer.mlp_res_norm.weight.float()
                 * layer.mlp_res_proj.weight.view(H).float()
@@ -1180,9 +1200,16 @@ def _gather_rank_sets(group, items: set, *, intersect: bool = False) -> list:
 class Wide:
     def __init__(self, model, rank, group, device, *, L=8, max_rows=None):
         from sgl_amd_mono.common import guard
+        from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
 
         assert L in SUPPORTED_L, L
         self.L = L
+        # the KDA state dtype (fp32 or bf16) and whether it is the ReplaySSM ring or
+        # per-token snapshots: fixed for the server's life
+        self.state_bf16, state_reasons = k1_mod._state_config()
+        if state_reasons:  # before any buffer or warmup, whatever the spec predicted
+            raise ValueError("; ".join(state_reasons))
+        self.ring = k1_mod._ring_mode()
         lm = getattr(model, "language_model", model)
         self.bb = bb = lm.model
         self.rank, self.group, self.device = rank, group, device
@@ -1253,6 +1280,8 @@ class Wide:
         own, seen = {}, set()
         for ly in (*self.layers.values(), *self.dsa_layers.values()):
             for k, t in (*ly.w.items(), *getattr(ly, "kda_w", {}).items()):
+                if t is None:  # a bf16 weight's absent FP8 scale or tail
+                    continue
                 st = t.untyped_storage()
                 if st.data_ptr() in ly.shared or st.data_ptr() in seen:
                     continue
@@ -1413,6 +1442,8 @@ class Wide:
             scratch_dsa=scr_dsa,
             scratch_dsa_pb=scr_dsa_pb,
             st_idx=torch.full((b // L, L), -1, dtype=torch.int32, device=dev),
+            init_slot=torch.full((b // L,), -1, dtype=torch.int32, device=dev),
+            ramp=torch.arange(L, dtype=torch.int32, device=dev).view(1, L),
             num_acc=torch.ones(b // L, dtype=torch.int32, device=dev),
             win_row=torch.full((b // L,), -1, dtype=torch.int32, device=dev),
         )
@@ -1531,9 +1562,16 @@ class Wide:
             front_rows=pk.front_rows,
             up_norm=pk.up_norm,
             sort=_launch_sort(b),
+            ip_fmt=pk.ip_fmt,
+            ip_split=pk.ip_split,
+            o_fmt=pk.o_fmt,
+            state_bf16=self.state_bf16,
+            ring=self.ring,
         )[0]
 
     def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot):
+        from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
         w = pk.w
         col0 = 2 * self.cols.start
         rows = core.shape[0]
@@ -1562,6 +1600,7 @@ class Wide:
         return (
             core_ptr,
             w["wo"].data_ptr(),
+            w["wo_s"].data_ptr() if pk.o_fmt != wfmt.BF16 else 0,
             pre.data_ptr() + col0,
             bufs["pout"][cur].data_ptr() + col0,
             bufs["bank"].data_ptr(),
@@ -1596,6 +1635,7 @@ class Wide:
             half_bytes=self.half_dsa[b],
             front_rows=pk.front_rows,
             sort=_launch_sort(b),
+            o_fmt=pk.o_fmt,
         )
 
     def _build_dsa_launch(self, pk, b, cfg):
@@ -1665,6 +1705,7 @@ class Wide:
 
         t0 = time.time()
         dev, bf, f32 = self.device, torch.bfloat16, torch.float32
+        sdt = bf if self.state_bf16 else f32
         dummy = dict(
             conv_state=torch.zeros(
                 1, k1.CONV_W - 1, 3 * k1.PROJ, dtype=bf, device=dev
@@ -1672,32 +1713,58 @@ class Wide:
             conv_win=torch.zeros(
                 1, L, k1.CONV_W - 1, 3 * k1.PROJ, dtype=bf, device=dev
             ),
-            rstate=torch.zeros(1, k1.NH, k1.HD, k1.HD, dtype=f32, device=dev),
+            rstate=torch.zeros(
+                1 if self.ring else L, k1.NH, k1.HD, k1.HD, dtype=sdt, device=dev
+            ),
             ring=(
-                torch.zeros(1, k1.NH, 16, k1.HD, dtype=bf, device=dev),
-                torch.zeros(1, k1.NH, 16, k1.HD, dtype=bf, device=dev),
-                torch.zeros(1, k1.NH, 16, k1.HD, dtype=f32, device=dev),
-                torch.zeros(1, k1.NH, 16, dtype=f32, device=dev),
+                (
+                    torch.zeros(1, k1.NH, 16, k1.HD, dtype=bf, device=dev),
+                    torch.zeros(1, k1.NH, 16, k1.HD, dtype=bf, device=dev),
+                    torch.zeros(1, k1.NH, 16, k1.HD, dtype=f32, device=dev),
+                    torch.zeros(1, k1.NH, 16, dtype=f32, device=dev),
+                )
+                if self.ring
+                else None
+            ),
+            rstate0=(
+                None
+                if self.ring
+                else torch.zeros(1, k1.NH, k1.HD, k1.HD, dtype=sdt, device=dev)
             ),
         )
         n = 0
         for b in buckets or self.buckets:
             bufs = self._ensure(b=b, L=L)
             st_idx = torch.full((b // L, L), -1, dtype=torch.int32, device=dev)
+            init_slot = torch.full((b // L,), -1, dtype=torch.int32, device=dev)
             num_acc = torch.ones(b // L, dtype=torch.int32, device=dev)
             win_row = torch.full((b // L,), -1, dtype=torch.int32, device=dev)
-            seen = set()
+            # one launch per distinct build; the weight formats are per layer, so the
+            # ranks agree on the warmed set before any collective launch
+            seen, need = set(), set()
             for pk in self.layers.values():
                 v = self._variant(pk, captures=set(), capture_stream="attn_res")
-                key = tuple(sorted(v.items()))
-                if key in seen:
-                    continue
-                seen.add(key)
+                key = (
+                    tuple(sorted(v.items())),
+                    pk.ip_fmt,
+                    pk.ip_split,
+                    pk.o_fmt,
+                    pk.front_rows,
+                    pk.up_norm,
+                )
+                if key not in seen:
+                    seen.add(key)
+                    need.add(pk.i)
+            warm_kda = _gather_rank_sets(self.group, need)
+            for idx in warm_kda:
+                pk = self.layers[idx]
+                v = self._variant(pk, captures=set(), capture_stream="attn_res")
                 tab = pa.kda_table(
                     dev,
                     **pk.kda_w,
                     **dummy,
                     st_idx=st_idx,
+                    init_slot=None if self.ring else init_slot,
                     num_acc=num_acc,
                     win_row=win_row,
                     core_out=bufs["core"],
@@ -1711,7 +1778,7 @@ class Wide:
                 n += 1
             seen_dsa, need_dsa = set(), set()
             for pk in self.dsa_layers.values():
-                bkey = (pk.nvb, pk.front_rows, pk.eps)
+                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt)
                 if bkey not in seen_dsa:
                     seen_dsa.add(bkey)
                     need_dsa.add(pk.i)
@@ -1797,9 +1864,18 @@ class Wide:
         backend = get_attn_backend().linear_attn_backend
         pool, meta = backend.req_to_token_pool, backend.forward_metadata
         cache = pool.mamba_pool.mamba_cache
-        assert getattr(cache, "replayssm_rawv", None) is not None, (
-            "the wide launch runs on the ReplaySSM ring"
-        )
+        if self.ring:
+            assert getattr(cache, "replayssm_rawv", None) is not None, (
+                "ReplaySSM is enabled, but replayssm_rawv is missing on the Mamba cache"
+            )
+            assert not pool.mamba_pool.replayssm_request_ring, (
+                "the wide launch requires slot-scoped ReplaySSM rings "
+                "(disable SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT or ReplaySSM)"
+            )
+        else:
+            assert cache.intermediate_ssm is not None, (
+                "non-ReplaySSM wide launch requires cache.intermediate_ssm"
+            )
         if not self.kda_ready:
             self.kda_ready = True
             for pk in self.layers.values():
@@ -1813,15 +1889,26 @@ class Wide:
             slots >= 0,
             pool.size,
         )[:R]
+        vrows_i32 = vrows.to(torch.int32)
+        slots_i32 = slots.to(torch.int32)
         bufs["st_idx"].fill_(-1)
-        bufs["st_idx"][:R] = slots.to(torch.int32).view(R, 1)
+        if self.ring:
+            bufs["st_idx"][:R] = slots_i32.view(R, 1)
+        else:
+            # per-token snapshots: the initial state by slot, then a row per verify token
+            bufs["init_slot"].fill_(-1)
+            bufs["init_slot"][:R] = slots_i32
+            valid = vrows_i32.view(R, 1) >= 0
+            bufs["st_idx"][:R] = torch.where(
+                valid, vrows_i32.view(R, 1) * L + bufs["ramp"], -1
+            )
         bufs["win_row"].fill_(-1)
-        bufs["win_row"][:R] = vrows.to(torch.int32)
+        bufs["win_row"][:R] = vrows_i32
         return dict(cache=cache)
 
     def _kda_table(self, pk, ks, b, bufs):
-        """The launch reads the conv state from SGLang's cache by slot (``st_idx``)
-        and writes the verify windows at ``win_row`` (K1's ``finish`` for R requests)."""
+        """The launch reads the conv state from SGLang's cache by slot (``st_idx`` or
+        ``init_slot``) and writes the verify windows at ``win_row`` (K1's ``finish``)."""
         from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
 
         tab = self.tabs.get((b, pk.i))
@@ -1836,17 +1923,34 @@ class Wide:
                 tuple(conv.shape),
                 tuple(win.shape),
             )
-            ring = (
-                c.replayssm_rawk[i],
-                c.replayssm_rawv[i],
-                c.replayssm_g[i],
-                c.replayssm_beta[i],
-            )
+            want_dt = torch.bfloat16 if self.state_bf16 else torch.float32
+            assert c.temporal[i].dtype == want_dt, (c.temporal[i].dtype, want_dt)
+            if self.ring:
+                ring = (
+                    c.replayssm_rawk[i],
+                    c.replayssm_rawv[i],
+                    c.replayssm_g[i],
+                    c.replayssm_beta[i],
+                )
+                rstate, rstate0, init_slot = c.temporal[i], None, None
+            else:
+                ring = None
+                inter = c.intermediate_ssm[i]
+                assert inter.dtype == want_dt and inter.shape[1] == self.L, (
+                    inter.dtype,
+                    want_dt,
+                    tuple(inter.shape),
+                    self.L,
+                )
+                rstate = inter.view(-1, *inter.shape[2:])
+                rstate0, init_slot = c.temporal[i], bufs["init_slot"]
             tab = self.tabs[(b, pk.i)] = pa.kda_table(
                 self.device,
                 **pk.kda_w,
                 conv_state=conv.mT,
-                rstate=c.temporal[i],
+                rstate=rstate,
+                rstate0=rstate0,
+                init_slot=init_slot,
                 st_idx=bufs["st_idx"],
                 num_acc=bufs["num_acc"],
                 core_out=bufs["core"],

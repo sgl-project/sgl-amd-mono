@@ -275,7 +275,7 @@ def test_the_fp8_kda_in_proj_layout_is_the_one_sglang_chose(monkeypatch, shuffle
         ),
         _bfa_f_b_w=torch.zeros(kda.PROJ, kda.HD, dtype=torch.bfloat16),
     )
-    fmt, w_in, scale, w_fb = k1._in_proj_operands(attn)
+    fmt, w_in, scale, w_in_fab, w_fb = k1._in_proj_operands(attn)
     assert fmt == (kda.W_FP8_SHUFFLED if shuffled else kda.W_FP8)
     assert tuple(w_in.shape) == (rows, kda.HIDDEN) and w_in.is_contiguous()
     assert tuple(scale.shape) == (rows,)
@@ -419,6 +419,104 @@ def test_k1_declines_a_request_scoped_replayssm_ring(monkeypatch):
 
     assert run(request_ring=True) == (None, None)
     assert run(request_ring=False) != (None, None)
+
+
+@pytest.mark.parametrize("b_dtype", ["fp8", "bf16"])
+def test_split_quark_fp8_in_proj_and_caching(monkeypatch, b_dtype):
+    import sglang.srt.layers.quantization.fp8_utils as fp8_utils
+    import torch
+    from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
+
+    from sgl_amd_mono.kimi_k3.gfx950 import k1
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    raw = torch.randint(0, 256, (32, 128), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    sh = wfmt.preshuffle_fp8(raw)
+    assert torch.equal(wfmt.unshuffle_fp8(sh).view(torch.uint8), raw.view(torch.uint8))
+
+    monkeypatch.setattr(fp8_utils, "use_aiter_bpreshuffle_gemm", lambda n: n >= 128)
+    scheme = QuarkW8A8Fp8(
+        {"qscheme": "per_channel"},
+        {"qscheme": "per_channel", "is_dynamic": True},
+    )
+
+    torch.manual_seed(7)
+
+    def make_fp8(rows, cols):
+        raw_q = (torch.randn(rows, cols) * 0.5).clamp(-448, 448).to(torch.float8_e4m3fn)
+        sc = (torch.rand(rows, 1) * 0.05 + 0.01).to(torch.float32)
+        return SimpleNamespace(
+            weight=raw_q.t(),
+            weight_scale=sc,
+            scheme=scheme,
+            _raw=raw_q,
+        )
+
+    b_proj = (
+        make_fp8(kda.NH, kda.HIDDEN)
+        if b_dtype == "fp8"
+        else SimpleNamespace(
+            weight=torch.randn(kda.NH, kda.HIDDEN, dtype=torch.bfloat16).t(),
+            weight_scale=None,
+            scheme=scheme,
+        )
+    )
+    attn = SimpleNamespace(
+        use_full_rank_gate=True,
+        _qkvgbfa_in_qkvg_proj=False,
+        _qkvgbfa_layer=None,
+        _bfa_f_b_w=None,
+        fused_qkvg_proj=make_fp8(kda.FA_0, kda.HIDDEN),
+        f_a_proj=make_fp8(kda.HD, kda.HIDDEN),
+        b_proj=b_proj,
+        f_b_proj=make_fp8(kda.PROJ, kda.HD),
+    )
+    k1._validate_in_proj_operands(attn)
+    assert not hasattr(attn, "_sgl_amd_mono_k1_ops")
+    # a bias on any FP8 projection the packing reads is refused (the launch adds none)
+    for name in ("fused_qkvg_proj", "f_a_proj"):
+        lin = getattr(attn, name)
+        biased = SimpleNamespace(
+            **{
+                **vars(attn),
+                name: SimpleNamespace(**{**vars(lin), "bias": torch.zeros(1)}),
+            }
+        )
+        with pytest.raises(ValueError, match="has a bias"):
+            k1._validate_in_proj_operands(biased)
+    ops1 = k1._in_proj_operands(attn)
+    ops2 = k1._in_proj_operands(attn)
+    assert ops1 is ops2
+    fmt, w_in, scale, w_in_fab, w_fb = ops1
+    assert fmt == kda.W_FP8_SHUFFLED
+    assert tuple(w_in.shape) == (kda.FA_0, kda.HIDDEN)
+    assert tuple(w_in_fab.shape) == (kda.NPROJ - kda.FA_0, kda.HIDDEN)
+    assert tuple(scale.shape) == (kda.NPROJ,)
+    assert w_fb.dtype == torch.bfloat16 and tuple(w_fb.shape) == (kda.PROJ, kda.HD)
+    unshuf_fab = wfmt.unshuffle_fp8(w_in_fab).float() * scale[kda.FA_0 :, None]
+    ref_fa = wfmt.unshuffle_fp8(attn.f_a_proj._raw).float() * attn.f_a_proj.weight_scale
+    assert torch.allclose(unshuf_fab[: kda.HD], ref_fa, atol=1e-4, rtol=1e-3)
+    assert torch.count_nonzero(scale[kda.FA_0 + kda.HD + kda.NH :]) == 0
+    assert torch.count_nonzero(unshuf_fab[kda.HD + kda.NH :]) == 0
+    # b_proj's rows of the tail: Quark FP8 as stored, or bf16 re-quantized a row at a time
+    got_b = unshuf_fab[kda.HD : kda.HD + kda.NH]
+    s_b = scale[kda.FA_0 + kda.HD : kda.FA_0 + kda.HD + kda.NH]
+    if b_dtype == "fp8":
+        ref_b = attn.b_proj._raw.float() * attn.b_proj.weight_scale
+        assert torch.equal(s_b, attn.b_proj.weight_scale.view(-1))
+        assert torch.allclose(got_b, ref_b, atol=0, rtol=1e-6)
+    else:
+        ref_b = attn.b_proj.weight.t().float()
+        amax = ref_b.abs().amax(dim=1)
+        assert torch.allclose(s_b, amax / 448.0, rtol=1e-6)
+        # E4M3 keeps 3 mantissa bits: within 1/16 of a value, or a subnormal step
+        bound = ref_b.abs() / 16 + (amax / 448.0 * 2.0**-9)[:, None]
+        assert bool(((got_b - ref_b).abs() <= bound).all())
+    # f_b: the Quark FP8 weight dequantized once to bf16
+    ref_fb = wfmt.unshuffle_fp8(attn.f_b_proj._raw).float() * attn.f_b_proj.weight_scale
+    assert torch.equal(w_fb, ref_fb.to(torch.bfloat16))
+
 
 
 def test_mla_build_accepts_quark_fp8_without_indexer(monkeypatch, caplog):

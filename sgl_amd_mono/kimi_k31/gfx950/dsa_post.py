@@ -26,6 +26,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
 )
 from sgl_amd_mono.common.sync import sreg
+from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
@@ -126,6 +127,7 @@ def dsa_post(
     timeline=False,
     front_rows=None,
     sort=False,
+    o_fmt=wfmt.BF16,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
@@ -150,6 +152,7 @@ def dsa_post(
         timeline,
         front_rows,
         sort,
+        o_fmt,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -158,7 +161,7 @@ def dsa_post(
     assert (KO // go.ks) % BK == 0
     assert 0 <= nvb_m <= nbk, (nvb_m, nbk)
     assert front_rows is None or len(front_rows) == 3, front_rows
-    assert not sort or m <= mf.SORT_MAX_ROWS, m
+    assert not sort or m <= mf.sort_max_rows(sort), (sort, m)
     pl, po = plan(m, go, gf, gs, nf, nvb_m, timeline, nbk=nbk)
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -182,7 +185,12 @@ def dsa_post(
     w_lc = (cnt_end + 1) * CNT_STRIDE
     lay_s = mf.sort_layout(m, sort) if sort else None
     sort_q = sort == "sgl"
-    sort_cta = BLOCKS - m - 1
+    tns, tms = (H + gs.bn - 1) // gs.bn, (m + gs.bm - 1) // gs.bm
+    n_s = tms * tns
+    sort_post_situ = bool(
+        sort == "aux16" and (m > mf.SORT_MAX_ROWS or BLOCKS - m - 1 < max(m, n_s))
+    )
+    sort_cta = (BLOCKS - 1) if sort_post_situ else (BLOCKS - m - 1)
     help0 = sort_cta - mf.SORT_HELPERS
     wrow_f = None
     if front_rows is not None:
@@ -197,9 +205,9 @@ def dsa_post(
                 ),
             )
 
-    tns, tms = (H + gs.bn - 1) // gs.bn, (m + gs.bm - 1) // gs.bm
-    n_s = tms * tns
-    assert not sort or BLOCKS - m - 1 - mf.SORT_HELPERS >= max(m, n_s), (m, n_s)
+    assert (
+        not sort or sort_post_situ or BLOCKS - m - 1 - mf.SORT_HELPERS >= max(m, n_s)
+    ), (m, n_s)
     gems = (go, gf, gs)
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
@@ -241,12 +249,14 @@ def dsa_post(
         + ("_tl" if timeline else "")
         + ("_fr" + "x".join(map(str, front_rows)) if front_rows else "")
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
+        + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + "_pH"
     )
 
     def dsa_post_body(
         core: Int64,
         wo: Int64,
+        wo_s: Int64,
         prefix: Int64,
         prefix_out: Int64,
         bank: Int64,
@@ -305,7 +315,11 @@ def dsa_post(
                 tile = task // go.ks
                 m0 = (tile // tno) * go.bm
                 n0 = (tile % tno) * go.bn
-                a4 = ka("core", "wo", "acc_o", "cnt")
+                a4 = (
+                    ka("core", "wo", "wo_s", "acc_o", "cnt")
+                    if const_expr(o_fmt != wfmt.BF16)
+                    else ka("core", "wo", "acc_o", "cnt")
+                )
                 mma_tile(
                     tid,
                     a4.core,
@@ -329,6 +343,8 @@ def dsa_post(
                     None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True),
                     cl,
                     CM_DEV,
+                    wfmt=o_fmt,
+                    w_scale=a4.wo_s if const_expr(o_fmt != wfmt.BF16) else None,
                 )
                 _arrive_all(
                     tid,
@@ -518,7 +534,7 @@ def dsa_post(
                         a7.topk_w,
                         a7.logits_out,
                     )
-            if const_expr(sort):
+            if const_expr(sort and not sort_post_situ):
                 sl = st.srt.peek()
                 if bid == sort_cta:
                     a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")
@@ -566,6 +582,27 @@ def dsa_post(
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
                 )
+            if const_expr(sort_post_situ):
+                sl = st.srt.peek()
+                if bid == sort_cta:
+                    a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")
+                    mf.sort_rows(
+                        cf,
+                        tid,
+                        m,
+                        a7s.cnt,
+                        w_rt,
+                        w_lc,
+                        a7s.topk_ids,
+                        a7s.topk_w,
+                        a7s.sort_buf,
+                        lay_s,
+                        sr(a7s, "srtmk"),
+                        sl.masks.ptr,
+                        sl.bb.ptr,
+                        sl.sa.ptr,
+                        sl.sb.ptr,
+                    )
             stamp(timeline, tls, tid, 6)
             for task in range(bid, n_s, BLOCKS):
                 a9 = ka("w_sd", "sh_out", "scratch")
@@ -620,6 +657,7 @@ def dsa_post(
     def launch(
         core: Int64,
         wo: Int64,
+        wo_s: Int64,
         prefix: Int64,
         prefix_out: Int64,
         bank: Int64,
@@ -649,6 +687,7 @@ def dsa_post(
         post_kernel(
             core,
             wo,
+            wo_s,
             prefix,
             prefix_out,
             bank,

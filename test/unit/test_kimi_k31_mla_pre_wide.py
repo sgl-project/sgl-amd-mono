@@ -1429,9 +1429,11 @@ def test_mla_warmup_preserves_tp_epoch_and_clears_scratch(monkeypatch) -> None:
         eps=1e-6,
         q_eps=1e-6,
         kv_eps=1e-6,
+        o_fmt=None,  # the warmup only keys its DSA builds on it
     )
     w = object.__new__(wide.Wide)
     w.L = 8
+    w.state_bf16, w.ring = False, True  # an fp32 KDA state on the ReplaySSM ring
     w.device = torch.device("cpu")
     w.group = None
     w.layers = {}
