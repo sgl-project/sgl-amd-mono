@@ -21,9 +21,11 @@ from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
 TILE_STAGES = ("up", "inproj", "oproj", "rsred", "front", "sdown")
 
 # DSpark verify tokens a request and the most requests a step holds at each deployed
-# point (agentx/opt.sh and its layouts; c1 runs Kimi-K3's narrow launch). The decode
-# graphs cover every batch up to the most, so a point runs every bucket up to it.
+# point (agentx/opt.sh after its run scripts and layouts: 8 tokens at c1/c4/c8, 6 at
+# c16-c56; c1 runs Kimi-K3's narrow launch). The decode graphs cover every batch up to
+# the most, so a point runs every request count, and every bucket, up to it.
 RECIPE = {
+    "c1": (8, 1),
     "c4": (8, 2),
     "c8": (8, 8),
     "c16": (6, 8),
@@ -65,10 +67,12 @@ def _over(b: int, L: int, cfgs) -> dict:
     return {k: t for k, t in _tile_tasks(b, L, cfgs).items() if t > BLOCKS}
 
 
-@pytest.mark.parametrize("point", sorted(RECIPE))
+@pytest.mark.parametrize(
+    "point", sorted(p for p, (L, reqs) in RECIPE.items() if L * reqs > wide.NARROW)
+)
 def test_every_recipe_bucket_fits_one_round(point: str) -> None:
     L, max_reqs = RECIPE[point]
-    assert L in wide.SUPPORTED_L and max_reqs in wide.REQ_BUCKETS
+    assert L in wide.SUPPORTED_L
     over = {}
     for r in wide.REQ_BUCKETS:
         if r <= max_reqs and L * r > wide.NARROW:
@@ -76,6 +80,56 @@ def test_every_recipe_bucket_fits_one_round(point: str) -> None:
             if bad := _over(b, L, wide.cfg_rows(b, L)):
                 over[b] = bad
     assert not over, (point, over)
+
+
+def _routed(L: int) -> set:
+    """Request counts the spec routes to a launch at L draft tokens: the binding takes every
+    width of MonoSpec.widths (1 .. NARROW, then wide_widths) that is a multiple of L."""
+    widths = (*range(1, wide.NARROW + 1), *wide.wide_widths())
+    return {w // L for w in widths if w % L == 0}
+
+
+def test_every_recipe_step_is_routed_to_a_launch(monkeypatch) -> None:
+    """Every request count each point runs reaches a launch (one that does not runs SGLang's
+    whole step, or pads to the next graph), and a step past NARROW rows is one the wide
+    launch built for the point's L and cap serves, not another L's width left to SGLang."""
+    monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    missing = {
+        point: sorted(set(range(1, max_reqs + 1)) - _routed(L))
+        for point, (L, max_reqs) in RECIPE.items()
+    }
+    assert not any(missing.values()), missing
+    off = {}
+    for point, (L, max_reqs) in RECIPE.items():
+        rows = [L * r for r in range(1, max_reqs + 1) if L * r > wide.NARROW]
+        if not rows:
+            continue
+        runner = object.__new__(wide.Wide)
+        runner._size(L, max_rows=rows[-1])  # what Wide.__init__ sizes for the point
+        if bad := [b for b in rows if not runner.serves(b) or b > runner.buckets[-1]]:
+            off[point] = bad
+    assert not off, off
+
+
+def test_every_draft_length_serves_every_request_count(monkeypatch) -> None:
+    """Each L serves 2 .. REQ_BUCKETS[-1] requests: no width is dropped because another
+    draft length reads it as more requests than a bucket holds."""
+    monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    want = {
+        L: {r for r in range(2, wide.REQ_BUCKETS[-1] + 1) if L * r > wide.NARROW}
+        for L in wide.SUPPORTED_L
+    }
+    missing = {L: sorted(want[L] - _routed(L)) for L in wide.SUPPORTED_L}
+    assert not any(missing.values()), missing
+    for L in wide.SUPPORTED_L:
+        assert set(wide.widths_at(L)) == {L * r for r in want[L]}, L
+
+
+def test_kimi_k31_c48_keeps_217s_in_proj_tiles() -> None:
+    """No timing backs a different in_proj tile at 257-320 rows: Kimi-K3.1's c48 step (6 x 48
+    = 288 rows) keeps #217's 192-row tiles, one round."""
+    assert wide.cfg_rows(288, 6)[1] == "192:128:4:2:2"
+    assert not _over(288, 6, wide.cfg_rows(288, 6))
 
 
 @pytest.mark.parametrize("L", wide.SUPPORTED_L)

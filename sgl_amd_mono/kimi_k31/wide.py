@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wide-row verify steps (R requests x L rows, R >= 2, L = the server's draft tokens,
-6 or 8) on the layer launch (``gfx950/layer.py``), eager v0.
+5, 6 or 8) on the layer launch (``gfx950/layer.py``), eager v0.
 
 A step walks the layers as SGLang's backbone does, except for every run of covered
 layers (KDA attention + latent MoE: all but layer 0, which has a dense MLP, and the
@@ -141,8 +141,8 @@ SGLANG_READS = {
 
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
 # Requests a bucket holds. The launch's sort serves only a step that fills its bucket.
-REQ_BUCKETS = (*range(2, 9), *range(10, 33, 2), *range(36, 57, 4))
-SUPPORTED_L = (6, 8)
+REQ_BUCKETS = (*range(2, 9), *range(10, 33, 2), *range(36, 61, 4))
+SUPPORTED_L = (5, 6, 8)
 BUCKETS = tuple(8 * r for r in REQ_BUCKETS)
 CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a bucket of b rows takes
     # the smallest key >= b (the largest key past them all), then the *_ROW_RANGES overrides below
@@ -186,33 +186,36 @@ CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a
 # Sorted (lo, hi, cfg) row ranges overriding CFGS where its tiles need a second BLOCKS round or pad a row tile past b.
 # They keep all five tile stages in one round at every row count up to max(SUPPORTED_L) x REQ_BUCKETS[-1] (unit
 # tested): 256's up takes 448 tasks anywhere in 129 .. 256 rows and 384's up and shared down 336 in 257 .. 384, so
-# their ranges span those whole; past 384 rows all five stages would overflow without the 385 .. 448 ranges.
+# their ranges span those whole; past 384 rows all five stages would overflow without the 385 .. 480 ranges.
+# Timed up to 448 rows; 449 .. 480 (only 8 tokens at 57 .. 60 requests) keep the 385 .. 448 tiles, which stay in one
+# round there, except in_proj, whose 224-row tiles would take 300 tasks: 256-row tiles, untimed.
 FRONT_ROW_RANGES = (
     (65, 96, "96:128:2:4:8"),
     (129, 191, "96:128:2:4:4"),
     (192, 192, "64:128:2:4:4"),
     (193, 288, "96:128:2:4:4"),
-    (385, 448, "160:128:2:4:4"),
+    (385, 480, "160:128:2:4:4"),
 )
 INP_ROW_RANGES = (
     (65, 96, "96:128:2:4:4"),
     (129, 192, "192:128:4:2:4"),
     (193, 256, "128:128:2:4:2"),
     (385, 448, "224:128:2:4:2"),
+    (449, 480, "256:128:4:2:2"),
 )
-OPROJ_ROW_RANGES = ((385, 448, "128:128:2:4:1"),)
+OPROJ_ROW_RANGES = ((385, 480, "128:128:2:4:1"),)
 UP_ROW_RANGES = (
     (65, 96, "96:64:2:4:8"),
     (129, 192, "96:64:2:4:8"),
     (193, 256, "128:64:4:2:8"),
     (257, 288, "96:64:2:4:4"),
     (289, 384, "96:128:2:4:8"),
-    (385, 448, "128:128:2:4:8"),
+    (385, 480, "128:128:2:4:8"),
 )
 SDOWN_ROW_RANGES = (
     (257, 288, "96:128:2:4:1"),
     (289, 384, "192:64:4:2:1"),
-    (385, 448, "128:128:2:4:1"),
+    (385, 480, "128:128:2:4:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 
@@ -271,29 +274,24 @@ def _row_cfgs(b: int) -> tuple[str, str, str, str, str]:
     )
 
 
-def wide_widths(max_reqs: int = REQ_BUCKETS[-1]) -> tuple:
-    # only widths a warmed bucket holds: a graph capture must not meet a cold one; rows
-    # up to a bucket left out below the smallest one stay on SGLang's own path. The
-    # server's draft tokens are not known at import: every supported L's widths (the
-    # binding keeps those a multiple of the server's)
+def widths_at(L: int) -> tuple:
+    """The rows of every verify step the wide launch serves at L draft tokens: L x r for
+    every r in (lo, top] past NARROW rows, where lo is the REQ_BUCKETS entry below the
+    bucket override's first bucket (1 without one) and top its last. A graph capture
+    must not meet a cold bucket; steps past NARROW rows of up to lo requests stay on
+    SGLang's own path."""
     rs = req_buckets()
     lo = max((x for x in REQ_BUCKETS if x < rs[0]), default=1)
-    top = min(max_reqs, rs[-1])
-    widths = {
-        L * r
-        for L in SUPPORTED_L
-        for r in range(max(2, lo + 1), top + 1)
-        if L * r > NARROW
-    }
-    # the binding serves a width at every L it is a multiple of;
-    # drop any width another L reads outside (lo, top] (8-token 360 rows: 60 at L = 6)
-    return tuple(
-        sorted(
-            w
-            for w in widths
-            if all(lo < w // L <= top for L in SUPPORTED_L if w % L == 0)
-        )
-    )
+    return tuple(L * r for r in range(max(2, lo + 1), rs[-1] + 1) if L * r > NARROW)
+
+
+def wide_widths() -> tuple:
+    """Every supported L's ``widths_at``: the spec's wide widths. The server's draft tokens
+    are not known at import and ``MonoSpec.widths`` is one list for every L; the binding
+    serves a width at the server's L when it is a multiple of it, and a multiple of L that
+    ``widths_at(L)`` leaves out (6-token 330 rows: 66 requests at L = 5) runs SGLang's own
+    path (``Wide.serves``)."""
+    return tuple(sorted({w for L in SUPPORTED_L for w in widths_at(L)}))
 
 
 def _say(msg):
@@ -1254,8 +1252,7 @@ class Wide:
         caps = set(bb.dspark_layers_to_capture or ())
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
-        # each bucket holds buffers and compiles a launch
-        self.buckets = buckets(L=L, max_rows=max_rows)
+        self._size(L, max_rows)
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         # long enough for a capture variant's first compile on one rank while the
@@ -1296,12 +1293,25 @@ class Wide:
             )
         )
 
+    def _size(self, L: int, max_rows) -> None:
+        # each bucket holds buffers and compiles a launch
+        self.buckets = buckets(L=L, max_rows=max_rows)
+        # the steps this L serves; the spec's widths also hold other draft lengths' (serves)
+        self.widths = frozenset(w for w in widths_at(L) if w <= self.buckets[-1])
+
+    def serves(self, rows: int) -> bool:
+        """Whether a routed step of rows rows runs the wide launch. The spec's widths are one
+        list for every draft length, so the binding also routes a multiple of L that only
+        another L serves (6-token 330 rows at L = 5: 66 requests, past every bucket); that
+        step runs SGLang's own path, as a step past the widths does."""
+        return rows in self.widths
+
     # ------------------------------------------------------------ per bucket
     def _mla_bucket_specs(self, b: int) -> dict[int, int]:
         """Map eligible ``qb_rows -> m_mla`` launch width for wide bucket ``b``.
 
         A bucket can use the MLA launch only when the smallest served width it
-        holds (``wide_widths`` at this ``L``, past the previous bucket) does not
+        holds (``widths_at(L)``, past the previous bucket) does not
         exceed ``max_rows``. The first bucket starts at the served lower cut, not at
         0: with a bucket override or a small cap, no step reaches a launch below it.
         """
@@ -1312,7 +1322,7 @@ class Wide:
         else:
             prev_b = b - 1
         reach = min(
-            (w for w in wide_widths() if w % self.L == 0 and prev_b < w <= b),
+            (w for w in widths_at(self.L) if prev_b < w <= b),
             default=None,
         )
         specs: dict[int, int] = {}
@@ -2188,15 +2198,21 @@ class Wide:
         ping = 0
         entry_prefix = None  # SGLang's prefix the next run's first launch reads (kept alive until it is enqueued)
         bank_synced_nvb = 0
+
+        def sync_bank(res):
+            nonlocal bank_synced_nvb
+            nvb = res.num_valid_blocks
+            if nvb > bank_synced_nvb:
+                bufs["bank"][:rows, bank_synced_nvb:nvb] = res.block_residual[
+                    :rows, bank_synced_nvb:nvb, cols
+                ]
+                bank_synced_nvb = nvb
+            return nvb
+
         while i < m.end_layer:
             if i in self.dsa_layers:
                 res = m.attn_bank.require()
-                nvb = res.num_valid_blocks
-                if nvb > bank_synced_nvb:
-                    bufs["bank"][:rows, bank_synced_nvb:nvb] = res.block_residual[
-                        :rows, bank_synced_nvb:nvb, cols
-                    ]
-                    bank_synced_nvb = nvb
+                nvb = sync_bank(res)
                 pk = self.dsa_layers[i]
                 assert nvb == pk.nvb, (i, nvb, pk.nvb)
                 ping = self._dsa_step(
@@ -2260,12 +2276,7 @@ class Wide:
                 bufs["mid"][:rows] = full[:, cols]
             # copy only the bank rows bufs["bank"] does not hold yet: the launches write theirs into it
             # themselves (then gathered into SGLang's bank)
-            nvb = res.num_valid_blocks
-            if nvb > bank_synced_nvb:
-                bufs["bank"][:rows, bank_synced_nvb:nvb] = res.block_residual[
-                    :rows, bank_synced_nvb:nvb, cols
-                ]
-                bank_synced_nvb = nvb
+            sync_bank(res)
             run = []
             while i in self.layers:
                 run.append(i)

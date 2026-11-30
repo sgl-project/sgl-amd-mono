@@ -70,13 +70,16 @@ def test_the_plugin_registers_the_spec():
     assert found is k3.SPEC, why
 
 
-def test_the_spec_is_tp8_and_at_most_eight_rows():
+def test_the_spec_is_tp8_and_covers_narrow_and_wide_rows():
+    from sgl_amd_mono.kimi_k31 import wide
+
     limits = k3.SPEC.devices["gfx950"]
     assert limits.tp_sizes == (8,)
-    assert limits.widths == tuple(range(1, MAX_ROWS + 1))
-    # With DSpark the runtime serves only the widths that hold whole requests,
-    # so block size 7 (8 tokens a request) leaves batch size 1.
-    assert [w // 8 for w in limits.widths if w % 8 == 0] == [1]
+    assert limits.widths[:MAX_ROWS] == tuple(range(1, MAX_ROWS + 1))
+    if k3.WIDE:
+        assert limits.widths[MAX_ROWS:] == wide.wide_widths()
+    else:
+        assert limits.widths == tuple(range(1, MAX_ROWS + 1))
 
 
 def test_the_shapes_are_checked_on_the_text_config():
@@ -276,6 +279,7 @@ def test_the_fp8_kda_in_proj_layout_is_the_one_sglang_chose(monkeypatch, shuffle
         _bfa_f_b_w=torch.zeros(kda.PROJ, kda.HD, dtype=torch.bfloat16),
     )
     fmt, w_in, scale, w_in_fab, w_fb = k1._in_proj_operands(attn)
+    assert w_in_fab is None
     assert fmt == (kda.W_FP8_SHUFFLED if shuffled else kda.W_FP8)
     assert tuple(w_in.shape) == (rows, kda.HIDDEN) and w_in.is_contiguous()
     assert tuple(scale.shape) == (rows,)
@@ -517,6 +521,209 @@ def test_split_quark_fp8_in_proj_and_caching(monkeypatch, b_dtype):
     ref_fb = wfmt.unshuffle_fp8(attn.f_b_proj._raw).float() * attn.f_b_proj.weight_scale
     assert torch.equal(w_fb, ref_fb.to(torch.bfloat16))
 
+
+_NO_OFFLOAD = dict(
+    enable_lmcache=False,
+    enable_flexkv=False,
+    disaggregation_decode_enable_offload_kvcache=False,
+)
+
+
+def test_decode_context_parallel_is_served_on_the_a2a_exchange_only(monkeypatch):
+    """DCP8 was validated on the a2a exchange; another backend at DCP8 is refused, one
+    reason, while DCP1 (where SGLang resolves the backend to ag_rs) is unaffected.
+    Kimi-K3.1's hook takes Kimi-K3's checks, so it refuses it too."""
+    from sgl_amd_mono.kimi_k31 import spec as k31
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    cfg = dict(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=16,
+        max_running_requests=16,
+        enable_linear_replayssm_spec=True,
+        **_NO_OFFLOAD,
+    )
+    base = k3._config_disable_reasons(SimpleNamespace(**cfg), K3)
+    assert not any("--dcp-comm-backend" in r for r in base), base
+    ag_rs = {**cfg, "dcp_comm_backend": "ag_rs"}
+    reasons = k3._config_disable_reasons(SimpleNamespace(**ag_rs), K3)
+    backend = [r for r in reasons if "--dcp-comm-backend" in r]
+    assert len(backend) == 1 and "--dcp-comm-backend ag_rs" in backend[0], reasons
+    assert [r for r in reasons if r not in backend] == base
+    dcp1 = SimpleNamespace(**{**ag_rs, "dcp_size": 1})
+    assert k3._config_disable_reasons(dcp1, K3) == base
+    k31_reasons = k31._config_disable_reasons(SimpleNamespace(**ag_rs), K3)
+    assert sum("--dcp-comm-backend ag_rs" in r for r in k31_reasons) == 1, k31_reasons
+
+
+def test_kv_offload_is_accepted_for_hicache_only(monkeypatch):
+    """The spec declares KV_OFFLOAD for HiCache; the other offload paths it admits are
+    refused, one reason each, through Kimi-K3's own config hook."""
+    monkeypatch.setattr(k3, "WIDE", True)
+    cfg = dict(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=16,
+        max_running_requests=16,
+        enable_linear_replayssm_spec=True,
+        **_NO_OFFLOAD,
+    )
+    assert k3.Feature.KV_OFFLOAD in k3.SPEC.features
+    base = k3._config_disable_reasons(SimpleNamespace(**cfg), K3)
+    assert not any("HiCache" in r for r in base), base
+    # with the expert padding check satisfied, the real hook accepts a HiCache server
+    monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
+    monkeypatch.delenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", raising=False)
+    hicache = SimpleNamespace(**cfg, enable_hierarchical_cache=True)
+    assert k3._config_disable_reasons(hicache, K3) == []
+    for flag in _NO_OFFLOAD:
+        reasons = k3._config_disable_reasons(SimpleNamespace(**{**cfg, flag: True}), K3)
+        extra = [r for r in reasons if r not in base]
+        assert len(extra) == 1 and "only HiCache" in extra[0], (flag, extra)
+
+
+def test_the_host_only_ring_refusal_follows_the_widths_this_draft_length_serves(
+    monkeypatch,
+):
+    """Kimi-K3 refuses a host-only ring only when a step can reach a wide width at its L:
+    with the 128,256,384 override, 12 requests of 8 tokens never do (the first is 15)."""
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: True)
+    cfg = SimpleNamespace(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=8,
+        cuda_graph_max_bs_decode=12,
+        max_running_requests=12,
+        enable_linear_replayssm_spec=True,
+        **_NO_OFFLOAD,
+    )
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    reasons = k3._config_disable_reasons(cfg, K3)
+    assert any("request-scoped ReplaySSM" in r for r in reasons), reasons
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "128,256,384")
+    reasons = k3._config_disable_reasons(cfg, K3)
+    assert not any("request-scoped ReplaySSM" in r for r in reasons), reasons
+    # an eager server routes up to its running cap: 16 requests reach 120 rows
+    eager = SimpleNamespace(**{**vars(cfg), "max_running_requests": 16})
+    reasons = k3._config_disable_reasons(eager, K3)
+    assert any("request-scoped ReplaySSM" in r for r in reasons), reasons
+
+
+def test_kimi_k31_says_the_host_only_ring_refusal_once(monkeypatch):
+    """Kimi-K3's hook refuses a host-only ring on a wide ReplaySSM server and Kimi-K3.1's
+    on any server; with both hooks firing the refusal is listed once."""
+    from sgl_amd_mono.kimi_k31 import spec as k31
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: True)
+    monkeypatch.setenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", "1")
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    cfg = SimpleNamespace(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=16,
+        max_running_requests=16,
+        enable_linear_replayssm_spec=True,
+        **_NO_OFFLOAD,
+    )
+    assert any("request-scoped" in r for r in k3._config_disable_reasons(cfg, K3))
+    reasons = k31._config_disable_reasons(cfg, K3)
+    ring = [r for r in reasons if "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT" in r]
+    assert len(ring) == 1 and "mamba slot" in ring[0], reasons
+
+
+def test_wide_config_guards_draft_tokens_and_request_scoped_ring(monkeypatch):
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    bad_decode = SimpleNamespace(
+        dcp_size=1,
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        speculative_algorithm=None,
+        speculative_num_draft_tokens=None,
+        cuda_graph_max_bs_decode=16,
+        max_running_requests=16,
+        enable_linear_replayssm_spec=False,
+        **_NO_OFFLOAD,
+    )
+    reasons = k3._config_disable_reasons(bad_decode, K3)
+    assert any("SGLANG_AMD_MONO_K3_WIDE=0" in r for r in reasons), reasons
+    # an unsupported draft length past MAX_ROWS rows is refused even with one request
+    ten = SimpleNamespace(
+        **{
+            **vars(bad_decode),
+            "speculative_algorithm": "DSPARK",
+            "speculative_num_draft_tokens": 10,
+            "cuda_graph_max_bs_decode": 1,
+            "max_running_requests": 1,
+        }
+    )
+    reasons_ten = k3._config_disable_reasons(ten, K3)
+    assert any("SGLANG_AMD_MONO_K3_WIDE=0" in r for r in reasons_ten), reasons_ten
+
+    narrow_decode = SimpleNamespace(
+        **{**vars(bad_decode), "cuda_graph_max_bs_decode": 4, "max_running_requests": 4}
+    )
+    reasons_narrow = k3._config_disable_reasons(narrow_decode, K3)
+    assert not any("SGLANG_AMD_MONO_K3_WIDE=0" in r for r in reasons_narrow), (
+        reasons_narrow
+    )
+
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: True)
+    ring_cfg = SimpleNamespace(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        attn_cp_size=1,
+        enable_prefill_cp=False,
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=16,
+        max_running_requests=16,
+        enable_linear_replayssm_spec=True,
+        **_NO_OFFLOAD,
+    )
+    reasons_ring = k3._config_disable_reasons(ring_cfg, K3)
+    assert any("request-scoped ReplaySSM" in r for r in reasons_ring), reasons_ring
+
+    narrow_ring = SimpleNamespace(
+        **{**vars(ring_cfg), "cuda_graph_max_bs_decode": 1, "max_running_requests": 1}
+    )
+    reasons_narrow_ring = k3._config_disable_reasons(narrow_ring, K3)
+    assert not any("request-scoped ReplaySSM" in r for r in reasons_narrow_ring)
+
+    # _wide_will_run reads get_exec().graph.cuda_graph_max_bs_decode cleanly.
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_spec",
+        lambda: SimpleNamespace(
+            speculative_algorithm="DSPARK", speculative_num_draft_tokens=6
+        ),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(graph=SimpleNamespace(cuda_graph_max_bs_decode=16)),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_schedule",
+        lambda: SimpleNamespace(max_running_requests=16),
+    )
+    assert k3._wide_will_run() is True
 
 
 def test_mla_build_accepts_quark_fp8_without_indexer(monkeypatch, caplog):
