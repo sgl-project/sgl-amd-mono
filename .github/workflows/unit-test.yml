@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sgl-project/sglang
-          ref: ba76f34b85a4b77d765ab96a82e3cc6eb804cb96
+          ref: a8411498154f14bd7eae6a4e0907f5a0dbe77cf3
           path: .ci/sglang
           sparse-checkout: python/sglang
           persist-credentials: false
