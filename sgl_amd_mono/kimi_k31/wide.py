@@ -31,8 +31,7 @@ import torch
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_spec", "get_parallel", '"dcp_enabled"'),
-    "srt/arg_groups/fields/parallel.py": ("dcp_replicate_q_proj",),
+    "srt/runtime_context.py": ("get_spec",),
     "srt/models/kimi_k3.py": (
         "KimiK3MoE",
         "AuxHiddenStateList",
@@ -43,8 +42,6 @@ SGLANG_READS = {
         # DSA layers stop before o_proj for dsa_post
         "forward_pre_o_proj",
         "use_output_gate",
-        "g_proj",
-        '"_mono_pre"',
         "mlp_res_norm",
         "mlp_res_proj",
         "prev_valid_blocks",
@@ -57,35 +54,7 @@ SGLANG_READS = {
         "set_attn_inputs",
         "clear_attn_inputs",
     ),
-    "srt/models/deepseek_v2.py": (
-        "prepare_qkv_latent",
-        "fused_qkv_a_proj_with_mqa",
-        "q_a_layernorm",
-        "kv_a_layernorm",
-        "q_b_proj",
-        "q_b_proj_qrep_weight",
-        "w_kc_qrep",
-        "use_deep_gemm_bmm",
-        "use_dsa",
-        "q_lora_rank",
-        "kv_lora_rank",
-        "qk_rope_head_dim",
-        "num_local_heads",
-        "dcp_size",
-        "qk_head_dim",
-        "indexer",
-    ),
-    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py": (
-        "is_dcp_q_replicate_phase",
-        "_split_q_nope_pe",
-    ),
-    "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
-        "forward_absorb_rocm_prepare",
-        '"_mono_pre"',
-        "q_replicate_active",
-    ),
-    "srt/layers/attention/dsa/dsa_indexer.py": ("wk", "weights_proj", "wq_b"),
-    "srt/layers/attention/dsa/indexer_prologue_hip.py": ('"_mono_pre"',),
+    "srt/models/deepseek_v2.py": ("prepare_qkv_latent",),
     "srt/layers/activation.py": ("SituAndMul", "beta", "linear_beta"),
     # the new dev_amd moved KimiK3MoE's ROCm paths into kimi_k3_amd
     # NextAttnRead.max_tokens: the row cap of SGLang's column tail, which
@@ -672,503 +641,8 @@ def _pre_o_proj(layer, x, positions, fb, zero_allocator):
             get_attn_tp_context().clear_attn_inputs()
 
 
-# SGLang's q-replicate predicate in forward_absorb_rocm_prepare, conjunct by conjunct: the
-# one the plugin evaluates at every step before it hands a replicated-Q front over (the
-# wide launch in _run_mla_pre, the narrow one in _mla_covered)
-_QREP_PREDICATE = (
-    "self.is_dcp_q_replicate_phase(forward_batch)",
-    "not self.use_deep_gemm_bmm",
-    "self.w_kc_qrep is not None",
-    "self.q_b_proj_qrep_weight is not None",
-)
-
-
-def _head_count(node, assigned: dict, *, qrep: bool):
-    """A ``pre["q"].view`` head-count expression with ``q_replicate_active = qrep``, as
-    ``(coefficient, power of self.num_local_heads, power of self.dcp_size)``. Reads int
-    literals, those two attributes, ``*``, a conditional on the bare ``q_replicate_active``
-    and names in ``assigned``; None for anything else."""
-    import ast
-
-    if isinstance(node, ast.Constant) and type(node.value) is int:
-        return node.value, 0, 0
-    if isinstance(node, ast.Name):
-        if node.id not in assigned:
-            return None
-        return _head_count(assigned[node.id], {}, qrep=qrep)
-    if (
-        isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-    ):
-        return {"num_local_heads": (1, 1, 0), "dcp_size": (1, 0, 1)}.get(node.attr)
-    if (
-        isinstance(node, ast.IfExp)
-        and isinstance(node.test, ast.Name)
-        and node.test.id == "q_replicate_active"
-    ):
-        return _head_count(node.body if qrep else node.orelse, assigned, qrep=qrep)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        a = _head_count(node.left, assigned, qrep=qrep)
-        b = _head_count(node.right, assigned, qrep=qrep)
-        if a is None or b is None:
-            return None
-        return a[0] * b[0], a[1] + b[1], a[2] + b[2]
-    return None
-
-
-def _mono_pre_q_view(tree):
-    """``(head expression, assignments before it)`` of SGLang's ``_mono_pre`` handoff, or
-    None unless the function's source has exactly the shape below. This is a source-shape
-    check: anything else reads as unsupported, and the layer keeps SGLang's own front.
-
-    - ``q_replicate_active`` is not a parameter; it is assigned once, before the view, to
-      ``_QREP_PREDICATE``'s conjunction (any order), whose ``forward_batch`` is a named
-      (not ``*`` / ``**``) parameter of the function, never rebound.
-    - ``pre = self.__dict__.get("_mono_pre")`` is its one assignment; every other use of
-      ``pre`` is ``pre is (not) None``, a read of ``pre["<key>"]`` or ``pre.get("<key>")``
-      of another key than "q"; ``"_mono_pre"`` appears only there.
-    - ``pre["q"]`` is read once, as ``name = pre["q"].view(-1 or pre["q_lora"].shape[0],
-      heads, self.qk_head_dim)``, a statement directly in ``if self.q_lora_rank is not
-      None and pre is not None`` (or ``if pre is not None``), itself a statement of the
-      function body.
-    - Before that ``if``: only imports, a docstring, the two assignments above and names
-      set to constants. In its branch before the view: only single-name assignments of
-      head-count expressions.
-      After the view: only name assignments (in ifs too), never using ``name``, whose
-      calls have SGLang's callee forms (``self.indexer``, ``self.should_run_indexer``,
-      ``maybe_capture_indexer_topk``, ``pre[...].unsqueeze``; a name filter on those
-      forms, the callee objects themselves are not checked).
-    - The statement right after the ``if`` chain assigns or returns
-      ``self._split_q_nope_pe(name, <a name or constant>)``, no keywords; any later use
-      of ``name`` is the first argument of a ``self._split_q_nope_pe`` call (its other
-      arguments are not checked there).
-      What the split's outputs go through afterwards is not checked.
-    - No other way to bind a name (``:=``, ``match``, lambdas, nested functions or
-      classes, comprehensions, ``global`` / ``nonlocal``, ``except ... as``, ``import
-      ... as``, an import of the names above), no rebinding of ``self``, no parameter,
-      import or assignment named ``maybe_capture_indexer_topk`` (a name-form check), no
-      call by a reflective name (``setattr``,
-      ``exec``, ``vars``, ...; aliases are not resolved), and no ``assert``, ``raise``
-      or ``try``."""
-    import ast
-
-    fn = tree.body[0] if tree.body else None
-    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return None
-    # no construct that binds or shadows a name where a Name store would not show it
-    hidden = (ast.NamedExpr, ast.Match, ast.Lambda, ast.ClassDef, ast.Global)
-    hidden += (ast.Nonlocal, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-    # nor a statement that stops the step on one path (SGLang's handoff has none)
-    hidden += (ast.Assert, ast.Raise, ast.Try)
-    # nor a call by a reflective name (setattr, exec, ...), wherever it sits
-    reflective = {"setattr", "delattr", "exec", "eval", "compile", "vars", "globals"}
-    reflective |= {"locals", "__import__", "__setattr__", "__delattr__"}
-    if any(
-        isinstance(n, hidden)
-        or (
-            isinstance(n, ast.Call)
-            and getattr(n.func, "id", getattr(n.func, "attr", None)) in reflective
-        )
-        or (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not fn)
-        or (isinstance(n, ast.ExceptHandler) and n.name is not None)
-        or (
-            isinstance(n, (ast.Import, ast.ImportFrom))
-            and any(x.asname is not None or x.name == "*" for x in n.names)
-        )
-        for n in ast.walk(fn)
-    ):
-        return None
-    imported = {
-        x.name.split(".")[0]
-        for n in ast.walk(fn)
-        if isinstance(n, (ast.Import, ast.ImportFrom))
-        for x in n.names
-    }
-    # the handoff dict is named once, where pre is read from it
-    if (
-        sum(
-            isinstance(n, ast.Constant) and n.value == "_mono_pre" for n in ast.walk(fn)
-        )
-        != 1
-        or {"self", "pre", "forward_batch", "q_replicate_active"} & imported
-    ):
-        return None
-    a = fn.args
-    named = {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)}
-    # every parameter name, the variadic ones included (for the shadowing checks)
-    params = named | {p.arg for p in (a.vararg, a.kwarg) if p is not None}
-    # the predicate reads the step's own batch: a parameter never rebound
-    if {"q_replicate_active", "pre"} & params or "forward_batch" not in named:
-        return None
-    if any(
-        isinstance(n, ast.Name)
-        and n.id in ("forward_batch", "self")
-        and not isinstance(n.ctx, ast.Load)
-        for n in ast.walk(fn)
-    ):
-        return None
-
-    def dump(e: str) -> str:
-        return ast.dump(ast.parse(e, mode="eval").body)
-
-    parent = {id(c): n for n in ast.walk(fn) for c in ast.iter_child_nodes(n)}
-    stores = {"pre": [], "q_replicate_active": []}
-    q_reads = []
-    for n in ast.walk(fn):
-        if not (isinstance(n, ast.Name) and n.id in stores):
-            continue
-        if not isinstance(n.ctx, ast.Load):
-            stores[n.id].append(n)
-            continue
-        if n.id != "pre":
-            continue
-        up = parent.get(id(n))
-        if isinstance(up, ast.Compare) and ast.dump(up) in (
-            dump("pre is not None"),
-            dump("pre is None"),
-        ):
-            continue
-        if (
-            isinstance(up, ast.Subscript)
-            and isinstance(up.ctx, ast.Load)
-            and isinstance(up.slice, ast.Constant)
-            and isinstance(up.slice.value, str)
-        ):
-            if up.slice.value == "q":
-                q_reads.append(up)
-            continue
-        call = parent.get(id(up))
-        if not (
-            isinstance(up, ast.Attribute)
-            and up.attr == "get"
-            and isinstance(call, ast.Call)
-            and call.func is up
-            and call.args
-            and isinstance(call.args[0], ast.Constant)
-            and isinstance(call.args[0].value, str)
-            and call.args[0].value != "q"
-        ):
-            return None
-    if len(q_reads) != 1 or any(len(v) != 1 for v in stores.values()):
-        return None
-    view = parent.get(id(parent.get(id(q_reads[0]))))
-    if not (
-        isinstance(view, ast.Call)
-        and isinstance(view.func, ast.Attribute)
-        and view.func.attr == "view"
-        and view.func.value is q_reads[0]
-        and len(view.args) == 3
-        and not view.keywords
-        and ast.dump(view.args[0]) in (dump("-1"), dump('pre["q_lora"].shape[0]'))
-        and ast.dump(view.args[2]) == dump("self.qk_head_dim")
-    ):
-        return None
-    top = {}
-    for s in fn.body:
-        if (
-            isinstance(s, ast.Assign)
-            and len(s.targets) == 1
-            and isinstance(s.targets[0], ast.Name)
-            and s.lineno < view.lineno
-        ):
-            top[s.targets[0].id] = s
-    pred = top.get("q_replicate_active")
-    if (
-        pred is None
-        or pred.targets[0] is not stores["q_replicate_active"][0]
-        or top.get("pre") is None
-        or top["pre"].targets[0] is not stores["pre"][0]
-        or ast.dump(top["pre"].value) != dump('self.__dict__.get("_mono_pre")')
-        or not isinstance(pred.value, ast.BoolOp)
-        or not isinstance(pred.value.op, ast.And)
-        or sorted(ast.dump(v) for v in pred.value.values)
-        != sorted(dump(e) for e in _QREP_PREDICATE)
-    ):
-        return None
-    stmt = parent.get(id(view))
-    guard = parent.get(id(stmt))
-    if not (
-        isinstance(stmt, ast.Assign)
-        and stmt.value is view
-        and len(stmt.targets) == 1
-        and isinstance(stmt.targets[0], ast.Name)
-        and isinstance(guard, ast.If)
-        and stmt in guard.body
-        and guard in fn.body
-    ):
-        return None
-    # before the guard only imports, a docstring and the assignments below: no way out early
-    for s in fn.body[: fn.body.index(guard)]:
-        doc = isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
-        # a name set to a constant (SGLang: `q_lora = None`), or pre / the predicate as
-        # matched above; nothing that could change what the head count reads
-        named = (
-            isinstance(s, ast.Assign)
-            and len(s.targets) == 1
-            and isinstance(s.targets[0], ast.Name)
-            and (isinstance(s.value, ast.Constant) or s in (pred, top["pre"]))
-        )
-        if not (doc or named or isinstance(s, (ast.Import, ast.ImportFrom))):
-            return None
-    # SGLang's guard (or the bare ``pre`` test): its branch runs in both q-replicate states
-    if ast.dump(guard.test) not in (
-        dump("self.q_lora_rank is not None and pre is not None"),
-        dump("pre is not None"),
-    ):
-        return None
-    at = guard.body.index(stmt)
-    name = stmt.targets[0].id
-    if name in imported:
-        return None
-
-    def plain(
-        s,
-    ) -> bool:  # name assignments, and ifs of them (SGLang: the indexer's top-k)
-        if isinstance(s, ast.If):
-            return all(plain(x) for x in (*s.body, *s.orelse))
-        return isinstance(s, ast.Assign) and all(
-            isinstance(t, ast.Name) for t in s.targets
-        )
-
-    exits = (ast.Return, ast.Break, ast.Continue, ast.Yield, ast.YieldFrom, ast.Await)
-
-    def sglang_call(c) -> bool:
-        # the indexer's top-k and the k_nope reshape: self.indexer(...),
-        # self.should_run_indexer(...), maybe_capture_indexer_topk(...), pre[...].unsqueeze(...)
-        f = c.func
-        if isinstance(f, ast.Name):
-            return f.id == "maybe_capture_indexer_topk"
-        return isinstance(f, ast.Attribute) and (
-            (
-                f.attr in ("indexer", "should_run_indexer")
-                and isinstance(f.value, ast.Name)
-                and f.value.id == "self"
-            )
-            or (
-                f.attr == "unsqueeze"
-                and isinstance(f.value, ast.Subscript)
-                and isinstance(f.value.value, ast.Name)
-                and f.value.value.id == "pre"
-            )
-        )
-
-    if "maybe_capture_indexer_topk" in params | imported or any(
-        isinstance(n, ast.Name)
-        and n.id == "maybe_capture_indexer_topk"
-        and not isinstance(n.ctx, ast.Load)
-        for n in ast.walk(fn)
-    ):
-        return None  # SGLang's module-level helper, not a parameter, import or local
-    rest = guard.body[at + 1 :]
-    if not all(plain(s) for s in rest) or any(
-        (isinstance(n, ast.Name) and n.id == name)
-        or isinstance(n, exits)
-        or (isinstance(n, ast.Call) and not sglang_call(n))
-        for s in rest
-        for n in ast.walk(s)
-    ):
-        return None  # the viewed q is used again, or the branch does more than SGLang's
-    # the next statement after the if chain is `... = self._split_q_nope_pe(name, ...)` or
-    # `return self._split_q_nope_pe(name, ...)`: the split runs whenever the view did
-    nxt = fn.body.index(guard) + 1
-    after = fn.body[nxt] if nxt < len(fn.body) else None
-    head = after.value if isinstance(after, (ast.Assign, ast.Return)) else None
-    if not (
-        isinstance(head, ast.Call)
-        and ast.dump(head.func) == dump("self._split_q_nope_pe")
-        and len(head.args) == 2
-        and not head.keywords
-        and isinstance(head.args[0], ast.Name)
-        and head.args[0].id == name
-        and isinstance(head.args[1], (ast.Name, ast.Constant))
-    ):
-        return None
-    split = 0
-    for n in ast.walk(fn):
-        # past the if / elif chain the viewed q only goes to SGLang's split, as is
-        if isinstance(n, ast.Name) and n.id == name and n.lineno > guard.end_lineno:
-            call = parent.get(id(n))
-            if not (
-                isinstance(n.ctx, ast.Load)
-                and isinstance(call, ast.Call)
-                and call.args
-                and call.args[0] is n
-                and ast.dump(call.func) == dump("self._split_q_nope_pe")
-            ):
-                return None
-            split += 1
-    if not split:
-        return None
-    assigned: dict = {}
-    for s in guard.body[:at]:
-        # before the view only head-count names (SGLang: `num_q_heads = ...`)
-        if not (
-            isinstance(s, ast.Assign)
-            and len(s.targets) == 1
-            and isinstance(s.targets[0], ast.Name)
-            and all(_head_count(s.value, {}, qrep=q) is not None for q in (False, True))
-        ):
-            return None
-        assigned[s.targets[0].id] = s.value
-    return view.args[1], assigned
-
-
-def _sglang_mono_pre_caps(attn) -> tuple[bool, bool]:
-    """Return ``(supports_local, supports_qrep)`` for SGLang's ``_mono_pre`` handoff in
-    ``forward_absorb_rocm_prepare``: whether it views ``pre["q"]`` with the local heads
-    without q-replicate, and whether that view takes ``num_local_heads * dcp_size`` heads
-    under it (sgl-project/sglang#53130), read from the view's head expression."""
-    cached = getattr(attn, "_k31_mono_pre_caps", None)
-    if cached is not None:
-        return cached
-    fn = getattr(attn, "forward_absorb_rocm_prepare", None)
-    local_ok, qrep_ok = False, False
-    if fn is not None:
-        try:
-            import ast
-            import inspect
-            import textwrap
-
-            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-            if any(
-                isinstance(n, ast.Constant) and n.value == "_mono_pre"
-                for n in ast.walk(tree)
-            ):
-                view = _mono_pre_q_view(tree)
-                if view is not None:
-                    head, assigned = view
-                    local_ok = _head_count(head, assigned, qrep=False) == (1, 1, 0)
-                    qrep_ok = local_ok and (
-                        _head_count(head, assigned, qrep=True) == (1, 1, 1)
-                    )
-        except (OSError, TypeError, SyntaxError):
-            local_ok, qrep_ok = False, False
-    caps = (local_ok, qrep_ok)
-    attn._k31_mono_pre_caps = caps
-    return caps
-
-
-def _sglang_mono_pre_supports_local(attn) -> bool:
-    return _sglang_mono_pre_caps(attn)[0]
-
-
-def _sglang_mono_pre_supports_qrep(attn) -> bool:
-    return _sglang_mono_pre_caps(attn)[1]
-
-
-def _mla_max_rows(qb_rows: int) -> int:
-    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
-
-    env_cap = os.environ.get("SGLANG_AMD_MONO_K31_WIDE_MLA_PRE_MAX_ROWS")
-    if env_cap is not None:
-        max_rows = int(env_cap)
-        if not 1 <= max_rows <= mp.MAX_ROWS:
-            raise ValueError(
-                f"SGLANG_AMD_MONO_K31_WIDE_MLA_PRE_MAX_ROWS must be in [1, {mp.MAX_ROWS}]"
-            )
-        return max_rows
-    return mp.MAX_ROWS_QREP if qb_rows == mp.QB_QREP else mp.MAX_ROWS_LOCAL
-
-
-def _mla_verify_qb(layer, par) -> int | None:
-    """Target-verify ``q_b`` output width (``QB_LOCAL`` or ``QB_QREP``) that
-    ``mla_pre_wide`` can execute for ``layer``, or ``None`` if it must fall back."""
-    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
-
-    attn = layer.self_attn
-    dcp_size = getattr(attn, "dcp_size", 1)
-    qrep_verify = bool(
-        getattr(par, "dcp_enabled", False)
-        and getattr(par, "dcp_replicate_q_proj", False)
-        and dcp_size > 1
-        and not getattr(attn, "use_deep_gemm_bmm", False)
-    )
-    if qrep_verify:
-        if (
-            _sglang_mono_pre_supports_qrep(attn)
-            and getattr(attn, "num_local_heads", 0)
-            * dcp_size
-            * getattr(attn, "qk_head_dim", 0)
-            == mp.QB_QREP
-        ):
-            return mp.QB_QREP
-        return None
-    if (
-        _sglang_mono_pre_supports_local(attn)
-        and getattr(attn, "num_local_heads", 0) * getattr(attn, "qk_head_dim", 0)
-        == mp.QB_LOCAL
-    ):
-        return mp.QB_LOCAL
-    return None
-
-
-def _valid_qb_weight(w, qb_rows: int) -> bool:
-    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
-
-    return (
-        isinstance(w, torch.Tensor)
-        and w.dtype == torch.bfloat16
-        and w.is_contiguous()
-        and tuple(w.shape) == (qb_rows, mp.QL)
-    )
-
-
-def _mla_pre_fusable(layer) -> bool:
-    """Whether a DSA layer's attention projection front can run in ``mla_pre_wide``."""
-    if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_MLA_PRE", "1") != "1":
-        return False
-    from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
-
-    attn = layer.self_attn
-    idx = getattr(attn, "indexer", None)
-    fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
-    if (
-        idx is None
-        or fused is None
-        or not _sglang_mono_pre_supports_local(attn)
-        or not getattr(attn, "use_dsa", False)
-        or not getattr(attn, "use_output_gate", False)
-        or getattr(attn, "q_lora_rank", None) != mp.QL
-        or getattr(attn, "kv_lora_rank", None) != mp.KV
-        or getattr(attn, "qk_rope_head_dim", None) != mp.ROPE
-        or getattr(attn, "qk_head_dim", None) != 192
-    ):
-        return False
-    mods = (
-        (fused, (mp.LATW, H)),
-        (getattr(attn, "g_proj", None), (mp.GATE, H)),
-        (getattr(idx, "wk", None), (mp.IK, H)),
-        (getattr(idx, "weights_proj", None), (mp.IW, H)),
-        (getattr(idx, "wq_b", None), (mp.IQ, mp.QL)),
-        (getattr(attn, "q_b_proj", None), (mp.QB_LOCAL, mp.QL)),
-    )
-    for mod, shp in mods:
-        w = getattr(mod, "weight", None)
-        if (
-            not isinstance(w, torch.Tensor)
-            or getattr(mod, "bias", None) is not None
-            or w.dtype != torch.bfloat16
-            or tuple(w.shape) != shp
-            or not w.is_contiguous()
-        ):
-            return False
-    for ln_name, dim in (("q_a_layernorm", mp.QL), ("kv_a_layernorm", mp.KV)):
-        ln = getattr(attn, ln_name, None)
-        nw = getattr(ln, "weight", None)
-        if (
-            not isinstance(nw, torch.Tensor)
-            or nw.dtype != torch.bfloat16
-            or tuple(nw.shape) != (dim,)
-            or not nw.is_contiguous()
-            or getattr(ln, "variance_epsilon", None) is None
-        ):
-            return False
-    return True
-
-
 class _DSALayer:
-    """A fusable DSA layer's weights as ``dsa_post`` (and optionally ``mla_pre_wide``) reads them."""
+    """A fusable DSA layer's weights as ``dsa_post`` reads them."""
 
     def __init__(self, backbone, i, rank):
         from sgl_amd_mono.kimi_k3.spec import _o_proj_operands
@@ -1179,14 +653,6 @@ class _DSALayer:
         self.nvb = layer.prev_valid_blocks
         self.eps = layer.post_attention_layernorm.variance_epsilon
         self.o_fmt, wo, wo_s = _o_proj_operands(attn.o_proj)  # bf16 or Quark FP8
-        self.mla_pre = _mla_pre_fusable(layer)
-        self.mla_pre_qb = None
-        self.q_eps = (
-            float(attn.q_a_layernorm.variance_epsilon) if self.mla_pre else 1e-6
-        )
-        self.kv_eps = (
-            float(attn.kv_a_layernorm.variance_epsilon) if self.mla_pre else 1e-6
-        )
         self.w = dict(
             wo=wo,
             wo_s=wo_s,
@@ -1260,12 +726,6 @@ class Wide:
         self.slots_dsa = {
             i: n for n, i in enumerate(dsa_idx)
         }  # a DSA launch's slot in its own peer ring
-        if any(pk.mla_pre for pk in self.dsa_layers.values()):
-            from sglang.srt.runtime_context import get_parallel
-
-            par = get_parallel()
-            for pk in self.dsa_layers.values():
-                pk.mla_pre_qb = _mla_verify_qb(pk.layer, par) if pk.mla_pre else None
         caps = set(bb.dspark_layers_to_capture or ())
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
@@ -1282,11 +742,9 @@ class Wide:
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         self.cols = slice(rank * SL, (rank + 1) * SL)
         self.kda_ready = False
-        n_mla = sum(1 for pk in self.dsa_layers.values() if pk.mla_pre_qb is not None)
         _say(
             f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {len(dsa_idx)} dsa_post layers"
             + (f" ({dsa_idx[0]} .. {dsa_idx[-1]})" if dsa_idx else "")
-            + f", {n_mla} mla_pre_wide layers"
             + f", {L} tokens a request, buckets {self.buckets}, captures {sorted(caps)}, "
             f"block-write {[i for i in idx if self.layers[i].write]}, tails into a run's first launch "
             f"{sorted(self.entry)}"
@@ -1324,36 +782,6 @@ class Wide:
         return rows in self.widths
 
     # ------------------------------------------------------------ per bucket
-    def _mla_bucket_specs(self, b: int) -> dict[int, int]:
-        """Map eligible ``qb_rows -> m_mla`` launch width for wide bucket ``b``.
-
-        A bucket can use the MLA launch only when the smallest served width it
-        holds (``widths_at(L)``, past the previous bucket) does not
-        exceed ``max_rows``. The first bucket starts at the served lower cut, not at
-        0: with a bucket override or a small cap, no step reaches a launch below it.
-        """
-        buckets = getattr(self, "buckets", ())
-        if b in buckets:
-            idx = buckets.index(b)
-            prev_b = buckets[idx - 1] if idx > 0 else 0
-        else:
-            prev_b = b - 1
-        reach = min(
-            (w for w in widths_at(self.L) if prev_b < w <= b),
-            default=None,
-        )
-        specs: dict[int, int] = {}
-        if reach is None:
-            return specs
-        for pk in self.dsa_layers.values():
-            qb = pk.mla_pre_qb
-            if qb is None:
-                continue
-            lim = _mla_max_rows(qb)
-            if reach <= lim:
-                specs[qb] = min(b, lim)
-        return specs
-
     def _cfg(self, b):
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
         from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
@@ -1487,36 +915,6 @@ class Wide:
         else:
             bufs["sort"] = torch.zeros(256, dtype=torch.uint8, device=dev)
             bufs["sortv"] = None
-        from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
-
-        mla_specs = self._mla_bucket_specs(b)
-        if mla_specs:
-            max_m = max(mla_specs.values())
-            max_qb = max(mla_specs)
-            bufs["mla_specs"] = mla_specs
-            mla_state = {}
-            for qb, m_mla in mla_specs.items():
-                scr_pb = PeerBuffer(
-                    mp.scratch_layout(m_mla, qb)["nbytes"], None, 0, 1, dev
-                )
-                scr_pb.bytes.zero_()
-                mla_state[qb] = (
-                    scr_pb,
-                    scr_pb.bytes,
-                    torch.zeros(mp.counters(qb), dtype=torch.int32, device=dev),
-                )
-            bufs["mla_state"] = mla_state
-            bufs["mla_x"] = z(max_m, H)
-            bufs["mla_out"] = dict(
-                q=z(max_m * max_qb),
-                latent=z(max_m, mp.KV + mp.ROPE),
-                k_nope=z(max_m, mp.KV),
-                q_lora=z(max_m, mp.QL),
-                gate=z(max_m, mp.GATE),
-                idx_q=z(max_m, mp.IQ),
-                idx_k=z(max_m, mp.IK),
-                idx_w=z(max_m, mp.IW),
-            )
         self.bufs[b] = bufs
         _say(f"bucket {b}: peer {need / 1e6:.1f} MB, scratch {scratch / 1e6:.1f} MB")
         return bufs
@@ -1677,47 +1075,6 @@ class Wide:
             **self._dsa_variant(pk, b),
         )[0]
 
-    def _launch_mla_pre(self, pk, m_mla, qb_rows, x_ptr, w_qb, bufs, epoch):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
-        from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
-
-        attn = pk.layer.self_attn
-        idx_m = attn.indexer
-        mout = bufs["mla_out"]
-        _, scr_mla, cnt_mla = bufs["mla_state"][qb_rows]
-        _run_compiled(
-            mp.mla_pre_wide(
-                m_mla,
-                qb_rows,
-                launches=len(self.dsa_layers),
-                q_eps=pk.q_eps,
-                kv_eps=pk.kv_eps,
-            )[0],
-            x_ptr,
-            attn.fused_qkv_a_proj_with_mqa.weight.data_ptr(),
-            attn.g_proj.weight.data_ptr(),
-            idx_m.wk.weight.data_ptr(),
-            idx_m.weights_proj.weight.data_ptr(),
-            attn.q_a_layernorm.weight.data_ptr(),
-            attn.kv_a_layernorm.weight.data_ptr(),
-            idx_m.wq_b.weight.data_ptr(),
-            w_qb.data_ptr(),
-            mout["q"].data_ptr(),
-            mout["latent"].data_ptr(),
-            mout["k_nope"].data_ptr(),
-            mout["q_lora"].data_ptr(),
-            mout["gate"].data_ptr(),
-            mout["idx_q"].data_ptr(),
-            mout["idx_k"].data_ptr(),
-            mout["idx_w"].data_ptr(),
-            cnt_mla.data_ptr(),
-            scr_mla.data_ptr(),
-            epoch.data_ptr(),
-            self.slots_dsa[pk.i],
-            torch.cuda.current_stream(),
-        )
-
     def warmup(self, buckets=None):
         """Compile every non-capture variant of every bucket by launching it once on
         the real weights and dummy activations, with no KDA state (every slot -1).
@@ -1827,55 +1184,6 @@ class Wide:
                     torch.cuda.current_stream(),
                 )
                 n += 1
-            from sgl_amd_mono.kimi_k31.gfx950 import mla_pre_wide as mp
-
-            if "mla_out" in bufs:
-                # Keep self.epoch untouched during rank-local MLA warmup so all
-                # TP ranks stay aligned for subsequent collective launches; zero
-                # this bucket's private scratch afterwards to clear warmup tags.
-                mla_specs = bufs["mla_specs"]
-                mla_state = bufs["mla_state"]
-                warm_ep = self.epoch.clone()
-                warm_ep[0] = 0
-                dummy_qrep = None
-                seen_mla = set()
-                warmed_qbs = set()
-                for pk in self.dsa_layers.values():
-                    qb_rows = pk.mla_pre_qb
-                    if qb_rows not in mla_specs:
-                        continue
-                    m_mla = mla_specs[qb_rows]
-                    mkey = (m_mla, qb_rows, pk.q_eps, pk.kv_eps)
-                    if mkey in seen_mla:
-                        continue
-                    seen_mla.add(mkey)
-                    attn = pk.layer.self_attn
-                    if qb_rows == mp.QB_QREP:
-                        cand = getattr(attn, "q_b_proj_qrep_weight", None)
-                        if _valid_qb_weight(cand, mp.QB_QREP):
-                            w_qb = cand
-                        else:
-                            if dummy_qrep is None:
-                                dummy_qrep = torch.zeros(
-                                    mp.QB_QREP, mp.QL, dtype=bf, device=dev
-                                )
-                            w_qb = dummy_qrep
-                    else:
-                        w_qb = attn.q_b_proj.weight
-                    warm_ep[0] += 1
-                    self._launch_mla_pre(
-                        pk,
-                        m_mla,
-                        qb_rows,
-                        bufs["mla_x"].data_ptr(),
-                        w_qb,
-                        bufs,
-                        warm_ep,
-                    )
-                    warmed_qbs.add(qb_rows)
-                    n += 1
-                for qb_rows in warmed_qbs:
-                    mla_state[qb_rows][1].zero_()
             torch.cuda.synchronize()
         _say(f"warmup: {n} launches compiled and run in {time.time() - t0:.0f} s")
 
@@ -2064,75 +1372,8 @@ class Wide:
             )
         return stream
 
-    def _run_mla_pre(self, pk, bufs, h, fb):
-        """Run ``mla_pre_wide`` for a fusable DSA layer; return ``(attn_pre, idx_pre)``
-        or ``None`` if this step should fall back to SGLang's standard projection front."""
-
-        qb_want = pk.mla_pre_qb
-        mla_specs = bufs.get("mla_specs")
-        mla_state = bufs.get("mla_state")
-        if (
-            qb_want is None
-            or not mla_specs
-            or not mla_state
-            or qb_want not in mla_specs
-            or qb_want not in mla_state
-            or "mla_out" not in bufs
-            or h.ndim != 2
-            or h.shape[0] == 0
-            or h.shape[1] != H
-            or h.dtype != torch.bfloat16
-            or h.device != bufs["mla_x"].device
-        ):
-            return None
-        m_mla = mla_specs[qb_want]
-        rows = h.shape[0]
-        if rows > m_mla:
-            return None
-        attn = pk.layer.self_attn
-        q_replicate_active = (
-            attn.is_dcp_q_replicate_phase(fb)
-            and not attn.use_deep_gemm_bmm
-            and attn.w_kc_qrep is not None
-            and attn.q_b_proj_qrep_weight is not None
-        )
-        qb_rows = (
-            attn.num_local_heads * attn.dcp_size * attn.qk_head_dim
-            if q_replicate_active
-            else attn.num_local_heads * attn.qk_head_dim
-        )
-        if qb_rows != qb_want:
-            return None
-        w_qb = attn.q_b_proj_qrep_weight if q_replicate_active else attn.q_b_proj.weight
-        if not _valid_qb_weight(w_qb, qb_rows):
-            return None
-        if rows == m_mla and h.stride() == (H, 1):
-            x_ptr = h.data_ptr()
-        else:
-            bufs["mla_x"][:rows].copy_(h)
-            if rows < m_mla:
-                bufs["mla_x"][rows:m_mla].zero_()
-            x_ptr = bufs["mla_x"].data_ptr()
-        mout = bufs["mla_out"]
-        self._launch_mla_pre(pk, m_mla, qb_rows, x_ptr, w_qb, bufs, self.epoch)
-        q_view = mout["q"][: m_mla * qb_rows].view(m_mla, qb_rows)[:rows]
-        attn_pre = {
-            "q": q_view,
-            "latent": mout["latent"][:rows],
-            "k_nope": mout["k_nope"][:rows],
-            "q_lora": mout["q_lora"][:rows],
-            "gate": mout["gate"][:rows],
-            "q_nope_out": None,
-        }
-        idx_pre = {
-            "q": mout["idx_q"][:rows],
-            "k": mout["idx_k"][:rows],
-            "w": mout["idx_w"][:rows],
-        }
-        return attn_pre, idx_pre
-
     def _dsa_step(self, pk, hidden, positions, fb, zero_allocator, b, bufs, rows, ping):
-        """One fusable DSA layer: optional ``mla_pre_wide`` + attention up to ``forward_pre_o_proj``,
+        """One fusable DSA layer: attention up to ``forward_pre_o_proj``,
         ``dsa_post`` launch, then SGLang's routed experts onto ``lat_p[cur]``."""
         from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.srt.layers.layer_boundary.residual.batch import written_residual
@@ -2141,17 +1382,7 @@ class Wide:
         h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
         prefix = written_residual(fb)
         assert prefix is not None and prefix.shape == (rows, H), (prefix, rows)
-        pre_pair = self._run_mla_pre(pk, bufs, h, fb)
-        if pre_pair is not None:
-            attn = layer.self_attn
-            attn.__dict__["_mono_pre"], attn.indexer.__dict__["_mono_pre"] = pre_pair
-            try:
-                core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
-            finally:
-                attn.__dict__.pop("_mono_pre", None)
-                attn.indexer.__dict__.pop("_mono_pre", None)
-        else:
-            core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+        core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
         assert core.shape == (rows, KO), (core.shape, rows, KO)
         cur = 1 - ping
         _run_compiled(

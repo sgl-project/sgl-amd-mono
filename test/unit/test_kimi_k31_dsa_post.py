@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Derived-property, bug-regression, and negative-branch tests for wide ``dsa_post``."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -325,3 +326,120 @@ def test_dsa_post_takes_a_quark_fp8_o_proj(monkeypatch) -> None:
     monkeypatch.setattr(wide, "_tail_fusable", lambda _l: True)
     monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
     assert wide._dsa_fusable(layer) is True
+
+
+_STREAM = object()
+
+
+def _dispatch_directly(monkeypatch) -> list:
+    """Stand AITER's compiled dispatch in for the fake launchers; return the launchers it ran.
+    Each launch must pass the current stream as its last positional argument."""
+    from aiter.ops.flydsl.kernels import tensor_shim
+
+    dispatched = []
+
+    def run(exe, *args):
+        assert args and args[-1] is _STREAM, args[-1:]
+        dispatched.append(exe)
+        exe(*args)
+
+    monkeypatch.setattr(tensor_shim, "_run_compiled", run)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _STREAM)
+    return dispatched
+
+
+def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
+    """_dsa_step runs _pre_o_proj, dispatches dsa_post through _run_compiled, and gates sortv on rows == b."""
+    layer = _fake_dsa_layer()
+    b = 16
+    h = torch.randn(b, wide.H, dtype=torch.bfloat16)
+    prefix = torch.randn(b, wide.H, dtype=torch.bfloat16)
+    layer.attn_boundary = SimpleNamespace(
+        prepare=lambda hidden, fb, capture_gathered=None: hidden
+    )
+    pk = SimpleNamespace(i=3, layer=layer, moe=SimpleNamespace())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.layer_boundary.residual.batch",
+        SimpleNamespace(written_residual=lambda fb: prefix[:fb]),
+    )
+
+    w = object.__new__(wide.Wide)
+    w.slots_dsa = {3: 0}
+    w._build_dsa_launch = lambda pk_, b_, cfg_: lambda *args, stream=None: None
+    w._dsa_launch_args = lambda *args: ()
+    dispatched = _dispatch_directly(monkeypatch)
+
+    routed_calls = []
+    monkeypatch.setattr(
+        wide,
+        "_routed",
+        lambda moe, lat, logits, ids, weights, lat_p, sortv=None: routed_calls.append(
+            (lat.shape[0], sortv)
+        ),
+    )
+    monkeypatch.setattr(
+        wide,
+        "_pre_o_proj",
+        lambda layer_, x_, positions_, fb_, zero_allocator_: torch.zeros(
+            x_.shape[0], wide.KO, dtype=torch.bfloat16
+        ),
+    )
+    sortv = object()
+    bufs = dict(
+        cfg=None,
+        lat=torch.zeros(b, 1),
+        logits=torch.zeros(b, 1),
+        ids=torch.zeros(b, 1),
+        w=torch.zeros(b, 1),
+        lat_p=[torch.zeros(b, 1), torch.zeros(b, 1)],
+        sortv=sortv,
+    )
+
+    assert w._dsa_step(pk, h, None, b, None, b, bufs, b, ping=0) == 1
+    assert w._dsa_step(pk, h[:12], None, 12, None, b, bufs, 12, ping=1) == 0
+    assert len(dispatched) == 2
+    assert routed_calls == [(b, sortv), (12, None)]
+
+
+def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> None:
+    """warmup() deduplicates collective dsa_post builds by key and bumps self.epoch[0] once per launch."""
+    dispatched = _dispatch_directly(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    b = 32
+    pk0 = SimpleNamespace(i=3, nvb=1, front_rows=None, eps=1e-6, o_fmt=None)
+    pk1 = SimpleNamespace(i=7, nvb=1, front_rows=None, eps=1e-6, o_fmt=None)
+    pk2 = SimpleNamespace(i=11, nvb=2, front_rows=None, eps=1e-6, o_fmt=None)
+
+    w = object.__new__(wide.Wide)
+    w.L = 8
+    w.state_bf16, w.ring = False, True
+    w.device = torch.device("cpu")
+    w.group = None
+    w.layers = {}
+    w.dsa_layers = {3: pk0, 7: pk1, 11: pk2}
+    w.slots_dsa = {3: 0, 7: 1, 11: 2}
+    w.buckets = (b,)
+    w.epoch = torch.tensor([7, 0, 123, 456], dtype=torch.int32)
+    built_ids = []
+    w._build_dsa_launch = lambda pk_, b_, cfg_: (
+        built_ids.append(pk_.i) or (lambda *args, stream=None: None)
+    )
+    w._dsa_launch_args = lambda *args: ()
+    bufs = dict(
+        cfg=None,
+        core=torch.zeros(b, wide.KO, dtype=torch.bfloat16),
+        pout=[
+            torch.zeros(b, wide.H, dtype=torch.bfloat16),
+            torch.zeros(b, wide.H, dtype=torch.bfloat16),
+        ],
+    )
+    w._ensure = lambda *, b, L: bufs
+
+    w.warmup(buckets=(b,))
+
+    assert built_ids == [3, 11]
+    assert len(dispatched) == 2
+    assert int(w.epoch[0].item()) == 9

@@ -8,10 +8,10 @@ the MoE output) on every MoE layer. A step of 2 to 60 requests (the default buck
 ladder; a bucket override narrows it) runs
 ``wide.Wide.backbone``: one persistent launch a KDA layer, SGLang's routed experts
 between launches, and SGLang's own path for layer 0, DSA attention and each run's
-exit. Eligible DSA projection-front and post-attention stages use fused launches.
+exit. Eligible DSA post-attention stages use fused launches.
 
-The indexer, sparse MLA and decode context parallel (DCP) combine stay on
-SGLang's path. The fused projection front uses the `_mono_pre` handoff. Under DCP the
+The DSA layers keep SGLang's attention up to o_proj, so the indexer, the sparse MLA
+and the decode context parallel (DCP) combine stay on SGLang's path. Under DCP the
 attention hands o_proj the same TP-local 12-head core as without it.
 """
 
