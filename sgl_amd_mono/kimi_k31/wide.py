@@ -90,11 +90,14 @@ SGLANG_READS = {
     # the new dev_amd moved KimiK3MoE's ROCm paths into kimi_k3_amd
     # NextAttnRead.max_tokens: the row cap of SGLang's column tail, which
     # _column_exit must not exceed
+    # sglang#51369 moved them onto KimiK3MoEHip (moe._hip) and dropped the a8w4 entry's underscore;
+    # _moe_hip / _routed_a8w4 read either layout
     "srt/models/kimi_k3_amd/moe.py": (
         "max_tokens",
         "_vector_aligned",
         "_forward_shared_casting_routed",
-        "_forward_routed_a8w4",
+        "_column_tail_and_next_read",
+        "_column_split_tail",
     ),
     # _launch_topk_ok: when SGLang's top-k post-processing is a no-op
     "srt/environ.py": (
@@ -404,14 +407,28 @@ def _launch_topk_ok(moe) -> bool:
     return ok
 
 
+def _moe_hip(moe):
+    """SGLang's gfx950 MoE paths: ``moe._hip`` (``KimiK3MoEHip``, since sglang#51369), else ``moe``
+    itself (the earlier ``KimiK3MoEHipMixin``)."""
+    hip = getattr(moe, "_hip", None)
+    return moe if hip is None else hip
+
+
+def _routed_a8w4(moe):
+    """SGLang's A8W4 routed-expert entry (``forward_routed_a8w4`` since sglang#51369,
+    ``_forward_routed_a8w4`` before), or None where SGLang has neither."""
+    hip = _moe_hip(moe)
+    fn = getattr(hip, "forward_routed_a8w4", None)
+    return fn if fn is not None else getattr(hip, "_forward_routed_a8w4", None)
+
+
 def _routed(moe, lat, logits, ids, w, out, sortv=None):
     """SGLang's ``KimiK3MoE._forward_routed(lat, logits, lat, out)``, with the launch's (ids, w) in place of
     ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer)."""
     if not _launch_topk_ok(moe):
         return moe._forward_routed(lat, logits, lat, out)
-    if hasattr(moe, "_forward_routed_a8w4") and moe._forward_routed_a8w4(
-        lat, logits, lat, out
-    ):
+    a8w4 = _routed_a8w4(moe)
+    if a8w4 is not None and a8w4(lat, logits, lat, out):
         return
     _experts(moe, lat, ids, w, out, sortv)
 
@@ -1991,13 +2008,13 @@ class Wide:
 
         moe = layer.mlp
         # as SGLang's fused front: the routed input's bf16 cast rides the shared SiTU launch
-        defer = moe._defer_routed_cast_eligible
+        defer = _moe_hip(moe)._defer_routed_cast_eligible
         gate_up, logits, routed = moe._fused_front(x, cast_routed=not defer)
         if defer and not _vector_aligned(routed):
             defer, routed = False, routed.to(x.dtype)
         sh = bufs["sh"][ping][:rows]
         if defer:
-            routed = moe._forward_shared_casting_routed(gate_up, sh, routed)
+            routed = _moe_hip(moe)._forward_shared_casting_routed(gate_up, sh, routed)
         else:
             moe._forward_shared(gate_up, sh)
         moe._forward_routed(x, logits, routed, bufs["lat_p"][ping][:rows])
@@ -2012,12 +2029,13 @@ class Wide:
         from sglang.srt.distributed import tensor_model_parallel_all_reduce
         from sglang.srt.layers.attn_residual_hip import gather_covers
 
-        read = moe.next_attn_read
+        hip_moe = _moe_hip(moe)
+        read = hip_moe.next_attn_read
         if (
             read is None
             # _column_tail_and_next_read's own cap: past it, it would decline after the all-reduce
             or rows > read.max_tokens
-            or not moe._fused_latent_tail_eligible
+            or not hip_moe._fused_latent_tail_eligible
         ):
             return None
         prefix = bufs["pout"][ping][:rows]  # this rank's columns written, the others 0
@@ -2027,7 +2045,7 @@ class Wide:
         ):
             return None
         red = tensor_model_parallel_all_reduce(bufs["flat"][ping])
-        stream = moe._column_tail_and_next_read(
+        stream = hip_moe._column_tail_and_next_read(
             red[: b * LAT].view(b, LAT)[:rows], red[b * LAT :].view(b, H)[:rows], prefix
         )
         assert stream is not None
@@ -2041,7 +2059,7 @@ class Wide:
             # the tail's all-reduce carries them (in place: no launch reads sh after)
             sh = bufs["sh"][ping][:rows]
             sh[:, self.cols] += bufs["pout"][ping][:rows, self.cols]
-            stream = moe._column_split_tail(
+            stream = _moe_hip(moe)._column_split_tail(
                 bufs["lat_p"][ping][:rows], sh, None, cols=self.cols
             )
         return stream
