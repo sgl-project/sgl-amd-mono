@@ -128,11 +128,11 @@ Kimi-K3.1, with DFLASH (the launches read and write the ReplaySSM ring):
 ```bash
 SGLANG_USE_AITER=1 SGLANG_AITER_K3_OPT=1 AITER_FLYDSL_FORCE=1 AITER_SITUV2_A8W4=1 \
 python -m sglang.launch_server \
-  --model-path moonshotai/Kimi-K3.1 --trust-remote-code \
+  --model-path moonshotai/Kimi-K3.1-Pro --trust-remote-code \
   --tp 8 \
   --kv-cache-dtype fp8_e4m3 \
   --speculative-algorithm DFLASH \
-  --speculative-draft-model-path <its DFlash2 MLA draft> \
+  --speculative-draft-model-path RadixArk/Kimi-K3.1-Dflash2-Preview \
   --speculative-num-draft-tokens 6 \
   --speculative-draft-attention-backend triton \
   --enable-linear-replayssm-spec \
