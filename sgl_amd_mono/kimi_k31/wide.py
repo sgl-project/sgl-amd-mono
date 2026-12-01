@@ -39,6 +39,7 @@ SGLANG_READS = {
         # the routed experts the launch's top-k / sort feed (_routed, _experts)
         "_forward_routed",
         "_route_quant_fuse_eligible",
+        "_hip",
     ),
     # the new dev_amd moved KimiK3MoE's ROCm paths into kimi_k3_amd
     # NextAttnRead.max_tokens: the row cap of SGLang's column tail, which
@@ -47,7 +48,9 @@ SGLANG_READS = {
         "max_tokens",
         "_vector_aligned",
         "_forward_shared_casting_routed",
-        "_forward_routed_a8w4",
+        # KimiK3MoE._hip's A8W4 routed path (KimiK3MoE._forward_routed_a8w4
+        # until sglang#51369 composed the gfx950 paths into KimiK3MoEHip)
+        "forward_routed_a8w4",
     ),
     # _launch_topk_ok: when SGLang's top-k post-processing is a no-op
     "srt/environ.py": (
@@ -324,9 +327,8 @@ def _routed(moe, lat, logits, ids, w, out, sortv=None):
     ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer)."""
     if not _launch_topk_ok(moe):
         return moe._forward_routed(lat, logits, lat, out)
-    if hasattr(moe, "_forward_routed_a8w4") and moe._forward_routed_a8w4(
-        lat, logits, lat, out
-    ):
+    hip = getattr(moe, "_hip", None)
+    if hip is not None and hip.forward_routed_a8w4(lat, logits, lat, out):
         return
     _experts(moe, lat, ids, w, out, sortv)
 
