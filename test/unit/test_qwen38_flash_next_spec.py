@@ -7,6 +7,7 @@ requests on it), its build keys and its fallback forward. SGLang checks the
 declared requirements, the same way for every spec."""
 
 import inspect
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -117,7 +118,7 @@ def _qsa_steps(monkeypatch):
 class _DraftRunner:
     """A DraftRunner whose launch records the steps it took."""
 
-    L_ext, max_reqs = q38.TOKENS, q38.MAX_R
+    L_ext, max_reqs, tp = q38.TOKENS, q38.MAX_R, 1
 
     def __init__(self):
         self.launched = []
@@ -390,8 +391,10 @@ def test_build_installs_the_wrapper(monkeypatch, caplog):
             pass
 
     monkeypatch.setattr(weights, "param_ptrs", lambda model: {})
-    monkeypatch.setattr(weights, "mtp_views", lambda model, copies, params: {})
+    monkeypatch.setattr(weights, "mtp_views", lambda model, copies, params, tp: {})
     monkeypatch.setattr(R, "DraftRunner", _Runner)
+    # TP 1 (no published parallel config here)
+    monkeypatch.setattr(q38, "tp_rank_group", lambda: (1, 0, None))
     layer = SimpleNamespace(rotary_emb=None, attn=SimpleNamespace(layer_id=48))
     lm = _MtpLm()
     lm.model = SimpleNamespace(
@@ -477,7 +480,7 @@ def test_the_ple_layer_is_one_reason():
 def test_the_recipe_routes_verify_batches_of_one_to_eight():
     # NEXTN, 3 steps: 4 verify rows a request, the 4- to 32-row launches
     assert q38.SPEC.widths("gfx950") == tuple(range(4, 33, 4))
-    assert q38.SPEC.devices["gfx950"].tp_sizes == (1,)
+    assert q38.SPEC.devices["gfx950"].tp_sizes == (1, 2)
     assert covered_capture_sizes(
         widths=q38.SPEC.widths("gfx950"), tokens_per_request=4, sizes=[1, 2, 4, 8]
     ) == list(range(1, 9))
@@ -588,7 +591,7 @@ def test_a_verify_is_thirteen_launches_of_the_48_layers():
 # ---------------------------------------------------------------- layout
 @pytest.mark.parametrize("R", range(1, 9))
 def test_the_scratch_regions_do_not_overlap(R):
-    regions, total = LY.scratch_layout(6, 4 * R, R)
+    regions, total = LY.scratch_layout(6, 4 * R, R, 1)
     offs = sorted(regions.values())
     assert offs == sorted(set(offs)) and offs[0] == 0 and total > offs[-1]
     assert all(off % 256 == 0 for off in offs)
@@ -696,10 +699,10 @@ def _layer(kind, ple=False, **changes):
 
 
 def test_the_views_accept_the_layers():
-    assert weights.layer_reasons(_layer("gdn"), 0, "gdn") == []
-    assert weights.layer_reasons(_layer("gdn", ple=True), 1, "gdn") == []
-    assert weights.layer_reasons(_layer("qsa"), 3, "qsa") == []
-    assert weights.ngram_reasons(_layer("gdn", ple=True).ple) == []
+    assert weights.layer_reasons(_layer("gdn"), 0, "gdn", 1) == []
+    assert weights.layer_reasons(_layer("gdn", ple=True), 1, "gdn", 1) == []
+    assert weights.layer_reasons(_layer("qsa"), 3, "qsa", 1) == []
+    assert weights.ngram_reasons(_layer("gdn", ple=True).ple, 1) == []
     assert weights.mixer_reasons(_hc()) == []
 
 
@@ -742,7 +745,7 @@ def test_the_views_accept_the_layers():
     ],
 )
 def test_each_unsupported_view_is_refused(kind, changes):
-    assert len(weights.layer_reasons(_layer(kind, **changes), 3, kind)) == 1
+    assert len(weights.layer_reasons(_layer(kind, **changes), 3, kind, 1)) == 1
 
 
 def test_an_offloaded_ngram_table_is_refused():
@@ -750,7 +753,7 @@ def test_an_offloaded_ngram_table_is_refused():
     ple.ple_embedding.ngram_embedding.weight = torch.empty(
         8, 160, dtype=torch.float8_e4m3fn
     )
-    assert len(weights.ngram_reasons(ple)) == 1
+    assert len(weights.ngram_reasons(ple, 1)) == 1
 
 
 def _model(**changes):
@@ -769,8 +772,13 @@ def _model(**changes):
     return lm
 
 
-def _model_reasons(lm, tp=1, context_len=262144):
-    parallel = SimpleNamespace(tp_size=tp, pp_size=1, attn_cp_size=1, moe_ep_size=1)
+def _model_reasons(lm, tp=1, context_len=262144, **par):
+    parallel = SimpleNamespace(
+        tp_size=tp, tp_rank=0, pp_size=1, attn_cp_size=1, moe_ep_size=1,
+        attn_tp_size=tp, moe_tp_size=tp, attn_dp_enabled=False,
+        enable_attn_tp_input_scattered=False,
+    )  # fmt: skip
+    vars(parallel).update(par)
     with (
         mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
         mock.patch(
@@ -786,7 +794,7 @@ def test_the_model_is_accepted():
 
 
 def test_each_unsupported_model_is_one_reason():
-    assert len(_model_reasons(_model(), tp=2)) == 1
+    assert len(_model_reasons(_model(), tp=4)) == 1  # TP 4: not yet
     assert len(_model_reasons(_model(), context_len=MAX_CTX)) == 1
     assert len(_model_reasons(_model(capture_aux_hidden_states=True))) == 1
     lm = _model()
@@ -797,6 +805,30 @@ def test_each_unsupported_model_is_one_reason():
     assert len(_model_reasons(lm)) == 1
 
 
+def test_tp2_needs_the_tp_groups_and_the_rank_shards():
+    # the TP 1 model's (full) params are not a TP 2 rank's shards
+    assert _model_reasons(_model(), tp=2)
+    p = SimpleNamespace(attn_tp_size=2, moe_tp_size=2, attn_dp_enabled=False,
+                        enable_attn_tp_input_scattered=False)  # fmt: skip
+    assert q38._tp_reasons(p, 1) == [] and q38._tp_reasons(p, 2) == []
+    for k, v in (("attn_tp_size", 1), ("moe_tp_size", 1), ("attn_dp_enabled", True),
+                 ("enable_attn_tp_input_scattered", True)):  # fmt: skip
+        assert len(q38._tp_reasons(SimpleNamespace(**(vars(p) | {k: v})), 2)) == 1
+    with mock.patch.dict(os.environ, {"SGLANG_AITER_K3_OPT": "1"}):
+        assert len(q38._tp_reasons(p, 2)) == 1
+    # the embedding: rank r's vocab shard
+    for rank in (0, 1):
+        emb = SimpleNamespace(
+            weight=torch.empty(124160, 2560, device="meta"),
+            shard_indices=SimpleNamespace(org_vocab_start_index=rank * 124160),
+        )
+        assert q38._embed_shard_reasons(emb, 2, rank) == []
+        assert len(q38._embed_shard_reasons(emb, 2, 1 - rank)) == 1
+    full = SimpleNamespace(weight=torch.empty(248320, 2560, device="meta"),
+                           shard_indices=SimpleNamespace(org_vocab_start_index=0))  # fmt: skip
+    assert len(q38._embed_shard_reasons(full, 2, 0)) == 1
+
+
 def test_the_mtp_draft_views_are_checked():
     lm = SimpleNamespace(
         model=SimpleNamespace(layers=[_layer("qsa")], hyper_connection_mixer=_hc()),
@@ -805,6 +837,6 @@ def test_the_mtp_draft_views_are_checked():
         fc_embedding=_w(2560, 2560),
         fc_hidden=_w(2560, 2560),
     )
-    assert weights.mtp_reasons(lm) == []
+    assert weights.mtp_reasons(lm, 1) == []
     lm.fc_hidden = None
-    assert len(weights.mtp_reasons(lm)) == 1
+    assert len(weights.mtp_reasons(lm, 1)) == 1

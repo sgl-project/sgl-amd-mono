@@ -85,7 +85,7 @@ def test_unshuffle_moe_expert_inverts_fusedmoe_layout():
         "dn_s": scales(s2),
     }
     for e in range(E):
-        got = packing.unshuffle_moe_expert(m, e)
+        got = packing.unshuffle_moe_expert(m, e, 1)
         ref = (gate[e], up[e], down[e], gate_s[e], up_s[e], down_s[e])
         for name, g, r in zip(("gate", "up", "down", "gate_s", "up_s", "down_s"), got, ref):  # fmt: skip
             assert torch.equal(g, r), f"expert {e} {name}"
@@ -100,10 +100,10 @@ def test_check_moe_params_accepts_fusedmoe_shapes():
         "dn": torch.empty(E, HIDDEN, LY.MOE_INTER_PAD // 2, dtype=torch.uint8),
         "dn_s": torch.empty(E, HIDDEN, LY.DN_SGROUPS, dtype=torch.uint8),
     }
-    packing.check_moe_params(m)
+    packing.check_moe_params(m, 1)
     m["gu"] = torch.empty(E - 1, 2 * LY.MOE_INTER_PAD, HIDDEN // 2, dtype=torch.uint8)
     with pytest.raises(AssertionError):
-        packing.check_moe_params(m)
+        packing.check_moe_params(m, 1)
 
 
 def test_pack_bf16_tiles_16_rows_by_64_k():

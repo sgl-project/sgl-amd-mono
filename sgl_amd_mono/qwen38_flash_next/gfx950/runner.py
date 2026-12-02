@@ -31,10 +31,11 @@ from typing import Optional
 import torch
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.peer import PeerBuffer
 
 from . import layout as LY
 from . import packing
-from .config import GDN_CONV_DIM, HC_DIM, HIDDEN, MAX_T, ConvStrides, MonoBuild
+from .config import HC_DIM, HIDDEN, MAX_T, VOCAB, ConvStrides, MonoBuild
 
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
@@ -127,9 +128,30 @@ PLE_LAUNCH = 1  # the launch whose first layer (1) carries the PLE
 class _Base:
     """The buffers both runners share: scratch mailboxes, the epoch, the tables."""
 
-    def __init__(self, device, eos_token_id: int, fault):
+    # TP size, this rank, the rank's shard geometry (``layout.geom``) and the peer
+    # buffer (None at TP 1), set by __init__
+    tp = 1
+    rank = 0
+    geo = LY.geom(1)
+    peer = None
+    cpu_group = None
+
+    def __init__(
+        self, device, eos_token_id: int, fault, tp: int, rank: int, cpu_group=None
+    ):
         ensure_writable_flydsl_cache()
         self.device = device
+        # the rank's shard geometry (``layout.geom``)
+        self.tp, self.geo = int(tp), LY.geom(int(tp))
+        self.rank, self.cpu_group = int(rank), cpu_group
+        if self.tp > 1:
+            if cpu_group is None or not 0 <= self.rank < self.tp:
+                raise ValueError(
+                    f"Qwen3.8-Flash-Next monokernel: TP {self.tp} rank {self.rank} needs "
+                    "the TP group's CPU (gloo) group"
+                )
+            self.peer = self._peer_buffer()
+        self._synced: set = set()  # batch sizes whose launches every rank compiled
         self.eos_token_id = int(eos_token_id)
         self.fault_site, self.fault_after = fault or (0, 0)
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
@@ -139,6 +161,92 @@ class _Base:
         # every RoPE table a table points at: SGLang replaces its cached bf16 cast
         # when the table grows, and a graph still reads the old one
         self._held: dict = {}
+
+    def peer_args(self) -> tuple:
+        """The launch's (sym, peers, rank) arguments: this rank's peer buffer base,
+        the device table of every rank's base, and the rank; zeros at TP 1 (the
+        kernel reads none of them)."""
+        if self.peer is None:
+            return (0, 0, 0)
+        return (self.peer.local, self.peer.addresses.data_ptr(), self.rank)
+
+    def _peer_buffer(self):
+        """The symmetric peer buffer (``layout.peer_layout`` at MAX_T rows, the
+        layout every launch compiles in), zeroed: its construction is a collective
+        handshake of the TP group, so every rank builds its runners in one order
+        (the target's verify runner, then the draft's) with the same sizes."""
+        from sgl_amd_mono.common.peer import PeerBuffer
+
+        nbytes = LY.peer_layout(self.tp, MAX_T)["_bytes"]
+        peer = PeerBuffer(nbytes, self.cpu_group, self.rank, self.tp, self.device)
+        peer.bytes.zero_()
+        # the zero is queued on this rank's stream; a peer's first push (after the CPU-side
+        # compile barrier, which does not wait for the GPU) must not land before it
+        torch.cuda.synchronize(self.device)
+        return peer
+
+    def compile_in_lockstep(self, R: int, keys) -> None:
+        """TP > 1: at a batch size's first eager step, compile every launch of it
+        (FlyDSL's compile-only mode) and wait for every rank before the first launch.
+
+        A batch size's launches compile lazily at its first forward (the cache
+        strides are compiled in); a rank that finished early would otherwise wait on
+        its peers' first exchange past the guard's deadline (minutes on a cold
+        FlyDSL cache) and stop the server. Each rank starts at its own share of the
+        keys: FlyDSL's disk cache (a lock a kernel) hands it the ones another rank
+        built. The batch sizes come in lockstep (SGLang's scheduler drives every
+        rank through the same steps), so each rank reaches the barrier once a batch
+        size."""
+        if self.tp == 1 or R in self._synced:
+            return
+        import torch.distributed as dist
+
+        no_capture("compiling a new batch size's launches")
+        keys = list(dict.fromkeys(keys))
+        start = len(keys) * self.rank // self.tp
+        for key in keys[start:] + keys[:start]:
+            compile_only(self.kernel(key))
+        dist.barrier(group=self.cpu_group)
+        self._synced.add(R)
+
+    def shard_rows(self, g: list, embed_w: torch.Tensor, ngram: Optional[dict]) -> None:
+        """TP > 1: the rows of this rank's vocab shards of the token embedding and the
+        PLE n-gram table into global row ``g``. The kernel finds a row's owner rank
+        (global id // rows) and the owner pushes the row to every rank (region X of
+        the peer buffer); the shards are SGLang's, read in place."""
+        if self.tp == 1:
+            return
+        g[LY.G_VOCAB_ROWS] = int(embed_w.shape[0])
+        if ngram is not None:
+            g[LY.G_NGRAM_ROWS] = int(ngram["table"].shape[0])
+
+    def check_shards(self, embed_w: torch.Tensor, ngram: Optional[dict]) -> None:
+        """TP > 1: rank r's shards start at global row r x their rows (SGLang's
+        VocabParallelEmbedding without pad rows), which the owner lookup assumes."""
+        if self.tp == 1:
+            return
+        rows = int(embed_w.shape[0])
+        if rows * self.tp != VOCAB or embed_w.shape[1] != HIDDEN:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next monokernel: TP {self.tp} embedding shard "
+                f"{tuple(embed_w.shape)}"
+            )
+        if ngram is not None:
+            n = int(ngram["table"].shape[0])
+            if int(ngram.get("start", 0)) != self.rank * n:
+                raise ValueError(
+                    f"Qwen3.8-Flash-Next monokernel: rank {self.rank}'s PLE n-gram "
+                    f"shard starts at row {ngram.get('start')}, not {self.rank * n}"
+                )
+
+    def refuse_tp_launch(self) -> None:
+        """TP 4 runs no launch yet (its stages: a 64-K out_proj unit, core_split 16,
+        6 q heads an attention task)."""
+        if self.tp > 2:
+            raise NotImplementedError(
+                f"Qwen3.8-Flash-Next monokernel: TP {self.tp} launches are not "
+                "implemented yet (TP 4 stages)"
+            )
 
     def set_deadline(self, seconds: float) -> None:
         """Every wait's deadline (below the server's watchdog timeout)."""
@@ -185,6 +293,7 @@ class _Base:
             eos_token_id=self.eos_token_id,
             fault_site=self.fault_site,
             fault_after=self.fault_after,
+            tp=self.tp,
             **kw,
         )
 
@@ -232,8 +341,9 @@ def ring_width(kvp) -> int:
     return kvp.qsa_rope_position_buffer.shape[0] // kvp.qsa_num_request_slots
 
 
-def qsa_cache_reasons(kvp, layer_id: int) -> list[str]:
+def qsa_cache_reasons(kvp, layer_id: int, tp: int) -> list[str]:
     k_buf, v_buf, ring, comp = _qsa_buffers(kvp, layer_id)
+    kv = LY.geom(tp).KV  # the rank's KV heads (TP: max(1, 2 // tp))
     reasons = []
     # 4 slots (one group): a verify row past the pending group overwrites one of its
     # members, and a rejected row's key stays there, so the group can later compress
@@ -242,10 +352,10 @@ def qsa_cache_reasons(kvp, layer_id: int) -> list[str]:
     if ring_width(kvp) not in (4, 8):
         reasons.append(f"an index-key ring of {ring_width(kvp)} slots a request")
     for name, b in (("K", k_buf), ("V", v_buf)):  # 64-bit addressed (any pool size)
-        if b.dtype != torch.bfloat16 or not b.is_contiguous() or b.shape[-2:] != (2, 256):  # fmt: skip
+        if b.dtype != torch.bfloat16 or not b.is_contiguous() or b.shape[-2:] != (kv, 256):  # fmt: skip
             reasons.append(
                 f"layer {layer_id}: the {name} cache is {b.dtype} "
-                f"{tuple(b.shape)}, the kernel writes contiguous bf16 [slots, 2, 256]"
+                f"{tuple(b.shape)}, the kernel writes contiguous bf16 [slots, {kv}, 256]"
             )
     for name, b in (("index-key ring", ring), ("compressed index keys", comp)):
         if not b.is_contiguous() or b.numel() * b.element_size() >= 2**32:
@@ -274,21 +384,29 @@ class VerifyRunner(_Base):
         eos_token_id: int,
         device,
         fault=None,
+        tp: int,
+        rank: int,
+        cpu_group=None,
     ):
-        super().__init__(device, eos_token_id, fault)
+        super().__init__(device, eos_token_id, fault, tp, rank, cpu_group)
         self.kinds, self.layers, self.final, self.ngram = kinds, layers, final, ngram
         self.embed_w = embed_w
+        self.check_shards(embed_w, ngram)
         self.cos_sin = cos_sin  # () -> SGLang's bf16 RoPE table (a cached cast)
         self.L, self.max_reqs = int(ntok), int(max_reqs)
         self.plans = launch_plans(kinds)
+        LY.check_parity_launches(len(self.plans), self.tp)
         S = self.max_reqs * self.L
         # one scratch for every R: a launch only accepts pairs tagged with its own
         # (step, launch) epoch
         nbytes = max(
-            LY.scratch_layout(4 + 2, r * self.L, r)[1]
+            LY.scratch_layout(4 + 2, r * self.L, r, self.tp)[1]
             for r in range(1, self.max_reqs + 1)
         )
-        self.scratch = torch.zeros(nbytes // 4, dtype=torch.int32, device=device)
+        # the hand-off mailboxes, uncached (a zeroed one-rank peer buffer): a consumer
+        # reads a line at its home memory, not through the producer XCD's L2
+        self._scratch = PeerBuffer(nbytes, None, 0, 1, device)
+        self.scratch = self._scratch.bytes.view(torch.int32)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.h_bufs = [torch.empty(S, HC_DIM, **bf16) for _ in range(2)]
         self.ssq_bufs = [
@@ -346,7 +464,9 @@ class VerifyRunner(_Base):
         if reasons:
             raise ValueError("Qwen3.8-Flash-Next monokernel: " + "; ".join(reasons))
         tables, meta = self._tables_for(fb, pos, rtp, kvp, cos, R)
-        return self._keep(key, (tables, self.keys(R, meta)))
+        keys = self.keys(R, meta)
+        self.compile_in_lockstep(R, keys)
+        return self._keep(key, (tables, keys))
 
     def cache_reasons(self, rtp, kvp, R: int) -> list[str]:
         """What the kernel assumes of SGLang's caches for a verify of R requests:
@@ -375,7 +495,7 @@ class VerifyRunner(_Base):
         ssm_dtypes = set()
         for layer_id, kind in enumerate(self.kinds):
             if kind == "qsa":
-                reasons += qsa_cache_reasons(kvp, layer_id)
+                reasons += qsa_cache_reasons(kvp, layer_id, self.tp)
                 continue
             cache = gdn_cache(kvp, layer_id)
             conv, ssm = cache.conv[0], cache.temporal
@@ -383,22 +503,22 @@ class VerifyRunner(_Base):
             if (
                 conv.dtype != torch.bfloat16
                 or not conv.is_contiguous()
-                or conv[0].numel() * 2 != LY.CONV_SLOT_BYTES
+                or conv[0].numel() * 2 != self.geo.CONV_SLOT_BYTES
             ):
                 reasons.append(
                     f"layer {layer_id}: the conv state is {conv.dtype} "
                     f"{tuple(conv.shape)}, the kernel reads contiguous bf16 "
-                    f"[slots, {GDN_CONV_DIM}, 3]"
+                    f"[slots, {self.geo.CONV_DIM}, 3]"
                 )
             if (
                 ssm.dtype not in (torch.float32, torch.bfloat16)
                 or not ssm.is_contiguous()
-                or ssm[0].numel() * 4 != LY.SSM_SLOT_BYTES
+                or ssm[0].numel() * 4 != self.geo.SSM_SLOT_BYTES
             ):
                 reasons.append(
                     f"layer {layer_id}: the SSM state is {ssm.dtype} "
                     f"{tuple(ssm.shape)}, the kernel reads contiguous f32 or bf16 "
-                    "[slots, 48, 128, 128]"
+                    f"[slots, {self.geo.HV}, 128, 128]"
                 )
             issm = cache.intermediate_ssm
             icw = cache.intermediate_conv_window
@@ -474,6 +594,7 @@ class VerifyRunner(_Base):
             g[LY.G_NGRAM_CTX] = ngram_ctx.data_ptr()
             g[LY.G_NGRAM_META] = self.ngram["meta"].data_ptr()
             g[LY.G_NGRAM_ICTX] = ngram_ictx[0].data_ptr()
+            self.shard_rows(g, self.embed_w, self.ngram)
             # launch i's streams: h_bufs[(i - 1) % 2] -> h_bufs[i % 2], with their
             # sum-of-squares partials
             g[LY.G_HIN_SSQ] = self.ssq_bufs[(launch - 1) % 2].data_ptr()
@@ -487,13 +608,21 @@ class VerifyRunner(_Base):
         frow[LY.P_HCA_UP] = self.final["up"].data_ptr()
         frow[LY.P_HCA_INJ] = last["hca"]["inj"].data_ptr()  # its combine gate is unused
         iconv = issm_row = ple_ist_row = ssm_bf16 = None
+        rp_layer = max(i for i, k in enumerate(self.kinds) if k == "qsa")
         tables = []
         for li, (_, layer_ids) in enumerate(self.plans):
             rows = []
             for layer_id in layer_ids:
                 t = self.layers[layer_id]
                 if self.kinds[layer_id] == "qsa":
-                    rows.append(packing.qsa_ptr_row(t, *_qsa_buffers(kvp, layer_id)))
+                    rows.append(
+                        packing.qsa_ptr_row(
+                            t,
+                            *_qsa_buffers(kvp, layer_id),
+                            rp_store=layer_id == rp_layer,
+                            tp=self.tp,
+                        )
+                    )
                     continue
                 cache = gdn_cache(kvp, layer_id)
                 conv, ssm = cache.conv[0], cache.temporal
@@ -542,6 +671,7 @@ class VerifyRunner(_Base):
         S = int(fb.batch_size) * self.L
         if S > MAX_T:
             raise ValueError(f"Qwen3.8-Flash-Next monokernel: {S} rows past {MAX_T}")
+        self.refuse_tp_launch()
         tables, keys = self.prepare_step(fb, pos)
         stream = torch.cuda.current_stream()
         h = self.h_bufs[1]  # unused by the prelude launch, which embeds the tokens
@@ -554,6 +684,7 @@ class VerifyRunner(_Base):
                 self.scratch.data_ptr(),
                 self.epoch.data_ptr(),
                 i,
+                *self.peer_args(),
                 stream=stream,
             )
             h = out
@@ -578,18 +709,25 @@ class DraftRunner(_Base):
         eos_token_id: int,
         device,
         fault=None,
+        tp: int,
+        rank: int,
+        cpu_group=None,
     ):
-        super().__init__(device, eos_token_id, fault)
+        super().__init__(device, eos_token_id, fault, tp, rank, cpu_group)
         self.views, self.embed_w, self.cos_sin = views, embed_w, cos_sin
+        self.check_shards(embed_w, None)
         self.layer_id = layer_id
         self.L_ext, self.max_reqs = int(ntok_extend), int(max_reqs)
         S = self.max_reqs * self.L_ext
         nbytes = max(
-            LY.scratch_layout(1 + 2, r * t, r)[1]
+            LY.scratch_layout(1 + 2, r * t, r, self.tp)[1]
             for r in range(1, self.max_reqs + 1)
             for t in (1, self.L_ext)
         )
-        self.scratch = torch.zeros(nbytes // 4, dtype=torch.int32, device=device)
+        # the hand-off mailboxes, uncached (a zeroed one-rank peer buffer): a consumer
+        # reads a line at its home memory, not through the producer XCD's L2
+        self._scratch = PeerBuffer(nbytes, None, 0, 1, device)
+        self.scratch = self._scratch.bytes.view(torch.int32)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.x_buf = torch.empty(S, HIDDEN, **bf16)
         # draft step i + 1 reads step i's output: a step writes the buffer its
@@ -631,7 +769,7 @@ class DraftRunner(_Base):
         no_capture("building the pointer tables")
         self._hold(cos)
         reasons = _step_reasons(fb, fb.positions, R, S // R)
-        reasons += qsa_cache_reasons(kvp, self.layer_id)
+        reasons += qsa_cache_reasons(kvp, self.layer_id, self.tp)
         if reasons:
             raise ValueError("Qwen3.8-Flash-Next monokernel: " + "; ".join(reasons))
         g = packing.global_ptr_row(
@@ -646,10 +784,13 @@ class DraftRunner(_Base):
         )
         g[LY.G_INPUT_IDS] = self.ids_buf.data_ptr()
         g[LY.G_EMBED_W] = self.embed_w.data_ptr()
+        self.shard_rows(g, self.embed_w, None)
         g[LY.G_MTP_HIN] = hidden_states.data_ptr()
         g[LY.G_FIN_OUT] = self.x_buf.data_ptr()
         g[LY.G_HOUT_SSQ] = self.ssq_buf.data_ptr()
-        rows = packing.mtp_rows(self.views, *_qsa_buffers(kvp, self.layer_id), g)
+        rows = packing.mtp_rows(
+            self.views, *_qsa_buffers(kvp, self.layer_id), g, self.tp
+        )
         pos = fb.positions
         build = self._build_key(
             plan="qsa",
@@ -661,11 +802,14 @@ class DraftRunner(_Base):
             first_src="mtp",
             ring=ring_width(kvp),
         )
+        # a draft key a mode and batch size (extend: R x L_ext rows, decode: R x 1)
+        self.compile_in_lockstep((R, S), [build])
         return self._keep(key, (self._upload(rows), build))
 
     def launch(self, fb, hidden_states: torch.Tensor):
         """A draft step -> (the draft mixer's output x [S, HIDDEN], the
         hyper-connection hidden states [S, HC_DIM])."""
+        self.refuse_tp_launch()
         S = int(fb.input_ids.numel())
         if not any(_overlaps(b, hidden_states) for b in self.hc_bufs):
             self.hin_buf[:S].copy_(hidden_states)
@@ -680,6 +824,7 @@ class DraftRunner(_Base):
             self.scratch.data_ptr(),
             self.epoch.data_ptr(),
             0,
+            *self.peer_args(),
             stream=torch.cuda.current_stream(),
         )
         self.epoch[:1].add_(1)

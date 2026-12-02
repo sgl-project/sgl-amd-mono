@@ -68,7 +68,10 @@ logger = logging.getLogger(__name__)
 
 MAX_R = 8  # requests a launch takes at most (``gfx950/config.MAX_R``)
 TOKENS = 4  # rows a request: NEXTN's 3 draft steps + 1
-TP = 1
+# the TP sizes the launches serve (``DeviceLimits.tp_sizes``): TP 2 runs each rank's
+# shard (GDN heads, QSA q heads and KV head, MoE intermediate, vocab shards) and
+# the all-reduces in the kernel; TP 4's stages are not there yet
+TP_SIZES = (1, 2)
 # the verify widths: whole requests of 4 rows, up to 8 (32 rows)
 WIDTHS = tuple(range(TOKENS, MAX_R * TOKENS + 1, TOKENS))
 # the kernel's GDN SSM state dtypes (``gfx950/config.MonoBuild.ssm_bf16``)
@@ -158,12 +161,31 @@ SGLANG_READS = {
         "get_parallel",
         "process_model_config",
         '"tp_size"',
+        '"tp_rank"',
+        '"tp_group"',
         '"pp_size"',
         '"attn_cp_size"',
         '"moe_ep_size"',
     ),
+    # TP > 1: the attention and MoE TP groups are the TP group, no DP attention, no
+    # scattered attention-TP input
+    "srt/arg_groups/fields/parallel.py": (
+        "attn_tp_size",
+        "moe_tp_size",
+        "attn_dp_enabled",
+        "enable_attn_tp_input_scattered",
+    ),
+    # TP > 1: the AITER MXFP4 MoE's per-rank padding the kernel reads
+    "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
+        '"SGLANG_AITER_K3_OPT"',
+    ),
+    "srt/distributed/parallel_state.py": ("cpu_group",),
     "srt/layers/rotary_embedding/base.py": ("cos_sin_cache_as",),
-    "srt/layers/vocab_parallel_embedding.py": ("weight",),
+    "srt/layers/vocab_parallel_embedding.py": (
+        "weight",
+        "shard_indices",
+        "org_vocab_start_index",
+    ),
     "srt/models/qwen3_5.py": (
         "layers",
         "embed_tokens",
@@ -286,12 +308,15 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
     m, p = model.model, get_parallel()
     reasons = []
-    widths = (p.tp_size, p.pp_size, p.attn_cp_size, p.moe_ep_size)
-    if widths != (1, 1, 1, 1):
+    widths = (p.pp_size, p.attn_cp_size, p.moe_ep_size)
+    tp = int(p.tp_size)
+    if tp not in TP_SIZES or widths != (1, 1, 1):
         reasons.append(
             f"TP {p.tp_size} / PP {p.pp_size} / CP {p.attn_cp_size} / EP "
-            f"{p.moe_ep_size}: the launches run the whole model on one GPU"
+            f"{p.moe_ep_size}: the launches run TP {TP_SIZES} without PP, CP or EP"
         )
+        return reasons
+    reasons += _tp_reasons(p, tp)
     if getattr(model, "capture_aux_hidden_states", False):
         reasons.append("auxiliary hidden states (EAGLE3 / DFLASH): none are captured")
     kinds = _kinds(_text(hf_config))
@@ -306,9 +331,9 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         has_ple = getattr(layer, "ple", None) is not None
         if has_ple != (i == 1):
             reasons.append(f"layer {i}: the kernel runs PLE on layer 1 only")
-        reasons += weights.layer_reasons(layer, i, kind)
+        reasons += weights.layer_reasons(layer, i, kind, tp)
     if getattr(m.layers[1], "ple", None) is not None:
-        reasons += weights.ngram_reasons(m.layers[1].ple)
+        reasons += weights.ngram_reasons(m.layers[1].ple, tp)
     reasons += weights.mixer_reasons(getattr(m, "hyper_connection_mixer", None))
     emb = getattr(getattr(m, "embed_tokens", None), "weight", None)
     if (
@@ -319,9 +344,76 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         or not emb.is_contiguous()
     ):
         reasons.append("the token embedding must be one contiguous bf16 table")
+    elif tp > 1:
+        reasons += _embed_shard_reasons(m.embed_tokens, tp, int(p.tp_rank))
     if not hasattr(getattr(m.layers[3], "rotary_emb", None), "cos_sin_cache_as"):
         reasons.append("layer 3: no rotary embedding with a bf16 cos / sin table")
     return reasons + _context_reason(process_model_config().context_len)
+
+
+def _tp_reasons(p, tp: int) -> list[str]:
+    """TP > 1: the layout the launches read: attention
+    TP = MoE TP = TP (no DP attention, EP 1), the attention input not scattered over
+    the attention TP group, and AITER's padded MXFP4 MoE shards."""
+    if tp == 1:
+        return []
+    reasons = []
+
+    def read(name, default=None):
+        try:
+            return getattr(p, name)
+        except (AttributeError, RuntimeError, ValueError):
+            return default
+
+    if (
+        read("attn_tp_size") != tp
+        or read("moe_tp_size") != tp
+        or read("attn_dp_enabled")
+    ):
+        reasons.append(
+            f"TP {tp}: attention TP {read('attn_tp_size')}, MoE TP "
+            f"{read('moe_tp_size')}, DP attention {read('attn_dp_enabled')}: the "
+            "launches shard attention and the MoE over the whole TP group"
+        )
+    if read("enable_attn_tp_input_scattered"):
+        reasons.append(
+            "--enable-attn-tp-input-scattered: the launches read replicated residual streams"
+        )
+    if os.environ.get("SGLANG_AITER_K3_OPT", "0").lower() in ("1", "true", "yes"):
+        reasons.append(
+            "SGLANG_AITER_K3_OPT: the launches read AITER's padded per-rank MXFP4 experts"
+        )
+    return reasons
+
+
+def _embed_shard_reasons(embed, tp: int, rank: int) -> list[str]:
+    """TP > 1: the token embedding is SGLang's vocab shard of rank ``rank`` (rows
+    [rank V / tp, (rank + 1) V / tp), no pad rows): the launches look a token up on
+    its owner rank and exchange the row."""
+    from sgl_amd_mono.qwen38_flash_next.gfx950.config import VOCAB
+
+    rows = VOCAB // tp
+    start = getattr(
+        getattr(embed, "shard_indices", None), "org_vocab_start_index", None
+    )
+    if embed.weight.shape[0] != rows or start != rank * rows:
+        return [
+            f"the token embedding shard {tuple(embed.weight.shape)} from row {start}: "
+            f"the launches read TP {tp} rank {rank}'s {rows} rows from {rank * rows}"
+        ]
+    return []
+
+
+def agreed(group, ok: bool) -> bool:
+    """``ok`` on every rank of the TP ``group`` (a CPU group; None at TP 1): a MIN
+    all-reduce, so every rank takes the same route."""
+    if group is None:
+        return ok
+    import torch.distributed as dist
+
+    t = torch.tensor([int(ok)], dtype=torch.int32)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN, group=group)
+    return bool(t.item())
 
 
 class _Built:
@@ -330,6 +422,33 @@ class _Built:
     def __init__(self, lm, runner):
         self.lm, self.runner = lm, runner
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        # TP > 1: each step key's route, agreed by every rank at its first eager
+        # step (a rank-local route would desync the launches' epochs and tags)
+        self._routes: dict = {}
+
+    def takes(self, key) -> bool:
+        """Whether the launches run a routed step of ``key``; at TP > 1 every rank's
+        verdict, decided at the key's first eager step (graphs replay it)."""
+        ok = (
+            key.forward_mode == "target_verify"
+            and key.tokens_per_request == TOKENS
+            and key.batch_size <= MAX_R
+        )
+        group = getattr(self.runner, "cpu_group", None)
+        if group is None:
+            return ok
+        k = (key.forward_mode, key.tokens_per_request, key.batch_size)
+        if k not in self._routes:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"Qwen3.8-Flash-Next monokernel: step {k} first seen in a capture"
+                )
+            self._routes[k] = agreed(group, ok)
+            if ok and not self._routes[k]:
+                logger.warning(
+                    "Qwen3.8-Flash-Next monokernel: another rank refuses step %s", k
+                )
+        return self._routes[k]
 
     def forward(
         self,
@@ -344,11 +463,7 @@ class _Built:
     ):
         """``Qwen4ExpForConditionalGeneration.forward`` for a routed verify step."""
         lm, key = self.lm, plan.key
-        if (
-            key.forward_mode != "target_verify"
-            or key.tokens_per_request != TOKENS
-            or key.batch_size > MAX_R
-        ):
+        if not self.takes(key):
             # an eager step the launches do not take: SGLang's forward
             return type(lm).forward(
                 lm, input_ids, positions, forward_batch, get_embedding, pp_proxy_tensors
@@ -373,8 +488,17 @@ class _Built:
         out = lm.logits_processor(input_ids, x, lm.lm_head, forward_batch, None)
         out.hidden_states = hidden
         if ref is not None:
-            check.compare(ref, out, forward_batch)
+            check.compare(ref, out, forward_batch, self.runner)
         return out
+
+
+def tp_rank_group() -> tuple:
+    """(TP size, TP rank, the TP group's CPU group or None at TP 1)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    tp = int(p.tp_size)
+    return tp, int(p.tp_rank) if tp > 1 else 0, p.tp_group.cpu_group if tp > 1 else None
 
 
 def _build(model, hf_config, ctx) -> _Built:
@@ -386,13 +510,14 @@ def _build(model, hf_config, ctx) -> _Built:
         raise RuntimeError("Qwen3.8-Flash-Next monokernel: build inside a capture")
     t, m = _text(hf_config), model.model
     kinds = _kinds(t)
+    tp, rank, group = tp_rank_group()
     params = weights.param_ptrs(model)
     layers = {
-        i: weights.layer_views(m.layers[i], i, kind, ctx.copies, params)
+        i: weights.layer_views(m.layers[i], i, kind, ctx.copies, params, tp)
         for i, kind in enumerate(kinds)
     }
     final = weights.mixer_views(m.hyper_connection_mixer, ctx.copies, params)
-    ngram = weights.ngram_views(m.layers[1].ple, ctx.copies, params)
+    ngram = weights.ngram_views(m.layers[1].ple, ctx.copies, params, tp)
     rope = m.layers[3].rotary_emb
     runner = VerifyRunner(
         kinds=kinds,
@@ -406,14 +531,19 @@ def _build(model, hf_config, ctx) -> _Built:
         max_reqs=MAX_R,
         eos_token_id=int(t.eos_token_id),
         device=m.embed_tokens.weight.device,
-        fault=guard.fault_injection(0),
+        fault=guard.fault_injection(rank),
+        # TP > 1: the runner's peer buffer handshake is collective; the target's
+        # build runs before the draft's on every rank
+        tp=tp,
+        rank=rank,
+        cpu_group=group,
     )
     runner.set_deadline(ctx.deadline_s)
     built = _Built(model, runner)
     if built.check:
         from sgl_amd_mono.qwen38_flash_next import check
 
-        check.weights(model, kinds)
+        check.weights(model, kinds, tp, rank)
     # The launches compile the cache strides in, and SGLang sizes the caches after
     # the build: each batch size's launches compile at its first forward (the
     # decode graph runner's eager warmup), then come from FlyDSL's disk cache.
@@ -429,7 +559,7 @@ def _build(model, hf_config, ctx) -> _Built:
 SPEC = MonoSpec(
     name="qwen38_flash_next_hip",
     devices={
-        "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS)
+        "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
     },
     # the launches serve NEXTN target verify steps only
     features=frozenset({Feature.SPECULATIVE_DECODING}),
