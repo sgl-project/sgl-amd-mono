@@ -48,6 +48,11 @@ SGLANG_READS = {
         "max_tokens",
         "_vector_aligned",
         "_forward_shared_casting_routed",
+        # read off KimiK3MoE._hip (_tail_front, _column_exit, backbone's leave)
+        "_defer_routed_cast_eligible",
+        "_fused_latent_tail_eligible",
+        "_column_tail_and_next_read",
+        "_column_split_tail",
         # KimiK3MoE._hip's A8W4 routed path (KimiK3MoE._forward_routed_a8w4
         # until sglang#51369 composed the gfx950 paths into KimiK3MoEHip)
         "forward_routed_a8w4",
@@ -866,13 +871,13 @@ class Wide:
 
         moe = layer.mlp
         # as SGLang's fused front: the routed input's bf16 cast rides the shared SiTU launch
-        defer = moe._defer_routed_cast_eligible
+        defer = moe._hip._defer_routed_cast_eligible
         gate_up, logits, routed = moe._fused_front(x, cast_routed=not defer)
         if defer and not _vector_aligned(routed):
             defer, routed = False, routed.to(x.dtype)
         sh = bufs["sh"][ping][:rows]
         if defer:
-            routed = moe._forward_shared_casting_routed(gate_up, sh, routed)
+            routed = moe._hip._forward_shared_casting_routed(gate_up, sh, routed)
         else:
             moe._forward_shared(gate_up, sh)
         moe._forward_routed(x, logits, routed, bufs["lat_p"][ping][:rows])
@@ -892,7 +897,7 @@ class Wide:
             read is None
             # _column_tail_and_next_read's own cap: past it, it would decline after the all-reduce
             or rows > read.max_tokens
-            or not moe._fused_latent_tail_eligible
+            or not moe._hip._fused_latent_tail_eligible
         ):
             return None
         prefix = bufs["pout"][ping][:rows]  # this rank's columns written, the others 0
@@ -902,7 +907,7 @@ class Wide:
         ):
             return None
         red = tensor_model_parallel_all_reduce(bufs["flat"][ping])
-        stream = moe._column_tail_and_next_read(
+        stream = moe._hip._column_tail_and_next_read(
             red[: b * LAT].view(b, LAT)[:rows], red[b * LAT :].view(b, H)[:rows], prefix
         )
         assert stream is not None
@@ -1040,7 +1045,7 @@ class Wide:
                 # this rank's prefix columns ride in its columns of the shared partial, so
                 # the tail's all-reduce carries them (in place: no launch reads sh after)
                 sh[:, cols] += bufs["pout"][ping][:rows, cols]
-                stream = last.moe._column_split_tail(
+                stream = last.moe._hip._column_split_tail(
                     bufs["lat_p"][ping][:rows], sh, None, cols=cols
                 )
             hidden = set_written(stream, fb)
