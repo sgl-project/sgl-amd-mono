@@ -75,6 +75,9 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         )
     tokens = getattr(cfg, "speculative_num_draft_tokens", None)
     if tokens not in wide.SUPPORTED_L:
+        if isinstance(tokens, int):
+            dup = k3._unsupported_draft_tokens_reason(tokens)
+            reasons = [r for r in reasons if r != dup]
         reasons.append(
             f"--speculative-num-draft-tokens {tokens} is not one of {list(wide.SUPPORTED_L)}"
         )
@@ -116,7 +119,7 @@ SPEC = msgspec.structs.replace(
     devices={
         "gfx950": msgspec.structs.replace(
             k3.SPEC.devices["gfx950"],
-            widths=tuple(range(1, k3.MAX_ROWS + 1)) + wide.wide_widths(),
+            widths=tuple(range(1, k3.MAX_ROWS + 1)) + wide.wide_widths(use_env=False),
         )
     },
     # DCP shards the DSA layers' KV, which run on SGLang's path.

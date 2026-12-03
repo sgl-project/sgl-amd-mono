@@ -103,6 +103,7 @@ SGLANG_READS = {
         "DeviceLimits",
         "Feature",
         "MonoSpec",
+        "MonoSpec.widths(isa)",
         "Numerics",
         "NumericsKind",
         "Requirements",
@@ -140,8 +141,11 @@ SGLANG_READS = {
         "BumpAllocator",
         "get_bool_env_var",
     ),
-    # mlp-sync padding, which the launch has no handling for
-    "srt/layers/dp_attention.py": ("require_mlp_sync",),
+    # mlp-sync padding and decode CUDA graph batch-size alignment
+    "srt/layers/dp_attention.py": (
+        "require_mlp_sync",
+        "get_cuda_graph_batch_size_alignment",
+    ),
     # the model's own forward, which _Built reproduces for a routed step
     "srt/managers/mm_utils.py": ("general_mm_embed_routine",),
     "srt/managers/schedule_batch.py": ("Modality",),
@@ -155,10 +159,31 @@ SGLANG_READS = {
         "start",
         "written_residual",
     ),
-    "srt/runtime_context.py": ("get_parallel", "get_exec", "get_spec", "get_schedule"),
+    "srt/runtime_context.py": (
+        "get_parallel",
+        "get_exec",
+        "get_spec",
+        "get_schedule",
+        "get_memory",
+    ),
+    "srt/arg_groups/fields/memory.py": ("enable_unified_memory",),
     "srt/arg_groups/fields/exec_.py": (
+        "cuda_graph_config",
         "cuda_graph_max_bs_decode",
         "enable_linear_replayssm_spec",
+        "enable_two_batch_overlap",
+        "moe_a2a_backend",
+    ),
+    "srt/model_executor/cuda_graph_config.py": (
+        "decode",
+        '"decode"',
+        "bs",
+        "backend",
+        '"disabled"',
+    ),
+    "srt/arg_groups/cuda_graph_hook.py": (
+        "_cuda_graph_config_locked",
+        '"bs"',
     ),
     "srt/arg_groups/fields/schedule.py": ("max_running_requests",),
     "srt/arg_groups/fields/spec.py": (
@@ -170,6 +195,9 @@ SGLANG_READS = {
         "dcp_comm_backend",
         "attn_cp_size",
         "enable_prefill_cp",
+        "disable_attn_tp_gather",
+        "moe_dense_tp_size",
+        "tp_size",
     ),
     # the KV offload paths Feature.KV_OFFLOAD admits besides HiCache
     "srt/arg_groups/fields/*.py": (
@@ -183,6 +211,7 @@ SGLANG_READS = {
         "AuxHiddenStateList",
         "_cdiv",
         "forward_pre_o_proj",
+        "layer_idx",
         "use_latent_moe",
         "routed_expert_norm",
         "routed_expert_up_proj",
@@ -232,6 +261,121 @@ def _k3_aiter_opt() -> bool:
     from sglang.srt.utils.common import get_bool_env_var
 
     return get_bool_env_var("SGLANG_AITER_K3_OPT")
+
+
+def _decode_graph_settings(cuda_graph_config) -> tuple[list[int] | None, bool]:
+    if cuda_graph_config is None:
+        return None, True
+    decode = cuda_graph_config.decode
+    # SGLang's Backend.DISABLED is the string "disabled" (cuda_graph_config.py).
+    return decode.bs, decode.backend == "disabled"
+
+
+def _cfg_needs_attn_tp_gather(cfg) -> bool:
+    return not cfg.disable_attn_tp_gather and (
+        cfg.moe_a2a_backend not in (None, "none") or cfg.moe_dense_tp_size is not None
+    )
+
+
+def _cfg_graph_mul_base(cfg) -> int:
+    mul = 2 if cfg.enable_two_batch_overlap else 1
+    if _cfg_needs_attn_tp_gather(cfg):
+        mul *= int(cfg.tp_size or 1)
+    return max(1, mul)
+
+
+def _runtime_graph_mul_base() -> int:
+    try:
+        from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
+    except ImportError:  # SGLang before sgl-project/sglang#48781
+        try:
+            from sglang.srt.utils.common import get_cuda_graph_batch_size_alignment
+        except ImportError:
+            return 1
+    try:
+        return max(1, int(get_cuda_graph_batch_size_alignment()))
+    except (ValueError, RuntimeError):
+        return 1
+
+
+def _effective_req_cap(
+    max_running_reqs: int, *, graphs_disabled: bool, mul_base: int
+) -> int:
+    """Request cap for width selection: raw cap for eager, or ceil-aligned to
+    SGLang's decode CUDA graph batch-size alignment for graph-enabled runs."""
+    if max_running_reqs <= 0 or graphs_disabled or mul_base <= 1:
+        return max_running_reqs
+    return ((max_running_reqs + mul_base - 1) // mul_base) * mul_base
+
+
+def _unsupported_draft_tokens_reason(tokens: int) -> str:
+    return (
+        f"--speculative-num-draft-tokens {tokens} exceeds the narrow limit "
+        f"{MAX_ROWS} and has no wide launch"
+    )
+
+
+def _graph_config_disable_reasons(cfg) -> list[str]:
+    reasons: list[str] = []
+    sizes, graphs_disabled = _decode_graph_settings(cfg.cuda_graph_config)
+    sizes_locked = ("decode", "bs") in cfg._cuda_graph_config_locked
+    req_cap = _effective_req_cap(
+        int(cfg.max_running_requests or 0),
+        graphs_disabled=graphs_disabled,
+        mul_base=_cfg_graph_mul_base(cfg),
+    )
+    try:
+        tokens, wide_runs = _wide_step_shape(
+            cfg.speculative_algorithm,
+            cfg.speculative_num_draft_tokens,
+            cfg.cuda_graph_max_bs_decode,
+            req_cap,
+            cuda_graph_config=cfg.cuda_graph_config,
+            sizes_locked=sizes_locked,
+        )
+    except ValueError as err:
+        reasons.append(str(err))
+        tokens = (
+            int(cfg.speculative_num_draft_tokens or 1)
+            if cfg.speculative_algorithm is not None
+            else 1
+        )
+        wide_runs = False
+    if tokens > MAX_ROWS and not wide_runs:
+        reasons.append(_unsupported_draft_tokens_reason(tokens))
+    if sizes and not graphs_disabled and sizes_locked:
+        bad_types = [
+            bs for bs in sizes if not isinstance(bs, int) or isinstance(bs, bool)
+        ]
+        if bad_types:
+            reasons.append(
+                f"locked decode CUDA graph batch sizes {list(sizes)} contain "
+                f"non-integer entries {bad_types}"
+            )
+        else:
+            nonpos = [bs for bs in sizes if bs <= 0]
+            if nonpos:
+                reasons.append(
+                    f"locked decode CUDA graph batch sizes {list(sizes)} contain "
+                    f"nonpositive entries {nonpos}"
+                )
+            elif not wide_runs and tokens <= MAX_ROWS:
+                effective = [bs for bs in sizes if req_cap == 0 or bs <= req_cap]
+                if not any(bs * tokens <= MAX_ROWS for bs in effective):
+                    max_bs = MAX_ROWS // tokens
+                    if req_cap > 0:
+                        max_bs = min(max_bs, req_cap)
+                    reasons.append(
+                        f"locked decode CUDA graph batch sizes {list(sizes)} have no "
+                        f"routable width <= {MAX_ROWS} within max_running_requests={req_cap or 'unbounded'} "
+                        f"at {tokens} token(s)/request (add a batch size <= {max_bs})"
+                    )
+    if WIDE and wide_runs and cfg.enable_linear_replayssm_spec:
+        if _host_only_mamba():
+            reasons.append(HOST_ONLY_RING_REASON)
+        if getattr(cfg, "enable_unified_memory", False):
+            reasons.append(UNIFIED_RING_REASON)
+    return reasons
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -292,23 +436,10 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             reasons.append(
                 "attention context parallel is on; only --dcp-size is accepted"
             )
-    if WIDE and cfg is not None:
-        from sgl_amd_mono.kimi_k31 import wide
-
-        tokens, wide_runs = _wide_step_shape(
-            cfg.speculative_algorithm,
-            cfg.speculative_num_draft_tokens,
-            cfg.cuda_graph_max_bs_decode,
-            cfg.max_running_requests,
-        )
-        if wide_runs and tokens not in wide.SUPPORTED_L:
-            reasons.append(
-                f"wide launch requires --speculative-num-draft-tokens in "
-                f"{list(wide.SUPPORTED_L)} (got {tokens}); set SGLANG_AMD_MONO_K3_WIDE=0 "
-                "for narrow-only <=8-row serving"
-            )
-        if wide_runs and cfg.enable_linear_replayssm_spec and _host_only_mamba():
-            reasons.append(HOST_ONLY_RING_REASON)
+        if _cfg_needs_attn_tp_gather(cfg):
+            reasons.append("mlp-sync padding is on")
+    if cfg is not None:
+        reasons += _graph_config_disable_reasons(cfg)
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
     return reasons
@@ -400,6 +531,10 @@ HOST_ONLY_RING_REASON = (
     "wide launch does not support request-scoped ReplaySSM rings "
     "(SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 with --enable-linear-replayssm-spec)"
 )
+UNIFIED_RING_REASON = (
+    "wide launch does not support request-scoped ReplaySSM rings "
+    "(--enable-unified-memory with --enable-linear-replayssm-spec)"
+)
 
 
 def _host_only_mamba() -> bool:
@@ -408,24 +543,67 @@ def _host_only_mamba() -> bool:
     return bool(envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.get())
 
 
-def _wide_step_shape(
-    spec_algo, draft_tokens, graph_max_bs, max_running_reqs
-) -> tuple[int, bool]:
-    """(tokens a request, whether a step goes wide): with no cap known, yes; at a supported
-    draft length, when the smallest width it serves fits the cap's rows; at any other,
-    when a step passes MAX_ROWS rows (so the draft-length check refuses it)."""
+def _unified_memory_enabled() -> bool:
+    from sglang.srt.runtime_context import get_memory
+
+    try:
+        return bool(getattr(get_memory(), "enable_unified_memory", False))
+    except ValueError:
+        return False
+
+
+def _wide_widths_for_step(tokens: int, *, max_running_reqs: int) -> tuple[int, ...]:
     from sgl_amd_mono.kimi_k31 import wide
 
+    if not WIDE or tokens not in wide.SUPPORTED_L:
+        return ()
+    mine = wide.widths_at(tokens)
+    if max_running_reqs > 0:
+        cap = max_running_reqs * tokens
+        return tuple(w for w in mine if w <= cap)
+    return mine
+
+
+def _wide_step_shape(
+    spec_algo,
+    draft_tokens,
+    graph_max_bs,
+    max_running_reqs,
+    *,
+    cuda_graph_config=None,
+    sizes_locked: bool = True,
+) -> tuple[int, bool]:
     tokens = int(draft_tokens or 1) if spec_algo is not None else 1
-    # the larger cap: an eager server routes up to max_running_reqs, a graph one up to
-    # the graph cap (and an unset one is 0)
-    max_bs = max(int(graph_max_bs or 0), int(max_running_reqs or 0))
+    sizes, graphs_disabled = _decode_graph_settings(cuda_graph_config)
+    req_cap = int(max_running_reqs or 0)
+    mine = _wide_widths_for_step(tokens, max_running_reqs=req_cap)
+    if not mine:
+        return tokens, False
+    if graphs_disabled:
+        return tokens, True
+    if sizes:
+        if not sizes_locked:
+            # handle_monokernel aligns unlocked sizes up to max(sizes) via covered_capture_sizes.
+            pos = [int(bs) for bs in sizes if int(bs) > 0]
+            if not pos:
+                return tokens, False
+            ceil_bs = max(pos)
+            if req_cap > 0:
+                ceil_bs = min(ceil_bs, req_cap)
+            return tokens, mine[0] <= ceil_bs * tokens
+        served = set(mine)
+        return tokens, any(
+            bs * tokens in served
+            for bs in sizes
+            if isinstance(bs, int)
+            and not isinstance(bs, bool)
+            and bs > 0
+            and (req_cap == 0 or bs <= req_cap)
+        )
+    max_bs = max(int(graph_max_bs or 0), req_cap)
     if max_bs == 0:
         return tokens, True
-    if tokens not in wide.SUPPORTED_L:
-        return tokens, max_bs * tokens > MAX_ROWS
-    mine = wide.widths_at(tokens)
-    return tokens, bool(mine) and mine[0] <= max_bs * tokens
+    return tokens, mine[0] <= max_bs * tokens
 
 
 def _wide_will_run() -> bool:
@@ -435,15 +613,54 @@ def _wide_will_run() -> bool:
 
     try:
         spec = get_spec()
+        graph = get_exec().graph
+        _, graphs_disabled = _decode_graph_settings(graph.cuda_graph_config)
+        req_cap = _effective_req_cap(
+            int(get_schedule().max_running_requests or 0),
+            graphs_disabled=graphs_disabled,
+            mul_base=1 if graphs_disabled else _runtime_graph_mul_base(),
+        )
         _, wide_runs = _wide_step_shape(
             spec.speculative_algorithm,
             spec.speculative_num_draft_tokens,
-            get_exec().graph.cuda_graph_max_bs_decode,
-            get_schedule().max_running_requests,
+            graph.cuda_graph_max_bs_decode,
+            req_cap,
+            cuda_graph_config=graph.cuda_graph_config,
         )
     except ValueError:
         return False
     return wide_runs
+
+
+def _wide_model_disable_reasons(layers, covered: list[int]) -> list[str]:
+    from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k31 import wide
+
+    reasons: list[str] = []
+    try:
+        replayssm = k1_mod._ring_mode()
+    except ValueError:
+        replayssm = False
+    if replayssm and _host_only_mamba():
+        reasons.append(HOST_ONLY_RING_REASON)
+    if replayssm and _unified_memory_enabled():
+        reasons.append(UNIFIED_RING_REASON)
+    _, state_reasons = k1_mod._state_config()
+    reasons += state_reasons
+    for i in covered:
+        missing = wide._missing_moe_hip_attrs(layers[i].mlp)
+        if missing:
+            reasons.append(f"layer {i}: KimiK3MoE lacks gfx950 HIP paths {missing}")
+            break
+    kda_layers = [i for i in covered if k1_mod._is_kda_layer(layers[i])]
+    for i in kda_layers:
+        attn = layers[i].self_attn
+        try:
+            k1_mod._validate_in_proj_operands(attn)
+        except ValueError as e:
+            reasons.append(f"layer {i}: {e}")
+            break
+    return reasons
 
 
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
@@ -531,18 +748,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         if reasons and i > covered[0]:
             break  # one layer's reasons say it for all
     if WIDE and _wide_will_run():
-        from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
-
-        _, state_reasons = k1_mod._state_config()
-        reasons += state_reasons
-        kda_layers = [i for i in covered if k1_mod._is_kda_layer(layers[i])]
-        for i in kda_layers:
-            attn = layers[i].self_attn
-            try:
-                k1_mod._validate_in_proj_operands(attn)
-            except ValueError as e:
-                reasons.append(f"layer {i}: {e}")
-                break
+        reasons += _wide_model_disable_reasons(layers, covered)
     return reasons
 
 
@@ -592,8 +798,16 @@ def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
     L = wide.tokens()
     served = _wide_build_rows(ctx.widths, L)
     if not served:
-        # every routed width past MAX_ROWS is another draft length's: no wide launch to
-        # build, and those steps run SGLang's own backbone
+        if L not in wide.SUPPORTED_L:
+            logger.info(
+                "monokernel: wide launch off for %d token(s)/request (supported: %s); "
+                "steps > %d rows use SGLang's backbone",
+                L,
+                list(wide.SUPPORTED_L),
+                MAX_ROWS,
+            )
+        # No wide launch to build (unsupported L or every routed width past MAX_ROWS
+        # belongs to another L); those steps run SGLang's own backbone.
         return _WideBuilt(narrow, None)
 
     def mem():
@@ -791,10 +1005,80 @@ def _k3_widths() -> tuple[int, ...]:
         return base
     from sgl_amd_mono.kimi_k31 import wide
 
-    return base + wide.wide_widths()
+    # Build static DeviceLimits from REQ_BUCKETS; live overrides are validated in
+    # _config_disable_reasons and recomputed in _K3MonoSpec.widths().
+    return base + wide.wide_widths(use_env=False)
 
 
-SPEC = MonoSpec(
+def _active_step_policy() -> tuple[int, bool, int] | None:
+    from sgl_amd_mono import resolving_config
+
+    cfg = resolving_config()
+    if cfg is not None:
+        tokens = (
+            int(cfg.speculative_num_draft_tokens or 1)
+            if cfg.speculative_algorithm is not None
+            else 1
+        )
+        _, graphs_disabled = _decode_graph_settings(cfg.cuda_graph_config)
+        req_cap = _effective_req_cap(
+            int(cfg.max_running_requests or 0),
+            graphs_disabled=graphs_disabled,
+            mul_base=_cfg_graph_mul_base(cfg),
+        )
+        return tokens, graphs_disabled, req_cap
+
+    from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
+
+    try:
+        spec = get_spec()
+    except ValueError:
+        return None
+    tokens = (
+        int(spec.speculative_num_draft_tokens or 1)
+        if spec.speculative_algorithm is not None
+        else 1
+    )
+    graphs_disabled = False
+    max_running_reqs = 0
+    try:
+        _, graphs_disabled = _decode_graph_settings(get_exec().graph.cuda_graph_config)
+    except ValueError:
+        pass
+    try:
+        max_running_reqs = int(get_schedule().max_running_requests or 0)
+    except ValueError:
+        pass
+    req_cap = _effective_req_cap(
+        max_running_reqs,
+        graphs_disabled=graphs_disabled,
+        mul_base=1 if graphs_disabled else _runtime_graph_mul_base(),
+    )
+    return tokens, graphs_disabled, req_cap
+
+
+class _K3MonoSpec(MonoSpec, frozen=True):
+    """Filter advertised widths to the active draft length so unsupported L
+    (e.g. plain decode) keeps narrow-only capture sizes and graph routing."""
+
+    def widths(self, isa: str) -> tuple[int, ...]:
+        all_widths = super().widths(isa)
+        if not all_widths:
+            return ()
+        policy = _active_step_policy()
+        if policy is None:
+            return all_widths
+        tokens, _, max_running_reqs = policy
+        narrow = tuple(w for w in all_widths if w <= MAX_ROWS)
+        served = _wide_widths_for_step(tokens, max_running_reqs=max_running_reqs)
+        widths = narrow + served
+        if max_running_reqs > 0:
+            cap = max_running_reqs * tokens
+            widths = tuple(w for w in widths if w <= cap)
+        return widths
+
+
+SPEC = _K3MonoSpec(
     name="kimi_k3_hip",
     devices={
         "gfx950": DeviceLimits(
@@ -884,124 +1168,50 @@ def _weights(layer, i: int, rows: int, runner) -> _Layer:
     )
 
 
-# Resolve an MLA linear projection as contiguous bf16 or Quark per-channel FP8;
-# raises ValueError naming the misfit.
-def _mla_proj_operands(linear, name: str, shape: tuple[int, int]):
-    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-
-    if linear is None:
-        raise ValueError(f"{name} is missing")
-    # GPTQ / AWQ-style linears keep qweight and have no weight.
-    weight = getattr(linear, "weight", None)
-    if weight is None:
-        raise ValueError(f"{name} has no weight")
-    if getattr(linear, "bias", None) is not None:
-        raise ValueError(f"{name} has a bias, which the launch does not add")
-    if weight.dtype == torch.bfloat16:
-        if tuple(weight.shape) != shape or not weight.is_contiguous():
-            raise ValueError(
-                f"{name} is {weight.dtype} {tuple(weight.shape)}, not contiguous bf16 {shape}"
-            )
-        return wfmt.BF16, weight, None
-    shuffled, storage, scale = _quark_fp8_storage(linear=linear, name=name)
-    if tuple(storage.shape) != shape:
-        raise ValueError(f"the FP8 {name} is {tuple(storage.shape)}, not {shape}")
-    return (wfmt.FP8_SHUFFLED if shuffled else wfmt.FP8), storage, scale
-
-
 def _mla_build(layer, rows: int):
     """An MLA layer's projection-front key and the weights it reads in place, or
     None (a KDA layer, or weights the launch does not take: SGLang's path)."""
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
-    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
     from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
 
     attn = layer.self_attn
+    idx = getattr(attn, "indexer", None)
     fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
-    if hasattr(attn, "qkv_conv1d") or fused is None:
+    if hasattr(attn, "qkv_conv1d") or idx is None or fused is None:
         return None
     if get_parallel().attn_dcp_size > 1:
         # under DCP SGLang's MLA forward computes every head's q itself (the
         # replicated q_b); the front hands over this rank's 12
         return None
-    layer_id = getattr(layer, "layer_id", -1)
-    idx = getattr(attn, "indexer", None)  # an MLA layer without one has no attribute
-    has_indexer = idx is not None
-    try:
-        qkv_fmt, w_qkv, w_qkv_s = _mla_proj_operands(
-            linear=fused, name="fused_qkv_a_proj_with_mqa", shape=(mp.LATW, HIDDEN)
-        )
-        g_fmt, w_g, w_g_s = _mla_proj_operands(
-            linear=getattr(attn, "g_proj", None),
-            name="g_proj",
-            shape=(mp.GATE, HIDDEN),
-        )
-        qb_fmt, w_qb, w_qb_s = _mla_proj_operands(
-            linear=getattr(attn, "q_b_proj", None),
-            name="q_b_proj",
-            shape=(mp.QB, mp.QL),
-        )
-    except ValueError as err:
-        logger.info("monokernel: no MLA front for layer %d: %s", layer_id, err)
-        return None
-    if qkv_fmt != g_fmt:
-        logger.info(
-            "monokernel: no MLA front for layer %d: w_qkv format %d != g_proj format %d",
-            layer_id,
-            qkv_fmt,
-            g_fmt,
-        )
-        return None
-    if has_indexer and (qkv_fmt != wfmt.BF16 or qb_fmt != wfmt.BF16):
-        logger.info(
-            "monokernel: no MLA front for layer %d: indexer layers require bf16 projections",
-            layer_id,
-        )
-        return None
     w = {
         "ares_nw": layer.self_attention_res_norm.weight,
         "ares_qk": layer.self_attention_res_proj.weight.view(HIDDEN),
         "in_nw": layer.input_layernorm.weight,
-        "w_qkv": w_qkv,
-        "w_qkv_s": w_qkv_s,
-        "w_g": w_g,
-        "w_g_s": w_g_s,
-        "w_qb": w_qb,
-        "w_qb_s": w_qb_s,
+        "w_qkv": getattr(fused, "weight", None),
+        "w_g": getattr(getattr(attn, "g_proj", None), "weight", None),
+        "w_k": getattr(getattr(idx, "wk", None), "weight", None),
+        "w_p": getattr(getattr(idx, "weights_proj", None), "weight", None),
+        "w_qb": getattr(getattr(attn, "q_b_proj", None), "weight", None),
+        "w_iq": getattr(getattr(idx, "wq_b", None), "weight", None),
         "q_nw": attn.q_a_layernorm.weight,
         "kv_nw": attn.kv_a_layernorm.weight,
     }
-    if has_indexer:
-        mods = {"w_k": "wk", "w_p": "weights_proj", "w_iq": "wq_b"}
-        biased = [
-            m
-            for m in mods.values()
-            if getattr(getattr(idx, m, None), "bias", None) is not None
-        ]
-        if biased:  # stages 1 and 2 read the weights only
-            logger.info(
-                "monokernel: no MLA front for layer %d: biased %s", layer_id, biased
-            )
+    want = {
+        "w_qkv": (mp.LATW, HIDDEN), "w_g": (mp.GATE, HIDDEN), "w_k": (mp.IK, HIDDEN),
+        "w_p": (mp.IW, HIDDEN), "w_qb": (mp.QB, mp.QL), "w_iq": (mp.IQ, mp.QL),
+    }  # fmt: skip
+    for n, shp in want.items():
+        t = w[n]
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != torch.bfloat16
+            or tuple(t.shape) != shp
+            or not t.is_contiguous()
+        ):
+            logger.info("monokernel: no MLA front for layer %d: %s is %s", getattr(layer, "layer_idx", -1), n, None if t is None else (t.dtype, tuple(t.shape)))  # fmt: skip
             return None
-        for n, m in mods.items():
-            w[n] = getattr(getattr(idx, m, None), "weight", None)
-        want_idx = {
-            "w_k": (mp.IK, HIDDEN),
-            "w_p": (mp.IW, HIDDEN),
-            "w_iq": (mp.IQ, mp.QL),
-        }
-        for n, shp in want_idx.items():
-            t = w[n]
-            if (
-                not isinstance(t, torch.Tensor)
-                or t.dtype != torch.bfloat16
-                or tuple(t.shape) != shp
-                or not t.is_contiguous()
-            ):
-                logger.info("monokernel: no MLA front for layer %d: %s is %s", layer_id, n, None if t is None else (t.dtype, tuple(t.shape)))  # fmt: skip
-                return None
     # the absorb's weight as SGLang's bf16 bmm multiplies it: w_kc itself, unscaled
     wkc, wsc = getattr(attn, "w_kc", None), getattr(attn, "w_scale", None)
     qn = (
@@ -1016,9 +1226,6 @@ def _mla_build(layer, rows: int):
     key = mp.MlaPreBuild(
         tokens=rows,
         qn=qn,
-        has_indexer=has_indexer,
-        qkv_fmt=qkv_fmt,
-        qb_fmt=qb_fmt,
         nblocks=layer.prev_valid_blocks,
         eps=layer.self_attention_res_norm.variance_epsilon,
         out_eps=layer.input_layernorm.variance_epsilon,
@@ -1406,17 +1613,14 @@ class _Built:
             "q_lora": out["q_lora"], "gate": out["gate"],
             "q_nope_out": out["qn"] if key.qn else None,
         }  # fmt: skip
-        idx = getattr(attn, "indexer", None)
-        if idx is not None:
-            idx.__dict__["_mono_pre"] = {
-                "q": out["idx_q"], "k": out["idx_k"], "w": out["idx_w"],
-            }  # fmt: skip
+        attn.indexer.__dict__["_mono_pre"] = {
+            "q": out["idx_q"], "k": out["idx_k"], "w": out["idx_w"],
+        }  # fmt: skip
         try:
             return self._pre_o_proj(layer, x, forward_batch, zero_allocator)
         finally:
             attn.__dict__.pop("_mono_pre", None)
-            if idx is not None:
-                idx.__dict__.pop("_mono_pre", None)
+            attn.indexer.__dict__.pop("_mono_pre", None)
 
     def _pre_o_proj(self, layer, x, forward_batch, zero_allocator):
         """``KimiK3DecoderLayer._run_self_attn`` stopped before o_proj: the

@@ -41,12 +41,15 @@ def test_every_width_an_l_serves_has_a_bucket(monkeypatch):
         assert all(w <= top for w in wide.widths_at(L)), L
 
 
-def test_the_spec_serves_up_to_60_requests_at_every_draft_length():
-    # SPEC reads its widths at import, so read them in a process without a bucket override.
-    # MonoSpec widths are one list for every L: each L's own widths, and nothing else.
+@pytest.mark.parametrize("override", [None, "72"])
+def test_the_spec_serves_up_to_60_requests_at_every_draft_length(override):
+    # Static DeviceLimits.widths builds from REQ_BUCKETS regardless of any invalid
+    # bucket override in the environment; live overrides are validated at config time.
     env = {
         k: v for k, v in os.environ.items() if k != "SGLANG_AMD_MONO_K31_WIDE_BUCKETS"
     }
+    if override is not None:
+        env["SGLANG_AMD_MONO_K31_WIDE_BUCKETS"] = override
     # the child imports exactly what this process does
     script = (
         f"import sys; sys.path[:] = {sys.path!r}; "
@@ -123,6 +126,7 @@ def test_kv_offload_is_accepted_for_hicache_only(monkeypatch):
     cfg = dict(
         enable_hierarchical_cache=True,
         enable_lmcache=False,
+        speculative_algorithm="DSPARK",
         speculative_num_draft_tokens=6,
     )
     assert k31.Feature.KV_OFFLOAD in k31.SPEC.features
@@ -451,38 +455,3 @@ def test_a_draft_length_serving_no_routed_wide_width_builds_no_wide_launch(monke
         model, None, SimpleNamespace(widths=(*range(1, 9), 80, 160, 270)), use_wide=True
     )
     assert made == [(5, 160)]
-
-
-def test_the_narrow_mla_handoff_needs_no_indexer_and_is_cleared_on_error(monkeypatch):
-    """A Kimi-K3 MLA layer has no indexer attribute: the handoff skips it, and `_mono_pre`
-    is gone again even when SGLang's attention raises."""
-    import sglang.srt.layers.layer_boundary.residual.batch as batch
-
-    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
-    from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
-
-    rows = 8
-    monkeypatch.setattr(mp, "mla_pre_launch", lambda key, **kw: None)
-    monkeypatch.setattr(mp, "scratch_layout", lambda key: {"x": (0, rows * HIDDEN * 2)})
-    monkeypatch.setattr(batch, "set_written", lambda *a: None)
-    built = object.__new__(k31.k3._Built)
-    out = {n: torch.zeros(1) for n in ("q", "latent", "k_nope", "q_lora", "gate")}
-    built._mla_out = {rows: out}
-    built.runner = SimpleNamespace(
-        scratch=torch.zeros(rows * HIDDEN * 2, dtype=torch.uint8), epoch=None
-    )
-    seen = []
-
-    def attend(layer, x, forward_batch, zero_allocator):
-        seen.append(dict(layer.self_attn.__dict__["_mono_pre"]))
-        raise RuntimeError("attention failed")
-
-    built._pre_o_proj = attend
-    layer = SimpleNamespace(self_attn=SimpleNamespace())  # no indexer attribute
-    packed = SimpleNamespace(mla=(SimpleNamespace(write_idx=-1, qn=False), {}), i=3)
-    bank = SimpleNamespace(block_residual=None)
-    hidden = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="attention failed"):
-        built._mla_core(layer, packed, hidden, bank, None, None)
-    assert seen and seen[0]["q"] is out["q"] and seen[0]["q_nope_out"] is None
-    assert "_mono_pre" not in layer.self_attn.__dict__

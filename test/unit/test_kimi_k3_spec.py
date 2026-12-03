@@ -77,7 +77,7 @@ def test_the_spec_is_tp8_and_covers_narrow_and_wide_rows():
     assert limits.tp_sizes == (8,)
     assert limits.widths[:MAX_ROWS] == tuple(range(1, MAX_ROWS + 1))
     if k3.WIDE:
-        assert limits.widths[MAX_ROWS:] == wide.wide_widths()
+        assert limits.widths[MAX_ROWS:] == wide.wide_widths(use_env=False)
     else:
         assert limits.widths == tuple(range(1, MAX_ROWS + 1))
 
@@ -527,6 +527,16 @@ _NO_OFFLOAD = dict(
     enable_flexkv=False,
     disaggregation_decode_enable_offload_kvcache=False,
 )
+_CFG_DEFAULTS = dict(
+    tp_size=8,
+    enable_two_batch_overlap=False,
+    moe_a2a_backend="none",
+    moe_dense_tp_size=None,
+    disable_attn_tp_gather=False,
+    disable_cuda_graph_padding=False,
+    enable_amd_monokernel=True,
+    _cuda_graph_config_locked=frozenset(),
+)
 
 
 def test_decode_context_parallel_is_served_on_the_a2a_exchange_only(monkeypatch):
@@ -546,7 +556,9 @@ def test_decode_context_parallel_is_served_on_the_a2a_exchange_only(monkeypatch)
         cuda_graph_max_bs_decode=16,
         max_running_requests=16,
         enable_linear_replayssm_spec=True,
+        cuda_graph_config=None,
         **_NO_OFFLOAD,
+        **_CFG_DEFAULTS,
     )
     base = k3._config_disable_reasons(SimpleNamespace(**cfg), K3)
     assert not any("--dcp-comm-backend" in r for r in base), base
@@ -575,7 +587,9 @@ def test_kv_offload_is_accepted_for_hicache_only(monkeypatch):
         cuda_graph_max_bs_decode=16,
         max_running_requests=16,
         enable_linear_replayssm_spec=True,
+        cuda_graph_config=None,
         **_NO_OFFLOAD,
+        **_CFG_DEFAULTS,
     )
     assert k3.Feature.KV_OFFLOAD in k3.SPEC.features
     base = k3._config_disable_reasons(SimpleNamespace(**cfg), K3)
@@ -608,7 +622,9 @@ def test_the_host_only_ring_refusal_follows_the_widths_this_draft_length_serves(
         cuda_graph_max_bs_decode=12,
         max_running_requests=12,
         enable_linear_replayssm_spec=True,
+        cuda_graph_config=None,
         **_NO_OFFLOAD,
+        **_CFG_DEFAULTS,
     )
     monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
     reasons = k3._config_disable_reasons(cfg, K3)
@@ -641,7 +657,9 @@ def test_kimi_k31_says_the_host_only_ring_refusal_once(monkeypatch):
         cuda_graph_max_bs_decode=16,
         max_running_requests=16,
         enable_linear_replayssm_spec=True,
+        cuda_graph_config=None,
         **_NO_OFFLOAD,
+        **_CFG_DEFAULTS,
     )
     assert any("request-scoped" in r for r in k3._config_disable_reasons(cfg, K3))
     reasons = k31._config_disable_reasons(cfg, K3)
@@ -649,10 +667,8 @@ def test_kimi_k31_says_the_host_only_ring_refusal_once(monkeypatch):
     assert len(ring) == 1 and "mamba slot" in ring[0], reasons
 
 
-def test_wide_config_guards_draft_tokens_and_request_scoped_ring(monkeypatch):
-    monkeypatch.setattr(k3, "WIDE", True)
-    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
-    bad_decode = SimpleNamespace(
+def _plain_decode_cfg(**overrides):
+    base = dict(
         dcp_size=1,
         attn_cp_size=1,
         enable_prefill_cp=False,
@@ -661,54 +677,599 @@ def test_wide_config_guards_draft_tokens_and_request_scoped_ring(monkeypatch):
         cuda_graph_max_bs_decode=16,
         max_running_requests=16,
         enable_linear_replayssm_spec=False,
+        cuda_graph_config=None,
         **_NO_OFFLOAD,
+        **_CFG_DEFAULTS,
     )
-    reasons = k3._config_disable_reasons(bad_decode, K3)
-    assert any("SGLANG_AMD_MONO_K3_WIDE=0" in r for r in reasons), reasons
-    # an unsupported draft length past MAX_ROWS rows is refused even with one request
-    ten = SimpleNamespace(
-        **{
-            **vars(bad_decode),
-            "speculative_algorithm": "DSPARK",
-            "speculative_num_draft_tokens": 10,
-            "cuda_graph_max_bs_decode": 1,
-            "max_running_requests": 1,
-        }
+    return SimpleNamespace(**{**base, **overrides})
+
+
+def _install_fresh_hook(monkeypatch, hook_name: str = "handle_monokernel"):
+    from sglang.srt.arg_groups import resolution_hooks
+    from sglang.srt.kernel_plugins.amd import binding as amd_binding
+
+    sgl_amd_mono.register_specs()
+    hooks: dict[str, list] = {}
+    monkeypatch.setattr(amd_binding, "device_isa", lambda: "gfx950")
+    monkeypatch.setattr(sgl_amd_mono, "_MONOKERNEL_HOOK_INSTALLED", False)
+    monkeypatch.setattr(resolution_hooks, "_OVERRIDABLE_HOOKS", frozenset({hook_name}))
+    monkeypatch.setattr(resolution_hooks, "_HOOKS", hooks)
+    sgl_amd_mono._install_monokernel_resolution_hook()
+    return resolution_hooks, hooks
+
+
+def _fresh_k3_specs():
+    import msgspec
+
+    from sgl_amd_mono.kimi_k31 import spec as k31
+
+    fresh_limits = msgspec.structs.replace(
+        k3.SPEC.devices["gfx950"], widths=k3._k3_widths()
+    )
+    k3_spec = msgspec.structs.replace(k3.SPEC, devices={"gfx950": fresh_limits})
+    k31_spec = msgspec.structs.replace(k31.SPEC, devices={"gfx950": fresh_limits})
+    k31_hf = SimpleNamespace(
+        text_config=SimpleNamespace(
+            **vars(K3.text_config), dsa_config={"index_topk": 2048}
+        )
+    )
+    return k3_spec, k31_spec, k31_hf
+
+
+def test_wide_config_falls_back_to_narrow_on_unsupported_draft_length(monkeypatch):
+    """Unsupported draft lengths (including plain decode) disable wide on kimi_k3
+    for L <= MAX_ROWS and refuse L > MAX_ROWS early at config validation."""
+    from sgl_amd_mono.kimi_k31 import wide
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    monkeypatch.delenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", raising=False)
+
+    plain_decode = _plain_decode_cfg()
+    assert k3._config_disable_reasons(plain_decode, K3) == []
+    assert k3._wide_step_shape(None, None, 16, 16) == (1, False)
+    assert k3._wide_step_shape(None, None, 0, 0) == (1, False)
+    assert wide.widths_at(1) == ()
+    assert k3._wide_build_rows((1, 8, 12, 16), 1) == []
+
+    # Unsupported L <= MAX_ROWS (e.g. L=4) falls back cleanly to narrow widths.
+    four = _plain_decode_cfg(
+        speculative_algorithm="DSPARK", speculative_num_draft_tokens=4
+    )
+    assert k3.SPEC.config_disable_reasons(four, K3) == []
+    assert k3._wide_step_shape("DSPARK", 4, 16, 16) == (4, False)
+    token = sgl_amd_mono._RESOLVING_CFG.set(four)
+    try:
+        assert k3.SPEC.widths("gfx950") == tuple(range(1, k3.MAX_ROWS + 1))
+    finally:
+        sgl_amd_mono._RESOLVING_CFG.reset(token)
+
+    # L > MAX_ROWS (e.g. L=10) has neither narrow nor wide widths and refuses early.
+    ten = _plain_decode_cfg(
+        speculative_algorithm="DSPARK", speculative_num_draft_tokens=10
     )
     reasons_ten = k3._config_disable_reasons(ten, K3)
-    assert any("SGLANG_AMD_MONO_K3_WIDE=0" in r for r in reasons_ten), reasons_ten
+    assert any("exceeds the narrow limit" in r for r in reasons_ten), reasons_ten
+    assert k3._wide_step_shape("DSPARK", 10, 16, 16) == (10, False)
+    assert wide.widths_at(10) == ()
+    assert k3._wide_build_rows((1, 8, 10, 20), 10) == []
 
-    narrow_decode = SimpleNamespace(
-        **{**vars(bad_decode), "cuda_graph_max_bs_decode": 4, "max_running_requests": 4}
+    # WIDE=0 skips wide-only bucket env parsing at L=6, and still refuses L=10.
+    monkeypatch.setattr(k3, "WIDE", False)
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "not_a_bucket")
+    six_cfg = _plain_decode_cfg(
+        speculative_algorithm="DSPARK", speculative_num_draft_tokens=6
     )
-    reasons_narrow = k3._config_disable_reasons(narrow_decode, K3)
-    assert not any("SGLANG_AMD_MONO_K3_WIDE=0" in r for r in reasons_narrow), (
-        reasons_narrow
+    assert k3.SPEC.config_disable_reasons(six_cfg, K3) == []
+    assert any(
+        "exceeds the narrow limit" in r for r in k3.SPEC.config_disable_reasons(ten, K3)
     )
 
-    monkeypatch.setattr(k3, "_host_only_mamba", lambda: True)
-    ring_cfg = SimpleNamespace(
-        dcp_size=8,
-        dcp_comm_backend="a2a",
-        attn_cp_size=1,
-        enable_prefill_cp=False,
+
+def test_locked_decode_capture_sizes_and_attn_tp_gather_refusals(monkeypatch):
+    """Locked decode batch sizes must include a routable positive narrow batch, and
+    attention-TP gather (mlp-sync padding) is refused early at config validation."""
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    monkeypatch.delenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", raising=False)
+
+    # Locked [4, 8] at L=4 has no narrow width; unlocked [4, 8] lets SGLang add 1, 2.
+    bs_48 = SimpleNamespace(decode=SimpleNamespace(bs=[4, 8], backend="full"))
+    unlocked_four = _plain_decode_cfg(
         speculative_algorithm="DSPARK",
-        speculative_num_draft_tokens=6,
-        cuda_graph_max_bs_decode=16,
-        max_running_requests=16,
+        speculative_num_draft_tokens=4,
+        cuda_graph_config=bs_48,
+    )
+    assert k3.SPEC.config_disable_reasons(unlocked_four, K3) == []
+    locked_four = _plain_decode_cfg(
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=4,
+        cuda_graph_config=bs_48,
+        _cuda_graph_config_locked={("decode", "bs")},
+    )
+    reasons_locked = k3.SPEC.config_disable_reasons(locked_four, K3)
+    assert any("batch size <= 2" in r for r in reasons_locked), reasons_locked
+
+    # Plain decode with max_running_requests=1 and locked bs=[2] clamps to [1].
+    locked_two_clamped = _plain_decode_cfg(
+        max_running_requests=1,
+        cuda_graph_config=SimpleNamespace(
+            decode=SimpleNamespace(bs=[2], backend="full")
+        ),
+        _cuda_graph_config_locked={("decode", "bs")},
+    )
+    reasons_clamped = k3.SPEC.config_disable_reasons(locked_two_clamped, K3)
+    assert any("batch size <= 1" in r for r in reasons_clamped), reasons_clamped
+
+    # Nonpositive locked batch sizes refuse early at both narrow and wide L.
+    for draft_l, bad_bs in ((4, [0, 4]), (6, [0, 1])):
+        locked_zero = _plain_decode_cfg(
+            speculative_algorithm="DSPARK",
+            speculative_num_draft_tokens=draft_l,
+            cuda_graph_config=SimpleNamespace(
+                decode=SimpleNamespace(bs=bad_bs, backend="full")
+            ),
+            _cuda_graph_config_locked={("decode", "bs")},
+        )
+        reasons_zero = k3.SPEC.config_disable_reasons(locked_zero, K3)
+        assert any("nonpositive" in r for r in reasons_zero), reasons_zero
+
+    # Non-integer locked batch sizes (e.g. JSON [1.5]) must be refused, not truncated via int().
+    locked_float = _plain_decode_cfg(
+        cuda_graph_config=SimpleNamespace(
+            decode=SimpleNamespace(bs=[1.5], backend="full")
+        ),
+        _cuda_graph_config_locked={("decode", "bs")},
+    )
+    reasons_float = k3.SPEC.config_disable_reasons(locked_float, K3)
+    assert any("non-integer" in r for r in reasons_float), reasons_float
+
+    # Attention-TP gathering triggers mlp-sync padding and is refused early.
+    gather_cfg = _plain_decode_cfg(
+        moe_dense_tp_size=8,
+        max_running_requests=7,
+        cuda_graph_config=SimpleNamespace(
+            decode=SimpleNamespace(bs=[1, 8], backend="full")
+        ),
+        _cuda_graph_config_locked={("decode", "bs")},
+    )
+    assert any(
+        "mlp-sync padding is on" in r
+        for r in k3.SPEC.config_disable_reasons(gather_cfg, K3)
+    )
+    assert k3._effective_req_cap(7, graphs_disabled=False, mul_base=2) == 8
+    assert k3._effective_req_cap(7, graphs_disabled=False, mul_base=8) == 8
+    assert k3._effective_req_cap(7, graphs_disabled=True, mul_base=8) == 7
+    assert k3.Feature.TWO_BATCH_OVERLAP not in k3.SPEC.features
+
+
+def test_spec_widths_scope_resolving_config_over_published_runtime(monkeypatch):
+    """handle_monokernel's resolution hook scopes the config being resolved over
+    any previously published engine, resets on error, and leaves validation pure."""
+    from sgl_amd_mono.kimi_k31 import wide
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    monkeypatch.delenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", raising=False)
+    resolution_hooks, _ = _install_fresh_hook(monkeypatch)
+
+    # Simulate Engine 1 already published as plain decode (L=1).
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_spec",
+        lambda: SimpleNamespace(
+            speculative_algorithm=None, speculative_num_draft_tokens=None
+        ),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=None)),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_schedule",
+        lambda: SimpleNamespace(max_running_requests=32),
+    )
+    k3_spec, k31_spec, k31_hf = _fresh_k3_specs()
+    narrow_only = tuple(range(1, k3.MAX_ROWS + 1))
+    l6_widths = (*narrow_only, *wide.widths_at(6))
+    assert k3_spec.widths("gfx950") == narrow_only
+
+    # Engine 2 has raw L=1 with a resolved override L=6: inside handle_monokernel,
+    # resolving_view(engine2) must expose L=6 over published Engine 1, then reset.
+    engine2 = _plain_decode_cfg(
+        speculative_algorithm="DFLASH",
+        speculative_num_draft_tokens=1,
+        max_running_requests=None,
         enable_linear_replayssm_spec=True,
-        **_NO_OFFLOAD,
+        _resolved_overrides=[("draft", {"speculative_num_draft_tokens": 6})],
     )
-    reasons_ring = k3._config_disable_reasons(ring_cfg, K3)
-    assert any("request-scoped ReplaySSM" in r for r in reasons_ring), reasons_ring
+    seen = []
 
-    narrow_ring = SimpleNamespace(
-        **{**vars(ring_cfg), "cuda_graph_max_bs_decode": 1, "max_running_requests": 1}
+    def handle_monokernel(sa):
+        cfg = sgl_amd_mono.resolving_config()
+        assert cfg.speculative_num_draft_tokens == 6
+        assert k31_spec.config_disable_reasons(cfg, k31_hf) == []
+        seen.append(k31_spec.widths("gfx950"))
+
+    resolution_hooks.run_hook(handle_monokernel, engine2)
+    assert seen == [l6_widths]
+    assert sgl_amd_mono.resolving_config() is None
+    assert k3_spec.widths("gfx950") == narrow_only
+
+    # A rejected probe inside handle_monokernel resets the scope cleanly.
+    k31_ten = _plain_decode_cfg(
+        speculative_algorithm="DFLASH",
+        speculative_num_draft_tokens=10,
+        enable_linear_replayssm_spec=True,
     )
-    reasons_narrow_ring = k3._config_disable_reasons(narrow_ring, K3)
-    assert not any("request-scoped ReplaySSM" in r for r in reasons_narrow_ring)
+    reasons_k31_ten = k31_spec.config_disable_reasons(k31_ten, k31_hf)
+    assert len(reasons_k31_ten) == 1 and "not one of" in reasons_k31_ten[0]
 
-    # _wide_will_run reads get_exec().graph.cuda_graph_max_bs_decode cleanly.
+    def handle_monokernel_reject(sa):
+        assert k3_spec.config_disable_reasons(sgl_amd_mono.resolving_config(), K3) == []
+        raise ValueError("tp_size 4 is not one of ['8']")
+
+    handle_monokernel_reject.__name__ = "handle_monokernel"
+    with pytest.raises(ValueError, match="tp_size 4"):
+        resolution_hooks.run_hook(handle_monokernel_reject, engine2)
+    assert sgl_amd_mono.resolving_config() is None
+    assert k3_spec.widths("gfx950") == narrow_only
+
+
+def test_exact_decode_graph_restoration_preserves_prefill_and_other_plugins(
+    monkeypatch,
+):
+    """When CUDA graph padding is disabled for Kimi-K3, undo only the built-in
+    hook's decode shrink while preserving later prefill overrides and decode caps."""
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
+    from sglang.srt.model_executor.cuda_graph_config import (
+        CudaGraphConfig,
+        PhaseConfig,
+        with_phase,
+    )
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
+    resolution_hooks, _ = _install_fresh_hook(monkeypatch)
+    k3_spec, _, _ = _fresh_k3_specs()
+
+    orig_graph = CudaGraphConfig(
+        decode=PhaseConfig(bs=list(range(1, 13)), max_bs=12, backend="full"),
+        prefill=PhaseConfig(backend="full"),
+    )
+    kimi_mc = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
+    )
+    nopad_sa = _plain_decode_cfg(
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=8,
+        max_running_requests=12,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=orig_graph,
+        _model_config=kimi_mc,
+    )
+
+    def handle_monokernel_nopad(sa):
+        cfg = sgl_amd_mono.resolving_config()
+        new_bs = covered_capture_sizes(
+            widths=k3_spec.widths("gfx950"),
+            tokens_per_request=8,
+            sizes=list(cfg.cuda_graph_config.decode.bs),
+        )
+        assert new_bs == [1, 11, 12]
+        shrunk = with_phase(
+            cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
+        )
+        declare_resolution(sa, "handle_monokernel", cuda_graph_config=shrunk)
+        # A later prefill-only declaration must not hide the built-in decode shrink.
+        declare_resolution(
+            sa,
+            "prefill_plugin",
+            cuda_graph_config=with_phase(shrunk, "prefill", backend="disabled"),
+        )
+
+    handle_monokernel_nopad.__name__ = "handle_monokernel"
+    resolution_hooks.run_hook(handle_monokernel_nopad, nopad_sa)
+    resolved_graph = resolving_view(nopad_sa).cuda_graph_config
+    assert resolved_graph.decode.bs == list(range(1, 13))
+    assert resolved_graph.decode.max_bs == 12
+    assert resolved_graph.prefill.backend == "disabled"
+
+    # Another plugin capping decode bs/max_bs after handle_monokernel stays intact.
+    capped_sa = _plain_decode_cfg(
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=8,
+        max_running_requests=12,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=orig_graph,
+        _model_config=kimi_mc,
+    )
+
+    def handle_monokernel_other_cap(sa):
+        cfg = sgl_amd_mono.resolving_config()
+        k3_spec.widths("gfx950")
+        shrunk = with_phase(cfg.cuda_graph_config, "decode", bs=[1, 11, 12], max_bs=12)
+        declare_resolution(sa, "handle_monokernel", cuda_graph_config=shrunk)
+        declare_resolution(
+            sa,
+            "other_plugin",
+            cuda_graph_config=with_phase(shrunk, "decode", bs=[1, 2, 3, 4], max_bs=4),
+        )
+
+    handle_monokernel_other_cap.__name__ = "handle_monokernel"
+    resolution_hooks.run_hook(handle_monokernel_other_cap, capped_sa)
+    capped_graph = resolving_view(capped_sa).cuda_graph_config
+    assert capped_graph.decode.bs == [1, 2, 3, 4]
+    assert capped_graph.decode.max_bs == 4
+
+    # With enable_amd_monokernel=False, shrinks stay untouched.
+    other_sa = _plain_decode_cfg(
+        enable_amd_monokernel=False,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=orig_graph,
+        _model_config=kimi_mc,
+    )
+
+    def handle_monokernel_off(sa):
+        cfg = sgl_amd_mono.resolving_config()
+        updated = with_phase(cfg.cuda_graph_config, "prefill", backend="disabled")
+        updated = with_phase(updated, "decode", bs=[1, 2, 3, 4], max_bs=4)
+        declare_resolution(sa, "handle_monokernel", cuda_graph_config=updated)
+
+    handle_monokernel_off.__name__ = "handle_monokernel"
+    resolution_hooks.run_hook(handle_monokernel_off, other_sa)
+    other_graph = resolving_view(other_sa).cuda_graph_config
+    assert other_graph.prefill.backend == "disabled"
+    assert other_graph.decode.bs == [1, 2, 3, 4]
+    assert other_graph.decode.max_bs == 4
+
+
+def test_exact_decode_graph_restoration_skips_non_kimi_amd_specs(monkeypatch):
+    """Exact-graph restoration is scoped to Kimi-K3/K3.1 and never reintroduces
+    graphs that handle_monokernel pruned for other AMD specs like DeepSeek-V4."""
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
+    from sglang.srt.model_executor.cuda_graph_config import (
+        CudaGraphConfig,
+        PhaseConfig,
+        with_phase,
+    )
+
+    resolution_hooks, _ = _install_fresh_hook(monkeypatch)
+    orig_graph = CudaGraphConfig(
+        decode=PhaseConfig(bs=list(range(1, 9)), max_bs=8, backend="full"),
+        prefill=PhaseConfig(backend="full"),
+    )
+    k3_spec, _, _ = _fresh_k3_specs()
+    dsv4_sa = _plain_decode_cfg(
+        max_running_requests=8,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=orig_graph,
+        _model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+        ),
+    )
+
+    def handle_monokernel_dsv4(sa):
+        cfg = sgl_amd_mono.resolving_config()
+        # Even if an inner diagnostic queries Kimi widths, DeepSeek-V4 stays untouched.
+        k3_spec.widths("gfx950")
+        # DeepSeek-V4 plain-decode widths (1, 2, 4, 7, 8) omit 3, 5, 6.
+        new_bs = covered_capture_sizes(
+            widths=(1, 2, 4, 7, 8),
+            tokens_per_request=1,
+            sizes=list(cfg.cuda_graph_config.decode.bs),
+        )
+        assert new_bs == [1, 2, 4, 7, 8]
+        declare_resolution(
+            sa,
+            "handle_monokernel",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
+            ),
+        )
+
+    handle_monokernel_dsv4.__name__ = "handle_monokernel"
+    resolution_hooks.run_hook(handle_monokernel_dsv4, dsv4_sa)
+    dsv4_graph = resolving_view(dsv4_sa).cuda_graph_config
+    assert dsv4_graph.decode.bs == [1, 2, 4, 7, 8]
+
+    # Mixed architectures where DeepSeek-V4 is selected first must NOT trigger Kimi restoration.
+    mixed_arch_sa = _plain_decode_cfg(
+        max_running_requests=8,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=orig_graph,
+        _model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v4",
+                architectures=[
+                    "DeepseekV4ForCausalLM",
+                    "KimiK3ForConditionalGeneration",
+                ],
+            )
+        ),
+    )
+    resolution_hooks.run_hook(handle_monokernel_dsv4, mixed_arch_sa)
+    assert resolving_view(mixed_arch_sa).cuda_graph_config.decode.bs == [1, 2, 4, 7, 8]
+
+    # A separately registered non-Kimi spec cloned from _K3MonoSpec must not match.
+    import sys
+    import types
+
+    import msgspec
+
+    clone_mod = types.ModuleType("_distinct_k3_clone")
+    clone_mod.SPEC = msgspec.structs.replace(k3.SPEC, name=k3.SPEC.name)
+    monkeypatch.setitem(sys.modules, "_distinct_k3_clone", clone_mod)
+    monkeypatch.setitem(
+        registry._REGISTRY[sgl_amd_mono.BACKEND],
+        ("DistinctK3CloneModel", None),
+        "_distinct_k3_clone:SPEC",
+    )
+    clone_sa = _plain_decode_cfg(
+        max_running_requests=8,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=orig_graph,
+        _model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DistinctK3CloneModel"])
+        ),
+    )
+    resolution_hooks.run_hook(handle_monokernel_dsv4, clone_sa)
+    assert resolving_view(clone_sa).cuda_graph_config.decode.bs == [1, 2, 4, 7, 8]
+
+
+def test_exact_decode_graph_restoration_preserves_dropped_sizes_when_adding(
+    monkeypatch,
+):
+    """A built-in override that both adds (11) and removes (3) from [1, 3, 12]
+    restores the dropped exact batch size 3 while keeping added 11."""
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
+    from sglang.srt.model_executor.cuda_graph_config import (
+        CudaGraphConfig,
+        PhaseConfig,
+        with_phase,
+    )
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
+    resolution_hooks, _ = _install_fresh_hook(monkeypatch)
+    k3_spec, _, _ = _fresh_k3_specs()
+    mixed_graph = CudaGraphConfig(
+        decode=PhaseConfig(bs=[1, 3, 12], max_bs=12, backend="full"),
+        prefill=PhaseConfig(backend="full"),
+    )
+    mixed_sa = _plain_decode_cfg(
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=8,
+        max_running_requests=12,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=mixed_graph,
+        _model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
+        ),
+    )
+
+    def handle_monokernel_mixed(sa):
+        cfg = sgl_amd_mono.resolving_config()
+        new_bs = covered_capture_sizes(
+            widths=k3_spec.widths("gfx950"),
+            tokens_per_request=8,
+            sizes=list(cfg.cuda_graph_config.decode.bs),
+        )
+        assert new_bs == [1, 11, 12]
+        declare_resolution(
+            sa,
+            "handle_monokernel",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
+            ),
+        )
+
+    handle_monokernel_mixed.__name__ = "handle_monokernel"
+    resolution_hooks.run_hook(handle_monokernel_mixed, mixed_sa)
+    assert resolving_view(mixed_sa).cuda_graph_config.decode.bs == [1, 3, 11, 12]
+
+
+def test_legacy_handle_amd_monokernel_hook_scopes_and_restores_exact_graphs(
+    monkeypatch,
+):
+    """Legacy SGLang (#46036) registers under handle_amd_monokernel, scopes
+    resolving_config(), restores Kimi-K3 exact decode graphs, and register_specs()
+    installs exactly one supported hook against unmodified _OVERRIDABLE_HOOKS."""
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
+    from sglang.srt.model_executor.cuda_graph_config import (
+        CudaGraphConfig,
+        PhaseConfig,
+        with_phase,
+    )
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
+    resolution_hooks, legacy_hooks = _install_fresh_hook(
+        monkeypatch, hook_name="handle_amd_monokernel"
+    )
+    assert len(legacy_hooks.get("handle_amd_monokernel", ())) == 1
+    k3_spec, _, _ = _fresh_k3_specs()
+
+    orig_graph = CudaGraphConfig(
+        decode=PhaseConfig(bs=list(range(1, 13)), max_bs=12, backend="full"),
+        prefill=PhaseConfig(backend="full"),
+    )
+    legacy_sa = _plain_decode_cfg(
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=8,
+        max_running_requests=12,
+        disable_cuda_graph_padding=True,
+        cuda_graph_config=orig_graph,
+        _model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+        ),
+    )
+    seen = []
+
+    def handle_amd_monokernel(sa):
+        cfg = sgl_amd_mono.resolving_config()
+        seen.append(cfg.speculative_num_draft_tokens)
+        new_bs = covered_capture_sizes(
+            widths=k3_spec.widths("gfx950"),
+            tokens_per_request=8,
+            sizes=list(cfg.cuda_graph_config.decode.bs),
+        )
+        assert new_bs == [1, 11, 12]
+        declare_resolution(
+            sa,
+            "handle_amd_monokernel",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
+            ),
+        )
+
+    resolution_hooks.run_hook(handle_amd_monokernel, legacy_sa)
+    assert seen == [8]
+    assert sgl_amd_mono.resolving_config() is None
+    assert resolving_view(legacy_sa).cuda_graph_config.decode.bs == list(range(1, 13))
+
+    # Verify register_specs() against unmodified _OVERRIDABLE_HOOKS installs 1 hook.
+    monkeypatch.undo()
+    real_hooks: dict[str, list] = {}
+    monkeypatch.setattr(sgl_amd_mono, "_MONOKERNEL_HOOK_INSTALLED", False)
+    monkeypatch.setattr(resolution_hooks, "_HOOKS", real_hooks)
+    sgl_amd_mono.register_specs()
+    assert sgl_amd_mono._MONOKERNEL_HOOK_INSTALLED is True
+    assert sum(len(v) for v in real_hooks.values()) == 1
+
+
+def test_wide_buckets_env_validation_and_live_spec_widths(monkeypatch):
+    """Live SGLANG_AMD_MONO_K31_WIDE_BUCKETS overrides govern SPEC.widths() directly
+    while static DeviceLimits stays env-free and invalid overrides refuse early."""
+    from sgl_amd_mono.kimi_k31 import wide
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
+    monkeypatch.delenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", raising=False)
+    k3_spec, _, _ = _fresh_k3_specs()
+    narrow_only = tuple(range(1, k3.MAX_ROWS + 1))
+
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "72")
+    assert k3._k3_widths() == (*narrow_only, *wide.wide_widths(use_env=False))
+    bad_bucket_cfg = _plain_decode_cfg(
+        speculative_algorithm="DSPARK", speculative_num_draft_tokens=6
+    )
+    bad_reasons = k3.SPEC.config_disable_reasons(bad_bucket_cfg, K3)
+    assert any("SGLANG_AMD_MONO_K31_WIDE_BUCKETS" in r for r in bad_reasons), (
+        bad_reasons
+    )
+    assert k3.SPEC.config_disable_reasons(_plain_decode_cfg(), K3) == []
+
     monkeypatch.setattr(
         "sglang.srt.runtime_context.get_spec",
         lambda: SimpleNamespace(
@@ -717,178 +1278,330 @@ def test_wide_config_guards_draft_tokens_and_request_scoped_ring(monkeypatch):
     )
     monkeypatch.setattr(
         "sglang.srt.runtime_context.get_exec",
-        lambda: SimpleNamespace(graph=SimpleNamespace(cuda_graph_max_bs_decode=16)),
+        lambda: SimpleNamespace(graph=SimpleNamespace(cuda_graph_config=None)),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_schedule",
+        lambda: SimpleNamespace(max_running_requests=12),
+    )
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "288")
+    assert tuple(w for w in k3_spec.widths("gfx950") if w > k3.MAX_ROWS) == ()
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
+    assert tuple(w for w in k3_spec.widths("gfx950") if w > k3.MAX_ROWS) == (66, 72)
+
+
+def test_host_only_replayssm_config_refusals(monkeypatch):
+    """Host-only ReplaySSM refusal respects capture batch sizes, unlocked capture
+    alignment up to max(sizes), and eager mode."""
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: True)
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+
+    ring_cfg = _plain_decode_cfg(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        enable_linear_replayssm_spec=True,
+    )
+    reasons_ring = k3._config_disable_reasons(ring_cfg, K3)
+    assert any("request-scoped ReplaySSM" in r for r in reasons_ring), reasons_ring
+
+    narrow_ring = _plain_decode_cfg(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=1,
+        max_running_requests=1,
+        enable_linear_replayssm_spec=True,
+    )
+    assert not any(
+        "request-scoped ReplaySSM" in r
+        for r in k3._config_disable_reasons(narrow_ring, K3)
+    )
+
+    full_narrow_cfg = SimpleNamespace(decode=SimpleNamespace(bs=[1], backend="full"))
+    narrow_graph_ring = _plain_decode_cfg(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=1,
+        max_running_requests=16,
+        enable_linear_replayssm_spec=True,
+        cuda_graph_config=full_narrow_cfg,
+    )
+    assert not any(
+        "request-scoped ReplaySSM" in r
+        for r in k3._config_disable_reasons(narrow_graph_ring, K3)
+    )
+
+    # Unlocked sizes align up to max(sizes), catching host-only ReplaySSM early.
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "288")
+    unlocked_align_ring = _plain_decode_cfg(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=48,
+        max_running_requests=48,
+        enable_linear_replayssm_spec=True,
+        cuda_graph_config=SimpleNamespace(
+            decode=SimpleNamespace(bs=[1, 2, 4, 8, 16, 32, 48], backend="full")
+        ),
+    )
+    assert any(
+        "request-scoped ReplaySSM" in r
+        for r in k3._config_disable_reasons(unlocked_align_ring, K3)
+    )
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+
+    disabled_cfg = SimpleNamespace(decode=SimpleNamespace(bs=[1], backend="disabled"))
+    eager_ring = _plain_decode_cfg(
+        dcp_size=8,
+        dcp_comm_backend="a2a",
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        cuda_graph_max_bs_decode=1,
+        max_running_requests=16,
+        enable_linear_replayssm_spec=True,
+        cuda_graph_config=disabled_cfg,
+    )
+    assert any(
+        "request-scoped ReplaySSM" in r
+        for r in k3._config_disable_reasons(eager_ring, K3)
+    )
+
+
+def test_wide_will_run_and_model_disable_reasons_respect_caps(monkeypatch):
+    """_wide_will_run() and SPEC.widths() honor max_running_requests and
+    graph-vs-eager mode."""
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: True)
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
+    k3_spec, _, _ = _fresh_k3_specs()
+
+    full_narrow_cfg = SimpleNamespace(decode=SimpleNamespace(bs=[1], backend="full"))
+    disabled_cfg = SimpleNamespace(decode=SimpleNamespace(bs=[1], backend="disabled"))
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_spec",
+        lambda: SimpleNamespace(
+            speculative_algorithm="DSPARK", speculative_num_draft_tokens=6
+        ),
     )
     monkeypatch.setattr(
         "sglang.srt.runtime_context.get_schedule",
         lambda: SimpleNamespace(max_running_requests=16),
     )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(cuda_graph_max_bs_decode=16, cuda_graph_config=None)
+        ),
+    )
     assert k3._wide_will_run() is True
 
-
-def test_mla_build_accepts_quark_fp8_without_indexer(monkeypatch, caplog):
-    import torch
-    from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
-
-    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
-    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-    from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
-
     monkeypatch.setattr(
-        "sglang.srt.runtime_context.get_parallel",
-        lambda: SimpleNamespace(attn_dcp_size=1),
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_max_bs_decode=1, cuda_graph_config=full_narrow_cfg
+            )
+        ),
+    )
+    assert k3._wide_will_run() is False
+
+    # With graphs disabled, max_running_requests=1 stays narrow and =2 goes wide.
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_schedule",
+        lambda: SimpleNamespace(max_running_requests=1),
     )
     monkeypatch.setattr(
-        "sglang.srt.layers.quantization.fp8_utils.use_aiter_bpreshuffle_gemm",
-        lambda rows: True,
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_max_bs_decode=16, cuda_graph_config=disabled_cfg
+            )
+        ),
     )
+    assert k3._wide_will_run() is False
+    assert k3_spec.widths("gfx950") == tuple(range(1, 7))
+    assert k3._wide_build_rows([6], 6) == []
 
-    def fp8_lin(rows, cols):
-        scheme = QuarkW8A8Fp8(
-            {"qscheme": "per_channel"},
-            {"qscheme": "per_channel", "is_dynamic": True},
-        )
-        return SimpleNamespace(
-            weight=torch.zeros(rows, cols, dtype=torch.float8_e4m3fn).t(),
-            weight_scale=torch.ones(rows, 1, dtype=torch.float32),
-            scheme=scheme,
-        )
+    # Graph mode also respects max_running_requests=1 with locked bs=[1, 2].
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_max_bs_decode=2,
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(bs=[1, 2], backend="full")
+                ),
+            )
+        ),
+    )
+    assert k3._wide_will_run() is False
+    assert [w for w in k3_spec.widths("gfx950") if w % 6 == 0] == [6]
 
-    def make_layer(g_bf16=False, with_indexer=False):
-        g_proj = (
-            SimpleNamespace(weight=torch.zeros(mp.GATE, HIDDEN, dtype=torch.bfloat16))
-            if g_bf16
-            else fp8_lin(mp.GATE, HIDDEN)
-        )
-        attn = SimpleNamespace(
-            fused_qkv_a_proj_with_mqa=fp8_lin(mp.LATW, HIDDEN),
-            g_proj=g_proj,
-            q_b_proj=fp8_lin(mp.QB, mp.QL),
-            q_a_layernorm=SimpleNamespace(
-                weight=torch.ones(mp.QL, dtype=torch.bfloat16), variance_epsilon=1e-6
-            ),
-            kv_a_layernorm=SimpleNamespace(
-                weight=torch.ones(mp.KV, dtype=torch.bfloat16), variance_epsilon=1e-6
-            ),
-            w_kc=torch.zeros(mp.NHQ, mp.QN, mp.KV, dtype=torch.bfloat16),
-            w_scale=1.0,
-            indexer=SimpleNamespace() if with_indexer else None,
-        )
-        return SimpleNamespace(
-            layer_id=3,
-            prev_valid_blocks=2,
-            is_block_write_layer=True,
-            self_attention_res_norm=SimpleNamespace(
-                weight=torch.ones(HIDDEN, dtype=torch.bfloat16), variance_epsilon=1e-5
-            ),
-            self_attention_res_proj=SimpleNamespace(
-                weight=torch.ones(1, HIDDEN, dtype=torch.bfloat16)
-            ),
-            input_layernorm=SimpleNamespace(
-                weight=torch.ones(HIDDEN, dtype=torch.bfloat16), variance_epsilon=1e-5
-            ),
-            self_attn=attn,
-        )
+    # Eager plain decode with max_running_requests=1 caps narrow widths to (1,).
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_max_bs_decode=16, cuda_graph_config=disabled_cfg
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_spec",
+        lambda: SimpleNamespace(
+            speculative_algorithm=None, speculative_num_draft_tokens=None
+        ),
+    )
+    assert k3_spec.widths("gfx950") == (1,)
 
-    key, weights = k3._mla_build(make_layer(), 8)
-    assert key.has_indexer is False
-    # a layer whose attention has no indexer attribute at all builds the same way
-    bare = make_layer()
-    del bare.self_attn.indexer
-    assert k3._mla_build(bare, 8)[0].has_indexer is False
-    assert key.qkv_fmt == wfmt.FP8_SHUFFLED
-    assert key.qb_fmt == wfmt.FP8_SHUFFLED
-    assert weights["w_qkv_s"].numel() == mp.LATW
-    assert weights["w_g_s"].numel() == mp.GATE
-    assert weights["w_qb_s"].numel() == mp.QB
-
-    import logging
-
-    biased = make_layer()
-    biased.self_attn.g_proj.bias = torch.zeros(mp.GATE, dtype=torch.bfloat16)
-    with caplog.at_level(logging.INFO):
-        assert k3._mla_build(biased, 8) is None
-        assert k3._mla_build(make_layer(g_bf16=True), 8) is None
-        assert k3._mla_build(make_layer(with_indexer=True), 8) is None
-    assert "w_qkv format" in caplog.text
-    assert "g_proj has a bias" in caplog.text
-
-    # a bf16 layer with an indexer builds; a bias on any indexer projection falls back
-    def bf_lin(rows, cols):
-        return SimpleNamespace(
-            weight=torch.zeros(rows, cols, dtype=torch.bfloat16), bias=None
-        )
-
-    def indexed(bias_on=None):
-        layer = make_layer()
-        attn = layer.self_attn
-        attn.fused_qkv_a_proj_with_mqa = bf_lin(mp.LATW, HIDDEN)
-        attn.g_proj = bf_lin(mp.GATE, HIDDEN)
-        attn.q_b_proj = bf_lin(mp.QB, mp.QL)
-        attn.indexer = SimpleNamespace(
-            wk=bf_lin(mp.IK, HIDDEN),
-            weights_proj=bf_lin(mp.IW, HIDDEN),
-            wq_b=bf_lin(mp.IQ, mp.QL),
-        )
-        if bias_on:
-            getattr(attn.indexer, bias_on).bias = torch.zeros(1, dtype=torch.bfloat16)
-        return layer
-
-    assert k3._mla_build(indexed(), 8)[0].has_indexer is True
-    with caplog.at_level(logging.INFO):
-        for m in ("wk", "weights_proj", "wq_b"):
-            assert k3._mla_build(indexed(m), 8) is None, m
-    assert "biased ['wq_b']" in caplog.text
-    # an indexer-free candidate without q_b_proj falls back with the reason
-    no_qb = make_layer()
-    del no_qb.self_attn.q_b_proj
-    with caplog.at_level(logging.INFO):
-        assert k3._mla_build(no_qb, 8) is None
-    assert "q_b_proj is missing" in caplog.text
-    assert "indexer layers require bf16" in caplog.text
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_spec",
+        lambda: SimpleNamespace(
+            speculative_algorithm="DSPARK", speculative_num_draft_tokens=6
+        ),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_schedule",
+        lambda: SimpleNamespace(max_running_requests=2),
+    )
+    assert k3._wide_will_run() is True
+    routed_two = [w for w in k3_spec.widths("gfx950") if w % 6 == 0]
+    assert routed_two == [6, 12]
+    assert k3._wide_build_rows(routed_two, 6) == [12]
 
 
-def test_mla_pre_launch_refuses_an_indexer_layer_without_its_outputs(monkeypatch):
-    """With an indexer, stages 1 and 2 write its projections: with every other operand
-    valid, each missing indexer buffer stops the launch before dispatch."""
-    import pytest
+def test_model_disable_reasons_checks_hip_and_replayssm_only_when_wide(monkeypatch):
+    """Missing MoE HIP paths, host-only ReplaySSM, and unified-memory ReplaySSM refuse
+    when wide will run and stay allowed when narrow; both pre- and post-#51369 MoE
+    layouts pass when their required HIP methods are present."""
+    from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+    from sgl_amd_mono.kimi_k31 import wide
+
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: True)
+    monkeypatch.setattr(k3, "_unified_memory_enabled", lambda: True)
+    monkeypatch.setattr(k1_mod, "_state_config", lambda: (False, []))
+    monkeypatch.setattr(k1_mod, "_validate_in_proj_operands", lambda attn: None)
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_exec",
+        lambda: SimpleNamespace(
+            mamba=SimpleNamespace(enable_linear_replayssm_spec=True)
+        ),
+    )
+    layer = _fake_layer(kda=True)
+    layer.self_attn.qkv_conv1d = object()
+    monkeypatch.setattr(k3, "_wide_will_run", lambda: True)
+    reasons_wide = _reasons(monkeypatch, layer)
+    assert any("KimiK3MoE lacks gfx950 HIP paths" in r for r in reasons_wide), (
+        reasons_wide
+    )
+    assert k3.HOST_ONLY_RING_REASON in reasons_wide
+    assert k3.UNIFIED_RING_REASON in reasons_wide
+    monkeypatch.setattr(k3, "_wide_will_run", lambda: False)
+    assert _reasons(monkeypatch, layer) == []
+
+    # Both pre-#51369 (attrs directly on moe) and post-#51369 (attrs on moe._hip) pass.
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: False)
+    monkeypatch.setattr(k3, "_unified_memory_enabled", lambda: False)
+    monkeypatch.setattr(k3, "_wide_will_run", lambda: True)
+    hip_attrs = {attr: object() for attr in wide._REQUIRED_MOE_HIP_ATTRS}
+    pre_layer = _fake_layer(kda=True)
+    pre_layer.self_attn.qkv_conv1d = object()
+    for attr, val in hip_attrs.items():
+        setattr(pre_layer.mlp, attr, val)
+    assert _reasons(monkeypatch, pre_layer) == []
+    post_layer = _fake_layer(kda=False)
+    post_layer.mlp._hip = SimpleNamespace(**hip_attrs)
+    assert _reasons(monkeypatch, post_layer) == []
+
+    # Non-KDA (DSA) layers lacking HIP paths also refuse when wide runs.
+    dsa_layer = _fake_layer(kda=False)
+    reasons_dsa_wide = _reasons(monkeypatch, dsa_layer)
+    assert any("KimiK3MoE lacks gfx950 HIP paths" in r for r in reasons_dsa_wide), (
+        reasons_dsa_wide
+    )
+    monkeypatch.setattr(k3, "_wide_will_run", lambda: False)
+    assert _reasons(monkeypatch, dsa_layer) == []
+
+
+def test_unified_memory_replayssm_refused_in_wide_config(monkeypatch):
+    """Wide Kimi-K3 refuses --enable-unified-memory with ReplaySSM (request-scoped rings),
+    while narrow-only serving (unsupported L or WIDE=0) stays allowed."""
+    monkeypatch.setattr(k3, "WIDE", True)
+    monkeypatch.setattr(k3, "_host_only_mamba", lambda: False)
+    monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
+    monkeypatch.setattr(k3, "_cfg_needs_attn_tp_gather", lambda cfg: False)
+    wide_cfg = _plain_decode_cfg(
+        speculative_algorithm="DSPARK",
+        speculative_num_draft_tokens=6,
+        enable_linear_replayssm_spec=True,
+        enable_unified_memory=True,
+    )
+    assert k3.UNIFIED_RING_REASON in k3._config_disable_reasons(wide_cfg, K3)
+    narrow_cfg = _plain_decode_cfg(
+        speculative_algorithm=None,
+        speculative_num_draft_tokens=None,
+        enable_linear_replayssm_spec=True,
+        enable_unified_memory=True,
+    )
+    assert k3._config_disable_reasons(narrow_cfg, K3) == []
+
+
+def test_mla_build_skips_layers_without_indexer_or_weight(monkeypatch):
+    """Narrow mla_pre stays disabled on indexer-free layers (e.g. Kimi-K3) and
+    indexed layers whose fused/q_b projections lack a plain .weight attribute."""
     import torch
+    from sglang.srt import runtime_context
 
-    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
-    from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(attn_dcp_size=1)
+    )
+    attn_no_idx = SimpleNamespace(
+        fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=torch.zeros(1)),
+        indexer=None,
+    )
+    attn_missing_idx = SimpleNamespace(
+        fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=torch.zeros(1)),
+    )
+    assert k3._mla_build(SimpleNamespace(self_attn=attn_no_idx), 8) is None
+    assert k3._mla_build(SimpleNamespace(self_attn=attn_missing_idx), 8) is None
 
-    dispatched = []
-    monkeypatch.setattr(mp, "build", lambda key: "launcher")
-    monkeypatch.setattr(mp, "_run_compiled", lambda *a: dispatched.append(a))
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: "stream")
+    # Indexed MLA layer with qweight-only fused_qkv_a_proj_with_mqa or missing q_b_proj
+    # falls back cleanly instead of raising AttributeError.
+    norm = SimpleNamespace(weight=torch.zeros(1), variance_epsilon=1e-6)
+    res_proj = SimpleNamespace(weight=torch.zeros(7168, dtype=torch.bfloat16))
+    attn_qweight = SimpleNamespace(
+        fused_qkv_a_proj_with_mqa=SimpleNamespace(qweight=torch.zeros(1)),
+        indexer=SimpleNamespace(),
+        q_a_layernorm=norm,
+        kv_a_layernorm=norm,
+    )
+    layer_qweight = SimpleNamespace(
+        layer_idx=17,
+        self_attn=attn_qweight,
+        self_attention_res_norm=norm,
+        self_attention_res_proj=res_proj,
+        input_layernorm=norm,
+    )
+    assert k3._mla_build(layer_qweight, 8) is None
 
-    def bf(*shape):
-        return torch.empty(*shape, dtype=torch.bfloat16)
 
-    key = mp.MlaPreBuild(tokens=8, nblocks=3)
-    assert key.has_indexer
-    w = dict(
-        ares_nw=bf(HIDDEN), ares_qk=bf(HIDDEN), in_nw=bf(HIDDEN),
-        w_qkv=bf(mp.LATW, HIDDEN), w_g=bf(mp.GATE, HIDDEN), w_qb=bf(mp.QB, mp.QL),
-        w_k=bf(mp.IK, HIDDEN), w_p=bf(mp.IW, HIDDEN), w_iq=bf(mp.IQ, mp.QL),
-        q_nw=bf(mp.QL), kv_nw=bf(mp.KV),
-    )  # fmt: skip
-    full = dict(
-        q=bf(8, mp.QB), latent=bf(8, mp.KV + mp.ROPE), k_nope=bf(8, mp.KV),
-        q_lora=bf(8, mp.QL), gate=bf(8, mp.GATE),
-        idx_q=bf(8, mp.IQ), idx_k=bf(8, mp.IK), idx_w=bf(8, mp.IW),
-    )  # fmt: skip
-    kw = dict(prefix=bf(8, HIDDEN), blocks=bf(8, 8, HIDDEN), w=w, scratch=bf(1),
-              layer=3, epoch=torch.zeros(1, dtype=torch.int32))  # fmt: skip
-    mp.mla_pre_launch(key, out=full, **kw)
-    assert len(dispatched) == 1
-    for gone in ("idx_q", "idx_k", "idx_w"):
-        out = {n: t for n, t in full.items() if n != gone}
-        with pytest.raises(AssertionError, match=f"lacks \\['{gone}'\\]"):
-            mp.mla_pre_launch(key, out=out, **kw)
-        # a buffer with too few rows, or the wrong columns, is refused as well
-        cols = full[gone].shape[1]
-        for bad in (bf(7, cols), bf(8, cols + 32)):
-            with pytest.raises(AssertionError, match=gone):
-                mp.mla_pre_launch(key, out={**full, gone: bad}, **kw)
-    assert len(dispatched) == 1
+def test_runtime_graph_mul_base_falls_back_to_utils_common(monkeypatch):
+    from sglang.srt.layers import dp_attention
+    from sglang.srt.utils import common
+
+    monkeypatch.delattr(
+        dp_attention, "get_cuda_graph_batch_size_alignment", raising=False
+    )
+    monkeypatch.setattr(
+        common, "get_cuda_graph_batch_size_alignment", lambda: 8, raising=False
+    )
+    assert k3._runtime_graph_mul_base() == 8

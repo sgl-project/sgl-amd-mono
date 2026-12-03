@@ -82,10 +82,29 @@ def test_every_recipe_bucket_fits_one_round(point: str) -> None:
     assert not over, (point, over)
 
 
-def _routed(L: int) -> set:
-    """Request counts the spec routes to a launch at L draft tokens: the binding takes every
-    width of MonoSpec.widths (1 .. NARROW, then wide_widths) that is a multiple of L."""
-    widths = (*range(1, wide.NARROW + 1), *wide.wide_widths())
+def _routed(L: int, max_reqs: int | None = None) -> set:
+    """Request counts k31.SPEC routes to a launch at L draft tokens and request cap."""
+    from types import SimpleNamespace
+
+    import sgl_amd_mono
+    from sgl_amd_mono.kimi_k31 import spec as k31
+
+    cfg = SimpleNamespace(
+        speculative_algorithm="DFLASH",
+        speculative_num_draft_tokens=L,
+        max_running_requests=max_reqs,
+        cuda_graph_config=None,
+        enable_two_batch_overlap=False,
+        moe_a2a_backend="none",
+        moe_dense_tp_size=None,
+        disable_attn_tp_gather=False,
+        tp_size=8,
+    )
+    token = sgl_amd_mono._RESOLVING_CFG.set(cfg)
+    try:
+        widths = k31.SPEC.widths("gfx950")
+    finally:
+        sgl_amd_mono._RESOLVING_CFG.reset(token)
     return {w // L for w in widths if w % L == 0}
 
 
@@ -93,9 +112,12 @@ def test_every_recipe_step_is_routed_to_a_launch(monkeypatch) -> None:
     """Every request count each point runs reaches a launch (one that does not runs SGLang's
     whole step, or pads to the next graph), and a step past NARROW rows is one the wide
     launch built for the point's L and cap serves, not another L's width left to SGLang."""
+    from sgl_amd_mono.kimi_k3 import spec as k3
+
+    monkeypatch.setattr(k3, "WIDE", True)
     monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
     missing = {
-        point: sorted(set(range(1, max_reqs + 1)) - _routed(L))
+        point: sorted(set(range(1, max_reqs + 1)) - _routed(L, max_reqs))
         for point, (L, max_reqs) in RECIPE.items()
     }
     assert not any(missing.values()), missing
@@ -114,6 +136,9 @@ def test_every_recipe_step_is_routed_to_a_launch(monkeypatch) -> None:
 def test_every_draft_length_serves_every_request_count(monkeypatch) -> None:
     """Each L serves 2 .. REQ_BUCKETS[-1] requests: no width is dropped because another
     draft length reads it as more requests than a bucket holds."""
+    from sgl_amd_mono.kimi_k3 import spec as k3
+
+    monkeypatch.setattr(k3, "WIDE", True)
     monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
     want = {
         L: {r for r in range(2, wide.REQ_BUCKETS[-1] + 1) if L * r > wide.NARROW}

@@ -60,13 +60,12 @@ SGLANG_READS = {
     # the new dev_amd moved KimiK3MoE's ROCm paths into kimi_k3_amd
     # NextAttnRead.max_tokens: the row cap of SGLang's column tail, which
     # _column_exit must not exceed
-    # sglang#51369 moved them onto KimiK3MoEHip (moe._hip) and dropped the a8w4 entry's underscore;
-    # _moe_hip / _routed_a8w4 read either layout
     "srt/models/kimi_k3_amd/moe.py": (
         "max_tokens",
         "_vector_aligned",
         "_forward_shared_casting_routed",
         # read off KimiK3MoE._hip (_tail_front, _column_exit, _exit_stream)
+        "next_attn_read",
         "_defer_routed_cast_eligible",
         "_fused_latent_tail_eligible",
         "_column_tail_and_next_read",
@@ -224,7 +223,24 @@ def tokens() -> int:
 def req_buckets() -> tuple:
     # SGLANG_AMD_MONO_K31_WIDE_BUCKETS lists rows at 8 tokens a request
     env = os.environ.get("SGLANG_AMD_MONO_K31_WIDE_BUCKETS")
-    return tuple(sorted(int(x) // 8 for x in env.split(","))) if env else REQ_BUCKETS
+    if not env:
+        return REQ_BUCKETS
+    out = []
+    for raw in env.split(","):
+        item = raw.strip()
+        try:
+            val = int(item)
+        except ValueError as err:
+            raise ValueError(
+                f"SGLANG_AMD_MONO_K31_WIDE_BUCKETS entry {raw!r} is not an integer"
+            ) from err
+        if val <= 0 or val % 8 != 0 or val // 8 not in REQ_BUCKETS:
+            raise ValueError(
+                f"SGLANG_AMD_MONO_K31_WIDE_BUCKETS entry {raw!r} is not 8 * r for "
+                f"any supported request bucket r in {list(REQ_BUCKETS)}"
+            )
+        out.append(val // 8)
+    return tuple(sorted(set(out)))
 
 
 def buckets(L: int = 8, *, max_rows: int | None = None) -> tuple:
@@ -253,24 +269,29 @@ def _row_cfgs(b: int) -> tuple[str, str, str, str, str]:
     )
 
 
-def widths_at(L: int) -> tuple:
+def widths_at(L: int, *, use_env: bool = True) -> tuple:
     """The rows of every verify step the wide launch serves at L draft tokens: L x r for
     every r in (lo, top] past NARROW rows, where lo is the REQ_BUCKETS entry below the
     bucket override's first bucket (1 without one) and top its last. A graph capture
     must not meet a cold bucket; steps past NARROW rows of up to lo requests stay on
     SGLang's own path."""
-    rs = req_buckets()
+    if L not in SUPPORTED_L:
+        return ()
+    rs = req_buckets() if use_env else REQ_BUCKETS
     lo = max((x for x in REQ_BUCKETS if x < rs[0]), default=1)
     return tuple(L * r for r in range(max(2, lo + 1), rs[-1] + 1) if L * r > NARROW)
 
 
-def wide_widths() -> tuple:
-    """Every supported L's ``widths_at``: the spec's wide widths. The server's draft tokens
-    are not known at import and ``MonoSpec.widths`` is one list for every L; the binding
-    serves a width at the server's L when it is a multiple of it, and a multiple of L that
-    ``widths_at(L)`` leaves out (6-token 330 rows: 66 requests at L = 5) runs SGLang's own
-    path (``Wide.serves``)."""
-    return tuple(sorted({w for L in SUPPORTED_L for w in widths_at(L)}))
+def wide_widths(*, use_env: bool = True) -> tuple:
+    """Union of ``widths_at(L)`` across ``SUPPORTED_L`` (each L's own widths and no
+    others). Static ``DeviceLimits.widths`` is built with ``use_env=False`` from
+    ``REQ_BUCKETS`` as the fallback when no step policy is active, while
+    ``_K3MonoSpec.widths()`` recomputes active wide widths from the live
+    ``SGLANG_AMD_MONO_K31_WIDE_BUCKETS`` override; ``Wide.serves`` remains the
+    runtime guard."""
+    return tuple(
+        sorted({w for L in SUPPORTED_L for w in widths_at(L, use_env=use_env)})
+    )
 
 
 def _say(msg):
@@ -383,11 +404,26 @@ def _launch_topk_ok(moe) -> bool:
     return ok
 
 
+_REQUIRED_MOE_HIP_ATTRS = (
+    "next_attn_read",
+    "_defer_routed_cast_eligible",
+    "_fused_latent_tail_eligible",
+    "_column_tail_and_next_read",
+    "_column_split_tail",
+    "_forward_shared_casting_routed",
+)
+
+
 def _moe_hip(moe):
-    """SGLang's gfx950 MoE paths: ``moe._hip`` (``KimiK3MoEHip``, since sglang#51369), else ``moe``
-    itself (the earlier ``KimiK3MoEHipMixin``)."""
+    """SGLang's gfx950 MoE paths: ``moe._hip`` (``KimiK3MoEHip``, since sglang#51369),
+    else ``moe`` itself (the earlier ``KimiK3MoEHipMixin``)."""
     hip = getattr(moe, "_hip", None)
     return moe if hip is None else hip
+
+
+def _missing_moe_hip_attrs(moe) -> list[str]:
+    hip = _moe_hip(moe)
+    return [attr for attr in _REQUIRED_MOE_HIP_ATTRS if not hasattr(hip, attr)]
 
 
 def _routed_a8w4(moe):
@@ -403,8 +439,8 @@ def _routed(moe, lat, logits, ids, w, out, sortv=None):
     ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer)."""
     if not _launch_topk_ok(moe):
         return moe._forward_routed(lat, logits, lat, out)
-    a8w4 = _routed_a8w4(moe)
-    if a8w4 is not None and a8w4(lat, logits, lat, out):
+    fn = _routed_a8w4(moe)
+    if fn is not None and fn(lat, logits, lat, out):
         return
     _experts(moe, lat, ids, w, out, sortv)
 
@@ -778,14 +814,14 @@ class Wide:
     def _size(self, L: int, max_rows) -> None:
         # each bucket holds buffers and compiles a launch
         self.buckets = buckets(L=L, max_rows=max_rows)
-        # the steps this L serves; the spec's widths also hold other draft lengths' (serves)
+        # the steps this L serves (the final runtime membership set checked by serves())
         self.widths = frozenset(w for w in widths_at(L) if w <= self.buckets[-1])
 
     def serves(self, rows: int) -> bool:
-        """Whether a routed step of rows rows runs the wide launch. The spec's widths are one
-        list for every draft length, so the binding also routes a multiple of L that only
-        another L serves (6-token 330 rows at L = 5: 66 requests, past every bucket); that
-        step runs SGLang's own path, as a step past the widths does."""
+        """Final runtime membership check for whether a routed step of ``rows`` runs
+        the wide launch. With an active step policy ``_K3MonoSpec.widths()`` filters
+        widths to the active ``L``; when the unconfigured static cross-length union
+        fallback is used, widths from other draft lengths fall through to SGLang here."""
         return rows in self.widths
 
     # ------------------------------------------------------------ per bucket
@@ -1323,13 +1359,14 @@ class Wide:
 
         moe = layer.mlp
         # as SGLang's fused front: the routed input's bf16 cast rides the shared SiTU launch
-        defer = _moe_hip(moe)._defer_routed_cast_eligible
+        hip_moe = _moe_hip(moe)
+        defer = hip_moe._defer_routed_cast_eligible
         gate_up, logits, routed = moe._fused_front(x, cast_routed=not defer)
         if defer and not _vector_aligned(routed):
             defer, routed = False, routed.to(x.dtype)
         sh = bufs["sh"][ping][:rows]
         if defer:
-            routed = _moe_hip(moe)._forward_shared_casting_routed(gate_up, sh, routed)
+            routed = hip_moe._forward_shared_casting_routed(gate_up, sh, routed)
         else:
             moe._forward_shared(gate_up, sh)
         moe._forward_routed(x, logits, routed, bufs["lat_p"][ping][:rows])
