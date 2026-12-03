@@ -763,10 +763,10 @@ def build_layer(key: LayerBuild):
                     )
                 pre_attn.run_k1(c1, bid, x_flag=x_copy)
                 if const_expr(not defer):
-                    # Distributed 256-CTA zero-rearm of own_unp AFTER next K1 finishes:
+                    # Distributed 256-CTA zero-rearm of own_unp (``unp_zs``) AFTER next K1 finishes:
                     # 4 * S int32x4 stores/CTA (32 threads at S=8), zero stall on x_flag or K1.
                     tid_z = fx.thread_idx.x
-                    own_unp_z = a1.sym + fx.Int64(sy["unp"][0])
+                    own_unp_z = a1.sym + fx.Int64(sy["unp_zs"][0])
                     if tid_z < 4 * S:
                         ffn.zs_store(
                             own_unp_z,

@@ -93,9 +93,10 @@ def k3_context(
     s, npes = key.tokens, key.npes
     tid = fx.thread_idx.x
     mb = Mailbox(tag)
+    unp_name = "unp" if key.defer_k1 else "unp_zs"
     ffn_off, unp_off, bnd_st_off = (
         sym_layout["ffn"][0],
-        sym_layout["unp"][0],
+        sym_layout[unp_name][0],
         sym_layout["bnd_st"][0],
     )
     bnd64 = ffn.is_bnd_64(s, npes, key.defer_k1, key.fp8_unpool)
@@ -110,12 +111,12 @@ def k3_context(
             )
         )
         peer_ffn = _LazyPeers(pv, npes, ffn_off, "ffn")
-        peer_unp = _LazyPeers(pv, npes, unp_off, "unp")
+        peer_unp = _LazyPeers(pv, npes, unp_off, unp_name)
         peer_bnd_st = _LazyPeers(pv, npes, bnd_st_off, "bnd_st")
     else:
         bases = peer_bases(peers, npes)
         peer_ffn = [preg(base, ffn_off, "ffn") for base in bases]
-        peer_unp = [preg(base, unp_off, "unp") for base in bases]
+        peer_unp = [preg(base, unp_off, unp_name) for base in bases]
         peer_bnd_st = [preg(base, bnd_st_off, "bnd_st") for base in bases]
     c = {
         "S": s,
@@ -150,7 +151,7 @@ def k3_context(
         "bases": ffn.k3_bases(s, npes, bnd64),
         "ar_parts": ffn.ar_parts(s),
         "own_ffn": preg(sym, ffn_off, "ffn"),
-        "own_unp": preg(sym, unp_off, "unp"),
+        "own_unp": preg(sym, unp_off, unp_name),
         "own_bnd_st": preg(sym, bnd_st_off, "bnd_st"),
         "peer_ffn": peer_ffn,
         "peer_unp": peer_unp,

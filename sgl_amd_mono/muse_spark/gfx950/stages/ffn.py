@@ -299,16 +299,23 @@ def k3_scratch_layout() -> dict:
 
 def k3_sym_layout(npes: int) -> dict:
     """A rank's peer-symmetric regions, name -> (byte offset, bytes): ``attn`` and
-    ``ffn`` [source rank][token][width / 2] bf16 pairs, ``unp`` [token][HIDDEN / 2]
-    (each rank's unpooled rows from that rank). Must equal post_attn.sym_layout
-    (the same names, order and formula: attn = npes MAX_TOKENS HIDDEN / 2 pairs
-    at 0, ffn = npes MAX_TOKENS MOE_HIDDEN / 2 after it, unp = MAX_TOKENS HIDDEN /
-    2 after that); the two are to be unified in one place."""
+    ``ffn`` [source rank][token][width / 2] bf16 pairs, ``attn_zs`` (dedicated 4B
+    zero-sentinel Hop-1 o_proj RS region for ``S <= 8``), ``unp`` [token][HIDDEN / 2]
+    (8B tagged pairs for deferred K1), ``unp_zs`` (dedicated 4B zero-sentinel unpooled
+    rows for non-deferred K3). Must equal post_attn.sym_layout (which delegates here)."""
     return pair_layout(
         [
             ("attn", npes * MAX_TOKENS * HIDDEN // 2),
+            # 4B zero-sentinel Hop-1 o_proj reduce-scatter (``post_attn.o_rs_zs``, S <= 8):
+            # kept separate from ``attn`` so widths using 8B tagged pairs (S >= 16) cannot
+            # leave non-zero bytes in the zero-sentinel slots across width transitions.
+            ("attn_zs", npes * 8 * (HIDDEN // 4)),
             ("ffn", npes * MAX_TOKENS * MOE_HIDDEN // 2),
             ("unp", MAX_TOKENS * HIDDEN // 2),
+            # 4B zero-sentinel unpooled rows (non-deferred K3): kept separate from ``unp``
+            # (8B tagged pairs when ``defer_k1=True``) so mixed deferred/non-deferred layers
+            # sharing the peer buffer do not leave non-zero tagged words in zero-sentinel slots.
+            ("unp_zs", MAX_TOKENS * (HIDDEN // 4)),
             # TP experts: every rank's mid blocks a pick, the finalized values and the dn
             # items' sums of squares a pick (each written by the rank owning that part)
             ("midx", MAX_TOKENS * TOP_K * MID_PAIRS),

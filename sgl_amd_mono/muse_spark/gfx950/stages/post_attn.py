@@ -281,26 +281,27 @@ def ob_task(s: int, rank, j):
 # after its re-arm landed (the push follows the owner's reduce of those partials), and
 # a reader takes any word off SENT as this launch's
 def o_rs_zs(c) -> bool:
-    """4B zero-sentinel Hop-1 ``peer_attn`` RS (halves Hop-1 XGMI egress and
+    """4B zero-sentinel Hop-1 ``attn_zs`` RS (halves Hop-1 XGMI egress and
     ``stage_o_reduce`` / ``stage_ob_stats`` ``CM_SYS`` poll traffic at ``S <= 8, W == 8``)."""
-    return c["pshard"] and o_rs(c) and ob(c) and ob_g(c["S"]) == 1
+    return c["pshard"] and o_rs(c) and ob(c) and ob_g(c["S"]) == 1 and c["S"] <= 8
 
 
 def o_zs_word(src, t, col):
     """The 4B zero-sentinel word of (source rank ``src``, token ``t``, columns ``col, col+1``)
-    in ``own_attn`` / ``peer_attn`` (sits at ``t < 16 < AG_T0 = 32``)."""
-    return ((src * MAX_TOKENS + t) * HIDDEN + col) // 2
+    in the dedicated ``own_attn_zs`` / ``attn_zs`` region (sized for ``S <= 8``)."""
+    return ((src * 8 + t) * HIDDEN + col) // 2
 
 
 @flyc.jit
 def o_rs_zs_rearm(c, part):
-    """Re-arm this rank's owned Hop-1 ``own_attn`` 4B zero-sentinel words right after
+    """Re-arm this rank's owned Hop-1 ``own_attn_zs`` 4B zero-sentinel words right after
     ``stage_passes`` (when ``x_poll_ob`` has confirmed every local ``stage_o_reduce`` and
-    ``stage_ob_stats`` CTA finished reading ``own_attn``) and before ``stage_pool_reduce``
+    ``stage_ob_stats`` CTA finished reading ``own_attn_zs``) and before ``stage_pool_reduce``
     pushes ``poolx`` (whose cross-rank wait in ``stage_xn`` fences the next launch's
     Hop-1 pushes). Runs only on the 32 CTAs with ``part == rank``, using waves 0..3 so
     waves 4..7 stay clean for ``stage_route_poll``."""
     S, tid, bid, W, rank = c["S"], c["tid"], c["bid"], c["W"], c["rank"]
+    assert S <= 8, S
     if part == rank:
         idx = (
             bid // P_PARTS
@@ -318,7 +319,7 @@ def o_rs_zs_rearm(c, part):
                 c4 = (tid % 128) * 4
                 z4 = [fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)]
                 zs_store(
-                    c["own_attn"].value,
+                    c["own_attn_zs"].value,
                     o_zs_word(src, t, rank * (HIDDEN // W)) + c4,
                     z4,
                 )
@@ -1019,7 +1020,11 @@ def stage_o(c, task, wts):
     rs = o_rs(c)
     g2 = ob(c) and ob_g(S) > 1
     if const_expr(rs and not g2):
-        dst_rs = preg(pick_base(c, task // RS_TASKS), sy_attn, "attn")
+        dst_rs = preg(
+            pick_base(c, task // RS_TASKS),
+            c["sy_attn_zs"] if o_rs_zs(c) else sy_attn,
+            "attn_zs" if o_rs_zs(c) else "attn",
+        )
     n_pairs = (ROWS // 2) * S
     if const_expr(g2):
         # (``ob``, two ranks a part) a token's owner by its parity: a wave pushes one
@@ -1180,7 +1185,11 @@ def stage_o_fused(c, tasks, wts, lives):
     for k in range_constexpr(NT_):
         task = tasks[k]
         if const_expr(rs and not g2):
-            dst_rs = preg(pick_base(c, task // RS_TASKS), sy_attn, "attn")
+            dst_rs = preg(
+                pick_base(c, task // RS_TASKS),
+                c["sy_attn_zs"] if o_rs_zs(c) else sy_attn,
+                "attn_zs" if o_rs_zs(c) else "attn",
+            )
         if const_expr(g2):
             assert n_pairs == 2 * 64 and ob_g(S) == 2
             q = task * ROWS // (HIDDEN // a_parts(S))
@@ -1333,7 +1342,7 @@ def stage_o_reduce(c, j):
             src0 = (wave - 4) * 2
             if const_expr(o_rs_zs(c)):
                 ws2 = poll_zs(
-                    own.value,
+                    c["own_attn_zs"].value,
                     [o_zs_word(src0, tk, col), o_zs_word(src0 + 1, tk, col)],
                     RED_PW,
                 )
@@ -1384,7 +1393,7 @@ def stage_o_reduce(c, j):
             col = (rank * RS_TASKS + j) * ROWS + (i % NQ) * (2 * RED_PW)
             if const_expr(o_rs_zs(c)):
                 ws = poll_zs(
-                    own.value,
+                    c["own_attn_zs"].value,
                     [o_zs_word(src, tk, col) for src in range(W)],
                     RED_PW,
                 )
@@ -1414,7 +1423,7 @@ def ob_poll(c, t, col, NC):
     by ``stage_o``: this rank owns the token's part), re-polling only the late ones."""
     if const_expr(o_rs_zs(c)):
         return poll_zs(
-            c["own_attn"].value,
+            c["own_attn_zs"].value,
             [o_zs_word(src, t, col) for src in range(c["W"])],
             NC // 2,
         )
