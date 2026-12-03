@@ -39,6 +39,7 @@ SGLANG_READS = {
         # the routed experts the launch's top-k / sort feed (_routed, _experts)
         "_forward_routed",
         "_route_quant_fuse_eligible",
+        "_hip",
         # DSA layers stop before o_proj for dsa_post
         "forward_pre_o_proj",
         "use_output_gate",
@@ -65,8 +66,14 @@ SGLANG_READS = {
         "max_tokens",
         "_vector_aligned",
         "_forward_shared_casting_routed",
+        # read off KimiK3MoE._hip (_tail_front, _column_exit, _exit_stream)
+        "_defer_routed_cast_eligible",
+        "_fused_latent_tail_eligible",
         "_column_tail_and_next_read",
         "_column_split_tail",
+        # KimiK3MoE._hip's A8W4 routed path (KimiK3MoE._forward_routed_a8w4
+        # until sglang#51369 composed the gfx950 paths into KimiK3MoEHip)
+        "forward_routed_a8w4",
     ),
     # _launch_topk_ok: when SGLang's top-k post-processing is a no-op
     "srt/environ.py": (

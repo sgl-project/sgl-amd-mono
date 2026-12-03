@@ -16,15 +16,15 @@ mailbox tags differ from its tags one step earlier; words 1-5 are the guard bloc
 
 from __future__ import annotations
 
-import inspect
 import os
 from pathlib import Path
 
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled, _run_compiled
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.peer import PeerBuffer
+from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.minimax_m3.gfx950.config import (
     HEAD_DIM,
     HIDDEN,
@@ -47,10 +47,12 @@ SGLANG_READS = {
         "head_num",
         "page_size",
     ),
-    "srt/layers/attention/minimax_sparse_backend.py": (
+    # SGLang split minimax_sparse_backend.py into this package (#52870) and renamed
+    # the request-to-token row width max_kv_len (#53249)
+    "srt/layers/attention/minimax_sparse/*.py": (
         "index_topk_freq",
         "req_to_token",
-        "max_context_len",
+        "max_kv_len",
     ),
     "srt/model_executor/forward_batch_info.py": (
         "req_pool_indices",
@@ -68,12 +70,6 @@ def no_capture(what: str) -> None:
     """Raise inside a CUDA graph capture: builds, binds and allocations run eagerly."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(f"MiniMax-M3 monokernels: {what} inside a graph capture")
-
-
-def compile_only(launch) -> None:
-    """Build the launcher without dispatching its kernels."""
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    _preload_compiled(launch, *([0] * len(names)), torch.cuda.current_stream())
 
 
 def _ensure_writable_flydsl_cache() -> None:
@@ -186,7 +182,7 @@ class M3MonoRunner:
             )
         self.req_to_token = backend.req_to_token
         # not the allocator's size: EAGLE's extra lookahead page adds no context or score capacity
-        self.max_context_len = int(backend.max_context_len)
+        self.max_context_len = int(backend.max_kv_len)
         self.bt_width = (self.max_context_len + SPARSE_BLOCK - 1) // SPARSE_BLOCK
         dev = self.device
         # per token count: the step's block table and sequence lengths
@@ -235,7 +231,7 @@ class M3MonoRunner:
         r2t = backend.req_to_token
         if r2t.dtype != torch.int32 or r2t.dim() != 2:
             why.append(f"req_to_token {r2t.dtype} {tuple(r2t.shape)}")
-        blocks = (int(backend.max_context_len) + SPARSE_BLOCK - 1) // SPARSE_BLOCK
+        blocks = (int(backend.max_kv_len) + SPARSE_BLOCK - 1) // SPARSE_BLOCK
         if not 0 < blocks <= MAX_INDEX_BLOCKS:
             why.append(f"{blocks} blocks a request; the scores hold {MAX_INDEX_BLOCKS}")
         return why
