@@ -10,6 +10,8 @@ checked in ``config_disable_reasons`` as SGLang checks a spec's.
 
 from __future__ import annotations
 
+import msgspec
+
 try:
     from sglang.kernels.plugin_kernels.amd.spec import MonoSpec, Requirements
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
@@ -34,7 +36,7 @@ SGLANG_READS = {
 
 def _requirement_reasons(spec: MonoSpec, cfg, hf_config) -> list[str]:
     """``spec``'s requirements and features, as SGLang's monokernel guard checks them
-    (``monokernel_disable_reasons``); dtype and TP are this spec's."""
+    (``monokernel_disable_reasons``); dtype is this spec's, TP ``_tp_reasons``."""
     from sglang.srt.environ import envs
 
     try:
@@ -73,9 +75,18 @@ def _model(hf_config):
     return m31 if m31.is_m31(hf_config) else m3
 
 
+def _tp_reasons(spec: MonoSpec, cfg) -> list[str]:
+    """SGLang checks TP against this spec's devices, every model's TP sizes; the
+    checkpoint's own spec may serve fewer."""
+    sizes = sorted({tp for limits in spec.devices.values() for tp in limits.tp_sizes})
+    if cfg.tp_size in sizes:
+        return []
+    return [f"tp_size {cfg.tp_size} is not one of {sizes} for {spec.name}"]
+
+
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     spec = _model(hf_config).SPEC
-    reasons = _requirement_reasons(spec, cfg, hf_config)
+    reasons = _requirement_reasons(spec, cfg, hf_config) + _tp_reasons(spec, cfg)
     if spec.config_disable_reasons is not None:
         reasons += spec.config_disable_reasons(cfg, hf_config)
     return reasons
@@ -95,10 +106,23 @@ def _build(model, hf_config, ctx):
     return _model(hf_config).SPEC.build(model, hf_config, ctx)
 
 
+def _devices() -> dict:
+    """M3's device limits with M3.1's TP sizes added: SGLang routes both models by
+    these, and ``_tp_reasons`` holds each to its own TP sizes. Widths and the grid must
+    agree (test_minimax_m31_spec checks it)."""
+    return {
+        isa: msgspec.structs.replace(
+            limits,
+            tp_sizes=tuple(sorted({*limits.tp_sizes, *m31.SPEC.devices[isa].tp_sizes})),
+        )
+        for isa, limits in m3.SPEC.devices.items()
+    }
+
+
 # SGLang routes both models by these limits; test_minimax_m31_spec checks they agree
 SPEC = MonoSpec(
     name="minimax_m3_family_hip",
-    devices=m3.SPEC.devices,
+    devices=_devices(),
     features=m3.SPEC.features | m31.SPEC.features,
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}), env={"SGLANG_USE_AITER": True}

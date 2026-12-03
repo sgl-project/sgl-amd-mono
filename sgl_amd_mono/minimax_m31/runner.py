@@ -14,11 +14,12 @@ import torch
 from sgl_amd_mono.common import guard
 
 from .ffn import (
-    ATTN_K,
     BLOCKS,
     EPOCH_WORDS,
     HIDDEN,
     MAX_TOKENS,
+    TP4_DIMS,
+    Dims,
     Experts,
     FfnBuild,
     build_ffn,
@@ -46,7 +47,7 @@ class FfnRunner:
     device. The kernels move the epoch on themselves, so every rank that runs
     the same launches agrees on it. Runners on one peer buffer must share
     ``epoch``: a tag repeated over the buffer's lifetime could match a stale
-    pair."""
+    pair. ``dims``: the rank's widths (``ffn.rank_dims``), TP4's by default."""
 
     def __init__(
         self,
@@ -59,11 +60,12 @@ class FfnRunner:
         experts: Experts = Experts.ALL,
         timeline: bool = False,
         epoch: torch.Tensor | None = None,
+        dims: Dims = TP4_DIMS,
         **build,
     ) -> None:
         _writable_flydsl_cache()
         self.tp, self.rank, self.sym, self.peers = tp, rank, sym, peers
-        self.widths = widths
+        self.widths, self.dims = widths, dims
         fault = guard.fault_injection(rank)
         if fault is not None:
             build = {"fault_site": fault[0], "fault_after": fault[1], **build}
@@ -76,10 +78,10 @@ class FfnRunner:
         self.epoch = epoch
         self.set_deadline(DEFAULT_DEADLINE_S)
         self.scratch = {
-            s: torch.zeros(scratch_bytes(s), dtype=torch.uint8, device=device)
+            s: torch.zeros(scratch_bytes(s, dims), dtype=torch.uint8, device=device)
             for s in widths
         }
-        self._launch = {s: build_ffn(key) for s, key in self.keys.items()}
+        self._launch = {s: build_ffn(key, dims) for s, key in self.keys.items()}
         self._compiled: dict[int, Any] = {}
         # every width's driver-reported resident CTAs per CU
         self.residency: dict[int, int] = {}
@@ -131,7 +133,7 @@ class FfnRunner:
                 args = self._args(s, dummy, dummy, dummy, dummy, dummy, weights, 0)
                 self._compiled[s] = flyc.compile(self._launch[s], *args)
             if compute_units is not None and s not in self.residency:
-                name = kernel_name(self.keys[s])
+                name = kernel_name(self.keys[s], self.dims)
                 per_cu = self._compiled[s].max_blocks_per_cu()
                 self.residency[s] = per_cu
                 if per_cu * compute_units < BLOCKS:
@@ -153,7 +155,8 @@ class FfnRunner:
         MoE output is zero. Returns the reduced MoE output and the residual after
         attention."""
         s = attn.shape[0]
-        assert attn.dtype == torch.bfloat16 and tuple(attn.shape) == (s, ATTN_K)
+        assert attn.dtype == torch.bfloat16
+        assert tuple(attn.shape) == (s, self.dims.attn_k), (attn.shape, self.dims)
         assert attn.is_contiguous() and residual.is_contiguous()
         assert (
             slots.dtype == torch.int64 and slots.is_contiguous() and slots.numel() >= s
@@ -165,5 +168,5 @@ class FfnRunner:
         return out, res_out
 
     def region(self, s: int, name: str) -> torch.Tensor:
-        off, nbytes = scratch_layout(s)[name]
+        off, nbytes = scratch_layout(s, self.dims)[name]
         return self.scratch[s][off : off + nbytes]

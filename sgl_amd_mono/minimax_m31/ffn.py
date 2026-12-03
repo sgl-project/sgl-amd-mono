@@ -16,8 +16,8 @@ included).
             top-4, renormalized x 2.0
     table   (every CTA): the union of picked experts in LDS, slot 0 the shared
             expert (expert 128) over all S rows
-    up      (48 x slots): 16 gate + 16 up rows of a slot's expert, A16W4 MFMA,
-            SwiGLU-OAI -> bf16 MID
+    up      (inter / 16 x slots, 48 at TP4): 16 gate + 16 up rows of a slot's
+            expert, A16W4 MFMA, SwiGLU-OAI -> bf16 MID
     down    (384 x 16 rows): every slot's A16W4 GEMV of MID, routed weights
             and shared expert combined -> pushed to every rank
     final   (192): the ranks' partials in rank order -> ``out``
@@ -128,6 +128,68 @@ ROUTER0 = NORM0 + MAX_TOKENS
 SHARED0 = (ROUTER0 + ROUTER_TASKS) % BLOCKS
 ROUTED0 = SHARED0 + UP_TILES
 
+# an expert's intermediate (routed and shared) and o_proj's input (64 q heads of 128)
+# over every TP rank
+GLOBAL_INTER = 3072
+GLOBAL_ATTN_K = 64 * 128
+
+
+@dataclass(frozen=True)
+class Dims:
+    """A rank's widths the launch is built for. ``inter``: the expert intermediate it
+    computes (routed and shared); ``inter_stored``: a routed expert's w13 half (rows)
+    and w2 K as SGLang stores them, past ``inter`` the zeros SGLang pads for AITER (512
+    at TP8, 384 under ``SGLANG_AITER_K3_OPT``), never read; ``attn_k``: o_proj's input.
+    TP4's are the module constants above (``TP4_DIMS``), which build as before."""
+
+    inter: int = INTER
+    inter_stored: int = INTER
+    attn_k: int = ATTN_K
+
+    def __post_init__(self):
+        # whole 128-wide K steps; o_proj splits into an even step count a wave
+        assert self.inter % 128 == 0 and self.attn_k % 1024 == 0, self
+        assert self.inter <= self.inter_stored and self.inter_stored % 128 == 0, self
+
+    @property
+    def up_tiles(self) -> int:
+        """Gate/up tile pairs an expert computes."""
+        return self.inter // 16
+
+    @property
+    def stored_tiles(self) -> int:
+        """16-row groups of a stored routed w13 half."""
+        return self.inter_stored // 16
+
+    @property
+    def k2_steps(self) -> int:
+        return self.inter // 128
+
+    @property
+    def xmid_row(self) -> int:
+        return self.inter // 2 + 4
+
+    @property
+    def routed0(self) -> int:
+        return SHARED0 + self.up_tiles
+
+
+TP4_DIMS = Dims()
+assert (TP4_DIMS.up_tiles, TP4_DIMS.k2_steps, TP4_DIMS.xmid_row, TP4_DIMS.routed0) == (
+    UP_TILES,
+    K2_STEPS,
+    XMID_ROW,
+    ROUTED0,
+)
+
+
+def rank_dims(tp: int, inter_stored: int | None = None) -> Dims:
+    """A TP rank's widths; ``inter_stored``: SGLang's stored routed width (None: the
+    computed one, unpadded)."""
+    inter = GLOBAL_INTER // tp
+    return Dims(inter, inter_stored or inter, GLOBAL_ATTN_K // tp)
+
+
 # a triple pair's 16-bit tags over its parity's launches: 1 .. TAG16_CYCLE, never
 # the 0 a cleared half holds
 TAG16_CYCLE = (1 << 16) - 1
@@ -155,11 +217,12 @@ class FfnBuild:
     fault_after: int = 0
 
 
-def oproj_split(s: int) -> tuple[int, int]:
-    """Waves and 64-wide K steps a wave of SGLang's o_proj GEMM on ``s`` rows
-    (``smallm_fp8_gemm`` at (N, K) = (HIDDEN, ATTN_K)), so that the partial is its
-    own to the bit."""
-    return (8, 4) if s <= 8 else (4, 8)
+def oproj_split(s: int, k: int = ATTN_K) -> tuple[int, int]:
+    """Waves and 64-wide K steps a wave of the launch's o_proj on ``s`` rows: (8, 4)
+    and (4, 8) at TP4's K, (8, 2) and (4, 4) at TP8's. A wave sums whole 128-wide
+    MFMA K blocks; ``oproj`` sums the waves in order."""
+    waves = 8 if s <= 8 else 4
+    return waves, k // (64 * waves)
 
 
 def slots(s: int) -> int:
@@ -171,11 +234,11 @@ def picks(s: int) -> int:
     return (TOPK + 1) * s
 
 
-def pool_words(s: int) -> int:
+def pool_words(s: int, d: Dims = TP4_DIMS) -> int:
     """The LDS pool: the push stage's o_proj, XN for the up stage (up to
     ``XN_LDS_TOKENS`` tokens), then every pick's MID for the down stage."""
     xn = s * XN_ROW if s <= XN_LDS_TOKENS else 0
-    return max(OP_WORDS, xn, picks(s) * XMID_ROW)
+    return max(OP_WORDS, xn, picks(s) * d.xmid_row)
 
 
 def peer_half_bytes(tp: int) -> int:
@@ -193,7 +256,7 @@ def peer_bytes(tp: int) -> int:
     return flags_offset(tp) + guard.FLAG_BYTES
 
 
-def scratch_layout(s: int) -> dict[str, tuple[int, int]]:
+def scratch_layout(s: int, d: Dims = TP4_DIMS) -> dict[str, tuple[int, int]]:
     tagged = pair_layout(
         [
             ("ssq", s * SEAM_TASKS),
@@ -201,7 +264,7 @@ def scratch_layout(s: int) -> dict[str, tuple[int, int]]:
             ("rstd", s),
             ("logit", s * EXPERTS * ROUTER_PARTS),
             ("route", s * 2 * TOPK),
-            ("upf", slots(s) * UP_TILES),
+            ("upf", slots(s) * d.up_tiles),
         ],
         align=256,
     )
@@ -210,7 +273,7 @@ def scratch_layout(s: int) -> dict[str, tuple[int, int]]:
     for name, nbytes in (
         ("sres", s * HIDDEN * 4),
         ("xn", s * HIDDEN * 2),
-        ("mid", slots(s) * 16 * INTER * 2),
+        ("mid", slots(s) * 16 * d.inter * 2),
         ("tl", BLOCKS * TL_POINTS * 8),
     ):
         out[name] = (off, nbytes)
@@ -218,8 +281,8 @@ def scratch_layout(s: int) -> dict[str, tuple[int, int]]:
     return out
 
 
-def scratch_bytes(s: int) -> int:
-    return max(o + n for o, n in scratch_layout(s).values())
+def scratch_bytes(s: int, d: Dims = TP4_DIMS) -> int:
+    return max(o + n for o, n in scratch_layout(s, d).values())
 
 
 TL_STAGES = (
@@ -338,13 +401,22 @@ def stage_push(c, task):
 def oproj(c, task):
     """The rank's o_proj partial of every row at the task's 48 columns -> LDS
     ``OP_PART`` (bf16 values as f32), as SGLang computes it from the attention
-    rows: AITER's per-token FP8 quant (scale amax / 448, its v_rcp_f32 inverse,
-    clamped, RNE) and ``smallm_fp8_gemm`` on the rowwise-FP8 weight, with its waves,
-    K steps, accumulator chains and wave order (``oproj_split``)."""
+    rows (``fp8_utils.apply_fp8_ptpc_linear``): AITER's per-token FP8 quant (scale
+    amax / 448, its v_rcp_f32 inverse, clamped, RNE), then ``gemm_a8w8_bpreshuffle``
+    on the rowwise-FP8 weight, which runs the kernel AITER's tables pick for the
+    shape. At TP4's K that is a tuned FlyDSL tile, which scales (acc * xs) * ws
+    (aiter/ops/flydsl/kernels/preshuffle_gemm.py:821 at ROCm/aiter@581579ab51). At
+    TP8's K it is a FlyDSL tile too from ROCm/aiter#6585 (c55be999a0) on, and
+    before it CK's default instance, which scales (acc * ws) * xs
+    (gemm_a8w8_bpreshuffle_common.cuh:86, Ds = {w_scale, x_scale} at :192-193).
+    The launch scales acc * (xs * ws) at both TPs, so an element can round to a
+    different bf16 than in either kernel; ``test_o_proj_is_sglangs_to_rounding``
+    holds the launch and AITER's GEMM to the exact product within rounding. Waves
+    and K steps: ``oproj_split``."""
     s, tid, lane, wave, a = c["S"], c["tid"], c["lane"], c["wave"], c["args"]
-    k = ATTN_K
-    vw, steps = oproj_split(s)
-    chains = 2  # smallm's accumulator chains: step pair p on chain p % 2
+    k = c["dims"].attn_k
+    vw, steps = oproj_split(s, k)
+    chains = 2  # accumulator chains: step pair p on chain p % 2
     row, kc = lane % 16, (lane // 16) * 16
     k0 = wave * steps * 64
     nb = task * OP_TILES
@@ -865,18 +937,18 @@ def x_operands(c, base, row, k_dwords, st0, steps):
 
 @flyc.jit
 def stage_up(c, u, j, weights, shared=False, nxt=None):
-    """Slot u's tile pair j: gate rows 16 j .., up rows 768 + 16 j .. of its
-    expert over this wave's K steps; waves summed in order; SwiGLU-OAI ->
+    """Slot u's tile pair j: gate rows 16 j .., up rows inter_stored + 16 j .. of
+    its expert over this wave's K steps; waves summed in order; SwiGLU-OAI ->
     bf16 ``MID[u][column][16 j ..]``, then UPF. ``weights``: the pair's
     ``up_weights`` (``shared``: the MXFP8 shared expert's). ``nxt``: the
     routed unit after it; returns that unit's ``unit_weights``, issued past
     this pair's X reads (loads return in order: from global memory, the GEMV
     still waits on X only)."""
-    tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
+    tid, lane, wave, red, d = c["tid"], c["lane"], c["wave"], c["red"], c["dims"]
     e = tab_ld(c, T_SLOT_E + u)
     cnt = slot_count(c, u)
     st0 = wave * UP_WAVE_STEPS
-    rgs = [e * (2 * UP_TILES) + j, e * (2 * UP_TILES) + UP_TILES + j]
+    rgs = routed_rows(d, e, j)
     wvs, svs = weights
     tok = tab_ld(c, T_SLOT_TOK + u * 16 + slot_col(c, cnt))
     xs = xn_operands(c, tok, st0)
@@ -906,20 +978,27 @@ def stage_up(c, u, j, weights, shared=False, nxt=None):
                 g = g + fx.ptr_load(red + ((w * 2) * 64 * 4 + at))
                 up = up + fx.ptr_load(red + ((w * 2 + 1) * 64 * 4 + at))
             v = _swiglu(g, up).to(fx.BFloat16)
-            store16(c["mid"].value, (u * 16 + col) * INTER + j * 16 + r, v, "agent")
-    flag_after_stores(c, c["upf"], u * UP_TILES + j, tid == 0)
+            store16(c["mid"].value, (u * 16 + col) * d.inter + j * 16 + r, v, "agent")
+    flag_after_stores(c, c["upf"], u * d.up_tiles + j, tid == 0)
     return ahead
+
+
+def routed_rows(d, e, j):
+    """Expert e's 16-row groups of gate and up tile j in SGLang's w13 (two halves
+    ``inter_stored`` rows apart; tile j < ``up_tiles`` reads no padding row)."""
+    return [e * (2 * d.stored_tiles) + j, e * (2 * d.stored_tiles) + d.stored_tiles + j]
 
 
 def unit_weights(c, unit):
     """Routed up unit ``unit``'s weights for this wave (``up_weights``); past
     the last unit, zero-sized reads."""
-    total = (n_slots(c) - 1) * UP_TILES
+    d = c["dims"]
+    total = (n_slots(c) - 1) * d.up_tiles
     live = unit < total
     unit = fx.min(unit, total - 1)
-    u, j = 1 + unit // UP_TILES, unit % UP_TILES
+    u, j = 1 + unit // d.up_tiles, unit % d.up_tiles
     e = tab_ld(c, T_SLOT_E + u)
-    rgs = [e * (2 * UP_TILES) + j, e * (2 * UP_TILES) + UP_TILES + j]
+    rgs = routed_rows(d, e, j)
     # a descriptor's size must be uniform: the unit is the CTA's
     nbytes = fx.Int64(uniform(live.select(fx.Int32(-1), fx.Int32(0))))
     return up_weights(c, rgs, c["wave"] * UP_WAVE_STEPS, nbytes=nbytes)
@@ -949,18 +1028,20 @@ def up_weights(c, rgs, st0, shared=False, nbytes=None):
 @flyc.jit
 def down_slot(c, u, tasks, shared=False):
     """Slot u's down GEMV over every task's 16 rows -> LDS ``CONTRIB``."""
-    lane, wave, a = c["lane"], c["wave"], c["args"]
+    lane, wave, a, dims = c["lane"], c["wave"], c["args"], c["dims"]
+    steps = dims.k2_steps
     if const_expr(shared):
         rgs = list(tasks)
-        wvs = [a16w8.weight_loads(a["w2s"], rg, INTER, 0, K2_STEPS) for rg in rgs]
-        svs = [a16w8.scale_loads(a["s2s"], rg, INTER, 0, K2_STEPS) for rg in rgs]
+        wvs = [a16w8.weight_loads(a["w2s"], rg, dims.inter, 0, steps) for rg in rgs]
+        svs = [a16w8.scale_loads(a["s2s"], rg, dims.inter, 0, steps) for rg in rgs]
     else:
         e = tab_ld(c, T_SLOT_E + u)
         rgs = [e * DOWN_TASKS + task for task in tasks]
-        wvs = [weight_loads(a["w2"], rg, INTER, 0, K2_STEPS) for rg in rgs]
-        svs = [scale_loads(a["s2"], rg, INTER, 0, K2_STEPS) for rg in rgs]
+        # rows of the stored K, of which the first ``inter`` (``steps``) are read
+        wvs = [weight_loads(a["w2"], rg, dims.inter_stored, 0, steps) for rg in rgs]
+        svs = [scale_loads(a["s2"], rg, dims.inter_stored, 0, steps) for rg in rgs]
     cnt = slot_count(c, u)
-    c["mb"].poll([(c["upf"], u * UP_TILES + fx.min(lane, UP_TILES - 1), 1)])
+    c["mb"].poll([(c["upf"], u * dims.up_tiles + fx.min(lane, dims.up_tiles - 1), 1)])
     c["mb"].acquire(Space.SCRATCH)
     k = (u - wave) // WAVES
     # a lane's MID loads span tiles other lanes polled
@@ -971,9 +1052,9 @@ def down_slot(c, u, tasks, shared=False):
     col = slot_col(c, cnt)
     pick = tab_ld(c, T_SLOT_PICK + u * 16 + col)
     v4 = fx.Vector.make_type(4, fx.Int32)
-    at = fx.max(fx.min(pick, picks(c["S"]) - 1), 0) * XMID_ROW + (lane // 16) * 16
+    at = fx.max(fx.min(pick, picks(c["S"]) - 1), 0) * dims.xmid_row + (lane // 16) * 16
     accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in tasks]
-    for i in range_constexpr(K2_STEPS):
+    for i in range_constexpr(steps):
         # a step's B at a time, each task's MFMA chain in its order
         xs = [
             fx.ptr_load(c["xmid"] + (at + i * 64 + d * 4), result_type=v4)
@@ -1000,8 +1081,8 @@ def stage_slot_mid(c, u, cnt):
     """Slot u's ``cnt`` MID columns -> LDS ``XMID[pick]``, a 16-byte chunk a
     lane a load, every load out before a store: each lane loading its own B
     would repeat the last column's ``16 - cnt`` times."""
-    s, lane = c["S"], c["lane"]
-    row = INTER // 8
+    s, lane, d = c["S"], c["lane"], c["dims"]
+    row = d.inter // 8
     n = cnt * row
     iters = -(-s * row // 64)
     # six loads out at a time: the slot's down weights hold most registers
@@ -1011,14 +1092,14 @@ def stage_slot_mid(c, u, cnt):
             w = fx.Vector(_llvm.mlir_undef(T.vec(4, T.i32)))
             if i * 64 < n:
                 v = fx.min(lane + 64 * i, n - 1)
-                at = (u * 16 + v // row) * (INTER // 2) + v % row * 4
+                at = (u * 16 + v // row) * (d.inter // 2) + v % row * 4
                 w = load_dev(c["mid"].value, at, 4)
             words.append(w)
         for i in range_constexpr(b, min(b + 6, iters)):
             if i * 64 < n:
                 v = fx.min(lane + 64 * i, n - 1)
                 pick = tab_ld(c, T_SLOT_PICK + u * 16 + v // row)
-                at = pick * XMID_ROW + v % row * 4
+                at = pick * d.xmid_row + v % row * 4
                 fx.ptr_store(words[i - b], c["xmid"] + at)
 
 
@@ -1100,7 +1181,7 @@ def stamp(c, k):
 
 @flyc.jit
 def run_ffn(c, bid):
-    s = c["S"]
+    s, d = c["S"], c["dims"]
     stamp(c, 0)
     for task in range(first_task(bid, 0), SEAM_TASKS, BLOCKS):
         stage_push(c, task)
@@ -1121,23 +1202,24 @@ def run_ffn(c, bid):
     gpu.barrier()
     stamp(c, 5)
     sh = first_task(bid, SHARED0)
-    if sh < UP_TILES:
-        weights = up_weights(c, [sh, UP_TILES + sh], c["wave"] * UP_WAVE_STEPS, True)
+    if sh < d.up_tiles:
+        # the checkpoint's shared expert: gate and up ``inter`` rows each, unpadded
+        weights = up_weights(c, [sh, d.up_tiles + sh], c["wave"] * UP_WAVE_STEPS, True)
         await_x(c, s)
         shared_slot(c)
         stage_up(c, 0, sh, weights, shared=True)
     stamp(c, 6)
     load_table(c)
-    total = (n_slots(c) - 1) * UP_TILES
-    first = first_task(bid, ROUTED0)
+    total = (n_slots(c) - 1) * d.up_tiles
+    first = first_task(bid, d.routed0)
     weights = unit_weights(c, first)
     # the router no longer orders XN before the table; a shared CTA has it in LDS
-    if sh >= UP_TILES:
+    if sh >= d.up_tiles:
         await_x(c, s)
     stamp(c, 7)
     for unit in range(first, total, BLOCKS):
         weights = stage_up(
-            c, 1 + unit // UP_TILES, unit % UP_TILES, weights, nxt=unit + BLOCKS
+            c, 1 + unit // d.up_tiles, unit % d.up_tiles, weights, nxt=unit + BLOCKS
         )
     stamp(c, 8)
     if bid < DOWN_TASKS - BLOCKS:
@@ -1150,8 +1232,10 @@ def run_ffn(c, bid):
     stamp(c, 10)
 
 
-def kernel_name(key: FfnBuild) -> str:
+def kernel_name(key: FfnBuild, dims: Dims = TP4_DIMS) -> str:
     name = f"minimax_m3_mono_ffn_s{key.tokens}_tp{key.tp}"
+    if dims != TP4_DIMS:
+        name += f"_i{dims.inter}s{dims.inter_stored}k{dims.attn_k}"
     if key.experts is not Experts.ALL:
         name += f"_{key.experts.value}"
     if key.timeline:
@@ -1163,12 +1247,18 @@ def kernel_name(key: FfnBuild) -> str:
     return name
 
 
-def build_ffn(key: FfnBuild):
+def key_params(key: FfnBuild, dims: Dims = TP4_DIMS):
+    """What a build keys on: ``key``, and the widths when they are not TP4's (a TP4
+    build keys as before the widths were a parameter)."""
+    return key if dims == TP4_DIMS else {"build": key, "dims": dims}
+
+
+def build_ffn(key: FfnBuild, dims: Dims = TP4_DIMS):
     s, tp = key.tokens, key.tp
     assert 1 <= s <= MAX_TOKENS
-    layout = scratch_layout(s)
+    layout = scratch_layout(s, dims)
     half = peer_half_bytes(tp)
-    keyed = key_tuple(key, SOURCES)
+    keyed = key_tuple(key_params(key, dims), SOURCES)
 
     @fx.struct
     class Lds:
@@ -1177,9 +1267,9 @@ def build_ffn(key: FfnBuild):
         contrib: fx.Array[fx.Float32, 2 * 80 * 16, 16]
         # XN while the up stage reads it (``XN_LDS_TOKENS``), then the down
         # stage's MID columns (``stage_slot_mid``)
-        pool: fx.Array[fx.Int32, pool_words(s), 16]
+        pool: fx.Array[fx.Int32, pool_words(s, dims), 16]
 
-    @flyc.kernel(name=kernel_name(key), known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(name=kernel_name(key, dims), known_block_size=[THREADS, 1, 1])
     def kffn(
         attn: Int64,
         res_in: Int64,
@@ -1232,6 +1322,7 @@ def build_ffn(key: FfnBuild):
                 c = {
                     "S": s,
                     "tp": tp,
+                    "dims": dims,
                     "experts": key.experts,
                     "timeline": key.timeline,
                     "tid": tid,
@@ -1369,10 +1460,13 @@ __all__ = [
     "BLOCKS",
     "CM_SYS",
     "EPOCH_WORDS",
+    "Dims",
     "Experts",
     "FfnBuild",
     "MAX_TOKENS",
+    "TP4_DIMS",
     "build_ffn",
     "peer_bytes",
+    "rank_dims",
     "scratch_bytes",
 ]

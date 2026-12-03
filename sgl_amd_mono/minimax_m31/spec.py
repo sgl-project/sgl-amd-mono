@@ -11,9 +11,12 @@ final norm and logits processor close the step.
 
 The launch reads SGLang's post-load MXFP4 routed experts in place, and the shared
 expert in the checkpoint's own MXFP8: the load hook keeps this rank's shard, and the
-build lays it out for the launch (``a16w8``). ``SGLANG_AMD_MONO_CHECK=1`` runs SGLang's
-layer on a copy of every sparse layer's input in eager steps and logs both outputs'
-differences on the live rows; the bounds in ``NUMERICS`` come from these runs.
+build lays it out for the launch (``a16w8``). At TP8 SGLang pads a rank's 384-wide
+routed experts to 512 for AITER, with zeros (384 under ``SGLANG_AITER_K3_OPT``); the
+launch reads either layout in place and computes the 384 real columns.
+``SGLANG_AMD_MONO_CHECK=1`` runs SGLang's layer on a copy of every sparse layer's input
+in eager steps and logs both outputs' differences on the live rows; the bounds in
+``NUMERICS`` come from these runs.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ from sgl_amd_mono.minimax_m31 import ffn
 
 logger = logging.getLogger(__name__)
 
-TP = 4
+TP_SIZES = (4, 8)
 WIDTHS = tuple(range(1, ffn.MAX_TOKENS + 1))
 BLOCKS = 256
 
@@ -106,6 +109,9 @@ SGLANG_READS = {
     "srt/layers/layer_boundary/residual/add_norm.py": ("PLAIN_ADD",),
     "srt/layers/aux_hidden_states.py": ("AuxHiddenStateList", "capture"),
     "srt/layers/quantization/fp8.py": ("_ptpc_weight", "_ptpc_scale"),
+    "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
+        "intermediate_pad",
+    ),
     "srt/models/minimax_m3_vl.py": (
         "logits_processor",
         "lm_head",
@@ -113,10 +119,11 @@ SGLANG_READS = {
     ),
 }
 
-# The checkpoint names of the shared experts' MXFP8 tensors
+# The checkpoint names of the shared experts' MXFP8 tensors: the NVFP4 checkpoint names the
+# scale ``weight_scale_inv``, the Quark export ``weight_scale`` (same e8m0 bytes)
 _CKPT_SHARED = re.compile(
     r"(?:language_model\.)?model\.layers\.(?P<i>\d+)\.block_sparse_moe\.shared_experts\."
-    r"(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale_inv)"
+    r"(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale|weight_scale_inv)"
 )
 
 
@@ -124,12 +131,33 @@ def _text(hf_config):
     return getattr(hf_config, "text_config", None) or hf_config
 
 
+def _is_quark_export(q: dict) -> bool:
+    """A Quark export of M3.1: its attention, dense and shared-expert linears stay MXFP8
+    (fp8, block [1, 32], e8m0 scales) next to the MXFP4 routed experts, byte-identical to
+    the NVFP4 checkpoint's; the M3 Quark export lists no such per-layer config (the test
+    of SGLang's ``is_m31_quark_export``)."""
+    if str(q.get("quant_method", "")).lower() != "quark":
+        return False
+    for layer in (q.get("layer_quant_config") or {}).values():
+        w = (layer or {}).get("weight") or {}
+        if (
+            w.get("dtype") in ("fp8_e4m3", "fp8_e4m3fn")
+            and w.get("block_size") == [1, 32]
+            and "e8m0" in str(w.get("scale_type") or "")
+        ):
+            return True
+    return False
+
+
 def is_m31(hf_config) -> bool:
-    """MiniMax-M3.1-Flash's checkpoint: NVFP4 experts next to MXFP8 dense layers."""
+    """MiniMax-M3.1-Flash's checkpoint: NVFP4 experts next to MXFP8 dense layers, or the
+    Quark MXFP4 export of it."""
     q = getattr(hf_config, "quantization_config", None) or getattr(
         _text(hf_config), "quantization_config", None
     )
-    return isinstance(q, dict) and str(q.get("moe_quant_algo", "")).upper() == "NVFP4"
+    return isinstance(q, dict) and (
+        str(q.get("moe_quant_algo", "")).upper() == "NVFP4" or _is_quark_export(q)
+    )
 
 
 def config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -152,7 +180,7 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
             reasons.append(
                 f"config {key}={getattr(t, key, None)!r}, built for {want!r}"
             )
-    if getattr(t, "intermediate_size", None) != TP * ffn.INTER:
+    if getattr(t, "intermediate_size", None) != ffn.GLOBAL_INTER:
         reasons.append(f"intermediate_size {getattr(t, 'intermediate_size', None)}")
     if cfg.speculative_algorithm not in (None, "DSPARK"):
         reasons.append(
@@ -179,7 +207,8 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
 def load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
     """Keep this rank's shard of each sparse layer's MXFP8 shared expert, by its
     checkpoint name (``...layers.{i}.block_sparse_moe.shared_experts.{gate,up,down}_proj
-    .{weight,weight_scale_inv}``): the rows of gate / up, the columns of down."""
+    .{weight,weight_scale,weight_scale_inv}``): the rows of gate / up, the columns of
+    down. The Quark export's ``weight_scale`` is kept as ``weight_scale_inv``."""
     from sglang.srt.runtime_context import get_parallel
 
     m = _CKPT_SHARED.fullmatch(name)
@@ -190,20 +219,39 @@ def load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
     t = tensor.view(torch.uint8)
     n = t.shape[dim] // p.tp_size
     shard = t.narrow(dim, p.tp_rank * n, n).to(torch.cuda.current_device())
-    copies["shared expert mxfp8", int(m["i"]), m["proj"], m["kind"]] = (
-        shard.contiguous()
-    )
+    kind = "weight_scale_inv" if m["kind"] == "weight_scale" else m["kind"]
+    copies["shared expert mxfp8", int(m["i"]), m["proj"], kind] = shard.contiguous()
 
 
 def _sparse_ids(model) -> list[int]:
     return [i for i, layer in enumerate(model.model.layers) if layer.is_layer_sparse]
 
 
+def _stored_inter(experts) -> int:
+    """A routed expert's intermediate as SGLang stores it: w13's rows are its gate and
+    up halves, each zero-padded past the rank's width when SGLang pads for AITER."""
+    w13 = getattr(experts, "w13_weight", None)
+    return w13.shape[1] // 2 if w13 is not None and w13.dim() == 3 else 0
+
+
+def _scale_cols(k: int) -> int:
+    """E8M0 group-32 scale columns over K as ``e8m0_shuffle`` stores them: padded to 8."""
+    return -(-k // 256) * 8
+
+
 def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
+    from sglang.srt.runtime_context import get_parallel
+
     reasons = []
     sparse = _sparse_ids(model)
     if not sparse or sparse != list(range(sparse[0], len(model.model.layers))):
         return [f"sparse layers {sparse}: the forward needs them after the dense ones"]
+    tp = get_parallel().tp_size
+    if tp not in TP_SIZES:
+        return [f"TP{tp}: the launch is built for TP {list(TP_SIZES)}"]
+    want = ffn.rank_dims(tp)
+    # every layer as the first stores it: one build serves them all
+    stored = _stored_inter(model.model.layers[sparse[0]].mlp.experts)
     for i in sparse:
         layer = model.model.layers[i]
         experts = layer.mlp.experts
@@ -214,12 +262,29 @@ def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         if (
             w13 is None
             or w13.dtype != torch.uint8
-            or tuple(w13.shape) != (ffn.EXPERTS, 2 * ffn.INTER, ffn.HIDDEN // 2)
+            or tuple(w13.shape) != (ffn.EXPERTS, 2 * stored, ffn.HIDDEN // 2)
             or not getattr(w13, "is_shuffled", False)
-            or tuple(w2.shape) != (ffn.EXPERTS, ffn.HIDDEN, ffn.INTER // 2)
+            or tuple(w2.shape) != (ffn.EXPERTS, ffn.HIDDEN, stored // 2)
             or not getattr(w2, "is_shuffled", False)
         ):
             reasons.append(f"layer {i}: routed experts are not SGLang's shuffled MXFP4")
+            break
+        pad = getattr(experts, "intermediate_pad", 0)
+        if stored - pad != want.inter or stored % 128:
+            reasons.append(
+                f"layer {i}: routed experts {stored} wide with {pad} padding, the "
+                f"launch is built for {want.inter} at TP{tp}"
+            )
+            break
+        s13 = getattr(experts, "w13_weight_scale", None)
+        s2 = getattr(experts, "w2_weight_scale", None)
+        if (
+            s13 is None
+            or s2 is None
+            or tuple(s13.shape) != (ffn.EXPERTS, 2 * stored, _scale_cols(ffn.HIDDEN))
+            or tuple(s2.shape) != (ffn.EXPERTS, ffn.HIDDEN, _scale_cols(stored))
+        ):
+            reasons.append(f"layer {i}: routed expert scales are not e8m0_shuffle's")
             break
         if tuple(layer.mlp.gate.weight.shape) != (ffn.EXPERTS, ffn.HIDDEN):
             reasons.append(f"layer {i}: router {tuple(layer.mlp.gate.weight.shape)}")
@@ -234,7 +299,7 @@ def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         if (
             wo is None
             or wo.dtype != torch.float8_e4m3fn
-            or tuple(wo.shape) != (ffn.HIDDEN, ffn.ATTN_K)
+            or tuple(wo.shape) != (ffn.HIDDEN, want.attn_k)
             or wos is None
             or tuple(wos.shape) != (ffn.HIDDEN, 1)
         ):
@@ -250,6 +315,17 @@ def model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         ]
         if missing:
             reasons.append(f"layer {i}: no checkpoint shared expert {missing}")
+            break
+        gate = copies["shared expert mxfp8", i, "gate", "weight"].shape
+        down = copies["shared expert mxfp8", i, "down", "weight"].shape
+        if (tuple(gate), tuple(down)) != (
+            (want.inter, ffn.HIDDEN),
+            (ffn.HIDDEN, want.inter),
+        ):
+            reasons.append(
+                f"layer {i}: shared expert shard {tuple(gate)} / {tuple(down)}, the "
+                f"launch is built for {want.inter} at TP{tp}"
+            )
             break
     return reasons
 
@@ -399,6 +475,7 @@ def build(model, hf_config, ctx):
     from types import SimpleNamespace
 
     from sglang.srt.distributed import get_tp_group
+    from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.common.peer import PeerBuffer
     from sgl_amd_mono.minimax_m31.runner import FfnRunner
@@ -408,10 +485,14 @@ def build(model, hf_config, ctx):
         group.rank_in_group,
         torch.device("cuda", torch.cuda.current_device()),
     )
-    peer = PeerBuffer(ffn.peer_bytes(TP), group.cpu_group, rank, TP, device)
-    runner = FfnRunner(TP, rank, peer.local, peer.addresses, device, tuple(ctx.widths))
-    runner.set_deadline(ctx.deadline_s)
+    tp = get_parallel().tp_size
     sparse = _sparse_ids(model)
+    dims = ffn.rank_dims(tp, _stored_inter(model.model.layers[sparse[0]].mlp.experts))
+    peer = PeerBuffer(ffn.peer_bytes(tp), group.cpu_group, rank, tp, device)
+    runner = FfnRunner(
+        tp, rank, peer.local, peer.addresses, device, tuple(ctx.widths), dims=dims
+    )
+    runner.set_deadline(ctx.deadline_s)
     weights = {}
     for i in sparse:
         layer = model.model.layers[i]
@@ -439,9 +520,11 @@ def build(model, hf_config, ctx):
         torch.cuda.get_device_properties(device).multi_processor_count,
     )
     logger.info(
-        "MiniMax-M3.1 FFN monokernels: %d sparse layers, rows %s",
+        "MiniMax-M3.1 FFN monokernels: %d sparse layers, rows %s, TP%d %s",
         len(sparse),
         tuple(ctx.widths),
+        tp,
+        dims,
     )
     return _Built(model, runner, peer, weights, sparse)
 
@@ -462,7 +545,7 @@ NUMERICS = Numerics(
 SPEC = MonoSpec(
     name="minimax_m31_ffn_hip",
     devices={
-        "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS)
+        "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
     },
     # each row's FFN is independent and reads no KV: any verify layout, any KV tier
     features=frozenset(

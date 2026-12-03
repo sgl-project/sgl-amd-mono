@@ -5,7 +5,8 @@
 Weights are ``shuffle_weight(layout=(16, 16))`` fp4x2 ``[E, N, K / 2]``: a
 16-row group's 128-wide K step is 1 KiB, and lane ``l``'s 16 bytes hold row
 ``l % 16``, K ``32 (l / 16) ..`` -- one E8M0 group. Scales are
-``e8m0_shuffle`` ``[E N, K / 32]``; lane ``l``'s dword at
+``e8m0_shuffle`` ``[E N, K / 32]``, the columns padded to C8 groups of 8; lane
+``l``'s dword at
 ``(r32 C8 + st / 2) 64 + l`` holds its row's codes of steps ``st`` (even, odd)
 for both 16-row halves of the 32-row block. A dequantized dword is one
 ``16x16x32`` BF16 MFMA A operand; the B operand is the same 8 K values of the
@@ -44,9 +45,11 @@ def weight_loads(w, row_group, k, st0, steps, cm=CM_NT, nbytes=None):
 
 
 def scale_loads(ws, row_group, k, st0, steps, cm=CM_NT, nbytes=None):
-    """Lane's scale dwords for steps ``st0 .. st0 + steps`` (st0, steps even)."""
+    """Lane's scale dwords for steps ``st0 .. st0 + steps`` (st0 even; an odd
+    ``steps`` loads its last word's pair). ``k``: the stored K, whose K / 32 scale
+    columns ``e8m0_shuffle`` pads to a multiple of 8 (12 -> 16 at K 384)."""
     lane = fx.thread_idx.x % 64
-    c8 = k // 256
+    c8 = -(-k // 256)
     base = row_group // 2 * c8 * 64 + lane
     return [
         fx.Int32(
@@ -58,7 +61,7 @@ def scale_loads(ws, row_group, k, st0, steps, cm=CM_NT, nbytes=None):
                 cache_modifier=cm,
             )
         )
-        for i in range(steps // 2)
+        for i in range(-(-steps // 2))
     ]
 
 
