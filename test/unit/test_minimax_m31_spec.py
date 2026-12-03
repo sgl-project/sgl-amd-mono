@@ -20,6 +20,26 @@ M3 = SimpleNamespace(
     architectures=["MiniMaxM3SparseForConditionalGeneration"],
     text_config=SimpleNamespace(quantization_config={"quant_method": "quark"}),
 )
+# The Quark MXFP4 export of M3.1 (config.json, trimmed): no moe_quant_algo; the MXFP8
+# linears are listed per layer next to the MXFP4 global config
+M31_QUARK = SimpleNamespace(
+    architectures=["MiniMaxM3SparseForConditionalGeneration"],
+    quantization_config={
+        "quant_method": "quark",
+        "global_quant_config": {"weight": {"dtype": "fp4", "group_size": 32}},
+        "layer_quant_config": {
+            "language_model.model.layers.16.block_sparse_moe.shared_experts.gate_proj": {
+                "weight": {
+                    "dtype": "fp8_e4m3",
+                    "qscheme": "per_block",
+                    "block_size": [1, 32],
+                    "scale_type": "float8_e8m0fnu",
+                }
+            }
+        },
+    },
+    text_config=SimpleNamespace(hidden_size=6144),
+)
 
 
 def test_each_checkpoint_selects_its_own_spec():
@@ -57,6 +77,43 @@ def test_the_load_hook_keeps_this_ranks_shard():
         down.view(torch.int32), full["down"][:, rank * shard : (rank + 1) * shard]
     )
     assert len(copies) == 2, "the hook kept a tensor that is not a shared expert's"
+
+
+def test_the_quark_export_keeps_its_shared_experts_for_m31():
+    """SGLang hands each checkpoint tensor to the shared spec's load hook. The Quark
+    export names the shared experts' e8m0 scales ``weight_scale`` (the NVFP4 checkpoint:
+    ``weight_scale_inv``), so the hook must pick M3.1 for it and keep both tensors of
+    each projection under the names M3.1's build reads."""
+    rows, cols, rank, tp = 256, 128, 1, 4
+    ckpt = "language_model.model.layers.16.block_sparse_moe.shared_experts"
+    full = {}
+    for proj in ("gate", "up", "down"):
+        r, c = (cols, rows) if proj == "down" else (rows, cols)
+        for kind, width in (("weight", c), ("weight_scale", c // 32)):
+            values = torch.arange(r * width) % 251  # rows differ: 251 is prime
+            full[proj, kind] = values.to(torch.uint8).view(r, width)
+    copies = {}
+    with (
+        mock.patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(tp_rank=rank, tp_size=tp),
+        ),
+        mock.patch.object(torch.cuda, "current_device", return_value="cpu"),
+    ):
+        for (proj, kind), tensor in full.items():
+            name = f"{ckpt}.{proj}_proj.{kind}"
+            family.SPEC.load_tensor(
+                copies, SimpleNamespace(config=M31_QUARK), name, tensor
+            )
+    want = {}
+    for (proj, kind), tensor in full.items():
+        dim = 1 if proj == "down" else 0
+        n = tensor.shape[dim] // tp
+        key = "weight_scale_inv" if kind == "weight_scale" else kind
+        want["shared expert mxfp8", 16, proj, key] = tensor.narrow(dim, rank * n, n)
+    assert set(copies) == set(want), "the Quark export's shared experts were not kept"
+    for key, shard in want.items():
+        assert torch.equal(copies[key], shard), key
 
 
 def test_both_models_serve_the_shared_specs_steps():
