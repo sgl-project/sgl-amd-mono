@@ -62,19 +62,29 @@ INDEX_KEYS_PER_TASK = 64
 INDEX_SEL_SLICES = 64
 INDEX_CAND_STAGE_CAP = 16384
 # radix digits of the sliced top-k; a row has a slice per this many keys (rounded up),
-# at most INDEX_SEL_SLICES
+# up to the slices that let every row of the launch select in one round of the grid,
+# and past that a slice per INDEX_SEL_SLICE_CAP keys (the radix keys a slice holds in
+# LDS), at most INDEX_SEL_SLICES
 INDEX_SEL_DIGITS = 6
 INDEX_SEL_SLICE_KEYS = 1024
+INDEX_SEL_SLICE_CAP = 16384
 
 
-def select_slices(bound, minimum=min, maximum=max):
-    """(slices, keys a slice) of a row of ``bound`` keys: runs of the row's keys in
-    position order, none empty (one for an empty row). The kernel calls it on traced
-    Int32 with ``fx.min`` and ``fx.max``, the CPU test on ints."""
+def round_slices(rows: int) -> int:
+    """The most slices a row of a ``rows``-row launch takes while every row's slices
+    fit in one round of the grid."""
+    return min(INDEX_SEL_SLICES, BLOCKS // rows)
+
+
+def select_slices(bound, rows, minimum=min, maximum=max):
+    """(slices, keys a slice) of a row of ``bound`` keys in a ``rows``-row launch: runs
+    of the row's keys in position order, none empty (one for an empty row). The kernel
+    calls it on traced Int32 with ``fx.min`` and ``fx.max``, the CPU test on ints."""
     n = minimum(
-        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, INDEX_SEL_SLICES
+        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, round_slices(rows)
     )
-    n = maximum(n, 1)
+    n = maximum(n, (bound + INDEX_SEL_SLICE_CAP - 1) // INDEX_SEL_SLICE_CAP)
+    n = maximum(minimum(n, INDEX_SEL_SLICES), 1)
     return n, (bound + n - 1) // n
 
 
@@ -148,6 +158,14 @@ def down_x_words(
     return (
         samples * MOE_SLOTS * inter // (4 if native_fp4_mfma or not expert_mxfp4 else 2)
     )
+
+
+def peer_two_shot(samples: int, tp: int) -> bool:
+    """Whether a launch's TP reduces go through each tile's owner rank (tile % tp),
+    whose region alone holds the tile's partials: one-shot's tp - 1 full pushes
+    saturate XGMI only on long rows."""
+
+    return tp > 1 and samples > (4 if tp > 4 else 8)
 
 
 def dcp_summary_index(source, sample, tile, item, samples, n_uv):
@@ -247,11 +265,15 @@ def layout(
         ("prob", samples * MOE_SLOTS * pair_bytes),
         ("mid", samples * MOE_SLOTS * inter * pair_bytes),
         # mid's FP8 blocks (four values a pair) and their scales; MXFP4: eight
-        # values a pair, an E8M0 code a 32
+        # values a pair, an E8M0 code a 32; MXFP8: an E8M0 a 32
         ("midq", samples * MOE_SLOTS * inter // 4 * pair_bytes),
         (
             "midqs",
-            samples * MOE_SLOTS * inter // (32 if act_fp4 else 128) * pair_bytes,
+            samples
+            * MOE_SLOTS
+            * inter
+            // (32 if act_fp4 or native_fp4_mfma else 128)
+            * pair_bytes,
         ),
         ("ugp", BLOCKS * samples * 2 * UG_TILE * pair_bytes),
         ("xqd", samples * HIDDEN * 4),
