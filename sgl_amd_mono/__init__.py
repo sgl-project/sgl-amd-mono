@@ -79,7 +79,7 @@ SGLANG_READS = {
         "max_bs",
         "with_phase",
     ),
-    # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46036).
+    # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46625).
     "srt/arg_groups/resolution_hooks.py": ("register_resolution_hook",),
 }
 
