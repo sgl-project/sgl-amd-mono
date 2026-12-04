@@ -1480,15 +1480,21 @@ def run_sdown(c, bid, w_sd):
             stage_sdown(c, j, gemv.loads(c["lane"], c["wave"], w_sd, j * ROWS, SI))
 
 
+# Shared-down rest tasks (392) assigned to CTAs 224..255 right after run_sdown_first
+# while CTAs 0..223 are still running stage_down (h is already in LDS on 224..255).
+SD_HIGH_ROUNDS = 6
+SD_HIGH_TASKS = (BLOCKS - DOWN_TASKS) * SD_HIGH_ROUNDS  # 32 * 6 = 192
+
+
 @flyc.jit
 def run_sdown_first(c, bid, w_sd):
     """``run_sdown``'s tasks (up waits on their SHRDY) on the CTAs past the down
-    tasks, before their ``run_sdown_rest`` tasks (only the final reduce waits on
-    those), both tasks' weights in flight before H is polled. The same tasks and
-    arithmetic as ``run_sdown``: placement only."""
+    tasks, followed immediately by ``SD_HIGH_ROUNDS`` pipelined rest tasks while
+    ``h`` is already in LDS and CTAs 0..223 are still in ``stage_down``."""
+    bal = c.get("sdown_bal", False)
     lo = c["rank"] * UP_TASKS
     nsd = BLOCKS - DOWN_TASKS  # 32
-    assert UP_TASKS <= 2 * nsd
+    assert UP_TASKS <= 2 * nsd and UP_TASKS + SD_HIGH_TASKS <= SD_TASKS
     if bid >= DOWN_TASKS:
         k0 = bid - DOWN_TASKS
         k1 = fx.min(k0 + nsd, UP_TASKS - 1)
@@ -1500,20 +1506,56 @@ def run_sdown_first(c, bid, w_sd):
         stage_sdown(c, j0, ops0)
         if k0 + nsd < UP_TASKS:
             stage_sdown(c, j1, ops1)
+        if const_expr(bal):
+            kh = UP_TASKS + k0
+            jh = (kh + lo) % SD_TASKS
+            opsh = gemv.loads(c["lane"], c["wave"], w_sd, jh * ROWS, SI)
+            for r in range_constexpr(SD_HIGH_ROUNDS):
+                if const_expr(r + 1 < SD_HIGH_ROUNDS):
+                    kn = kh + (r + 1) * nsd
+                    jn = (kn + lo) % SD_TASKS
+                    opsn = gemv.loads(c["lane"], c["wave"], w_sd, jn * ROWS, SI)
+                    stage_sdown(c, (kh + r * nsd + lo) % SD_TASKS, opsh)
+                    opsh = opsn
+                else:
+                    stage_sdown(c, (kh + r * nsd + lo) % SD_TASKS, opsh)
 
 
 @flyc.jit
 def run_sdown_rest(c, bid, w_sd):
-    """The other 392 shared-down tasks (only the final reduce waits on them), on
-    the CTAs past lnorm / up's (84 ..), after their down: off the latent-norm ->
-    up critical path."""
+    """Remaining shared-down tasks (only the final reduce waits on them).
+
+    With ``sdown_bal``, CTAs 224..255 already took ``SD_HIGH_TASKS`` (192) during
+    ``stage_down``, leaving 200 tasks for idle CTAs 84..199 (1..2 pipelined tasks
+    each, keeping reduce CTAs 200..223 free to enter ``stage_reduce`` immediately).
+    """
+    bal = c.get("sdown_bal", False)
     r0 = LN0 + LN_TASKS  # 84: past the lnorm / up CTAs
-    if bid >= r0:
-        load_h(c)
-        lo = c["rank"] * UP_TASKS
-        for k in range(UP_TASKS + bid - r0, SD_TASKS, BLOCKS - r0):
-            j = (k + lo) % SD_TASKS
-            stage_sdown(c, j, gemv.loads(c["lane"], c["wave"], w_sd, j * ROWS, SI))
+    if const_expr(bal):
+        nidle = RED0 - r0  # 116 CTAs (84..199)
+        base_k = UP_TASKS + SD_HIGH_TASKS  # 248
+        rem = SD_TASKS - base_k  # 200 <= 2 * 116
+        assert rem <= 2 * nidle
+        if (bid >= r0) & (bid < RED0):
+            lo = c["rank"] * UP_TASKS
+            d = bid - r0
+            k0 = base_k + d
+            k1 = fx.min(k0 + nidle, SD_TASKS - 1)
+            j0 = (k0 + lo) % SD_TASKS
+            j1 = (k1 + lo) % SD_TASKS
+            ops0 = gemv.loads(c["lane"], c["wave"], w_sd, j0 * ROWS, SI)
+            ops1 = gemv.loads(c["lane"], c["wave"], w_sd, j1 * ROWS, SI)
+            load_h(c)
+            stage_sdown(c, j0, ops0)
+            if k0 + nidle < SD_TASKS:
+                stage_sdown(c, j1, ops1)
+    else:
+        if bid >= r0:
+            load_h(c)
+            lo = c["rank"] * UP_TASKS
+            for k in range(UP_TASKS + bid - r0, SD_TASKS, BLOCKS - r0):
+                j = (k + lo) % SD_TASKS
+                stage_sdown(c, j, gemv.loads(c["lane"], c["wave"], w_sd, j * ROWS, SI))
 
 
 # ---------------------------------------------------------------- lnorm / up / reduce
