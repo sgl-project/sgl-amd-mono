@@ -177,7 +177,10 @@ class TestMonokernelCheck(CustomTestCase):
         ):
             process = _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
-                extra_args=["--disable-cuda-graph"],
+                extra_args=[
+                    "--disable-decode-cuda-graph",
+                    "--disable-prefill-cuda-graph",
+                ],
                 log=(out, err),
             )
             try:
@@ -206,7 +209,15 @@ class TestMonokernelFault(CustomTestCase):
             tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
         ):
             process = _launch(
-                extra_env={"SGLANG_AMD_MONO_FAULT_INJECT": "0:1:200"},
+                extra_env={
+                    "SGLANG_AMD_MONO_FAULT_INJECT": "0:1:200",
+                    # the stop faults the GPU on purpose: no crash dumps (the GPU core
+                    # file of the VRAM, py-spy of the scheduler, SGLang's 60 s core-dump
+                    # wait), which would hold the server up past the wait for its stop
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+                    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+                },
                 extra_args=["--watchdog-timeout", "120"],
                 log=(out, err),
             )
