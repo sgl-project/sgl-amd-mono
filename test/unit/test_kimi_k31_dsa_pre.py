@@ -54,9 +54,29 @@ def _fake_dsa_layer(
     return SimpleNamespace(self_attn=attn)
 
 
+def _set_dcp_replicate_q_proj(monkeypatch, enabled: bool) -> None:
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel",
+        lambda: SimpleNamespace(dcp_replicate_q_proj=enabled),
+    )
+
+
+def test_dsa_pre_off_when_dcp_replicates_q_before_its_buffers_exist(
+    monkeypatch,
+) -> None:
+    """``_dcp_q_replicated()`` still reads False when the wide runner is built, so the
+    setting alone must keep ``dsa_pre`` off."""
+    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", raising=False)
+    _set_dcp_replicate_q_proj(monkeypatch, True)
+    assert wide._dsa_pre_weights(_fake_dsa_layer(dcp_size=8, qrep=False)) is None
+    assert wide._dsa_pre_weights(_fake_dsa_layer(dcp_size=8, qrep=None)) is None
+    assert wide._dsa_pre_weights(_fake_dsa_layer(dcp_size=1, qrep=None)) is not None
+
+
 def test_dsa_pre_eligibility_gates(monkeypatch) -> None:
     """Negative-branch contract: DCP fail-closed, biased projections, and env bools."""
     monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", raising=False)
+    _set_dcp_replicate_q_proj(monkeypatch, False)
     ok = wide._dsa_pre_weights(_fake_dsa_layer(dcp_size=1, qrep=None))
     assert ok is not None
     w, q_eps, kv_eps, qn = ok
@@ -203,6 +223,7 @@ def test_dsa_pre_dcp_none_and_invalid_env_and_spec_key(monkeypatch) -> None:
     """Bug regressions: DCP8 callable returning None fails closed; invalid env raises;
     specialization_key separates m=8 from m=16 (Triton %16 specialization)."""
     monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", "1")
+    _set_dcp_replicate_q_proj(monkeypatch, False)
     layer = _fake_dsa_layer(dcp_size=8, qrep=False)
     layer.self_attn._dcp_q_replicated = lambda: None
     assert wide._dsa_pre_weights(layer) is None
@@ -313,10 +334,13 @@ def test_dsa_step_enabled_mono_pre_handoff_and_cleanup(monkeypatch) -> None:
     assert "_mono_pre" not in attn.__dict__ and "_mono_pre" not in attn.indexer.__dict__
 
 
-def test_dsa_pre_weights_dcp8_attribute_fallback_when_method_absent() -> None:
+def test_dsa_pre_weights_dcp8_attribute_fallback_when_method_absent(
+    monkeypatch,
+) -> None:
     """When _dcp_q_replicated is absent, fall back to qrep attributes and fail closed."""
     from sgl_amd_mono.kimi_k31 import wide
 
+    _set_dcp_replicate_q_proj(monkeypatch, False)
     layer = _fake_dsa_layer(dcp_size=8, qrep=False)
     delattr(layer.self_attn, "_dcp_q_replicated")
     assert wide._dsa_pre_weights(layer) is None
