@@ -49,6 +49,7 @@ SPECS = {
     ): "sgl_amd_mono.qwen38_flash_next.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
+    ("DSparkDraftModel", None): "sgl_amd_mono.kimi_k31.draft:SPEC",
 }
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -72,6 +73,8 @@ def register_specs() -> None:
     skip = set()
     if os.environ.get("SGLANG_AMD_MONO_MUSE_DRAFT", "1") == "0":
         skip.add("sgl_amd_mono.muse_spark.draft:SPEC")
+    if os.environ.get("SGLANG_AMD_MONO_K31_DRAFT", "1") == "0":
+        skip.add("sgl_amd_mono.kimi_k31.draft:SPEC")
     for (architecture, model_type), path in SPECS.items():
         if path in skip:
             continue
