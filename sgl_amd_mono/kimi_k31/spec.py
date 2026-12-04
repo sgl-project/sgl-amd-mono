@@ -106,9 +106,6 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return reasons + own
 
 
-_Built = k3._WideBuilt
-
-
 def _build(model, hf_config, ctx):
     return k3._build(model, hf_config, ctx, use_wide=True)
 
