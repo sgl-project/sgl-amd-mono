@@ -30,9 +30,9 @@ every other step runs SGLang's own code. Without the flag, SGLang runs untouched
 | Muse Spark (MXFP4) | gfx950, gfx1250 | 8 | DFlash2 target verify and draft; no serving recipe yet | [muse_spark](sgl_amd_mono/muse_spark/spec.py) |
 
 MI350X and MI355X are gfx950. The details give the exact row widths, the launches
-and what each was validated on. DeepSeek-V4-Pro, Kimi-K3 and MiniMax-M3 are still
-in the tree but deprecated: their successors above replaced them, and CI runs them
-only on request.
+and what each was validated on. DeepSeek-V4-Pro and Kimi-K3 are still in the
+tree but deprecated: their successors above replaced them, and CI runs them only
+on request.
 
 ## Installation
 
