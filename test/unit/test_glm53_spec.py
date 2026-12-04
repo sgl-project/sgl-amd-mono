@@ -402,22 +402,13 @@ def test_mxfp4_experts_are_read_only_in_aiters_a4w4_layout():
     assert "GU-interleaved" in experts_reason(_mxfp4_moe(scale_dims=2))
 
 
-def _aiter_shuffle():
-    """AITER's (16, 16) shuffle (CPU torch); skipped where AITER does not import."""
-    try:
-        from aiter.ops.shuffle import shuffle_weight
-    except Exception as e:  # noqa: BLE001 - no AITER, or no ROCm to import it on
-        pytest.skip(f"AITER does not import: {type(e).__name__}: {e}")
-    return shuffle_weight
-
-
 @pytest.mark.parametrize("shape", [(1, 64, 256), (3, 512, 6144)])
-def test_unshuffle_bf16_inverts_aiter_shuffle(shape):
+def test_unshuffle_bf16_inverts_aiter_shuffle(shape, aiter_shuffles):
     # GLM-5.2's bf16 NextN experts: SGLang shuffles them in place for AITER's CK MoE
     from sgl_amd_mono.glm53.gfx950.weights import _unshuffle_bf16
 
     w = torch.randn(shape, generator=torch.Generator().manual_seed(0)).bfloat16()
-    shuffled = _aiter_shuffle()(w.clone(), (16, 16))
+    shuffled = aiter_shuffles.shuffle_weight(w.clone(), (16, 16))
     assert not torch.equal(shuffled, w)
     assert torch.equal(_unshuffle_bf16(shuffled), w)
 
@@ -697,11 +688,10 @@ def test_the_dense_mlp_is_copied_as_expert_slices(shuffled):
         _dense_mlp(mlp, 0, inter, {})
 
 
-def test_the_mxfp4_dense_mlp_is_copied_as_expert_slices():
+def test_the_mxfp4_dense_mlp_is_copied_as_expert_slices(aiter_shuffles):
     # An MXFP4 dense MLP (row-major E2M1 bytes, an E8M0 a 32) as the experts'
     # slices in AITER's MoE layouts: slice e's gate and up rows, then down's matching
     # K columns, as (16, 16) bytes and e8m0_shuffle'd codes
-    fp4_utils = pytest.importorskip("aiter.utility.fp4_utils")
     from sgl_amd_mono.glm53.gfx950.config import HIDDEN
     from sgl_amd_mono.glm53.gfx950.weights import _dense_mxfp4
 
@@ -734,9 +724,9 @@ def test_the_mxfp4_dense_mlp_is_copied_as_expert_slices():
             check.unshuffle(w_dn[e]), dn[:, e * inter // 2 :][:, : inter // 2]
         )
         s = torch.cat([s_gu[rows], s_gu[di:][rows]])
-        assert torch.equal(c_ug[e], fp4_utils.e8m0_shuffle(s))
+        assert torch.equal(c_ug[e], aiter_shuffles.e8m0_shuffle(s))
         s = s_dn[:, e * inter // 32 :][:, : inter // 32].contiguous()
-        assert torch.equal(c_dn[e], fp4_utils.e8m0_shuffle(s))
+        assert torch.equal(c_dn[e], aiter_shuffles.e8m0_shuffle(s))
     # SGLang's ASM GEMM layout refuses
     mlp.gate_up_proj.use_aiter_asm_fp4_gemm = True
     with pytest.raises(ValueError, match="row-major Triton"):

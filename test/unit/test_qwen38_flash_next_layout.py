@@ -13,16 +13,6 @@ from sgl_amd_mono.qwen38_flash_next.gfx950 import packing
 from sgl_amd_mono.qwen38_flash_next.gfx950.config import HIDDEN, MOE_INTER, N_EXPERTS
 
 
-def _aiter():
-    """AITER's shuffles (CPU torch); skipped where AITER does not import."""
-    try:
-        from aiter.ops.shuffle import shuffle_weight
-        from aiter.utility.fp4_utils import e8m0_shuffle
-    except Exception as e:  # noqa: BLE001 - no AITER, or no ROCm to import it on
-        pytest.skip(f"AITER does not import: {type(e).__name__}: {e}")
-    return shuffle_weight, e8m0_shuffle
-
-
 def _bytes(*shape, seed=0):
     g = torch.Generator().manual_seed(seed)
     return torch.randint(0, 256, shape, dtype=torch.uint8, generator=g)
@@ -31,9 +21,9 @@ def _bytes(*shape, seed=0):
 @pytest.mark.parametrize(
     "rows,kbytes", [(2560, 6144), (16384, 2560), (128, 2560), (640, 2560)]
 )
-def test_unshuffle16_inverts_aiter_shuffle(rows, kbytes):
+def test_unshuffle16_inverts_aiter_shuffle(rows, kbytes, aiter_shuffles):
     # FP8 projection weights: AITER's (16, 16) shuffle of a 1-byte [N, K] matrix
-    shuffle_weight, _ = _aiter()
+    shuffle_weight = aiter_shuffles.shuffle_weight
     w = _bytes(rows, kbytes, seed=rows)
     shuffled = shuffle_weight(w.clone(), (16, 16))
     assert not torch.equal(shuffled.view(torch.uint8), w)
@@ -55,10 +45,13 @@ def test_moe_padding_matches_fusedmoe():
     assert LY.DN_BYTES == HIDDEN * LY.MOE_INTER_PAD // 2
 
 
-def test_unshuffle_moe_expert_inverts_fusedmoe_layout():
+def test_unshuffle_moe_expert_inverts_fusedmoe_layout(aiter_shuffles):
     # MXFP4 experts: the checkpoint's gate, up, down and E8M0 scales -> FusedMoE's
     # padded, AITER-shuffled params -> the packing's inverse gives the bytes back
-    shuffle_weight, e8m0_shuffle = _aiter()
+    shuffle_weight, e8m0_shuffle = (
+        aiter_shuffles.shuffle_weight,
+        aiter_shuffles.e8m0_shuffle,
+    )
 
     def scales(s):
         e, r, _ = s.shape  # flattened [E * rows, groups], as SGLang shuffles them
