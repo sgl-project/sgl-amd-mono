@@ -124,11 +124,13 @@ SGLANG_USE_AITER=1 SGLANG_AITER_K3_OPT=1 python -m sglang.launch_server \
 ```
 
 Kimi-K3.1's wide DSA post-attention fusion is enabled when its shape and model
-contracts are supported. This plugin-owned control is available for A/B checks:
+contracts are supported. These plugin-owned controls are available for A/B checks
+(they apply to Kimi-K3's wide steps too):
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `SGLANG_AMD_MONO_K31_WIDE_DSA_POST` | `1` | Set `0` to use SGLang's post-attention path |
+| `SGLANG_AMD_MONO_K31_WIDE_BUCKETS` | unset (2 to 60 requests) | Comma-separated buckets in rows at 8 tokens a request (`8 * r`); wide steps then serve only the requests between the bucket below the first entry and the last entry, and every other step above 8 rows runs SGLang's backbone |
 
 Kimi-K3.1, with DFLASH (the launches read and write the ReplaySSM ring):
 
@@ -280,7 +282,7 @@ sgl-amd-mono/
 │   ├── kimi_k31/
 │   │   ├── spec.py      # spec: Kimi-K3's launches up to 8 rows, the wide launch above
 │   │   ├── wide.py      # the wide verify steps' forward
-│   │   └── gfx950/      # the wide layer launch
+│   │   └── gfx950/      # the wide KDA layer and DSA post-attention launches
 │   ├── minimax/
 │   │   ├── spec.py      # the MiniMax-M3 architecture's spec: selects M3 or M3.1
 │   │   └── check.py     # SGLANG_AMD_MONO_CHECK: each layer against SGLang's own
