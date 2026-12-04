@@ -31,7 +31,8 @@ import torch
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_spec",),
+    "srt/runtime_context.py": ("get_spec", "get_parallel"),
+    "srt/arg_groups/fields/parallel.py": ("dcp_replicate_q_proj",),
     "srt/models/deepseek_v2.py": (
         "fused_qkv_a_proj_with_mqa",
         "q_b_proj",
@@ -732,6 +733,12 @@ def _dsa_pre_weights(layer):
     if dcp_size is None:
         return None
     if dcp_size > 1:
+        # Replica buffers are built after this check.
+        # If replication is requested, local-head `_mono_pre` q is unsafe.
+        from sglang.srt.runtime_context import get_parallel
+
+        if get_parallel().dcp_replicate_q_proj:
+            return None
         dcp_qrep = getattr(attn, "_dcp_q_replicated", None)
         if callable(dcp_qrep):
             if dcp_qrep() is not False:
