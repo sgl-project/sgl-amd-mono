@@ -8,11 +8,13 @@ or refuses the setup, builds the kernels after the model loads, and runs the
 steps it covers; every other step runs SGLang's own code.
 
 This is the guide for contributing to this repository, written for coding
-agents. Read it before you edit anything. It has three parts:
+agents. Read it before you edit anything. It has:
 
-1. [Dev guide](#1-dev-guide): what belongs here and how to write it.
-2. [Contribution guide](#2-contribution-guide): how to submit it.
-3. [CI test guide](#3-ci-test-guide): how to test it.
+- [Gotchas](#gotchas): what agents have got wrong here. Read these first.
+- [1. Dev guide](#1-dev-guide): what belongs here and how to write it.
+- [2. Contribution guide](#2-contribution-guide): how to submit it.
+- [3. CI test guide](#3-ci-test-guide): how to test it.
+- [4. Maintaining this guide](#4-maintaining-this-guide): how to change it.
 
 Terms used below: a **Mono PR** is a pull request to this repository; a
 **launch** is one persistent kernel launch, in which every workgroup (CTA) takes
@@ -23,6 +25,74 @@ the monokernels; a **width** is the row count a launch is built for.
 [README.md](README.md) lists the supported models; each model's `spec.py`
 docstring or package `README.md` describes what its launches cover, and its
 recipe under `test/e2e/` (`<model>_server.py`) is how to launch it.
+
+## Read these when
+
+| When you are | Read |
+| --- | --- |
+| changing kernel or forward code, or measuring anything | [docs/verification.md](docs/verification.md) |
+| changing `scripts/ci/`, a workflow, or reading a PR test result | [scripts/ci/README.md](scripts/ci/README.md) |
+| working on one model | its `spec.py` docstring, its package `README.md` where it has one, and its recipe `test/e2e/<model>_server.py` |
+| adding a model | the nearest existing model's package, then [Pull request](#pull-request) for what the PR must add |
+
+## Gotchas
+
+Each of these has cost a contributor or an agent time here.
+
+**Shared architectures and shared code**
+
+- A change to `kimi_k3/` is a change to Kimi-K3.1: `kimi_k31` imports Kimi-K3's
+  kernels and builds its spec on Kimi-K3's. Test both.
+- Two models can share one HF architecture. DeepSeek-V4-Pro and V4.1 are told
+  apart by model type in `SPECS`; MiniMax-M3.1-Flash is registered under the
+  MiniMax-M3 architectures and its spec refuses any other checkpoint. A new
+  model on a shared architecture must refuse the checkpoints it does not serve.
+- A forward-drift digest (`test_<model>_forward_drift.py`) fails on any change to
+  the SGLang function, a comment included. Read the SGLang diff before you
+  update the digest; a changed branch gives wrong tokens only on routed steps.
+- A launcher's cache key covers its module's sources, taken at import
+  (`SOURCES = kernel_sources(__name__)`). Renaming or moving a kernel module
+  recompiles every kernel in it.
+
+**The PR test**
+
+- `AMD PR test: failure (Not run ...)` is the placeholder every push gets until
+  a maintainer adds `run-ci`. It is not a test failure, and re-running it does
+  not test anything.
+- The CI's scripts and `scripts/ci/models.py` come from the base branch. A PR
+  that changes them is not tested by its own run, and a model the base branch's
+  `models.py` does not list is not run: give its results by hand.
+- The PR test fails a PR that changes an existing line of `.github/CODEOWNERS`.
+  Add a new model's line; leave the others to an owner.
+- Most packages have many open PRs against them. Moving or renaming a package
+  conflicts with all of them: check the open PRs first, and ask before you do it.
+- Before you push a follow-up commit, check the PR is still open. A commit
+  pushed to a branch whose PR was already squash-merged does not reach `main`.
+
+**Running on a GPU box**
+
+- Check what is already on the GPUs before a GPU test (a server someone else
+  started may hold all of them), and say so if you could not run it.
+- Set `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` for any GPU test: a fault otherwise
+  writes a core dump per rank into the working directory. Stage files by name,
+  never `git add -A`, where GPU tests ran.
+- DeepSeek-V4.x decode graph capture fails in AITER's MoE without
+  `AITER_BF16_FP8_MOE_BOUND=0`. A model's recipe under `test/e2e/` has the
+  environment its server needs; start from it, not from memory.
+- The CI nodes are MI355X. A model whose launches cover only MI350X
+  (MiniMax-M3.1-Flash) gets its unit and kernel tests there and no serving test.
+- A fault-injection site number names a wait by its order in the kernel. It
+  moves whenever a wait is added or removed.
+
+**Measuring**
+
+- A per-launch gain in the kernel harness often does not show in serving: the
+  harness reads weights warm and serving reads them cold, and a step ends with
+  its last workgroup, not the average one.
+- A speed number from earlier in the day is not a baseline. Re-run the baseline
+  next to the candidate.
+- GSM8K can pass while speculative acceptance halves. Check acceptance, with
+  simulated acceptance off, for any change that is not bitwise.
 
 ## 1. Dev guide
 
@@ -156,8 +226,7 @@ A reviewer checks each of these on every kernel PR:
 ### Code style
 
 - New source files start with the SPDX header used across the package.
-- Comments state what the code cannot show: layouts shared with a kernel, units,
-  where a constant came from. History and measurements belong in the PR.
+- History and measurements belong in the PR, not in comments.
 
 ## 2. Contribution guide
 
@@ -200,8 +269,6 @@ A reviewer checks each of these on every kernel PR:
   supported-models table, and one line in `.github/CODEOWNERS` naming its owner.
   The CI's scripts come from the base branch, so until that entry merges the
   author gives the model's results by hand.
-- Stage files by name. A GPU fault can leave core dumps in the working
-  directory; set `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` when running GPU tests.
 
 ### Reporting results
 
@@ -210,9 +277,6 @@ A reviewer checks each of these on every kernel PR:
   one TP size or width does not qualify another.
 - Never weaken an assertion, loosen a tolerance, swap in synthetic inputs or
   change a baseline to make a test pass. Find the cause.
-- A result holds only for the code and inputs it was measured on. Re-measure
-  when either changes: a kept step can become a loss after a later change, and a
-  win on random token IDs can be a loss on real text.
 
 ## 3. CI test guide
 
@@ -248,50 +312,27 @@ the base branch at a covered concurrency.
   tests in the tree. Run them by hand on the hardware they name and attach the
   results to the PR.
 
-### The verification ladder
+### Verifying a kernel or forward change
 
-Gate a change from the cheapest check to the most expensive, and do not skip a
-rung:
+If the change touches kernel or forward code, read
+[docs/verification.md](docs/verification.md) before you measure anything: the
+verification ladder (which check gates which, and when a bitwise result lets you
+skip the accuracy rungs) and the comparison protocol for accuracy and speed.
 
-| Rung | Cost | Check | Passes when |
-| --- | --- | --- | --- |
-| 1. Static | CPU, seconds | The unit and contract tests; the ISA of untouched variants | Every commit: the tests pass, and a TP size or width the change does not target compiles to the same ISA |
-| 2. Kernel numerics | 1 GPU, minutes | The kernel tests | The raw bytes match the reference at every TP size and width, and a graph replay matches eager. Never `allclose` on a path declared bitwise |
-| 3. Real prompts | GPU, minutes | Logprobs | The top-k KL against stock stays flat with generation depth |
-| 4. Task scores | GPU, tens of minutes | GSM8K, all 1319 questions, paired with stock | No significant loss, and real speculative acceptance is unchanged |
-| 5. Served speed | Multi-GPU, hours | End-to-end on and off | The gain exceeds the measured noise |
+## 4. Maintaining this guide
 
-A change that is bitwise at rung 2 may go straight to rung 5. One that is not is
-flagged until rungs 3 and 4 clear it.
+`CLAUDE.md` loads this file into every agent session, so every line here is paid
+for in every session. Keep it to what an agent would get wrong without it.
 
-### The comparison protocol
-
-**The two arms.** The baseline is stock SGLang: the same build without
-`--enable-amd-monokernel` (for a speed change, the base branch with the flag
-on). The candidate is the Mono PR with the flag on.
-
-- Use the same hardware, checkpoint, precision, TP size, server flags, requests
-  and decoding parameters in both arms, on the same SGLang commit.
-- Run the arms one after the other on the same box in the same session. A
-  baseline measured earlier is not a baseline.
-- Check that the candidate runs the path under test (the routing lines in its
-  startup log) and that the baseline does not.
-
-**Accuracy.** Compare the arms question by question; a fixed score is not the
-reference. Use real model outputs and real speculative acceptance, with no
-simulated acceptance: a lossy change can halve acceptance while GSM8K still
-passes. Investigate any drop.
-
-**Performance.**
-
-- Warm both arms up the same way and keep compilation and loading out of the
-  numbers. Report median time per output token per user at each concurrency the
-  launches cover, and at one past the largest width.
-- Interleave the arms (A B B A) and run the baseline against itself (A A) to
-  measure the noise. A gain counts only if it exceeds that noise.
-- Size a change by its share of the step before writing it: a kernel that is 20%
-  of the step, made 1.25x faster, saves 4%. A per-launch gain in the harness
-  that does not show in serving is not a gain: serving reads weights cold, and
-  the step ends with the last workgroup, not the average one.
-- State every measurement-only setting, such as forced acceptance, with the
-  numbers. Accuracy must pass on its own, whatever the speed-up.
+- **An agent got something wrong:** add one line to [Gotchas](#gotchas), with
+  what goes wrong and what to do instead. Do not rewrite a section to fix one
+  failure.
+- **Before adding a line, ask:** would an agent get this wrong without it? If
+  the model already does it, or the code or a test already says it, leave it out.
+- **State the goal, not the command sequence.** Agents do better with "port the
+  change onto current `main` and measure it alone" than with a list of commands.
+- **Long or conditional material goes in a file of its own**, linked from
+  [Read these when](#read-these-when) with the condition that should send an
+  agent there. Per-model detail goes in the model package's `README.md`.
+- **Write entries from failures that happened**, in this repository or its CI.
+  Do not have an agent generate a section from first principles.
