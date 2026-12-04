@@ -31,8 +31,6 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-from sgl_amd_mono.qwen38_flash_next.spec import NUMERICS
-
 # a cold FlyDSL cache compiles each batch size's launches at its first forward
 LAUNCH_TIMEOUT = 3600
 # 5-shot chat GSM8K, 200 questions, at 1 / 4 / 16 requests, two runs a path: 0.98
@@ -192,12 +190,6 @@ class TestMonokernelCheck(CustomTestCase):
         self.assertEqual(len(re.findall(r"monokernel check weights layer \d+", log)), 3)
         steps = re.findall(r"monokernel check step \(\d+ requests.*", log)
         self.assertGreater(len(steps), 100, "too few checked steps")
-        for name, bound in NUMERICS.bounds.items():
-            vals = [
-                float(v) for v in re.findall(rf"{re.escape(name)}=([-\d.e+]+)", log)
-            ]
-            worst = min(vals) if name.endswith("cosine") else max(vals)
-            print(f"{name}: worst {worst}, bound {bound}")
 
 
 class TestMonokernelFault(CustomTestCase):
