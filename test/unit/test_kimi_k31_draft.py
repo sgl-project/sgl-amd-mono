@@ -241,7 +241,7 @@ def _make_fake_model(device: torch.device):
         lin.weight = torch.empty(shape, dtype=torch.bfloat16, device=device)
         lin.bias = None
         lin.reduce_results = reduce_results
-        lin.tp_size = draft.TP
+        lin.tp_group = SimpleNamespace(world_size=draft.TP)
         lin.quant_method = UnquantizedLinearMethod()
         return lin
 
@@ -935,3 +935,116 @@ def test_flydsl_cache_rejects_unsafe_permissions_and_symlinks(tmp_path, monkeypa
     monkeypatch.setattr(tempfile, "tempdir", None)
     draft._ensure_writable_flydsl_cache()
     assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(cache_path)
+
+
+def test_check_unquant_linear_reads_tp_group_world_size():
+    """Regression: SGLang #42588 replaced linear.tp_size with linear.tp_group."""
+    from sglang.srt.layers.linear import (
+        MergedColumnParallelLinear,
+        QKVParallelLinear,
+        RowParallelLinear,
+    )
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    parallel_tp8 = SimpleNamespace(tp_group=None, tp_rank=0, tp_size=8)
+    with patch("sglang.srt.layers.linear.get_parallel", return_value=parallel_tp8):
+        qkv = QKVParallelLinear(
+            7168, 64, 96, 16, bias=False, params_dtype=torch.bfloat16
+        )
+        o_proj = RowParallelLinear(
+            96 * 64, 7168, bias=False, params_dtype=torch.bfloat16
+        )
+        gate_up = MergedColumnParallelLinear(
+            7168, [14336, 14336], bias=False, params_dtype=torch.bfloat16
+        )
+        down = RowParallelLinear(14336, 7168, bias=False, params_dtype=torch.bfloat16)
+
+    assert (
+        draft._check_unquant_linear(
+            qkv,
+            QKVParallelLinear,
+            UnquantizedLinearMethod,
+            (1024, dpm.H),
+            "qkv",
+            False,
+            None,
+        )
+        == []
+    )
+    assert (
+        draft._check_unquant_linear(
+            o_proj,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+            (dpm.H, dpm.KO),
+            "o",
+            True,
+            None,
+        )
+        == []
+    )
+    assert (
+        draft._check_unquant_linear(
+            gate_up,
+            MergedColumnParallelLinear,
+            UnquantizedLinearMethod,
+            (dpm.GU, dpm.H),
+            "gu",
+            False,
+            None,
+        )
+        == []
+    )
+    assert (
+        draft._check_unquant_linear(
+            down,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+            (dpm.H, dpm.I),
+            "down",
+            True,
+            None,
+        )
+        == []
+    )
+
+    o_proj.tp_group = SimpleNamespace(world_size=4)
+    assert any(
+        "tp_size" in reason
+        for reason in draft._check_unquant_linear(
+            o_proj,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+            (dpm.H, dpm.KO),
+            "o",
+            True,
+            None,
+        )
+    )
+    o_proj.tp_group = None
+    assert any(
+        "tp_size" in reason
+        for reason in draft._check_unquant_linear(
+            o_proj,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+            (dpm.H, dpm.KO),
+            "o",
+            True,
+            None,
+        )
+    )
+
+    o_proj.tp_size = draft.TP
+    assert any(
+        "tp_size" in reason
+        for reason in draft._check_unquant_linear(
+            o_proj,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+            (dpm.H, dpm.KO),
+            "o",
+            True,
+            None,
+        )
+    )

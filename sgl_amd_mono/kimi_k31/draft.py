@@ -329,7 +329,7 @@ SGLANG_READS = {
         "bias",
         "quant_method",
         "reduce_results",
-        "tp_size",
+        "tp_group",
         "weight",
     ),
     "srt/layers/quantization/unquant.py": ("UnquantizedLinearMethod", "weight"),
@@ -345,7 +345,7 @@ SGLANG_READS = {
         "tp_rank",
     ),
     "srt/configs/draft_parallel.py": ("tp_group",),
-    "srt/distributed/parallel_state.py": ("cpu_group",),
+    "srt/distributed/parallel_state.py": ("cpu_group", "world_size"),
     "srt/arg_groups/fields/spec.py": ("speculative_num_draft_tokens",),
     "kernels/ops/attention/table_qk_norm_rope.py": ("table_qk_norm_rope_",),
     "srt/layers/rotary_embedding/base.py": ("cos_sin_cache",),
@@ -796,6 +796,14 @@ def _has_stock_module_call(mod) -> bool:
     return True
 
 
+def _linear_tp_size(mod) -> object:
+    """Read a parallel linear layer's TP world size from its retained ``tp_group``."""
+    if not hasattr(mod, "tp_group"):
+        return None
+    tp_group = mod.tp_group
+    return 1 if tp_group is None else getattr(tp_group, "world_size", None)
+
+
 def _check_unquant_linear(
     mod,
     expected_cls,
@@ -820,7 +828,7 @@ def _check_unquant_linear(
         reasons.append(f"{label}: bias is not supported")
     if need_reduce and getattr(mod, "reduce_results", False) is not True:
         reasons.append(f"{label}: reduce_results must be True")
-    tp_size = getattr(mod, "tp_size", None)
+    tp_size = _linear_tp_size(mod)
     if not _is_exact_int(tp_size, TP):
         reasons.append(f"{label}: tp_size ({type(tp_size).__name__}) != {TP}")
     qm = getattr(mod, "quant_method", None)
