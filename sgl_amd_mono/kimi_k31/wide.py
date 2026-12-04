@@ -32,8 +32,30 @@ import torch
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_spec",),
+    "srt/models/deepseek_v2.py": (
+        "fused_qkv_a_proj_with_mqa",
+        "q_b_proj",
+        "q_a_layernorm",
+        "kv_a_layernorm",
+        "indexer",
+        "w_kc",
+        "w_scale",
+        "dcp_size",
+        "prepare_qkv_latent",
+        "use_deep_gemm_bmm",
+        "w_kc_qrep",
+        "q_b_proj_qrep_weight",
+    ),
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
+        '"_mono_pre"',
+        '"q_nope_out"',
+    ),
+    "srt/layers/attention/dsa/dsa_indexer.py": ("wk", "weights_proj", "wq_b"),
+    "srt/layers/attention/dsa/indexer_prologue_hip.py": ('"_mono_pre"',),
+    "srt/models/kimi_k3_amd/kimi_k3_hip.py": ("mono_output_gate_hip", '"gate"'),
     "srt/models/kimi_k3.py": (
         "KimiK3MoE",
+        "g_proj",
         "AuxHiddenStateList",
         "_cdiv",
         # the routed experts the launch's top-k / sort feed (_routed, _experts)
@@ -55,7 +77,6 @@ SGLANG_READS = {
         "set_attn_inputs",
         "clear_attn_inputs",
     ),
-    "srt/models/deepseek_v2.py": ("prepare_qkv_latent",),
     "srt/layers/activation.py": ("SituAndMul", "beta", "linear_beta"),
     # the new dev_amd moved KimiK3MoE's ROCm paths into kimi_k3_amd
     # NextAttnRead.max_tokens: the row cap of SGLang's column tail, which
@@ -684,6 +705,107 @@ def _pre_o_proj(layer, x, positions, fb, zero_allocator):
             get_attn_tp_context().clear_attn_inputs()
 
 
+def _env_bool(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    v = raw.strip().lower()
+    if v in ("1", "true", "yes", "y", "on"):
+        return True
+    if v in ("0", "false", "no", "n", "off"):
+        return False
+    raise ValueError(f"invalid boolean value for {name}: {raw!r}")
+
+
+def _dsa_pre_weights(layer):
+    """Return ``(weights_dict, q_eps, kv_eps, qn)`` for wide ``dsa_pre``, or ``None``."""
+    if not _env_bool("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", True):
+        return None
+    from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpre
+
+    attn = layer.self_attn
+    idx = getattr(attn, "indexer", None)
+    fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
+    if hasattr(attn, "qkv_conv1d") or idx is None or fused is None:
+        return None
+    dcp_size = getattr(attn, "dcp_size", None)
+    if dcp_size is None:
+        return None
+    if dcp_size > 1:
+        dcp_qrep = getattr(attn, "_dcp_q_replicated", None)
+        if callable(dcp_qrep):
+            if dcp_qrep() is not False:
+                return None
+        else:
+            if not (
+                hasattr(attn, "w_kc_qrep") and hasattr(attn, "q_b_proj_qrep_weight")
+            ):
+                return None
+            if (
+                not getattr(attn, "use_deep_gemm_bmm", False)
+                and attn.w_kc_qrep is not None
+                and attn.q_b_proj_qrep_weight is not None
+            ):
+                return None
+    mods = (
+        ("w_qkv", fused, (dpre.LATW, dpre.H)),
+        ("w_g", getattr(attn, "g_proj", None), (dpre.GATE, dpre.H)),
+        ("w_k", getattr(idx, "wk", None), (dpre.IK, dpre.H)),
+        ("w_p", getattr(idx, "weights_proj", None), (dpre.IW, dpre.H)),
+        ("w_qb", getattr(attn, "q_b_proj", None), (dpre.QB, dpre.QL)),
+        ("w_iq", getattr(idx, "wq_b", None), (dpre.IQ, dpre.QL)),
+    )
+    w = {}
+    for name, mod, shape in mods:
+        if mod is None or getattr(mod, "bias", None) is not None:
+            return None
+        t = getattr(mod, "weight", None)
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != torch.bfloat16
+            or tuple(t.shape) != shape
+            or not t.is_contiguous()
+            or t.data_ptr() % 16 != 0
+        ):
+            return None
+        w[name] = t
+    q_ln = getattr(attn, "q_a_layernorm", None)
+    kv_ln = getattr(attn, "kv_a_layernorm", None)
+    q_nw = getattr(q_ln, "weight", None)
+    kv_nw = getattr(kv_ln, "weight", None)
+    if (
+        not isinstance(q_nw, torch.Tensor)
+        or q_nw.dtype != torch.bfloat16
+        or tuple(q_nw.shape) != (dpre.QL,)
+        or not q_nw.is_contiguous()
+        or q_nw.data_ptr() % 16 != 0
+        or not isinstance(kv_nw, torch.Tensor)
+        or kv_nw.dtype != torch.bfloat16
+        or tuple(kv_nw.shape) != (dpre.KV,)
+        or not kv_nw.is_contiguous()
+        or kv_nw.data_ptr() % 16 != 0
+    ):
+        return None
+    w["q_nw"] = q_nw
+    w["kv_nw"] = kv_nw
+    wkc, wsc = getattr(attn, "w_kc", None), getattr(attn, "w_scale", None)
+    qn = (
+        isinstance(wkc, torch.Tensor)
+        and wkc.dtype == torch.bfloat16
+        and tuple(wkc.shape) == (dpre.NHQ, dpre.QN, dpre.KV)
+        and isinstance(wsc, (int, float))
+        and wsc == 1.0
+    )
+    if qn:
+        w_kc = wkc.transpose(1, 2).contiguous().view(dpre.NHQ * dpre.KV, dpre.QN)
+        if w_kc.data_ptr() % 16 != 0:
+            w_kc = w_kc.clone()
+        w["w_kc"] = w_kc
+    else:
+        w["w_kc"] = None
+    return w, q_ln.variance_epsilon, kv_ln.variance_epsilon, qn
+
+
 class _DSALayer:
     """A fusable DSA layer's weights as ``dsa_post`` reads them."""
 
@@ -708,6 +830,11 @@ class _DSALayer:
             w_sd=moe.shared_experts.down_proj.weight,
         )
         self.w["wf"], self.front_rows = _front_weight(moe, rank)
+        pre = _dsa_pre_weights(layer)
+        if pre is not None:
+            self.pre_w, self.q_eps, self.kv_eps, self.pre_qn = pre
+        else:
+            self.pre_w, self.q_eps, self.kv_eps, self.pre_qn = None, 0.0, 0.0, False
         self.shared = {t.untyped_storage().data_ptr() for t in layer.parameters()}
 
 
@@ -933,6 +1060,15 @@ class Wide:
                     device=dev,
                 )
                 if self.dsa_layers
+                else None
+            ),
+            dsa_pre=(
+                __import__(
+                    "sgl_amd_mono.kimi_k31.gfx950.dsa_pre", fromlist=["alloc_buffers"]
+                ).alloc_buffers(
+                    b, dev, qn=any(pk.pre_qn for pk in self.dsa_layers.values())
+                )
+                if any(pk.pre_w is not None for pk in self.dsa_layers.values())
                 else None
             ),
             scratch=scr,
@@ -1210,6 +1346,30 @@ class Wide:
                     seen_dsa.add(bkey)
                     need_dsa.add(pk.i)
             warm_ids = _gather_rank_sets(self.group, need_dsa)
+            if bufs["dsa_pre"] is not None:
+                from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpre
+
+                seen_pre = set()
+                for pk in self.dsa_layers.values():
+                    if pk.pre_w is None:
+                        continue
+                    for rows_w in range(L, b + 1, L):
+                        skey = dpre.specialization_key(
+                            rows_w,
+                            q_eps=pk.q_eps,
+                            kv_eps=pk.kv_eps,
+                            qn=pk.pre_qn,
+                        )
+                        if skey in seen_pre:
+                            continue
+                        seen_pre.add(skey)
+                        dpre.launch_dsa_pre(
+                            bufs["pout"][0][:rows_w],
+                            **pk.pre_w,
+                            bufs=bufs["dsa_pre"],
+                            q_eps=pk.q_eps,
+                            kv_eps=pk.kv_eps,
+                        )
             for idx in warm_ids:
                 pk = self.dsa_layers[idx]
                 self.epoch[0] += 1
@@ -1426,7 +1586,43 @@ class Wide:
         h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
         prefix = written_residual(fb)
         assert prefix is not None and prefix.shape == (rows, H), (prefix, rows)
-        core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+        if pk.pre_w is not None and bufs["dsa_pre"] is not None:
+            from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpre
+
+            h_in = (
+                h
+                if (h.is_contiguous() and h.data_ptr() % 16 == 0)
+                else h.clone(memory_format=torch.contiguous_format)
+            )
+            pbuf = bufs["dsa_pre"]
+            dpre.launch_dsa_pre(
+                h_in,
+                **pk.pre_w,
+                bufs=pbuf,
+                q_eps=pk.q_eps,
+                kv_eps=pk.kv_eps,
+            )
+            attn = layer.self_attn
+            attn.__dict__["_mono_pre"] = {
+                "q": pbuf["q"][:rows],
+                "latent": pbuf["latent"][:rows],
+                "k_nope": pbuf["k_nope"][:rows],
+                "q_lora": pbuf["q_lora"][:rows],
+                "gate": pbuf["gate"][:rows],
+                "q_nope_out": pbuf["qn"][:rows] if pk.pre_qn else None,
+            }
+            attn.indexer.__dict__["_mono_pre"] = {
+                "q": pbuf["idx_q"][:rows],
+                "k": pbuf["idx_k"][:rows],
+                "w": pbuf["idx_w"][:rows],
+            }
+            try:
+                core = _pre_o_proj(layer, h_in, positions, fb, zero_allocator)
+            finally:
+                attn.__dict__.pop("_mono_pre", None)
+                attn.indexer.__dict__.pop("_mono_pre", None)
+        else:
+            core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
         assert core.shape == (rows, KO), (core.shape, rows, KO)
         cur = 1 - ping
         _run_compiled(
