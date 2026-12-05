@@ -58,7 +58,7 @@ def main():
     ap.add_argument(
         "--arms",
         default="",
-        help="an A/B in one process: comma-separated opt[@experts[@probe]] arms, each "
+        help="an A/B in one process: comma-separated opt[@experts[@probe[@xp]]] arms, each "
         "its own graph, timed --rounds times in the order A B .. B A (so drift "
         "cancels); prints every arm's mean over ranks of the per-rank medians, a "
         "round a column. With --timeline, an arm's dumps go to DIR/arm<i>",
@@ -217,7 +217,7 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
     dist.all_reduce(one)  # the communicator, outside the captures
     torch.cuda.synchronize()
     for i, spec in enumerate(args.arms.split(",")):
-        f = [int(x) for x in spec.split("@")] + [0, 0]
+        f = [int(x) for x in spec.split("@")] + [0, 0, 0]
         opt = k2.K2_OPT if f[0] < 0 else f[0]
         wa = lifted(f[1])
         tl = (
@@ -226,10 +226,11 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
             else None
         )
 
-        def launch(wa=wa, opt=opt, tl=tl, probe=bool(f[2]), slot=1 + i):
+        def launch(wa=wa, opt=opt, tl=tl, probe=bool(f[2]), slot=1 + i, xp=f[3]):
             return check_k2.run(
                 k2, wa, scratch, reset=False, peers=peers, epoch=epoch, rank=rank,
                 layer=slot, guint=False, fold=bool(args.fold), tl=tl, opt=opt, probe=probe,
+                xp=xp,
             )[2]  # fmt: skip
 
         epoch[0].add_(1)

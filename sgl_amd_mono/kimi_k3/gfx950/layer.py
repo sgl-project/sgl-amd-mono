@@ -91,7 +91,7 @@ SD0 = k2b.DOWN_TASKS  # 224: the shared down's CTAs
 # o_proj task, 28 gate PART in, 29-32 mix WGT in / MSQ put / MSQ in / x rows
 # issued, 33 route parts in, 34 route table ROUTE in, 36 / 37 lnorm LATR in /
 # LMSQ in, 38-40 up flags in / LN rows in LDS / GEMV done; 43 .. the probe
-TL_POINTS = 56
+TL_POINTS = 80  # 56 .. the expert phases' (k2b.TL_UG_MFMA ..)
 TL_LDS = 25  # the record's LDS words in a build without it (its layout as it was)
 
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
@@ -188,7 +188,9 @@ class K2Build(msgspec.Struct, frozen=True):
     # to let through first. Compile-time, so a serving build pays nothing.
     fault_site: int = 0
     fault_after: int = 0
-    xp: int = 0  # timing experiments (7: route without its selection)
+    # timing experiments (7: route without its selection; 3 / 4 / 5: gate/up's,
+    # down's, both's weight scales not loaded: wrong results)
+    xp: int = 0
     probe: bool = False  # a timeline build: the hand-off probe (``probe``)
     guint: bool = False  # w13's AITER layout; see stages.moe.MoeBuild
     opt: int = 0  # the OPT_* bits
@@ -310,8 +312,11 @@ def _oproj(c, gi):
     memory latency, not two), then the MFMAs."""
     ops = [k2a.o_loads(c, gi + O_N * j) for j in range(O_ROUNDS)]
     k2a.load_core(c)
+    mark(c, 25)
     for j in range_constexpr(O_ROUNDS):
         k2a.stage_o(c, gi + O_N * j, ops[j])
+        if const_expr(j == 0):
+            mark(c, 26)
 
 
 @flyc.jit
@@ -323,8 +328,11 @@ def _oproj_ordered(c, gi):
     core = k2a.core_issue(c)
     ops += [k2a.o_loads(c, gi + O_N * j) for j in range(1, O_ROUNDS)]
     k2a.core_store(c, core)
+    mark(c, 25)
     for j in range_constexpr(O_ROUNDS):
         k2a.stage_o(c, gi + O_N * j, ops[j])
+        if const_expr(j == 0):
+            mark(c, 26)
 
 
 def stage_oproj(c, gi):

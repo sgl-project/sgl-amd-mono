@@ -132,6 +132,7 @@ def run(
     tl=None,
     opt=0,
     probe=False,
+    xp=0,
 ):
     """One layer launch -> (out, the updated prefix, the build key the caller
     reads the seam output back with)."""
@@ -147,6 +148,7 @@ def run(
         opt=opt,
         timeline=tl is not None,
         probe=probe,
+        xp=xp,
     )
     # The kernel updates the prefix in place, so hand it a copy and keep the
     # input for the reference. Under ``fold`` it reads the input in place and

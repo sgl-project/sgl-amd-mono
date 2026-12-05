@@ -175,6 +175,11 @@ DOWN_TASKS = LAT // ROWS  # 224
 DOWN_BATCH = 5  # a wave's experts whose w2 is in flight together
 MAX_U = 8 * TOPK
 TL_POINTS = 8  # start, early, sdown, ug, down, lnorm, up, reduce
+# the layer launch's timeline build (``mark``): a CTA's gate/up task of round
+# r (its r-th) past its MFMAs' row sums and at its end; its down batch b's
+# MFMAs (wave 0's); the down task's MFMAs
+TL_ROUNDS = 8
+TL_UG_MFMA, TL_UG_END, TL_DOWN_BATCH, TL_DOWN_MFMA = 56, 64, 72, 76
 # ``ug_scv``: the first of the 512 scale dwords the second K half's two loads
 # take, of its row-group pair's 14 x 64: they end at the pair's last dword
 UG_SCV0 = (W13_STEPS // 2) * 64 - 512  # 384
@@ -1149,6 +1154,9 @@ def ug_loads(c, task, live=None):
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = [fp4_tile_load(r_w, base, rg, W13_K, st, lane * 4) for st in steps]
     r_s = rsrc(a["w13s"], nbytes)
+    if c["xp"] in (3, 5):
+        # timing only: no scale loads (unit scales; the results are wrong)
+        return av + [fx.Int32(UNIT_SCALE * 0x01010101) for _ in steps[::2]]
     if c.get("ug_scv", False):
         # two 4-dword loads a lane cover the K half's 7 x 64 scale dwords: the
         # 512 dwords from the row-group pair's dword 0 (the first half) or
@@ -1191,6 +1199,8 @@ def stage_ug(c, task, ops):
     token."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     rt = c["rt"]
+    # read before the traced branches (a dict lookup inside one is carried state)
+    tl_k2 = c.get("tl_k2", False)
     slot = task // UG_GROUPS
     g = task % UG_GROUPS
     half = wave // 4
@@ -1198,7 +1208,7 @@ def stage_ug(c, task, ops):
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = ops[: len(steps)]
     sw = ops[len(steps) :]
-    if const_expr(c.get("ug_scv", False)):
+    if const_expr(c.get("ug_scv", False) and c["xp"] not in (3, 5)):
         # the wave's 512 scale dwords -> its own LDS words -> each lane's 7. No
         # barrier: a wave runs its store before its load, as the packing below
         for q in range_constexpr(2):
@@ -1254,7 +1264,9 @@ def stage_ug(c, task, ops):
         )
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
-    if const_expr(c["xp"] != 0):
+    if const_expr(tl_k2):
+        mark(c, TL_UG_MFMA + fx.min(task // BLOCKS, TL_ROUNDS - 1))
+    if const_expr(c["xp"] not in (0, 3, 4, 5)):
         return
     # thread (token, column): g / u summed over the K halves, SiTUv2
     tt = tid // 32
@@ -1288,6 +1300,8 @@ def stage_ug(c, task, ops):
         if col == 0:
             c["put"](c["isc"], pick * UG_GROUPS + g, code)
     gpu.barrier()
+    if const_expr(tl_k2):
+        mark(c, TL_UG_END + fx.min(task // BLOCKS, TL_ROUNDS - 1))
 
 
 # ---------------------------------------------------------------- queues
@@ -1423,6 +1437,9 @@ def down_loads(c, rgd, nu, b0):
         for j in range(DOWN_BATCH)
         for st in range(W2_STEPS)
     ]
+    if c["xp"] in (4, 5):
+        # timing only: no scale loads (unit scales; the results are wrong)
+        return av + [fx.Int32(UNIT_SCALE) for _ in range(DOWN_BATCH * W2_STEPS)]
     # scale code j W2_STEPS + st, as the tiles
     sa = [x for j in range(DOWN_BATCH) for x in w2_scales(c, es[j], rgd, lane, nbs[j])]
     return av + sa
@@ -1490,6 +1507,7 @@ def stage_down(c, rgd, nu, ops0):
     rounding an add -> every rank's LATR."""
     # read before the traced branches (a dict lookup inside one is carried state)
     sent_latr = c.get("sent_latr", False)
+    tl_k2 = c.get("tl_k2", False)
     down_tail = c.get("down_tail", False)
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     rt = c["rt"]
@@ -1506,6 +1524,8 @@ def stage_down(c, rgd, nu, ops0):
         while b0 + WAVES * DOWN_BATCH < nu:
             ops_n = down_loads(c, rgd, nu, b0 + WAVES * DOWN_BATCH)
             down_mfmas(c, ops, b0, nu)
+            if const_expr(tl_k2):
+                mark(c, TL_DOWN_BATCH + fx.min(b0 // (WAVES * DOWN_BATCH), 3))
             b0 = b0 + WAVES * DOWN_BATCH
             ops = ops_n
         if b0 < nu:
@@ -1557,9 +1577,12 @@ def stage_down(c, rgd, nu, ops0):
                             bf16_round(acc[i] * wt),
                             c["contrib"] + ((t * TOPK + k) * ROWS + row),
                         )
+            if const_expr(tl_k2):
+                mark(c, TL_DOWN_BATCH + fx.min(b0 // (WAVES * DOWN_BATCH), 3))
             b0 = nb
             ops = ops_n
     gpu.barrier()
+    mark(c, TL_DOWN_MFMA)
     if tid < (ROWS // 2) * s:
         rp = tid % (ROWS // 2)
         tt = tid // (ROWS // 2)
@@ -1755,6 +1778,7 @@ def stage_lnorm(c, j):
             TP,
         )
     lo, hi = bf16_round(lo), bf16_round(hi)
+    mark(c, 36)  # lnorm: LATR in
     sq = wave_sum(lo * lo + hi * hi)
     if const_expr(c.get("lmsq_w1", False)):
         # wave 1 puts every token's sum: wave 0 pushed this CTA's down task to
