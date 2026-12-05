@@ -1655,6 +1655,10 @@ def stage_reduce(c, j):
         else:
             t, cp = tid // 64, tid % 64
         col = j * 128 + 2 * cp
+        if const_expr(fold):
+            # issued before the wait on FINAL, so the fetch overlaps it: the seam
+            # drained this store before XRDY, which the H this CTA polled follows
+            pw = ld_i32(prefix, (t * HIDDEN + col) // 2, CM_DEV)
         if const_expr(sent_final):
             lo, hi = sent_sum(c["finals_own"], col, t, s, HIDDEN, TP, rearm=False)
         else:
@@ -1667,9 +1671,7 @@ def stage_reduce(c, j):
         o_lo, o_hi = lo, hi
         if const_expr(fold):
             # out + the updated prefix, as torch's bf16 add: each operand
-            # rounded to bf16, the sum in fp32, rounded once more. The seam
-            # stored the prefix device-coherent, causally before FINAL.
-            pw = ld_i32(prefix, (t * HIDDEN + col) // 2, CM_DEV)
+            # rounded to bf16, the sum in fp32, rounded once more
             o_lo = bf16_round(bf16_round(lo) + bf_lo(pw))
             o_hi = bf16_round(bf16_round(hi) + bf_hi(pw))
         w = (
