@@ -173,6 +173,7 @@ DOWN_TASKS = LAT // ROWS  # 224
 DOWN_BATCH = 5  # a wave's experts whose w2 is in flight together
 MAX_U = 8 * TOPK
 TL_POINTS = 8  # start, early, sdown, ug, down, lnorm, up, reduce
+LMSQ_OFF = 1024  # ``lmsq_w1``: red words of a lnorm CTA's sums of squares
 
 _STREAM = fx.Stream(None)
 
@@ -1603,8 +1604,17 @@ def stage_lnorm(c, j):
         )
     lo, hi = bf16_round(lo), bf16_round(hi)
     sq = wave_sum(lo * lo + hi * hi)
-    if mine & (lane == 0):
-        c["put"](c["lmsq"], j * s + t, sq)
+    if const_expr(c.get("lmsq_w1", False)):
+        # wave 1 puts every token's sum: wave 0 pushed this CTA's down task to
+        # eight ranks, and a wave's store lands behind the ones before it
+        if mine & (lane == 0):
+            fx.ptr_store(sq, red + (LMSQ_OFF + t))
+        gpu.barrier()
+        if (tid >= 64) & (tid < 64 + s):
+            c["put"](c["lmsq"], j * s + (tid - 64), fx.ptr_load(red + (LMSQ_OFF + tid - 64)))
+    else:  # noqa: PLR5501 (a traced `if` under a compile-time `else`)
+        if mine & (lane == 0):
+            c["put"](c["lmsq"], j * s + t, sq)
     gpu.barrier()
     if mine & (lane < LN_TASKS):
         v = c["poll"]([(c["lmsq"], lane * s + t, 1)])[0][0]

@@ -104,6 +104,12 @@ OPT_BATCH = 512  # the route's, down's and up's polls in one batch each
 # served in issue order, so the first task runs while the second's weights
 # still arrive (stage_oproj). The same bits. Not in K2_OPT: an A/B switch.
 OPT_OPROJ_ORDER = 524288
+# The latent norm's sums of squares put by wave 1, not by the waves that hold
+# them: wave 0 pushed the CTA's down task to eight ranks just before, and a
+# wave's store lands behind the ones it issued earlier. The same bits. Not in
+# K2_OPT: an A/B switch.
+OPT_LMSQ_W1 = 2097152
+OPT_FAST = OPT_OPROJ_ORDER | OPT_LMSQ_W1  # the two that won at every route
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS | OPT_PRELOAD | OPT_TAG_X | OPT_SDOWN_FIRST | OPT_RLOG_PARTS | OPT_BATCH
@@ -513,6 +519,7 @@ def build(key: K2Build):
             c["rlog_parts"] = bool(key.opt & OPT_RLOG_PARTS)
             c["batch"] = bool(key.opt & OPT_BATCH)
             c["oproj_order"] = bool(key.opt & OPT_OPROJ_ORDER)
+            c["lmsq_w1"] = bool(key.opt & OPT_LMSQ_W1)
             if const_expr(key.opt & OPT_TAG_X):
                 c["xt"] = sreg(scratch, tag_offset(), "xt")
             c["sent_ar"] = bool(key.opt & OPT_SENT)
