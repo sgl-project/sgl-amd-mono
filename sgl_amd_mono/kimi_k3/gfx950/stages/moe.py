@@ -1458,13 +1458,9 @@ def stage_sdown(c, j, ops):
             )
         else:
             put_final(c, j * ROWS + 2 * rp, tt, v0, v1, sent_final)
-    publish(
-        c["put"],
-        c["shrdy"],
-        fx.max(fx.min(j - lo, UP_TASKS - 1), 0),
-        fx.Int32(1),
-        (tid == 0) & mine,
-    )
+    # no flag, so no drain: a next task's weights (run_sdown_rest) stay in flight
+    if mine:
+        publish(c["put"], c["shrdy"], j - lo, fx.Int32(1), tid == 0)
     gpu.barrier()
 
 
