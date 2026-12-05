@@ -199,6 +199,20 @@ def main():
         help="the K2Build.opt of the replayed pair of launches (-1: K2_OPT)",
     )
     ap.add_argument(
+        "--opts",
+        default="",
+        help="comma-separated K2Build.opt values for the bit-for-bit checks (parts "
+        "a / b) in place of the built-in list",
+    )
+    ap.add_argument(
+        "--experts",
+        type=int,
+        default=0,
+        help="N >= 16: the router's bias lifts N experts (as time_k2's), so the rows "
+        "share experts: parts a / b / p at another distinct-expert count (the "
+        "references of part r are not lifted)",
+    )
+    ap.add_argument(
         "--parts",
         default="rabp",
         help="the checks to run, a letter each (a run compiles every build it "
@@ -330,6 +344,11 @@ def main():
     # form: bit for bit. A sentinel word is pushed again only two launches
     # later, so consecutive launches take layers of alternating parity.
     served = dict(fold=True, guint=False)
+    if args.experts:
+        assert "r" not in args.parts and 16 <= args.experts <= w["bias"].numel()
+        lift = torch.arange(args.experts, device=dev) * w["bias"].numel()
+        w["bias"] = w["bias"].clone()
+        w["bias"][lift // args.experts] += 10.0
     bits = [
         k2.OPT_SENT, k2.OPT_PRELOAD, k2.OPT_TAG_X, k2.OPT_SENT_LATR,
         k2.OPT_SENT_FINAL, k2.OPT_SDOWN_FIRST, k2.OPT_RLOG_PARTS, k2.OPT_BATCH,
@@ -339,6 +358,8 @@ def main():
         k2.OPT_O_DEAD, k2.K2_OPT & ~k2.OPT_O_DEAD,
         k2.OPT_SENT | k2.OPT_SLICE_SPLIT, k2.K2_OPT & ~k2.OPT_SLICE_SPLIT,
     ]  # fmt: skip
+    if args.opts:
+        bits = [int(x) for x in args.opts.split(",")]
     layer_no = 0
     for tag, reset in (("accumulate", False), ("reset", True)):
         if ("a", "b")[reset] not in args.parts:
