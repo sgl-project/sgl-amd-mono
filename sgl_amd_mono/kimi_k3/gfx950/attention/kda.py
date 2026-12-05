@@ -453,9 +453,9 @@ def front_item(c, req, h, ch, u):
 
 
 def kda_stage(c, req, h, ch):
-    """The task's inputs that need no hand-off, issued before its first poll:
-    metadata, the owned channels' conv window / weights, the initial state rows,
-    the f_b rows of this wave and the per-head constants."""
+    """The task's inputs that need no hand-off and that come first: metadata and
+    the conv channels' window / weights (the window before the CTA's row group
+    is out: see ``kda_tasks``). ``kda_stage_late`` loads the rest."""
     L, sl, tid, lane, wave = c["L"], c["SL"], c["tid"], c["lane"], c["wave"]
     a = c["args"]
     k = {}
@@ -508,6 +508,16 @@ def kda_stage(c, req, h, ch):
         else ld_bf(cs, co + (k["acc_idx"] + 1 + j) * a["cs_tok"])
         for j in range(sl - L)
     ]
+    return k
+
+
+def kda_stage_late(c, k, req, h, ch):
+    """The task's inputs that need no hand-off and are first used after the conv:
+    the initial state rows, the f_b rows of this wave and the per-head
+    constants. Behind the CTA's row group, whose weights a wave's loads would
+    otherwise wait behind these."""
+    tid, lane, wave = c["tid"], c["lane"], c["wave"]
+    a = c["args"]
     # recurrence: thread -> state row v = tid / 32, k columns (tid % 32) 4 ..
     vr = ch * VCH + tid // 32
     k0 = (tid % 32) * 4
@@ -541,7 +551,6 @@ def kda_stage(c, req, h, ch):
             dtype=T.f32,
         )
     )
-    return k
 
 
 @flyc.jit
@@ -799,6 +808,7 @@ def kda_tasks(c, on, tls):
         # task's loads: the task then waits on PROJ with everything else in
         if task < c["one"]:
             gemv_one(c, task)
+        kda_stage_late(c, k, req, h, ch)
         kda_front(c, k, req, h, ch)
         stamp(on, tls, tid, 9)
         kda_recur(c, k, req, h, ch)
