@@ -320,6 +320,8 @@ def main():
         k2.K2_OPT & ~k2.OPT_FAST,
         k2.K2_OPT | k2.OPT_SC_NT,
         k2.K2_OPT | k2.OPT_SC_NT | k2.OPT_DOWN_SC,
+        k2.K2_OPT | k2.OPT_UG_SCV,
+        k2.K2_OPT | k2.OPT_SC_NT | k2.OPT_DOWN_SC | k2.OPT_UG_SCV,
     ]  # fmt: skip
     layer_no = 0
     for tag, reset in (("accumulate", False), ("reset", True)):

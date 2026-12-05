@@ -118,6 +118,11 @@ OPT_SC_NT = 65536
 # bits. Worth it with OPT_SC_NT only (cached, the second load was nearly
 # free). Not in K2_OPT: an A/B switch.
 OPT_DOWN_SC = 131072
+# Gate/up's weight scales from two 4-dword loads a wave a task, not seven
+# 1-dword ones: a K half's codes are 448 consecutive dwords, taken as 512 and
+# handed to their lanes through 2 KB of the wave's LDS. The same bits. Not
+# in K2_OPT: an A/B switch.
+OPT_UG_SCV = 1048576
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -337,6 +342,8 @@ def build(key: K2Build):
         latq: fx.Array[fx.Int32, s * k2b.LAT // 8, 16]
         latsc: fx.Array[fx.Int32, s * k2b.LAT // 32, 16]
         av: fx.Array[fx.Float32, THREADS, 16]
+        # OPT_UG_SCV: a wave's 512 scale dwords
+        sc: fx.Array[fx.Int32, WAVES * 512 if key.opt & OPT_UG_SCV else 1, 16]
 
     @fx.struct
     class DownLds:
@@ -485,6 +492,8 @@ def build(key: K2Build):
                 "latq": ul.latq.ptr,
                 "latsc": ul.latsc.ptr,
                 "av": ul.av.ptr,
+                "ugsc": ul.sc.ptr,
+                "ug_scv": bool(key.opt & OPT_UG_SCV),
                 "interq": dl.interq.ptr,
                 "intsc": dl.intsc.ptr,
                 "contrib": dl.contrib.ptr,

@@ -174,6 +174,10 @@ DOWN_TASKS = LAT // ROWS  # 224
 DOWN_BATCH = 5  # a wave's experts whose w2 is in flight together
 MAX_U = 8 * TOPK
 TL_POINTS = 8  # start, early, sdown, ug, down, lnorm, up, reduce
+# ``ug_scv``: the first of the 512 scale dwords the second K half's two loads
+# take, of its row-group pair's 14 x 64: they end at the pair's last dword
+UG_SCV0 = (W13_STEPS // 2) * 64 - 512  # 384
+assert UG_SCV0 <= (W13_STEPS // 4) * 64  # ... and start at or before its first
 LMSQ_OFF = 1024  # ``lmsq_w1``: red words of a lnorm CTA's sums of squares
 
 _STREAM = fx.Stream(None)
@@ -1136,6 +1140,22 @@ def ug_loads(c, task, live=None):
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = [fp4_tile_load(r_w, base, rg, W13_K, st, lane * 4) for st in steps]
     r_s = rsrc(a["w13s"], nbytes)
+    if c.get("ug_scv", False):
+        # two 4-dword loads a lane cover the K half's 7 x 64 scale dwords: the
+        # 512 dwords from the row-group pair's dword 0 (the first half) or
+        # UG_SCV0 (the second: through the pair's last dword). ``stage_ug``
+        # hands each lane its own through the wave's LDS words
+        s0 = e * (2 * RI * (W13_K // 32) // 4) + (rg // 2) * (W13_STEPS // 2) * 64
+        s0 = s0 + half * UG_SCV0
+        return av + [
+            fx.Vector(
+                bo.buffer_load(
+                    r_s, s0 + q * 256 + lane * 4, vec_width=4, dtype=T.i32,
+                    cache_modifier=_scale_cm(c),
+                )
+            )
+            for q in range(2)
+        ]
     sw = [
         fx.Int32(
             bo.buffer_load(
@@ -1163,6 +1183,18 @@ def stage_ug(c, task, ops):
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = ops[: len(steps)]
     sw = ops[len(steps) :]
+    if const_expr(c.get("ug_scv", False)):
+        # the wave's 512 scale dwords -> its own LDS words -> each lane's 7. No
+        # barrier: a wave runs its store before its load, as the packing below
+        for q in range_constexpr(2):
+            fx.ptr_store(sw[q], c["ugsc"] + (wave * 128 + q * 64 + lane) * 4)
+        sw = [
+            fx.ptr_load(
+                c["ugsc"]
+                + (wave * 512 + (half * (W13_STEPS // 4) + i) * 64 - half * UG_SCV0 + lane)
+            )
+            for i in range(W13_STEPS // 4)
+        ]
     t = fx.min(lane % 16, s - 1)
     kb = lane // 16
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
