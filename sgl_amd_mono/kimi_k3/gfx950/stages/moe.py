@@ -393,7 +393,8 @@ def early_out_lq(c, i, q, accs):
     """latq_push latent task (i, q): its two 16-row tiles' fp32 partials; part 0
     adds the parts in part order, rounds each row to bf16 (what LAT would hold),
     and quantizes the group's 32 columns -- one MXFP4 block -- as load_latq
-    does, then pushes the block's 4 words and its code to every rank's LATQ."""
+    does (four lanes a token, a word each), then pushes the block's 4 words and
+    its code to every rank's LATQ."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     region = c["lpart"]
     for h in range_constexpr(2):
@@ -412,34 +413,36 @@ def early_out_lq(c, i, q, accs):
                     v = v + f32_of(got[qq][0])
                 fx.ptr_store(bf16_round(v), c["av"] + (t * 2 * ROWS + h * ROWS + r))
         gpu.barrier()
-    if (q == 0) & (tid < s):
-        t = tid
+    if (q == 0) & (tid < 4 * s):
+        # four lanes a token, 8 of the block's 32 columns each, so no lane
+        # reads the whole block from LDS: a lane's amax, then the block's
+        t = tid // 4
+        col = tid % 4
         ws = [
             bf16_pair(
-                fx.ptr_load(c["av"] + (t * 2 * ROWS + 2 * j)),
-                fx.ptr_load(c["av"] + (t * 2 * ROWS + 2 * j + 1)),
+                fx.ptr_load(c["av"] + (t * 2 * ROWS + col * 8 + 2 * j)),
+                fx.ptr_load(c["av"] + (t * 2 * ROWS + col * 8 + 2 * j + 1)),
             ).bitcast(fx.Int32)
-            for j in range(16)
+            for j in range(4)
         ]
         am = fx.Int32(0)
         for w in ws:
             am = fx.max(am, w & 0x7FFF)
             am = fx.max(am, (w >> 16) & 0x7FFF)
+        am = butterfly(am, (1, 2), fx.max)
         amax = (am << 16).bitcast(fx.Float32)
         code = e8m0_roundup(amax)
         scale = (code << 23).bitcast(fx.Float32)
-        pks = []
-        for q4 in range_constexpr(4):
-            pk = fx.Int32(0)
-            for j in range_constexpr(4):
-                pk = pk_fp4_bf16(pk, ws[4 * q4 + j], scale, j)
-            pks.append(pk)
+        pk = fx.Int32(0)
+        for j in range_constexpr(4):
+            pk = pk_fp4_bf16(pk, ws[j], scale, j)
         blk = c["rank"] * LQ_GROUPS + i
         for p in range_constexpr(TP):
-            # two pairs a store: a buffer store moves at most 128 bits
-            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + blk * 4, pks[:2])
-            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + blk * 4 + 2, pks[2:])
-            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + LAT // 8 + blk, [code])
+            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + blk * 4 + col, [pk])
+            if col == 0:
+                c["put_words"](
+                    c["peer"]["latq"][p], t * LQ_WORDS + LAT // 8 + blk, [code]
+                )
     gpu.barrier()
 
 
