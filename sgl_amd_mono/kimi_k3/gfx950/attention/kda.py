@@ -401,11 +401,24 @@ def kda_stage(c, req, h, ch):
     k = {}
     # every value a buffer resource is built on wave-uniform (else a waterfall)
     k["acc_idx"] = uniform(ld_i32(a["num_acc"], req)) - 1
-    k["slot_c"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"]))
-    k["slot0"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + k["acc_idx"]))
-    k["slots"] = [
-        uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
+    # the request's L state slots, four a load (a wave's loads are served one at
+    # a time); the slot of the last accepted token picked from them
+    k["slots"] = []
+    for j0 in range(0, L - L % 4, 4):
+        w = fx.Vector(
+            bo.buffer_load(
+                rsrc(a["st_idx"]), req * a["st_stride"] + j0, vec_width=4, dtype=T.i32
+            )
+        )
+        k["slots"] += [uniform(w[e]) for e in range(4)]
+    k["slots"] += [
+        uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j))
+        for j in range(L - L % 4, L)
     ]
+    k["slot_c"] = k["slots"][0]
+    k["slot0"] = k["slots"][0]
+    for j in range(1, L):
+        k["slot0"] = (k["acc_idx"] == j).select(k["slots"][j], k["slot0"])
     # conv: thread < 256 takes the head's q / k channel (part, d) = (tid / 128,
     # tid % 128), thread 256 .. 271 this chunk's v channel. Every task of the
     # head convolves all its q / k (the gates need them: no hand-off between
@@ -457,10 +470,14 @@ def kda_stage(c, req, h, ch):
         for q in range(4)
     ]
     k["aa"] = hw_exp2(ld_f32(a["a_log"], h) * fx.Float32(LOG2E))
-    k["dtb"] = [
-        ld_f32(a["dt_bias"], h * HD + wave * 16 + 4 * (lane // 16) + i)
-        for i in range(4)
-    ]
+    k["dtb"] = fx.Vector(
+        bo.buffer_load(
+            rsrc(a["dt_bias"]),
+            h * HD + wave * 16 + 4 * (lane // 16),
+            vec_width=4,
+            dtype=T.f32,
+        )
+    )
     return k
 
 
