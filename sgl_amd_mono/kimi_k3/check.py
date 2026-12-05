@@ -94,8 +94,9 @@ def reference(built, layer, packed, hidden, bank, forward_batch, zero_allocator)
             # the draft's input while leaving the layer's own output right.
             row = bank.block_residual[:, saved_nvb, :].clone()
         return {
-            # an FP8 in-projection is scored on its own bounds (spec.NUMERICS)
-            "launch": "k1" if packed.k1.key.wfmt == 0 else "k1_fp8",
+            # an FP8 in-projection is scored on its own bounds (spec.NUMERICS);
+            # a tiled bf16 one (wfmt.BF16_TILED) is the bf16 one's bits
+            "launch": "k1" if packed.k1.key.wfmt in (0, 3) else "k1_fp8",
             "core": core.detach().clone(),
             "row": row,
             "nvb": saved_nvb,

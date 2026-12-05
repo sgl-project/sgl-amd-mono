@@ -100,6 +100,13 @@ def _hand_back(
             tl.store(dst + j * v_j + t * v_t, v, mask=m)
 
 
+# SGLANG_AMD_MONO_K3_K1_TILED=1 (an A/B switch, off): a bf16 in_proj is read
+# from a copy in MFMA operand tiles (wfmt.BF16_TILED): each wave load is one
+# 1 KB piece instead of 16 rows x 64 B, which a CU streams about twice as fast.
+# The same bits. Costs the copy: 6288 x 7168 bf16 (~90 MB) a KDA layer.
+TILED = os.environ.get("SGLANG_AMD_MONO_K3_K1_TILED", "0") == "1"
+
+
 def _conv_triton() -> bool:
     return os.environ.get("SGLANG_AMD_MONO_CHECK") != "1"
 
@@ -380,7 +387,12 @@ def _in_proj_operands(attn):
         )
         res = (kda.W_FP8_SHUFFLED if shuffled else kda.W_FP8, w_in, scale, None, w_fb)
     elif attn._qkvgbfa_layer is not None:
-        res = (kda.W_BF16, attn._qkvgbfa_layer.weight, None, None, w_fb)
+        w_in = attn._qkvgbfa_layer.weight
+        if TILED:
+            # a copy: SGLang's own GEMMs read the row-major weight (its views)
+            res = (kda.W_BF16_TILED, wfmt.tile_bf16(w_in), None, None, w_fb)
+        else:
+            res = (kda.W_BF16, w_in, None, None, w_fb)
     else:
         qkvg, fa, bp = attn.fused_qkvg_proj, attn.f_a_proj, attn.b_proj
         sh_q, w_q, s_q = _quark_fp8_storage(linear=qkvg, name="KDA fused_qkvg_proj")
@@ -972,7 +984,7 @@ def covered(packed: K1Layer, prefix, attn_res, state) -> bool:
             return False
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
-    fmt = "bf16" if packed.key.wfmt == wfmt.BF16 else "fp8"
+    fmt = {wfmt.BF16: "bf16", wfmt.BF16_TILED: "bf16 tiled"}.get(packed.key.wfmt, "fp8")
     _say(f"engaged on a decode step ({fmt} in_proj)")
     return True
 
