@@ -546,7 +546,7 @@ def build(key: K2Build):
                 if bid < s:
                     stage_gate(c, bid)
                 stamp(on, tls, tid, 8)
-                stage_mix(c, bid)
+                stage_mix(c, bid, sld)
                 if const_expr(key.opt & OPT_SENT):
                     # the words stage_reduce took, off the path to x
                     k2a.rearm_ar(c, bid)
