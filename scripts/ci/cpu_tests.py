@@ -1,12 +1,13 @@
-"""The AMD PR test's first stage: every test under ``test/unit`` on a CPU runner.
+"""unit-tests on a CPU runner: every test under ``test/unit``, on every push.
 
     python scripts/ci/cpu_tests.py --pr pr --base base --out cpu-tests
 
 Runs ``pytest test/unit`` in the PR's checkout and, with ``--base``, in its base
-branch's, against the same SGLang source (``PYTHONPATH``), and fails on the PR's
+branch's, against the same SGLang and AITER sources, and fails on the PR's
 new failures only: a test that fails on the base branch too, with the same message
-(``report._same_failure``), is the base branch's. Without ``--base`` (a push to
-main) every failure fails. Prints a markdown summary for the job summary.
+(``_same_failure``), is the base branch's. A push to main is compared with the
+commit before it. Without ``--base`` (a branch's first push) every failure fails.
+Prints a markdown summary for the job summary; pytest's own output goes to stderr.
 """
 
 import argparse
@@ -18,15 +19,54 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report import _same_failure  # noqa: E402
 from run_model import failure_signature  # noqa: E402
 
 TIMEOUT = 1800
-# a failure that only says this runner lacks AITER or a GPU
+# a failure that only says this runner has no GPU or no ROCm install: the nightly's
+# `common` is the first to run such a test. (A missing aiter module is no excuse:
+# AITER's sources are on the path, so that is the PR's import.)
 NEEDS_GPU = re.compile(
-    r"No module named '(aiter|flydsl\._mlir)|No CUDA GPUs are available"
-    r"|Torch not compiled with CUDA enabled|Found no NVIDIA driver|no HIP GPUs"
+    r"No CUDA GPUs are available|Torch not compiled with CUDA enabled"
+    r"|Found no NVIDIA driver|no HIP GPUs|ROCm version file not found"
 )
+
+
+CUT_TENSOR = "tensor(?"
+
+
+def _same_failure(a, b):
+    """Whether two signatures are the same failure, a tensor's values aside."""
+    if a is None or b is None:
+        return False
+    a, b = _mask_tensors(a), _mask_tensors(b)
+    if a == b:
+        return True
+    # run_model.py cuts a signature at 1000 characters, inside a tensor whose
+    # values print longer in one run than in the other
+    return any(
+        x.endswith(CUT_TENSOR)
+        and len(x) > len(CUT_TENSOR)
+        and y.startswith(x[: -len(CUT_TENSOR)])
+        for x, y in ((a, b), (b, a))
+    )
+
+
+def _mask_tensors(msg):
+    # A tensor's repr in an assertion message can show torch.empty or random
+    # values, which differ between two runs of the same failure.
+    out, i = [], 0
+    while (j := msg.find("tensor(", i)) >= 0:
+        depth, k = 0, j + len("tensor")
+        while k < len(msg):
+            depth += {"(": 1, ")": -1}.get(msg[k], 0)
+            if depth == 0:
+                break
+            k += 1
+        if k == len(msg):  # cut inside the tensor
+            return "".join(out) + msg[i:j] + CUT_TENSOR
+        out.append(msg[i:j] + "tensor(?)")
+        i = k + 1
+    return "".join(out) + msg[i:]
 
 
 def run_unit(src: Path, xml: Path) -> dict:
@@ -49,6 +89,7 @@ def run_unit(src: Path, xml: Path) -> dict:
             ],
             cwd=src,
             timeout=TIMEOUT,
+            stdout=sys.stderr,  # stdout is the job summary
         ).returncode
     except subprocess.TimeoutExpired:
         rc = 124
@@ -97,14 +138,15 @@ def main():
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    pr = run_unit(Path(args.pr), out / "unit-pr.xml")
-    base = run_unit(Path(args.base), out / "unit-base.xml") if args.base else None
+    pr = run_unit(Path(args.pr), out / "unit-tests-pr.xml")
+    base = run_unit(Path(args.base), out / "unit-tests-base.xml") if args.base else None
     sglang = os.environ.get("SGLANG_SHA", "?")
+    aiter = os.environ.get("AITER_SHA", "?")
 
     lines = [
-        "## static-checks (unit + sglang contract)",
+        "## unit-tests (CPU)",
         "",
-        f"`test/unit` on CPU against SGLang `{sglang}`: "
+        f"`test/unit` on CPU against SGLang `{sglang}` and AITER `{aiter}`: "
         f"{pr['passed']} passed, {pr['failed']} failed, {pr['skipped']} skipped "
         f"(pytest exit {pr['rc']}).",
         "",
@@ -117,8 +159,8 @@ def main():
         )
         print("\n".join(lines))
         return 1
-    # what this runner cannot run (no AITER, no GPU) is `common`'s to judge, on a
-    # GPU node: a new test that needs them does not fail here
+    # what this runner cannot run (no AITER, no GPU) is the nightly's to judge, on
+    # a GPU node (`common`): a new test that needs them does not fail here
     gpu_only = sorted(pr["gpu_only"])
     failed = sorted(i for i in pr["failed_msgs"] if i not in gpu_only)
     if base is None:
@@ -143,7 +185,7 @@ def main():
         return 1
     if gpu_only:
         lines.append(
-            f"➖ {len(gpu_only)} need AITER or a GPU; `common` runs them on a GPU node: {_names(gpu_only)}"
+            f"➖ {len(gpu_only)} need a GPU or ROCm; the nightly's `common` is the first to run them: {_names(gpu_only)}"
         )
     if known:
         lines.append(

@@ -1,16 +1,22 @@
-"""The SGLang commit inside a ROCm image, from its build history on Docker Hub.
+"""What is inside the SGLang ROCm image the GPU jobs run in, read without pulling it,
+for the CPU job to test against the same sources.
 
-    python scripts/ci/image_sglang.py [TAG]   # prints "<tag> <sglang commit>"
+    python scripts/ci/image_sglang.py [TAG]             # prints "<tag> <sglang commit>"
+    python scripts/ci/image_sglang.py aiter DOCKERFILE  # the AITER commit it builds
+    python scripts/ci/image_sglang.py flydsl REQUIREMENTS  # the FlyDSL AITER pins
 
 TAG defaults to the newest ``rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD``, the image the
 PR test's plan job picks. The image's ``docker/rocm.Dockerfile`` build records the
-commit it checked out as ``SGL_BRANCH=<sha>`` in its history; no image is pulled.
+commit it checked out as ``SGL_BRANCH=<sha>`` in its history. DOCKERFILE is that
+commit's ``docker/rocm.Dockerfile``, REQUIREMENTS the ``requirements.txt`` of the
+AITER commit. Each exits 1 when the file does not say.
 """
 
 import json
 import re
 import sys
 import urllib.request
+from pathlib import Path
 
 REPO = "rocm/sgl-dev"
 TAG = re.compile(r"^v[0-9][0-9A-Za-z.]*-rocm10-mi35x-[0-9]{8}$")
@@ -59,6 +65,36 @@ def sglang_commit(tag):
     raise SystemExit(f"no SGL_BRANCH=<sha> in {REPO}:{tag}'s history")
 
 
+# The stage of docker/rocm.Dockerfile that builds the mi35x rocm10 image.
+STAGE = "gfx950-rocm1000"
+# What to read: (in the stage, pattern).
+PINS = {
+    "aiter": (True, r'^ENV\s+AITER_COMMIT_DEFAULT[=\s]"?([0-9a-f]{40})"?\s*$'),
+    "flydsl": (False, r"^flydsl==([0-9]+(?:\.[0-9A-Za-z]+)*)\s*(?:[;#]|$)"),
+}
+
+
+def pin(what, path):
+    """The version ``what`` (a key of PINS) is pinned to in the file ``path``."""
+    in_stage, pattern = PINS[what]
+    text = Path(path).read_text(encoding="utf-8")
+    if in_stage:
+        # from the stage's FROM line to the next FROM
+        stage = re.search(
+            rf"^FROM\s.*\sAS\s+{re.escape(STAGE)}\s*$(.*?)(?=^FROM\s|\Z)",
+            text,
+            re.M | re.S | re.I,
+        )
+        text = stage[1] if stage else ""
+    # the last one wins, as in a Dockerfile
+    if hits := re.findall(pattern, text, re.M):
+        return hits[-1]
+    raise SystemExit(f"no {what} pin in {path}")
+
+
 if __name__ == "__main__":
-    tag = sys.argv[1] if len(sys.argv) > 1 else newest_tag()
-    print(tag, sglang_commit(tag))
+    if len(sys.argv) == 3 and sys.argv[1] in PINS:
+        print(pin(sys.argv[1], sys.argv[2]))
+    else:
+        tag = sys.argv[1] if len(sys.argv) > 1 else newest_tag()
+        print(tag, sglang_commit(tag))
