@@ -477,6 +477,7 @@ def build(key: K2Build):
             c["tag_x"] = bool(key.opt & OPT_TAG_X)
             c["rlog_parts"] = bool(key.opt & OPT_RLOG_PARTS)
             c["batch"] = bool(key.opt & OPT_BATCH)
+            c["sdown_bal"] = bool(key.opt & OPT_SDOWN_FIRST)
             if const_expr(key.opt & OPT_TAG_X):
                 c["xt"] = sreg(scratch, tag_offset(), "xt")
             c["sent_ar"] = bool(key.opt & OPT_SENT)
