@@ -360,10 +360,10 @@ def gemv_put(c, rg0, accs):
 
 
 @flyc.jit
-def gemv_one(c, rg):
-    """Rows 16 rg .. of in_proj, a CTA that holds a KDA task: -> PROJ."""
+def gemv_one(c, rg, ops):
+    """Rows 16 rg .. of in_proj, a CTA that holds a KDA task: -> PROJ, from
+    the row group's weight operands ``ops`` (``gemv_loads``, issued earlier)."""
     on, tls, tid = c["on"], c["tls"], c["tid"]
-    ops = gemv_loads(c, rg, range(PER_WAVE))
     load_x(c)
     stamp(on, tls, tid, 4)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
@@ -838,12 +838,22 @@ def kda_tasks(c, on, tls):
         req = task // (NH * NVCH)
         h = (task // NVCH) % NH
         ch = task % NVCH
-        k = kda_stage(c, req, h, ch)
-        stamp(on, tls, tid, 7)
-        # this CTA's row group of in_proj (group ``bid``), behind its first
-        # task's loads: the task then waits on PROJ with everything else in
-        if task < c["one"]:
-            gemv_one(c, task)
+        if const_expr(c["one"] == c["tasks"]):
+            # every task's CTA holds a row group (group = task = CTA, one task
+            # a CTA): its weights go out first, at kernel start or (a seam
+            # CTA) right after the seam, and the task's own loads queue behind
+            # them; x is polled after both, as before
+            ops = gemv_loads(c, task, range(PER_WAVE))
+            k = kda_stage(c, req, h, ch)
+            stamp(on, tls, tid, 7)
+            gemv_one(c, task, ops)
+        else:
+            k = kda_stage(c, req, h, ch)
+            stamp(on, tls, tid, 7)
+            # this CTA's row group of in_proj (group ``bid``), behind its first
+            # task's loads: the task then waits on PROJ with everything else in
+            if task < c["one"]:
+                gemv_one(c, task, gemv_loads(c, task, range(PER_WAVE)))
         kda_stage_late(c, k, req, h, ch)
         kda_front(c, k, req, h, ch)
         stamp(on, tls, tid, 9)
@@ -856,7 +866,8 @@ def kda_tasks(c, on, tls):
         # CTA) that is safe here: this task's ``kda_front`` returned the head's
         # q rows, which the head's 8 CTAs put in ``gemv_one``, each after x was
         # in its LDS, so behind its ``kda_stage`` loads (a wave's loads return
-        # in issue order). Otherwise it waits for the norm's poll: every chunk
+        # in issue order; x is loaded after the task's loads in either order
+        # of the row group's weights and ``kda_stage``). Otherwise it waits for the norm's poll: every chunk
         # of the head had its window before the partial that poll sees.
         if const_expr(c["ring"]):
             kda_ring(c, k, h, ch)
