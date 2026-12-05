@@ -24,7 +24,7 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
@@ -586,12 +586,19 @@ def build(key: K2Build):
             # whose early work ends first (the AttnRes / route CTAs start ug last)
             task = BLOCKS - 1 - bid
             ops = k2b.ug_loads(c, fx.min(task, last))
-            while task < total:
-                nxt = task + BLOCKS
-                ops_n = k2b.ug_loads(c, fx.min(nxt, last))
+            # two tasks a turn, each prefetch under the other's compute, so a
+            # prefetch stays in its operand registers (no loop-carried copy)
+            while task + BLOCKS < total:
+                ops_b = k2b.ug_loads(c, task + BLOCKS)
                 k2b.stage_ug(c, task, ops)
+                rocdl.sched_barrier(0)
+                nxt = task + 2 * BLOCKS
+                ops = k2b.ug_loads(c, fx.min(nxt, last))
+                k2b.stage_ug(c, task + BLOCKS, ops_b)
+                rocdl.sched_barrier(0)
                 task = nxt
-                ops = ops_n
+            if task < total:
+                k2b.stage_ug(c, task, ops)
             stamp(on, tls, tid, 3)
             if bid < k2b.DOWN_TASKS:
                 dops = k2b.down_loads(c, bid, nu, fx.min(c["wave"], nu - 1))

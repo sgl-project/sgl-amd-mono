@@ -1136,18 +1136,31 @@ def stage_ug(c, task, ops):
     t = fx.min(lane % 16, s - 1)
     kb = lane // 16
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
-    for i in range_constexpr(len(steps) if c["xp"] != 2 else 0):
-        st = steps[i]
+
+    def lat_operand(st):
         bw = fx.Vector(
             fx.ptr_load(
                 c["latq"] + (t * (LAT // 8) + st * 16 + kb * 4),
                 result_type=fx.Vector.make_type(4, fx.Int32),
             )
         )
-        sb = fx.ptr_load(c["latsc"] + (t * (LAT // 32) + st * 4 + kb))
+        return bw, fx.ptr_load(c["latsc"] + (t * (LAT // 32) + st * 4 + kb))
+
+    n = len(steps) if c["xp"] != 2 else 0
+    if const_expr(n > 0):
+        bw, sb = lat_operand(steps[0])
+    for i in range_constexpr(n):
+        st = steps[i]
+        if const_expr(i + 1 < n):
+            # the next step's LDS operand read under this MFMA; the barrier
+            # keeps the scheduler from sinking it back behind the MFMA
+            bw_n, sb_n = lat_operand(steps[i + 1])
+            rocdl.sched_barrier(0)
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
         sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
         acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+        if const_expr(i + 1 < n):
+            bw, sb = bw_n, sb_n
     if const_expr(c["xp"] == 2):
         # loads only: keep them live
         acc = fx.Vector.from_elements(
