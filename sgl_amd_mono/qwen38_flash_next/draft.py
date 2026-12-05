@@ -33,13 +33,19 @@ weights are SGLang's, read in place, except the copies logged at startup: the
 hyper-connection mixers, router and input-fusion projections packed for the MFMA
 tiles, and the FP8 projections SGLang keeps row-major, zero-padded in AITER's
 shuffle.
+
+The draft's lm_head is an FP8 copy (``_DraftHead``, README section 6), requantized
+when SGLang hands the draft the target's lm_head (``set_lm_head_from_target``).
 """
 
 from __future__ import annotations
 
 import functools
 import logging
+import os
 from typing import Optional
+
+import torch
 
 try:
     from sglang.kernels.plugin_kernels.amd.spec import (
@@ -82,11 +88,23 @@ SGLANG_READS = {
         "forward(input_embeds)",
     ),
     "srt/models/qwen3_5.py": ("layers", "embed_tokens", "rotary_emb"),
+    # the draft worker hands the draft the target's lm_head after the build
+    "srt/models/qwen3_5_mtp.py": ("set_embed_and_head", "set_lm_head_from_target"),
     "srt/layers/radix_attention.py": ("layer_id",),
     "srt/model_executor/forward_batch_info.py": (
         "spec_info",
         "forward_mode",
         "batch_size",
+        "next_token_logits_buffer",
+    ),
+    # the FP8 draft head enters _compute_lm_head's quant-method branch; the
+    # logits are returned as is when they are the logits buffer
+    "srt/layers/logits_processor.py": (
+        "should_apply_lm_head_quant_method",
+        "_UNQUANTIZED_LM_HEAD_METHODS",
+        "_compute_lm_head",
+        "_copy_logits_to_buffer",
+        "next_token_logits_buffer",
     ),
     # ForwardMode and CaptureHiddenMode, in forward_batch_info.py before forward_mode.py
     "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
@@ -106,7 +124,13 @@ SGLANG_READS = {
     ),
     "srt/speculative/draft_utils.py": ('"qsa"',),
     "srt/speculative/*.py": ("hidden_states",),
-    "srt/runtime_context.py": ("get_parallel", '"tp_size"'),
+    "srt/runtime_context.py": (
+        "get_parallel",
+        '"tp_size"',
+        '"tp_rank"',
+        '"tp_group"',
+    ),
+    "srt/distributed/parallel_state.py": ("cpu_group",),
 }
 
 # The draft runs on its own QSA backends whatever --speculative-draft-attention-backend
@@ -125,9 +149,11 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
 
     reasons = []
-    if get_parallel().tp_size != 1:
-        reasons.append("the draft launch runs the MTP layer on one GPU")
-    return reasons + weights.mtp_reasons(model)
+    tp = get_parallel().tp_size
+    if tp not in target.TP_SIZES:
+        reasons.append(f"the draft launch runs the MTP layer at TP {target.TP_SIZES}")
+        return reasons
+    return reasons + weights.mtp_reasons(model, tp)
 
 
 def _step_backend() -> Optional[str]:
@@ -164,6 +190,105 @@ def _turn_off_mtp_index_share(hf_config) -> None:
     )
 
 
+DRAFT_HEAD_FP8_ENV = "SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8"
+
+
+class _Fp8HeadMethod:
+    """The quant method SGLang's ``_compute_lm_head`` applies to ``_DraftHead``
+    (any method outside its unquantized set)."""
+
+    def apply(self, layer, x, bias=None):
+        assert bias is None
+        return layer.project(x)
+
+
+class _DraftHead:
+    """The lm_head a launched draft step passes SGLang's logits processor: an e4m3
+    copy of the model's lm_head with a scale a vocab row (see the module
+    docstring). It writes fp32 logits, into the step's logits buffer when the
+    shapes match (the processor then returns them as they are)."""
+
+    def __init__(self, lm):
+        self.lm = lm
+        self.quant_method = _Fp8HeadMethod()
+        self.weight = self.scale = None
+        self.source = None
+        self.out = None
+        self.warned = False
+
+    @staticmethod
+    def _key(w):
+        # _version counts in-place writes (an update copied into the same parameter)
+        return (w.data_ptr(), w._version, tuple(w.shape), w.dtype, w.device)
+
+    def refresh(self) -> None:
+        """(Re)quantize the model's current lm_head weight if it changed."""
+        import torch
+
+        from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
+
+        w = getattr(self.lm.lm_head, "weight", None)
+        if w is None or w.dtype != torch.bfloat16 or w.dim() != 2:
+            self.weight = self.scale = self.source = None
+            return
+        key = self._key(w)
+        if key == self.source:
+            return
+        with torch.no_grad():
+            q, s = draft_head.quantize_rows(w.detach())
+            if self.weight is not None and self.weight.shape == q.shape:
+                # into the buffers captured draft graphs read, so they replay the new copy
+                self.weight.copy_(q)
+                self.scale.copy_(s)
+            else:
+                self.weight, self.scale = q, s
+        self.source = key
+        logger.info(
+            "monokernel qwen38_flash_next MTP draft: FP8 lm_head copy %s (%.2f GB) "
+            "for the draft's proposals; the target verifies with the bf16 lm_head",
+            tuple(self.weight.shape),
+            (self.weight.numel() + 4 * self.scale.numel()) / 1e9,
+        )
+
+    def current(self) -> bool:
+        """Whether the copy is the model's current lm_head; refreshes it outside
+        graph capture, else (a capture with a stale copy) the step uses bf16."""
+        import torch
+
+        w = getattr(self.lm.lm_head, "weight", None)
+        if w is not None and self.source == self._key(w):
+            return True
+        if not torch.cuda.is_current_stream_capturing():
+            self.refresh()
+            return self.weight is not None
+        if not self.warned:
+            self.warned = True
+            logger.warning(
+                "monokernel qwen38_flash_next MTP draft: lm_head changed before a "
+                "graph capture without a refresh; this graph runs the bf16 lm_head"
+            )
+        return False
+
+    def project(self, x):
+        # out: the step's logits buffer, set by the draft forward right before the logits processor, whose
+        # quant-method branch does not forward it; with TP 1 (the only TP the spec builds) the processor returns
+        # the head's output as the logits
+        import torch
+
+        from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
+
+        out, self.out = self.out, None
+        n = self.weight.shape[0]
+        if (
+            out is None
+            or out.dtype != torch.float32
+            or tuple(out.shape) != (x.shape[0], n)
+            or not out.is_contiguous()
+        ):
+            out = None
+        return draft_head.gemv(x.to(torch.bfloat16), self.weight, self.scale, out=out)
+
+
 class _Draft:
     """The draft's launch and its forward."""
 
@@ -171,6 +296,24 @@ class _Draft:
         self.lm, self.runner = lm, runner
         self.seen: set = set()
         self.backend_checked: set = set()
+        on = os.environ.get(DRAFT_HEAD_FP8_ENV, "1") == "1"
+        self.head = _DraftHead(lm) if on else None
+        self.routes: dict = {}  # TP > 1: each draft step key's agreed verdict
+
+    def lockstep(self, key, ok: bool) -> bool:
+        """TP > 1: ``ok`` on every rank, agreed at the key's first eager step (every
+        rank runs the same draft steps; a rank-local verdict would desync the
+        launches' epochs and tags). TP 1: ``ok``."""
+        group = getattr(self.runner, "cpu_group", None)
+        if group is None:
+            return ok
+        if key not in self.routes:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"Qwen3.8-Flash-Next MTP draft step {key} first seen in a capture"
+                )
+            self.routes[key] = target.agreed(group, ok)
+        return self.routes[key]
 
     def takes(self, forward_batch, input_embeds=None) -> bool:
         """Whether the launch runs this step: static properties of the step only
@@ -186,12 +329,13 @@ class _Draft:
 
         r, fb = self.runner, forward_batch
         hidden = None if fb.spec_info is None else fb.spec_info.hidden_states
-        if input_embeds is None and draft_eligible(fb, hidden, r.L_ext, r.max_reqs):
-            return True
+        ok = input_embeds is None and draft_eligible(fb, hidden, r.L_ext, r.max_reqs)
         mode, R = fb.forward_mode, int(fb.batch_size)
         is_extend = mode.is_draft_extend_v2()
         if not (is_extend or mode.is_decode()) or not 1 <= R <= r.max_reqs:
-            return False
+            return False  # (draft_eligible takes none of these)
+        if self.lockstep((mode.name, R, int(fb.input_ids.numel())), ok):
+            return True
         if input_embeds is not None:
             what = "input embeddings"
         elif hidden is None:
@@ -239,7 +383,11 @@ class _Draft:
             self.seen.add(key)
             logger.info("monokernel qwen38_flash_next MTP draft runs %s", key)
         x, hc = self.runner.launch(fb, fb.spec_info.hidden_states)
-        out = lm.logits_processor(input_ids, x, lm.lm_head, fb)
+        head = lm.lm_head
+        if self.head is not None and self.head.current():
+            head = self.head
+            head.out = getattr(fb, "next_token_logits_buffer", None)
+        out = lm.logits_processor(input_ids, x, head, fb)
         lm._set_hc_logits_hidden_states(out, hc, fb)
         return out
 
@@ -277,6 +425,24 @@ def _route_draft_steps(model, draft: _Draft) -> None:
     model.forward = forward
 
 
+def _refresh_head_on_share(model, draft: _Draft) -> None:
+    """Requantize the FP8 draft head after SGLang hands the draft the target's
+    lm_head (after the build, before the draft's graphs are captured)."""
+    if draft.head is None:
+        return
+    for name in ("set_embed_and_head", "set_lm_head_from_target"):
+        standard = getattr(model, name, None)
+        if standard is None:
+            continue
+
+        def share(*args, _standard=standard, **kwargs):
+            result = _standard(*args, **kwargs)
+            draft.head.refresh()
+            return result
+
+        setattr(model, name, functools.wraps(standard)(share))
+
+
 def _build(model, hf_config, ctx) -> _Draft:
     import torch
 
@@ -284,8 +450,9 @@ def _build(model, hf_config, ctx) -> _Draft:
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
 
     _turn_off_mtp_index_share(hf_config)
+    tp, rank, group = target.tp_rank_group()
     params = weights.param_ptrs(model)
-    views = weights.mtp_views(model, ctx.copies, params)
+    views = weights.mtp_views(model, ctx.copies, params, tp)
     layer = model.model.layers[0]
     rope = layer.rotary_emb
     runner = DraftRunner(
@@ -300,10 +467,15 @@ def _build(model, hf_config, ctx) -> _Draft:
         # SGLANG_AMD_MONO_FAULT_INJECT stalls the target's launches only, so the
         # fault-injection test knows which launch stopped
         fault=None,
+        # TP > 1: the second peer buffer handshake, after the target's on every rank
+        tp=tp,
+        rank=rank,
+        cpu_group=group,
     )
     runner.set_deadline(ctx.deadline_s)
     draft = _Draft(model, runner)
     _route_draft_steps(model, draft)
+    _refresh_head_on_share(model, draft)
     logger.info(
         "monokernel qwen38_flash_next MTP draft: draft extend steps of up to %d x %d "
         "rows and draft decode steps of up to %d x 1 are routed by the spec's "
@@ -321,7 +493,7 @@ SPEC = MonoSpec(
     devices={
         "gfx950": DeviceLimits(
             widths=tuple(range(1, target.MAX_R * target.TOKENS + 1)),
-            tp_sizes=(target.TP,),
+            tp_sizes=target.TP_SIZES,
             resident_blocks=BLOCKS,
         )
     },
