@@ -1599,23 +1599,25 @@ def stage_up(c, j):
         if tid == 0:
             c["poll"]([(c["shrdy"], j, 1)])
     gpu.barrier()
+    # SHP's word (SHRDY is in) issued ahead of the rows' loads, so its latency
+    # overlaps theirs; a thread past the rows reads a clamped copy it drops
+    rp = tid % (ROWS // 2)
+    tt = fx.min(tid // (ROWS // 2), s - 1)
+    w = fx.Int32(
+        bo.buffer_load(
+            rsrc(c["shp"]),
+            (tt * UP_N + j * ROWS + 2 * rp) // 2,
+            vec_width=1,
+            dtype=T.i32,
+            cache_modifier=CM_DEV,
+        )
+    )
     lrow = LAT + gemv.LDS_PAD
     gemv.dev_rows_to_lds(tid, c["ln"], LAT, s, c["xl"], lrow)
     acc = gemv.mfmas(lane, wave, c["xl"], lrow, LAT, s, ops)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if tid < (ROWS // 2) * s:
-        rp = tid % (ROWS // 2)
-        tt = tid // (ROWS // 2)
-        w = fx.Int32(
-            bo.buffer_load(
-                rsrc(c["shp"]),
-                (tt * UP_N + j * ROWS + 2 * rp) // 2,
-                vec_width=1,
-                dtype=T.i32,
-                cache_modifier=CM_DEV,
-            )
-        )
         v0 = bf16_round(bf_lo(w) + row_sum(red, 2 * rp, tt))
         v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tt))
         put_final(c, row0 + 2 * rp, tt, v0, v1, sent_final)
