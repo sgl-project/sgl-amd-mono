@@ -78,6 +78,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     bf16r,
     f32_of,
     ld_bf4,
+    slice_loads,
     stage_gate,
     stage_mix,
     stage_slice,
@@ -823,12 +824,15 @@ def build(key: KdaPreBuild):
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
         if bid < NA:
-            stage_slice(c, bid)
+            # every round's block / prefix words before the first LDS store, and
+            # the mix's norm words across the seam's waits
+            sld = slice_loads(c, bid)
+            stage_slice(c, bid, sld)
             stamp(on, tls, tid, 1)
             if bid < s:
                 stage_gate(c, bid)
             stamp(on, tls, tid, 2)
-            stage_mix(c, bid)
+            stage_mix(c, bid, sld)
             stamp(on, tls, tid, 3)
         if bid >= NA:
             gi = bid - NA
