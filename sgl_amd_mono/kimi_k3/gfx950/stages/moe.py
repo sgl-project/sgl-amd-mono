@@ -1529,6 +1529,13 @@ def stage_lnorm(c, j):
     t = fx.min(tid // 64, s - 1)
     cp = tid % 64
     col = j * 128 + 2 * cp
+    # issued before the wait on the rows, so the fetch overlaps it
+    w0 = fx.Float32(
+        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col, vec_width=1, dtype=T.bf16))
+    )
+    w1 = fx.Float32(
+        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col + 1, vec_width=1, dtype=T.bf16))
+    )
     if const_expr(sent_latr):
         # a dead thread holds a clamped copy of a live one's words: it must not
         # take them; re-armed once the LN rows are out
@@ -1558,12 +1565,6 @@ def stage_lnorm(c, j):
     for q in range_constexpr(1, LN_TASKS):
         tot = tot + fx.ptr_load(red + (t * 32 + q))
     r = hw_rsq(tot * fx.Float32(1.0 / LAT) + fx.Float32(c["ln_eps"]))
-    w0 = fx.Float32(
-        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col, vec_width=1, dtype=T.bf16))
-    )
-    w1 = fx.Float32(
-        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col + 1, vec_width=1, dtype=T.bf16))
-    )
     y = (
         fx.Vector.from_elements([lo * r * w0, hi * r * w1], fx.Float32)
         .to(fx.BFloat16)
