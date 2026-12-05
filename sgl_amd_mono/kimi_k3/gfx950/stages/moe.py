@@ -1403,6 +1403,57 @@ def down_loads(c, rgd, nu, b0):
 
 
 @flyc.jit
+def down_mfmas(c, ops, b0, nu):
+    """``stage_down``'s products of one batch (``down_tail``): slots b0, b0 + 8,
+    ... (operands ``ops``) against their picks' INTER -> bf16(w acc) a (token,
+    k) in LDS, as the loop there."""
+    s, lane = c["S"], c["lane"]
+    rt = c["rt"]
+    t = fx.min(lane % 16, s - 1)
+    kb = lane // 16
+    nbs = DOWN_BATCH * W2_STEPS
+    for j in range_constexpr(DOWN_BATCH):
+        slot = fx.min(b0 + WAVES * j, nu - 1)
+        live = (b0 + WAVES * j) < nu
+        k = fx.ptr_load(rt["kof"] + (slot * 8 + t))
+        picked = (k >= 0) & (lane % 16 < s)
+        pick = t * TOPK + fx.max(k, 0)
+        acc = fx.Vector.filled(4, 0.0, fx.Float32)
+        for st in range_constexpr(W2_STEPS):
+            bw = fx.Vector(
+                fx.ptr_load(
+                    c["interq"] + (pick * 48 + st * 16 + kb * 4),
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+            )
+            scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
+            bw = fx.Vector.from_elements(
+                [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
+            )
+            sb = picked.select(scode, fx.Int32(UNIT_SCALE))
+            acc = mfma_scaled(
+                ops[j * W2_STEPS + st],
+                bw,
+                acc,
+                ops[nbs + j * W2_STEPS + st],
+                sb,
+                FP4,
+                FP4,
+                0,
+                0,
+            )
+        # lane: rows 4 (lane / 16) + i of token lane % 16
+        if live & picked:
+            wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
+            for i in range_constexpr(4):
+                row = 4 * (lane // 16) + i
+                fx.ptr_store(
+                    bf16_round(acc[i] * wt),
+                    c["contrib"] + ((t * TOPK + k) * ROWS + row),
+                )
+
+
+@flyc.jit
 def stage_down(c, rgd, nu, ops0):
     """Latent rows 16 rgd ..: every slot's w2 against its picks (wave w the slots
     w, w + 8, ...; a batch of DOWN_BATCH in flight, the next issued under this
@@ -1411,6 +1462,7 @@ def stage_down(c, rgd, nu, ops0):
     rounding an add -> every rank's LATR."""
     # read before the traced branches (a dict lookup inside one is carried state)
     sent_latr = c.get("sent_latr", False)
+    down_tail = c.get("down_tail", False)
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     rt = c["rt"]
     t = fx.min(lane % 16, s - 1)
@@ -1418,54 +1470,67 @@ def stage_down(c, rgd, nu, ops0):
     nbs = DOWN_BATCH * W2_STEPS
     b0 = wave
     ops = ops0
-    while b0 < nu:
-        nb = b0 + WAVES * DOWN_BATCH
-        ops_n = down_loads(c, rgd, nu, nb)
-        slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
-        for j in range_constexpr(DOWN_BATCH):
-            live = (b0 + WAVES * j) < nu
-            k = fx.ptr_load(rt["kof"] + (slots[j] * 8 + t))
-            picked = (k >= 0) & (lane % 16 < s)
-            pick = t * TOPK + fx.max(k, 0)
-            acc = fx.Vector.filled(4, 0.0, fx.Float32)
-            # this slot's picks' INTER, polled here (not all of U first): a slot
-            # whose ug tasks are done is multiplied while later ones still run
-            for st in range_constexpr(W2_STEPS):
-                bw = fx.Vector(
-                    fx.ptr_load(
-                        c["interq"] + (pick * 48 + st * 16 + kb * 4),
-                        result_type=fx.Vector.make_type(4, fx.Int32),
+    if const_expr(down_tail):
+        # no batch issued past |U| (a zero-range load makes no memory request,
+        # but the wave still issues it, and the last batch's MFMAs and the fold
+        # came after a whole batch of them): batches while another follows,
+        # then the last one
+        while b0 + WAVES * DOWN_BATCH < nu:
+            ops_n = down_loads(c, rgd, nu, b0 + WAVES * DOWN_BATCH)
+            down_mfmas(c, ops, b0, nu)
+            b0 = b0 + WAVES * DOWN_BATCH
+            ops = ops_n
+        if b0 < nu:
+            down_mfmas(c, ops, b0, nu)
+    else:
+        while b0 < nu:
+            nb = b0 + WAVES * DOWN_BATCH
+            ops_n = down_loads(c, rgd, nu, nb)
+            slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
+            for j in range_constexpr(DOWN_BATCH):
+                live = (b0 + WAVES * j) < nu
+                k = fx.ptr_load(rt["kof"] + (slots[j] * 8 + t))
+                picked = (k >= 0) & (lane % 16 < s)
+                pick = t * TOPK + fx.max(k, 0)
+                acc = fx.Vector.filled(4, 0.0, fx.Float32)
+                # this slot's picks' INTER, polled here (not all of U first): a slot
+                # whose ug tasks are done is multiplied while later ones still run
+                for st in range_constexpr(W2_STEPS):
+                    bw = fx.Vector(
+                        fx.ptr_load(
+                            c["interq"] + (pick * 48 + st * 16 + kb * 4),
+                            result_type=fx.Vector.make_type(4, fx.Int32),
+                        )
                     )
-                )
-                scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
-                bw = fx.Vector.from_elements(
-                    [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
-                )
-                sb = picked.select(scode, fx.Int32(UNIT_SCALE))
-                acc = mfma_scaled(
-                    ops[j * W2_STEPS + st],
-                    bw,
-                    acc,
-                    ops[nbs + j * W2_STEPS + st],
-                    sb,
-                    FP4,
-                    FP4,
-                    0,
-                    0,
-                )
-            # lane: rows 4 (lane / 16) + i of token lane % 16
-            if live & picked:
-                wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(
-                    fx.Float32
-                )
-                for i in range_constexpr(4):
-                    row = 4 * (lane // 16) + i
-                    fx.ptr_store(
-                        bf16_round(acc[i] * wt),
-                        c["contrib"] + ((t * TOPK + k) * ROWS + row),
+                    scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
+                    bw = fx.Vector.from_elements(
+                        [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
                     )
-        b0 = nb
-        ops = ops_n
+                    sb = picked.select(scode, fx.Int32(UNIT_SCALE))
+                    acc = mfma_scaled(
+                        ops[j * W2_STEPS + st],
+                        bw,
+                        acc,
+                        ops[nbs + j * W2_STEPS + st],
+                        sb,
+                        FP4,
+                        FP4,
+                        0,
+                        0,
+                    )
+                # lane: rows 4 (lane / 16) + i of token lane % 16
+                if live & picked:
+                    wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(
+                        fx.Float32
+                    )
+                    for i in range_constexpr(4):
+                        row = 4 * (lane // 16) + i
+                        fx.ptr_store(
+                            bf16_round(acc[i] * wt),
+                            c["contrib"] + ((t * TOPK + k) * ROWS + row),
+                        )
+            b0 = nb
+            ops = ops_n
     gpu.barrier()
     if tid < (ROWS // 2) * s:
         rp = tid % (ROWS // 2)

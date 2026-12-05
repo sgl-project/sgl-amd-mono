@@ -123,6 +123,13 @@ OPT_DOWN_SC = 131072
 # handed to their lanes through 2 KB of the wave's LDS. The same bits. Not
 # in K2_OPT: an A/B switch.
 OPT_UG_SCV = 1048576
+# Down issues no batch of operands past the launch's experts: its loop took
+# the next batch under every batch's MFMAs, and after the last one that was a
+# whole batch of zero-range loads (no memory request, but each still issued)
+# ahead of the fold. The same bits. Not in K2_OPT: an A/B switch.
+OPT_DOWN_TAIL = 128
+# the four of the expert phases that won at 62, 70 and 108 distinct experts
+OPT_EXPERTS = OPT_SC_NT | OPT_DOWN_SC | OPT_UG_SCV | OPT_DOWN_TAIL
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -509,6 +516,7 @@ def build(key: K2Build):
                 "tl_on": key.timeline,
                 "sc_nt": bool(key.opt & OPT_SC_NT),
                 "down_sc": bool(key.opt & OPT_DOWN_SC),
+                "down_tail": bool(key.opt & OPT_DOWN_TAIL),
                 "tls": lds.tls.ptr,
                 "ln": scratch + fx.Int64(lay["ln"][0]),
                 "shp": scratch + fx.Int64(lay["shp"][0]),
