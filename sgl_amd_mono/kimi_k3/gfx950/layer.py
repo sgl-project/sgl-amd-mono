@@ -8,10 +8,12 @@ static weights stream while the AttnRes chain (partials -> reduce -> slice ->
 gate -> mix) is still settling: the CTAs that will run the router, latent and
 shared gate/up GEMVs issue their weights before they first wait.
 
-    CTAs 0 .. 55     K2a's reduce + AttnRes (slice, gate, mix -> x rows + XRDY);
-                     then route (0 .. S-1) and the shared SiTU (8 .. 8+S-1)
-    CTAs 56 .. 159   o_proj (448 x 16 rows) -> partials to every rank; then
-                     the shared gate/up (96 tasks, weights right after o_proj)
+    CTAs 0 .. 55     o_proj's last 48 tasks (0 .. 47), K2a's reduce + AttnRes
+                     (slice, gate, mix -> x rows + XRDY); then route (0 .. S-1)
+                     and the shared SiTU (8 .. 8+S-1)
+    CTAs 56 .. 255   o_proj (2 x 200 of its 448 x 16 rows) -> partials to every
+                     rank; then (.. 151) the shared gate/up (96 tasks, weights
+                     right after o_proj)
     CTAs 160 .. 243  router parts (28) and latent parts (56): weights first
     every CTA        ug; down (0 .. 223) or the shared down (224 .. 255);
                      lnorm (56 .. 83), up (0 .. 55), reduce (200 .. 255)
@@ -65,7 +67,8 @@ SOURCES = kernel_sources(__name__)
 O0, O1 = NA, BLOCKS  # o_proj CTAs: every CTA past AttnRes's
 O_N = O1 - O0  # 200
 OTASKS = k2a.OTASKS  # 448
-O_ROUNDS = (OTASKS + O_N - 1) // O_N  # 5
+O_ROUNDS = OTASKS // O_N  # 2 on every o_proj CTA
+O_TAIL = OTASKS - O_ROUNDS * O_N  # 48: the tasks past them, on the AttnRes CTAs
 E0 = 160  # router / latent CTAs (their weights in flight under their o_proj)
 H0 = 8  # the shared SiTU's CTAs (after their AttnRes work)
 SD0 = k2b.DOWN_TASKS  # 224: the shared down's CTAs
@@ -75,6 +78,7 @@ SD0 = k2b.DOWN_TASKS  # 224: the shared down's CTAs
 TL_POINTS = 25  # + 20-24 router: x / LDS / GEMV / parts / pushed; + 14 route logits in, 15 INTER loaded, 16 down done, 17-19 route keys / select / rank
 
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
+assert O_TAIL <= NA
 
 REGIONS = (
     ("part", "wgt", "msq", "xrdy", "ar")
@@ -239,14 +243,22 @@ def scratch_bytes(key: K2Build) -> int:
 
 @flyc.jit
 def stage_oproj(c, gi):
-    """o_proj tasks gi, gi + 200, gi + 400 (< 448): every task's weights in
-    flight at once (one memory latency, not three), then the MFMAs."""
-    ops = [k2a.o_loads(c, fx.min(gi + O_N * j, OTASKS - 1)) for j in range(O_ROUNDS)]
+    """o_proj tasks gi and gi + 200: both tasks' weights in flight at once (one
+    memory latency, not two), then the MFMAs."""
+    ops = [k2a.o_loads(c, gi + O_N * j) for j in range(O_ROUNDS)]
     k2a.load_core(c)
     for j in range_constexpr(O_ROUNDS):
-        t = gi + O_N * j
-        if t < OTASKS:
-            k2a.stage_o(c, t, ops[j])
+        k2a.stage_o(c, gi + O_N * j, ops[j])
+
+
+@flyc.jit
+def stage_oproj_tail(c, bid):
+    """o_proj task 400 + bid on AttnRes CTA bid (< 48), which would otherwise
+    idle in its wait on the reduce: no o_proj CTA runs a third round."""
+    t = O_ROUNDS * O_N + bid
+    ops = k2a.o_loads(c, t)
+    k2a.load_core(c)
+    k2a.stage_o(c, t, ops)
 
 
 _BUILDS: dict = {}
@@ -537,6 +549,8 @@ def build(key: K2Build):
                     k2b.early_compute(c, 2, gi, 0, k2b.early_loads(c, 2, gi, 0))
             # ---- AttnRes: the reduced o_proj -> x; then route / SiTU
             if bid < NA:
+                if bid < O_TAIL:
+                    stage_oproj_tail(c, bid)
                 # PRELOAD: the slice's loads in flight across the o_proj poll
                 sld = slice_loads(c, bid) if key.opt & OPT_PRELOAD else None
                 k2a.stage_reduce(c, bid)
