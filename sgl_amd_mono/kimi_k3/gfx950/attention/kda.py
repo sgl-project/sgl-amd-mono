@@ -123,6 +123,7 @@ CIN = 320
 # FP8 one may have more rows (SGLang pads its merged Quark FP8 in-proj to a
 # multiple of 64 rows, which is what it preshuffles).
 W_BF16, W_FP8, W_FP8_SHUFFLED = wfmt.BF16, wfmt.FP8, wfmt.FP8_SHUFFLED
+W_BF16_TILED = wfmt.BF16_TILED
 # timeline points: start, slice, gate, mix, x in LDS and both groups' weights
 # issued, the second group's MFMAs, PROJ out, k.stage, k.front's inputs,
 # k.front, k.recur, k.norm
@@ -212,6 +213,29 @@ def gemv_loads(c, rg, chunks):
     (indices into wave, wave + 8, ..), a lane's slice of its row a chunk: bf16
     4 x 16 B, FP8 4 x 8 B. ``rg`` past the last group loads the last group."""
     lane, wave = c["lane"], c["wave"]
+    if c["wfmt"] == W_BF16_TILED:
+        # a load 1 KB in one piece: the tile of (group, chunk, q), lane l's
+        # 16 B at 16 l (wfmt.tile_bf16)
+        r_w = rsrc(c["args"]["w_in"])
+        rg_c = fx.min(rg, GEMV_TASKS - 1)
+        out = []
+        for i in chunks:
+            tile = (rg_c * NKCH + (wave + WAVES * i)) * 4
+            out.append(
+                [
+                    fx.Vector(
+                        bo.buffer_load(
+                            r_w,
+                            (tile + q) * 256 + lane * 4,
+                            vec_width=4,
+                            dtype=T.i32,
+                            cache_modifier=CM_NT,
+                        )
+                    )
+                    for q in range(4)
+                ]
+            )
+        return out
     if c["wfmt"] != W_BF16:
         if const_expr(c["split_fab"]):
             rg_c = fx.min(rg, GEMV_TASKS - 1)
@@ -263,7 +287,7 @@ def gemv_loads(c, rg, chunks):
 # Row 16 rg + r's fp32 sum, an FP8 in_proj's per-channel scale applied as
 # its GEMM applies it. A plain function, as stages.oproj's o_scaled.
 def w_scaled(c, rg, r, v):
-    if c["wfmt"] == W_BF16:
+    if c["wfmt"] in (W_BF16, W_BF16_TILED):
         return v
     return v * ld_f32(c["args"]["w_ins"], fx.min(rg, GEMV_TASKS - 1) * ROWS + r)
 
