@@ -20,12 +20,12 @@ issue order: a poll's load retires behind every earlier one):
                         groups' rows out after the last weight)
     kda tasks           (R x 12 heads x 8 v-chunks) on CTAs 0 ..: inputs that
                         need no hand-off loaded first (metadata, conv window,
-                        state rows, f_b rows), then from PROJ alone the conv of
-                        the head's q / k and the chunk's v, f_b MFMA +
-                        lower-bound gate, l2norm, the recurrence on 16 state
-                        rows (a state a token written), partial norms (ONRM),
-                        gated RMSNorm -> core_out, and last the new conv state
-                        of the owned channels
+                        state rows, f_b rows), then from PROJ alone (one poll)
+                        the conv of the head's q / k and the chunk's v, f_b
+                        MFMA + lower-bound gate, l2norm, the recurrence on 16
+                        state rows (a state a token written), partial norms
+                        (ONRM), the owned channels' new conv state, gated
+                        RMSNorm -> core_out
 
 Rounding follows the original path where it is elementwise (the AttnRes prefix
 add, every bf16 hand-off between the original kernels); split-K reductions
@@ -113,6 +113,9 @@ NVCH = HD // VCH  # 8
 CONV_W = 4
 NQK = 2 * HD  # a head's q / k conv channels: a thread each on every one of its tasks
 NCV = NQK + VCH  # ... and the task's own v channels
+# The conv threads' first: waves 0 and 1 poll the norm's partials, and a wave's
+# poll waits behind the stores it issued (the conv threads' are the task's most).
+CV0 = 2 * 64
 # fp32 a token's conv inputs take in a KDA task's LDS (NCV used): a multiple of
 # 64, so that a channel's reads of two tokens pair up (ds_read2st64)
 CIN = 320
@@ -476,12 +479,12 @@ def kda_stage(c, req, h, ch):
     k["slot0"] = k["slots"][0]
     for j in range(1, L):
         k["slot0"] = (k["acc_idx"] == j).select(k["slots"][j], k["slot0"])
-    # conv: thread < 256 takes the head's q / k channel (part, d) = (tid / 128,
-    # tid % 128), thread 256 .. 271 this chunk's v channel. Every task of the
-    # head convolves all its q / k (the gates need them: no hand-off between
-    # the tasks); a channel's state and ring rows are stored by the task of
-    # its chunk (``own``).
-    ct = fx.min(tid, NCV - 1)
+    # conv: thread CV0 + ct takes, ct < 256, the head's q / k channel (part, d)
+    # = (ct / 128, ct % 128) and, 256 <= ct < 272, this chunk's v channel. Every
+    # task of the head convolves all its q / k (the gates need them: no
+    # hand-off between the tasks); a channel's state and ring rows are stored
+    # by the task of its chunk (``own``).
+    ct = fx.min(fx.max(tid - CV0, 0), NCV - 1)
     isv = ct >= NQK
     part = isv.select(fx.Int32(2), ct // HD)
     d = isv.select(ch * VCH + (ct - NQK), ct % HD)
@@ -489,7 +492,9 @@ def kda_stage(c, req, h, ch):
     cs = a["conv_st"] + fx.Int64(fx.max(k["slot_c"], 0)) * fx.Int64(a["cs_seq"]) * 2
     co = chan * a["cs_dim"]  # the channel's first entry (bf16 elements)
     k["cs"], k["co"], k["chan"], k["part"], k["d"] = cs, co, chan, part, d
-    k["own"] = (tid < NCV) & (d // VCH == ch)
+    k["ct"] = ct
+    k["conv"] = (tid >= CV0) & (tid < CV0 + NCV)
+    k["own"] = k["conv"] & (d // VCH == ch)
     k["cw"] = fx.Vector(
         bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
     )
@@ -549,8 +554,8 @@ def kda_front(c, k, req, h, ch):
     v into LDS; g1 = f_b f_a by MFMA (a wave 16 rows) -> lower-bound gate ->
     decay in LDS; q / k l2-normed (q scaled). Every chunk of the head computes
     the head's q / k and the whole gate; under the ring the channel's own chunk
-    stores its raw k / v and chunk 0 the gate and beta.
-    Leaves the conv inputs in ``k["xv"]``: ``kda_norm`` stores the new state."""
+    stores its raw k / v here, and chunk 0 leaves the gate in LDS for
+    ``kda_ring``. Leaves the conv inputs in ``k["xv"]`` for ``kda_conv_store``."""
     L, tid, lane, wave = c["L"], c["tid"], c["lane"], c["wave"]
     a = c["args"]
     pin = c["fa"]
@@ -573,25 +578,17 @@ def kda_front(c, k, req, h, ch):
     if tid < L:
         sb = sigmoid(fx.ptr_load(pin + (lay["beta"][1] + 2 * tid)))
         fx.ptr_store(sb, c["beta"] + tid)
-        if const_expr(c["ring"]):
-            if ring_out:
-                bo.buffer_store(
-                    sb,
-                    rsrc(
-                        a["ring_b"] + fx.Int64(k["slot_c"]) * fx.Int64(a["rb_seq"]) * 4
-                    ),
-                    h * a["ring_len"] + tid,
-                )
-    ct = fx.min(tid, NCV - 1)
-    xv = [fx.ptr_load(pin + (lay["cin"][1] + j * CIN + ct)) for j in range(L)]
+    xv = [fx.ptr_load(pin + (lay["cin"][1] + j * CIN + k["ct"])) for j in range(L)]
     k["xv"] = xv
-    if tid < NCV:
+    if k["conv"]:
         seq = k["win"] + xv
+        outs = []
         for j in range_constexpr(L):
             acc = fx.Float32(0.0)
             for q in range_constexpr(CONV_W):
                 acc = acc + k["cw"][q] * seq[j + q]
             o = bf16r(acc * sigmoid(acc))
+            outs.append(o)
             if const_expr(c["ring"]):
                 # ring rows [slot][head][token][128]: k is stored before its l2norm
                 at = (h * a["ring_len"] + j) * HD + k["d"]
@@ -613,10 +610,12 @@ def kda_front(c, k, req, h, ch):
                         ),
                         at,
                     )
-            if k["part"] < 2:
-                fx.ptr_store(o, c["qkl"] + ((2 * j + k["part"]) * HD + k["d"]))
-            if k["part"] == 2:
-                fx.ptr_store(o, c["vloc"] + ((k["d"] % VCH) * L + j))
+        if k["part"] < 2:
+            for j in range_constexpr(L):
+                fx.ptr_store(outs[j], c["qkl"] + ((2 * j + k["part"]) * HD + k["d"]))
+        if k["part"] == 2:
+            for j in range_constexpr(L):
+                fx.ptr_store(outs[j], c["vloc"] + ((k["d"] % VCH) * L + j))
     gpu.barrier()
     # g1 rows 16 wave .. x tokens: A = f_b rows (staged), B = f_a [token][K]
     t = fx.min(lane % 16, L - 1)
@@ -626,22 +625,25 @@ def kda_front(c, k, req, h, ch):
         xs = [fx.ptr_load(c["fa"] + (t * HD + kb + e)) for e in range(8)]
         xb = fx.Vector.from_elements(xs, fx.Float32).to(fx.BFloat16)
         acc = mfma_bf16(k["fb"][q].bitcast(fx.BFloat16), xb, acc)
+    kk = wave * 16 + 4 * (lane // 16)
+    gates = []
     for i in range_constexpr(4):
-        kk = wave * 16 + 4 * (lane // 16) + i
         g = bf16r(acc[i]) + k["dtb"][i]
-        gate = fx.Float32(c["lb"]) * sigmoid(k["aa"] * g)
-        if lane % 16 < L:
-            fx.ptr_store(hw_exp2(gate * fx.Float32(LOG2E)), c["decay"] + (t * HD + kk))
-            if const_expr(c["ring"]):
-                if ring_out:
-                    bo.buffer_store(
-                        gate,
-                        rsrc(
-                            a["ring_g"]
-                            + fx.Int64(k["slot_c"]) * fx.Int64(a["rg_seq"]) * 4
-                        ),
-                        (h * a["ring_len"] + t) * HD + kk,
-                    )
+        gates.append(fx.Float32(c["lb"]) * sigmoid(k["aa"] * g))
+    if lane % 16 < L:
+        fx.ptr_store(
+            fx.Vector.from_elements(
+                [hw_exp2(g * fx.Float32(LOG2E)) for g in gates], fx.Float32
+            ),
+            c["decay"] + (t * HD + kk),
+        )
+        if const_expr(c["ring"]):
+            # the ring's gate rows through LDS: ``kda_ring`` stores them
+            if ring_out:
+                fx.ptr_store(
+                    fx.Vector.from_elements(gates, fx.Float32),
+                    c["gl"] + (t * HD + kk),
+                )
     # l2norm: q / k row r (2 L rows of 128) on wave r % 8
     for rr in range_constexpr((2 * L + WAVES - 1) // WAVES):
         row = fx.min(wave + WAVES * rr, 2 * L - 1)
@@ -665,7 +667,7 @@ def kda_recur(c, k, req, h, ch):
     L, tid, lane = c["L"], c["tid"], c["lane"]
     v = tid // 32
     k0 = (tid % 32) * 4
-    # See kda_norm: negative is the "no state" marker, row 0 is a real slot.
+    # See kda_conv_store: negative is the "no state" marker, row 0 a real slot.
     live0 = k["slot0"] >= 0
     stv = [live0.select(k["st"][e], fx.Float32(0.0)) for e in range(4)]
     vl = [fx.ptr_load(c["vloc"] + (v * L + j)) for j in range(L)]
@@ -702,10 +704,55 @@ def kda_recur(c, k, req, h, ch):
 
 
 @flyc.jit
+def kda_ring(c, k, h, ch):
+    """Chunk 0's ring rows of the head's gate and beta, from LDS, on the conv
+    threads' waves (they poll nothing after ``kda_front``)."""
+    L, tid = c["L"], c["tid"]
+    a = c["args"]
+    x = tid - CV0
+    if (k["slot_c"] >= 0) & (ch == 0):
+        if (x >= 0) & (x < L * 32):
+            t = x // 32
+            kk = (x % 32) * 4
+            bo.buffer_store(
+                fx.Vector(
+                    fx.ptr_load(
+                        c["gl"] + (t * HD + kk),
+                        result_type=fx.Vector.make_type(4, fx.Float32),
+                    )
+                ),
+                rsrc(a["ring_g"] + fx.Int64(k["slot_c"]) * fx.Int64(a["rg_seq"]) * 4),
+                (h * a["ring_len"] + t) * HD + kk,
+            )
+        if (x >= 0) & (x < L):
+            bo.buffer_store(
+                fx.ptr_load(c["beta"] + x),
+                rsrc(a["ring_b"] + fx.Int64(k["slot_c"]) * fx.Int64(a["rb_seq"]) * 4),
+                h * a["ring_len"] + x,
+            )
+
+
+@flyc.jit
+def kda_conv_store(c, k):
+    """The spec conv update's new state of the owned channels. A negative slot
+    is the "no state" marker, matching SGLang's null_block_id = -1 convention;
+    row 0 is an ordinary slot. The address already clamps with max(slot, 0), so
+    the two agree."""
+    L, sl = c["L"], c["SL"]
+    a = c["args"]
+    if k["own"] & (k["slot_c"] >= 0):
+        rs = rsrc(k["cs"])
+        for j in range_constexpr(sl):
+            nv = k["old"][j] if j < sl - L else k["xv"][j - (sl - L)]
+            bo.buffer_store(
+                fx.Float32(nv).to(fx.BFloat16), rs, k["co"] + j * a["cs_tok"]
+            )
+
+
+@flyc.jit
 def kda_norm(c, k, req, h, ch):
     """Rows 16 ch ..: gated RMSNorm over the head's 128 (every chunk's partial,
-    summed in chunk order; g2 from ``kda_front``'s poll) -> core_out; then the
-    owned channels' new conv state."""
+    summed in chunk order; g2 from ``kda_front``'s poll) -> core_out."""
     L, tid = c["L"], c["tid"]
     a = c["args"]
     g2 = pin_layout(L)["g2"][1]
@@ -737,26 +784,12 @@ def kda_norm(c, k, req, h, ch):
             y.to(fx.BFloat16), rsrc(a["core_out"]), (req * L + j) * PROJ + h * HD + vr
         )
     gpu.barrier()
-    # The spec conv update's new state, last: every chunk of the head read these
-    # channels' old window (``kda_stage``), and each had it before its ONRM
-    # partial, all of which the poll above has seen. A negative slot is the "no
-    # state" marker, matching SGLang's null_block_id = -1 convention; row 0 is
-    # an ordinary slot. The address already clamps with max(slot, 0), so the
-    # two agree.
-    sl = c["SL"]
-    if k["own"] & (k["slot_c"] >= 0):
-        rs = rsrc(k["cs"])
-        for j in range_constexpr(sl):
-            nv = k["old"][j] if j < sl - L else k["xv"][j - (sl - L)]
-            bo.buffer_store(
-                fx.Float32(nv).to(fx.BFloat16), rs, k["co"] + j * a["cs_tok"]
-            )
 
 
 @flyc.jit
 def kda_tasks(c, on, tls):
     s, L, tid, bid = c["S"], c["L"], c["tid"], c["bid"]
-    for task in range(bid, (s // L) * NH * NVCH, BLOCKS):
+    for task in range(bid, c["tasks"], BLOCKS):
         req = task // (NH * NVCH)
         h = (task // NVCH) % NH
         ch = task % NVCH
@@ -770,7 +803,22 @@ def kda_tasks(c, on, tls):
         stamp(on, tls, tid, 9)
         kda_recur(c, k, req, h, ch)
         stamp(on, tls, tid, 10)
+        # The task's last stores, on the conv threads' waves, which only wait
+        # from here on: they drain under the norm's hand-off. The new conv
+        # state overwrites the window every chunk of the head read in its
+        # ``kda_stage``. With a row group on every task's CTA (group = task =
+        # CTA) that is safe here: this task's ``kda_front`` returned the head's
+        # q rows, which the head's 8 CTAs put in ``gemv_one``, each after x was
+        # in its LDS, so behind its ``kda_stage`` loads (a wave's loads return
+        # in issue order). Otherwise it waits for the norm's poll: every chunk
+        # of the head had its window before the partial that poll sees.
+        if const_expr(c["ring"]):
+            kda_ring(c, k, h, ch)
+        if const_expr(c["one"] == c["tasks"]):
+            kda_conv_store(c, k)
         kda_norm(c, k, req, h, ch)
+        if const_expr(c["one"] != c["tasks"]):
+            kda_conv_store(c, k)
         stamp(on, tls, tid, 11)
 
 
@@ -788,6 +836,7 @@ def build(key: KdaPreBuild):
     assert s * xrow * 2 + 2 * GACC * 4 <= 150 * 1024, "x rows exceed LDS"
     assert L <= 16 and key.nblocks >= 1
     pin_words = pin_layout(L)["end"][1]
+    assert CV0 + max(NCV, L * 32) <= THREADS
 
     @fx.struct
     class AttnLds:
@@ -807,6 +856,7 @@ def build(key: KdaPreBuild):
         ol: fx.Array[fx.Float32, L * VCH, 16]
         beta: fx.Array[fx.Float32, 16, 16]
         nrm: fx.Array[fx.Float32, L * NVCH, 16]
+        gl: fx.Array[fx.Float32, L * HD if key.ring else 4, 16]
 
     @fx.union
     class RoleLds:
@@ -900,6 +950,7 @@ def build(key: KdaPreBuild):
             "out_eps": key.out_eps,
             "onorm_eps": key.onorm_eps,
             "lb": key.lower_bound,
+            "tasks": (s // L) * NH * NVCH,
             "one": min((s // L) * NH * NVCH, MAX_ONE),
             "write_idx": key.write_idx,
             "ring": key.ring,
@@ -916,6 +967,7 @@ def build(key: KdaPreBuild):
             "gacc": gl.gacc.ptr,
             "fa": kl.pin.ptr,  # f_a is the head of pin
             "nrm": kl.nrm.ptr,
+            "gl": kl.gl.ptr,
             "qkl": kl.qkl.ptr,
             "decay": kl.decay.ptr,
             "vloc": kl.vloc.ptr,
