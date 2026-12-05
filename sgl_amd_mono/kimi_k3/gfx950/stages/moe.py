@@ -1104,9 +1104,17 @@ def ug_row_group(c, g, wave):
     return 2 * j + up if c["guint"] else up * (RI // ROWS) + j
 
 
-def ug_loads(c, task):
+def _live_bytes(live):
+    """A buffer range for ``live`` loads: unbounded, or zero bytes, where every
+    load returns zero without touching memory."""
+    return live.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+
+
+def ug_loads(c, task, live=None):
     """Task ``task``'s w13 operands for this wave (its row group, its K half)
-    and their scale words: issued a task ahead (``stage_ug`` takes them)."""
+    and their scale words: issued a task ahead (``stage_ug`` takes them).
+    ``live`` false (a prefetch past the CTA's last task, its ``task`` clamped):
+    zero-range loads, no memory traffic."""
     lane, wave = c["lane"], c["wave"]
     a, rt = c["args"], c["rt"]
     slot = task // UG_GROUPS
@@ -1114,11 +1122,12 @@ def ug_loads(c, task):
     e = uniform(fx.ptr_load(rt["expert"] + slot))
     half = wave // 4
     rg = ug_row_group(c, g, wave)
-    r_w = rsrc(a["w13"])
+    nbytes = None if live is None else _live_bytes(live)
+    r_w = rsrc(a["w13"], nbytes)
     base = e * (2 * RI * W13_K // 8)
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = [fp4_tile_load(r_w, base, rg, W13_K, st, lane * 4) for st in steps]
-    r_s = rsrc(a["w13s"])
+    r_s = rsrc(a["w13s"], nbytes)
     sw = [
         fx.Int32(
             bo.buffer_load(
@@ -1277,13 +1286,15 @@ def load_inter(c):
     gpu.barrier()
 
 
-def w2_scale(c, e, rgd, st, lane):
+def w2_scale(c, e, rgd, st, lane, nbytes=None):
     """The e8m0 code of w2 (row e 3584 + rgd 16 + lane % 16, K block 4 st +
     lane / 16) in ``e8m0_shuffle``'s layout (16 codes a row)."""
     row = e * LAT + rgd * ROWS + lane % 16
     idx = scale_index(row, st * 4 + lane // 16, 16)
     w = fx.Int32(
-        bo.buffer_load(rsrc(c["args"]["w2s"]), idx // 4, vec_width=1, dtype=T.i32)
+        bo.buffer_load(
+            rsrc(c["args"]["w2s"], nbytes), idx // 4, vec_width=1, dtype=T.i32
+        )
     )
     return (w >> ((idx % 4) * 8)) & 0xFF
 
@@ -1304,19 +1315,27 @@ def poll_inter(c, pick, kb):
 
 def down_loads(c, rgd, nu, b0):
     """The w2 tiles and scale codes of a wave's batch from slot b0 (slots b0,
-    b0 + 8, ...; past |U| the last slot's): flat, ``stage_down`` unpacks."""
+    b0 + 8, ...): flat, ``stage_down`` unpacks. A slot past |U| (``stage_down``
+    drops its product) takes zero-range loads, no memory traffic."""
     lane = c["lane"]
-    r_w = rsrc(c["args"]["w2"])
     rt = c["rt"]
     slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
     es = [uniform(fx.ptr_load(rt["expert"] + sl)) for sl in slots]
+    nbs = [_live_bytes((b0 + WAVES * j) < nu) for j in range(DOWN_BATCH)]
     av = [
-        fp4_tile_load(r_w, es[j] * (LAT * RI // 8), rgd, RI, st, lane * 4)
+        fp4_tile_load(
+            rsrc(c["args"]["w2"], nbs[j]),
+            es[j] * (LAT * RI // 8),
+            rgd,
+            RI,
+            st,
+            lane * 4,
+        )
         for j in range(DOWN_BATCH)
         for st in range(W2_STEPS)
     ]
     sa = [
-        w2_scale(c, es[j], rgd, st, lane)
+        w2_scale(c, es[j], rgd, st, lane, nbs[j])
         for j in range(DOWN_BATCH)
         for st in range(W2_STEPS)
     ]
@@ -1341,7 +1360,7 @@ def stage_down(c, rgd, nu, ops0):
     ops = ops0
     while b0 < nu:
         nb = b0 + WAVES * DOWN_BATCH
-        ops_n = down_loads(c, rgd, nu, fx.min(nb, nu - 1))
+        ops_n = down_loads(c, rgd, nu, nb)
         slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
         for j in range_constexpr(DOWN_BATCH):
             live = (b0 + WAVES * j) < nu

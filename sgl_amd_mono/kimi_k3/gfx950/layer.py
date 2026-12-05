@@ -585,7 +585,7 @@ def build(key: K2Build):
             # reversed placement: the round's leftover tasks go to the high CTAs,
             # whose early work ends first (the AttnRes / route CTAs start ug last)
             task = BLOCKS - 1 - bid
-            ops = k2b.ug_loads(c, fx.min(task, last))
+            ops = k2b.ug_loads(c, fx.min(task, last), task < total)
             # two tasks a turn, each prefetch under the other's compute, so a
             # prefetch stays in its operand registers (no loop-carried copy)
             while task + BLOCKS < total:
@@ -593,7 +593,7 @@ def build(key: K2Build):
                 k2b.stage_ug(c, task, ops)
                 rocdl.sched_barrier(0)
                 nxt = task + 2 * BLOCKS
-                ops = k2b.ug_loads(c, fx.min(nxt, last))
+                ops = k2b.ug_loads(c, fx.min(nxt, last), nxt < total)
                 k2b.stage_ug(c, task + BLOCKS, ops_b)
                 rocdl.sched_barrier(0)
                 task = nxt
@@ -601,7 +601,7 @@ def build(key: K2Build):
                 k2b.stage_ug(c, task, ops)
             stamp(on, tls, tid, 3)
             if bid < k2b.DOWN_TASKS:
-                dops = k2b.down_loads(c, bid, nu, fx.min(c["wave"], nu - 1))
+                dops = k2b.down_loads(c, bid, nu, c["wave"])
                 k2b.load_inter(c)
                 stamp(on, tls, tid, 15)
                 k2b.stage_down(c, bid, nu, dops)
