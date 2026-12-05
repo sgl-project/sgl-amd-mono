@@ -2,9 +2,9 @@
 """K1 ``kda_pre``: one Kimi-K3 KDA layer from the AttnRes seam to the gated core
 output, for a spec-verify step (R requests x L tokens, S = R L rows).
 
-One launch a layer, ``BLOCKS`` CTAs x ``THREADS`` threads, in three roles so that
-no CTA that polls a mailbox has weight loads in flight (a poll's load retires
-behind every earlier load):
+One launch a layer, ``BLOCKS`` CTAs x ``THREADS`` threads, in three roles. A CTA
+that polls a mailbox has no weight loads in flight (a wave's loads are served in
+issue order: a poll's load retires behind every earlier one):
 
     attn CTAs 0 .. 55   slice (128 hidden columns each): prefix (+ delta) ->
                         bf16 prefix out, per-source partial sum of squares and
@@ -12,10 +12,12 @@ behind every earlier load):
                         (WGT); mix: the softmax mix, its partial sum of squares
                         (MSQ), every slice's -> output RMSNorm -> bf16 x rows
                         (plain device-scope stores, an XRDY flag a slice)
-    gemv CTAs 56 ..     in_proj, two 16-row groups each: the first group's
-                        weights issued at kernel start, the second's once x is
-                        in LDS; both groups' rows out after the last weight
-                        -> q|k|v|g|f_a|beta (PROJ)
+    gemv                in_proj's 16-row groups -> q|k|v|g|f_a|beta (PROJ): one
+                        group on each CTA that holds a KDA task (after its
+                        seam, behind the task's own loads), two on each CTA
+                        after those (the first group's weights issued at
+                        kernel start, the second's once x is in LDS; both
+                        groups' rows out after the last weight)
     kda tasks           (R x 12 heads x 8 v-chunks) on CTAs 0 ..: inputs that
                         need no hand-off loaded first (metadata, conv window,
                         state rows, f_b rows), then from PROJ alone the conv of
@@ -56,7 +58,6 @@ from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
     WAVES,
-    first_task,
     kernel_sources,
     key_tuple,
     pair_layout,
@@ -101,7 +102,9 @@ FA_0 = G2_0 + PROJ  # 6144
 BETA_0 = FA_0 + HD  # 6272
 NPROJ = 6288  # in_proj rows a rank holds (6284 + 4 pad)
 GEMV_TASKS = NPROJ // ROWS  # 393
-GEMV_CTAS = (GEMV_TASKS + 1) // 2  # 197
+# A CTA with a KDA task takes one row group, behind the task's own loads, and
+# the others two each: at most this many take one for the grid to cover in_proj.
+MAX_ONE = 2 * BLOCKS - GEMV_TASKS
 KCH = 128  # K a chunk: 4 MFMAs of 32
 NKCH = HIDDEN // KCH  # 56
 PER_WAVE = NKCH // WAVES  # 7
@@ -120,7 +123,7 @@ W_BF16, W_FP8, W_FP8_SHUFFLED = wfmt.BF16, wfmt.FP8, wfmt.FP8_SHUFFLED
 # k.front, k.recur, k.norm
 TL_POINTS = 12
 
-assert NA + GEMV_CTAS <= BLOCKS and NA == 8 * GSL
+assert 0 < MAX_ONE and NA == 8 * GSL
 
 _STREAM = fx.Stream(None)
 # every mono source file: in every build's JIT cache key
@@ -140,7 +143,6 @@ class KdaPreBuild:
     debug: bool = False
     timeline: bool = False
     write_idx: int = -1  # a block-write layer's block: the updated prefix stored there
-    kda0: int = 0  # the first KDA task's CTA
     # the initial state read from the committed pool (``rstate0`` at the request's
     # ``init_slot``) instead of the speculative scratch's first row: no staging copy
     init_committed: bool = False
@@ -304,17 +306,17 @@ def gemv_chunk(c, i, w, acc):
 
 
 @flyc.jit
-def gemv_put(c, rg0, acc0, acc1):
-    """Rows 16 rg0 .. and the group after it: the waves' accumulators -> bf16
-    PROJ (and proj_dbg). Thread ``n 16 S + 16 t + r`` sums group n's row r of
-    token t, in wave order."""
+def gemv_put(c, rg0, accs):
+    """Rows 16 rg0 .. of ``len(accs)`` row groups: the waves' accumulators ->
+    bf16 PROJ (and proj_dbg). Thread ``n 16 S + 16 t + r`` sums group n's row r
+    of token t, in wave order."""
     s, tid, lane, wave, gacc = c["S"], c["tid"], c["lane"], c["wave"], c["gacc"]
-    fx.ptr_store(acc0, gacc + (wave * 64 + lane) * 4)
-    fx.ptr_store(acc1, gacc + (GACC + (wave * 64 + lane) * 4))
+    for n in range_constexpr(len(accs)):
+        fx.ptr_store(accs[n], gacc + (n * GACC + (wave * 64 + lane) * 4))
     gpu.barrier()
     n = tid // (ROWS * s)
     rg = rg0 + n
-    if (tid < 2 * ROWS * s) & (rg < GEMV_TASKS):
+    if (tid < len(accs) * ROWS * s) & (rg < GEMV_TASKS):
         r = tid % ROWS
         tt = (tid // ROWS) % s
         v = bf16r(w_scaled(c, rg=rg, r=r, v=row_sum(gacc + n * GACC, r, tt)))
@@ -326,6 +328,50 @@ def gemv_put(c, rg0, acc0, acc1):
                 tt * NPROJ + rg * ROWS + r,
             )
     gpu.barrier()
+
+
+@flyc.jit
+def gemv_one(c, rg):
+    """Rows 16 rg .. of in_proj, a CTA that holds a KDA task: -> PROJ."""
+    on, tls, tid = c["on"], c["tls"], c["tid"]
+    ops = gemv_loads(c, rg, range(PER_WAVE))
+    load_x(c)
+    stamp(on, tls, tid, 4)
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(PER_WAVE):
+        acc = gemv_chunk(c, i, ops[i], acc)
+    stamp(on, tls, tid, 5)
+    gemv_put(c, rg, [acc])
+    stamp(on, tls, tid, 6)
+
+
+@flyc.jit
+def gemv_two(c, rg0):
+    """Rows 16 rg0 .. and the group after it, a CTA with no KDA task: -> PROJ.
+
+    A wave's loads are served one at a time, in issue order, and a store queues
+    behind them. So x goes to LDS between the groups, the first group's MFMAs
+    run a chunk at a time between the issues of the second's weights (which
+    then arrive under them), and both groups' PROJ stores come after the last
+    weight."""
+    on, tls, tid = c["on"], c["tls"], c["tid"]
+    ops0 = gemv_loads(c, rg0, range(PER_WAVE))
+    load_x(c)
+    ops1 = []
+    acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(PER_WAVE):
+        ops1 += gemv_loads(c, rg0 + 1, [i])
+        # (the scheduler otherwise sinks the loads below the MFMAs)
+        rocdl.sched_barrier(0)
+        acc0 = gemv_chunk(c, i, ops0[i], acc0)
+        rocdl.sched_barrier(0)
+    stamp(on, tls, tid, 4)
+    acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(PER_WAVE):
+        acc1 = gemv_chunk(c, i, ops1[i], acc1)
+    stamp(on, tls, tid, 5)
+    gemv_put(c, rg0, [acc0, acc1])
+    stamp(on, tls, tid, 6)
 
 
 # ---------------------------------------------------------------- kda
@@ -613,12 +659,16 @@ def kda_norm(c, k, req, h, ch):
 @flyc.jit
 def kda_tasks(c, on, tls):
     s, L, tid, bid = c["S"], c["L"], c["tid"], c["bid"]
-    for task in range(first_task(bid, c["kda0"]), (s // L) * NH * NVCH, BLOCKS):
+    for task in range(bid, (s // L) * NH * NVCH, BLOCKS):
         req = task // (NH * NVCH)
         h = (task // NVCH) % NH
         ch = task % NVCH
         k = kda_stage(c, req, h, ch)
         stamp(on, tls, tid, 7)
+        # this CTA's row group of in_proj (group ``bid``), behind its first
+        # task's loads: the task then waits on PROJ with everything else in
+        if task < c["one"]:
+            gemv_one(c, task)
         kda_front(c, k, req, h, ch)
         stamp(on, tls, tid, 9)
         kda_recur(c, k, req, h, ch)
@@ -751,7 +801,7 @@ def build(key: KdaPreBuild):
             "out_eps": key.out_eps,
             "onorm_eps": key.onorm_eps,
             "lb": key.lower_bound,
-            "kda0": key.kda0,
+            "one": min((s // L) * NH * NVCH, MAX_ONE),
             "write_idx": key.write_idx,
             "ring": key.ring,
             "init_committed": key.init_committed,
@@ -831,32 +881,11 @@ def build(key: KdaPreBuild):
             stamp(on, tls, tid, 2)
             stage_mix(c, bid, sld)
             stamp(on, tls, tid, 3)
-        if bid >= NA:
-            gi = bid - NA
-            rg0 = 2 * gi
-            rg1 = 2 * gi + 1
-            ops0 = gemv_loads(c, rg0, range(PER_WAVE))
-            load_x(c)
-            # A wave's loads are served one at a time, in issue order, and a
-            # store queues behind them. So x goes to LDS between the groups,
-            # the first group's MFMAs run a chunk at a time between the issues
-            # of the second's weights (which then arrive under them), and both
-            # groups' PROJ stores come after the last weight.
-            ops1 = []
-            acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
-            for i in range_constexpr(PER_WAVE):
-                ops1 += gemv_loads(c, rg1, [i])
-                # (the scheduler otherwise sinks the loads below the MFMAs)
-                rocdl.sched_barrier(0)
-                acc0 = gemv_chunk(c, i, ops0[i], acc0)
-                rocdl.sched_barrier(0)
-            stamp(on, tls, tid, 4)
-            acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
-            for i in range_constexpr(PER_WAVE):
-                acc1 = gemv_chunk(c, i, ops1[i], acc1)
-            stamp(on, tls, tid, 5)
-            gemv_put(c, rg0, acc0, acc1)
-            stamp(on, tls, tid, 6)
+        # in_proj's row groups: group ``bid`` on a CTA with a KDA task (in
+        # ``kda_tasks``), two each on the CTAs after those
+        rg0 = c["one"] + 2 * (bid - c["one"])
+        if (bid >= c["one"]) & (rg0 < GEMV_TASKS):
+            gemv_two(c, rg0)
         kda_tasks(c, on, tls)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
