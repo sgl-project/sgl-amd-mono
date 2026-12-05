@@ -34,6 +34,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     LOG2E,
     QC,
 )
+from sgl_amd_mono.kimi_k3.gfx950.stamps import mark
 
 
 def ld_bf4(ptr, i):
@@ -354,6 +355,7 @@ def stage_gate(c, t):
         )
         fx.ptr_store(sum_polled(vals), red + (g * nq + q))
     gpu.barrier()
+    mark(c, 28)  # gate: PART in
     if wave == 0:
         src = fx.min(lane, ns - 1)
         sq = fx.ptr_load(red + src * 2)
@@ -453,6 +455,7 @@ def stage_mix(c, task, ld=None):
             v = c["poll"]([(c["wgt"], tid, 1)])[0][0]
             fx.ptr_store(f32_of(v), red + tid)
         gpu.barrier()
+    mark(c, 29)  # mix: WGT in
     mine = tid < s * QC
     t = fx.min(tid // QC, s - 1)
     cc = (tid % QC) * 4
@@ -474,12 +477,14 @@ def stage_mix(c, task, ld=None):
     if mine & (lane % 32 == 0):
         c["put"](c["msq"], task * s + t, sq)
     gpu.barrier()
+    mark(c, 30)  # mix: MSQ put
     if tid < 8 * s:
         g = tid // s
         tt = tid % s
         vals = c["poll"]([(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)])
         fx.ptr_store(sum_polled(vals), red + (128 + g * s + tt))
     gpu.barrier()
+    mark(c, 31)  # mix: MSQ in
     tot = fx.ptr_load(red + (128 + t))
     for g in range_constexpr(1, 8):
         tot = tot + fx.ptr_load(red + (128 + g * s + t))
@@ -497,5 +502,6 @@ def stage_mix(c, task, ld=None):
         bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
         if const_expr(c["debug"]):
             bo.buffer_store(xw, rsrc(a["x_dbg"]), at)
+    mark(c, 32)  # mix: x rows issued (the flag's drain follows)
     publish(c["put"], c["xrdy"], task, fx.Int32(1), tid == 0)
     gpu.barrier()

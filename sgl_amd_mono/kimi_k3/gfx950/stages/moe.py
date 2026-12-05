@@ -105,6 +105,7 @@ from sgl_amd_mono.common.sync import (
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import BETA, LBETA
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
+    mark,
     stamp,
     stamp_begin,
     stamp_flush,
@@ -690,7 +691,7 @@ CAND0 = E  # route 2: the candidates' u64s after the experts' sigmoids in ``lds`
 
 
 @flyc.jit
-def _route_rank(lane, keys, sigs, lds):
+def _route_rank(lane, keys, sigs, lds, c=None):
     """The top-16 with no serial pick rounds: the same picks, order and
     sigmoids as the radix select, bit for bit. T is the least of
     the 16-lane rows' 4th largest lane maxima (a bitonic sort a row, DPP
@@ -721,6 +722,8 @@ def _route_rank(lane, keys, sigs, lds):
     for r in range_constexpr(4):
         v = fx.Uint32(read_lane_i32(fx.Int32(mx), 16 * r + 3))
         th = v if th is None else fx.min(th, v)
+    if const_expr(c is not None):
+        mark(c, 35)  # route: the threshold
     # the candidates, slot by slot: a slot's lanes in lane order after the
     # earlier slots' (a ballot a slot; the running base is wave-uniform)
     base = fx.Int32(0)
@@ -738,6 +741,8 @@ def _route_rank(lane, keys, sigs, lds):
             )
         base = base + popcount(bal)
     total = base
+    if const_expr(c is not None):
+        mark(c, 41)  # route: the candidates placed
     j = fx.min(lane, fx.Int32(63))
     mine = (
         fx.Uint64(fx.Uint32(fx.ptr_load(lds + (CAND0 + 2 * j + 1)).bitcast(fx.Int32)))
@@ -759,6 +764,8 @@ def _route_rank(lane, keys, sigs, lds):
             )
             rank = rank + (o > mine).select(fx.Int32(1), fx.Int32(0))
         i = i + 8
+    if const_expr(c is not None):
+        mark(c, 42)  # route: the candidates ranked
     ex = fx.Int32(1023) - fx.Int32(fx.Uint32(mine & fx.Uint64(0x3FF)))
     if (lane < lim) & (rank < TOPK):
         fx.ptr_store(ex.bitcast(fx.Float32), lds + (CAND0 + rank))
@@ -795,6 +802,7 @@ def stage_route(c, t):
     bias = [bo_ld_f32(a["bias"], lane + 64 * i) for i in range(E // 64)]
     if const_expr(rlog_parts):
         route_parts(c, t)
+        mark(c, 33)  # route: every part in LDS
     if wave == 0:
         s = c["S"]
         per = E // 64
@@ -834,7 +842,7 @@ def stage_route(c, t):
             sigs.append((sg == sg).select(sg, fx.Float32(0.0)))
         stamp(c["tl_on"], c["tls"], c["tid"], 17)  # keys (sigmoid + bias)
         if const_expr(route_v == 2):
-            ev, sv = _route_rank(lane, keys, sigs, red)
+            ev, sv = _route_rank(lane, keys, sigs, red, c)
             stamp(c["tl_on"], c["tls"], c["tid"], 19)  # selected and ranked
             total = fx.Float32(0.0)
             for j in range_constexpr(TOPK):
@@ -944,6 +952,7 @@ def load_route2(c):
         v = c["poll"]([(c["route"], tid, 1)])[0][0]
         fx.ptr_store(v, rt["route"] + tid)
     gpu.barrier()
+    mark(c, 34)  # route table: ROUTE in
     pick = tid < s * TOPK
     t = tid // TOPK
     k = tid % TOPK
@@ -1765,6 +1774,7 @@ def stage_lnorm(c, j):
         v = c["poll"]([(c["lmsq"], lane * s + t, 1)])[0][0]
         fx.ptr_store(f32_of(v), red + (t * 32 + lane))
     gpu.barrier()
+    mark(c, 37)  # lnorm: LMSQ in
     tot = fx.ptr_load(red + t * 32)
     for q in range_constexpr(1, LN_TASKS):
         tot = tot + fx.ptr_load(red + (t * 32 + q))
@@ -1803,6 +1813,7 @@ def stage_up(c, j):
         if tid == 0:
             c["poll"]([(c["shrdy"], j, 1)])
     gpu.barrier()
+    mark(c, 38)  # up: LNRDY / SHRDY in
     # SHP's word (SHRDY is in) issued ahead of the rows' loads, so its latency
     # overlaps theirs; a thread past the rows reads a clamped copy it drops
     rp = tid % (ROWS // 2)
@@ -1818,9 +1829,11 @@ def stage_up(c, j):
     )
     lrow = LAT + gemv.LDS_PAD
     gemv.dev_rows_to_lds(tid, c["ln"], LAT, s, c["xl"], lrow)
+    mark(c, 39)  # up: LN rows in LDS
     acc = gemv.mfmas(lane, wave, c["xl"], lrow, LAT, s, ops)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
+    mark(c, 40)  # up: GEMV done
     if tid < (ROWS // 2) * s:
         v0 = bf16_round(bf_lo(w) + row_sum(red, 2 * rp, tt))
         v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tt))

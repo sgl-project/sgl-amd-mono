@@ -131,6 +131,7 @@ def run(
     fold=False,
     tl=None,
     opt=0,
+    probe=False,
 ):
     """One layer launch -> (out, the updated prefix, the build key the caller
     reads the seam output back with)."""
@@ -145,6 +146,7 @@ def run(
         fold=fold,
         opt=opt,
         timeline=tl is not None,
+        probe=probe,
     )
     # The kernel updates the prefix in place, so hand it a copy and keep the
     # input for the reference. Under ``fold`` it reads the input in place and
@@ -188,6 +190,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--replays", type=int, default=50)
     ap.add_argument("--o-proj", choices=("bf16", "fp8", "fp8-shuffled"), default="bf16")
+    ap.add_argument(
+        "--replay-opt",
+        type=int,
+        default=-1,
+        help="the K2Build.opt of the replayed pair of launches (-1: K2_OPT)",
+    )
     args = ap.parse_args()
 
     rank, dev, cpu = setup()
@@ -356,12 +364,16 @@ def main():
         )  # fmt: skip
         return o1, o2
 
+    ropt = k2.K2_OPT if args.replay_opt < 0 else args.replay_opt
     epoch[0].add_(1)
     want = [o.clone() for o in pair(k2.K2_OPT)]
     torch.cuda.synchronize()
+    if ropt != k2.K2_OPT:
+        pair(ropt)  # compile, outside the capture
+        torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        got = pair(k2.K2_OPT)
+        got = pair(ropt)
     ok = True
     for i in range(args.replays):
         epoch[0].add_(1)
@@ -370,7 +382,7 @@ def main():
             torch.cuda.synchronize()
             ok = ok and all(torch.equal(g, x) for g, x in zip(got, want))
     if rank == 0:
-        print(f"opt {k2.K2_OPT}: {args.replays} replays bit for bit: {ok}", flush=True)
+        print(f"opt {ropt}: {args.replays} replays bit for bit: {ok}", flush=True)
     if not ok:
         fails.append("opt replay")
 

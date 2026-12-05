@@ -23,16 +23,21 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
+from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import Int32, Int64
+from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import (
+    CM_DEV,
+    CM_SYS,
     ld_i32,
     load_ptr64,
     peer_bases,
+    rsrc,
     uniform,
+    wait_vmem,
 )
 from sgl_amd_mono.common.plan import (
     BLOCKS,
@@ -42,7 +47,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
+from sgl_amd_mono.common.sync import Mailbox, Space, preg, shift, sreg
 from sgl_amd_mono.kimi_k3 import MAX_ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages import moe as k2b
@@ -59,6 +64,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_slice_prefix,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
+    mark,
     stamp,
     stamp_begin,
     stamp_flush,
@@ -78,7 +84,15 @@ SD0 = k2b.DOWN_TASKS  # 224: the shared down's CTAs
 # timeline points: 0 start, 1 o_proj done / AR reduced, 2 early done / slice,
 # 3 ug, 4 down/sdown, 5 lnorm, 6 up, 7 reduce, 8 gate, 9 mix (x published),
 # 10 route, 11 route table, 12 latent quant, 13 route starts
-TL_POINTS = 25  # + 20-24 router: x / LDS / GEMV / parts / pushed; + 14 route logits in, 15 INTER loaded, 16 down done, 17-19 route keys / select / rank
+# + 20-24 router: x / LDS / GEMV / parts / pushed; + 14 route logits in,
+# 15 INTER loaded, 16 down done, 17-19 route keys / select / rank;
+# a producer's publish apart from its consumer's wake-up (``stamps.mark``):
+# 25 / 26 o_proj's core rows in LDS / first task pushed, 27 the AttnRes CTA's
+# o_proj task, 28 gate PART in, 29-32 mix WGT in / MSQ put / MSQ in / x rows
+# issued, 33 route parts in, 34 route table ROUTE in, 36 / 37 lnorm LATR in /
+# LMSQ in, 38-40 up flags in / LN rows in LDS / GEMV done; 43 .. the probe
+TL_POINTS = 56
+TL_LDS = 25  # the record's LDS words in a build without it (its layout as it was)
 
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
 assert O_TAIL <= NA
@@ -175,6 +189,7 @@ class K2Build(msgspec.Struct, frozen=True):
     fault_site: int = 0
     fault_after: int = 0
     xp: int = 0  # timing experiments (7: route without its selection)
+    probe: bool = False  # a timeline build: the hand-off probe (``probe``)
     guint: bool = False  # w13's AITER layout; see stages.moe.MoeBuild
     opt: int = 0  # the OPT_* bits
     ofmt: int = k2a.O_BF16  # o_proj's weight format; see stages.oproj.O_BF16
@@ -327,6 +342,70 @@ def stage_oproj_tail(c, bid):
     k2a.stage_o(c, t, ops)
 
 
+PROBE0 = 43  # the probe's first timeline point
+PROBE_REPS = 16
+
+
+@flyc.jit
+def probe(c, red):
+    """``K2Build.probe`` (a timeline build): what one hand-off's pieces cost, measured
+    by the launch's last CTA once its work is done (wave 0; a point after each
+    step's drain). 43 start; a device-scope load of a word (44 first, 45
+    again); a system-scope load of this rank's peer word (46, 47); a
+    device-scope store (48); a system-scope store to this rank (49) and to
+    every rank (50); PROBE_REPS polls of a word back to back: device scope
+    (51), with ``s_sleep 1`` (52), system scope with it (53), eight words of
+    system scope with it (54). The stores are tagged pairs of regions the
+    launch is done with (XRDY's first, RLOG's of this rank: unread under
+    OPT_RLOG_PARTS)."""
+    tid, on, tls = c["tid"], True, c["tls"]
+    dev, own = c["xrdy"], c["peer"]["rlog_own"]
+    at = c["rank"] * c["S"] * (k2b.E // TP_) + c["lane"]
+
+    def ld(a, i, n=1):
+        return fx.Vector(
+            bo.buffer_load(
+                rsrc(a.value),
+                fx.Int32(i) * 2,
+                vec_width=2 * n,
+                dtype=T.i32,
+                cache_modifier=CM_DEV if a.space is Space.SCRATCH else CM_SYS,
+            )
+        )[0]
+
+    stamp(on, tls, tid, PROBE0)
+    acc = fx.Int32(0)
+    if tid < 64:
+        k = 1
+        for a, i in ((dev, 0), (dev, 0), (own, at), (own, at)):
+            acc = acc ^ ld(a, i)
+            wait_vmem()
+            stamp(on, tls, tid, PROBE0 + k)
+            k += 1
+        c["put"](dev, 0, fx.Int32(1))
+        wait_vmem()
+        stamp(on, tls, tid, PROBE0 + 5)
+        c["put"](own, at, fx.Int32(1))
+        wait_vmem()
+        stamp(on, tls, tid, PROBE0 + 6)
+        for p in range_constexpr(TP_):
+            c["put"](c["peer"]["rlog"][p], at, fx.Int32(1))
+        wait_vmem()
+        stamp(on, tls, tid, PROBE0 + 7)
+        k = 8
+        for a, sleep, n in ((dev, 0, 1), (dev, 1, 1), (own, 1, 1), (own, 1, 8)):
+            for _ in range_constexpr(PROBE_REPS):
+                for q in range_constexpr(n):
+                    acc = acc ^ ld(a, (at if a is own else 0) + 64 * q)
+                wait_vmem()
+                if const_expr(sleep):
+                    rocdl.s_sleep(1)
+            stamp(on, tls, tid, PROBE0 + k)
+            k += 1
+        fx.ptr_store(acc.bitcast(fx.Float32), red + tid)
+    gpu.barrier()
+
+
 _BUILDS: dict = {}
 
 
@@ -388,7 +467,7 @@ def build(key: K2Build):
     @fx.struct
     class Smem:
         red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
-        tls: fx.Array[fx.Int64, TL_POINTS, 16]
+        tls: fx.Array[fx.Int64, TL_POINTS if key.timeline else TL_LDS, 16]
 
     keyed = key_tuple(key, SOURCES)
     name = (
@@ -529,6 +608,7 @@ def build(key: K2Build):
                 "xbuf": scratch + fx.Int64(lay["xrow"][0]),
                 "xflags": NA,
                 "tl_on": key.timeline,
+                "tl_k2": key.timeline,
                 "sc_nt": bool(key.opt & OPT_SC_NT),
                 "down_sc": bool(key.opt & OPT_DOWN_SC),
                 "down_tail": bool(key.opt & OPT_DOWN_TAIL),
@@ -630,6 +710,7 @@ def build(key: K2Build):
             if bid < NA:
                 if bid < O_TAIL:
                     stage_oproj_tail(c, bid)
+                stamp(on, tls, tid, 27)
                 # PRELOAD: the slice's loads in flight across the o_proj poll
                 if const_expr(key.opt & OPT_SLICE_SPLIT):
                     sld = slice_loads_split(c, bid)
@@ -710,6 +791,9 @@ def build(key: K2Build):
                 if (bid >= k2b.RED0) & (bid < k2b.RED0 + k2b.RED_TASKS):
                     k2b.stage_reduce(c, bid - k2b.RED0)
             stamp(on, tls, tid, 7)
+            if const_expr(key.timeline and key.probe):  # noqa: SIM102 (traced: `and` does not combine traced values)
+                if bid == BLOCKS - 1:
+                    probe(c, lds.red.ptr)
             stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
     @flyc.jit
