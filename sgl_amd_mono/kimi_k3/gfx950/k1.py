@@ -387,12 +387,7 @@ def _in_proj_operands(attn):
         )
         res = (kda.W_FP8_SHUFFLED if shuffled else kda.W_FP8, w_in, scale, None, w_fb)
     elif attn._qkvgbfa_layer is not None:
-        w_in = attn._qkvgbfa_layer.weight
-        if TILED:
-            # a copy: SGLang's own GEMMs read the row-major weight (its views)
-            res = (kda.W_BF16_TILED, wfmt.tile_bf16(w_in), None, None, w_fb)
-        else:
-            res = (kda.W_BF16, w_in, None, None, w_fb)
+        res = (kda.W_BF16, attn._qkvgbfa_layer.weight, None, None, w_fb)
     else:
         qkvg, fa, bp = attn.fused_qkvg_proj, attn.f_a_proj, attn.b_proj
         sh_q, w_q, s_q = _quark_fp8_storage(linear=qkvg, name="KDA fused_qkvg_proj")
@@ -446,12 +441,30 @@ def _in_proj_operands(attn):
     return res
 
 
+def _k1_operands(attn):
+    """``_in_proj_operands`` as K1 reads them: under ``TILED`` a bf16 in_proj
+    as a ``wfmt.BF16_TILED`` copy (cached on the module). A copy, and only
+    here: SGLang's own GEMMs and kimi_k31's wide path read the row-major
+    weight."""
+    ops = _in_proj_operands(attn)
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    if not TILED or ops[0] != kda.W_BF16:
+        return ops
+    tiled = getattr(attn, "_sgl_amd_mono_k1_tiled", None)
+    if tiled is None:
+        tiled = (kda.W_BF16_TILED, wfmt.tile_bf16(ops[1]), *ops[2:])
+        attn._sgl_amd_mono_k1_tiled = tiled
+    return tiled
+
+
 # (the in-projection's operands or None, why K1 cannot take this layer):
 # fail-loud at build rather than per step.
 def _unsupported_reasons(attn):
     operands, reasons = None, []
     try:
-        operands = _in_proj_operands(attn)
+        operands = _k1_operands(attn)
     except ValueError as e:
         reasons.append(str(e))
     conv = getattr(attn, "qkv_conv1d", None)
