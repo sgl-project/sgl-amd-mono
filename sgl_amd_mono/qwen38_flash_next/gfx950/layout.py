@@ -108,6 +108,14 @@ def dn_sg(T):
     return 4 if T <= 28 else 3
 
 
+def wave_major(cta, wave, ctas):
+    """First task of wave ``wave`` of CTA ``cta`` in a wave-level MoE stage over
+    ``ctas`` CTAs, whose waves step by ``ctas * WAVES`` tasks: wave-major, so a last
+    round of fewer tasks than waves runs on the low waves of every CTA, not on all
+    the waves of the low CTAs."""
+    return wave * ctas + cta
+
+
 # QSA (full attention) layer
 # [q | gate per head | k | v | index q (4 x 128) + index k (128)]
 QP_ROWS = 24 * 512 + 512 + 512 + 640

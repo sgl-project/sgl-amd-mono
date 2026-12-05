@@ -3,11 +3,15 @@ weight layouts, on CPU: the kernel reads SGLang's MXFP4 FusedMoE params and FP8
 projection weights in place, so it hard-codes AITER's ``shuffle_weight(w, (16, 16))``
 and ``e8m0_shuffle`` storage orders and FusedMoE's padded intermediate width. The
 packing's un-shuffles must invert AITER's shuffles exactly, and its layout constants
-must match SGLang's AITER MoE weight sizes."""
+must match SGLang's AITER MoE weight sizes. The MoE stages' wave-level task order is
+checked here too."""
+
+from collections import Counter
 
 import pytest
 import torch
 
+from sgl_amd_mono.common.plan import BLOCKS, WAVES
 from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY
 from sgl_amd_mono.qwen38_flash_next.gfx950 import packing
 from sgl_amd_mono.qwen38_flash_next.gfx950.config import HIDDEN, MOE_INTER, N_EXPERTS
@@ -118,3 +122,20 @@ def test_pack_bf16_tiles_16_rows_by_64_k():
     assert torch.equal(tile[0, 1, 3], w.view(torch.int16)[3, 8:16])
     with pytest.raises(ValueError):
         packing.pack_bf16(torch.zeros(24, 64, dtype=torch.bfloat16))
+
+
+# the CTAs a MoE task round spreads over: gate/up 256 CTAs (128 CTA pairs when K
+# splits in halves), down the CTAs of a K-group at 1, 4, 8 and 32 rows
+@pytest.mark.parametrize(
+    "ctas",
+    [BLOCKS, BLOCKS // 2]
+    + [BLOCKS // LY.max_groups(T, LY.dn_sg(T)) for T in (1, 4, 8, 32)],
+)
+def test_wave_major_spreads_a_short_round_over_every_cta(ctas):
+    # each task of a round runs once, and a round of n tasks puts at most
+    # ceil(n / ctas) of them on one CTA (CTA-major puts up to WAVES on the first)
+    cta_of = {LY.wave_major(c, w, ctas): c for c in range(ctas) for w in range(WAVES)}
+    assert sorted(cta_of) == list(range(ctas * WAVES))
+    for n in range(1, ctas * WAVES + 1):
+        per_cta = Counter(cta_of[t] for t in range(n))
+        assert max(per_cta.values()) == (n + ctas - 1) // ctas, n
