@@ -10,8 +10,10 @@ ring, its scratch rows), also from a CUDA graph, which replays an unpadded step
 bitwise and a padded one's layers 0-3 states but KV slot 0 (see the README's
 Limitations). The prelude's n-gram embedding and context are bitwise a torch
 reference's. Every MoE block's router logits match an f32 router, its output an
-a16w4 torch MoE on the launch's input and routes. The GDN and QSA layers are checked
-against SGLang's forward by check mode (``test/e2e``)."""
+a16w4 torch MoE on the launch's input and routes, and every QSA layer selects for each
+row the exact top-512 of its index logits in the order a torch model of its radix
+select emits them, also when the logits tie. The GDN and QSA
+layers are checked against SGLang's forward by check mode (``test/e2e``)."""
 
 import contextlib
 from functools import lru_cache
@@ -31,6 +33,7 @@ if (
 from aiter.utility.fp4_utils import mxfp4_to_f32  # noqa: E402
 
 from sgl_amd_mono.common import guard  # noqa: E402
+from sgl_amd_mono.common.plan import THREADS  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import packing  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import weights as W  # noqa: E402
@@ -529,16 +532,86 @@ def _check_moe(runner, key, tag: int, blocks: list) -> None:
         assert cos.min() > 0.9999, f"launch layer {li}: MoE cosine {cos.min()}"
 
 
+def _okey(bits: torch.Tensor) -> torch.Tensor:
+    """f32 bits -> keys in float order (int64), as the kernel orders the logits."""
+    b = bits.long()
+    return torch.where(b >= 0, b + 2**31, -b - 1)
+
+
+def _radix_order(keys: torch.Tensor, k: int) -> torch.Tensor:
+    """The kernel's top-k emission over items in scan order: the items above the k-th
+    largest key, then the items equal to it, each in scan order (their indices)."""
+    i = torch.arange(keys.numel(), device=keys.device)
+    if k == 0:
+        return i[:0]
+    thr = keys.topk(k).values[-1]
+    gt, eq = i[keys > thr], i[keys == thr]
+    return torch.cat([gt, eq[: k - gt.numel()]])
+
+
+def _qsa_selection(keys: torch.Tensor) -> torch.Tensor:
+    """A row's top-512 blocks of ``keys`` [nb] in the launch's slot order: each
+    8192-block segment scans block b0 + tid + 512 j as (tid, j); with several
+    segments, their lists are merged with candidate (slot, segment) scanned slot
+    first."""
+    lists, seg = [], LY.SEG_BLOCKS
+    none = torch.zeros(0, dtype=torch.long, device=keys.device)
+    for b0 in range(0, keys.numel(), seg):
+        loc = torch.arange(min(seg, keys.numel() - b0), device=keys.device)
+        tid, j = loc % THREADS, loc // THREADS
+        scan = b0 + loc[torch.argsort(tid * (seg // THREADS) + j)]
+        lists.append(scan[_radix_order(keys[scan], min(512, scan.numel()))])
+    if len(lists) < 2:
+        return lists[0] if lists else none
+    cand = torch.full((512, len(lists)), -1, dtype=torch.long, device=keys.device)
+    for s, sel in enumerate(lists):
+        cand[: sel.numel(), s] = sel
+    cand = cand.flatten()
+    cand = cand[cand >= 0]
+    return cand[_radix_order(keys[cand], 512)]
+
+
+def _check_qsa_select(runner, key, tag: int, b, rows: int, rtt) -> None:
+    """Each QSA layer's block selection: row t of a request whose step starts at
+    position p0 keeps the exact top-min(512, nb) of its nb = (p0 + t % L + 1) // 4
+    index logits, in the launch's slot order (``_qsa_selection``), each with its KV
+    slot (``rtt``: SGLang's req_to_token). Rows past ``rows`` (pads): the count only."""
+    S = key.nreq * key.ntok
+    for li, kind in enumerate(key.plan.split(",")):
+        if kind != "qsa":
+            continue
+        logit, lok = _mailbox(runner, key, li, "ilog", S * LY.MAX_BLOCKS, tag, False)
+        sel, sok = _mailbox(runner, key, li, "sel", S * LY.SEL_STRIDE, tag, False)
+        logit, lok = logit.view(S, -1), lok.view(S, -1)
+        sel, sok = sel.view(S, -1), sok.view(S, -1)
+        for t in range(S):
+            r, j = divmod(t, key.ntok)
+            p0 = b.seq_lens[r] if key.seq_p0 else b.positions[r * key.ntok]
+            nb = (int(p0) + j + 1) // 4
+            k = min(512, nb)
+            where = f"launch layer {li} row {t}"
+            assert sok[t, 1024] and int(sel[t, 1024]) == k, f"{where}: count"
+            if t >= rows:
+                continue
+            assert lok[t, :nb].all() and sok[t, : 2 * k].all(), f"{where}: stale"
+            blk, loc = sel[t, : 2 * k : 2].long(), sel[t, 1 : 2 * k : 2]
+            want = _qsa_selection(_okey(logit[t, :nb]))
+            assert torch.equal(blk, want), f"{where}: not the exact top-{k} in order"
+            req = b.req_pool_indices[r]
+            assert torch.equal(loc, rtt[req, 4 * blk]), f"{where}: KV"
+
+
 @pytest.mark.parametrize(
     "requests,pads", [(1, 0), (8, 0), (7, 1)], ids=["R=1", "R=8", "R=7+1 pad"]
 )
 def test_verify_step(target, requests, pads):
     b = step_batch(requests, seed=requests, pads=pads)
-    plans = target.runner.plans
+    plans, rtt = target.runner.plans, target.pools.req_to_token
 
     def check(key, tag):
         i = (tag - 1) % LY.LAUNCH_SLOTS
         _check_moe(target.runner, key, tag, [target.blocks[li] for li in plans[i][1]])
+        _check_qsa_select(target.runner, key, tag, b, requests * L, rtt)
         if i == 0 and not pads:
             _check_prelude(target, b)
 
@@ -554,5 +627,33 @@ def test_draft_step(draft, requests, rows):
 
     def check(key, tag):
         _check_moe(draft.runner, key, tag, draft.blocks)
+        rtt = draft.pools.req_to_token
+        _check_qsa_select(draft.runner, key, tag, b, requests * rows, rtt)
 
     _run_step(draft, b, lambda: draft.runner.launch(b, hs), check)
+
+
+def test_verify_step_with_tied_index_logits(target):
+    # one compressed key for every pooled block of request 3 (its logits tie but for
+    # the block this step compresses, over 3 index segments and their merge), three
+    # in turn for request 6 (ties at the threshold), two one bf16 ulp apart for
+    # request 2 (a narrower key range: fewer radix passes)
+    snap = dict(target.snap)
+    for i in target.pools.kv:
+        comp = snap[f"L{i}.comp"].clone()
+        for r, n in ((2, 2), (3, 1), (6, 3)):
+            lo, hi = BASES[r] // 4, (BASES[r] + CONTEXTS[r]) // 4
+            vecs = comp[lo : lo + n].clone()
+            if r == 2:
+                vecs[1] = (vecs[0].view(torch.int16) + 1).view(torch.bfloat16)
+            comp[lo:hi] = vecs[torch.arange(hi - lo, device=DEV) % n]
+        snap[f"L{i}.comp"] = comp
+    tied = SimpleNamespace(pools=target.pools, runner=target.runner, snap=snap)
+    b, rtt = step_batch(MAX_R, seed=MAX_R), target.pools.req_to_token
+
+    def check(key, tag):
+        _check_qsa_select(target.runner, key, tag, b, MAX_R * L, rtt)
+
+    run = lambda: target.runner.launch(b, b.mrope_positions)  # noqa: E731
+    _run_step(tied, b, run, check)
+    target.pools.restore(target.snap)

@@ -316,6 +316,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     ATT_M_OFF = ATT_P_OFF + 2 * 16 * ATT_VS // 2
     assert ATT_M_OFF + 128 <= TAIL_OFF
     KEYS_OFF = W0
+    assert KEYS_OFF + 3 * 256 + 64 <= TAIL_OFF  # radix_topk
     QI_OFF = W0 + 64  # scores: [4 S][QS] words of index q rows
     PREP_OFF = W0  # prep scratch
     PREP_KEYS = W0 + 1024  # index-key ring of a request's tokens: [L][128] f32
@@ -374,6 +375,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
             xi = fx.recast_iter(fx.Int32, xs)
             red = xs + RED_OFF
             v4f = fx.Vector.make_type(4, fx.Float32)
+            v4i = fx.Vector.make_type(4, fx.Int32)
 
             # this launch's tag: word 0 of the guard block is the step epoch, which
             # the host bumps after a step's last launch
@@ -3230,135 +3232,173 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                         _ = yield [fx.Int32(0)]
                     gpu.barrier()
 
+            def _wred(v, op):
+                """Signed i32 min / max over the 64 lanes."""
+                return fx.Int32(fx.coop.warp_reduce(fx.Int32(v), op, width=64))
+
             def radix_topk(item_keys, item_ok, topk, emit):
-                """Exact radix top-k of the CTA's items (orderable u32 keys, per-thread lists); emit(slot, j) for the
-                selected items of this thread (per-wave private 256-bin LDS histograms, ties: lowest scan order)."""
+                """Exact radix top-k of the CTA's items (orderable u32 keys, per-thread lists; 1 <= topk <= the valid
+                items, or none valid); emit(slot, j) for the selected items of this thread (slots: the items above the
+                threshold, then the items equal to it; ties in scan order: thread, then item). The radix runs on k - lo (lo: the smallest candidate key) with the
+                digits aligned to the top set bit of max - lo, so a range of 24 bits or less takes 3 passes or fewer.
+                Each pass has one barrier: one CTA-wide 256-bin histogram, triple-buffered (the next pass's buffer is
+                cleared before this pass's barrier), scanned by every wave, each carrying the prefix / remainder in
+                its own LDS words. LDS: 832 words from KEYS_OFF."""
                 keys = xi + KEYS_OFF
-                SCR = WAVES * 256
+                HB = 256
+                SCR = 3 * HB
                 ITEMS = len(item_keys)
-                # prefilter: if every thread holds an item and topk == THREADS, at least topk items are >= the smallest
-                # per-thread maximum m, so items < m cannot be selected (cuts the contended histogram atomics ~10x)
+                # 8 per-wave words a field at SCR + 16 .. 47, 2 a wave at SCR + 48; gt / eq counts below 2^15 each
+                assert WAVES <= 8 and THREADS >= HB and ITEMS * THREADS < 1 << 15
                 imin = fx.Int32(-(2**31))
+                imax = fx.Int32(2**31 - 1)
+                # signed order == unsigned key order
+                sks = [fx.Int32(k ^ fx.Uint32(2**31)) for k in item_keys]
                 smax = imin
+                smin = imax
                 has = fx.Int32(0)
                 for jj in range_constexpr(ITEMS):
-                    # signed order == unsigned key order
-                    sk = fx.Int32(item_keys[jj] ^ fx.Uint32(2**31))
-                    smax = item_ok[jj].select(fx.max(smax, sk), smax)
+                    smax = item_ok[jj].select(fx.max(smax, sks[jj]), smax)
+                    smin = item_ok[jj].select(fx.min(smin, sks[jj]), smin)
                     has = has | item_ok[jj].select(fx.Int32(1), fx.Int32(0))
-                mval = (has != 0).select(smax, fx.Int32(2**31 - 1))
-                for off in (32, 16, 8, 4, 2, 1):
-                    mval = _xred(mval, off, fx.min)
-                    has = _xred(has, off, fx.min)
+                mval = (has != 0).select(smax, imax)
+                mval = _wred(mval, fx.ReductionOp.MIN)
+                has = _wred(has, fx.ReductionOp.MIN)
+                gmax = _wred(smax, fx.ReductionOp.MAX)
+                gmin = _wred(smin, fx.ReductionOp.MIN)
+                if tid < HB:
+                    lds_st(keys, tid, fx.Int32(0))
                 if lane == 0:
                     lds_st(keys, SCR + 16 + wave, mval)
                     lds_st(keys, SCR + 24 + wave, has)
+                    lds_st(keys, SCR + 32 + wave, gmax)
+                    lds_st(keys, SCR + 40 + wave, gmin)
+                lds_st(keys, SCR + 48 + 2 * wave, fx.Int32(0))
+                lds_st(keys, SCR + 49 + 2 * wave, topk)
                 gpu.barrier()
                 m_all = lds_ld(keys, SCR + 16)
                 h_all = lds_ld(keys, SCR + 24)
+                x_all = lds_ld(keys, SCR + 32)
+                n_all = lds_ld(keys, SCR + 40)
                 for w in range_constexpr(1, WAVES):
                     m_all = fx.min(m_all, lds_ld(keys, SCR + 16 + w))
                     h_all = fx.min(h_all, lds_ld(keys, SCR + 24 + w))
+                    x_all = fx.max(x_all, lds_ld(keys, SCR + 32 + w))
+                    n_all = fx.min(n_all, lds_ld(keys, SCR + 40 + w))
+                # prefilter: if every thread holds an item and topk == THREADS, at least topk items are >= the smallest
+                # per-thread maximum m, so items < m cannot be selected
                 use_f = (h_all != 0) & (topk == THREADS)
                 thr = use_f.select(m_all, imin)
-                item_ok = [
-                    ok & (fx.Int32(k ^ fx.Uint32(2**31)) >= thr)
-                    for ok, k in zip(item_ok, item_keys)
-                ]
-                gpu.barrier()
-
-                def clear_hist():
-                    for q in range_constexpr(WAVES * 256 // THREADS):
-                        lds_st(keys, tid + q * THREADS, fx.Int32(0))
-
-                def select_digit(shift, prefix, remain):
-                    digit = 255 - fx.min(tid, 255)
-                    count = fx.Int32(0)
-                    for w in range_constexpr(WAVES):
-                        count = count + lds_ld(keys, w * 256 + digit)
-                    count = (tid < 256).select(count, fx.Int32(0))
-                    inclusive = fx.coop.warp_inclusive_scan(
-                        count, fx.ReductionOp.ADD, width=64
+                item_ok = [ok & (sk >= thr) for ok, sk in zip(item_ok, sks)]
+                lo = use_f.select(m_all, n_all)
+                lo_u = fx.Uint32(lo ^ fx.Int32(-(2**31)))
+                rng = (x_all >= lo).select(
+                    fx.Int32(fx.Uint32(x_all ^ fx.Int32(-(2**31))) - lo_u), fx.Int32(0)
+                )
+                rng_u = fx.Uint32(rng)
+                # bit length of the range
+                hb = fx.Int32(0)
+                for sh in (16, 8, 4, 2, 1):
+                    hb = ((rng_u >> fx.Uint32(hb + sh)) != fx.Uint32(0)).select(
+                        hb + sh, hb
                     )
-                    wave_total = fx.Int32(
-                        rocdl.readlane(T.i32, fx.Int32(inclusive), fx.Int32(63))
-                    )
-                    if (wave < 4) & (lane == 63):
-                        lds_st(keys, SCR + wave, wave_total)
-                    gpu.barrier()
-                    before_wave = fx.Int32(0)
-                    for w in range_constexpr(4):
-                        before_wave = before_wave + (wave > w).select(
-                            lds_ld(keys, SCR + w), fx.Int32(0)
+                nbits = _uniform((rng != 0).select(hb + 1, fx.Int32(0)))
+                dks = [k - lo_u for k in item_keys]
+                for p in range_constexpr(4):
+                    if nbits > 8 * p:
+                        buf = (p % 3) * HB
+                        prefix = fx.Uint32(lds_ld(keys, SCR + 48 + 2 * wave))
+                        remain = lds_ld(keys, SCR + 49 + 2 * wave)
+                        shift = fx.max(nbits - 8 * (p + 1), fx.Int32(0))
+                        if const_expr(p < 3):
+                            nb_ = ((p + 1) % 3) * HB
+                            if tid < HB:
+                                lds_st(keys, nb_ + tid, fx.Int32(0))
+                        for jj in range_constexpr(ITEMS):
+                            if const_expr(p == 0):
+                                cond = item_ok[jj]
+                            else:
+                                mask = fx.Uint32(0xFFFFFFFF) << fx.Uint32(
+                                    fx.max(nbits - 8 * p, fx.Int32(0))
+                                )
+                                cond = item_ok[jj] & ((dks[jj] & mask) == prefix)
+                            if cond:
+                                digit = fx.Int32(
+                                    (dks[jj] >> fx.Uint32(shift)) & fx.Uint32(255)
+                                )
+                                fx.atomic_add(
+                                    keys + (buf + digit),
+                                    fx.Int32(1),
+                                    syncscope="workgroup",
+                                )
+                        gpu.barrier()
+                        # every wave scans all 256 bins (lane l: digits 255 - 4 l - i, i = 0..3)
+                        cnt = [fx.Int32(0)] * 4
+                        v = fx.ptr_load(keys + (buf + 252 - 4 * lane), result_type=v4i)
+                        for i in range_constexpr(4):
+                            cnt[i] = fx.Int32(v[3 - i])
+                        lsum = cnt[0] + cnt[1] + cnt[2] + cnt[3]
+                        incl = fx.coop.warp_inclusive_scan(
+                            lsum, fx.ReductionOp.ADD, width=64
                         )
-                    above = before_wave + inclusive - count
-                    hit = (tid < 256) & (above < remain) & (above + count >= remain)
-                    if hit:
-                        lds_st(
-                            keys,
-                            SCR + 8,
-                            fx.Int32(prefix | (fx.Uint32(digit) << shift)),
-                        )
-                        lds_st(keys, SCR + 9, remain - above)
-                    gpu.barrier()
-                    return fx.Uint32(lds_ld(keys, SCR + 8)), lds_ld(keys, SCR + 9)
-
-                prefix = fx.Uint32(0)
-                remain = topk
-                prefix_mask = 0
-                for shift in (24, 16, 8, 0):
-                    clear_hist()
-                    gpu.barrier()
-                    for jj in range_constexpr(ITEMS):
-                        k = item_keys[jj]
-                        if item_ok[jj] & ((k & fx.Uint32(prefix_mask)) == prefix):
-                            digit = fx.Int32((k >> shift) & fx.Uint32(255))
-                            fx.atomic_add(
-                                keys + (wave * 256 + digit),
-                                fx.Int32(1),
-                                syncscope="workgroup",
+                        above = fx.Int32(incl) - lsum
+                        # (digit + 1) << 16 | remainder of the bin holding the remain-th largest item (0: none)
+                        res = fx.Int32(0)
+                        for i in range_constexpr(4):
+                            hit = (above < remain) & (above + cnt[i] >= remain)
+                            res = hit.select(
+                                ((fx.Int32(256 - i) - 4 * lane) << fx.Int32(16))
+                                | (remain - above),
+                                res,
                             )
-                    gpu.barrier()
-                    prefix, remain = select_digit(shift, prefix, remain)
-                    prefix_mask |= 255 << shift
-                threshold = prefix
+                            above = above + cnt[i]
+                        res = _wred(res, fx.ReductionOp.MAX)
+                        # wave-uniform; every lane writes the words it reads back
+                        if res != 0:
+                            d_ = (res >> fx.Int32(16)) - 1
+                            lds_st(
+                                keys,
+                                SCR + 48 + 2 * wave,
+                                fx.Int32(prefix | (fx.Uint32(d_) << fx.Uint32(shift))),
+                            )
+                            lds_st(keys, SCR + 49 + 2 * wave, res & fx.Int32(0xFFFF))
+                threshold = lo_u + fx.Uint32(lds_ld(keys, SCR + 48 + 2 * wave))
                 gt = [ok & (k > threshold) for ok, k in zip(item_ok, item_keys)]
                 eq = [ok & (k == threshold) for ok, k in zip(item_ok, item_keys)]
-
-                def scan_flags(flags):
-                    local = fx.Int32(0)
-                    offs = []
-                    for f in flags:
-                        offs.append(local)
-                        local = local + f.select(fx.Int32(1), fx.Int32(0))
-                    inclusive = fx.coop.warp_inclusive_scan(
-                        local, fx.ReductionOp.ADD, width=64
+                # one packed scan: gt counts in the low 16 bits, eq counts in the high
+                local = fx.Int32(0)
+                offs = []
+                for jj in range_constexpr(ITEMS):
+                    offs.append(local)
+                    local = local + gt[jj].select(
+                        fx.Int32(1), eq[jj].select(fx.Int32(65536), fx.Int32(0))
                     )
-                    wave_total = fx.Int32(
-                        rocdl.readlane(T.i32, fx.Int32(inclusive), fx.Int32(63))
-                    )
-                    if lane == 63:
-                        lds_st(keys, SCR + wave, wave_total)
-                    gpu.barrier()
-                    before = fx.Int32(0)
-                    total = fx.Int32(0)
-                    for w in range_constexpr(WAVES):
-                        wc = lds_ld(keys, SCR + w)
-                        before = before + (wave > w).select(wc, fx.Int32(0))
-                        total = total + wc
-                    base = before + inclusive - local
-                    return [base + o for o in offs], total
-
-                gt_off, n_gt = scan_flags(gt)
+                inclusive = fx.coop.warp_inclusive_scan(
+                    local, fx.ReductionOp.ADD, width=64
+                )
+                wave_total = fx.Int32(
+                    rocdl.readlane(T.i32, fx.Int32(inclusive), fx.Int32(63))
+                )
+                if lane == 63:
+                    lds_st(keys, SCR + wave, wave_total)
                 gpu.barrier()
-                eq_off, _ = scan_flags(eq)
+                before = fx.Int32(0)
+                total = fx.Int32(0)
+                for w in range_constexpr(WAVES):
+                    wc = lds_ld(keys, SCR + w)
+                    before = before + (wave > w).select(wc, fx.Int32(0))
+                    total = total + wc
+                base = before + fx.Int32(inclusive) - local
                 gpu.barrier()
+                n_gt = total & fx.Int32(0xFFFF)
                 need_eq = topk - n_gt
                 for jj in range_constexpr(ITEMS):
+                    pos = base + offs[jj]
                     if gt[jj]:
-                        emit(gt_off[jj], jj)
-                    if eq[jj] & (eq_off[jj] < need_eq):
-                        emit(n_gt + eq_off[jj], jj)
+                        emit(pos & fx.Int32(0xFFFF), jj)
+                    eo = pos >> fx.Int32(16)
+                    if eq[jj] & (eo < need_eq):
+                        emit(n_gt + eo, jj)
 
             def okey(bits):
                 return fx.Uint32((bits >= 0).select(bits ^ fx.Int32(-(2**31)), ~bits))
