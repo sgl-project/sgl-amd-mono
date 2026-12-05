@@ -1507,14 +1507,23 @@ def run_sdown_first(c, bid, w_sd):
 def run_sdown_rest(c, bid, w_sd):
     """The other 392 shared-down tasks (only the final reduce waits on them), on
     the CTAs past lnorm / up's (84 ..), after their down: off the latent-norm ->
-    up critical path."""
+    up critical path. A task's weights are issued a task ahead, the first
+    before H is polled."""
     r0 = LN0 + LN_TASKS  # 84: past the lnorm / up CTAs
     if bid >= r0:
-        load_h(c)
         lo = c["rank"] * UP_TASKS
-        for k in range(UP_TASKS + bid - r0, SD_TASKS, BLOCKS - r0):
-            j = (k + lo) % SD_TASKS
-            stage_sdown(c, j, gemv.loads(c["lane"], c["wave"], w_sd, j * ROWS, SI))
+        k = UP_TASKS + bid - r0
+        ops = gemv.loads(c["lane"], c["wave"], w_sd, (k + lo) % SD_TASKS * ROWS, SI)
+        load_h(c)
+        while k < SD_TASKS:
+            nxt = k + BLOCKS - r0
+            # past the last task: zero-range loads, no memory traffic
+            live = (nxt < SD_TASKS).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+            jn = (fx.min(nxt, SD_TASKS - 1) + lo) % SD_TASKS
+            ops_n = gemv.loads(c["lane"], c["wave"], w_sd, jn * ROWS, SI, nbytes=live)
+            stage_sdown(c, (k + lo) % SD_TASKS, ops)
+            k = nxt
+            ops = ops_n
 
 
 # ---------------------------------------------------------------- lnorm / up / reduce
