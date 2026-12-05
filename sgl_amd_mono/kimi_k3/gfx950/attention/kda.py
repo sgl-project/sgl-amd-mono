@@ -681,11 +681,23 @@ def kda_recur(c, k, req, h, ch):
     stv = [live0.select(k["st"][e], fx.Float32(0.0)) for e in range(4)]
     vl = [fx.ptr_load(c["vloc"] + (v * L + j)) for j in range(L)]
     bt = [fx.ptr_load(c["beta"] + j) for j in range(L)]
+
+    def ld4(at):
+        w = fx.Vector(
+            fx.ptr_load(at, result_type=fx.Vector.make_type(4, fx.Float32))
+        )
+        return [w[e] for e in range(4)]
+
+    # every token's q / k / decay words read before the first token's math: one
+    # LDS round trip, not two a token on the recurrence's chain (the scheduler
+    # otherwise reads them a token at a time into the same registers)
+    qs = [ld4(c["qkl"] + ((2 * j) * HD + k0)) for j in range(L)]
+    ks = [ld4(c["qkl"] + ((2 * j + 1) * HD + k0)) for j in range(L)]
+    ds = [ld4(c["decay"] + (j * HD + k0)) for j in range(L)]
+    rocdl.sched_barrier(0)
     outs = []
     for j in range_constexpr(L):
-        qv = [fx.ptr_load(c["qkl"] + ((2 * j) * HD + k0 + e)) for e in range(4)]
-        kv = [fx.ptr_load(c["qkl"] + ((2 * j + 1) * HD + k0 + e)) for e in range(4)]
-        dk = [fx.ptr_load(c["decay"] + (j * HD + k0 + e)) for e in range(4)]
+        qv, kv, dk = qs[j], ks[j], ds[j]
         stv = [stv[e] * dk[e] for e in range(4)]
         p = stv[0] * kv[0] + stv[1] * kv[1] + stv[2] * kv[2] + stv[3] * kv[3]
         p = butterfly(p, (16, 8, 4, 2, 1))
