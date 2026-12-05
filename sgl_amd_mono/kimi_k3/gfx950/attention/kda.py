@@ -13,7 +13,8 @@ behind every earlier load):
                         (MSQ), every slice's -> output RMSNorm -> bf16 x rows
                         (plain device-scope stores, an XRDY flag a slice)
     gemv CTAs 56 ..     in_proj, two 16-row groups each: the first group's
-                        weights issued at kernel start, the second's as x lands
+                        weights issued at kernel start, the second's once x is
+                        in LDS; both groups' rows out after the last weight
                         -> q|k|v|g|f_a|beta (PROJ)
     kda tasks           (R x 12 heads x 8 v-chunks) on CTAs 0 ..: inputs that
                         need no hand-off loaded first (metadata, conv window,
@@ -35,7 +36,7 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
@@ -103,6 +104,7 @@ GEMV_CTAS = (GEMV_TASKS + 1) // 2  # 197
 KCH = 128  # K a chunk: 4 MFMAs of 32
 NKCH = HIDDEN // KCH  # 56
 PER_WAVE = NKCH // WAVES  # 7
+GACC = WAVES * 64 * 4  # fp32 a row group's MFMA accumulators (a CTA's waves)
 VCH = 16  # state rows a KDA task
 NVCH = HD // VCH  # 8
 CONV_W = 4
@@ -280,32 +282,40 @@ def load_x(c):
     gpu.barrier()
 
 
-@flyc.jit
-def stage_gemv(c, rg, ops):
-    """Rows 16 rg .. of in_proj against the LDS x -> bf16 PROJ (and proj_dbg)."""
-    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
-    g = lane // ROWS
+def gemv_chunk(c, i, w, acc):
+    """``acc`` plus this wave's K chunk ``i`` (of ``PER_WAVE``) of a row group:
+    its weight operands ``w`` (a chunk of ``gemv_loads``) against the LDS x."""
+    s, lane, wave = c["S"], c["lane"], c["wave"]
     t = fx.min(lane % ROWS, s - 1)
-    row = HIDDEN + LDS_PAD
-    acc = fx.Vector.filled(4, 0.0, fx.Float32)
-    for i in range_constexpr(PER_WAVE):
-        k = (wave + WAVES * i) * KCH + g * 8
-        for q in range_constexpr(4):
-            xb = fx.Vector(
-                fx.ptr_load(
-                    c["xl"] + (t * row + k + 32 * q) // 2,
-                    result_type=fx.Vector.make_type(4, fx.Int32),
-                )
+    k = (wave + WAVES * i) * KCH + (lane // ROWS) * 8
+    for q in range_constexpr(4):
+        xb = fx.Vector(
+            fx.ptr_load(
+                c["xl"] + (t * (HIDDEN + LDS_PAD) + k + 32 * q) // 2,
+                result_type=fx.Vector.make_type(4, fx.Int32),
             )
-            acc = mfma_bf16(
-                wfmt.operand(fmt=c["wfmt"], w=ops[i][q]), xb.bitcast(fx.BFloat16), acc
-            )
-    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+        )
+        acc = mfma_bf16(
+            wfmt.operand(fmt=c["wfmt"], w=w[q]), xb.bitcast(fx.BFloat16), acc
+        )
+    return acc
+
+
+@flyc.jit
+def gemv_put(c, rg0, acc0, acc1):
+    """Rows 16 rg0 .. and the group after it: the waves' accumulators -> bf16
+    PROJ (and proj_dbg). Thread ``n 16 S + 16 t + r`` sums group n's row r of
+    token t, in wave order."""
+    s, tid, lane, wave, gacc = c["S"], c["tid"], c["lane"], c["wave"], c["gacc"]
+    fx.ptr_store(acc0, gacc + (wave * 64 + lane) * 4)
+    fx.ptr_store(acc1, gacc + (GACC + (wave * 64 + lane) * 4))
     gpu.barrier()
-    if (tid < ROWS * s) & (rg < GEMV_TASKS):
+    n = tid // (ROWS * s)
+    rg = rg0 + n
+    if (tid < 2 * ROWS * s) & (rg < GEMV_TASKS):
         r = tid % ROWS
-        tt = tid // ROWS
-        v = bf16r(w_scaled(c, rg=rg, r=r, v=row_sum(red, r, tt)))
+        tt = (tid // ROWS) % s
+        v = bf16r(w_scaled(c, rg=rg, r=r, v=row_sum(gacc + n * GACC, r, tt)))
         c["put"](c["proj"], tt * NPROJ + rg * ROWS + r, v)
         if const_expr(c["debug"]):
             bo.buffer_store(
@@ -642,7 +652,7 @@ def build(key: KdaPreBuild):
     ns = key.nblocks + 1
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
-    assert s * xrow * 2 <= 136 * 1024, "x rows exceed LDS"
+    assert s * xrow * 2 + 2 * GACC * 4 <= 150 * 1024, "x rows exceed LDS"
     assert L <= 16 and key.nblocks >= 1
 
     @fx.struct
@@ -652,6 +662,7 @@ def build(key: KdaPreBuild):
     @fx.struct
     class GemvLds:
         xl: fx.Array[fx.Int32, s * xrow // 2, 16]
+        gacc: fx.Array[fx.Float32, 2 * GACC, 16]
 
     @fx.struct
     class KdaLds:
@@ -768,6 +779,7 @@ def build(key: KdaPreBuild):
             "red": lds.red.ptr,
             "vals": al.vals.ptr,
             "xl": gl.xl.ptr,
+            "gacc": gl.gacc.ptr,
             "fa": kl.fa.ptr,
             "qkl": kl.qkl.ptr,
             "decay": kl.decay.ptr,
@@ -840,13 +852,25 @@ def build(key: KdaPreBuild):
             rg1 = 2 * gi + 1
             ops0 = gemv_loads(c, rg0, range(PER_WAVE))
             load_x(c)
+            # A wave's loads are served one at a time, in issue order, and a
+            # store queues behind them. So x goes to LDS between the groups,
+            # the first group's MFMAs run a chunk at a time between the issues
+            # of the second's weights (which then arrive under them), and both
+            # groups' PROJ stores come after the last weight.
+            ops1 = []
+            acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
+            for i in range_constexpr(PER_WAVE):
+                ops1 += gemv_loads(c, rg1, [i])
+                # (the scheduler otherwise sinks the loads below the MFMAs)
+                rocdl.sched_barrier(0)
+                acc0 = gemv_chunk(c, i, ops0[i], acc0)
+                rocdl.sched_barrier(0)
             stamp(on, tls, tid, 4)
-            # the second group's first half in flight under the first's MFMAs
-            ops1 = gemv_loads(c, rg1, range(4))
-            stage_gemv(c, rg0, ops0)
+            acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
+            for i in range_constexpr(PER_WAVE):
+                acc1 = gemv_chunk(c, i, ops1[i], acc1)
             stamp(on, tls, tid, 5)
-            ops1 = ops1 + gemv_loads(c, rg1, range(4, PER_WAVE))
-            stage_gemv(c, rg1, ops1)
+            gemv_put(c, rg0, acc0, acc1)
             stamp(on, tls, tid, 6)
         kda_tasks(c, on, tls)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
