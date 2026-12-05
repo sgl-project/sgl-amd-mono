@@ -22,6 +22,29 @@ sys.path.insert(0, os.path.dirname(__file__))
 import check_common  # noqa: E402
 
 
+def sync_graph(rank, cpu, dev, epoch):
+    """--sync 2: a graph of a one-CTA peer barrier, replayed before the first
+    event, so a launch is timed from the moment its rank left the barrier."""
+    import peer_sync
+    from sgl_amd_mono.common.peer import PeerBuffer
+
+    sp = PeerBuffer(4096, cpu, rank, check_common.TP, dev)
+    sp.bytes.zero_()
+    torch.cuda.synchronize()
+    dist.barrier(group=cpu)
+
+    def sync():
+        peer_sync.peer_sync(sp.addresses, rank, epoch, torch.cuda.current_stream())
+
+    sync()  # compile, outside any capture
+    torch.cuda.synchronize()
+    gs = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gs):
+        sync()
+    gs.keep = sp  # the graph holds the buffer's addresses
+    return gs
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=8)
@@ -39,7 +62,9 @@ def main():
         "--sync",
         type=int,
         default=0,
-        help="1: an all-reduce right before K2 in its graph, so ranks start together",
+        help="1: an all-reduce right before K2 in its graph, so ranks start together; "
+        "2: a peer barrier (peer_sync.py) in a graph of its own, replayed before the "
+        "first event: no host replay skew or all-reduce in the times (also --arms)",
     )
     ap.add_argument(
         "--opt",
@@ -155,8 +180,9 @@ def main():
     if args.sync:
         dist.all_reduce(one)  # the communicator, outside the capture
         torch.cuda.synchronize()
+    gs = sync_graph(rank, cpu, dev, epoch) if args.sync == 2 else None
     with torch.cuda.graph(g):
-        if args.sync:
+        if args.sync == 1:
             # ranks leave this together: K2's waits then measure its own chain,
             # not the replays' start skew (events then include the all-reduce)
             dist.all_reduce(one)
@@ -170,6 +196,8 @@ def main():
             torch.cuda.Event(enable_timing=True),
             torch.cuda.Event(enable_timing=True),
         )
+        if gs is not None:
+            gs.replay()
         a.record()
         g.replay()
         b.record()
@@ -238,7 +266,8 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
         torch.cuda.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            dist.all_reduce(one)  # ranks leave this together
+            if args.sync != 2:
+                dist.all_reduce(one)  # ranks leave this together
             launch()
         # wa: the graph holds its bias's address, not the tensor
         arms.append(dict(spec=spec, g=g, tl=tl, key=key, wa=wa, meds=[], nu=0))
@@ -249,6 +278,7 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
         if args.flush:
             junk.add_(1)
         epoch[0].add_(1)
+    gs = sync_graph(rank, cpu, dev, epoch) if args.sync == 2 else None
     order = list(range(len(arms)))
     for rnd in range(args.rounds):
         for i in order + order[::-1]:
@@ -261,6 +291,8 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
                     torch.cuda.Event(enable_timing=True),
                     torch.cuda.Event(enable_timing=True),
                 )
+                if gs is not None:
+                    gs.replay()
                 a.record()
                 arm["g"].replay()
                 b.record()
