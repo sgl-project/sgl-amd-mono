@@ -51,6 +51,7 @@ from sgl_amd_mono.common.mx import (
 )
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_NT,
     _xpartner,
     ballot,
     bf2_f32,
@@ -1111,6 +1112,12 @@ def _live_bytes(live):
     return live.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
 
 
+def _scale_cm(c):
+    """The routed experts' weight-scale loads' cache modifier: non-temporal
+    under ``sc_nt``, as their tiles' always are."""
+    return CM_NT if c.get("sc_nt", False) else 0
+
+
 def ug_loads(c, task, live=None):
     """Task ``task``'s w13 operands for this wave (its row group, its K half)
     and their scale words: issued a task ahead (``stage_ug`` takes them).
@@ -1132,7 +1139,8 @@ def ug_loads(c, task, live=None):
     sw = [
         fx.Int32(
             bo.buffer_load(
-                r_s, w13_scale_word(e, rg, st, lane), vec_width=1, dtype=T.i32
+                r_s, w13_scale_word(e, rg, st, lane), vec_width=1, dtype=T.i32,
+                cache_modifier=_scale_cm(c),
             )
         )
         for st in steps[::2]
@@ -1294,7 +1302,8 @@ def w2_scale(c, e, rgd, st, lane, nbytes=None):
     idx = scale_index(row, st * 4 + lane // 16, 16)
     w = fx.Int32(
         bo.buffer_load(
-            rsrc(c["args"]["w2s"], nbytes), idx // 4, vec_width=1, dtype=T.i32
+            rsrc(c["args"]["w2s"], nbytes), idx // 4, vec_width=1, dtype=T.i32,
+            cache_modifier=_scale_cm(c),
         )
     )
     return (w >> ((idx % 4) * 8)) & 0xFF
