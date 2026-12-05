@@ -30,6 +30,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
+    bf2_f32,
     bf16_pair,
     bf16_round,
     ld_i32,
@@ -50,6 +51,7 @@ from sgl_amd_mono.common.plan import (
 )
 from sgl_amd_mono.common.sync import (
     Mailbox,
+    poll_sent,
     preg,
     put_sent,
     rearm_sent,
@@ -326,6 +328,36 @@ def stage_reduce(c, task):
         fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
         fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
     gpu.barrier()
+
+
+@flyc.jit
+def stage_reduce_half(c, task):
+    """``stage_reduce`` (sentinel form) on the first half of the CTA, two
+    (token, column pair) items a thread, the same sums in rank order -> delta
+    in LDS; the other half's threads skip it (the caller's barrier follows)."""
+    s, tid = c["S"], c["tid"]
+    half = THREADS // 2
+    n = s * (COLS // 2)
+    if tid < half:
+        items = [tid + half * r for r in range((n + half - 1) // half)]
+        tcs = [sent_item(fx.min(k, n - 1), s) for k in items]
+        idx = []
+        for t, cp in tcs:
+            col = task * COLS + 2 * cp
+            idx += [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)]
+        lives = []
+        for k in items:
+            lives += [k < n] * TP
+        ws = poll_sent(c["ars_own"], idx, lives, rearm=False)
+        for r in range_constexpr(len(items)):
+            t, cp = tcs[r]
+            lo, hi = bf2_f32(ws[r * TP])
+            for src in range_constexpr(1, TP):
+                l2, h2 = bf2_f32(ws[r * TP + src])
+                lo, hi = lo + l2, hi + h2
+            if items[r] < n:
+                fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
+                fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
 
 
 @flyc.jit

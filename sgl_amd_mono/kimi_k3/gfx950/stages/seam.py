@@ -12,7 +12,7 @@ A stage reads its state from the ``c`` dict its launch built.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import (
@@ -191,6 +191,146 @@ def stage_slice(c, task, ld=None):
             at = ((task * s + t) * ns + src) * 2
             c["put"](c["part"], at, sq)
             c["put"](c["part"], at + 1, dt)
+    gpu.barrier()
+
+
+def _split_blk_item(c, task, r):
+    """``slice_split``: block item r of a second-half thread: (live, row in
+    vals, token, source, column)."""
+    s, ns, nb, tid = c["S"], c["NS"], c["NB"], c["tid"]
+    half = THREADS // 2
+    n = s * nb * QC
+    b0 = (tid - half) + half * r
+    b = fx.min(fx.max(b0, 0), n - 1)
+    rb = b // QC
+    t = rb // nb
+    src = rb % nb
+    return (b0 >= 0) & (b0 < n), t * ns + src, t, src, task * COLS + (b % QC) * 4
+
+
+def slice_loads_split(c, task):
+    """``slice_loads`` for ``slice_split``: the second half's block words (its
+    block items, ``_split_blk_item``), the first half's incoming prefix words
+    (its (token, quad) item); the norm / qk / mix-norm words as ``slice_loads``
+    (a thread's column quad is tid % QC either way)."""
+    s, nb = c["S"], c["NB"]
+    a = c["args"]
+    pre_in = a["prefix_in"] if "prefix_in" in a else a["prefix"]
+    half = THREADS // 2
+    tid = c["tid"]
+    # a half's loads only on its own waves (zero-range on the other half's): no
+    # load queued ahead of the first half's all-reduce poll
+    second = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(tid))) >= half
+    full, none = fx.Int64(0xFFFFFFFF), fx.Int64(0)
+    blk = []
+    for r in range((s * nb * QC + half - 1) // half):
+        _, _, t, src, col = _split_blk_item(c, task, r)
+        i = t * a["blk_sm"] + src * a["blk_sr"] + col
+        blk.append(
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(a["blocks"], second.select(full, none)),
+                    i // 2,
+                    vec_width=2,
+                    dtype=T.i32,
+                )
+            )
+        )
+    t = fx.min(tid // QC, s - 1)
+    col = task * COLS + (tid % QC) * 4
+    pre = fx.Vector(
+        bo.buffer_load(
+            rsrc(pre_in, second.select(none, full)),
+            (t * HIDDEN + col) // 2,
+            vec_width=2,
+            dtype=T.i32,
+        )
+    )
+    return {
+        "blk": blk,
+        "pre": [pre],
+        "w": _raw4(a["ares_nw"], col),
+        "q": _raw4(a["ares_qk"], col),
+        "nw": _raw4(a["in_nw"], col),
+    }
+
+
+@flyc.jit
+def stage_slice_blocks(c, task, ld):
+    """``slice_split``, the second half's threads, while the first half polls
+    the all-reduce: the block sources' rows into ``vals`` and their PART pairs
+    (``stage_slice``'s values for them)."""
+    s, ns, nb, lane, tid = c["S"], c["NS"], c["NB"], c["lane"], c["tid"]
+    half = THREADS // 2
+    w, q = _f4(ld["w"]), _f4(ld["q"])
+    if tid >= half:
+        for r in range_constexpr(len(ld["blk"])):
+            live, row, t, src, col = _split_blk_item(c, task, r)
+            e4 = (tid % QC) * 4
+            blk = _f4(ld["blk"][r])
+            v = [live.select(blk[j], fx.Float32(0.0)) for j in range(4)]
+            if live:
+                for j in range_constexpr(4):
+                    fx.ptr_store(v[j], c["vals"] + (row * COLS + e4 + j))
+            sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+            dt = (
+                v[0] * (w[0] * q[0])
+                + v[1] * (w[1] * q[1])
+                + v[2] * (w[2] * q[2])
+                + v[3] * (w[3] * q[3])
+            )
+            sq = butterfly(sq, (16, 8, 4, 2, 1))
+            dt = butterfly(dt, (16, 8, 4, 2, 1))
+            if live & (lane % 32 == 0):
+                at = ((task * s + t) * ns + src) * 2
+                c["put"](c["part"], at, sq)
+                c["put"](c["part"], at + 1, dt)
+
+
+@flyc.jit
+def stage_slice_prefix(c, task, ld):
+    """``slice_split``, once the delta is in LDS: the prefix rows on the first
+    half's threads, a (token, quad) each (``stage_slice``'s values)."""
+    s, ns, nb, lane, tid = c["S"], c["NS"], c["NB"], c["lane"], c["tid"]
+    a = c["args"]
+    reset = c.get("reset", False)
+    pre_cm = CM_DEV if c.get("fold", False) else 0
+    live = tid < s * QC
+    t = fx.min(tid // QC, s - 1)
+    qd = tid % QC
+    col = task * COLS + qd * 4
+    row = t * ns + nb
+    dl = [fx.ptr_load(c["delta_lds"] + (t * COLS + qd * 4 + j)) for j in range(4)]
+    if const_expr(reset):
+        pre = dl
+    else:
+        pin = _f4(ld["pre"][0])
+        pre = [bf16r(pin[j] + dl[j]) for j in range(4)]
+    if live:
+        bo.buffer_store(
+            bf4_words(pre),
+            rsrc(a["prefix"]),
+            (t * HIDDEN + col) // 2,
+            cache_modifier=pre_cm,
+        )
+    v = [live.select(pre[j], fx.Float32(0.0)) for j in range(4)]
+    w, q = _f4(ld["w"]), _f4(ld["q"])
+    if live:
+        for j in range_constexpr(4):
+            fx.ptr_store(v[j], c["vals"] + (row * COLS + qd * 4 + j))
+    sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+    dt = (
+        v[0] * (w[0] * q[0])
+        + v[1] * (w[1] * q[1])
+        + v[2] * (w[2] * q[2])
+        + v[3] * (w[3] * q[3])
+    )
+    sq = butterfly(sq, (16, 8, 4, 2, 1))
+    dt = butterfly(dt, (16, 8, 4, 2, 1))
+    if live & (lane % 32 == 0):
+        at = ((task * s + t) * ns + nb) * 2
+        c["put"](c["part"], at, sq)
+        c["put"](c["part"], at + 1, dt)
     gpu.barrier()
 
 

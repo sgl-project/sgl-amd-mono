@@ -24,7 +24,7 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
@@ -54,6 +54,9 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_gate,
     stage_mix,
     stage_slice,
+    slice_loads_split,
+    stage_slice_blocks,
+    stage_slice_prefix,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
     stamp,
@@ -132,6 +135,11 @@ OPT_EXPERTS = OPT_SC_NT | OPT_DOWN_SC | OPT_UG_SCV | OPT_DOWN_TAIL
 # zero-range loads: no memory request for a product stage_o zeroes anyway.
 # Off by default: an A/B switch.
 OPT_O_DEAD = 8192
+# the seam's first half polls the o_proj all-reduce (two items a thread) while
+# the second half computes the block sources' slice rows (they do not wait on
+# it); the prefix rows after. Needs OPT_SENT; replaces OPT_PRELOAD's loads.
+# The same bits. Off: an A/B switch.
+OPT_SLICE_SPLIT = 1 << 24
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -326,6 +334,9 @@ def build(key: K2Build):
         return _BUILDS[key]
     s, ns = key.tokens, key.nblocks + 1
     assert 1 <= s <= 8
+    assert not key.opt & OPT_SLICE_SPLIT or key.opt & OPT_SENT, (
+        "OPT_SLICE_SPLIT reduces the sentinel form"
+    )
     lay = scratch_layout(key)
     play = peer_layout(s)
     half = peer_bytes(s) // 2
@@ -619,10 +630,18 @@ def build(key: K2Build):
                 if bid < O_TAIL:
                     stage_oproj_tail(c, bid)
                 # PRELOAD: the slice's loads in flight across the o_proj poll
-                sld = slice_loads(c, bid) if key.opt & OPT_PRELOAD else None
-                k2a.stage_reduce(c, bid)
-                stamp(on, tls, tid, 1)
-                stage_slice(c, bid, sld)
+                if const_expr(key.opt & OPT_SLICE_SPLIT):
+                    sld = slice_loads_split(c, bid)
+                    k2a.stage_reduce_half(c, bid)
+                    stage_slice_blocks(c, bid, sld)
+                    gpu.barrier()
+                    stamp(on, tls, tid, 1)
+                    stage_slice_prefix(c, bid, sld)
+                else:
+                    sld = slice_loads(c, bid) if key.opt & OPT_PRELOAD else None
+                    k2a.stage_reduce(c, bid)
+                    stamp(on, tls, tid, 1)
+                    stage_slice(c, bid, sld)
                 stamp(on, tls, tid, 2)
                 if bid < s:
                     stage_gate(c, bid)
