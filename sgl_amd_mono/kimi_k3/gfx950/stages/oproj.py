@@ -157,7 +157,7 @@ def o_loads(c, rg):
                         base + 16 * q,
                         vec_width=4,
                         dtype=T.i32,
-                        cache_modifier=CM_NT,
+                        cache_modifier=0,
                     )
                 )
                 for q in range(4)
