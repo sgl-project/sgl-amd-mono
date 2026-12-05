@@ -1211,9 +1211,9 @@ def stage_ug(c, task, ops):
     v = situ_aiter(gv, uv)
     amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
     code = e8m0_roundup(amax)
-    gpu.barrier()
+    # no barrier around av: a packing lane reads its own wave's 8 lanes' values
+    # (a token's 32 columns are one half-wave), stored by the instruction above
     fx.ptr_store(v, c["av"] + tid)
-    gpu.barrier()
     k = fx.ptr_load(rt["kof"] + (slot * 8 + tt))
     if live & (col < 4) & (k >= 0):
         scale = (code << 23).bitcast(fx.Float32)
