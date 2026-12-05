@@ -785,6 +785,16 @@ def build(key: K2Build):
 TP_ = k2b.TP
 
 
+def route_experts(scratch: torch.Tensor, key: K2Build) -> torch.Tensor:
+    """The experts the last launch of ``key`` routed its rows to, [rows, TOPK]
+    int32, read back from the scratch's ROUTE pairs. A debug read (it syncs):
+    the distinct ones are the experts whose weights that launch read."""
+    off, _ = scratch_layout(key)["route"]
+    n = key.tokens * 2 * k2b.TOPK * 8
+    pairs = scratch[off : off + n].view(torch.int32).view(key.tokens, -1, 2)
+    return pairs[:, : k2b.TOPK, 0]
+
+
 def ptr(t):
     return 0 if t is None else t.data_ptr()
 

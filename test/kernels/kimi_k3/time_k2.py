@@ -47,6 +47,14 @@ def main():
         help="K2Build.opt (the OPT_* bits; -1: K2_OPT, as served)",
     )
     ap.add_argument(
+        "--experts",
+        type=int,
+        default=0,
+        help="N >= 16: the router's bias lifts N experts, so every row picks its "
+        "16 among them and the rows share experts (0: free routing, ~120 distinct "
+        "at 8 rows); the distinct count the launch routed is printed",
+    )
+    ap.add_argument(
         "--timeline",
         default="",
         help="dir: a timeline build, its last dumps saved as r<rank>_<i>.pt",
@@ -70,6 +78,11 @@ def main():
     scratch = torch.zeros(k2.scratch_alloc_bytes(), dtype=torch.uint8, device=dev)
     w = check_common.moe_weights(rank, dev, guint=False)
     w.update(check_k2.layer_weights(rank, dev))
+    if args.experts:
+        assert 16 <= args.experts <= w["bias"].numel()
+        lift = torch.arange(args.experts, device=dev) * w["bias"].numel()
+        w["bias"] = w["bias"].clone()
+        w["bias"][lift // args.experts] += 10.0
     junk = torch.empty(max(args.flush, 1) << 20, dtype=torch.uint8, device=dev)
 
     from sgl_amd_mono.common.plan import BLOCKS
@@ -80,8 +93,10 @@ def main():
         else None
     )
 
+    keys = []
+
     def launch():
-        check_k2.run(
+        _, _, key = check_k2.run(
             k2,
             w,
             scratch,
@@ -95,6 +110,7 @@ def main():
             tl=tl,
             opt=k2.K2_OPT if args.opt < 0 else args.opt,
         )
+        keys.append(key)
 
     # Graph replays, as serving runs it: an eager @flyc.jit launch rebuilds its
     # cache key on the host (~150 us at K2's argument count), which events
@@ -137,15 +153,16 @@ def main():
             os.makedirs(args.timeline, exist_ok=True)
             torch.save(tl.cpu(), f"{args.timeline}/r{rank}_{it}.pt")
             tl.zero_()
+    nu = k2.route_experts(scratch, keys[0]).unique().numel()
     med = statistics.median(times)
     out = [None] * check_common.TP
     dist.all_gather_object(out, med, group=cpu)
     if rank == 0:
         print(
-            f"K2 rows={args.rows} fold={args.fold} opt={args.opt} flush={args.flush}MB: "
-            "per-rank median us "
+            f"K2 rows={args.rows} fold={args.fold} opt={args.opt} flush={args.flush}MB "
+            f"experts={nu}: per-rank median us "
             + " ".join(f"{t:.1f}" for t in out)
-            + f" | max {max(out):.1f}",
+            + f" | max {max(out):.1f} mean {statistics.mean(out):.1f}",
             flush=True,
         )
     dist.destroy_process_group()
