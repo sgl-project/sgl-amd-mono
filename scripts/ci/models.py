@@ -412,7 +412,7 @@ MODELS = {
             "torchrun --nproc-per-node 8 test/kernels/kimi_k31/layer_bench.py --rows 16,128"
         ],
         "evals": TEXT_EVALS,
-        # the recipe runs one request a step (DFLASH verify steps of one request)
+        # the recipe runs up to 4 requests a step; speed is compared at one
         "concurrency": [1],
         "gate_concurrency": [1],
     },

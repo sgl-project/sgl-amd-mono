@@ -1,10 +1,11 @@
 """Kimi-K3.1 with --enable-amd-monokernel on MI35x, TP8, with DFLASH.
 
-The server runs one request a step, so every verify step is one request's and
-takes Kimi-K3's launches. The startup line is checked first, because without it
-every other test could pass on the normal path alone. Then the tokens of covered
-steps are scored again by the normal prefill path (KL consistency), and a short
-GSM8K run looks for gross failures.
+The server runs up to 4 requests a step. A verify step of 1 request takes
+Kimi-K3's launches; a verify step of 2 to 4 requests takes the wide launch. The
+startup lines are checked first, because without them every other test could
+pass on the normal path alone. Then the tokens of covered steps are scored again
+by the normal prefill path (KL consistency), and a short GSM8K run looks for
+gross failures.
 
 The kernel checks (``test/kernels``) cover the launches' own outputs; this file
 covers what only a server shows: that the routing is live and that the tokens
@@ -37,11 +38,16 @@ LAUNCH_TIMEOUT = 3600
 GSM8K_BOUND = 0.93
 # Decode against prefill on short prompts, mean KL (Kimi-K3's bound).
 KL_BOUND = 0.03
-# The startup line that says the routing is live: one request a step.
+# The startup line that says the routing is live: one to four requests a step.
 RUNS = re.compile(
     r"monokernel kimi_k31_hip on gfx950 runs target_verify steps of batch size "
-    r"\[1\] x \d+ tokens"
+    r"\[1, 2, 3, 4\] x \d+ tokens"
 )
+# The wide launch says so at its first step, which is a graph capture at startup.
+WIDE = "[k31 wide] first wide step"
+# Requests the GSM8K client sends at a time: the server's limit, so verify steps
+# of every captured size occur.
+PARALLEL = 4
 
 
 def _gfx950_gpus() -> int:
@@ -80,6 +86,7 @@ class TestMonokernelKimiK31(CustomTestCase):
         # on the normal path alone.
         log = "".join(Path(f.name).read_text() for f in self.logs)
         self.assertRegex(log, RUNS)
+        self.assertIn(WIDE, log)
 
     def test_covered_steps_match_prefill(self):
         # The layer launch folds the residual add in, so a wrong seam is a
@@ -94,8 +101,8 @@ class TestMonokernelKimiK31(CustomTestCase):
         )
 
     def test_gsm8k(self):
-        # The client sends two at a time to keep the queue full; the server
-        # serialises them, so every verify step is covered.
+        # The client sends as many at a time as the server runs, so verify steps
+        # of one to four requests occur: the narrow launches and the wide launch.
         metrics = run_eval_few_shot_gsm8k(
             type(
                 "Args",
@@ -105,7 +112,7 @@ class TestMonokernelKimiK31(CustomTestCase):
                     "data_path": None,
                     "num_questions": 200,
                     "max_new_tokens": 512,
-                    "parallel": 2,
+                    "parallel": PARALLEL,
                     "host": "127.0.0.1",
                     "port": int(DEFAULT_URL_FOR_TEST.split(":")[-1]),
                 },

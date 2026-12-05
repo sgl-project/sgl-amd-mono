@@ -1,10 +1,9 @@
 """The Kimi-K3.1 server the serving tests launch: MI35x, TP8, with DFLASH.
 
 The checkpoint is moonshotai/Kimi-K3.1-Pro (MXFP4 experts) and the draft is
-RadixArk's DFlash2 MLA draft. The recipe runs one request a step, so every
-verify step is one request's and takes Kimi-K3's launches (the narrow path).
-Two or more requests a step take the wide KDA launch, which needs Kimi-K3.1 HIP
-modules SGLang main does not have yet.
+RadixArk's DFlash2 MLA draft. The recipe runs up to 4 requests a step. A verify
+step of 1 request takes Kimi-K3's launches (the narrow path); a verify step of
+2 to 4 requests takes the wide KDA launch.
 """
 
 import os
@@ -27,10 +26,10 @@ ARGS = [
     "8",
     "--kv-cache-dtype",
     "fp8_e4m3",
-    # One request a step: every verify step is one request's, which Kimi-K3's
-    # launches cover (see the module docstring for wider steps).
+    # Up to 4 requests a step: the narrow launches and the wide launch's first
+    # two buckets (see the module docstring).
     "--max-running-requests",
-    "1",
+    "4",
     "--speculative-algorithm",
     "DFLASH",
     "--speculative-draft-model-path",

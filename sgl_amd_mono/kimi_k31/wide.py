@@ -51,6 +51,7 @@ SGLANG_READS = {
         # read off KimiK3MoE._hip (_tail_front, _column_exit, backbone's leave)
         "_defer_routed_cast_eligible",
         "_fused_latent_tail_eligible",
+        "next_attn_read",
         "_column_tail_and_next_read",
         "_column_split_tail",
         # KimiK3MoE._hip's A8W4 routed path (KimiK3MoE._forward_routed_a8w4
@@ -892,7 +893,7 @@ class Wide:
         from sglang.srt.distributed import tensor_model_parallel_all_reduce
         from sglang.srt.layers.attn_residual_hip import gather_covers
 
-        read = moe.next_attn_read
+        read = moe._hip.next_attn_read
         if (
             read is None
             # _column_tail_and_next_read's own cap: past it, it would decline after the all-reduce
