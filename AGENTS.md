@@ -24,21 +24,6 @@ monokernels; a **width** is the row count a launch is built for.
 
 Each of these has cost a contributor or an agent time here.
 
-**Shared code and shared architectures**
-
-- A change to `kimi_k3/` is a change to Kimi-K3.1: `kimi_k31` imports Kimi-K3's
-  kernels and builds its spec on Kimi-K3's. Test both.
-- Two models can share one HF architecture. DeepSeek-V4-Pro and V4.1 are told
-  apart by model type in `SPECS`; MiniMax-M3.1-Flash is registered under the
-  MiniMax-M3 architectures and refuses any other checkpoint. A new model on a
-  shared architecture must refuse the checkpoints it does not serve.
-- A forward-drift digest (`test_<model>_forward_drift.py`) fails on any change
-  to the SGLang function, a comment included. Read the SGLang diff before you
-  update the digest: a changed branch gives wrong tokens only on routed steps.
-- A launcher's cache key covers its module's sources, taken at import
-  (`SOURCES = kernel_sources(__name__)`). Moving or renaming a kernel module
-  recompiles every kernel in it.
-
 **The PR test**
 
 - `AMD PR test: failure (Not run ...)` is the placeholder every push gets until
