@@ -319,6 +319,7 @@ def main():
         k2.K2_OPT, k2.K2_OPT & ~k2.OPT_OPROJ_ORDER, k2.K2_OPT & ~k2.OPT_LMSQ_W1,
         k2.K2_OPT & ~k2.OPT_FAST,
         k2.K2_OPT & ~k2.OPT_EXPERTS,
+        k2.OPT_O_DEAD, k2.K2_OPT | k2.OPT_O_DEAD,
     ]  # fmt: skip
     layer_no = 0
     for tag, reset in (("accumulate", False), ("reset", True)):

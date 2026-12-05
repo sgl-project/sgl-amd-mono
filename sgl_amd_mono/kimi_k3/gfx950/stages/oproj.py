@@ -136,16 +136,26 @@ def o_loads(c, rg):
     32 of its row's elements a chunk, 8 at k = 8 g + 32 q, q < 4 (``stage_o``
     reads the same k from LDS). bf16: 4 x 16 B of the row; FP8: 4 x 8 B."""
     lane, wave = c["lane"], c["wave"]
+    # a wave's second chunk is past K on waves 4 .. 7 (``stage_o`` zeroes its
+    # product): with ``o_dead`` zero-range loads there, no memory request
+    dead = c.get("o_dead", False)
+    nbs = [None, None]
+    if const_expr(dead):
+        live1 = uniform(wave) + WAVES < OKCH
+        nbs[1] = live1.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
     if c["ofmt"] != O_BF16:
-        chunks = (fx.min(wave + WAVES * i, OKCH - 1) for i in range(2))
-        return wfmt.fp8_loads(
-            w=c["args"]["w_o"], fmt=c["ofmt"], lane=lane, rg=rg, chunks=chunks, k=OK
-        )
-    r_w = rsrc(c["args"]["w_o"])
+        return [
+            wfmt.fp8_loads(
+                w=c["args"]["w_o"], fmt=c["ofmt"], lane=lane, rg=rg, k=OK,
+                chunks=[fx.min(wave + WAVES * i, OKCH - 1)], nbytes=nbs[i],
+            )[0]
+            for i in range(2)
+        ]  # fmt: skip
     row = rg * ROWS + lane % ROWS
     g = lane // ROWS
     out = []
     for i in range(2):
+        r_w = rsrc(c["args"]["w_o"], nbs[i])
         ch = fx.min(wave + WAVES * i, OKCH - 1)
         base = (row * OK + ch * 128 + g * 8) // 2
         out.append(

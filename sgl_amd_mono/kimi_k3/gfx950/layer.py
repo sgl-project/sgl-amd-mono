@@ -128,6 +128,10 @@ OPT_UG_SCV = 1048576
 # ahead of the fold. The same bits.
 OPT_DOWN_TAIL = 128
 OPT_EXPERTS = OPT_SC_NT | OPT_DOWN_SC | OPT_UG_SCV | OPT_DOWN_TAIL
+# o_proj's dead K chunk (a wave's second on waves 4 .. 7, past K = 1536) takes
+# zero-range loads: no memory request for a product stage_o zeroes anyway.
+# Off by default: an A/B switch.
+OPT_O_DEAD = 8192
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -552,6 +556,7 @@ def build(key: K2Build):
             c["batch"] = bool(key.opt & OPT_BATCH)
             c["oproj_order"] = bool(key.opt & OPT_OPROJ_ORDER)
             c["lmsq_w1"] = bool(key.opt & OPT_LMSQ_W1)
+            c["o_dead"] = bool(key.opt & OPT_O_DEAD)
             if const_expr(key.opt & OPT_TAG_X):
                 c["xt"] = sreg(scratch, tag_offset(), "xt")
             c["sent_ar"] = bool(key.opt & OPT_SENT)
