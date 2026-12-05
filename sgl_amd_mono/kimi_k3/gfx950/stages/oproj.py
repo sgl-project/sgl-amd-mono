@@ -177,6 +177,39 @@ def o_scaled(c, row, v0, v1):
     return v0 * sc[0], v1 * sc[1]
 
 
+def core_issue(c):
+    """``load_core``'s loads, issued: a caller puts loads of its own between
+    them and ``core_store`` (a wave's loads are served in issue order)."""
+    s, tid = c["S"], c["tid"]
+    words = s * OK // 8
+    return [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["core"]),
+                fx.min(tid + THREADS * i, words - 1) * 4,
+                vec_width=4,
+                dtype=T.i32,
+            )
+        )
+        for i in range((words + THREADS - 1) // THREADS)
+    ]
+
+
+@flyc.jit
+def core_store(c, vs):
+    """``core_issue``'s words -> LDS, rows padded (``load_core``'s)."""
+    s, tid = c["S"], c["tid"]
+    words = s * OK // 8
+    row = OK + LDS_PAD
+    for i in range_constexpr(len(vs)):
+        e = fx.min(tid + THREADS * i, words - 1)
+        t = e // (OK // 8)
+        k = e % (OK // 8) * 8
+        if tid + THREADS * i < words:
+            fx.ptr_store(vs[i], c["xl"] + (t * row + k) // 2)
+    gpu.barrier()
+
+
 @flyc.jit
 def load_core(c):
     """The core rows (S x 1536 bf16) -> LDS, rows padded."""

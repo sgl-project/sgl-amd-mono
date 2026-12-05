@@ -100,6 +100,10 @@ OPT_SENT_FINAL = 32  # the final all-reduce through a sentinel region
 OPT_SDOWN_FIRST = 64  # the shared-down tasks up waits on before the others
 OPT_RLOG_PARTS = 256  # every router part pushes its partial: no part-0 sum hop
 OPT_BATCH = 512  # the route's, down's and up's polls in one batch each
+# o_proj's core rows issued between its two tasks' weights: a wave's loads are
+# served in issue order, so the first task runs while the second's weights
+# still arrive (stage_oproj). The same bits. Not in K2_OPT: an A/B switch.
+OPT_OPROJ_ORDER = 524288
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS | OPT_PRELOAD | OPT_TAG_X | OPT_SDOWN_FIRST | OPT_RLOG_PARTS | OPT_BATCH
@@ -242,13 +246,31 @@ def scratch_bytes(key: K2Build) -> int:
 
 
 @flyc.jit
-def stage_oproj(c, gi):
+def _oproj(c, gi):
     """o_proj tasks gi and gi + 200: both tasks' weights in flight at once (one
     memory latency, not two), then the MFMAs."""
     ops = [k2a.o_loads(c, gi + O_N * j) for j in range(O_ROUNDS)]
     k2a.load_core(c)
     for j in range_constexpr(O_ROUNDS):
         k2a.stage_o(c, gi + O_N * j, ops[j])
+
+
+@flyc.jit
+def _oproj_ordered(c, gi):
+    """``_oproj`` with the core rows' loads between the two tasks' (a wave's
+    loads are served in issue order): the first task runs while the second's
+    weights still arrive, not both tasks after both."""
+    ops = [k2a.o_loads(c, gi)]
+    core = k2a.core_issue(c)
+    ops += [k2a.o_loads(c, gi + O_N * j) for j in range(1, O_ROUNDS)]
+    k2a.core_store(c, core)
+    for j in range_constexpr(O_ROUNDS):
+        k2a.stage_o(c, gi + O_N * j, ops[j])
+
+
+def stage_oproj(c, gi):
+    """This CTA's two o_proj tasks (OPT_OPROJ_ORDER: ``_oproj_ordered``)."""
+    return (_oproj_ordered if c.get("oproj_order", False) else _oproj)(c, gi)
 
 
 @flyc.jit
@@ -490,6 +512,7 @@ def build(key: K2Build):
             c["tag_x"] = bool(key.opt & OPT_TAG_X)
             c["rlog_parts"] = bool(key.opt & OPT_RLOG_PARTS)
             c["batch"] = bool(key.opt & OPT_BATCH)
+            c["oproj_order"] = bool(key.opt & OPT_OPROJ_ORDER)
             if const_expr(key.opt & OPT_TAG_X):
                 c["xt"] = sreg(scratch, tag_offset(), "xt")
             c["sent_ar"] = bool(key.opt & OPT_SENT)
