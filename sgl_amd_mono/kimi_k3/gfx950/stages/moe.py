@@ -397,31 +397,40 @@ def early_out_lq(c, i, q, accs):
     its code to every rank's LATQ."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     region = c["lpart"]
+    live = tid < ROWS * s
+    r = tid % ROWS
+    t = fx.min(tid // ROWS, s - 1)
+    at = lambda qq, h: ((i * LQ_PARTS + qq) * s + t) * 2 * ROWS + h * ROWS + r  # noqa: E731
+    vs = []
     for h in range_constexpr(2):
         fx.ptr_store(accs[h], red + (wave * 64 + lane) * 4)
         gpu.barrier()
-        if tid < ROWS * s:
-            r = tid % ROWS
-            t = tid // ROWS
-            v = row_sum(red, r, t)
-            at = lambda qq: ((i * LQ_PARTS + qq) * s + t) * 2 * ROWS + h * ROWS + r  # noqa: E731
-            if q > 0:
-                c["put"](region, at(q), v)
-            if q == 0:
-                got = c["poll"]([(region, at(qq), 1) for qq in range(1, LQ_PARTS)])
-                for qq in range_constexpr(LQ_PARTS - 1):
-                    v = v + f32_of(got[qq][0])
-                fx.ptr_store(bf16_round(v), c["av"] + (t * 2 * ROWS + h * ROWS + r))
+        vs.append(row_sum(red, r, t))
+        if live & (q > 0):
+            c["put"](region, at(q, h), vs[h])
         gpu.barrier()
+    # part 0: both halves' partials are out before it waits, so one wait for
+    # the six words of the other parts
+    if live & (q == 0):
+        nq = LQ_PARTS - 1
+        got = c["poll"](
+            [(region, at(qq, h), 1) for h in range(2) for qq in range(1, LQ_PARTS)]
+        )
+        for h in range_constexpr(2):
+            v = vs[h]
+            for qq in range_constexpr(nq):
+                v = v + f32_of(got[h * nq + qq][0])
+            fx.ptr_store(bf16_round(v), c["av"] + (t * 2 * ROWS + h * ROWS + r))
+    gpu.barrier()
     if (q == 0) & (tid < 4 * s):
         # four lanes a token, 8 of the block's 32 columns each, so no lane
         # reads the whole block from LDS: a lane's amax, then the block's
-        t = tid // 4
+        tq = tid // 4
         col = tid % 4
         ws = [
             bf16_pair(
-                fx.ptr_load(c["av"] + (t * 2 * ROWS + col * 8 + 2 * j)),
-                fx.ptr_load(c["av"] + (t * 2 * ROWS + col * 8 + 2 * j + 1)),
+                fx.ptr_load(c["av"] + (tq * 2 * ROWS + col * 8 + 2 * j)),
+                fx.ptr_load(c["av"] + (tq * 2 * ROWS + col * 8 + 2 * j + 1)),
             ).bitcast(fx.Int32)
             for j in range(4)
         ]
@@ -438,10 +447,10 @@ def early_out_lq(c, i, q, accs):
             pk = pk_fp4_bf16(pk, ws[j], scale, j)
         blk = c["rank"] * LQ_GROUPS + i
         for p in range_constexpr(TP):
-            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + blk * 4 + col, [pk])
+            c["put_words"](c["peer"]["latq"][p], tq * LQ_WORDS + blk * 4 + col, [pk])
             if col == 0:
                 c["put_words"](
-                    c["peer"]["latq"][p], t * LQ_WORDS + LAT // 8 + blk, [code]
+                    c["peer"]["latq"][p], tq * LQ_WORDS + LAT // 8 + blk, [code]
                 )
     gpu.barrier()
 
