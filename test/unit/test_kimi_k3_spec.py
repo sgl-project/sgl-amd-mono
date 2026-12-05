@@ -1605,3 +1605,15 @@ def test_runtime_graph_mul_base_falls_back_to_utils_common(monkeypatch):
         common, "get_cuda_graph_batch_size_alignment", lambda: 8, raising=False
     )
     assert k3._runtime_graph_mul_base() == 8
+
+
+def test_w2_scale_steps_0_and_1_share_a_dword():
+    # gfx950/stages/moe.w2_scales (OPT_DOWN_SC) loads one dword for the first
+    # two K steps' codes and one, 64 dwords on, for the third
+    from sgl_amd_mono.common.mx import scale_index
+
+    for row in range(0, 3 * 3584, 7):
+        for kb in range(4):
+            i0, i1, i2 = (scale_index(row, st * 4 + kb, 16) for st in range(3))
+            assert i0 // 4 == i1 // 4 and i1 % 4 == i0 % 4 + 2
+            assert i2 // 4 == i0 // 4 + 64 and i2 % 4 == i0 % 4

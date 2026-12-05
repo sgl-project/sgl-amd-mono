@@ -113,6 +113,11 @@ OPT_FAST = OPT_OPROJ_ORDER | OPT_LMSQ_W1
 # tiles are: a wave reads each scale line once, and the cached loads were a
 # third of the scale loads' cost. The same bits. Not in K2_OPT: an A/B switch.
 OPT_SC_NT = 65536
+# Down's weight scales from two loads an expert a wave, not three: the first
+# two K steps' codes are bytes of one dword, which was loaded twice. The same
+# bits. Worth it with OPT_SC_NT only (cached, the second load was nearly
+# free). Not in K2_OPT: an A/B switch.
+OPT_DOWN_SC = 131072
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
     OPT_SENTS
@@ -494,6 +499,7 @@ def build(key: K2Build):
                 "xflags": NA,
                 "tl_on": key.timeline,
                 "sc_nt": bool(key.opt & OPT_SC_NT),
+                "down_sc": bool(key.opt & OPT_DOWN_SC),
                 "tls": lds.tls.ptr,
                 "ln": scratch + fx.Int64(lay["ln"][0]),
                 "shp": scratch + fx.Int64(lay["shp"][0]),

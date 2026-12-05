@@ -1309,6 +1309,27 @@ def w2_scale(c, e, rgd, st, lane, nbytes=None):
     return (w >> ((idx % 4) * 8)) & 0xFF
 
 
+def w2_scales(c, e, rgd, lane, nbytes=None):
+    """``w2_scale`` of the three K steps. Under ``down_sc`` from two loads, not
+    three: in ``scale_index``'s layout the step's low bit is bit 1 of the byte
+    index, so steps 0 and 1 are bytes of one dword (step 2's is 64 dwords on)."""
+    if not c.get("down_sc", False):
+        return [w2_scale(c, e, rgd, st, lane, nbytes) for st in range(W2_STEPS)]
+    row = e * LAT + rgd * ROWS + lane % 16
+    out, words = [], {}
+    for st in range(W2_STEPS):
+        idx = scale_index(row, st * 4 + lane // 16, 16)
+        if st // 2 not in words:
+            words[st // 2] = fx.Int32(
+                bo.buffer_load(
+                    rsrc(c["args"]["w2s"], nbytes), idx // 4, vec_width=1, dtype=T.i32,
+                    cache_modifier=_scale_cm(c),
+                )
+            )
+        out.append((words[st // 2] >> ((idx % 4) * 8)) & 0xFF)
+    return out
+
+
 def poll_inter(c, pick, kb):
     """A lane's INTER words (3 steps x 4) and ISC codes of ``pick``, polled at
     its use: a slot whose ug tasks are done is multiplied while later slots'
@@ -1344,11 +1365,8 @@ def down_loads(c, rgd, nu, b0):
         for j in range(DOWN_BATCH)
         for st in range(W2_STEPS)
     ]
-    sa = [
-        w2_scale(c, es[j], rgd, st, lane, nbs[j])
-        for j in range(DOWN_BATCH)
-        for st in range(W2_STEPS)
-    ]
+    # scale code j W2_STEPS + st, as the tiles
+    sa = [x for j in range(DOWN_BATCH) for x in w2_scales(c, es[j], rgd, lane, nbs[j])]
     return av + sa
 
 
