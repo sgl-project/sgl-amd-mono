@@ -85,7 +85,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_gate,
     stage_mix,
     stage_slice,
-    sum_polled,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
     stamp,
@@ -114,6 +113,9 @@ NVCH = HD // VCH  # 8
 CONV_W = 4
 NQK = 2 * HD  # a head's q / k conv channels: a thread each on every one of its tasks
 NCV = NQK + VCH  # ... and the task's own v channels
+# fp32 a token's conv inputs take in a KDA task's LDS (NCV used): a multiple of
+# 64, so that a channel's reads of two tokens pair up (ds_read2st64)
+CIN = 320
 # in_proj's weight formats (``key.wfmt``), [NPROJ, HIDDEN]: see stages.wfmt. An
 # FP8 one may have more rows (SGLang pads its merged Quark FP8 in-proj to a
 # multiple of 64 rows, which is what it preshuffles).
@@ -392,6 +394,61 @@ def store_state(c, slot, off, stv):
         bo.buffer_store(fx.Vector.from_elements(stv, fx.Float32), dst, off)
 
 
+def pin_layout(L):
+    """What a KDA task polls from PROJ, as pairs of adjacent rows (a load an
+    item): name -> (items, the fp32 offset in LDS ``pin`` its values land at).
+    f_a [token][128]; the conv inputs [token][CIN] of the head's q / k and the
+    chunk's v; beta [token][2] (the second is the next head's, unused); the
+    chunk's g2 [token][16]."""
+    lay, at = {}, 0
+    for name, items, words in (
+        ("fa", L * HD // 2, L * HD),
+        ("cin", L * NCV // 2, L * CIN),
+        ("beta", L, 2 * L),
+        ("g2", L * VCH // 2, L * VCH),
+    ):
+        lay[name] = (items, at)
+        at += words
+    lay["end"] = (sum(n for n, _ in lay.values()), at)
+    return lay
+
+
+def front_item(c, req, h, ch, u):
+    """Pair item ``u`` of a KDA task's PROJ poll (``pin_layout`` order): (the
+    PROJ row pair's first index, its fp32 offset in ``pin``)."""
+    L = c["L"]
+    lay = pin_layout(L)
+    (na, _), (nb, pb), (nc, pc), (nd, pd) = (
+        lay["fa"],
+        lay["cin"],
+        lay["beta"],
+        lay["g2"],
+    )
+    ua = fx.min(u, na - 1)
+    ia = (req * L + ua // (HD // 2)) * NPROJ + FA_0 + 2 * (ua % (HD // 2))
+    ub = fx.min(fx.max(u - na, 0), nb - 1)
+    j, m = ub // (NCV // 2), ub % (NCV // 2)
+    col = (m >= NQK // 2).select(
+        2 * PROJ + h * HD + ch * VCH + 2 * (m - NQK // 2),
+        (m // (HD // 2)) * PROJ + h * HD + 2 * (m % (HD // 2)),
+    )
+    ib = (req * L + j) * NPROJ + col
+    uc = fx.min(fx.max(u - na - nb, 0), nc - 1)
+    ic = (req * L + uc) * NPROJ + BETA_0 + h
+    ud = fx.min(fx.max(u - na - nb - nc, 0), nd - 1)
+    jd, e2 = ud // (VCH // 2), ud % (VCH // 2)
+    i_d = (req * L + jd) * NPROJ + G2_0 + h * HD + ch * VCH + 2 * e2
+    in_a, in_b, in_c = u < na, u < na + nb, u < na + nb + nc
+    idx = in_a.select(ia, in_b.select(ib, in_c.select(ic, i_d)))
+    dst = in_a.select(
+        2 * ua,
+        in_b.select(
+            pb + j * CIN + 2 * m, in_c.select(pc + 2 * uc, pd + jd * VCH + 2 * e2)
+        ),
+    )
+    return idx, dst
+
+
 def kda_stage(c, req, h, ch):
     """The task's inputs that need no hand-off, issued before its first poll:
     metadata, the owned channels' conv window / weights, the initial state rows,
@@ -470,6 +527,7 @@ def kda_stage(c, req, h, ch):
         for q in range(4)
     ]
     k["aa"] = hw_exp2(ld_f32(a["a_log"], h) * fx.Float32(LOG2E))
+    k["on_w"] = ld_bf(a["on_w"], ch * VCH + tid % VCH)
     k["dtb"] = fx.Vector(
         bo.buffer_load(
             rsrc(a["dt_bias"]),
@@ -483,44 +541,49 @@ def kda_stage(c, req, h, ch):
 
 @flyc.jit
 def kda_front(c, k, req, h, ch):
-    """The head's conv outputs and gates, from PROJ alone (one poll batch a
-    thread: f_a, beta and its conv channel's L inputs): q / k of the whole head
-    and this chunk's v into LDS; g1 = f_b f_a by MFMA (a wave 16 rows) ->
-    lower-bound gate -> decay in LDS; q / k l2-normed (q scaled). Every chunk of
-    the head computes the head's q / k and the whole gate; under the ring the
-    channel's own chunk stores its raw k / v and chunk 0 the gate and beta.
+    """The head's conv outputs and gates, from PROJ alone. One poll batch: f_a,
+    the conv inputs of the head's q / k and the chunk's v, beta and the chunk's
+    g2 as pairs of adjacent PROJ rows spread over the CTA's threads (a wave's
+    loads are served one at a time: 4 a wave at 8 tokens), through LDS ``pin``
+    to the threads that use them. Then q / k of the whole head and this chunk's
+    v into LDS; g1 = f_b f_a by MFMA (a wave 16 rows) -> lower-bound gate ->
+    decay in LDS; q / k l2-normed (q scaled). Every chunk of the head computes
+    the head's q / k and the whole gate; under the ring the channel's own chunk
+    stores its raw k / v and chunk 0 the gate and beta.
     Leaves the conv inputs in ``k["xv"]``: ``kda_norm`` stores the new state."""
     L, tid, lane, wave = c["L"], c["tid"], c["lane"], c["wave"]
     a = c["args"]
+    pin = c["fa"]
+    lay = pin_layout(L)
+    n = lay["end"][0]
     ring_out = (k["slot_c"] >= 0) & (ch == 0)
-    n_fa = L * HD
-    per = (n_fa + THREADS - 1) // THREADS
-    specs = []
-    for i in range_constexpr(per):
-        e = fx.min(tid + THREADS * i, n_fa - 1)
-        specs.append((c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1))
-    specs.append((c["proj"], (req * L + fx.min(tid, L - 1)) * NPROJ + BETA_0 + h, 1))
-    specs += [(c["proj"], (req * L + j) * NPROJ + k["chan"], 1) for j in range(L)]
+    per = (n + THREADS - 1) // THREADS
+    specs, dsts = [], []
+    for r in range_constexpr(per):
+        idx, dst = front_item(c, req, h, ch, tid + THREADS * r)
+        specs.append((c["proj"], idx, 2))
+        dsts.append(dst)
     got = c["poll"](specs)
     stamp(c["on"], c["tls"], tid, 8)
-    for i in range_constexpr(per):
-        if tid + THREADS * i < n_fa:
-            fx.ptr_store(
-                f32_of(got[i][0]), c["fa"] + fx.min(tid + THREADS * i, n_fa - 1)
-            )
+    for r in range_constexpr(per):
+        if tid + THREADS * r < n:
+            fx.ptr_store(f32_of(got[r][0]), pin + dsts[r])
+            fx.ptr_store(f32_of(got[r][1]), pin + (dsts[r] + 1))
+    gpu.barrier()
     if tid < L:
-        b = got[per][0]
-        fx.ptr_store(sigmoid(f32_of(b)), c["beta"] + tid)
+        sb = sigmoid(fx.ptr_load(pin + (lay["beta"][1] + 2 * tid)))
+        fx.ptr_store(sb, c["beta"] + tid)
         if const_expr(c["ring"]):
             if ring_out:
                 bo.buffer_store(
-                    sigmoid(f32_of(b)),
+                    sb,
                     rsrc(
                         a["ring_b"] + fx.Int64(k["slot_c"]) * fx.Int64(a["rb_seq"]) * 4
                     ),
                     h * a["ring_len"] + tid,
                 )
-    xv = [f32_of(got[per + 1 + j][0]) for j in range(L)]
+    ct = fx.min(tid, NCV - 1)
+    xv = [fx.ptr_load(pin + (lay["cin"][1] + j * CIN + ct)) for j in range(L)]
     k["xv"] = xv
     if tid < NCV:
         seq = k["win"] + xv
@@ -633,25 +696,35 @@ def kda_recur(c, k, req, h, ch):
 
 @flyc.jit
 def kda_norm(c, k, req, h, ch):
-    """Rows 16 ch ..: gated RMSNorm over the head's 128 (every chunk's partial)
-    -> core_out; then the owned channels' new conv state."""
+    """Rows 16 ch ..: gated RMSNorm over the head's 128 (every chunk's partial,
+    summed in chunk order; g2 from ``kda_front``'s poll) -> core_out; then the
+    owned channels' new conv state."""
     L, tid = c["L"], c["tid"]
     a = c["args"]
+    g2 = pin_layout(L)["g2"][1]
+    if tid < L * VCH:
+        j = tid // VCH
+        e = tid % VCH
+        # the head's 8 partials of token j, two a thread (a load a wave)
+        q2 = 2 * (e % (NVCH // 2))
+        got = c["poll"]([(c["onrm"], ((req * NH + h) * L + j) * NVCH + q2, 2)])
+        if e < NVCH // 2:
+            fx.ptr_store(f32_of(got[0][0]), c["nrm"] + (j * NVCH + q2))
+            fx.ptr_store(f32_of(got[0][1]), c["nrm"] + (j * NVCH + q2 + 1))
+    gpu.barrier()
     if tid < L * VCH:
         j = tid // VCH
         e = tid % VCH
         vr = ch * VCH + e
-        got = c["poll"](
-            [(c["onrm"], ((req * NH + h) * L + j) * NVCH + q, 1) for q in range(NVCH)]
-            + [(c["proj"], (req * L + j) * NPROJ + G2_0 + h * HD + vr, 1)]
-        )
-        ss = sum_polled(got[:NVCH])
+        ss = fx.ptr_load(c["nrm"] + j * NVCH)
+        for q in range_constexpr(1, NVCH):
+            ss = ss + fx.ptr_load(c["nrm"] + (j * NVCH + q))
         r = hw_rsq(ss * fx.Float32(1.0 / HD) + fx.Float32(c["onorm_eps"]))
         y = (
             fx.ptr_load(c["ol"] + (j * VCH + e))
             * r
-            * ld_bf(a["on_w"], vr)
-            * sigmoid(f32_of(got[NVCH][0]))
+            * k["on_w"]
+            * sigmoid(fx.ptr_load(c["fa"] + (g2 + j * VCH + e)))
         )
         bo.buffer_store(
             y.to(fx.BFloat16), rsrc(a["core_out"]), (req * L + j) * PROJ + h * HD + vr
@@ -707,6 +780,7 @@ def build(key: KdaPreBuild):
     xrow = HIDDEN + LDS_PAD
     assert s * xrow * 2 + 2 * GACC * 4 <= 150 * 1024, "x rows exceed LDS"
     assert L <= 16 and key.nblocks >= 1
+    pin_words = pin_layout(L)["end"][1]
 
     @fx.struct
     class AttnLds:
@@ -719,12 +793,13 @@ def build(key: KdaPreBuild):
 
     @fx.struct
     class KdaLds:
-        fa: fx.Array[fx.Float32, L * HD, 16]
+        pin: fx.Array[fx.Float32, pin_words, 16]
         qkl: fx.Array[fx.Float32, L * 2 * HD, 16]
         decay: fx.Array[fx.Float32, L * HD, 16]
         vloc: fx.Array[fx.Float32, L * VCH, 16]
         ol: fx.Array[fx.Float32, L * VCH, 16]
         beta: fx.Array[fx.Float32, 16, 16]
+        nrm: fx.Array[fx.Float32, L * NVCH, 16]
 
     @fx.union
     class RoleLds:
@@ -832,7 +907,8 @@ def build(key: KdaPreBuild):
             "vals": al.vals.ptr,
             "xl": gl.xl.ptr,
             "gacc": gl.gacc.ptr,
-            "fa": kl.fa.ptr,
+            "fa": kl.pin.ptr,  # f_a is the head of pin
+            "nrm": kl.nrm.ptr,
             "qkl": kl.qkl.ptr,
             "decay": kl.decay.ptr,
             "vloc": kl.vloc.ptr,
