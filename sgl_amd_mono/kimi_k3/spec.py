@@ -92,6 +92,11 @@ K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
+# SGLANG_AMD_MONO_K3_MLA_TILED=1 (an A/B switch, off): the MLA front reads its
+# stage 1-2 weights from copies in MFMA operand tiles (MlaPreBuild.tiled, the
+# same bits): ~74 MB a DSA layer, since SGLang's own GEMMs read the row-major
+# weights.
+MLA_TILED = os.environ.get("SGLANG_AMD_MONO_K3_MLA_TILED", "0") == "1"
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
 DCP_SIZES = (1, 8)
@@ -1231,6 +1236,15 @@ def _mla_build(layer, rows: int):
     )
     if qn:
         w["w_kc"] = wkc.transpose(1, 2).contiguous().view(mp.NHQ * mp.KV, mp.QN)
+    if MLA_TILED:
+        from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+        # one tiled copy a layer, whatever the widths built
+        tiled = getattr(attn, "_sgl_amd_mono_mla_tiled", None)
+        if tiled is None:
+            tiled = {n: wfmt.tile_bf16(w[n]) for n in want}
+            attn._sgl_amd_mono_mla_tiled = tiled
+        w.update(tiled)
     key = mp.MlaPreBuild(
         tokens=rows,
         qn=qn,
@@ -1240,6 +1254,7 @@ def _mla_build(layer, rows: int):
         q_eps=attn.q_a_layernorm.variance_epsilon,
         kv_eps=attn.kv_a_layernorm.variance_epsilon,
         write_idx=(layer.prev_valid_blocks if layer.is_block_write_layer else -1),
+        tiled=MLA_TILED,
     )
     return (key, w)
 
