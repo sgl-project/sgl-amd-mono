@@ -56,6 +56,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, LDS_PAD, NA, ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     f32_of,
+    slice_loads,
     stage_gate,
     stage_mix,
     stage_slice,
@@ -503,12 +504,15 @@ def build(key: MlaPreBuild):
             bid - NA + BLOCKS, fx.Int32(S2)
         )
         if bid < NA:
-            stage_slice(c, bid)
+            # every round's block / prefix words before the first LDS store, and
+            # the mix's norm words across the seam's waits
+            sld = slice_loads(c, bid)
+            stage_slice(c, bid, sld)
             stamp(on, tls, tid, 1)
             if bid < s:
                 stage_gate(c, bid)
             stamp(on, tls, tid, 2)
-            stage_mix(c, bid)
+            stage_mix(c, bid, sld)
             stamp(on, tls, tid, 3)
             # stage 1's 38 groups past the 200 stage-1 CTAs, on seam CTAs idle
             # until stage 2's polls
