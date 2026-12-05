@@ -616,7 +616,7 @@ def kda_front(c, k, req, h, ch):
             if k["part"] < 2:
                 fx.ptr_store(o, c["qkl"] + ((2 * j + k["part"]) * HD + k["d"]))
             if k["part"] == 2:
-                fx.ptr_store(o, c["vloc"] + (j * VCH + k["d"] % VCH))
+                fx.ptr_store(o, c["vloc"] + ((k["d"] % VCH) * L + j))
     gpu.barrier()
     # g1 rows 16 wave .. x tokens: A = f_b rows (staged), B = f_a [token][K]
     t = fx.min(lane % 16, L - 1)
@@ -659,13 +659,18 @@ def kda_front(c, k, req, h, ch):
 @flyc.jit
 def kda_recur(c, k, req, h, ch):
     """State rows 16 ch .. of head h: the recurrence over the L tokens, a state
-    written a token, bf16 outputs to LDS ``ol`` and their partial norms (ONRM)."""
+    written a token, bf16 outputs to LDS ``ol`` and their partial norms (ONRM).
+    A token costs three LDS reads (q, k, decay): the row's v and the betas are
+    read for every token first, the outputs stored after the last."""
     L, tid, lane = c["L"], c["tid"], c["lane"]
     v = tid // 32
     k0 = (tid % 32) * 4
     # See kda_norm: negative is the "no state" marker, row 0 is a real slot.
     live0 = k["slot0"] >= 0
     stv = [live0.select(k["st"][e], fx.Float32(0.0)) for e in range(4)]
+    vl = [fx.ptr_load(c["vloc"] + (v * L + j)) for j in range(L)]
+    bt = [fx.ptr_load(c["beta"] + j) for j in range(L)]
+    outs = []
     for j in range_constexpr(L):
         qv = [fx.ptr_load(c["qkl"] + ((2 * j) * HD + k0 + e)) for e in range(4)]
         kv = [fx.ptr_load(c["qkl"] + ((2 * j + 1) * HD + k0 + e)) for e in range(4)]
@@ -673,7 +678,7 @@ def kda_recur(c, k, req, h, ch):
         stv = [stv[e] * dk[e] for e in range(4)]
         p = stv[0] * kv[0] + stv[1] * kv[1] + stv[2] * kv[2] + stv[3] * kv[3]
         p = butterfly(p, (16, 8, 4, 2, 1))
-        vn = (fx.ptr_load(c["vloc"] + (j * VCH + v)) - p) * fx.ptr_load(c["beta"] + j)
+        vn = (vl[j] - p) * bt[j]
         stv = [stv[e] + vn * kv[e] for e in range(4)]
         o = stv[0] * qv[0] + stv[1] * qv[1] + stv[2] * qv[2] + stv[3] * qv[3]
         o = bf16r(butterfly(o, (16, 8, 4, 2, 1)))
@@ -682,8 +687,10 @@ def kda_recur(c, k, req, h, ch):
             slot = k["slots"][j]
             if (slot >= 0) & live0:
                 store_state(c, slot=slot, off=k["head_off"], stv=stv)
-        if lane % 32 == 0:
-            fx.ptr_store(o, c["ol"] + (j * VCH + v))
+        outs.append(o)
+    if lane % 32 == 0:
+        for j in range_constexpr(L):
+            fx.ptr_store(outs[j], c["ol"] + (j * VCH + v))
     gpu.barrier()
     if tid < L:
         ss = fx.Float32(0.0)
