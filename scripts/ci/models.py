@@ -41,6 +41,7 @@ CHECKPOINTS = [
         "RadixArk/Kimi-K3.1-DFlash2",
         "MiniMaxAI/MiniMax-M3.1-Flash",
         "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
+        "amd/Mistral-Large-4-1T-A52B-Quark-MXFP4",
         "Qwen/Qwen3.5-397B-A17B-FP8",
         "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8",
         "amd/Qwen3.8-2.4T-A95B-Quark-MXFP4",
@@ -428,6 +429,25 @@ MODELS = {
         "paths": {},
         "kernel_tests": ["test/kernels/test_minimax_m31_ffn.py"],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
+    },
+    "mistral_large4": {
+        "name": "Mistral Large 4 (MXFP4 experts)",
+        # SGLang's main cannot serve it yet: not in the PR test; its unit tests run
+        # in static-checks and common-runtime
+        "pr": False,
+        "blocked": "needs SGLang's Mistral Large 4 model (sgl-project/sglang#47271, #53101)",
+        "packages": ["mistral_large4"],
+        "tp": 8,
+        "paths": {
+            "MISTRAL_LARGE4_MODEL_PATH": f"{HF}/amd/Mistral-Large-4-1T-A52B-Quark-MXFP4"
+        },
+        "recipe": ("mistral_large4_server", "TP8_ARGS"),
+        "kernel_tests": [],
+        "e2e_tests": [],
         "microbench": [],
         "evals": [],
         "concurrency": [],
