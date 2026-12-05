@@ -96,8 +96,48 @@ def test_the_draft_spec_declares_the_drafts_own_backend():
     assert (
         not mtp.SPEC.requires.attention_backends & q38.SPEC.requires.attention_backends
     )
-    assert mtp._tokens_per_request(None) == q38.TOKENS
+    assert mtp._tokens_per_request(None) == 4
     assert registry.Feature.SPECULATIVE_DECODING in mtp.SPEC.features
+
+
+def _spec_args(steps=3, tokens=4):
+    return SimpleNamespace(
+        speculative_algorithm="EAGLE",
+        speculative_num_steps=steps,
+        speculative_num_draft_tokens=tokens,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _nextn_recipe():
+    """The server's speculative arguments: NEXTN, 3 steps, 4 draft tokens."""
+    with mock.patch("sglang.srt.runtime_context.get_spec", return_value=_spec_args()):
+        yield
+
+
+@pytest.mark.parametrize("steps,ntok", [(3, 4), (1, 2)], ids=["3 / 4", "1 / 2"])
+def test_the_verify_rows_follow_the_served_draft_tokens(steps, ntok):
+    with mock.patch(
+        "sglang.srt.runtime_context.get_spec", return_value=_spec_args(steps, ntok)
+    ):
+        assert q38.tokens() == ntok
+        assert mtp._tokens_per_request(None) == ntok
+        built = q38._Built(_Lm(), runner=None)
+        verify = lambda t: registry.ShapeKey(  # noqa: E731
+            "target_verify", batch_size=8, tokens_per_request=t
+        )
+        assert built.takes(verify(ntok))
+        assert not built.takes(verify(6 - ntok))
+    assert len(_config_reasons(cfg=_replace(CFG, **vars(_spec_args(steps, ntok))))) == 0
+
+
+@pytest.mark.parametrize("ntok", [1, 3])
+def test_draft_tokens_the_launches_do_not_serve_are_refused(ntok):
+    with mock.patch(
+        "sglang.srt.runtime_context.get_spec", return_value=_spec_args(ntok - 1, ntok)
+    ):
+        with pytest.raises(ValueError, match="draft tokens a request"):
+            q38.tokens()
 
 
 # ---------------------------------------------------------------- draft steps
@@ -115,7 +155,7 @@ def _qsa_steps(monkeypatch):
 class _DraftRunner:
     """A DraftRunner whose launch records the steps it took."""
 
-    L_ext, max_reqs = q38.TOKENS, q38.MAX_R
+    L_ext, max_reqs = 4, q38.MAX_R
 
     def __init__(self):
         self.launched = []
@@ -189,6 +229,19 @@ def _wrapped():
     lm, runner = _MtpLm(), _DraftRunner()
     mtp._route_draft_steps(lm, mtp._Draft(lm, runner))
     return lm, runner
+
+
+@pytest.mark.parametrize("L_ext", [4, 2])
+def test_a_draft_extend_is_taken_at_the_served_rows_a_request(L_ext):
+    from sgl_amd_mono.qwen38_flash_next.gfx950.runner import draft_eligible
+
+    def taken(mode, R, rows):
+        fb = _step(mode, R, rows)
+        return draft_eligible(fb, fb.spec_info.hidden_states, L_ext, q38.MAX_R)
+
+    assert taken("DRAFT_EXTEND_V2", 1, L_ext) and taken("DRAFT_EXTEND_V2", 8, 8 * L_ext)
+    assert not taken("DRAFT_EXTEND_V2", 2, 2 * (6 - L_ext))  # the other row count
+    assert taken("DECODE", 3, 3) and not taken("DECODE", 9, 9)
 
 
 def test_the_draft_wrapper_keeps_the_forward_signature():
@@ -455,16 +508,34 @@ def test_the_ple_layer_is_one_reason():
 
 
 def test_the_recipe_routes_verify_batches_of_one_to_eight():
-    # NEXTN, 3 steps: 4 verify rows a request, the 4- to 32-row launches
-    assert q38.SPEC.widths("gfx950") == tuple(range(4, 33, 4))
+    # NEXTN, 3 steps: 4 verify rows a request, the 4- to 32-row launches; 1 step:
+    # 2 rows a request, the 2- to 16-row launches
+    assert q38.SPEC.widths("gfx950") == tuple(
+        sorted({*range(2, 17, 2), *range(4, 33, 4)})
+    )
     assert q38.SPEC.devices["gfx950"].tp_sizes == (1,)
-    assert covered_capture_sizes(
-        widths=q38.SPEC.widths("gfx950"), tokens_per_request=4, sizes=[1, 2, 4, 8]
-    ) == list(range(1, 9))
+    for tokens in (2, 4):
+        assert covered_capture_sizes(
+            widths=q38.SPEC.widths("gfx950"),
+            tokens_per_request=tokens,
+            sizes=[1, 2, 4, 8],
+        ) == list(range(1, 9))
     # above 8 requests the normal path, at the configured sizes
     assert covered_capture_sizes(
         widths=q38.SPEC.widths("gfx950"), tokens_per_request=4, sizes=[1, 2, 4, 16]
     ) == [*range(1, 9), 16]
+    # at 2 tokens widths 20-32 also key 10-16 requests; the forward refuses those
+    # (more than 8 requests), so they run SGLang's forward
+    assert covered_capture_sizes(
+        widths=q38.SPEC.widths("gfx950"), tokens_per_request=2, sizes=[1, 2, 4, 16]
+    ) == [*range(1, 9), 10, 12, 14, 16]
+    with mock.patch(
+        "sglang.srt.runtime_context.get_spec", return_value=_spec_args(1, 2)
+    ):
+        built = q38._Built(_Lm(), runner=None)
+    for r in (8, 10, 16):
+        key = registry.ShapeKey("target_verify", batch_size=r, tokens_per_request=2)
+        assert built.takes(key) == (r <= 8)
 
 
 def test_the_requirements_are_declared_sglang_reads():
@@ -474,10 +545,11 @@ def test_the_requirements_are_declared_sglang_reads():
         reads["srt/arg_groups/fields/*.py"]
     )
     assert set(q38.SPEC.requires.env) <= set(reads["srt/environ.py"])
-    # NEXTN resolves to EAGLE; the kernel verifies 4 rows a request of one chain
+    # NEXTN resolves to EAGLE; the kernel verifies 4 or 2 rows a request of one chain
     args = q38.SPEC.requires.server_args
     assert args["speculative_algorithm"] == {"EAGLE"}
-    assert args["speculative_num_draft_tokens"] == {q38.TOKENS}
+    assert args["speculative_num_steps"] == {1, 3}
+    assert args["speculative_num_draft_tokens"] == set(q38.TOKEN_CHOICES)
     assert args["enable_linear_replayssm_spec"] == {False}
 
 
