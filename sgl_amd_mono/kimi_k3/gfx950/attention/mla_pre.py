@@ -55,6 +55,7 @@ from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_NT,
     bf16_round,
     bf_hi,
     bf_lo,
@@ -157,6 +158,9 @@ class MlaPreBuild:
     write_idx: int = -1  # a block-write layer's block: the updated prefix stored there
     qn: bool = False  # stage 3: q_nope @ w_kc -> qn (the MLA absorb)
     timeline: bool = False
+    # stage 1 / 2's weights (w_qkv, w_g, w_k, w_p, w_qb, w_iq) in MFMA operand
+    # tiles (wfmt.tile_bf16): a wave load reads one 1 KB piece; the same bits
+    tiled: bool = False
 
 
 def scratch_layout(key: MlaPreBuild) -> dict:
@@ -201,6 +205,31 @@ def load_x(c):
     stamp(c["on"], c["tls"], tid, 2)  # x in LDS
 
 
+def tiled_loads(c, w, rg, k, nbytes=None):
+    """``gemv.loads`` of rows 16 ``rg`` .. from a ``wfmt.tile_bf16`` weight
+    ([rows, ``k``]): the same operands, each load one 1 KB tile."""
+    per, n = gemv.chunks(k)
+    r_w = rsrc(w, nbytes)
+    out = []
+    for i in range(per):
+        tile = (rg * n + fx.min(c["wave"] + WAVES * i, n - 1)) * 4
+        out.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        r_w,
+                        (tile + q) * 256 + c["lane"] * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_NT,
+                    )
+                )
+                for q in range(4)
+            ]
+        )
+    return out
+
+
 def s1_loads(c, g):
     """Stage-1 group ``g``'s weights for this wave."""
     a = c["args"]
@@ -212,6 +241,8 @@ def s1_loads(c, g):
         g,
         (g < S1_WK0).select(g - S1_GATE0, (g < S1_WP0).select(g - S1_WK0, g - S1_WP0)),
     )
+    if const_expr(c["tiled"]):
+        return tiled_loads(c, w, r0, HIDDEN)
     return gemv.loads(c["lane"], c["wave"], w, r0 * ROWS, HIDDEN)
 
 
@@ -263,6 +294,8 @@ def s2_loads(c, h):
     h = fx.min(h, S2 - 1)
     w = (h < S2_IQ0).select(a["w_qb"], a["w_iq"])
     r0 = (h < S2_IQ0).select(h, h - S2_IQ0)
+    if const_expr(c["tiled"]):
+        return tiled_loads(c, w, r0, QL, nbytes=nbytes)
     return gemv.loads(c["lane"], c["wave"], w, r0 * ROWS, QL, nbytes=nbytes)
 
 
@@ -503,6 +536,7 @@ def build(key: MlaPreBuild):
     name = (
         f"k3_mono_mla_pre_s{s}_nb{key.nblocks}_w{int(key.write_idx >= 0)}_t{int(key.timeline)}"
         + ("_qn" if key.qn else "")
+        + ("_ti" if key.tiled else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -526,7 +560,7 @@ def build(key: MlaPreBuild):
             "S": s, "NS": ns, "NB": key.nblocks, "tid": tid, "bid": bid,
             "lane": tid % 64, "wave": tid // 64, "delta": False, "debug": False,
             "eps": key.eps, "out_eps": key.out_eps, "q_eps": key.q_eps,
-            "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False,
+            "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False, "tiled": key.tiled,
             "qlora_out": False, "qn": key.qn, "put": mb.put, "poll": mb.poll, "red": lds.red.ptr,
             "vals": al.vals.ptr, "xl": gl.xl.ptr,
             "xbuf": scratch + fx.Int64(lay["x"][0]),
