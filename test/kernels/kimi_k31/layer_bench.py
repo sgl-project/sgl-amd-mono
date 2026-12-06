@@ -54,6 +54,8 @@ NCAP, CAP_SLOT = (
 
 
 def rel(a, b):
+    if not b.any():  # an all-zero reference (--ties): the output must be zero too
+        return float(a.any())
     e = ((a.float() - b.float()).norm() / b.float().norm()).item()
     return e if e == e else float("inf")
 
@@ -344,6 +346,9 @@ def run(args, m, rank, dev, cpu):
         ln["in"][H // cfg.inp.ks :] = 0
         ln["post"][H // cfg.front.ks :] = 0
         wo[:, KO // cfg.oproj.ks :] = 0
+    if args.ties:
+        # a zero MoE front input and no bias: every expert's key is the same, the tie order alone picks
+        ln["post"].zero_()
     wf = (torch.randn(nf, H, generator=g, device=dev) / H**0.5).to(BF)
     wf_dev = wf
     if front_rows is not None:
@@ -353,6 +358,8 @@ def run(args, m, rank, dev, cpu):
         wf_dev[:n_sgu] = wf[mf.E_R + mf.L_R :]
     w_sd = (torch.randn(H, SI, generator=g, device=dev) / SI**0.5).to(BF)
     bias = (torch.randn(E, generator=gs, device=dev) * 0.05).contiguous()
+    if args.ties:
+        bias.zero_()
     w_up_r = pa.fold_up(w_up, w_n, rank)
     bias_dev = bias
     if args.up_norm:
@@ -856,6 +863,11 @@ def main():
         action="store_true",
         help="inputs that make the launch's outputs the same bits every run (--arms then fails on any "
         "byte an arm's outputs differ in)",
+    )
+    p.add_argument(
+        "--ties",
+        action="store_true",
+        help="every router key equal (zero front input and bias): the top-k's tie order decides every pick",
     )
     args = p.parse_args()
     if os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM"):
