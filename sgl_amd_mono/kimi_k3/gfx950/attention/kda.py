@@ -707,9 +707,7 @@ def kda_recur(c, k, req, h, ch):
     bt = [fx.ptr_load(c["beta"] + j) for j in range(L)]
 
     def ld4(at):
-        w = fx.Vector(
-            fx.ptr_load(at, result_type=fx.Vector.make_type(4, fx.Float32))
-        )
+        w = fx.Vector(fx.ptr_load(at, result_type=fx.Vector.make_type(4, fx.Float32)))
         return [w[e] for e in range(4)]
 
     # every token's q / k / decay words read before the first token's math: one
