@@ -782,6 +782,13 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         # K1's conv rows come from its batch, so that is built first.
         batches[rows] = k1_mod.build_batch(layers[rows], device)
         _warmup(runner, layers[rows], rows)
+    if k1_mod.TILED:
+        logger.info(
+            "monokernel: SGLANG_AMD_MONO_K3_K1_TILED is on: K1 reads tiled copies of "
+            "in_proj, %.2f GiB more device memory on rank %d",
+            k1_mod.tiled_copy_bytes(backbone.layers) / 2**30,
+            p.tp_rank,
+        )
     return _Built(model, runner, layers, batches)
 
 

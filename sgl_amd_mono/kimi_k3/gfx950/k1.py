@@ -100,10 +100,8 @@ def _hand_back(
             tl.store(dst + j * v_j + t * v_t, v, mask=m)
 
 
-# SGLANG_AMD_MONO_K3_K1_TILED=1 (an A/B switch, off): a bf16 in_proj is read
-# from a copy in MFMA operand tiles (wfmt.BF16_TILED): each wave load is one
-# 1 KB piece instead of 16 rows x 64 B, which a CU streams about twice as fast.
-# The same bits. Costs the copy: 6288 x 7168 bf16 (~90 MB) a KDA layer.
+# opt-in (SGLANG_AMD_MONO_K3_K1_TILED=1): tiled copy of the bf16 in_proj, +6 GB per GPU (~90 MB a
+# KDA layer), so a wave load is one 1 KB piece, which a CU streams about twice as fast (same bits)
 TILED = os.environ.get("SGLANG_AMD_MONO_K3_K1_TILED", "0") == "1"
 
 
@@ -457,6 +455,15 @@ def _k1_operands(attn):
         tiled = (kda.W_BF16_TILED, wfmt.tile_bf16(ops[1]), *ops[2:])
         attn._sgl_amd_mono_k1_tiled = tiled
     return tiled
+
+
+def tiled_copy_bytes(layers) -> int:
+    """Device memory the tiled in_proj copies of ``layers`` hold on this rank."""
+    copies = (
+        getattr(getattr(layer, "self_attn", None), "_sgl_amd_mono_k1_tiled", None)
+        for layer in layers
+    )
+    return sum(c[1].numel() * c[1].element_size() for c in copies if c is not None)
 
 
 # (the in-projection's operands or None, why K1 cannot take this layer):
