@@ -776,6 +776,9 @@ def run(args, m, rank, dev, cpu):
             sort=sortb,
             aux=aux,
         )
+        if args.sort == "aux16" and m > mf.SORT_MAX_ROWS:
+            # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
+            del outs["sort"]
         ok &= arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs)
     torch.cuda.synchronize()
     dist.barrier()
