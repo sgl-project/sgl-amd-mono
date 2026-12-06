@@ -118,9 +118,8 @@ SGLANG_READS = {
 }
 
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
-# Requests a bucket holds. The launch's sort serves only a step that fills its bucket, so every request
-# count up to 32 is a bucket: with even-only buckets past 8, an odd batch (rows < b) fell back to aiter's own
-# two-launch opus sort (~11 us a layer at 120 rows).
+# Requests a bucket holds. The launch's sort serves only a step that fills its bucket (else aiter runs its
+# own sort on every MoE layer), so every request count up to 32 is a bucket.
 REQ_BUCKETS = (*range(2, 33), *range(36, 61, 4))
 SUPPORTED_L = (5, 6, 8)
 BUCKETS = tuple(8 * r for r in REQ_BUCKETS)
@@ -454,7 +453,9 @@ def _hook_aiter_sort():
         cap = torch.cuda.is_current_stream_capturing()
         if (m, cap) not in seen:
             seen.add((m, cap))
-            _say(f"presort: aiter moe_sorting runs M {m} capturing {cap} output_aux {kw.get('output_aux')}")
+            _say(
+                f"presort: aiter moe_sorting runs M {m} capturing {cap} output_aux {kw.get('output_aux')}"
+            )
         return cur(topk_ids, *a, **kw)
 
     moe_sorting._k31_log = True
@@ -469,7 +470,9 @@ def _presort_log(moe, rows, b, path, used=None):
     if key in _PRESORT_SEEN:
         return
     _PRESORT_SEEN.add(key)
-    _say(f"presort rows {rows} bucket {b} path {path} used {used} capturing {cap} (layer {moe.layer_idx})")
+    _say(
+        f"presort rows {rows} bucket {b} path {path} used {used} capturing {cap} (layer {moe.layer_idx})"
+    )
 
 
 def _routed(moe, lat, logits, ids, w, out, sortv=None, b=None):
@@ -487,7 +490,10 @@ def _routed(moe, lat, logits, ids, w, out, sortv=None, b=None):
     reg = _experts(moe, lat, ids, w, out, sortv)
     if _PRESORT_LOG:
         _presort_log(
-            moe, ids.shape[0], b, "experts" if sortv is not None else "experts_nosort",
+            moe,
+            ids.shape[0],
+            b,
+            "experts" if sortv is not None else "experts_nosort",
             None if reg is None else reg["used"],
         )
 
