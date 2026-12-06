@@ -317,6 +317,69 @@ def _push(c, row, j, m, lat_p, sh_p):
         c["put"](c["rsf_of"](j), rank * m + row, fx.Int32(1))
 
 
+@flyc.jit
+def _push_all(c, bid, m, lat_p, sh_p):
+    """``_push`` for every (row, owner) task t = bid + r BLOCKS of this CTA at once: all
+    loads, then all stores, one wait for them, then the flags (one thread a task), so a
+    CTA's tasks share one remote-store round trip instead of one each."""
+    tid = c["tid"]
+    rank = c["rank"]
+    nt = m * TP
+    rounds = (nt + BLOCKS - 1) // BLOCKS
+    tasks = []
+    for r in range_constexpr(rounds):
+        t = bid + r * BLOCKS
+        tt = fx.min(t, nt - 1)
+        tasks.append((t < nt, tt // TP, tt % TP))
+    if tid < LSL // 8:
+        vs = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(lat_p),
+                    (row * LAT + j * LSL + 8 * tid) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+            for _, row, j in tasks
+        ]
+        for (live, row, j), v in zip(tasks, vs):
+            if live:
+                bo.buffer_store(
+                    v,
+                    rsrc(c["lrs_of"](j).value),
+                    ((rank * m + row) * LSL + 8 * tid) // 2,
+                    cache_modifier=CM_SYS,
+                )
+    u = tid - 64
+    if (u >= 0) & (u < SL // 8):
+        vs = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(sh_p),
+                    (row * H + j * SL + 8 * u) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+            for _, row, j in tasks
+        ]
+        for (live, row, j), v in zip(tasks, vs):
+            if live:
+                bo.buffer_store(
+                    v,
+                    rsrc(c["srs_of"](j).value),
+                    ((rank * m + row) * SL + 8 * u) // 2,
+                    cache_modifier=CM_SYS,
+                )
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    for r in range_constexpr(rounds):
+        live, row, j = tasks[r]
+        if (tid == 64 * r) & live:
+            c["put"](c["rsf_of"](j), rank * m + row, fx.Int32(1))
+
+
 def _sum8(c, region, base, stride):
     got = [
         fx.Vector(

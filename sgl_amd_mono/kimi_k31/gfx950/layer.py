@@ -464,8 +464,8 @@ def kda_layer(
                 *(("bias",) if up_norm else ()),
             )
             shs, pd_a = sp(a, "shs"), sr(a, "pdone")
-            for t in range(bid, m * TP if t1 else 0, BLOCKS):
-                pre._push(ca, t // TP, t % TP, m, a.lat_p, a.sh_p)
+            if const_expr(t1):
+                pre._push_all(ca, bid, m, a.lat_p, a.sh_p)
             for row in range(bid, m if t1 else 0, BLOCKS):
                 pre._lred(
                     ca, row, m, shs, a.bias + fx.Int64(mf.E * 4) if up_norm else None
