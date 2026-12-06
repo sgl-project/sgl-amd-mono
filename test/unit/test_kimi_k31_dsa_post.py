@@ -375,8 +375,8 @@ def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
     monkeypatch.setattr(
         wide,
         "_routed",
-        lambda moe, lat, logits, ids, weights, lat_p, sortv=None, b=None: (
-            routed_calls.append((lat.shape[0], sortv))
+        lambda moe, lat, logits, ids, weights, lat_p, sortv=None: routed_calls.append(
+            (lat.shape[0], sortv)
         ),
     )
     monkeypatch.setattr(
