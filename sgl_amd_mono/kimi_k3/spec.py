@@ -92,10 +92,8 @@ K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
-# SGLANG_AMD_MONO_K3_MLA_TILED=1 (an A/B switch, off): the MLA front reads its
-# stage 1-2 weights from copies in MFMA operand tiles (MlaPreBuild.tiled, the
-# same bits): ~74 MB a DSA layer, since SGLang's own GEMMs read the row-major
-# weights.
+# opt-in (SGLANG_AMD_MONO_K3_MLA_TILED=1): tiled copies of the MLA front's stage 1-2 weights, +1.8 GB
+# per GPU (~74 MB a DSA layer), so a wave load is one 1 KB piece (MlaPreBuild.tiled, same bits)
 MLA_TILED = os.environ.get("SGLANG_AMD_MONO_K3_MLA_TILED", "0") == "1"
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
@@ -794,6 +792,13 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
             k1_mod.tiled_copy_bytes(backbone.layers) / 2**30,
             p.tp_rank,
         )
+    if MLA_TILED:
+        logger.info(
+            "monokernel: SGLANG_AMD_MONO_K3_MLA_TILED is on: the MLA front reads tiled "
+            "copies of its stage 1-2 weights, %.2f GiB more device memory on rank %d",
+            _mla_tiled_copy_bytes(backbone.layers) / 2**30,
+            p.tp_rank,
+        )
     return _Built(model, runner, layers, batches)
 
 
@@ -1257,6 +1262,20 @@ def _mla_build(layer, rows: int):
         tiled=MLA_TILED,
     )
     return (key, w)
+
+
+def _mla_tiled_copy_bytes(layers) -> int:
+    """Device memory the MLA front's tiled weight copies of ``layers`` hold on this rank."""
+    copies = (
+        getattr(getattr(layer, "self_attn", None), "_sgl_amd_mono_mla_tiled", None)
+        for layer in layers
+    )
+    return sum(
+        w.numel() * w.element_size()
+        for c in copies
+        if c is not None
+        for w in c.values()
+    )
 
 
 def _mla_outputs(rows: int, device) -> dict:
