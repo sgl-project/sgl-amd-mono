@@ -103,7 +103,9 @@ def _loads(
                 if tot % THREADS
                 else tid + THREADS * i
             )
-            row = fx.min(base + e // PIECES, lim - 1)
+            # an x row past m reads past the descriptor's bound: zeros with no memory request
+            # (its output row is masked; x's descriptor holds m rows)
+            row = fx.min(base + e // PIECES, lim - 1) if is_w else base + e // PIECES
             if const_expr(rmap is not None):
                 row = rmap(row)
             if const_expr(is_w and wfmt != BF16):
@@ -192,7 +194,7 @@ def mma_tile(
     mt, nt = tm // 16, tn // 16
     assert mt * 16 == tm and nt * 16 == tn
     wy, wx = wave // wn, wave % wn
-    xr, wr = rsrc(x), rsrc(w)
+    xr, wr = rsrc(x, m * ldx * 2), rsrc(w)
     w_lim = n if wn_lim is None else wn_lim
     w_base = n0 if wn0 is None else wn0
     steps = kt // BK
