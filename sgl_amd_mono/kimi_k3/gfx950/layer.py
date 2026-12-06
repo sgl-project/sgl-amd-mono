@@ -111,24 +111,22 @@ OPT_LMSQ_W1 = 2097152
 OPT_FAST = OPT_OPROJ_ORDER | OPT_LMSQ_W1
 # The routed experts' weight scales (w13s, w2s) loaded non-temporal, as their
 # tiles are: a wave reads each scale line once, and the cached loads were a
-# third of the scale loads' cost. The same bits. Not in K2_OPT: an A/B switch.
+# third of the scale loads' cost. The same bits.
 OPT_SC_NT = 65536
 # Down's weight scales from two loads an expert a wave, not three: the first
 # two K steps' codes are bytes of one dword, which was loaded twice. The same
 # bits. Worth it with OPT_SC_NT only (cached, the second load was nearly
-# free). Not in K2_OPT: an A/B switch.
+# free).
 OPT_DOWN_SC = 131072
 # Gate/up's weight scales from two 4-dword loads a wave a task, not seven
 # 1-dword ones: a K half's codes are 448 consecutive dwords, taken as 512 and
-# handed to their lanes through 2 KB of the wave's LDS. The same bits. Not
-# in K2_OPT: an A/B switch.
+# handed to their lanes through 2 KB of the wave's LDS. The same bits.
 OPT_UG_SCV = 1048576
 # Down issues no batch of operands past the launch's experts: its loop took
 # the next batch under every batch's MFMAs, and after the last one that was a
 # whole batch of zero-range loads (no memory request, but each still issued)
-# ahead of the fold. The same bits. Not in K2_OPT: an A/B switch.
+# ahead of the fold. The same bits.
 OPT_DOWN_TAIL = 128
-# the four of the expert phases that won at 62, 70 and 108 distinct experts
 OPT_EXPERTS = OPT_SC_NT | OPT_DOWN_SC | OPT_UG_SCV | OPT_DOWN_TAIL
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
@@ -139,6 +137,7 @@ K2_OPT = (
     | OPT_RLOG_PARTS
     | OPT_BATCH
     | OPT_FAST
+    | OPT_EXPERTS
 )
 NARROW_ROWS = 8  # this launch's widest step: the sentinel and tagged rows' size
 
