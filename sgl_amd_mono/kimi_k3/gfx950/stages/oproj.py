@@ -30,7 +30,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
-    CM_NT,
     bf16_pair,
     bf16_round,
     ld_i32,
