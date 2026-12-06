@@ -91,7 +91,8 @@ SD0 = k2b.DOWN_TASKS  # 224: the shared down's CTAs
 # o_proj task, 28 gate PART in, 29-32 mix WGT in / MSQ put / MSQ in / x rows
 # issued, 33 route parts in, 34 route table ROUTE in, 36 / 37 lnorm LATR in /
 # LMSQ in, 38-40 up flags in / LN rows in LDS / GEMV done; 43 .. the probe
-TL_POINTS = 80  # 56 .. the expert phases' (k2b.TL_UG_MFMA ..)
+# 56 .. the expert phases' (k2b.TL_UG_MFMA ..), 80 .. the probe build's there
+TL_POINTS = k2b.TL_FINE_END
 TL_LDS = 25  # the record's LDS words in a build without it (its layout as it was)
 
 assert E0 + k2b.R_TASKS + k2b.L_TASKS <= BLOCKS and k2b.G_TASKS <= E0 - O0
@@ -189,9 +190,12 @@ class K2Build(msgspec.Struct, frozen=True):
     fault_site: int = 0
     fault_after: int = 0
     # timing experiments (7: route without its selection; 3 / 4 / 5: gate/up's,
-    # down's, both's weight scales not loaded: wrong results)
+    # down's, both's weight scales not loaded; 6 / 8: down's / gate/up's from one
+    # load, not two: wrong results)
     xp: int = 0
-    probe: bool = False  # a timeline build: the hand-off probe (``probe``)
+    # a timeline build: the hand-off probe (``probe``) and the expert phases'
+    # stamps a wave and an MFMA step (k2b.TL_UG_STEP ..)
+    probe: bool = False
     guint: bool = False  # w13's AITER layout; see stages.moe.MoeBuild
     opt: int = 0  # the OPT_* bits
     ofmt: int = k2a.O_BF16  # o_proj's weight format; see stages.oproj.O_BF16
@@ -617,6 +621,7 @@ def build(key: K2Build):
                 "xflags": NA,
                 "tl_on": key.timeline,
                 "tl_k2": key.timeline,
+                "tl_fine": key.timeline and key.probe,
                 "sc_nt": bool(key.opt & OPT_SC_NT),
                 "down_sc": bool(key.opt & OPT_DOWN_SC),
                 "down_tail": bool(key.opt & OPT_DOWN_TAIL),

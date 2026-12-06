@@ -102,6 +102,7 @@ from sgl_amd_mono.common.sync import (
     shift,
     sreg,
 )
+from sgl_amd_mono.common.guard import clock
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import BETA, LBETA
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
@@ -180,6 +181,33 @@ TL_POINTS = 8  # start, early, sdown, ug, down, lnorm, up, reduce
 # MFMAs (wave 0's); the down task's MFMAs
 TL_ROUNDS = 8
 TL_UG_MFMA, TL_UG_END, TL_DOWN_BATCH, TL_DOWN_MFMA = 56, 64, 72, 76
+# its probe build (``tl_fine``) also stamps, in the expert phases: wave 0 past
+# each of a gate/up task's 14 MFMAs (each takes one more of the task's tiles; a
+# CTA's rounds 0, 1 and its last later one), every wave past the task's last
+# MFMA (the same rounds), and every wave of a down CTA with INTER in LDS, at
+# its first batch's products (the next batch issued), past them, and at and
+# past its last batch's
+TL_UG_STEP = 80
+TL_UG_WAVE = TL_UG_STEP + 3 * (W13_STEPS // 2)
+TL_DN_WAVE = TL_UG_WAVE + 3 * WAVES
+TL_FINE_END = TL_DN_WAVE + 5 * WAVES
+
+
+@flyc.jit
+def _wave_stamp(tls, lane, wave, k):
+    # the barriers: the point stays where it is written
+    rocdl.sched_barrier(0)
+    if lane == 0:
+        fx.ptr_store(clock(), tls + (k + wave))
+    rocdl.sched_barrier(0)
+
+
+def wave_mark(c, k):
+    """K2's probe build: this wave's clock at point ``k`` + its index."""
+    if c.get("tl_fine", False):
+        _wave_stamp(c["tls"], c["lane"], c["wave"], k)
+
+
 # ``ug_scv``: the first of the 512 scale dwords the second K half's two loads
 # take, of its row-group pair's 14 x 64: they end at the pair's last dword
 UG_SCV0 = (W13_STEPS // 2) * 64 - 512  # 384
@@ -1164,7 +1192,7 @@ def ug_loads(c, task, live=None):
         # hands each lane its own through the wave's LDS words
         s0 = e * (2 * RI * (W13_K // 32) // 4) + (rg // 2) * (W13_STEPS // 2) * 64
         s0 = s0 + half * UG_SCV0
-        return av + [
+        sv = [
             fx.Vector(
                 bo.buffer_load(
                     r_s,
@@ -1174,8 +1202,10 @@ def ug_loads(c, task, live=None):
                     cache_modifier=_scale_cm(c),
                 )
             )
-            for q in range(2)
+            for q in range(1 if c["xp"] == 8 else 2)
         ]
+        # xp 8, timing only: one of the two loads (the results are wrong)
+        return av + (sv * 2 if c["xp"] == 8 else sv)
     sw = [
         fx.Int32(
             bo.buffer_load(
@@ -1201,6 +1231,7 @@ def stage_ug(c, task, ops):
     rt = c["rt"]
     # read before the traced branches (a dict lookup inside one is carried state)
     tl_k2 = c.get("tl_k2", False)
+    tl_fine = c.get("tl_fine", False)
     slot = task // UG_GROUPS
     g = task % UG_GROUPS
     half = wave // 4
@@ -1251,6 +1282,10 @@ def stage_ug(c, task, ops):
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
         sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
         acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+        if const_expr(tl_fine):
+            rocdl.sched_barrier(0)
+            mark(c, TL_UG_STEP + fx.min(task // BLOCKS, 2) * (W13_STEPS // 2) + i)
+            rocdl.sched_barrier(0)
         if const_expr(i + 1 < n):
             bw, sb = bw_n, sb_n
     if const_expr(c["xp"] == 2):
@@ -1263,10 +1298,12 @@ def stage_ug(c, task, ops):
             fx.Float32,
         )
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+    if const_expr(tl_fine):
+        wave_mark(c, TL_UG_WAVE + fx.min(task // BLOCKS, 2) * WAVES)
     gpu.barrier()
     if const_expr(tl_k2):
         mark(c, TL_UG_MFMA + fx.min(task // BLOCKS, TL_ROUNDS - 1))
-    if const_expr(c["xp"] not in (0, 3, 4, 5)):
+    if const_expr(c["xp"] not in (0, 3, 4, 5, 6, 8)):
         return
     # thread (token, column): g / u summed over the K halves, SiTUv2
     tt = tid // 32
@@ -1358,6 +1395,7 @@ def load_inter(c):
     for i in range_constexpr(perc):
         if tid + THREADS * i < nc:
             fx.ptr_store(gc[i][0], c["intsc"] + (tid + THREADS * i))
+    wave_mark(c, TL_DN_WAVE)
     gpu.barrier()
 
 
@@ -1388,6 +1426,9 @@ def w2_scales(c, e, rgd, lane, nbytes=None):
     out, words = [], {}
     for st in range(W2_STEPS):
         idx = scale_index(row, st * 4 + lane // 16, 16)
+        if c["xp"] == 6 and st == 2:
+            # timing only: one scale load a slot (the results are wrong)
+            words[1] = words[0]
         if st // 2 not in words:
             words[st // 2] = fx.Int32(
                 bo.buffer_load(
@@ -1508,6 +1549,7 @@ def stage_down(c, rgd, nu, ops0):
     # read before the traced branches (a dict lookup inside one is carried state)
     sent_latr = c.get("sent_latr", False)
     tl_k2 = c.get("tl_k2", False)
+    tl_fine = c.get("tl_fine", False)
     down_tail = c.get("down_tail", False)
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     rt = c["rt"]
@@ -1523,13 +1565,21 @@ def stage_down(c, rgd, nu, ops0):
         # then the last one
         while b0 + WAVES * DOWN_BATCH < nu:
             ops_n = down_loads(c, rgd, nu, b0 + WAVES * DOWN_BATCH)
+            if const_expr(tl_fine):  # noqa: SIM102 (traced)
+                if b0 < WAVES:
+                    wave_mark(c, TL_DN_WAVE + WAVES)
             down_mfmas(c, ops, b0, nu)
             if const_expr(tl_k2):
                 mark(c, TL_DOWN_BATCH + fx.min(b0 // (WAVES * DOWN_BATCH), 3))
+            if const_expr(tl_fine):  # noqa: SIM102 (traced)
+                if b0 < WAVES:
+                    wave_mark(c, TL_DN_WAVE + 2 * WAVES)
             b0 = b0 + WAVES * DOWN_BATCH
             ops = ops_n
+        wave_mark(c, TL_DN_WAVE + 3 * WAVES)
         if b0 < nu:
             down_mfmas(c, ops, b0, nu)
+        wave_mark(c, TL_DN_WAVE + 4 * WAVES)
     else:
         while b0 < nu:
             nb = b0 + WAVES * DOWN_BATCH
