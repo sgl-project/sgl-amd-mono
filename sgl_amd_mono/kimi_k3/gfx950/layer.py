@@ -146,6 +146,14 @@ OPT_UG_SCV = 1048576
 # ahead of the fold. The same bits.
 OPT_DOWN_TAIL = 128
 OPT_EXPERTS = OPT_SC_NT | OPT_DOWN_SC | OPT_UG_SCV | OPT_DOWN_TAIL
+# Down as a stream of slots, not of batches of five: a wave keeps three of its
+# slots' operands in flight, multiplies the oldest and issues the next into
+# the registers that freed (stages.moe.stage_down_win). A batch was waited for
+# whole before the next was issued (2-3 us a round trip), its dead slots
+# multiplied like its live ones, and INTER was polled behind five slots'
+# weights, not three. Replaces OPT_DOWN_TAIL's loop and takes OPT_DOWN_SC's
+# two scale loads a slot. The same bits.
+OPT_DOWN_STREAM = 4
 # o_proj's dead K chunk (a wave's second on waves 4 .. 7, past K = 1536) takes
 # zero-range loads: no memory request for a product stage_o zeroes anyway.
 OPT_O_DEAD = 8192
@@ -625,6 +633,7 @@ def build(key: K2Build):
                 "sc_nt": bool(key.opt & OPT_SC_NT),
                 "down_sc": bool(key.opt & OPT_DOWN_SC),
                 "down_tail": bool(key.opt & OPT_DOWN_TAIL),
+                "down_win": bool(key.opt & OPT_DOWN_STREAM),
                 "tls": lds.tls.ptr,
                 "ln": scratch + fx.Int64(lay["ln"][0]),
                 "shp": scratch + fx.Int64(lay["shp"][0]),
@@ -782,10 +791,16 @@ def build(key: K2Build):
                 k2b.stage_ug(c, task, ops)
             stamp(on, tls, tid, 3)
             if bid < k2b.DOWN_TASKS:
-                dops = k2b.down_loads(c, bid, nu, c["wave"])
-                k2b.load_inter(c)
-                stamp(on, tls, tid, 15)
-                k2b.stage_down(c, bid, nu, dops)
+                if const_expr(key.opt & OPT_DOWN_STREAM):
+                    dops = k2b.down_win_loads(c, bid, nu)
+                    k2b.load_inter(c)
+                    stamp(on, tls, tid, 15)
+                    k2b.stage_down_win(c, bid, nu, dops)
+                else:
+                    dops = k2b.down_loads(c, bid, nu, c["wave"])
+                    k2b.load_inter(c)
+                    stamp(on, tls, tid, 15)
+                    k2b.stage_down(c, bid, nu, dops)
                 stamp(on, tls, tid, 16)
             if const_expr(key.opt & OPT_SDOWN_FIRST):
                 k2b.run_sdown_first(c, bid, w_sd)
