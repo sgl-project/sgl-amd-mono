@@ -46,7 +46,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     dev_emit,
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
-from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile
+from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile, w_preload
 from sgl_amd_mono.kimi_k31.plan import Plan
 
 SOURCES = kernel_sources(__name__)
@@ -559,7 +559,6 @@ def kda_layer(
                 tile = task // gi.ks
                 m0 = (tile // tni) * gi.bm
                 n0 = (tile % tni) * gi.bn
-                pre._rows_wait(ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i)
                 a3 = ka("w_ip", "ip_buf", "cnt", "scratch", "kda_tab")
                 if const_expr(ip_fmt != wfmt.BF16):
                     kargs3 = pre._kda_args(a3.kda_tab)
@@ -576,6 +575,23 @@ def kda_layer(
                 else:
                     ip_scale = None
                     w_ip_ptr, w_ip_n0, w_ip_lim = a3.w_ip, n0, nin
+                wpre = w_preload(
+                    tid,
+                    w_ip_ptr,
+                    H,
+                    nin,
+                    n0,
+                    sk * kti,
+                    kti,
+                    gi.bm,
+                    gi.bn,
+                    DEPTH,
+                    None,
+                    ip_fmt,
+                    w_ip_lim,
+                    w_ip_n0,
+                )
+                pre._rows_wait(ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i)
                 mma_tile(
                     tid,
                     xa,
@@ -602,6 +618,7 @@ def kda_layer(
                     w_scale=ip_scale,
                     wn_lim=w_ip_lim,
                     wn0=w_ip_n0,
+                    wpre=wpre,
                 )
                 _arrive_all(
                     tid,
@@ -651,8 +668,11 @@ def kda_layer(
                 tile = task // go.ks
                 m0 = (tile // tno) * go.bm
                 n0 = (tile % tno) * go.bn
-                _heads_wait(ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD)
                 a4 = ka("core", "wo", "acc_o", "cnt", "kda_tab")
+                wpre = w_preload(
+                    tid, a4.wo, KO, H, n0, sk * kto, kto, go.bm, go.bn, DEPTH, None, o_fmt
+                )
+                _heads_wait(ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD)
                 o_scale = (
                     pre._kda_args(a4.kda_tab)["w_o_scale"]
                     if o_fmt != wfmt.BF16
@@ -683,6 +703,7 @@ def kda_layer(
                     CM_DEV,
                     wfmt=o_fmt,
                     w_scale=o_scale,
+                    wpre=wpre,
                 )
                 _arrive_all(
                     tid,
@@ -762,10 +783,13 @@ def kda_layer(
                 tile = task // gf.ks
                 m0 = (tile // tnf) * gf.bm
                 n0 = (tile % tnf) * gf.bn
+                a6 = ka("wf", "cnt", "scratch")
+                wpre = w_preload(
+                    tid, a6.wf, H, nf, n0, sk * ktf, ktf, gf.bm, gf.bn, DEPTH, wrow_f
+                )
                 post._front_wait(
                     co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
                 )
-                a6 = ka("wf", "cnt", "scratch")
                 fbuf = sp(a6, "fbuf")
                 mma_tile(
                     tid,
@@ -790,6 +814,7 @@ def kda_layer(
                     atomic_lin(fbuf, nf, n0, m, nf, False),
                     cl,
                     wrow=wrow_f,
+                    wpre=wpre,
                 )
                 _arrive_all(
                     tid,
@@ -948,6 +973,9 @@ def kda_layer(
                 m0 = (task // tns) * gs.bm
                 n0 = (task % tns) * gs.bn
                 rows = fx.min(m0 + gs.bm, m) - m0
+                wpre = w_preload(
+                    tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
+                )
                 if tid < rows:
                     cf["poll"]([(hmark, m0 + tid, 1)])
                 gpu.barrier()
@@ -974,6 +1002,7 @@ def kda_layer(
                     None,
                     cl,
                     CM_DEV,
+                    wpre=wpre,
                 )
             stamp(timeline, tls, tid, 12)
             # ---- DSpark capture of the previous layer

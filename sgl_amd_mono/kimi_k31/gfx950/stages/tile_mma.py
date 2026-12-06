@@ -72,15 +72,30 @@ def _shuffle(tid, lane, wave, acc, cl, bm, bn, tm, tn, wy, wx, m0, lin):
 
 
 def _loads(
-    tid, xr, ldx, m, m0, wr, ldw, n, n0, k0, bm, bn, xcm=0, wrow=None, wfmt=BF16
+    tid,
+    xr,
+    ldx,
+    m,
+    m0,
+    wr,
+    ldw,
+    n,
+    n0,
+    k0,
+    bm,
+    bn,
+    xcm=0,
+    wrow=None,
+    wfmt=BF16,
+    part="xw",
 ):
     """One K step's pieces: x rows m0 .. + bm, W rows n0 .. + bn (clamped; ``wrow`` maps a
-    W row to the row it is stored at; ``wfmt`` selects bf16 or FP8/FP8-shuffled W loads)."""
+    W row to the row it is stored at; ``wfmt`` selects bf16 or FP8/FP8-shuffled W loads).
+    ``part``: "x" or "w" issues only that operand's pieces."""
     out = []
     for is_w, rows, base, r, ld, lim, cm, rmap in (
-        (False, bm, m0, xr, ldx, m, xcm, None),
-        (True, bn, n0, wr, ldw, n, CM_NT, wrow),
-    ):
+        ((False, bm, m0, xr, ldx, m, xcm, None),) if "x" in part else ()
+    ) + (((True, bn, n0, wr, ldw, n, CM_NT, wrow),) if "w" in part else ()):
         tot = rows * PIECES
         for i in range_constexpr((tot + THREADS - 1) // THREADS):
             e = (
@@ -158,6 +173,7 @@ def mma_tile(
     w_scale=None,
     wn_lim=None,
     wn0=None,
+    wpre=None,
 ):
     """One task: K columns k0 .. k0 + kt of the [bm, bn] tile at (m0, n0);
     ``emit(row, col, v, live)`` gets 4 output columns n0 + col .. of token
@@ -168,7 +184,8 @@ def mma_tile(
     is stored at (W rows gathered from slices of one buffer). ``wfmt`` + ``w_scale``:
     read FP8 / FP8-shuffled W, widen into LDS, and apply the fp32 per-row scale to the
     accumulators before emit/shuffle. ``wn_lim`` / ``wn0``: row limit and base inside
-    ``w`` when ``w`` is a sub-table of the global ``[0, n)`` output rows."""
+    ``w`` when ``w`` is a sub-table of the global ``[0, n)`` output rows. ``wpre``: the
+    first K steps' W pieces already issued (``w_preload``, before the task's x wait)."""
     assert wm * wn == WAVES and kt % BK == 0
     lane, wave = tid % 64, tid // 64
     tm, tn = bm // wm, bn // wn
@@ -181,7 +198,7 @@ def mma_tile(
     steps = kt // BK
     acc = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)] for _ in range(mt)]
 
-    def loads(j):
+    def loads(j, part="xw"):
         return _loads(
             tid,
             xr,
@@ -198,9 +215,14 @@ def mma_tile(
             xcm,
             wrow,
             wfmt,
+            part,
         )
 
-    pend = [loads(j) for j in range(min(depth, steps))]
+    if const_expr(wpre is not None):
+        assert len(wpre) == min(depth, steps)
+        pend = [loads(j, "x") + wpre[j] for j in range(min(depth, steps))]
+    else:
+        pend = [loads(j) for j in range(min(depth, steps))]
     rocdl.sched_barrier(0)
     _store(pend.pop(0), xs, ws, 0, bm, bn, wfmt)
     if depth < steps:
@@ -245,6 +267,50 @@ def mma_tile(
             row = m0 + wy * tm + t * 16 + lane % 16
             col = wx * tn + b * 16 + 4 * (lane // 16)
             emit(row, col, acc[t][b], None)
+
+
+def w_preload(
+    tid,
+    w,
+    ldw,
+    n,
+    n0,
+    k0,
+    kt,
+    bm,
+    bn,
+    depth=DEPTH,
+    wrow=None,
+    wfmt=BF16,
+    wn_lim=None,
+    wn0=None,
+):
+    """The W pieces of a task's first ``depth`` K steps (``mma_tile``'s ``wpre``): the
+    weights need no hand-off, so a CTA issues them before it waits for its x."""
+    wr = rsrc(w)
+    w_lim = n if wn_lim is None else wn_lim
+    w_base = n0 if wn0 is None else wn0
+    return [
+        _loads(
+            tid,
+            None,
+            0,
+            0,
+            0,
+            wr,
+            ldw,
+            w_lim,
+            w_base,
+            k0 + j * BK,
+            bm,
+            bn,
+            0,
+            wrow,
+            wfmt,
+            "w",
+        )
+        for j in range(min(depth, kt // BK))
+    ]
 
 
 _BUILDS: dict = {}
