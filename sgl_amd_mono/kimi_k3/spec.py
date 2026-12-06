@@ -83,7 +83,8 @@ logger = logging.getLogger(__name__)
 TP_SIZE = 8
 # K2's OPT_* bits (gfx950/layer.py), each bit for bit the launch without it. The
 # value replaces layer.K2_OPT, the default: 891 is the launch before OPT_FAST,
-# 2622331 the one before OPT_EXPERTS.
+# 2622331 the one before OPT_EXPERTS, 3867643 before OPT_O_DEAD and
+# OPT_SLICE_SPLIT.
 K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 # The MLA (DSA) layers' projection front as one launch (gfx950/attention/mla_pre.py):
 # AttnRes, fused_qkv_a, the q / kv norms, q_b, g_proj and the indexer's wk,

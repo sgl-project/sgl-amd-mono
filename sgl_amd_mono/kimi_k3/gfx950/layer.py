@@ -133,12 +133,11 @@ OPT_DOWN_TAIL = 128
 OPT_EXPERTS = OPT_SC_NT | OPT_DOWN_SC | OPT_UG_SCV | OPT_DOWN_TAIL
 # o_proj's dead K chunk (a wave's second on waves 4 .. 7, past K = 1536) takes
 # zero-range loads: no memory request for a product stage_o zeroes anyway.
-# Off by default: an A/B switch.
 OPT_O_DEAD = 8192
 # the seam's first half polls the o_proj all-reduce (two items a thread) while
 # the second half computes the block sources' slice rows (they do not wait on
 # it); the prefix rows after. Needs OPT_SENT; replaces OPT_PRELOAD's loads.
-# The same bits. Off: an A/B switch.
+# The same bits.
 OPT_SLICE_SPLIT = 1 << 24
 OPT_SENTS = OPT_SENT | OPT_SENT_LATR | OPT_SENT_FINAL
 K2_OPT = (
@@ -150,6 +149,8 @@ K2_OPT = (
     | OPT_BATCH
     | OPT_FAST
     | OPT_EXPERTS
+    | OPT_O_DEAD
+    | OPT_SLICE_SPLIT
 )
 NARROW_ROWS = 8  # this launch's widest step: the sentinel and tagged rows' size
 
