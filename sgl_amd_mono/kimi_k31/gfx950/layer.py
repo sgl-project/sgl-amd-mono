@@ -674,7 +674,18 @@ def kda_layer(
                 n0 = (tile % tno) * go.bn
                 a4 = ka("core", "wo", "acc_o", "cnt", "kda_tab")
                 wpre = w_preload(
-                    tid, a4.wo, KO, H, n0, sk * kto, kto, go.bm, go.bn, DEPTH, None, o_fmt
+                    tid,
+                    a4.wo,
+                    KO,
+                    H,
+                    n0,
+                    sk * kto,
+                    kto,
+                    go.bm,
+                    go.bn,
+                    DEPTH,
+                    None,
+                    o_fmt,
                 )
                 _heads_wait(ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD)
                 o_scale = (

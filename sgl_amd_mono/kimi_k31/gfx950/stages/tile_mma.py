@@ -370,9 +370,7 @@ def standalone(
         else:
             emit = None
             lin = atomic_lin(out, n, n0, m, n, mode == "linbf")
-        wpre = (
-            w_preload(tid, w, k, n, n0, sk * kt, kt, bm, bn, depth) if pre else None
-        )
+        wpre = w_preload(tid, w, k, n, n0, sk * kt, kt, bm, bn, depth) if pre else None
         mma_tile(
             tid,
             x,
