@@ -477,6 +477,9 @@ def kda_layer(
                 tile = task // gu.ks
                 m0 = (tile // tnu) * gu.bm
                 n0 = (tile % tnu) * gu.bn
+                wpre = w_preload(
+                    tid, a.w_up, LAT, SL, n0, sk * ktu, ktu, gu.bm, gu.bn, DEPTH
+                )
                 pre._rows_wait(ca, "lagf_own", m0, gu.bm, m, (sk * ktu) // LSL, nown_u)
                 pre._row_rms(ca, m0, gu.bm, m, eps_n, rmsl)
                 e_, add = atomic_lin(a.acc_u, SL, n0, m, SL, True)
@@ -507,6 +510,7 @@ def kda_layer(
                     DEPTH,
                     (e_, scaled),
                     cl,
+                    wpre=wpre,
                 )
                 _arrive_all(tid, a.cnt, tile, gu.ks, slot, CNT_STRIDE)
                 r0 = m0 + sk * rb_u
