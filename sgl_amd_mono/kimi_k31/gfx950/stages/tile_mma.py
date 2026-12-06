@@ -318,14 +318,16 @@ def w_preload(
 _BUILDS: dict = {}
 
 
-def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="part"):
+def standalone(
+    m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="part", pre=False
+):
     """Grid (n tiles, ks, m tiles): bf16 out[m, n] at ks = 1; with ks > 1 by
     ``mode``: "part" f32 partials out[ks, m, n] that the consumer sums, "atom"
     f32 adds into a zeroed out[m, n], "atombf" packed bf16x2 adds into a zeroed
     bf16 out[m, n]; "lin" / "linbf" the same adds after an LDS shuffle, lane
     contiguous."""
     keyed = key_tuple(locals(), SOURCES)
-    key = (m, n, k, bm, bn, wm, wn, ks, depth, mode)
+    key = (m, n, k, bm, bn, wm, wn, ks, depth, mode, pre)
     if key in _BUILDS:
         return _BUILDS[key]
     kt = k // ks
@@ -346,7 +348,9 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
         ab: AbLds
         c: CLds
 
-    name = f"k31_mma_m{m}_n{n}_k{k}_t{bm}x{bn}_w{wm}x{wn}_ks{ks}_d{depth}_{mode}"
+    name = f"k31_mma_m{m}_n{n}_k{k}_t{bm}x{bn}_w{wm}x{wn}_ks{ks}_d{depth}_{mode}" + (
+        "_pre" if pre else ""
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def mma_kernel(x: Int64, w: Int64, out: Int64):
@@ -366,6 +370,9 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
         else:
             emit = None
             lin = atomic_lin(out, n, n0, m, n, mode == "linbf")
+        wpre = (
+            w_preload(tid, w, k, n, n0, sk * kt, kt, bm, bn, depth) if pre else None
+        )
         mma_tile(
             tid,
             x,
@@ -388,6 +395,7 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
             depth,
             lin,
             cl,
+            wpre=wpre,
         )
 
     @flyc.jit
