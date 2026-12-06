@@ -146,6 +146,13 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
 
 
 _BUILDS: dict = {}
+# Option bits (``kda_layer(opt=)``; wide.py: SGLANG_AMD_MONO_K31_WIDE_OPT), for buckets of up to OPT_SMALL_ROWS
+# rows; the outputs are the same. A bit that does not apply to a bucket is dropped from its build: the kernel
+# is the one built without it.
+OPT_SDOWN_PLACE = (
+    1  # shared down tasks from CTA m on: not behind the route rows of CTAs 0 .. m - 1
+)
+OPT_SMALL_ROWS = 64
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
 
@@ -176,6 +183,7 @@ def kda_layer(
     o_fmt=wfmt.BF16,
     state_bf16=False,
     ring=True,
+    opt=0,
 ):
     """Build the layer launch; returns (launch, plan). Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj
@@ -205,7 +213,7 @@ def kda_layer(
     rows of ``wf`` this rank's front rows start at, when ``wf`` is SGLang's merged front weight (no copy); None:
     ``wf`` holds this rank's [router | latent down | shared gate_up] rows contiguously. ``up_norm``: ``w_up`` is
     SGLang's up projection rows as is and ``bias`` continues with the latent norm weight (f32 [LAT]), which the
-    MoE tail scales the gathered latent by (else ``w_up`` is ``pre.fold_up``'s copy)."""
+    MoE tail scales the gathered latent by (else ``w_up`` is ``pre.fold_up``'s copy). ``opt``: OPT_* bits."""
     # sort: False / None (off), True or "sgl" (SGLang's BM32 small sort + mxfp8 quant), "aux16" (aiter's BM16 aux sort)
     sort = ("sgl" if sort is True else sort) or None
     assert sort is None or sort in mf.SORT_KINDS, sort
@@ -239,6 +247,7 @@ def kda_layer(
         o_fmt,
         state_bf16,
         ring,
+        opt,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -304,6 +313,18 @@ def kda_layer(
     )
     sort_cta = (BLOCKS - 1) if sort_post_situ else (BLOCKS - m - 1)
     help0 = sort_cta - mf.SORT_HELPERS  # place_codes CTAs: help0 .. sort_cta - 1
+    # opt: the first CTA of the shared down tasks (0: as without the bit). The route rows hold CTAs 0 .. m - 1 until
+    # their top-k is out, the sort CTA and its helpers sit below the situ rows' CTAs: the tasks go in between
+    sd_end = (help0 if sort_q else sort_cta) if sort else BLOCKS - m
+    sd_base = (
+        m
+        if opt & OPT_SDOWN_PLACE
+        and m <= OPT_SMALL_ROWS
+        and not sort_post_situ
+        and m + n_s <= sd_end
+        else 0
+    )
+    opt_tag = OPT_SDOWN_PLACE if sd_base else 0
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R
@@ -376,6 +397,7 @@ def kda_layer(
         + (f"_ow{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + ("_sb" if state_bf16 else "")
         + ("_nr" if not ring else "")
+        + (f"_o{opt_tag}" if opt_tag else "")
         + "_cs_pH_rp"
     )
 
@@ -982,7 +1004,9 @@ def kda_layer(
                         sl.sb.ptr,
                     )
             stamp(timeline, tls, tid, 11)
-            for task in range(bid, n_s, BLOCKS):
+            for task in range(
+                first_task(bid, sd_base) if sd_base else bid, n_s, BLOCKS
+            ):
                 a9 = ka("w_sd", "sh_out", "scratch")
                 hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
                 m0 = (task // tns) * gs.bm

@@ -323,6 +323,12 @@ def _launch_sort(b):
     return kind
 
 
+def _layer_opt() -> int:
+    """The KDA layer launch's option bits (``gfx950.layer.OPT_*``, small buckets only):
+    ``SGLANG_AMD_MONO_K31_WIDE_OPT``, 0 (none) unless set."""
+    return int(os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT", "0"))
+
+
 def _sort_views(buf, m, kind="sgl"):
     """Tensor views of the launch's sort buffer (``moe_front.sort_layout``): as SGLang's small sort returns them
     ("sgl"), or under ``register_presorted_moe``'s key names ("aux16")."""
@@ -1036,6 +1042,7 @@ class Wide:
             o_fmt=pk.o_fmt,
             state_bf16=self.state_bf16,
             ring=self.ring,
+            opt=_layer_opt(),
         )[0]
 
     def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot):
