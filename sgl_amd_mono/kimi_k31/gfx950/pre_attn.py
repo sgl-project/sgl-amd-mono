@@ -326,6 +326,8 @@ def _push_all(c, bid, m, lat_p, sh_p):
     rank = c["rank"]
     nt = m * TP
     rounds = (nt + BLOCKS - 1) // BLOCKS
+    waves = THREADS // 64
+    assert rounds <= THREADS, (m, rounds)
     tasks = []
     for r in range_constexpr(rounds):
         t = bid + r * BLOCKS
@@ -376,7 +378,9 @@ def _push_all(c, bid, m, lat_p, sh_p):
     gpu.barrier()
     for r in range_constexpr(rounds):
         live, row, j = tasks[r]
-        if (tid == 64 * r) & live:
+        # task r's thread: lane r // waves of wave r % waves. Thread 64 r alone does not
+        # exist past THREADS / 64 tasks (m > 256 rows), and its row's flag was never set
+        if (tid == 64 * (r % waves) + r // waves) & live:
             c["put"](c["rsf_of"](j), rank * m + row, fx.Int32(1))
 
 
