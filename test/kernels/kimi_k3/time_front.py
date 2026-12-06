@@ -192,7 +192,9 @@ def main():
         help="K1 with the ReplaySSM ring (no state a token written)",
     )
     ap.add_argument(
-        "--tiled", action="store_true", help="K1's in_proj / the MLA front's stage 1-2 weights in wfmt.BF16_TILED"
+        "--tiled",
+        action="store_true",
+        help="K1's in_proj / the MLA front's stage 1-2 weights in wfmt.BF16_TILED",
     )
     ap.add_argument(
         "--qn", type=int, default=0, help="1: the MLA front with its absorb (stage 3)"

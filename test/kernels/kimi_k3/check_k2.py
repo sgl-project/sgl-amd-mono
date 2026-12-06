@@ -262,7 +262,9 @@ def main():
     fails, seen, first = [], {}, {}
     # an FP8 o_proj's prefix and seam are scored on their own bounds (spec.NUMERICS)
     seam = "k2" if args.o_proj == "bf16" else "k2_fp8"
-    for tag, reset in (("accumulate", False), ("reset", True)) if "r" in args.parts else ():
+    for tag, reset in (
+        (("accumulate", False), ("reset", True)) if "r" in args.parts else ()
+    ):
         epoch[0].add_(1)
         out, prefix, key = run(
             k2, w, scratch, reset=reset, peers=peers, epoch=epoch,
@@ -314,7 +316,9 @@ def main():
     # The folded launch (the serving form): the seam reads the stream in place
     # and the reduce writes out + the updated prefix, which must be bit for bit
     # the unfolded launch's torch add. The input must stay untouched.
-    for tag, reset in (("accumulate", False), ("reset", True)) if "r" in args.parts else ():
+    for tag, reset in (
+        (("accumulate", False), ("reset", True)) if "r" in args.parts else ()
+    ):
         before = w["prefix"].clone()
         epoch[0].add_(1)
         plain, plain_prefix, _ = run(

@@ -138,9 +138,7 @@ H_Q0 = H_SEAM0 + H_SEAM * (NA - S1_EXTRA)
 H_N1 = H_Q0 + 2 * G_Q
 H_N = S2 - H_N1
 H_N_G0 = NCTA1 - 1 - H_N
-TL_POINTS = (
-    8  # start, slice / x seen, gate / x in LDS, mix / dot, stage 1, stage 2, q latent, end
-)
+TL_POINTS = 8  # start, slice / x seen, gate / x in LDS, mix / dot, stage 1, stage 2, q latent, end
 
 # the absorb's tasks on the first seam CTAs: free once the q_b groups are out
 assert S1_EXTRA <= NA and 0 < H_N and G_Q <= H_N_G0 and S3_TASKS <= NA

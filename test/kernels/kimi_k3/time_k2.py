@@ -12,8 +12,8 @@ one eager launch with events. Prints every rank's median and the max over ranks
 import argparse
 import os
 import statistics
-import time
 import sys
+import time
 
 import torch
 import torch.distributed as dist
@@ -26,6 +26,7 @@ def sync_graph(rank, cpu, dev, epoch):
     """--sync 2: a graph of a one-CTA peer barrier, replayed before the first
     event, so a launch is timed from the moment its rank left the barrier."""
     import peer_sync
+
     from sgl_amd_mono.common.peer import PeerBuffer
 
     sp = PeerBuffer(4096, cpu, rank, check_common.TP, dev)
@@ -142,7 +143,9 @@ def main():
     )
 
     if args.arms:
-        return ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, junk)
+        return ab(
+            args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, junk
+        )
 
     keys = []
 
@@ -304,8 +307,14 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
                     # to the last CTA at each of TL_MARKS
                     t = arm["tl"].double()
                     t0 = t[:, 0][t[:, 0] > 0].min()
-                    marks.append([((t[:, k].max() - t0) / 100).item() for k in TL_MARKS])
-                if arm["tl"] is not None and it >= args.iters and rnd == args.rounds - 1:
+                    marks.append(
+                        [((t[:, k].max() - t0) / 100).item() for k in TL_MARKS]
+                    )
+                if (
+                    arm["tl"] is not None
+                    and it >= args.iters
+                    and rnd == args.rounds - 1
+                ):
                     d = f"{args.timeline}/arm{i}"
                     os.makedirs(d, exist_ok=True)
                     torch.save(arm["tl"].cpu(), f"{d}/r{rank}_{it}.pt")
@@ -315,7 +324,9 @@ def ab(args, k2, check_k2, lifted, w0, scratch, peers, epoch, rank, dev, cpu, ju
             dist.all_gather_object(out, statistics.median(times), group=cpu)
             arm["meds"].append((statistics.mean(out), max(out)))
             if marks:
-                med = [statistics.median(m[j] for m in marks) for j in range(len(TL_MARKS))]
+                med = [
+                    statistics.median(m[j] for m in marks) for j in range(len(TL_MARKS))
+                ]
                 outm = [None] * check_common.TP
                 dist.all_gather_object(outm, med, group=cpu)
                 arm.setdefault("marks", []).append(
