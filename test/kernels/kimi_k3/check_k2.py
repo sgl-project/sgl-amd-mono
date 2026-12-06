@@ -316,8 +316,8 @@ def main():
     bits = [
         k2.OPT_SENT, k2.OPT_PRELOAD, k2.OPT_TAG_X, k2.OPT_SENT_LATR,
         k2.OPT_SENT_FINAL, k2.OPT_SDOWN_FIRST, k2.OPT_RLOG_PARTS, k2.OPT_BATCH,
-        k2.K2_OPT, k2.K2_OPT | k2.OPT_OPROJ_ORDER, k2.K2_OPT | k2.OPT_LMSQ_W1,
-        k2.K2_OPT | k2.OPT_FAST,
+        k2.K2_OPT, k2.K2_OPT & ~k2.OPT_OPROJ_ORDER, k2.K2_OPT & ~k2.OPT_LMSQ_W1,
+        k2.K2_OPT & ~k2.OPT_FAST,
     ]  # fmt: skip
     layer_no = 0
     for tag, reset in (("accumulate", False), ("reset", True)):

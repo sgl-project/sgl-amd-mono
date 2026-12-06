@@ -81,9 +81,8 @@ from sgl_amd_mono.kimi_k3 import (
 logger = logging.getLogger(__name__)
 
 TP_SIZE = 8
-# K2's OPT_* bits (gfx950/layer.py: sentinel all-reduces, preloads, tagged x rows,
-# router partials, batched polls), each bit for bit the launch without it; unset
-# is layer.K2_OPT, all of them.
+# K2's OPT_* bits (gfx950/layer.py), each bit for bit the launch without it. The
+# value replaces layer.K2_OPT, the default: 891 is the launch before OPT_FAST.
 K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 # The MLA (DSA) layers' projection front as one launch (gfx950/attention/mla_pre.py):
 # AttnRes, fused_qkv_a, the q / kv norms, q_b, g_proj and the indexer's wk,
