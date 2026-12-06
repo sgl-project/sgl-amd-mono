@@ -318,13 +318,16 @@ def route_row(
     moe_out=None,
     cnt=None,
     cnt_word=0,
+    slim=False,
 ):
     """The row's gathered latent -> the experts' input; top-16 of the gathered logits
     (and the logits themselves -> ``logits_out`` f32 [m, 896], for SGLang's own top-k).
     ``moe_out`` (sort builds): also the row of ``moe_out`` bf16 [m, 3584] zeroed (stage 2 accumulates), ids /
     weights at device scope, then one count in ``cnt`` word ``cnt_word`` (``sort_rows`` waits for m).
     ``qout`` ("sgl" sort builds): also the row's mxfp8 quant -> ``qout`` fp8 [m, 3584] and its e8m0 codes ->
-    ``tscale`` [m, 112] by token."""
+    ``tscale`` [m, 112] by token. ``slim``: the same picks and weights from a lighter top-k: the tie rank and
+    the expert in one word (what the pops compare anyway), the lane sort on its 14 real wires (the two pad
+    wires of the 16-wire network never move)."""
     tid = c["tid"]
     lane, wave = tid % 64, tid // 64
     nt = gathered_tiles(bn)
@@ -372,70 +375,74 @@ def route_row(
     if const_expr(logits_out is not None):
         for e in range(tid, E, THREADS):
             bo.buffer_store(_ld_sys(rg, row * E + e), rsrc(logits_out), row * E + e)
-    if wave == 0:
-        # max-extraction (as the K3 K2 launch, mono/kimi-k31 05dfa48): each lane sorts its 14 candidates (expert
-        # lane + 64 i; key descending, an exact tie by aiter's legacy tie rank, as SGLang's topk_reg_kernel), then
-        # 16 rounds of a wave max pop the heads; pick k lands in lane k, ranked. Weights: sigmoid / sum in pick
-        # order with an IEEE 1 / sum, as aiter's emit_legacy_ordered_topk.
-        per = E // 64
-        ks, ids, sg, rk = [], [], [], []
-        for i in range_constexpr(per):
-            e = lane + 64 * i
-            s = _sigmoid_aiter(_ld_sys(rg, row * E + e))
-            ks.append(_okey(s + ld_f32(bias, e)))
-            ids.append(fx.Int32(e))
-            sg.append(s.bitcast(fx.Int32))
-            rk.append(_tie_rank(fx.Int32(e)))
-        ks += [fx.Uint32(0)] * (SLOTS - per)
-        ids += [fx.Int32(1023)] * (SLOTS - per)
-        sg += [fx.Int32(0)] * (SLOTS - per)
-        rk += [fx.Int32(4095)] * (SLOTS - per)
-        for x, y in NET:
-            first = (ks[x] > ks[y]) | ((ks[x] == ks[y]) & (rk[x] < rk[y]))
-            kx, ky, ix, iy, sx, sy = ks[x], ks[y], ids[x], ids[y], sg[x], sg[y]
-            rx, ry = rk[x], rk[y]
-            ks[x], ks[y] = first.select(kx, ky), first.select(ky, kx)
-            ids[x], ids[y] = first.select(ix, iy), first.select(iy, ix)
-            sg[x], sg[y] = first.select(sx, sy), first.select(sy, sx)
-            rk[x], rk[y] = first.select(rx, ry), first.select(ry, rx)
-        ks = [fx.Int32(k) for k in ks] + [fx.Int32(0)]
-        ids = ids + [fx.Int32(1023)]
-        sg = sg + [fx.Int32(0)]
-        rk = rk + [fx.Int32(4095)]
-        tot, sel_i, sel_s = fx.Float32(0.0), fx.Int32(0), fx.Int32(0)
-        for k in range_constexpr(TOPK):
-            mx = wave_umax(ks[0])
-            # among the heads at the max key, the lowest tie rank; rank and expert packed in one word
-            best = wave_umax(
-                (ks[0] == mx).select(
-                    ((fx.Int32(4095) - rk[0]) << 10) | ids[0], fx.Int32(0)
+    if const_expr(slim):
+        if wave == 0:
+            _topk_slim(rg, row, lane, bias, topk_ids, topk_w, cm_rt)
+    else:
+        if wave == 0:
+            # max-extraction (as the K3 K2 launch, mono/kimi-k31 05dfa48): each lane sorts its 14 candidates (expert
+            # lane + 64 i; key descending, an exact tie by aiter's legacy tie rank, as SGLang's topk_reg_kernel), then
+            # 16 rounds of a wave max pop the heads; pick k lands in lane k, ranked. Weights: sigmoid / sum in pick
+            # order with an IEEE 1 / sum, as aiter's emit_legacy_ordered_topk.
+            per = E // 64
+            ks, ids, sg, rk = [], [], [], []
+            for i in range_constexpr(per):
+                e = lane + 64 * i
+                s = _sigmoid_aiter(_ld_sys(rg, row * E + e))
+                ks.append(_okey(s + ld_f32(bias, e)))
+                ids.append(fx.Int32(e))
+                sg.append(s.bitcast(fx.Int32))
+                rk.append(_tie_rank(fx.Int32(e)))
+            ks += [fx.Uint32(0)] * (SLOTS - per)
+            ids += [fx.Int32(1023)] * (SLOTS - per)
+            sg += [fx.Int32(0)] * (SLOTS - per)
+            rk += [fx.Int32(4095)] * (SLOTS - per)
+            for x, y in NET:
+                first = (ks[x] > ks[y]) | ((ks[x] == ks[y]) & (rk[x] < rk[y]))
+                kx, ky, ix, iy, sx, sy = ks[x], ks[y], ids[x], ids[y], sg[x], sg[y]
+                rx, ry = rk[x], rk[y]
+                ks[x], ks[y] = first.select(kx, ky), first.select(ky, kx)
+                ids[x], ids[y] = first.select(ix, iy), first.select(iy, ix)
+                sg[x], sg[y] = first.select(sx, sy), first.select(sy, sx)
+                rk[x], rk[y] = first.select(rx, ry), first.select(ry, rx)
+            ks = [fx.Int32(k) for k in ks] + [fx.Int32(0)]
+            ids = ids + [fx.Int32(1023)]
+            sg = sg + [fx.Int32(0)]
+            rk = rk + [fx.Int32(4095)]
+            tot, sel_i, sel_s = fx.Float32(0.0), fx.Int32(0), fx.Int32(0)
+            for k in range_constexpr(TOPK):
+                mx = wave_umax(ks[0])
+                # among the heads at the max key, the lowest tie rank; rank and expert packed in one word
+                best = wave_umax(
+                    (ks[0] == mx).select(
+                        ((fx.Int32(4095) - rk[0]) << 10) | ids[0], fx.Int32(0)
+                    )
                 )
-            )
-            expert = best & 1023
-            sig = read_lane_i32(
-                sg[0], expert % 64
-            )  # the winner's sigmoid, before its lane pops its head
-            hit = (ks[0] == mx) & (ids[0] == expert)
-            ks = [hit.select(ks[i + 1], ks[i]) for i in range(SLOTS)] + [ks[-1]]
-            ids = [hit.select(ids[i + 1], ids[i]) for i in range(SLOTS)] + [ids[-1]]
-            sg = [hit.select(sg[i + 1], sg[i]) for i in range(SLOTS)] + [sg[-1]]
-            rk = [hit.select(rk[i + 1], rk[i]) for i in range(SLOTS)] + [rk[-1]]
-            tot = tot + sig.bitcast(fx.Float32)
-            sel_i = write_lane_i32(expert, k, sel_i)
-            sel_s = write_lane_i32(sig, k, sel_s)
-        inv = div_rn(
-            fx.Float32(1.0), tot, hw_rcp(tot)
-        )  # IEEE 1 / sum (aiter: routed_scaling_factor / total)
-        if lane < TOPK:
-            bo.buffer_store(
-                sel_i, rsrc(topk_ids), row * TOPK + lane, cache_modifier=cm_rt
-            )
-            bo.buffer_store(
-                sel_s.bitcast(fx.Float32) * inv,
-                rsrc(topk_w),
-                row * TOPK + lane,
-                cache_modifier=cm_rt,
-            )
+                expert = best & 1023
+                sig = read_lane_i32(
+                    sg[0], expert % 64
+                )  # the winner's sigmoid, before its lane pops its head
+                hit = (ks[0] == mx) & (ids[0] == expert)
+                ks = [hit.select(ks[i + 1], ks[i]) for i in range(SLOTS)] + [ks[-1]]
+                ids = [hit.select(ids[i + 1], ids[i]) for i in range(SLOTS)] + [ids[-1]]
+                sg = [hit.select(sg[i + 1], sg[i]) for i in range(SLOTS)] + [sg[-1]]
+                rk = [hit.select(rk[i + 1], rk[i]) for i in range(SLOTS)] + [rk[-1]]
+                tot = tot + sig.bitcast(fx.Float32)
+                sel_i = write_lane_i32(expert, k, sel_i)
+                sel_s = write_lane_i32(sig, k, sel_s)
+            inv = div_rn(
+                fx.Float32(1.0), tot, hw_rcp(tot)
+            )  # IEEE 1 / sum (aiter: routed_scaling_factor / total)
+            if lane < TOPK:
+                bo.buffer_store(
+                    sel_i, rsrc(topk_ids), row * TOPK + lane, cache_modifier=cm_rt
+                )
+                bo.buffer_store(
+                    sel_s.bitcast(fx.Float32) * inv,
+                    rsrc(topk_w),
+                    row * TOPK + lane,
+                    cache_modifier=cm_rt,
+                )
     if const_expr(sorted_build):
         # the row's ids / weights / codes out of this CTA before it counts (sort_rows reads them on one CTA)
         rocdl.s_waitcnt(vmcnt=0)
@@ -447,6 +454,53 @@ def route_row(
             )
             fx.llvm.atomic_add(ptr, fx.Int32(1), syncscope="agent")
     gpu.barrier()
+
+
+@flyc.jit
+def _topk_slim(rg, row, lane, bias, topk_ids, topk_w, cm_rt):
+    """``route_row``'s top-16 (same picks, same order, same weights): a candidate is (key, tie word, sigmoid),
+    the tie word ((4095 - tie rank) << 10) | expert, larger first on equal keys; a spent lane's head is
+    (0, 1023, 0), as the 16-wire lists' pad slots."""
+    per = E // 64
+    ks, pk, sg = [], [], []
+    for i in range_constexpr(per):
+        e = lane + 64 * i
+        s = _sigmoid_aiter(_ld_sys(rg, row * E + e))
+        ks.append(_okey(s + ld_f32(bias, e)))
+        pk.append(((fx.Int32(4095) - _tie_rank(fx.Int32(e))) << 10) | fx.Int32(e))
+        sg.append(s.bitcast(fx.Int32))
+    for x, y in NET:
+        if const_expr(y < per):
+            first = (ks[x] > ks[y]) | ((ks[x] == ks[y]) & (pk[x] > pk[y]))
+            kx, ky, px, py, sx, sy = ks[x], ks[y], pk[x], pk[y], sg[x], sg[y]
+            ks[x], ks[y] = first.select(kx, ky), first.select(ky, kx)
+            pk[x], pk[y] = first.select(px, py), first.select(py, px)
+            sg[x], sg[y] = first.select(sx, sy), first.select(sy, sx)
+    ks = [fx.Int32(k) for k in ks] + [fx.Int32(0)]
+    pk = pk + [fx.Int32(1023)]
+    sg = sg + [fx.Int32(0)]
+    tot, sel_i, sel_s = fx.Float32(0.0), fx.Int32(0), fx.Int32(0)
+    for k in range_constexpr(TOPK):
+        mx = wave_umax(ks[0])
+        best = wave_umax((ks[0] == mx).select(pk[0], fx.Int32(0)))
+        expert = best & 1023
+        sig = read_lane_i32(sg[0], expert % 64)
+        hit = (ks[0] == mx) & (pk[0] == best)
+        ks = [hit.select(ks[i + 1], ks[i]) for i in range(per)] + [ks[-1]]
+        pk = [hit.select(pk[i + 1], pk[i]) for i in range(per)] + [pk[-1]]
+        sg = [hit.select(sg[i + 1], sg[i]) for i in range(per)] + [sg[-1]]
+        tot = tot + sig.bitcast(fx.Float32)
+        sel_i = write_lane_i32(expert, k, sel_i)
+        sel_s = write_lane_i32(sig, k, sel_s)
+    inv = div_rn(fx.Float32(1.0), tot, hw_rcp(tot))
+    if lane < TOPK:
+        bo.buffer_store(sel_i, rsrc(topk_ids), row * TOPK + lane, cache_modifier=cm_rt)
+        bo.buffer_store(
+            sel_s.bitcast(fx.Float32) * inv,
+            rsrc(topk_w),
+            row * TOPK + lane,
+            cache_modifier=cm_rt,
+        )
 
 
 def _situ(g, u):

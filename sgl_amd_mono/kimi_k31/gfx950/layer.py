@@ -152,6 +152,7 @@ _BUILDS: dict = {}
 OPT_SDOWN_PLACE = (
     1  # shared down tasks from CTA m on: not behind the route rows of CTAs 0 .. m - 1
 )
+OPT_TOPK_SLIM = 2  # a route row's top-k on 3 words a candidate and the 14 real wires of the lane sort
 OPT_SMALL_ROWS = 64
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
@@ -324,7 +325,8 @@ def kda_layer(
         and m + n_s <= sd_end
         else 0
     )
-    opt_tag = OPT_SDOWN_PLACE if sd_base else 0
+    topk_slim = bool(opt & OPT_TOPK_SLIM and m <= OPT_SMALL_ROWS)
+    opt_tag = (OPT_SDOWN_PLACE if sd_base else 0) | (OPT_TOPK_SLIM if topk_slim else 0)
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R
@@ -916,6 +918,7 @@ def kda_layer(
                         moe_out=a7.sh_out - fx.Int64(m * mf.LAT * 2),
                         cnt=a7.cnt,
                         cnt_word=w_rt,
+                        slim=topk_slim,
                     )
                 else:
                     a7 = ka("bias", "lat_out", "topk_ids", "topk_w", "logits_out")
@@ -931,6 +934,7 @@ def kda_layer(
                         a7.topk_ids,
                         a7.topk_w,
                         a7.logits_out,
+                        slim=topk_slim,
                     )
             if const_expr(sort and not sort_post_situ):
                 sl = (
