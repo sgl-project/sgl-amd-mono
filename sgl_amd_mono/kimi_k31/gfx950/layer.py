@@ -1008,9 +1008,10 @@ def kda_layer(
                         sl.sb.ptr,
                     )
             stamp(timeline, tls, tid, 11)
-            for task in range(
-                first_task(bid, sd_base) if sd_base else bid, n_s, BLOCKS
-            ):
+            sd0 = bid
+            if const_expr(sd_base > 0):
+                sd0 = first_task(bid, sd_base)
+            for task in range(sd0, n_s, BLOCKS):
                 a9 = ka("w_sd", "sh_out", "scratch")
                 hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
                 m0 = (task // tns) * gs.bm
