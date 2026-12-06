@@ -491,10 +491,16 @@ def run(args, m, rank, dev, cpu):
     scratch = zeros("scratch", (pl.scratch_bytes(),), torch.uint8)
     pa_ = peers.addresses.data_ptr()
     assert nl % step == 0
+    # --wsets N: launch i reads weight copy i % N (same values; N x 160 MB past the MALL = cold weights as in serving)
+    wsets = [(w_up_r, w_ip, wo, wf_dev, w_sd)] + [
+        tuple(t.clone() for t in (w_up_r, w_ip, wo, wf_dev, w_sd))
+        for _ in range(args.wsets - 1)
+    ]
 
     def one(i, sb=None):
         if i % step == 0:
             epoch[0].add_(1)
+        w_up_r, w_ip, wo, wf_dev, w_sd = wsets[i % len(wsets)]
         launch(
             cur["lat_p"][i].data_ptr(),
             cur["sh_p"][i].data_ptr(),
@@ -696,6 +702,9 @@ def main():
     p.add_argument("--nvb-m", type=int, default=0)
     p.add_argument("--write-a", action="store_true")
     p.add_argument("--launches", type=int, default=8)
+    p.add_argument(
+        "--wsets", type=int, default=1, help="weight copies the launches rotate"
+    )
     p.add_argument("--step", type=int, default=4)
     p.add_argument("--reps-check", type=int, default=6)
     p.add_argument("--plan", action="store_true")
