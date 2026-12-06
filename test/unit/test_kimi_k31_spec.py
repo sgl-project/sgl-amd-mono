@@ -110,7 +110,7 @@ def test_an_override_keeps_its_cut_at_every_draft_length(monkeypatch):
         assert all(lo < w // L <= 48 for w in wide.widths_at(L)), L
     # 96 rows: 16 requests at L = 6, 12 (below the cut) at L = 8
     assert 96 in wide.widths_at(6) and 96 in wide.wide_widths()
-    assert 96 not in wide.widths_at(8) and 120 in wide.widths_at(8)
+    assert 96 not in wide.widths_at(8) and 128 in wide.widths_at(8)
 
 
 def test_kv_offload_is_accepted_for_hicache_only(monkeypatch):

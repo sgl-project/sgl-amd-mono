@@ -118,8 +118,10 @@ SGLANG_READS = {
 }
 
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
-# Requests a bucket holds. The launch's sort serves only a step that fills its bucket.
-REQ_BUCKETS = (*range(2, 9), *range(10, 33, 2), *range(36, 61, 4))
+# Requests a bucket holds. The launch's sort serves only a step that fills its bucket, so every request
+# count up to 32 is a bucket: with even-only buckets past 8, an odd batch (rows < b) fell back to aiter's own
+# two-launch opus sort (~11 us a layer at 120 rows).
+REQ_BUCKETS = (*range(2, 33), *range(36, 61, 4))
 SUPPORTED_L = (5, 6, 8)
 BUCKETS = tuple(8 * r for r in REQ_BUCKETS)
 CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a bucket of b rows takes
