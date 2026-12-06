@@ -51,10 +51,10 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     slice_loads,
+    slice_loads_split,
     stage_gate,
     stage_mix,
     stage_slice,
-    slice_loads_split,
     stage_slice_blocks,
     stage_slice_prefix,
 )

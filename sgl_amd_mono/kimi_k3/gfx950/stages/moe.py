@@ -1150,7 +1150,10 @@ def ug_loads(c, task, live=None):
         return av + [
             fx.Vector(
                 bo.buffer_load(
-                    r_s, s0 + q * 256 + lane * 4, vec_width=4, dtype=T.i32,
+                    r_s,
+                    s0 + q * 256 + lane * 4,
+                    vec_width=4,
+                    dtype=T.i32,
                     cache_modifier=_scale_cm(c),
                 )
             )
@@ -1159,7 +1162,10 @@ def ug_loads(c, task, live=None):
     sw = [
         fx.Int32(
             bo.buffer_load(
-                r_s, w13_scale_word(e, rg, st, lane), vec_width=1, dtype=T.i32,
+                r_s,
+                w13_scale_word(e, rg, st, lane),
+                vec_width=1,
+                dtype=T.i32,
                 cache_modifier=_scale_cm(c),
             )
         )
@@ -1191,7 +1197,12 @@ def stage_ug(c, task, ops):
         sw = [
             fx.ptr_load(
                 c["ugsc"]
-                + (wave * 512 + (half * (W13_STEPS // 4) + i) * 64 - half * UG_SCV0 + lane)
+                + (
+                    wave * 512
+                    + (half * (W13_STEPS // 4) + i) * 64
+                    - half * UG_SCV0
+                    + lane
+                )
             )
             for i in range(W13_STEPS // 4)
         ]
@@ -1334,7 +1345,10 @@ def w2_scale(c, e, rgd, st, lane, nbytes=None):
     idx = scale_index(row, st * 4 + lane // 16, 16)
     w = fx.Int32(
         bo.buffer_load(
-            rsrc(c["args"]["w2s"], nbytes), idx // 4, vec_width=1, dtype=T.i32,
+            rsrc(c["args"]["w2s"], nbytes),
+            idx // 4,
+            vec_width=1,
+            dtype=T.i32,
             cache_modifier=_scale_cm(c),
         )
     )
@@ -1354,7 +1368,10 @@ def w2_scales(c, e, rgd, lane, nbytes=None):
         if st // 2 not in words:
             words[st // 2] = fx.Int32(
                 bo.buffer_load(
-                    rsrc(c["args"]["w2s"], nbytes), idx // 4, vec_width=1, dtype=T.i32,
+                    rsrc(c["args"]["w2s"], nbytes),
+                    idx // 4,
+                    vec_width=1,
+                    dtype=T.i32,
                     cache_modifier=_scale_cm(c),
                 )
             )
@@ -1444,7 +1461,9 @@ def down_mfmas(c, ops, b0, nu):
             )
         # lane: rows 4 (lane / 16) + i of token lane % 16
         if live & picked:
-            wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
+            wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(
+                fx.Float32
+            )
             for i in range_constexpr(4):
                 row = 4 * (lane // 16) + i
                 fx.ptr_store(
@@ -1735,7 +1754,9 @@ def stage_lnorm(c, j):
             fx.ptr_store(sq, red + (LMSQ_OFF + t))
         gpu.barrier()
         if (tid >= 64) & (tid < 64 + s):
-            c["put"](c["lmsq"], j * s + (tid - 64), fx.ptr_load(red + (LMSQ_OFF + tid - 64)))
+            c["put"](
+                c["lmsq"], j * s + (tid - 64), fx.ptr_load(red + (LMSQ_OFF + tid - 64))
+            )
     else:  # noqa: PLR5501 (a traced `if` under a compile-time `else`)
         if mine & (lane == 0):
             c["put"](c["lmsq"], j * s + t, sq)
