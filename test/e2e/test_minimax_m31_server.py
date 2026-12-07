@@ -7,7 +7,6 @@ Check mode holds every sparse layer's launch to the spec's bounds against SGLang
 modules on the same input, and a fault on one rank stops the server before any token of
 the failed step is sent."""
 
-import os
 import re
 import tempfile
 import time
@@ -17,18 +16,17 @@ from types import SimpleNamespace
 
 import requests
 from minimax_m31_server import ARGS, DECODE_ARGS, ENV, MODEL
+from monokernel_launch import launch
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
 from sgl_amd_mono.minimax_m31.spec import NUMERICS
 
-LAUNCH_TIMEOUT = 3600
 # chat GSM8K, 200 questions, greedy: normal 0.975 (verify server); monokernels 0.975 and
 # 0.985 (verify), 0.975 (decode). 8-shot completion prompts score under 0.1 on either path.
 GSM8K_BOUND = 0.93
@@ -37,15 +35,7 @@ ROUTED_ELSEWHERE_BOUND = 0.1
 
 
 def _launch(args=ARGS, extra_env=None, extra_args=(), log=None):
-    env = {**os.environ, **ENV, **(extra_env or {})}
-    return popen_launch_server(
-        MODEL,
-        DEFAULT_URL_FOR_TEST,
-        timeout=LAUNCH_TIMEOUT,
-        other_args=args + ["--enable-amd-monokernel", *extra_args],
-        env=env,
-        return_stdout_stderr=log,
-    )
+    return launch(MODEL, args, ENV, extra_env=extra_env, extra_args=extra_args, log=log)
 
 
 def _logs(files) -> str:
