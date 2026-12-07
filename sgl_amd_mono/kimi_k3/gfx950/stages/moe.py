@@ -42,6 +42,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
+from sgl_amd_mono.common.guard import clock
 from sgl_amd_mono.common.mx import (
     FP4,
     UNIT_SCALE,
@@ -102,7 +103,6 @@ from sgl_amd_mono.common.sync import (
     shift,
     sreg,
 )
-from sgl_amd_mono.common.guard import clock
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import BETA, LBETA
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
