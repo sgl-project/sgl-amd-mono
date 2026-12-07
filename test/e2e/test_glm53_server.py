@@ -5,7 +5,8 @@ path, and requests join and leave a running batch that steps past 8 rows and bac
 the normal prefill path (KL consistency); with MTP, verify steps of 1 and 2 requests
 (4 and 8 rows) on the kernels, and the NextN draft's extend of 1 and 2 requests on
 its launches (GSM8K and the draft's accept length); each covered layer against the
-normal one, in decode and verify steps, and in verify steps on the E4M3 MLA cache,
+normal one, in decode and verify steps, in verify steps of 6 rows a request (between
+the kernel widths, run at width 8), and in verify steps on the E4M3 MLA cache,
 the dense layers' MLPs, the tail's logits and each MTP draft step against SGLang's
 NextN included; the hidden states a covered step returns; and a fault on one rank
 that stops the server before any token of the failed step is sent."""
