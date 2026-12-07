@@ -202,6 +202,25 @@ def _passes(e, *, restart) -> bool:
     )
 
 
+def arm_cfg(args, m, lay, opt):
+    """The tile configs of option word ``opt`` (its tile-config bits), then the --inp .. --sdown overrides."""
+    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
+    from sgl_amd_mono.kimi_k31.wide import cfg_rows
+
+    cfg = lay.LayerCfg(
+        *(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(m, args.L, opt))
+    )
+    for st in ("up", "inp", "oproj", "front", "sdown"):
+        ovr = (
+            dict(kv.split("=") for kv in getattr(args, st).split(","))
+            if getattr(args, st)
+            else {}
+        )
+        if str(m) in ovr:
+            setattr(cfg, st, Gemm(*(int(v) for v in ovr[str(m)].split(":"))))
+    return cfg
+
+
 def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
     """--arms: the ``opt`` words as arms of one process, on the same buffers: ``--passes`` timings an arm,
     the arms interleaved (us a launch, mean over ranks). Every arm's outputs (``outs``) are compared with the
@@ -209,8 +228,11 @@ def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
     opts = [int(v) for v in args.arms.split(",")]
     graphs, snaps = [], []
     for o in opts:
-        la, pla = lay.kda_layer(m, cfg, L=args.L, nf=nf, **build, opt=o)
-        assert pla.peer_offsets == pl.peer_offsets, o
+        la, pla = lay.kda_layer(
+            m, arm_cfg(args, m, lay, o), L=args.L, nf=nf, **build, opt=o
+        )
+        # an arm with other tiles lays the shared buffers out its own way, inside the same halves
+        assert pla.peer_offsets[1] <= build["half_bytes"], o
 
         def fn(i, la=la):
             one(i, launch=la)
@@ -268,23 +290,12 @@ def run(args, m, rank, dev, cpu):
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
     from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
     from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
-    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
 
     L, nl, step, nf, nbk = args.L, args.launches, args.step, args.nf, args.nbk
     nva, nvm, wa = args.nvb_a, args.nvb_m, args.write_a
     sl = H // TP
     cols = slice(rank * sl, (rank + 1) * sl)
-    from sgl_amd_mono.kimi_k31.wide import cfg_rows
-
-    cfg = lay.LayerCfg(*(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(m, L)))
-    for st in ("up", "inp", "oproj", "front", "sdown"):
-        ovr = (
-            dict(kv.split("=") for kv in getattr(args, st).split(","))
-            if getattr(args, st)
-            else {}
-        )
-        if str(m) in ovr:
-            setattr(cfg, st, Gemm(*(int(v) for v in ovr[str(m)].split(":"))))
+    cfg = arm_cfg(args, m, lay, args.opt)
     cap = args.capture
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 
@@ -312,10 +323,15 @@ def run(args, m, rank, dev, cpu):
         up_norm=args.up_norm,
         sort=args.sort,
     )
+    # every arm's launch shares the buffers: the largest half, scratch and counter block of them all
+    arm_opts = [int(v) for v in args.arms.split(",")] if args.arms else []
+    arm_cfgs = [cfg] + [arm_cfg(args, m, lay, o) for o in arm_opts]
+    arm_pls = [lay.plan(m, c, L, nva, nvm, nf, cap, args.timeline)[0] for c in arm_cfgs]
+    build["half_bytes"] = max(p.peer_offsets[1] for p in arm_pls)
     launch, pl = lay.kda_layer(m, cfg, L, nf, **build, opt=args.opt)
     if rank == 0 and args.plan:
         print(pl.describe(), flush=True)
-    peers = PeerBuffer(pl.peer_bytes(), cpu, rank, TP, dev)
+    peers = PeerBuffer(2 * build["half_bytes"] + guard.FLAG_BYTES, cpu, rank, TP, dev)
     peers.bytes.zero_()
     epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
     ticks = guard.deadline_ticks(10.0)
@@ -563,8 +579,8 @@ def run(args, m, rank, dev, cpu):
     aux = torch.zeros(nl, m, NCAP * H, dtype=BF, device=dev)
     logits_out = torch.zeros(nl, m, E, device=dev)
     cap_view = aux[..., CAP_SLOT * H : (CAP_SLOT + 1) * H]
-    cnt = zeros("cnt", (lay.counters(m, cfg, nf),), torch.int32)
-    scratch = zeros("scratch", (pl.scratch_bytes(),), torch.uint8)
+    cnt = zeros("cnt", (max(lay.counters(m, c, nf) for c in arm_cfgs),), torch.int32)
+    scratch = zeros("scratch", (max(p.scratch_bytes() for p in arm_pls),), torch.uint8)
     pa_ = peers.addresses.data_ptr()
     assert nl % step == 0
     # --wsets N: launch i reads weight copy i % N (same values; N x 160 MB past the MALL = cold weights as in serving)
@@ -694,7 +710,7 @@ def run(args, m, rank, dev, cpu):
                 worst["w"], rel(tk_w.gather(-1, order)[same], s["wts"][same])
             )
         # the routing alone: the last launch's own gathered logits (its half of the peer buffer)
-        offs, half = pl.peer_offsets
+        offs, half = pl.peer_offsets[0], build["half_bytes"]
         par = (int(epoch[0]) * step + (nl - 1) % step) % 2
         o = par * half + offs["rgat"]
         lg = peers.bytes[o : o + m * E * 4].view(torch.float32).view(m, E)
@@ -856,7 +872,12 @@ def main():
         action="store_true",
         help="up projection rows as is, the latent scaled by the norm weight",
     )
-    p.add_argument("--opt", type=int, default=0, help="kimi_k31.opt bits")
+    p.add_argument(
+        "--opt",
+        type=int,
+        default=0,
+        help="kimi_k31.opt bits (its tile-config bits pick the tiles of every arm)",
+    )
     p.add_argument(
         "--arms", default="", help="opt words timed against each other, e.g. 0,3"
     )

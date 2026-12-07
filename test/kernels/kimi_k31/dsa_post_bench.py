@@ -82,7 +82,7 @@ def arms(args, m, rank, dev, build, half, call_one, nl, outs):
     graphs, snaps = [], []
     for o in opts:
         la, pla = build(o)
-        assert pla.peer_offsets[1] == half, o
+        assert pla.peer_offsets[1] <= half, o
 
         def fn(i, la=la):
             call_one(i, la)
@@ -149,10 +149,23 @@ def run(args, m, rank, dev, cpu):
     sl = H // TP
     cols = slice(rank * sl, (rank + 1) * sl)
     col0 = 2 * rank * sl
-    _, _, go_s, gf_s, gs_s = cfg_rows(m, args.L)
-    go = Gemm(*(int(v) for v in go_s.split(":")))
-    gf = Gemm(*(int(v) for v in gf_s.split(":")))
-    gs = Gemm(*(int(v) for v in gs_s.split(":")))
+
+    def tiles(opt):
+        """(o_proj, front, shared down) tiles of option word ``opt`` (its tile-config bits)."""
+        return tuple(
+            Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(m, args.L, opt)[2:]
+        )
+
+    go, gf, gs = tiles(args.opt)
+    # every arm's launch shares the buffers: the largest half, scratch and counter block of them all
+    arm_tiles = [(go, gf, gs)] + [
+        tiles(int(o)) for o in (args.arms.split(",") if args.arms else [])
+    ]
+    arm_pls = [
+        dp.plan(m, o_, f_, s_, nf, nvm, args.timeline, nbk=nbk)[0]
+        for o_, f_, s_ in arm_tiles
+    ]
+    half_bytes = max(p.peer_offsets[1] for p in arm_pls)
     n_sgu = nf - mf.E_R - mf.L_R
     front_rows = (
         (n_sgu + rank * mf.E_R, n_sgu + mf.E + rank * mf.L_R, 0)
@@ -163,10 +176,9 @@ def run(args, m, rank, dev, cpu):
     def build(opt):
         return dp.dsa_post(
             m,
-            go,
-            gf,
-            gs,
+            *tiles(opt),
             nf,
+            half_bytes=half_bytes,
             nvb_m=nvm,
             nbk=nbk,
             launches=nl,
@@ -179,10 +191,10 @@ def run(args, m, rank, dev, cpu):
         )
 
     launch, pl = build(args.opt)
-    half = pl.peer_offsets[1]
+    half = half_bytes
     peers = PeerBuffer(2 * half + guard.FLAG_BYTES, cpu, rank, TP, dev)
     peers.bytes.zero_()
-    scr_pb = PeerBuffer(pl.scratch_bytes(), cpu, rank, 1, dev)
+    scr_pb = PeerBuffer(max(p.scratch_bytes() for p in arm_pls), cpu, rank, 1, dev)
     scratch = scr_pb.bytes
     scratch.zero_()
     epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
@@ -280,7 +292,11 @@ def run(args, m, rank, dev, cpu):
     tk_w = [torch.zeros(m, TOPK, dtype=torch.float32, device=dev) for _ in range(nl)]
     logits = [torch.zeros(m, E, dtype=torch.float32, device=dev) for _ in range(nl)]
     acc_o = torch.zeros(m * H, dtype=BF, device=dev)
-    cnt = torch.zeros(dp.counters(m, go, gf, nf), dtype=torch.int32, device=dev)
+    cnt = torch.zeros(
+        max(dp.counters(m, o_, f_, nf) for o_, f_, _ in arm_tiles),
+        dtype=torch.int32,
+        device=dev,
+    )
     if args.sort:
         sortb = [
             torch.zeros(
@@ -520,6 +536,22 @@ def run(args, m, rank, dev, cpu):
         )
     if args.timeline:
         timeline(pl, scratch, m, rank)
+    if args.dump:
+        # the last replay's outputs, for a bit-for-bit comparison between builds (--det)
+        torch.save(
+            {
+                k: torch.stack([t.cpu() for t in v])
+                for k, v in dict(
+                    pout=pout,
+                    flat=flat,
+                    lat_out=lat_out,
+                    tk_ids=tk_ids,
+                    tk_w=tk_w,
+                    logits=logits,
+                ).items()
+            },
+            f"{args.dump}_m{m}_r{rank}.pt",
+        )
     if args.arms:
         outs = [*pout, *flat, *lat_out, *tk_ids, *tk_w, *logits]
         if args.sort and not (args.sort == "aux16" and m > mf.SORT_MAX_ROWS):
@@ -548,6 +580,11 @@ def main():
     p.add_argument("--sort", default=None, choices=(None, "sgl", "aux16"))
     p.add_argument("--o-fp8", action="store_true")
     p.add_argument("--opt", type=int, default=0, help="kimi_k31.opt bits")
+    p.add_argument(
+        "--dump",
+        default="",
+        help="save the last replay's outputs to <dump>_m<rows>_r<rank>.pt",
+    )
     p.add_argument(
         "--arms", default="", help="opt words timed against each other, e.g. 0,3"
     )
