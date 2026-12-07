@@ -370,8 +370,10 @@ def test_build_installs_the_wrapper(monkeypatch, caplog):
             pass
 
     monkeypatch.setattr(weights, "param_ptrs", lambda model: {})
-    monkeypatch.setattr(weights, "mtp_views", lambda model, copies, params: {})
+    monkeypatch.setattr(weights, "mtp_views", lambda model, copies, params, tp: {})
     monkeypatch.setattr(R, "DraftRunner", _Runner)
+    # TP 1 (no published parallel config here)
+    monkeypatch.setattr(q38, "tp_rank_group", lambda: (1, 0, None))
     layer = SimpleNamespace(rotary_emb=None, attn=SimpleNamespace(layer_id=48))
     lm = _MtpLm()
     lm.model = SimpleNamespace(
@@ -568,7 +570,7 @@ def test_a_verify_is_thirteen_launches_of_the_48_layers():
 # ---------------------------------------------------------------- layout
 @pytest.mark.parametrize("R", range(1, 9))
 def test_the_scratch_regions_do_not_overlap(R):
-    regions, total = LY.scratch_layout(6, 4 * R, R)
+    regions, total = LY.scratch_layout(6, 4 * R, R, 1)
     offs = sorted(regions.values())
     assert offs == sorted(set(offs)) and offs[0] == 0 and total > offs[-1]
     assert all(off % 256 == 0 for off in offs)
@@ -676,10 +678,10 @@ def _layer(kind, ple=False, **changes):
 
 
 def test_the_views_accept_the_layers():
-    assert weights.layer_reasons(_layer("gdn"), 0, "gdn") == []
-    assert weights.layer_reasons(_layer("gdn", ple=True), 1, "gdn") == []
-    assert weights.layer_reasons(_layer("qsa"), 3, "qsa") == []
-    assert weights.ngram_reasons(_layer("gdn", ple=True).ple) == []
+    assert weights.layer_reasons(_layer("gdn"), 0, "gdn", 1) == []
+    assert weights.layer_reasons(_layer("gdn", ple=True), 1, "gdn", 1) == []
+    assert weights.layer_reasons(_layer("qsa"), 3, "qsa", 1) == []
+    assert weights.ngram_reasons(_layer("gdn", ple=True).ple, 1) == []
     assert weights.mixer_reasons(_hc()) == []
 
 
@@ -722,7 +724,7 @@ def test_the_views_accept_the_layers():
     ],
 )
 def test_each_unsupported_view_is_refused(kind, changes):
-    assert len(weights.layer_reasons(_layer(kind, **changes), 3, kind)) == 1
+    assert len(weights.layer_reasons(_layer(kind, **changes), 3, kind, 1)) == 1
 
 
 def test_an_offloaded_ngram_table_is_refused():
@@ -730,7 +732,7 @@ def test_an_offloaded_ngram_table_is_refused():
     ple.ple_embedding.ngram_embedding.weight = torch.empty(
         8, 160, dtype=torch.float8_e4m3fn
     )
-    assert len(weights.ngram_reasons(ple)) == 1
+    assert len(weights.ngram_reasons(ple, 1)) == 1
 
 
 def _model(**changes):
@@ -785,6 +787,6 @@ def test_the_mtp_draft_views_are_checked():
         fc_embedding=_w(2560, 2560),
         fc_hidden=_w(2560, 2560),
     )
-    assert weights.mtp_reasons(lm) == []
+    assert weights.mtp_reasons(lm, 1) == []
     lm.fc_hidden = None
-    assert len(weights.mtp_reasons(lm)) == 1
+    assert len(weights.mtp_reasons(lm, 1)) == 1

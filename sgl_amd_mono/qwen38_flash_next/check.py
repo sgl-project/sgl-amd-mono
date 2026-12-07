@@ -196,7 +196,7 @@ def weights(model, kinds: list[str]) -> None:
     for i, kind in CHECKED_LAYERS.items():
         assert kinds[i] == kind, (i, kinds[i])
         layer, p = layers[i], f"{PREFIX}layers.{i}."
-        small = views.checkpoint_dict(layer, kind, layer.ple is not None)
+        small = views.checkpoint_dict(layer, kind, layer.ple is not None, 1)
         table = views.GDN_PROJ if kind == "gdn" else views.QSA_PROJ
         proj = views.proj_params(layer, table)
         names = [p + k for k in small]
@@ -222,10 +222,10 @@ def weights(model, kinds: list[str]) -> None:
                 and not got[n:].any()
             ):
                 bad.append(k)
-        moe = views.moe_params(layer.mlp.experts)
+        moe = views.moe_params(layer.mlp.experts, 1)
         for e in CHECKED_EXPERTS:
             src = _expert_name(e)
-            got = packing.unshuffle_moe_expert(moe, e)
+            got = packing.unshuffle_moe_expert(moe, e, 1)
             want = [
                 ref[f"{p}{src}.{w}_proj.{y}"].view(torch.uint8)
                 for y in ("weight", "weight_scale")
