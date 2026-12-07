@@ -31,7 +31,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
-from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import red_words
+from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import gc_pairs, red_words
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     _arrive_all,
     _push_band_flag,
@@ -40,6 +40,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import BK, DEPTH, RW, mma_tile
 from sgl_amd_mono.kimi_k31.opt import (
+    OPT_GRAM_CACHE,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
     OPT_TOPK_SLIM,
@@ -66,7 +67,7 @@ TL_POINTS = len(MARKS)
 _BUILDS: dict = {}
 
 
-def plan(m, go, gf, gs, nf, nvb_m, timeline=False, nbk=8):
+def plan(m, go, gf, gs, nf, nvb_m, timeline=False, nbk=8, gram_cache=False):
     """Combined plan for ``dsa_post`` (post-attention chain + MoE front tail).
 
     Reserves ``o_xs`` for ``nbk`` blocks so every ``nvb_m`` sharing one peer ring
@@ -105,7 +106,11 @@ def plan(m, go, gf, gs, nf, nvb_m, timeline=False, nbk=8):
         waits_on=("situ",),
     )
     if timeline:
-        p.region("tl", BLOCKS * TL_POINTS * 8, peer=False)
+        p.region("tl", int(timeline) * BLOCKS * TL_POINTS * 8, peer=False)
+    if (
+        gram_cache
+    ):  # OPT_GRAM_CACHE, as in the KDA layer launch (this launch's own cache)
+        p.region("gcache", m * gc_pairs(nbk) * 4, peer=False)
     return p.check(), po
 
 
@@ -135,16 +140,21 @@ def dsa_post(
     sort=False,
     o_fmt=wfmt.BF16,
     opt=0,
+    gram_cached=None,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
     ``prefix`` and ``prefix_out`` are this rank's columns of full-width ``[rows, H]``
     buffers (row stride ``H``, pointer at ``col0 = 2 * rank * SL``); ``pfx_bytes``
     bounds readable bytes from ``prefix`` so padded bucket rows read 0. ``opt``: the
-    ``kimi_k31.opt`` bits (small buckets; the outputs are the same).
+    ``kimi_k31.opt`` bits (small buckets; the outputs are the same). ``gram_cached``
+    (OPT_GRAM_CACHE builds; else ignored): the leading bank snapshots whose Gram entries
+    the scratch region ``gcache`` holds for this step (an earlier launch on this scratch
+    stored them: ``attnres.attnres_row``).
     """
     sort = ("sgl" if sort is True else sort) or None
     assert sort is None or sort in mf.SORT_KINDS, sort
+    gram_cached = int(gram_cached or 0) if opt & OPT_GRAM_CACHE else None
     keyed = key_tuple({**locals(), "front_rows": str(front_rows)}, SOURCES)
     key = (
         m,
@@ -162,6 +172,7 @@ def dsa_post(
         sort,
         o_fmt,
         opt,
+        gram_cached,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -171,7 +182,18 @@ def dsa_post(
     assert 0 <= nvb_m <= nbk, (nvb_m, nbk)
     assert front_rows is None or len(front_rows) == 3, front_rows
     assert not sort or m <= mf.sort_max_rows(sort), (sort, m)
-    pl, po = plan(m, go, gf, gs, nf, nvb_m, timeline, nbk=nbk)
+    assert gram_cached is None or 0 <= gram_cached <= nvb_m, (gram_cached, nvb_m)
+    pl, po = plan(
+        m,
+        go,
+        gf,
+        gs,
+        nf,
+        nvb_m,
+        launches if timeline == "slots" else bool(timeline),
+        nbk=nbk,
+        gram_cache=gram_cached is not None,
+    )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
     half = max(half, half_bytes)
@@ -215,7 +237,11 @@ def dsa_post(
     )
     topk_bit = OPT_TOPK_SLIM if m <= OPT_SMALL_ROWS else OPT_TOPK_SLIM_WIDE
     topk_slim = bool(opt & topk_bit)
-    opt_tag = (OPT_SDOWN_PLACE if sd_base else 0) | (topk_bit if topk_slim else 0)
+    opt_tag = (
+        (OPT_SDOWN_PLACE if sd_base else 0)
+        | (topk_bit if topk_slim else 0)
+        | (OPT_GRAM_CACHE if gram_cached is not None else 0)
+    )
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R
@@ -270,11 +296,12 @@ def dsa_post(
     cfg_tag = "_".join("x".join(map(str, g.key())) for g in gems)
     name = (
         f"k31_dsa_post_m{m}_{cfg_tag}_n{nf}_m{nvb_m}of{nbk}_l{launches}_hb{half}"
-        + ("_tl" if timeline else "")
+        + (("_tls" if timeline == "slots" else "_tl") if timeline else "")
         + ("_fr" + "x".join(map(str, front_rows)) if front_rows else "")
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + (f"_opt{opt_tag}" if opt_tag else "")
+        + (f"_gc{gram_cached}" if gram_cached is not None else "")
         + "_pH"
     )
 
@@ -441,6 +468,10 @@ def dsa_post(
                     False,
                     0,
                     H,
+                    gcache=sp(a5r, "gcache")
+                    if const_expr(gram_cached is not None)
+                    else None,
+                    nc=gram_cached if const_expr(gram_cached is not None) else 0,
                 )
             stamp(timeline, tls, tid, 3)
             # ---- T6: MoE front
@@ -669,8 +700,12 @@ def dsa_post(
                 )
             stamp(timeline, tls, tid, 7)
             if const_expr(timeline):
-                a = ka("scratch")
-                stamp_flush(timeline, tls, sp(a, "tl"), tid, bid, TL_POINTS)
+                a = ka("scratch", "slot_i")
+                # "slots": a record a launch slot (a live server's step keeps every layer's)
+                tl_b = (
+                    a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
+                )
+                stamp_flush(timeline, tls, sp(a, "tl"), tid, tl_b, TL_POINTS)
 
     ka = KernArgs(
         [

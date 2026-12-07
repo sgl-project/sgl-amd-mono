@@ -21,6 +21,8 @@ from chain_bench import EPS, attn_res_ref
 from gemm_coll_bench import graph_us
 from pre_attn_bench import kda_ref, win_bufs, win_ref
 
+from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+
 TP = 8
 SETS = 3
 BF = torch.bfloat16
@@ -60,17 +62,18 @@ def rel(a, b):
     return e if e == e else float("inf")
 
 
-def timeline(pl, scratch, m, rank):
+def timeline(pl, scratch, m, rank, slots=1, last=0):
     """The last replayed launch's marks over every rank's CTAs: first / median / last, us from that rank's
-    earliest CTA start (the GPUs' clocks are not aligned)."""
+    earliest CTA start (the GPUs' clocks are not aligned). ``slots`` > 1 (K31_TL_SLOTS=1): the build keeps a
+    record a launch slot; the last launch's is ``last``, and K31_TL_DUMP also saves every slot's raw ticks."""
     from sgl_amd_mono.common.plan import BLOCKS
     from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
     o = pl.scratch_offsets[0]["tl"]
     tl = (
-        scratch[o : o + BLOCKS * lay.TL_POINTS * 8]
+        scratch[o : o + slots * BLOCKS * lay.TL_POINTS * 8]
         .view(torch.int64)
-        .view(BLOCKS, lay.TL_POINTS)
+        .view(slots, BLOCKS, lay.TL_POINTS)
         .clone()
     )
     every = [torch.empty_like(tl) for _ in range(TP)]
@@ -78,6 +81,9 @@ def timeline(pl, scratch, m, rank):
     if rank != 0:
         return
     t = torch.stack(every).cpu()
+    if slots > 1 and os.environ.get("K31_TL_DUMP"):
+        torch.save(t, f"{os.environ['K31_TL_DUMP']}_m{m}_slots.pt")
+    t = t[:, last]
     t0 = torch.stack([t[r, :, 0][t[r, :, 0] > 0].min() for r in range(TP)]).view(
         TP, 1, 1
     )
@@ -231,6 +237,26 @@ def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
         la, pla = lay.kda_layer(
             m, arm_cfg(args, m, lay, o), L=args.L, nf=nf, **build, opt=o
         )
+        if o & OPT_GRAM_CACHE:
+            # the launches read one bank here (run()), as a step's do: ``build``'s launch fills the cache, the
+            # timed one is a later launch of the step (--gc a,m: the snapshots cached before its two seams;
+            # default all of them)
+            one(0, launch=la)
+            torch.cuda.synchronize()
+            dist.barrier()
+            gc = (
+                tuple(int(v) for v in args.gc.split(","))
+                if args.gc
+                else (build["nvb_a"], build["nvb_m"])
+            )
+            la, pla = lay.kda_layer(
+                m,
+                arm_cfg(args, m, lay, o),
+                L=args.L,
+                nf=nf,
+                **{**build, "gram_cached": gc},
+                opt=o,
+            )
         # an arm with other tiles lays the shared buffers out its own way, inside the same halves
         assert pla.peer_offsets[1] <= build["half_bytes"], o
 
@@ -307,6 +333,8 @@ def run(args, m, rank, dev, cpu):
         if args.front_map
         else None
     )
+    tl_slots = (step if os.environ.get("K31_TL_SLOTS") else 1) if args.timeline else 0
+    tl_mode = ("slots" if tl_slots > 1 else True) if args.timeline else False
     build = dict(
         nvb_a=nva,
         nvb_m=nvm,
@@ -318,15 +346,21 @@ def run(args, m, rank, dev, cpu):
         capture=cap,
         t1=not args.no_t1,
         restart=args.restart,
-        timeline=args.timeline,
+        timeline=tl_mode,
         front_rows=front_rows,
         up_norm=args.up_norm,
         sort=args.sort,
     )
     # every arm's launch shares the buffers: the largest half, scratch and counter block of them all
     arm_opts = [int(v) for v in args.arms.split(",")] if args.arms else []
+    # OPT_GRAM_CACHE: the checked launch is a step's first (nothing cached before its attention seam; its MLP
+    # seam reads what that one stored), right on any inputs
+    any_gc = any(o & OPT_GRAM_CACHE for o in [args.opt] + arm_opts)
+    build["gram_cached"] = (0, nva + int(wa))
     arm_cfgs = [cfg] + [arm_cfg(args, m, lay, o) for o in arm_opts]
-    arm_pls = [lay.plan(m, c, L, nva, nvm, nf, cap, args.timeline)[0] for c in arm_cfgs]
+    arm_pls = [
+        lay.plan(m, c, L, nva, nvm, nf, cap, tl_slots, any_gc)[0] for c in arm_cfgs
+    ]
     build["half_bytes"] = max(p.peer_offsets[1] for p in arm_pls)
     launch, pl = lay.kda_layer(m, cfg, L, nf, **build, opt=args.opt)
     if rank == 0 and args.plan:
@@ -334,7 +368,8 @@ def run(args, m, rank, dev, cpu):
     peers = PeerBuffer(2 * build["half_bytes"] + guard.FLAG_BYTES, cpu, rank, TP, dev)
     peers.bytes.zero_()
     epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
-    ticks = guard.deadline_ticks(10.0)
+    # as dsa_post_bench: a rank still compiling its first launch (a loaded box) is not a hung peer
+    ticks = guard.deadline_ticks(120.0)
     lo = ticks & 0xFFFFFFFF
     epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
     epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
@@ -801,7 +836,7 @@ def run(args, m, rank, dev, cpu):
             flush=True,
         )
     if args.timeline:
-        timeline(pl, scratch, m, rank)
+        timeline(pl, scratch, m, rank, tl_slots, (nl - 1) % step)
     if args.arms:
         outs = dict(
             mid=mid,
@@ -820,6 +855,9 @@ def run(args, m, rank, dev, cpu):
         if args.sort == "aux16" and m > mf.SORT_MAX_ROWS:
             # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
             del outs["sort"]
+        if any_gc:
+            # one bank for every launch, as in a step (a row's Gram cache holds one bank's entries)
+            cur["bank"].copy_(cur["bank"][:1].expand_as(cur["bank"]).clone())
         ok &= arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs)
     torch.cuda.synchronize()
     dist.barrier()
@@ -912,6 +950,11 @@ def main():
         "--arms", default="", help="opt words timed against each other, e.g. 0,3"
     )
     p.add_argument("--passes", type=int, default=6, help="timings an arm (--arms)")
+    p.add_argument(
+        "--gc",
+        default="",
+        help="OPT_GRAM_CACHE arms: bank snapshots cached before the timed launch's seams, a,m (default: all)",
+    )
     p.add_argument(
         "--det",
         action="store_true",
