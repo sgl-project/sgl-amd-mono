@@ -19,13 +19,19 @@ nodes:
   PR test runs get the image check only weekly. Saturday's
   **weekly** run has every benchmark with the monokernels on and off, for every
   model in full, and the models marked `weekly` too: GLM-5.3-Flash and
-  Qwen3.5-397B-A17B (the PR test covers every change to them), and
+  Qwen3.5-397B-A17B (the PR test covers every change to them),
+  Qwen3.8-2.4T-A95B (in full; InferenceX does not benchmark it, so the PR test
+  does not run it), and
   Kimi-K3.1, Muse-Spark and MiniMax-M3.1-Flash (their unit, kernel and timing
   tests: none has a checkpoint or launches the CI nodes can serve yet). The
   deprecated DeepSeek-V4-Pro and Kimi-K3 run only when dispatched with `models`.
   The weekly run's off results are the reference the nightly and the PR test read until the next one.
   A run of the nightly workflow with `weekly` ticked writes that reference too,
-  from whichever branch it runs, so run it by hand on `main` only.
+  from whichever branch it runs, so run it by hand on `main` only. Run by hand
+  with `models`, it runs those models at `tier` (default full; `tests` is what the
+  nightly runs). A run from a branch other than `main`, `weekly` unticked, waits for
+  the runners, not behind the nightly: it has its own concurrency group, so it never
+  cancels a scheduled nightly waiting to start, nor is cancelled by one.
 
 ## Running it
 
@@ -98,8 +104,9 @@ stop the models: the job fails, and the model jobs still run.
 `scope.py` maps a PR's changed files to models (`models.py`). The PR test runs
 only the models InferenceX still benchmarks (the "default" models of
 <https://inferencex.semianalysis.com/infx/inference>). An entry with `"pr": False`
-is not in it: a model InferenceX lists as deprecated (DeepSeek-V4-Pro, Kimi-K3,
-MiniMax-M3) or one whose checkpoint is not on the CI nodes. A dispatch with
+is not in it: a model InferenceX lists as deprecated (DeepSeek-V4-Pro,
+Kimi-K3), one InferenceX does not benchmark (Qwen3.8-2.4T-A95B) or one whose
+checkpoint is not on the CI nodes. A dispatch with
 `models` still runs it, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs the

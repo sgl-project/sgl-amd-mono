@@ -18,7 +18,8 @@ after ``k1.finish()``, in ``compare_handoff``; everything else is compared in
 
 This runs on eager steps only. A captured graph does not run Python on replay,
 and the reductions here would be captured into the graph. Start the server with
---disable-cuda-graph to make every decode step eager.
+--disable-decode-cuda-graph --disable-prefill-cuda-graph to make every step
+eager.
 """
 
 from __future__ import annotations
@@ -215,7 +216,7 @@ def _report(i: int, outputs: dict, launch: str) -> None:
         i,
         " ".join(f"{k}={v:.8g}" for k, v in values.items()),
     )
-    # No bound measured yet (e.g. k1.ring_*, k1_fp8.ssm): said once, not passed silently.
+    # No bound measured yet (e.g. k1.ring_*, k1_fp8.ssm.rel): said once, not passed silently.
     for name in sorted(values.keys() - NUMERICS.bounds.keys() - _unbounded_said):
         _unbounded_said.add(name)
         logger.warning("monokernel check: %s has no bound, so it is not checked", name)

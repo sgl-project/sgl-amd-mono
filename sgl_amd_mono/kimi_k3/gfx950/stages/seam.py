@@ -85,7 +85,8 @@ def _slice_item(c, task, i):
 def slice_loads(c, task):
     """``stage_slice``'s loads that wait on nothing in this launch: every round's
     block and incoming-prefix words, and the norm / qk words (the same columns
-    every round: THREADS % QC == 0). K2 issues them before the o_proj poll."""
+    every round: THREADS % QC == 0); ``stage_mix``'s norm words too. K2 issues
+    them before the o_proj poll."""
     s, ns, nb = c["S"], c["NS"], c["NB"]
     a = c["args"]
     pre_in = a["prefix_in"] if "prefix_in" in a else a["prefix"]
@@ -104,6 +105,7 @@ def slice_loads(c, task):
         "pre": pre,
         "w": _raw4(a["ares_nw"], col),
         "q": _raw4(a["ares_qk"], col),
+        "nw": _raw4(a["in_nw"], task * COLS + (c["tid"] % QC) * 4),
     }
 
 
@@ -293,10 +295,11 @@ def stage_gate_local(c):
 
 
 @flyc.jit
-def stage_mix(c, task):
+def stage_mix(c, task, ld=None):
     """Columns 128 task ..: the softmax mix of ``vals`` (4 columns a thread), its
     sum of squares (MSQ), every slice's -> rstd, then bf16 x = mixed rstd w ->
-    the plain x rows, and the slice's XRDY flag."""
+    the plain x rows, and the slice's XRDY flag. ``ld``: ``slice_loads``' norm
+    words, issued earlier (else loaded here)."""
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
     a = c["args"]
     # read before the traced branches (a dict lookup inside one is carried state)
@@ -341,7 +344,10 @@ def stage_mix(c, task):
     for g in range_constexpr(1, 8):
         tot = tot + fx.ptr_load(red + (128 + g * s + t))
     r = hw_rsq(tot * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
-    wn = ld_bf4(a["in_nw"], c0 + cc)
+    if const_expr(ld is None):
+        wn = ld_bf4(a["in_nw"], c0 + cc)
+    else:
+        wn = _f4(ld["nw"])
     xw = bf4_words([mixed[j] * r * wn[j] for j in range(4)])
     if mine:
         at = (t * HIDDEN + c0 + cc) // 2
