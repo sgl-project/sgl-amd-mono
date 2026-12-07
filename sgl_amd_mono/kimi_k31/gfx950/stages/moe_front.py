@@ -89,6 +89,30 @@ def gathered_tiles(bn):
     return (S0 + bn - 1) // bn
 
 
+# OPT_ROUTER_TILES (kimi_k31.opt): front row tile -> the router tiles' (columns, wave rows, wave columns)
+ROUTER_TILE = {64: (32, 4, 2), 96: (64, 2, 4), 128: (32, 4, 2)}
+
+
+def front_tiles(bn, rbn=None):
+    """The front's column tiles: ``tnf`` in all, the first ``ntg`` hold router / latent columns (the flags'
+    stride), the first ``ntr`` router columns, ``t0`` the first with shared columns. ``rbn`` (OPT_ROUTER_TILES):
+    tiles 0 .. ntr - 1 are the router columns alone, ``rbn`` wide, and tile ntr + j starts at column L0 + j bn."""
+    if rbn is None:
+        return dict(
+            tnf=(NF + bn - 1) // bn,
+            ntg=gathered_tiles(bn),
+            ntr=(L0 + bn - 1) // bn,
+            t0=S0 // bn,
+        )
+    ntr = (L0 + rbn - 1) // rbn
+    return dict(
+        tnf=ntr + (NF - L0 + bn - 1) // bn,
+        ntg=ntr + (S0 - L0 + bn - 1) // bn,
+        ntr=ntr,
+        t0=ntr + (S0 - L0) // bn,
+    )
+
+
 # ---- the routed experts' sort made in the launch (``sort`` builds), two kinds:
 # "sgl"   bit for bit what SGLang's small-sort Triton kernel (sglang/kernels/ops/moe/moe_sorting_small.py,
 #         _moe_sorting_small_kernel_sorted with EMIT_MX) hands aiter's 2-stage MoE: BM = 32 blocks, experts
@@ -202,19 +226,24 @@ def _quant8(v):
 
 
 @flyc.jit
-def finish_front(c, fbuf, sgu, m, r0, rb, n0, bn, band, t, nbf, smark, tnf):
+def finish_front(
+    c, fbuf, sgu, m, r0, rb, n0, bn, band, t, nbf, smark, tnf, ntg=None, nlim=NF
+):
     """Rows r0 .. r0 + rb of finished front tile t (columns n0 ..): router / latent
     columns to every rank, shared columns to local scratch; zero the tile; flag
-    (this rank, band, t) on every rank and / or mark (band, t) locally."""
+    (this rank, band, t) on every rank and / or mark (band, t) locally. ``ntg``: the
+    flags' stride (``front_tiles``; None: ``gathered_tiles(bn)``); ``nlim``: the tile's
+    columns end there (a router tile of OPT_ROUTER_TILES: at L0)."""
     tid = c["tid"]
     rank = c["rank"]
     q4 = bn // 4
+    ntg = gathered_tiles(bn) if ntg is None else ntg
     rgs = [c["rgat_of"](p) for p in range(TP)]
     lgs = [c["lgat_of"](p) for p in range(TP)]
     for it in range(tid, rb * q4, THREADS):
         row = r0 + it // q4
         col = n0 + 4 * (it % q4)
-        if (row < m) & (col < NF):
+        if (row < m) & (col < nlim):
             v = fx.Vector(
                 bo.buffer_load(
                     rsrc(fbuf),
@@ -264,9 +293,7 @@ def finish_front(c, fbuf, sgu, m, r0, rb, n0, bn, band, t, nbf, smark, tnf):
     gpu.barrier()
     # a partial tile's pieces past row m hold no rows: their band (>= nbf) would flag another rank's
     if (n0 < S0) & (r0 < m):
-        coll.put_each_peer(
-            c, [("fgf", (rank * nbf + band) * gathered_tiles(bn) + t, fx.Int32(1))]
-        )
+        coll.put_each_peer(c, [("fgf", (rank * nbf + band) * ntg + t, fx.Int32(1))])
     if (n0 + bn > S0) & (tid == 0) & (r0 < m):
         c["put"](smark, band * tnf + t, fx.Int32(1))
 
@@ -558,6 +585,25 @@ def groups_bit(m):
     return OPT_TAIL_GROUPS_SMALL if m <= SORT_MAX_ROWS else OPT_TAIL_GROUPS
 
 
+def tail_mode(opt, m, sort, gf, nf, n_s):
+    """The tail of a build of m rows with ``sort``, front config ``gf`` (``nf`` columns) and n_s shared down
+    tasks under option word ``opt``: 0 as ever, 1 on group CTAs (``groups_apply``), 3 on group CTAs with the
+    router columns on their own tiles (OPT_ROUTER_TILES: one front row tile, and the groups still clear of the
+    front's tasks)."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_ROUTER_TILES
+
+    assert nf == NF
+    tm = (m + gf.bm - 1) // gf.bm
+    on = opt & groups_bit(m)
+    if not groups_apply(on, m, sort, tm * front_tiles(gf.bn)["tnf"] * gf.ks, n_s):
+        return 0
+    if opt & OPT_ROUTER_TILES and tm == 1 and gf.bm in ROUTER_TILE:
+        n_f = front_tiles(gf.bn, ROUTER_TILE[gf.bm][0])["tnf"] * gf.ks
+        if groups_apply(on, m, sort, n_f, n_s):
+            return 3
+    return 1
+
+
 def groups_apply(on, m, sort, n_f, n_s):
     """Whether the bucket's group bit (``on``: opt & ``groups_bit(m)``) applies to a build of m rows with
     ``sort``, n_f front tasks (on the last CTAs) and n_s shared down tasks: the groups on CTAs 0 ..
@@ -675,6 +721,8 @@ def route_group(
     sg,
     bbl,
     scan_a,
+    nt=None,
+    ntr=None,
 ):
     """Group CTA g of ``route_groups(m)`` (OPT_TAIL_GROUPS): ``route_row`` for rows GROUP_ROWS g .. and the
     group's share of the aux16 sort (``sort_rows``' order-free variant: same blocks, an expert's pairs in the
@@ -682,12 +730,17 @@ def route_group(
     [m] (a row's ids / weights / expert counts are in). LDS: ``hd`` GROUP_ROWS x 64 x HEAD_SLOTS x 2 words,
     ``sg`` GROUP_ROWS x E, ``bbl`` E, ``scan_a`` WAVES. Up to SORT_MAX_ROWS rows (OPT_TAIL_GROUPS_SMALL) the
     sort is ``sort_rows``' ordered one, bit for bit: ``ecnt`` int32 [E, 2] holds an expert's rows as a mask
-    (atomic ORs), its popcount the pair count, the bits below a pair's row its rank."""
+    (atomic ORs), its popcount the pair count, the bits below a pair's row its rank. ``nt`` / ``ntr``: the
+    gathered tiles and the router tiles among them (``front_tiles``; None: those of uniform ``bn`` tiles)."""
     tid = c["tid"]
     lane, wave = tid % 64, tid // 64
     ng = route_groups(m)
-    nt = gathered_tiles(bn)
-    ntr = (L0 + bn - 1) // bn  # the tiles holding router columns
+    if const_expr(nt is None):
+        nt = gathered_tiles(bn)
+        ntr = (L0 + bn - 1) // bn  # the tiles holding router columns
+    nth = (
+        nt if TP * nt <= 64 else (nt + 1) // 2
+    )  # a copy lane polls one tile's flag, or two
     per = E // 64
     kw = wave % GROUP_ROWS
     row = g * GROUP_ROWS + kw
@@ -696,7 +749,7 @@ def route_group(
     is_c = live & (wave >= GROUP_ROWS)
     pair = is_k & (lane < TOPK)
     band = fx.min(row, m - 1) // rbf
-    assert lay["kind"] == "aux16" and TP * nt <= 64
+    assert lay["kind"] == "aux16" and TP * nth <= 64 and TP * ntr <= 64
     bm = sort_bm(lay["kind"])
     o = lay["offs"]
     a_ids = sbuf + fx.Int64(o["ids"])
@@ -728,8 +781,18 @@ def route_group(
         c["poll"]([(emark, 0, 1)])
     if is_k & (lane < TP * ntr):
         c["poll"]([(c["fgf_own"], ((lane // ntr) * nbf + band) * nt + lane % ntr, 1)])
-    if is_c & (lane < TP * nt):
-        c["poll"]([(c["fgf_own"], ((lane // nt) * nbf + band) * nt + lane % nt, 1)])
+    if const_expr(nth == nt):
+        if is_c & (lane < TP * nt):
+            c["poll"]([(c["fgf_own"], ((lane // nt) * nbf + band) * nt + lane % nt, 1)])
+    else:
+        if is_c & (lane < TP * nth):
+            fb = ((lane // nth) * nbf + band) * nt
+            c["poll"](
+                [
+                    (c["fgf_own"], fb + fx.min(2 * (lane % nth) + k, nt - 1), 1)
+                    for k in range(2)
+                ]
+            )
     # 2. copy waves: the row's latent -> the experts' input, its MoE output row zeroed, its logits out
     if is_c:
         lg = rsrc(c["lgat_own"].value)
@@ -879,10 +942,11 @@ def _situ(g, u):
 
 
 @flyc.jit
-def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark):
-    """SiTU of the row's shared gate / up (bf16 in, bf16 out) -> hbuf; mark the row."""
+def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark, t0=None):
+    """SiTU of the row's shared gate / up (bf16 in, bf16 out) -> hbuf; mark the row. ``t0``: the first
+    tile with shared columns (``front_tiles``; None: of uniform ``bn`` tiles)."""
     tid = c["tid"]
-    t0 = S0 // bn
+    t0 = S0 // bn if t0 is None else t0
     band = row // rbf
     if tid < tnf - t0:
         c["poll"]([(smark, band * tnf + t0 + tid, 1)])

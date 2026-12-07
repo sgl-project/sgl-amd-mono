@@ -195,9 +195,10 @@ def _frag(lds, buf, rows, row, kk, lane):
 
 def pad_units(m, bm):
     """Whether ``mma_tile``'s ``pad_skip`` is for a stage of m rows on bm-row tiles: one row tile that holds a
-    16-row MFMA unit with no row below m. Not with several row tiles: the full ones would only carry the
-    branches (timed: +0.4 us a launch at 96 rows, +3.5 at 288)."""
-    return m <= bm and bm - m >= 16
+    16-row MFMA unit with no row below m, or any row past m among the x pieces a thread loads past its first
+    (tiles of more than THREADS / PIECES rows: -1.2 us a launch at 84 and 90 rows). Not with several row
+    tiles: the full ones would only carry the branches (timed: +0.4 us a launch at 96 rows, +3.5 at 288)."""
+    return m <= bm and (bm - m >= 16 or (bm * PIECES > THREADS and m < bm))
 
 
 @flyc.jit
