@@ -39,6 +39,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import BK, DEPTH, RW, mma_tile
+from sgl_amd_mono.kimi_k31.opt import OPT_SDOWN_PLACE, OPT_SMALL_ROWS, OPT_TOPK_SLIM
 from sgl_amd_mono.kimi_k31.plan import Plan
 
 SOURCES = kernel_sources(__name__)
@@ -128,12 +129,14 @@ def dsa_post(
     front_rows=None,
     sort=False,
     o_fmt=wfmt.BF16,
+    opt=0,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
     ``prefix`` and ``prefix_out`` are this rank's columns of full-width ``[rows, H]``
     buffers (row stride ``H``, pointer at ``col0 = 2 * rank * SL``); ``pfx_bytes``
-    bounds readable bytes from ``prefix`` so padded bucket rows read 0.
+    bounds readable bytes from ``prefix`` so padded bucket rows read 0. ``opt``: the
+    ``kimi_k31.opt`` bits (small buckets; the outputs are the same).
     """
     sort = ("sgl" if sort is True else sort) or None
     assert sort is None or sort in mf.SORT_KINDS, sort
@@ -153,6 +156,7 @@ def dsa_post(
         front_rows,
         sort,
         o_fmt,
+        opt,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -192,6 +196,20 @@ def dsa_post(
     )
     sort_cta = (BLOCKS - 1) if sort_post_situ else (BLOCKS - m - 1)
     help0 = sort_cta - mf.SORT_HELPERS
+    # opt, as in the KDA layer launch: the shared down tasks from CTA m on (off the route
+    # rows' CTAs 0 .. m - 1) when they fit below the sort CTA and its helpers; a bit that
+    # does not apply to the bucket is dropped (the kernel is the one built without it)
+    sd_end = (help0 if sort_q else sort_cta) if sort else BLOCKS - m
+    sd_base = (
+        m
+        if opt & OPT_SDOWN_PLACE
+        and m <= OPT_SMALL_ROWS
+        and not sort_post_situ
+        and m + n_s <= sd_end
+        else 0
+    )
+    topk_slim = bool(opt & OPT_TOPK_SLIM and m <= OPT_SMALL_ROWS)
+    opt_tag = (OPT_SDOWN_PLACE if sd_base else 0) | (OPT_TOPK_SLIM if topk_slim else 0)
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R
@@ -250,6 +268,7 @@ def dsa_post(
         + ("_fr" + "x".join(map(str, front_rows)) if front_rows else "")
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
+        + (f"_opt{opt_tag}" if opt_tag else "")
         + "_pH"
     )
 
@@ -518,6 +537,7 @@ def dsa_post(
                         moe_out=a7.moe_out,
                         cnt=a7.cnt,
                         cnt_word=w_rt,
+                        slim=topk_slim,
                     )
                 else:
                     a7 = ka("bias", "lat_out", "topk_ids", "topk_w", "logits_out")
@@ -533,6 +553,7 @@ def dsa_post(
                         a7.topk_ids,
                         a7.topk_w,
                         a7.logits_out,
+                        slim=topk_slim,
                     )
             if const_expr(sort and not sort_post_situ):
                 sl = st.srt.peek()
@@ -604,7 +625,10 @@ def dsa_post(
                         sl.sb.ptr,
                     )
             stamp(timeline, tls, tid, 6)
-            for task in range(bid, n_s, BLOCKS):
+            sd0 = bid
+            if const_expr(sd_base > 0):
+                sd0 = first_task(bid, sd_base)
+            for task in range(sd0, n_s, BLOCKS):
                 a9 = ka("w_sd", "sh_out", "scratch")
                 hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
                 m0 = (task // tns) * gs.bm

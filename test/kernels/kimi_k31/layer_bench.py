@@ -856,7 +856,7 @@ def main():
         action="store_true",
         help="up projection rows as is, the latent scaled by the norm weight",
     )
-    p.add_argument("--opt", type=int, default=0, help="layer.OPT_* bits")
+    p.add_argument("--opt", type=int, default=0, help="kimi_k31.opt bits")
     p.add_argument(
         "--arms", default="", help="opt words timed against each other, e.g. 0,3"
     )

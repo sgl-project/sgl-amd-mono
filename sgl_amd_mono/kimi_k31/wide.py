@@ -324,7 +324,7 @@ def _launch_sort(b):
 
 
 def _layer_opt() -> int:
-    """The KDA layer launch's option bits (``gfx950.layer.OPT_*``, small buckets only):
+    """The KDA layer and DSA post launches' option bits (``kimi_k31.opt``, small buckets only):
     ``SGLANG_AMD_MONO_K31_WIDE_OPT``, 0 (none) unless set."""
     return int(os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT", "0"))
 
@@ -1112,6 +1112,7 @@ class Wide:
             front_rows=pk.front_rows,
             sort=_launch_sort(b),
             o_fmt=pk.o_fmt,
+            opt=_layer_opt(),
         )
 
     def _build_dsa_launch(self, pk, b, cfg):

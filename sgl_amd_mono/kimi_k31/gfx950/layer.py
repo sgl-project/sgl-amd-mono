@@ -47,6 +47,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile, w_preload
+from sgl_amd_mono.kimi_k31.opt import OPT_SDOWN_PLACE, OPT_SMALL_ROWS, OPT_TOPK_SLIM
 from sgl_amd_mono.kimi_k31.plan import Plan
 
 SOURCES = kernel_sources(__name__)
@@ -146,14 +147,6 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
 
 
 _BUILDS: dict = {}
-# Option bits (``kda_layer(opt=)``; wide.py: SGLANG_AMD_MONO_K31_WIDE_OPT), for buckets of up to OPT_SMALL_ROWS
-# rows; the outputs are the same. A bit that does not apply to a bucket is dropped from its build: the kernel
-# is the one built without it.
-OPT_SDOWN_PLACE = (
-    1  # shared down tasks from CTA m on: not behind the route rows of CTAs 0 .. m - 1
-)
-OPT_TOPK_SLIM = 2  # a route row's top-k on 3 words a candidate and the 14 real wires of the lane sort
-OPT_SMALL_ROWS = 64
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
 
