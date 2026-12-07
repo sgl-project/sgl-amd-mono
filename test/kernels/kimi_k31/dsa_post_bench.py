@@ -10,6 +10,10 @@ checkpoint), preshuffled as the launch reads it; the reference uses every rank's
 
     python3 -m torch.distributed.run --nproc-per-node 8 test/kernels/kimi_k31/dsa_post_bench.py \
         --rows 12,24,48 --nvb-m 3 --sort aux16 --front-map --timeline
+
+``--arms 0,3``: the ``opt`` words (``kimi_k31/opt.py``) as arms of one process on the same buffers, timed
+interleaved without the L2 flush; with ``--det`` every arm's outputs are compared with the first arm's bit for
+bit (as ``layer_bench``).
 """
 
 import argparse
@@ -70,6 +74,66 @@ def timeline(pl, scratch, m, rank):
     print("  end by rank: " + " ".join(f"{e:5.1f}" for e in ends), flush=True)
 
 
+def arms(args, m, rank, dev, build, half, call_one, nl, outs):
+    """--arms: one launch an ``opt`` word on the same buffers; ``--passes`` timings an arm, the arms
+    interleaved (us a launch, mean over ranks). Every arm's outputs are compared with the first arm's bit for
+    bit: meaningful with ``--det`` (else the split-K merges differ from run to run)."""
+    opts = [int(v) for v in args.arms.split(",")]
+    graphs, snaps = [], []
+    for o in opts:
+        la, pla = build(o)
+        assert pla.peer_offsets[1] == half, o
+
+        def fn(i, la=la):
+            call_one(i, la)
+
+        for i in range(nl):
+            fn(i)
+        torch.cuda.synchronize()
+        graphs.append(graph_us(fn, nl)[0])
+        torch.cuda.synchronize()
+        dist.barrier()
+        snaps.append([v.clone() for v in outs])
+    diff = torch.tensor(
+        [
+            sum(
+                int((a.view(torch.uint8) != b.view(torch.uint8)).sum())
+                for a, b in zip(s, snaps[0])
+            )
+            for s in snaps
+        ],
+        device=dev,
+    )
+    dist.all_reduce(diff)
+    us = torch.zeros(len(opts), args.passes, device=dev)
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    reps = 20
+    for p_ in range(args.passes):
+        for a, g in enumerate(graphs):
+            g.replay()
+            torch.cuda.synchronize()
+            dist.barrier()
+            e0.record()
+            for _ in range(reps):
+                g.replay()
+            e1.record()
+            torch.cuda.synchronize()
+            us[a, p_] = e0.elapsed_time(e1) * 1000 / (reps * nl)
+    every = [torch.empty_like(us) for _ in range(TP)]
+    dist.all_gather(every, us)
+    mean = torch.stack(every).mean(0)
+    if rank == 0:
+        for a, o in enumerate(opts):
+            print(
+                f"arms dsa_post m {m:3d} opt {o:3d}: "
+                + " ".join(f"{v:6.1f}" for v in mean[a].tolist())
+                + f"  median {mean[a].median():6.1f}"
+                + f"  bytes differing from arm 0 (all ranks, {len(outs)} outputs): {int(diff[a])}",
+                flush=True,
+            )
+    return not args.det or int(diff.sum()) == 0
+
+
 def run(args, m, rank, dev, cpu):
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
@@ -95,21 +159,26 @@ def run(args, m, rank, dev, cpu):
         if args.front_map
         else None
     )
-    launch, pl = dp.dsa_post(
-        m,
-        go,
-        gf,
-        gs,
-        nf,
-        nvb_m=nvm,
-        nbk=nbk,
-        launches=nl,
-        eps=EPS,
-        timeline=args.timeline,
-        front_rows=front_rows,
-        sort=args.sort,
-        o_fmt=wfmt.FP8_SHUFFLED if args.o_fp8 else wfmt.BF16,
-    )
+
+    def build(opt):
+        return dp.dsa_post(
+            m,
+            go,
+            gf,
+            gs,
+            nf,
+            nvb_m=nvm,
+            nbk=nbk,
+            launches=nl,
+            eps=EPS,
+            timeline=args.timeline,
+            front_rows=front_rows,
+            sort=args.sort,
+            o_fmt=wfmt.FP8_SHUFFLED if args.o_fp8 else wfmt.BF16,
+            opt=opt,
+        )
+
+    launch, pl = build(args.opt)
     half = pl.peer_offsets[1]
     peers = PeerBuffer(2 * half + guard.FLAG_BYTES, cpu, rank, TP, dev)
     peers.bytes.zero_()
@@ -144,6 +213,17 @@ def run(args, m, rank, dev, cpu):
         torch.randn(H, TP * SI, dtype=BF, device=dev) / (SI**0.5) for _ in range(nl)
     ]
     bias = [torch.randn(E, dtype=torch.float32, device=dev) * 0.05 for _ in range(nl)]
+    for i in range(nl):
+        if args.det:
+            # both split-K GEMMs get zeros past their first K piece (o_proj's weight columns of every rank,
+            # the seam's norm weight): the other pieces add exact zeros, so the merges no longer depend on
+            # the order the pieces arrive in and a launch's outputs are the same bits every run
+            wo_all[i].view(H, TP, KO)[:, :, KO // go.ks :] = 0
+            w_ln[i][H // gf.ks :] = 0
+        if args.ties:
+            # a zero MoE front input and no bias: every expert's key is the same, the tie order alone picks
+            w_ln[i].zero_()
+            bias[i].zero_()
 
     cores = [c[:, rank * KO : (rank + 1) * KO].contiguous() for c in cores_all]
     wo = [w[:, rank * KO : (rank + 1) * KO].contiguous() for w in wo_all]
@@ -213,7 +293,7 @@ def run(args, m, rank, dev, cpu):
     else:
         sortb = [torch.zeros(256, dtype=torch.uint8, device=dev) for _ in range(nl)]
 
-    def call_one(i):
+    def call_one(i, launch=launch):
         pfx_bytes = pfx_full[i].shape[0] * H * 2 - col0
         _run_compiled(
             launch,
@@ -440,6 +520,12 @@ def run(args, m, rank, dev, cpu):
         )
     if args.timeline:
         timeline(pl, scratch, m, rank)
+    if args.arms:
+        outs = [*pout, *flat, *lat_out, *tk_ids, *tk_w, *logits]
+        if args.sort and not (args.sort == "aux16" and m > mf.SORT_MAX_ROWS):
+            # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
+            outs += sortb
+        ok &= arms(args, m, rank, dev, build, half, call_one, nl, outs)
     peers.close()
     scr_pb.close()
     dist.barrier()
@@ -461,6 +547,22 @@ def main():
     p.add_argument("--timeline", action="store_true")
     p.add_argument("--sort", default=None, choices=(None, "sgl", "aux16"))
     p.add_argument("--o-fp8", action="store_true")
+    p.add_argument("--opt", type=int, default=0, help="kimi_k31.opt bits")
+    p.add_argument(
+        "--arms", default="", help="opt words timed against each other, e.g. 0,3"
+    )
+    p.add_argument("--passes", type=int, default=6, help="timings an arm (--arms)")
+    p.add_argument(
+        "--det",
+        action="store_true",
+        help="inputs that make the launch's outputs the same bits every run (--arms then fails on any "
+        "byte an arm's outputs differ in)",
+    )
+    p.add_argument(
+        "--ties",
+        action="store_true",
+        help="every router key equal (zero front input and bias): the top-k's tie order decides every pick",
+    )
     args = p.parse_args()
     if args.reps_check < 1:
         p.error("--reps-check must be at least 1: the eager check would not run")
