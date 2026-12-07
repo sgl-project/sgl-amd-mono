@@ -8,3 +8,4 @@ OPT_SDOWN_PLACE = (
 )
 OPT_TOPK_SLIM = 2  # a route row's top-k on 3 words a candidate and the 14 real wires of the lane sort
 OPT_SMALL_ROWS = 64
+OPT_KDA_AHEAD = 4  # a KDA head's f_b rows and state issued before the in_proj task its CTA runs first

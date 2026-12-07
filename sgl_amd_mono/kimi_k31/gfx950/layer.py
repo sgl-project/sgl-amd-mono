@@ -47,7 +47,12 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile, w_preload
-from sgl_amd_mono.kimi_k31.opt import OPT_SDOWN_PLACE, OPT_SMALL_ROWS, OPT_TOPK_SLIM
+from sgl_amd_mono.kimi_k31.opt import (
+    OPT_KDA_AHEAD,
+    OPT_SDOWN_PLACE,
+    OPT_SMALL_ROWS,
+    OPT_TOPK_SLIM,
+)
 from sgl_amd_mono.kimi_k31.plan import Plan
 
 SOURCES = kernel_sources(__name__)
@@ -319,7 +324,26 @@ def kda_layer(
         else 0
     )
     topk_slim = bool(opt & OPT_TOPK_SLIM and m <= OPT_SMALL_ROWS)
-    opt_tag = (OPT_SDOWN_PLACE if sd_base else 0) | (OPT_TOPK_SLIM if topk_slim else 0)
+    # opt: the head tasks sit on CTAs 0 .. n_k - 1, in_proj's on the last n_i; where they overlap a head starts
+    # behind its CTA's in_proj task and only then issues its f_b rows and state (96 KB a head). With the bit
+    # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
+    # in_proj task) and issue those loads before that task (ring builds with an f32 state: read only)
+    n_k = (m // L) * k1.NH
+    kda_base = max(m, n_u, BLOCKS - n_i)
+    kda_ahead = bool(
+        opt & OPT_KDA_AHEAD
+        and m <= OPT_SMALL_ROWS
+        and ring
+        and not state_bf16
+        and n_k + n_i > BLOCKS
+        and kda_base + n_k <= BLOCKS
+    )
+    kda_base = kda_base if kda_ahead else 0
+    opt_tag = (
+        (OPT_SDOWN_PLACE if sd_base else 0)
+        | (OPT_TOPK_SLIM if topk_slim else 0)
+        | (OPT_KDA_AHEAD if kda_ahead else 0)
+    )
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R
@@ -573,6 +597,21 @@ def kda_layer(
                 )
             stamp(timeline, tls, tid, 3)
             # ---- T3: in_proj -> KDA
+            kpre = None
+            if const_expr(kda_ahead):
+                # a head's CTA has waited since the launch's pushes and runs an in_proj task before its head
+                kfb = fx.Vector.filled(kdaw.HEAD_WORDS[0], 0, fx.Int32)
+                kst = fx.Vector.filled(kdaw.HEAD_WORDS[1], 0.0, fx.Float32)
+                if (bid >= kda_base) & (bid < kda_base + n_k):
+                    ap = ka("kda_tab")
+                    kfb, kst = kdaw.head_issue(
+                        pre._kda_args(ap.kda_tab),
+                        (bid - kda_base) // k1.NH,
+                        (bid - kda_base) % k1.NH,
+                        tid,
+                        kpt,
+                    )
+                kpre = (kfb, kst)
             xa = ca["ag_own"].value
             f0 = first_task(bid, max(BLOCKS - n_i, 0))
             for task in range(f0, n_i, BLOCKS):
@@ -681,7 +720,7 @@ def kda_layer(
                     "ring": ring,
                 }
             )
-            kdaw.kda_heads(ca, st.kw.peek().v.ptr, 0, kpt)
+            kdaw.kda_heads(ca, st.kw.peek().v.ptr, kda_base, kpt, kpre)
             stamp(timeline, tls, tid, 5)
             # ---- T4: o_proj (core_out of this launch)
             for task in range(bid, n_o, BLOCKS):
