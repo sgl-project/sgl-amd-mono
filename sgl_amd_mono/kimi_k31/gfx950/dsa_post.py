@@ -39,7 +39,12 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import BK, DEPTH, RW, mma_tile
-from sgl_amd_mono.kimi_k31.opt import OPT_SDOWN_PLACE, OPT_SMALL_ROWS, OPT_TOPK_SLIM
+from sgl_amd_mono.kimi_k31.opt import (
+    OPT_SDOWN_PLACE,
+    OPT_SMALL_ROWS,
+    OPT_TOPK_SLIM,
+    OPT_TOPK_SLIM_WIDE,
+)
 from sgl_amd_mono.kimi_k31.plan import Plan
 
 SOURCES = kernel_sources(__name__)
@@ -208,8 +213,9 @@ def dsa_post(
         and m + n_s <= sd_end
         else 0
     )
-    topk_slim = bool(opt & OPT_TOPK_SLIM and m <= OPT_SMALL_ROWS)
-    opt_tag = (OPT_SDOWN_PLACE if sd_base else 0) | (OPT_TOPK_SLIM if topk_slim else 0)
+    topk_bit = OPT_TOPK_SLIM if m <= OPT_SMALL_ROWS else OPT_TOPK_SLIM_WIDE
+    topk_slim = bool(opt & topk_bit)
+    opt_tag = (OPT_SDOWN_PLACE if sd_base else 0) | (topk_bit if topk_slim else 0)
     wrow_f = None
     if front_rows is not None:
         n_r, n_l = mf.E_R, mf.L_R

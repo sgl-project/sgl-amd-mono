@@ -48,10 +48,12 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile, w_preload
 from sgl_amd_mono.kimi_k31.opt import (
+    OPT_HEADS_EARLY,
     OPT_KDA_AHEAD,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
     OPT_TOPK_SLIM,
+    OPT_TOPK_SLIM_WIDE,
 )
 from sgl_amd_mono.kimi_k31.plan import Plan
 
@@ -152,6 +154,9 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
 
 
 _BUILDS: dict = {}
+EARLY_CNT = (
+    16  # counters(): words past the sort's two, for OPT_HEADS_EARLY's half tiles
+)
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
 
@@ -323,7 +328,8 @@ def kda_layer(
         and m + n_s <= sd_end
         else 0
     )
-    topk_slim = bool(opt & OPT_TOPK_SLIM and m <= OPT_SMALL_ROWS)
+    topk_bit = OPT_TOPK_SLIM if m <= OPT_SMALL_ROWS else OPT_TOPK_SLIM_WIDE
+    topk_slim = bool(opt & topk_bit)
     # opt: the head tasks sit on CTAs 0 .. n_k - 1, in_proj's on the last n_i; where they overlap a head starts
     # behind its CTA's in_proj task and only then issues its f_b rows and state (96 KB a head). With the bit
     # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
@@ -339,10 +345,44 @@ def kda_layer(
         and kda_base + n_k <= BLOCKS
     )
     kda_base = kda_base if kda_ahead else 0
+    # opt: more head tasks than CTAs (n_k > BLOCKS) put a second head behind the first on CTAs 0 .. n_k - BLOCKS - 1,
+    # and o_proj waits for it, while in_proj leaves BLOCKS - n_i CTAs idle. With the bit those CTAs take in_proj
+    # tasks too: the column tiles that heads 0 .. n_e - 1 read (q, k, v, g2 of each; f_a and beta, which every head
+    # reads) go as two half-row tiles each (same K pieces, same sums an element), so they finish about half an
+    # in_proj task early, and the n_e heads a request that read only those run on those tasks' CTAs before the
+    # other tiles are in. Every CTA then runs at most one of the remaining heads once in_proj is done.
+    n_req = m // L
+    ip_ct = k1.PROJ // gi.bn  # column tiles a projection part (q, k, v, g2)
+    n_e = ((BLOCKS - n_i) // gi.ks - 2) // 4 if n_i < BLOCKS else 0
+    heads_early = bool(
+        opt & OPT_HEADS_EARLY
+        and n_k > BLOCKS
+        and ring
+        and ip_fmt == wfmt.BF16
+        and not ip_split
+        and tmi == 1
+        and gi.bm % 32 == 0
+        and m > gi.bm // 2
+        and k1.PROJ % gi.bn == 0
+        and k1.FA_0 == 4 * k1.PROJ
+        and tni == 4 * ip_ct + 2
+        and 1 <= n_e < k1.NH
+        and n_e * n_req <= (2 + 4 * n_e) * 2 * gi.ks
+        and (k1.NH - n_e) * n_req <= BLOCKS
+    )
+    n_e = n_e if heads_early else 0
+    ne_tiles = 2 + 4 * n_e  # early column tiles: f_a, beta, then (head, part)
+    ne_tasks = ne_tiles * 2 * gi.ks
+    nn_ct = ip_ct - n_e  # the other column tiles a part
+    w_ec = (
+        cnt_end + 2
+    ) * CNT_STRIDE  # early tiles' second-half counters (counters(): EARLY_CNT words)
+    assert ne_tiles <= EARLY_CNT
     opt_tag = (
         (OPT_SDOWN_PLACE if sd_base else 0)
-        | (OPT_TOPK_SLIM if topk_slim else 0)
+        | (topk_bit if topk_slim else 0)
         | (OPT_KDA_AHEAD if kda_ahead else 0)
+        | (OPT_HEADS_EARLY if heads_early else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -613,94 +653,217 @@ def kda_layer(
                     )
                 kpre = (kfb, kst)
             xa = ca["ag_own"].value
-            f0 = first_task(bid, max(BLOCKS - n_i, 0))
-            for task in range(f0, n_i, BLOCKS):
-                sk = task % gi.ks
-                tile = task // gi.ks
-                m0 = (tile // tni) * gi.bm
-                n0 = (tile % tni) * gi.bn
-                a3 = ka("w_ip", "ip_buf", "cnt", "scratch", "kda_tab")
-                if const_expr(ip_fmt != wfmt.BF16):
-                    kargs3 = pre._kda_args(a3.kda_tab)
-                    ip_scale = kargs3["w_ip_scale"]
-                    if const_expr(ip_split):
-                        use_fab = n0 >= k1.FA_0
-                        w_ip_ptr = use_fab.select(kargs3["w_ip_fab"], a3.w_ip)
-                        w_ip_n0 = use_fab.select(n0 - k1.FA_0, n0)
-                        w_ip_lim = use_fab.select(
-                            fx.Int32(nin - k1.FA_0), fx.Int32(k1.FA_0)
+            if const_expr(heads_early):
+                # tasks 0 .. ne_tasks - 1: the early column tiles in two row halves; then the other tiles whole
+                bmh = gi.bm // 2
+                for task in range(bid, ne_tasks + 4 * nn_ct * gi.ks, BLOCKS):
+                    a3 = ka("w_ip", "ip_buf", "cnt", "scratch")
+                    if task < ne_tasks:
+                        sk = task % gi.ks
+                        rhalf = (task // gi.ks) % 2
+                        et = task // (2 * gi.ks)
+                        ctile = (et < 2).select(
+                            4 * ip_ct + et, ((et - 2) % 4) * ip_ct + (et - 2) // 4
+                        )
+                        m0 = rhalf * bmh
+                        n0 = ctile * gi.bn
+                        wpre = w_preload(
+                            tid, a3.w_ip, H, nin, n0, sk * kti, kti, bmh, gi.bn, DEPTH
+                        )
+                        pre._rows_wait(
+                            ca, "agf_own", m0, bmh, m, (sk * kti) // SL, nown_i
+                        )
+                        mma_tile(
+                            tid,
+                            xa,
+                            H,
+                            m,
+                            m0,
+                            a3.w_ip,
+                            H,
+                            nin,
+                            n0,
+                            sk * kti,
+                            kti,
+                            bmh,
+                            gi.bn,
+                            2,
+                            4,
+                            lds.xs.ptr,
+                            lds.ws.ptr,
+                            None,
+                            DEPTH,
+                            atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
+                            cl,
+                            wpre=wpre,
+                        )
+                        cbase = (rhalf == 0).select(
+                            fx.Int32(4 * CNT_STRIDE * cnt_i) + ctile * (4 * CNT_STRIDE),
+                            fx.Int32(4 * w_ec) + et * (4 * CNT_STRIDE),
+                        )
+                        _arrive_all(
+                            tid, a3.cnt + fx.Int64(cbase), 0, gi.ks, slot, CNT_STRIDE
+                        )
+                        rbh = bmh // gi.ks
+                        pre._finish_proj(
+                            ca,
+                            a3.ip_buf,
+                            m,
+                            nin,
+                            m0 + sk * rbh,
+                            rbh,
+                            n0,
+                            gi.bn,
+                            gi.ks,
+                            sr(a3, "proj"),
                         )
                     else:
+                        nt = (task - ne_tasks) // gi.ks
+                        sk = (task - ne_tasks) % gi.ks
+                        ctile = (nt // nn_ct) * ip_ct + n_e + nt % nn_ct
+                        n0 = ctile * gi.bn
+                        wpre = w_preload(
+                            tid, a3.w_ip, H, nin, n0, sk * kti, kti, gi.bm, gi.bn, DEPTH
+                        )
+                        pre._rows_wait(
+                            ca, "agf_own", 0, gi.bm, m, (sk * kti) // SL, nown_i
+                        )
+                        mma_tile(
+                            tid,
+                            xa,
+                            H,
+                            m,
+                            0,
+                            a3.w_ip,
+                            H,
+                            nin,
+                            n0,
+                            sk * kti,
+                            kti,
+                            gi.bm,
+                            gi.bn,
+                            gi.wm,
+                            gi.wn,
+                            lds.xs.ptr,
+                            lds.ws.ptr,
+                            None,
+                            DEPTH,
+                            atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
+                            cl,
+                            wpre=wpre,
+                        )
+                        _arrive_all(
+                            tid,
+                            a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
+                            ctile,
+                            gi.ks,
+                            slot,
+                            CNT_STRIDE,
+                        )
+                        rbi = gi.bm // gi.ks
+                        pre._finish_proj(
+                            ca,
+                            a3.ip_buf,
+                            m,
+                            nin,
+                            sk * rbi,
+                            rbi,
+                            n0,
+                            gi.bn,
+                            gi.ks,
+                            sr(a3, "proj"),
+                        )
+            else:
+                f0 = first_task(bid, max(BLOCKS - n_i, 0))
+                for task in range(f0, n_i, BLOCKS):
+                    sk = task % gi.ks
+                    tile = task // gi.ks
+                    m0 = (tile // tni) * gi.bm
+                    n0 = (tile % tni) * gi.bn
+                    a3 = ka("w_ip", "ip_buf", "cnt", "scratch", "kda_tab")
+                    if const_expr(ip_fmt != wfmt.BF16):
+                        kargs3 = pre._kda_args(a3.kda_tab)
+                        ip_scale = kargs3["w_ip_scale"]
+                        if const_expr(ip_split):
+                            use_fab = n0 >= k1.FA_0
+                            w_ip_ptr = use_fab.select(kargs3["w_ip_fab"], a3.w_ip)
+                            w_ip_n0 = use_fab.select(n0 - k1.FA_0, n0)
+                            w_ip_lim = use_fab.select(
+                                fx.Int32(nin - k1.FA_0), fx.Int32(k1.FA_0)
+                            )
+                        else:
+                            w_ip_ptr, w_ip_n0, w_ip_lim = a3.w_ip, n0, nin
+                    else:
+                        ip_scale = None
                         w_ip_ptr, w_ip_n0, w_ip_lim = a3.w_ip, n0, nin
-                else:
-                    ip_scale = None
-                    w_ip_ptr, w_ip_n0, w_ip_lim = a3.w_ip, n0, nin
-                wpre = w_preload(
-                    tid,
-                    w_ip_ptr,
-                    H,
-                    nin,
-                    n0,
-                    sk * kti,
-                    kti,
-                    gi.bm,
-                    gi.bn,
-                    DEPTH,
-                    None,
-                    ip_fmt,
-                    w_ip_lim,
-                    w_ip_n0,
-                )
-                pre._rows_wait(ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i)
-                mma_tile(
-                    tid,
-                    xa,
-                    H,
-                    m,
-                    m0,
-                    w_ip_ptr,
-                    H,
-                    nin,
-                    n0,
-                    sk * kti,
-                    kti,
-                    gi.bm,
-                    gi.bn,
-                    gi.wm,
-                    gi.wn,
-                    lds.xs.ptr,
-                    lds.ws.ptr,
-                    None,
-                    DEPTH,
-                    atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
-                    cl,
-                    wfmt=ip_fmt,
-                    w_scale=ip_scale,
-                    wn_lim=w_ip_lim,
-                    wn0=w_ip_n0,
-                    wpre=wpre,
-                )
-                _arrive_all(
-                    tid,
-                    a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
-                    tile,
-                    gi.ks,
-                    slot,
-                    CNT_STRIDE,
-                )
-                rbi = gi.bm // gi.ks
-                pre._finish_proj(
-                    ca,
-                    a3.ip_buf,
-                    m,
-                    nin,
-                    m0 + sk * rbi,
-                    rbi,
-                    n0,
-                    gi.bn,
-                    gi.ks,
-                    sr(a3, "proj"),
-                )
+                    wpre = w_preload(
+                        tid,
+                        w_ip_ptr,
+                        H,
+                        nin,
+                        n0,
+                        sk * kti,
+                        kti,
+                        gi.bm,
+                        gi.bn,
+                        DEPTH,
+                        None,
+                        ip_fmt,
+                        w_ip_lim,
+                        w_ip_n0,
+                    )
+                    pre._rows_wait(
+                        ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
+                    )
+                    mma_tile(
+                        tid,
+                        xa,
+                        H,
+                        m,
+                        m0,
+                        w_ip_ptr,
+                        H,
+                        nin,
+                        n0,
+                        sk * kti,
+                        kti,
+                        gi.bm,
+                        gi.bn,
+                        gi.wm,
+                        gi.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        None,
+                        DEPTH,
+                        atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
+                        cl,
+                        wfmt=ip_fmt,
+                        w_scale=ip_scale,
+                        wn_lim=w_ip_lim,
+                        wn0=w_ip_n0,
+                        wpre=wpre,
+                    )
+                    _arrive_all(
+                        tid,
+                        a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
+                        tile,
+                        gi.ks,
+                        slot,
+                        CNT_STRIDE,
+                    )
+                    rbi = gi.bm // gi.ks
+                    pre._finish_proj(
+                        ca,
+                        a3.ip_buf,
+                        m,
+                        nin,
+                        m0 + sk * rbi,
+                        rbi,
+                        n0,
+                        gi.bn,
+                        gi.ks,
+                        sr(a3, "proj"),
+                    )
             stamp(timeline, tls, tid, 4)
             a = ka("kda_tab", "scratch")
             proj, kdone = sr(a, "proj"), sr(a, "kdone")
@@ -720,7 +883,24 @@ def kda_layer(
                     "ring": ring,
                 }
             )
-            kdaw.kda_heads(ca, st.kw.peek().v.ptr, kda_base, kpt, kpre)
+            if const_expr(heads_early):
+                # slot 0: this CTA's early head (CTAs 0 .. n_e x requests - 1, each behind an early in_proj task);
+                # slot 1: one of the other heads, placed from the first CTA with no early head on
+                kwl_p = st.kw.peek().v.ptr
+                ne_h = n_e * n_req
+                nj = first_task(bid, ne_h)
+                for hs in range((bid < ne_h).select(fx.Int32(0), fx.Int32(1)), 2):
+                    is_e = hs == 0
+                    if is_e | (nj < (k1.NH - n_e) * n_req):
+                        kdaw.kda_head(
+                            ca,
+                            is_e.select(bid // n_e, nj // (k1.NH - n_e)),
+                            is_e.select(bid % n_e, n_e + nj % (k1.NH - n_e)),
+                            kwl_p,
+                            kpt,
+                        )
+            else:
+                kdaw.kda_heads(ca, st.kw.peek().v.ptr, kda_base, kpt, kpre)
             stamp(timeline, tls, tid, 5)
             # ---- T4: o_proj (core_out of this launch)
             for task in range(bid, n_o, BLOCKS):
@@ -1188,9 +1368,13 @@ def counters(m, cfg, nf):
     """int32 tile counters a layer build uses (up, in_proj, o_proj tiles)."""
     gu, gi, go, gf = cfg.up, cfg.inp, cfg.oproj, cfg.front
     return (
-        ((m + gu.bm - 1) // gu.bm) * (SL // gu.bn)
-        + ((m + gi.bm - 1) // gi.bm) * ((k1.NPROJ + gi.bn - 1) // gi.bn)
-        + ((m + go.bm - 1) // go.bm) * (H // go.bn)
-        + ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn)
-        + 2  # sort builds: rows routed, sort launches
-    ) * CNT_STRIDE
+        (
+            ((m + gu.bm - 1) // gu.bm) * (SL // gu.bn)
+            + ((m + gi.bm - 1) // gi.bm) * ((k1.NPROJ + gi.bn - 1) // gi.bn)
+            + ((m + go.bm - 1) // go.bm) * (H // go.bn)
+            + ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn)
+            + 2  # sort builds: rows routed, sort launches
+            + EARLY_CNT  # OPT_HEADS_EARLY builds: the second row half of an early in_proj tile
+        )
+        * CNT_STRIDE
+    )

@@ -219,3 +219,31 @@ def test_row_ranges_are_sorted_and_disjoint() -> None:
             assert lo <= hi
             assert lo > prev_hi, f"overlapping or unsorted range {(lo, hi)}"
             prev_hi = hi
+
+
+def test_row_fit_tiles_keep_the_sums_and_the_task_counts() -> None:
+    """OPT_ROW_FIT only cuts row tiles: at every row count each stage keeps its K pieces, its weight tile and its
+    task count (so its sums, counters and CTAs), covers the bucket, and meets the tile constraints."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_ROW_FIT
+
+    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    changed = set()
+    for b in range(wide.NARROW + 1, top + 1):
+        base, fit = wide._row_cfgs(b), wide._row_cfgs(b, OPT_ROW_FIT)
+        assert not _over(b, 1, fit), b
+        for stage, (c0, c1) in enumerate(zip(base, fit)):
+            if c0 == c1:
+                continue
+            changed.add(b)
+            g0, g1 = (Gemm(*(int(v) for v in c.split(":"))) for c in (c0, c1))
+            assert (g1.bn, g1.ks) == (g0.bn, g0.ks), (b, stage, c0, c1)
+            tiles0, tiles1 = -(-b // g0.bm), -(-b // g1.bm)
+            assert tiles1 == tiles0 and g1.bm < g0.bm, (b, stage, c0, c1)
+            assert g1.wm * g1.wn == 8 and g1.bm % (16 * g1.wm) == 0, (b, stage, c1)
+            assert g1.bn % (16 * g1.wn) == 0 and g1.bm % g1.ks == 0, (b, stage, c1)
+    assert changed, "OPT_ROW_FIT changes no bucket"
+    for table in (wide.FIT_OPROJ, wide.FIT_SDOWN):
+        prev_hi = -1
+        for lo, hi, _ in table:
+            assert prev_hi < lo <= hi
+            prev_hi = hi

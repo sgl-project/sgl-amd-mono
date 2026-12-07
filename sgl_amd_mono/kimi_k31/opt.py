@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Option bits of the wide launches (``gfx950.layer.kda_layer(opt=)``, ``gfx950.dsa_post.dsa_post(opt=)``;
-wide.py: ``SGLANG_AMD_MONO_K31_WIDE_OPT``), for buckets of up to ``OPT_SMALL_ROWS`` rows; the outputs are the
-same. A bit that does not apply to a bucket is dropped from its build: the kernel is the one built without it."""
+wide.py: ``SGLANG_AMD_MONO_K31_WIDE_OPT``): bits 1, 2 and 4 for buckets of up to ``OPT_SMALL_ROWS`` rows, bits
+8, 16 and 32 for the buckets past them; the outputs are the same. A bit that does not apply to a bucket is
+dropped from its build: the kernel is the one built without it."""
 
 OPT_SDOWN_PLACE = (
     1  # shared down tasks from CTA m on: not behind the route rows of CTAs 0 .. m - 1
@@ -9,3 +10,10 @@ OPT_SDOWN_PLACE = (
 OPT_TOPK_SLIM = 2  # a route row's top-k on 3 words a candidate and the 14 real wires of the lane sort
 OPT_SMALL_ROWS = 64
 OPT_KDA_AHEAD = 4  # a KDA head's f_b rows and state issued before the in_proj task its CTA runs first
+OPT_TOPK_SLIM_WIDE = 8  # OPT_TOPK_SLIM for the buckets past OPT_SMALL_ROWS rows
+# more (request, head) tasks than CTAs: the heads that would run second on a CTA run first instead, on in_proj
+# column tiles split in two row halves over the CTAs in_proj left idle (kda_layer only)
+OPT_HEADS_EARLY = 16
+# wide.py's tile configs: row tiles cut to the bucket (wide.FIT_*; same K pieces, same sums); the bit selects
+# configs, the launches themselves do not read it
+OPT_ROW_FIT = 32

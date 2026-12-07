@@ -197,6 +197,12 @@ SDOWN_ROW_RANGES = (
     (385, 480, "128:128:2:4:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
+# OPT_ROW_FIT (kimi_k31.opt): row tiles cut to the bucket where the tuned ones compute rows past it (a tile's MFMAs
+# run on its padding rows too). At 129 .. 192 rows o_proj and the shared down take two 128-row tiles a column
+# tile: 256 rows of work for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs.
+# Timed at 140 and 144 rows; in_proj / front tiles on a 1 x 8 wave grid (112 or 144 rows) were slower.
+FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
+FIT_SDOWN = ((129, 192, "96:64:2:4:1"),)
 
 
 def _row_override(
@@ -252,22 +258,35 @@ def buckets(L: int = 8, *, max_rows: int | None = None) -> tuple:
     return tuple(b for b in bs if b <= top)
 
 
-def cfg_rows(b: int, L: int) -> tuple[str, str, str, str, str]:
-    """The tile configs of an L-token bucket of b rows (they depend on b only)."""
+def cfg_rows(b: int, L: int, opt: int = 0) -> tuple[str, str, str, str, str]:
+    """The tile configs of an L-token bucket of b rows (they depend on b only). ``opt``: the launches' option
+    bits (``kimi_k31.opt``); OPT_ROW_FIT takes the FIT_* tiles."""
     assert b % L == 0 and b // L in REQ_BUCKETS, (b, L)
-    return _row_cfgs(b)
+    return _row_cfgs(b, opt)
 
 
-def _row_cfgs(b: int) -> tuple[str, str, str, str, str]:
+def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
+    from sgl_amd_mono.kimi_k31.opt import OPT_ROW_FIT
+
     tuned_rows = next((k for k in _TUNED_ROW_KEYS if k >= b), _TUNED_ROW_KEYS[-1])
     up, inp, oproj, front, sdown = CFGS[tuned_rows]
-    return (
+    cfgs = (
         _row_override(b=b, ranges=UP_ROW_RANGES, default=up),
         _row_override(b=b, ranges=INP_ROW_RANGES, default=inp),
         _row_override(b=b, ranges=OPROJ_ROW_RANGES, default=oproj),
         _row_override(b=b, ranges=FRONT_ROW_RANGES, default=front),
         _row_override(b=b, ranges=SDOWN_ROW_RANGES, default=sdown),
     )
+    if opt & OPT_ROW_FIT:
+        up, inp, oproj, front, sdown = cfgs
+        cfgs = (
+            up,
+            inp,
+            _row_override(b=b, ranges=FIT_OPROJ, default=oproj),
+            front,
+            _row_override(b=b, ranges=FIT_SDOWN, default=sdown),
+        )
+    return cfgs
 
 
 def widths_at(L: int, *, use_env: bool = True) -> tuple:
@@ -837,7 +856,10 @@ class Wide:
         from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
 
         return lay.LayerCfg(
-            *(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(b, self.L))
+            *(
+                Gemm(*(int(v) for v in c.split(":")))
+                for c in cfg_rows(b, self.L, _layer_opt())
+            )
         )
 
     def _variant(self, pk, *, captures, capture_stream):
