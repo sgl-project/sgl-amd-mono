@@ -100,11 +100,6 @@ def _hand_back(
             tl.store(dst + j * v_j + t * v_t, v, mask=m)
 
 
-# opt-in (SGLANG_AMD_MONO_K3_K1_TILED=1): tiled copy of the bf16 in_proj, +6 GB per GPU (~90 MB a
-# KDA layer), so a wave load is one 1 KB piece, which a CU streams about twice as fast (same bits)
-TILED = os.environ.get("SGLANG_AMD_MONO_K3_K1_TILED", "0") == "1"
-
-
 def _conv_triton() -> bool:
     return os.environ.get("SGLANG_AMD_MONO_CHECK") != "1"
 
@@ -440,15 +435,16 @@ def _in_proj_operands(attn):
 
 
 def _k1_operands(attn):
-    """``_in_proj_operands`` as K1 reads them: under ``TILED`` a bf16 in_proj
+    """``_in_proj_operands`` as K1 reads them: under ``spec.TILED`` a bf16 in_proj
     as a ``wfmt.BF16_TILED`` copy (cached on the module). A copy, and only
     here: SGLang's own GEMMs and kimi_k31's wide path read the row-major
     weight."""
     ops = _in_proj_operands(attn)
+    from sgl_amd_mono.kimi_k3 import spec
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
-    if not TILED or ops[0] != kda.W_BF16:
+    if not spec.TILED or ops[0] != kda.W_BF16:
         return ops
     tiled = getattr(attn, "_sgl_amd_mono_k1_tiled", None)
     if tiled is None:

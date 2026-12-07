@@ -92,9 +92,11 @@ K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
-# opt-in (SGLANG_AMD_MONO_K3_MLA_TILED=1): tiled copies of the MLA front's stage 1-2 weights, +1.8 GB
-# per GPU (~74 MB a DSA layer), so a wave load is one 1 KB piece (MlaPreBuild.tiled, same bits)
-MLA_TILED = os.environ.get("SGLANG_AMD_MONO_K3_MLA_TILED", "0") == "1"
+# opt-in (SGLANG_AMD_MONO_K3_TILED=1): the narrow launches read their bf16 weights from copies laid
+# out in MFMA operand tiles, so a wave load is one 1 KB piece (same bits): K1's in_proj (~90 MB a
+# KDA layer) and the MLA front's stage 1-2 weights (~74 MB a DSA layer), about 8 GB per GPU. For
+# concurrency 1: at higher concurrency the KV and Mamba pools need that memory.
+TILED = os.environ.get("SGLANG_AMD_MONO_K3_TILED", "0") == "1"
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
 DCP_SIZES = (1, 8)
@@ -785,18 +787,15 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         # K1's conv rows come from its batch, so that is built first.
         batches[rows] = k1_mod.build_batch(layers[rows], device)
         _warmup(runner, layers[rows], rows)
-    if k1_mod.TILED:
+    if TILED:
         logger.info(
-            "monokernel: SGLANG_AMD_MONO_K3_K1_TILED is on: K1 reads tiled copies of "
-            "in_proj, %.2f GiB more device memory on rank %d",
-            k1_mod.tiled_copy_bytes(backbone.layers) / 2**30,
-            p.tp_rank,
-        )
-    if MLA_TILED:
-        logger.info(
-            "monokernel: SGLANG_AMD_MONO_K3_MLA_TILED is on: the MLA front reads tiled "
-            "copies of its stage 1-2 weights, %.2f GiB more device memory on rank %d",
-            _mla_tiled_copy_bytes(backbone.layers) / 2**30,
+            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: K1 and the MLA front read tiled "
+            "weight copies, %.2f GiB more device memory on rank %d",
+            (
+                k1_mod.tiled_copy_bytes(backbone.layers)
+                + _mla_tiled_copy_bytes(backbone.layers)
+            )
+            / 2**30,
             p.tp_rank,
         )
     return _Built(model, runner, layers, batches)
@@ -1241,7 +1240,7 @@ def _mla_build(layer, rows: int):
     )
     if qn:
         w["w_kc"] = wkc.transpose(1, 2).contiguous().view(mp.NHQ * mp.KV, mp.QN)
-    if MLA_TILED:
+    if TILED:
         from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
         # one tiled copy a layer, whatever the widths built
@@ -1259,7 +1258,7 @@ def _mla_build(layer, rows: int):
         q_eps=attn.q_a_layernorm.variance_epsilon,
         kv_eps=attn.kv_a_layernorm.variance_epsilon,
         write_idx=(layer.prev_valid_blocks if layer.is_block_write_layer else -1),
-        tiled=MLA_TILED,
+        tiled=TILED,
     )
     return (key, w)
 
