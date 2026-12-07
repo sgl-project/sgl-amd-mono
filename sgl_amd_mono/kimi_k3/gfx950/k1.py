@@ -116,6 +116,21 @@ def _say(message: str) -> None:
         logger.info("Kimi-K3 K1: %s", message)
 
 
+# The line a weight format's engagement logs, built once a format: in eager
+# verify every covered layer reaches it on every step.
+_engaged: dict[int, str] = {}
+
+
+def _engaged_line(fmt: int) -> str:
+    line = _engaged.get(fmt)
+    if line is None:
+        from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+        name = {wfmt.BF16: "bf16", wfmt.BF16_TILED: "bf16 tiled"}.get(fmt, "fp8")
+        line = _engaged[fmt] = f"engaged on a decode step ({name} in_proj)"
+    return line
+
+
 # The SGLang names this launch reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
 SGLANG_READS = {
@@ -998,10 +1013,7 @@ def covered(packed: K1Layer, prefix, attn_res, state) -> bool:
         if not ok:
             _say(f"declined: {reason}")
             return False
-    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-
-    fmt = {wfmt.BF16: "bf16", wfmt.BF16_TILED: "bf16 tiled"}.get(packed.key.wfmt, "fp8")
-    _say(f"engaged on a decode step ({fmt} in_proj)")
+    _say(_engaged_line(packed.key.wfmt))
     return True
 
 
