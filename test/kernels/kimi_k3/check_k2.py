@@ -361,7 +361,7 @@ def main():
         k2.K2_OPT & ~k2.OPT_EXPERTS,
         k2.OPT_O_DEAD, k2.K2_OPT & ~k2.OPT_O_DEAD,
         k2.OPT_SENT | k2.OPT_SLICE_SPLIT, k2.K2_OPT & ~k2.OPT_SLICE_SPLIT,
-        k2.OPT_DOWN_STREAM, k2.K2_OPT | k2.OPT_DOWN_STREAM,
+        k2.OPT_DOWN_STREAM, k2.K2_OPT & ~k2.OPT_DOWN_STREAM,
     ]  # fmt: skip
     if args.opts:
         bits = [int(x) for x in args.opts.split(",")]

@@ -174,6 +174,7 @@ K2_OPT = (
     | OPT_EXPERTS
     | OPT_O_DEAD
     | OPT_SLICE_SPLIT
+    | OPT_DOWN_STREAM
 )
 NARROW_ROWS = 8  # this launch's widest step: the sentinel and tagged rows' size
 
