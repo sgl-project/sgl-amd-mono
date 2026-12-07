@@ -425,8 +425,8 @@ def build_draft_post_mlp(
     layout_m: int = 0,
 ):
     """Build ``draft_post_mlp`` for ``m`` rows; returns ``(launch, plan)``."""
-    cap = _validate_layout_m(m, layout_m)
-    key = (m, launches, float(eps), cap)
+    layout_m = _validate_layout_m(m, layout_m)
+    key = (m, launches, float(eps), layout_m)
     if key in _BUILDS:
         return _BUILDS[key]
     keyed = key_tuple(
@@ -434,12 +434,12 @@ def build_draft_post_mlp(
             "m": m,
             "launches": launches,
             "eps": float(eps),
-            "layout_m": cap,
+            "layout_m": layout_m,
         },
         SOURCES,
     )
     go, ggu, gd, rb_s = gemm_configs(m)
-    pl = plan(m, layout_m=cap)
+    pl = plan(m, layout_m=layout_m)
     offs, half = pl.peer_offsets
     soffs, _ = pl.scratch_offsets
     fo = 2 * half
@@ -503,7 +503,7 @@ def build_draft_post_mlp(
         slot: fx.Array[fx.Int32, 4, 16]
         red: fx.Array[fx.Float32, WAVES + 1, 16]
 
-    name = f"k31_draft_post_mlp_m{m}_c{cap}_l{launches}"
+    name = f"k31_draft_post_mlp_m{m}_c{layout_m}_l{launches}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def draft_post_mlp_kernel(
