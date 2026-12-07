@@ -38,12 +38,18 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     dev_emit,
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
-from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import BK, DEPTH, RW, mma_tile
+from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
+    BK,
+    DEPTH,
+    RW,
+    mma_tile,
+    pad_units,
+)
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
+    OPT_PAD_SKIP,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
-    OPT_TAIL_GROUPS,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
 )
@@ -73,7 +79,7 @@ def tail_groups(m, gf, gs, nf, sort, opt):
     n_f = ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn) * gf.ks
     n_s = ((m + gs.bm - 1) // gs.bm) * ((H + gs.bn - 1) // gs.bn)
     sort = ("sgl" if sort is True else sort) or None
-    return mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
+    return mf.groups_apply(opt & mf.groups_bit(m), m, sort, n_f, n_s)
 
 
 def plan(
@@ -134,7 +140,7 @@ def plan(
     if (
         tail_groups
     ):  # OPT_TAIL_GROUPS, as in the KDA layer launch (the build's ``tail_groups(...)``)
-        p.region("ecnt", mf.E * 4, peer=False)
+        p.region("ecnt", mf.E * (8 if m <= mf.SORT_MAX_ROWS else 4), peer=False)
         p.region("emark", 8, peer=False)
         p.region("rmark", m * 8, peer=False)
     return p.check(), po
@@ -267,15 +273,20 @@ def dsa_post(
     # opt, as in the KDA layer launch: the route rows and the sort on group CTAs 0 .. n_g - 1, the shared
     # down tasks on the CTAs after them
     n_g = mf.route_groups(m)
-    tail_grp = mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
+    tail_grp = mf.groups_apply(opt & mf.groups_bit(m), m, sort, n_f, n_s)
     sd_place = bool(sd_base)
     if tail_grp:
-        sd_base, topk_slim = n_g, False
+        sd_base, sd_place, topk_slim = n_g, False, False
+    # opt, as in the KDA layer launch: no MFMA for a tile's 16-row units wholly past row m
+    ps_o, ps_f, ps_s = (
+        bool(opt & OPT_PAD_SKIP) and pad_units(m, g.bm) for g in (go, gf, gs)
+    )
     opt_tag = (
         (OPT_SDOWN_PLACE if sd_place else 0)
         | (topk_bit if topk_slim else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
-        | (OPT_TAIL_GROUPS if tail_grp else 0)
+        | (mf.groups_bit(m) if tail_grp else 0)
+        | (OPT_PAD_SKIP if ps_o or ps_f or ps_s else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -450,6 +461,7 @@ def dsa_post(
                     CM_DEV,
                     wfmt=o_fmt,
                     w_scale=a4.wo_s if const_expr(o_fmt != wfmt.BF16) else None,
+                    pad_skip=ps_o,
                 )
                 _arrive_all(
                     tid,
@@ -563,6 +575,7 @@ def dsa_post(
                     atomic_lin(fbuf, nf, n0, m, nf, False),
                     cl,
                     wrow=wrow_f,
+                    pad_skip=ps_f,
                 )
                 _arrive_all(
                     tid,
@@ -682,7 +695,7 @@ def dsa_post(
                         a7.logits_out,
                         slim=topk_slim,
                     )
-            if const_expr(sort and not sort_post_situ):
+            if const_expr(sort and not sort_post_situ and not tail_grp):
                 sl = st.srt.peek()
                 if bid == sort_cta:
                     a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")
@@ -787,6 +800,7 @@ def dsa_post(
                     None,
                     cl,
                     CM_DEV,
+                    pad_skip=ps_s,
                 )
             stamp(timeline, tls, tid, 7)
             if const_expr(timeline):

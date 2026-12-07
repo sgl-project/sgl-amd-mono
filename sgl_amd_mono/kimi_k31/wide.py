@@ -209,6 +209,9 @@ FIT_SDOWN = ((129, 192, "96:64:2:4:1"),)
 # -0.6 .. -1.3 us at 108 rows (three interleaved pairs). Not at 65 .. 96 rows: a 96 x 96 tile has no 8-wave grid of
 # 16 x 16 MFMA tiles, and 128-row tiles there were no faster (84 rows).
 FIT_FRONT = ((97, 128, "128:96:4:2:8"),)
+# OPT_FRONT_COLS_SMALL (kimi_k31.opt): the same at 33 .. 64 rows, where a 64 x 96 tile has a 4 x 2 wave grid (16 x 48
+# a wave): the launch -1.1 us at 48 rows, -0.6 at 60 (KDA layer). 64-column tiles would be 264 tasks.
+FIT_FRONT_SMALL = ((33, 64, "64:96:4:2:8"),)
 
 
 def _row_override(
@@ -266,13 +269,18 @@ def buckets(L: int = 8, *, max_rows: int | None = None) -> tuple:
 
 def cfg_rows(b: int, L: int, opt: int = 0) -> tuple[str, str, str, str, str]:
     """The tile configs of an L-token bucket of b rows (they depend on b only). ``opt``: the launches' option
-    bits (``kimi_k31.opt``); OPT_ROW_FIT takes the FIT_OPROJ / FIT_SDOWN tiles, OPT_FRONT_COLS FIT_FRONT."""
+    bits (``kimi_k31.opt``); OPT_ROW_FIT takes the FIT_OPROJ / FIT_SDOWN tiles, OPT_FRONT_COLS FIT_FRONT,
+    OPT_FRONT_COLS_SMALL FIT_FRONT_SMALL."""
     assert b % L == 0 and b // L in REQ_BUCKETS, (b, L)
     return _row_cfgs(b, opt)
 
 
 def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
-    from sgl_amd_mono.kimi_k31.opt import OPT_FRONT_COLS, OPT_ROW_FIT
+    from sgl_amd_mono.kimi_k31.opt import (
+        OPT_FRONT_COLS,
+        OPT_FRONT_COLS_SMALL,
+        OPT_ROW_FIT,
+    )
 
     tuned_rows = next((k for k in _TUNED_ROW_KEYS if k >= b), _TUNED_ROW_KEYS[-1])
     up, inp, oproj, front, sdown = CFGS[tuned_rows]
@@ -299,6 +307,15 @@ def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
             inp,
             oproj,
             _row_override(b=b, ranges=FIT_FRONT, default=front),
+            sdown,
+        )
+    if opt & OPT_FRONT_COLS_SMALL:
+        up, inp, oproj, front, sdown = cfgs
+        cfgs = (
+            up,
+            inp,
+            oproj,
+            _row_override(b=b, ranges=FIT_FRONT_SMALL, default=front),
             sdown,
         )
     return cfgs

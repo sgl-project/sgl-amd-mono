@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Option bits of the wide launches (``gfx950.layer.kda_layer(opt=)``, ``gfx950.dsa_post.dsa_post(opt=)``;
-wide.py: ``SGLANG_AMD_MONO_K31_WIDE_OPT``): bits 1, 2 and 4 for buckets of up to ``OPT_SMALL_ROWS`` rows, bits
-8, 16, 32, 256 and 512 for the buckets past them, bit 64 for every bucket; the outputs are the same. A bit that does
+wide.py: ``SGLANG_AMD_MONO_K31_WIDE_OPT``): bits 1, 2, 4 and 2048 for buckets of up to ``OPT_SMALL_ROWS`` rows, bits
+8, 16, 32, 256 and 512 for the buckets past them, bits 64 and 1024 for every bucket (4096: 33 .. ``OPT_SMALL_ROWS`` rows); the outputs are the same. A bit that does
 not apply to a bucket is dropped from its build: the kernel is the one built without it."""
 
 OPT_SDOWN_PLACE = (
@@ -29,6 +29,19 @@ OPT_FRONT_COLS = 256
 # tasks on the CTAs past the groups (not behind route rows). Same picks, weights and outputs; the sort is the
 # order-free one (an expert's pairs in the order their atomics land), as ``sort_rows`` past 64 rows
 OPT_TAIL_GROUPS = 512
+# a tile GEMM's waves make no MFMA for a 16-row unit wholly past the bucket's rows, and a thread's x pieces past its
+# first are neither loaded nor stored for such rows (``tile_mma.mma_tile``'s ``pad_skip``; x rows past the bucket
+# read 0 and their outputs are masked: every other sum is made as before). For the stages on one row tile
+# (``tile_mma.pad_units``): 36 .. 48 rows fill three of a 64-row tile's four units, 66 .. 80 rows five of a 96-row
+# tile's six
+OPT_PAD_SKIP = 1024
+# OPT_TAIL_GROUPS for the aux16 sort builds of up to OPT_SMALL_ROWS rows (in place of bits 1 and 2 there). The
+# one-CTA sort of these buckets orders an expert's pairs by row, so the groups keep an expert's rows as a 64-bit
+# mask (device atomic ORs) and a pair's rank is the count of its expert's rows below its own: the same sort buffer
+OPT_TAIL_GROUPS_SMALL = 2048
+# wide.py's tile configs: narrower MoE front column tiles at 33 .. OPT_SMALL_ROWS rows (wide.FIT_FRONT_SMALL; as
+# OPT_FRONT_COLS: same row tile, same K slices, same sums)
+OPT_FRONT_COLS_SMALL = 4096
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits

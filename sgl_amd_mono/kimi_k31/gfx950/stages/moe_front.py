@@ -551,15 +551,23 @@ def route_groups(m):
     return (m + GROUP_ROWS - 1) // GROUP_ROWS
 
 
+def groups_bit(m):
+    """The option bit that puts a bucket of m rows on group CTAs (kimi_k31.opt)."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_TAIL_GROUPS, OPT_TAIL_GROUPS_SMALL
+
+    return OPT_TAIL_GROUPS_SMALL if m <= SORT_MAX_ROWS else OPT_TAIL_GROUPS
+
+
 def groups_apply(on, m, sort, n_f, n_s):
-    """Whether OPT_TAIL_GROUPS (``on``: the bit) applies to a build of m rows with ``sort``, n_f front tasks (on
-    the last CTAs) and n_s shared down tasks: the groups on CTAs 0 .. route_groups(m) - 1 clear of the front's
-    tasks and of the situ rows' CTAs, the shared down tasks after them in one round."""
+    """Whether the bucket's group bit (``on``: opt & ``groups_bit(m)``) applies to a build of m rows with
+    ``sort``, n_f front tasks (on the last CTAs) and n_s shared down tasks: the groups on CTAs 0 ..
+    route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs, the shared down tasks after them
+    in one round."""
     n_g = route_groups(m)
     return bool(
         on
         and sort == "aux16"
-        and SORT_MAX_ROWS < m <= GROUP_MAX_ROWS
+        and m <= GROUP_MAX_ROWS
         and n_g + n_s <= BLOCKS
         and n_g <= BLOCKS - max(n_f, m)
     )
@@ -672,7 +680,9 @@ def route_group(
     group's share of the aux16 sort (``sort_rows``' order-free variant: same blocks, an expert's pairs in the
     order their atomics land). Scratch: ``ecnt`` int32 [E] (group 0 zeroes it, then puts ``emark``), ``rmark``
     [m] (a row's ids / weights / expert counts are in). LDS: ``hd`` GROUP_ROWS x 64 x HEAD_SLOTS x 2 words,
-    ``sg`` GROUP_ROWS x E, ``bbl`` E, ``scan_a`` WAVES."""
+    ``sg`` GROUP_ROWS x E, ``bbl`` E, ``scan_a`` WAVES. Up to SORT_MAX_ROWS rows (OPT_TAIL_GROUPS_SMALL) the
+    sort is ``sort_rows``' ordered one, bit for bit: ``ecnt`` int32 [E, 2] holds an expert's rows as a mask
+    (atomic ORs), its popcount the pair count, the bits below a pair's row its rank."""
     tid = c["tid"]
     lane, wave = tid % 64, tid // 64
     ng = route_groups(m)
@@ -695,6 +705,8 @@ def route_group(
     a_nv = sbuf + fx.Int64(o["nv"])
     a_dest = sbuf + fx.Int64(o["dest"])
     a_mi = sbuf + fx.Int64(o["mi"])
+    ordered = m <= SORT_MAX_ROWS
+    ew = 2 if ordered else 1
     p = fx.min(row * TOPK + lane, m * TOPK - 1)
     # 0. the previous launch's pair rows back to pad, the expert counts to 0: long before the front is in
     # (device scope: a plain store may sit in this CTA's cache past another group's store to the same row)
@@ -704,7 +716,7 @@ def route_group(
         bo.buffer_store(fx.Float32(0.0), rsrc(a_w), old, cache_modifier=CM_DEV)
         bo.buffer_store(fx.Int32(m), rsrc(a_mi), old, cache_modifier=CM_DEV)
     if g == 0:
-        for i in range(tid, E, THREADS):
+        for i in range(tid, ew * E, THREADS):
             bo.buffer_store(fx.Int32(0), rsrc(ecnt), i, cache_modifier=CM_DEV)
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
@@ -787,11 +799,18 @@ def route_group(
                 sel, rsrc(topk_ids), row * TOPK + lane, cache_modifier=CM_DEV
             )
             bo.buffer_store(wgt, rsrc(topk_w), row * TOPK + lane, cache_modifier=CM_DEV)
-            eptr = fx.inttoptr(
-                fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
-                ecnt + fx.Int64(sel) * 4,
-            )
-            rk = fx.llvm.atomic_add(eptr, fx.Int32(1), syncscope="agent")
+            if const_expr(ordered):
+                eptr = fx.inttoptr(
+                    fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+                    ecnt + fx.Int64(sel * 2 + row // 32) * 4,
+                )
+                fx.llvm.atomic_or(eptr, fx.Int32(1) << (row % 32), syncscope="agent")
+            else:
+                eptr = fx.inttoptr(
+                    fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+                    ecnt + fx.Int64(sel) * 4,
+                )
+                rk = fx.llvm.atomic_add(eptr, fx.Int32(1), syncscope="agent")
         rocdl.s_waitcnt(vmcnt=0)
         if lane == 0:
             c["put"](rmark, row, fx.Int32(1))
@@ -805,8 +824,23 @@ def route_group(
     # their block counts packed in one word, fewer than 2^15 blocks in all)
     e1 = tid + THREADS
     has1 = e1 < E
-    c0 = ld_i32(ecnt, tid, CM_DEV)
-    c1 = has1.select(ld_i32(ecnt, fx.min(e1, E - 1), CM_DEV), fx.Int32(0))
+    if const_expr(ordered):
+        # the masks of the scan's two experts and of the lane's pick (a pair lane), issued together
+        e1c = fx.min(e1, E - 1)
+        mk = [
+            ld_i32(ecnt, 2 * e + h, CM_DEV) for e in (tid, e1c, sel) for h in range(2)
+        ]
+        c0 = popcount(fx.Uint32(mk[0])) + popcount(fx.Uint32(mk[1]))
+        c1 = has1.select(
+            popcount(fx.Uint32(mk[2])) + popcount(fx.Uint32(mk[3])), fx.Int32(0)
+        )
+        low = row < 32
+        ml = low.select((fx.Int32(1) << fx.min(row, 31)) - fx.Int32(1), fx.Int32(-1))
+        mh = low.select(fx.Int32(0), (fx.Int32(1) << fx.max(row - 32, 0)) - fx.Int32(1))
+        rk = popcount(fx.Uint32(mk[4] & ml)) + popcount(fx.Uint32(mk[5] & mh))
+    else:
+        c0 = ld_i32(ecnt, tid, CM_DEV)
+        c1 = has1.select(ld_i32(ecnt, fx.min(e1, E - 1), CM_DEV), fx.Int32(0))
     b0 = (c0 + bm - 1) // bm
     b1 = (c1 + bm - 1) // bm
     xs, ns = block_excl_scan(b0 | (b1 << 16), lane, wave, scan_a)

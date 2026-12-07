@@ -46,14 +46,20 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     dev_emit,
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
-from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile, w_preload
+from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
+    DEPTH,
+    RW,
+    mma_tile,
+    pad_units,
+    w_preload,
+)
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
     OPT_HEADS_EARLY,
     OPT_KDA_AHEAD,
+    OPT_PAD_SKIP,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
-    OPT_TAIL_GROUPS,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
 )
@@ -160,7 +166,7 @@ def plan(
     if gram_cache:  # OPT_GRAM_CACHE: a row's Gram entries among its bank snapshots (f32), kept through the step
         p.region("gcache", m * gc_pairs(GC_NBK) * 4, peer=False)
     if tail_groups:  # OPT_TAIL_GROUPS (mf.route_group): the experts' pair counts, their zeroing, a row's top-k
-        p.region("ecnt", mf.E * 4, peer=False)
+        p.region("ecnt", mf.E * (8 if m <= mf.SORT_MAX_ROWS else 4), peer=False)
         p.region("emark", 8, peer=False)
         p.region("rmark", m * 8, peer=False)
     return p.check(), pp, po
@@ -172,7 +178,7 @@ def tail_groups(m, cfg, nf, sort, opt):
     n_f = ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn) * gf.ks
     n_s = ((m + gs.bm - 1) // gs.bm) * (H // gs.bn)
     sort = ("sgl" if sort is True else sort) or None
-    return mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
+    return mf.groups_apply(opt & mf.groups_bit(m), m, sort, n_f, n_s)
 
 
 @flyc.jit
@@ -392,11 +398,11 @@ def kda_layer(
     # opt: the route rows and the sort on group CTAs 0 .. n_g - 1 (mf.route_group; idle since their seam rows: the
     # front's tasks sit on the last n_f CTAs), the shared down tasks on the CTAs after them
     n_g = mf.route_groups(m)
-    tail_grp = mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
+    tail_grp = mf.groups_apply(opt & mf.groups_bit(m), m, sort, n_f, n_s)
     assert tail_grp == tail_groups(m, cfg, nf, sort, opt)
     sd_place = bool(sd_base)
     if tail_grp:
-        sd_base, topk_slim = n_g, False
+        sd_base, sd_place, topk_slim = n_g, False, False
     # opt: the head tasks sit on CTAs 0 .. n_k - 1, in_proj's on the last n_i; where they overlap a head starts
     # behind its CTA's in_proj task and only then issues its f_b rows and state (96 KB a head). With the bit
     # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
@@ -445,13 +451,18 @@ def kda_layer(
         cnt_end + 2
     ) * CNT_STRIDE  # early tiles' second-half counters (counters(): EARLY_CNT words)
     assert ne_tiles <= EARLY_CNT
+    # opt: no MFMA for a tile's 16-row units wholly past row m (mma_tile's pad_skip), a stage whose tiles hold one
+    ps_u, ps_i, ps_o, ps_f, ps_s = (
+        bool(opt & OPT_PAD_SKIP) and pad_units(m, g.bm) for g in (gu, gi, go, gf, gs)
+    )
     opt_tag = (
         (OPT_SDOWN_PLACE if sd_place else 0)
         | (topk_bit if topk_slim else 0)
         | (OPT_KDA_AHEAD if kda_ahead else 0)
         | (OPT_HEADS_EARLY if heads_early else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
-        | (OPT_TAIL_GROUPS if tail_grp else 0)
+        | (mf.groups_bit(m) if tail_grp else 0)
+        | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -683,6 +694,7 @@ def kda_layer(
                     (e_, scaled),
                     cl,
                     wpre=wpre,
+                    pad_skip=ps_u,
                 )
                 _arrive_all(tid, a.cnt, tile, gu.ks, slot, CNT_STRIDE)
                 r0 = m0 + sk * rb_u
@@ -791,6 +803,7 @@ def kda_layer(
                             atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
                             cl,
                             wpre=wpre,
+                            pad_skip=ps_i,
                         )
                         cbase = (rhalf == 0).select(
                             fx.Int32(4 * CNT_STRIDE * cnt_i) + ctile * (4 * CNT_STRIDE),
@@ -846,6 +859,7 @@ def kda_layer(
                             atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
                             cl,
                             wpre=wpre,
+                            pad_skip=ps_i,
                         )
                         _arrive_all(
                             tid,
@@ -937,6 +951,7 @@ def kda_layer(
                         wn_lim=w_ip_lim,
                         wn0=w_ip_n0,
                         wpre=wpre,
+                        pad_skip=ps_i,
                     )
                     _arrive_all(
                         tid,
@@ -1050,6 +1065,7 @@ def kda_layer(
                     wfmt=o_fmt,
                     w_scale=o_scale,
                     wpre=wpre,
+                    pad_skip=ps_o,
                 )
                 _arrive_all(
                     tid,
@@ -1165,6 +1181,7 @@ def kda_layer(
                     cl,
                     wrow=wrow_f,
                     wpre=wpre,
+                    pad_skip=ps_f,
                 )
                 _arrive_all(
                     tid,
@@ -1284,7 +1301,7 @@ def kda_layer(
                         a7.logits_out,
                         slim=topk_slim,
                     )
-            if const_expr(sort and not sort_post_situ):
+            if const_expr(sort and not sort_post_situ and not tail_grp):
                 sl = (
                     st.srt.peek()
                 )  # outside the dynamic branch: the storage object is not an IR value
@@ -1396,6 +1413,7 @@ def kda_layer(
                     cl,
                     CM_DEV,
                     wpre=wpre,
+                    pad_skip=ps_s,
                 )
             stamp(timeline, tls, tid, 12)
             # ---- DSpark capture of the previous layer
