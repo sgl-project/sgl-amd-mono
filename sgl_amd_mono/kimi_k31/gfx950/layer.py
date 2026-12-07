@@ -53,6 +53,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_KDA_AHEAD,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
+    OPT_TAIL_GROUPS,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
 )
@@ -79,7 +80,9 @@ MARKS = (
     "sdown",
     "end",
 )
-TL_POINTS = len(MARKS)
+# the tail's finer points (mf.FINE_MARKS) follow the launch's marks in a timeline build's record
+TL_FINE = len(MARKS)
+TL_POINTS = TL_FINE + len(mf.FINE_MARKS)
 GC_NBK = 8  # bank snapshots the Gram cache is laid out for
 
 
@@ -99,8 +102,20 @@ class LayerCfg:
         )
 
 
-def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False, gram_cache=False):
-    """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift)."""
+def plan(
+    m,
+    cfg,
+    L,
+    nvb_a,
+    nvb_m,
+    nf,
+    capture=False,
+    timeline=False,
+    gram_cache=False,
+    tail_groups=False,
+):
+    """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift). ``tail_groups``:
+    the build's ``tail_groups(...)`` (OPT_TAIL_GROUPS applies to it)."""
     pp = pre.plan(m, cfg.up, cfg.inp, k1.NPROJ, nvb_a, L, True)
     po = post.plan(m, cfg.oproj, cfg.front, nf, nvb_m)
     p = Plan()
@@ -144,7 +159,20 @@ def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False, gram_cache=
         p.region("tl", int(timeline) * BLOCKS * TL_POINTS * 8, peer=False)
     if gram_cache:  # OPT_GRAM_CACHE: a row's Gram entries among its bank snapshots (f32), kept through the step
         p.region("gcache", m * gc_pairs(GC_NBK) * 4, peer=False)
+    if tail_groups:  # OPT_TAIL_GROUPS (mf.route_group): the experts' pair counts, their zeroing, a row's top-k
+        p.region("ecnt", mf.E * 4, peer=False)
+        p.region("emark", 8, peer=False)
+        p.region("rmark", m * 8, peer=False)
     return p.check(), pp, po
+
+
+def tail_groups(m, cfg, nf, sort, opt):
+    """Whether OPT_TAIL_GROUPS applies to the build (``mf.groups_apply``); its plan is laid out for it."""
+    gf, gs = cfg.front, cfg.sdown
+    n_f = ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn) * gf.ks
+    n_s = ((m + gs.bm - 1) // gs.bm) * (H // gs.bn)
+    sort = ("sgl" if sort is True else sort) or None
+    return mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
 
 
 @flyc.jit
@@ -301,6 +329,7 @@ def kda_layer(
         capture,
         launches if timeline == "slots" else bool(timeline),
         gram_cached is not None,
+        tail_groups(m, cfg, nf, sort, opt),
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -360,6 +389,14 @@ def kda_layer(
     )
     topk_bit = OPT_TOPK_SLIM if m <= OPT_SMALL_ROWS else OPT_TOPK_SLIM_WIDE
     topk_slim = bool(opt & topk_bit)
+    # opt: the route rows and the sort on group CTAs 0 .. n_g - 1 (mf.route_group; idle since their seam rows: the
+    # front's tasks sit on the last n_f CTAs), the shared down tasks on the CTAs after them
+    n_g = mf.route_groups(m)
+    tail_grp = mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
+    assert tail_grp == tail_groups(m, cfg, nf, sort, opt)
+    sd_place = bool(sd_base)
+    if tail_grp:
+        sd_base, topk_slim = n_g, False
     # opt: the head tasks sit on CTAs 0 .. n_k - 1, in_proj's on the last n_i; where they overlap a head starts
     # behind its CTA's in_proj task and only then issues its f_b rows and state (96 KB a head). With the bit
     # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
@@ -409,11 +446,12 @@ def kda_layer(
     ) * CNT_STRIDE  # early tiles' second-half counters (counters(): EARLY_CNT words)
     assert ne_tiles <= EARLY_CNT
     opt_tag = (
-        (OPT_SDOWN_PLACE if sd_base else 0)
+        (OPT_SDOWN_PLACE if sd_place else 0)
         | (topk_bit if topk_slim else 0)
         | (OPT_KDA_AHEAD if kda_ahead else 0)
         | (OPT_HEADS_EARLY if heads_early else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
+        | (OPT_TAIL_GROUPS if tail_grp else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -457,12 +495,31 @@ def kda_layer(
         sa: fx.Array[fx.Int32, WAVES, 16]
         sb: fx.Array[fx.Int32, WAVES, 16]
 
-    @fx.union
-    class Smem:
-        ab: AbLds
-        c: CLds
-        kw: KdwLds
-        srt: SortLds
+    @fx.struct
+    class GrpLds:
+        hd: fx.Array[fx.Int32, mf.GROUP_ROWS * 64 * mf.HEAD_SLOTS * 2, 16]
+        sg: fx.Array[fx.Int32, mf.GROUP_ROWS * mf.E, 16]
+        bb: fx.Array[fx.Int32, mf.E, 16]
+        sa: fx.Array[fx.Int32, WAVES, 16]
+
+    if tail_grp:
+
+        @fx.union
+        class Smem:
+            ab: AbLds
+            c: CLds
+            kw: KdwLds
+            srt: SortLds
+            grp: GrpLds
+
+    else:
+
+        @fx.union
+        class Smem:
+            ab: AbLds
+            c: CLds
+            kw: KdwLds
+            srt: SortLds
 
     @fx.struct
     class Small:
@@ -554,6 +611,8 @@ def kda_layer(
             cf = coll.region_context(
                 peers, rank, epoch, slot_i, tail_offs, half, tid, bid, launches
             )
+            if const_expr(bool(timeline)):
+                cf["tl_fine"] = tls + TL_FINE
 
             def sr(a, region):
                 return sreg(a.scratch, soffs[region], region)
@@ -1133,7 +1192,44 @@ def kda_layer(
                 )
             stamp(timeline, tls, tid, 9)
             # ---- T6 tail: routing + latent for the experts, shared SiTU + down
-            for row in range(bid, m, BLOCKS):
+            if const_expr(tail_grp):
+                gl = st.grp.peek()  # outside the dynamic branch, as the sort's below
+                if bid < n_g:
+                    a7 = ka(
+                        "bias",
+                        "lat_out",
+                        "topk_ids",
+                        "topk_w",
+                        "logits_out",
+                        "sh_out",
+                        "sort_buf",
+                        "scratch",
+                    )
+                    mf.route_group(
+                        cf,
+                        bid,
+                        m,
+                        rbf,
+                        nbf,
+                        gf.bn,
+                        a7.bias,
+                        a7.lat_out,
+                        a7.topk_ids,
+                        a7.topk_w,
+                        a7.logits_out,
+                        a7.sh_out - fx.Int64(m * mf.LAT * 2),
+                        a7.sort_buf,
+                        lay_s,
+                        sp(a7, "ecnt"),
+                        sr(a7, "emark"),
+                        sr(a7, "rmark"),
+                        gl.hd.ptr,
+                        gl.sg.ptr,
+                        gl.bb.ptr,
+                        gl.sa.ptr,
+                    )
+            # (group builds: no route row a CTA)
+            for row in range(bid, 0 if tail_grp else m, BLOCKS):
                 if const_expr(sort):
                     a7 = ka(
                         "bias",
@@ -1238,7 +1334,7 @@ def kda_layer(
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
                 )
-            if const_expr(sort_post_situ):
+            if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()
                 if bid == sort_cta:
                     a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")
@@ -1275,6 +1371,7 @@ def kda_layer(
                 if tid < rows:
                     cf["poll"]([(hmark, m0 + tid, 1)])
                 gpu.barrier()
+                mf._fine(cf, "d marks")
                 mma_tile(
                     tid,
                     hbuf,

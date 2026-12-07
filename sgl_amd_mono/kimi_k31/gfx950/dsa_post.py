@@ -43,6 +43,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
+    OPT_TAIL_GROUPS,
     OPT_TOPK_SLIM,
     OPT_TOPK_SLIM_WIDE,
 )
@@ -67,7 +68,26 @@ TL_POINTS = len(MARKS)
 _BUILDS: dict = {}
 
 
-def plan(m, go, gf, gs, nf, nvb_m, timeline=False, nbk=8, gram_cache=False):
+def tail_groups(m, gf, gs, nf, sort, opt):
+    """Whether OPT_TAIL_GROUPS applies to the build (``mf.groups_apply``); its plan is laid out for it."""
+    n_f = ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn) * gf.ks
+    n_s = ((m + gs.bm - 1) // gs.bm) * ((H + gs.bn - 1) // gs.bn)
+    sort = ("sgl" if sort is True else sort) or None
+    return mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
+
+
+def plan(
+    m,
+    go,
+    gf,
+    gs,
+    nf,
+    nvb_m,
+    timeline=False,
+    nbk=8,
+    gram_cache=False,
+    tail_groups=False,
+):
     """Combined plan for ``dsa_post`` (post-attention chain + MoE front tail).
 
     Reserves ``o_xs`` for ``nbk`` blocks so every ``nvb_m`` sharing one peer ring
@@ -111,6 +131,12 @@ def plan(m, go, gf, gs, nf, nvb_m, timeline=False, nbk=8, gram_cache=False):
         gram_cache
     ):  # OPT_GRAM_CACHE, as in the KDA layer launch (this launch's own cache)
         p.region("gcache", m * gc_pairs(nbk) * 4, peer=False)
+    if (
+        tail_groups
+    ):  # OPT_TAIL_GROUPS, as in the KDA layer launch (the build's ``tail_groups(...)``)
+        p.region("ecnt", mf.E * 4, peer=False)
+        p.region("emark", 8, peer=False)
+        p.region("rmark", m * 8, peer=False)
     return p.check(), po
 
 
@@ -193,6 +219,7 @@ def dsa_post(
         launches if timeline == "slots" else bool(timeline),
         nbk=nbk,
         gram_cache=gram_cached is not None,
+        tail_groups=tail_groups(m, gf, gs, nf, sort, opt),
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -237,10 +264,18 @@ def dsa_post(
     )
     topk_bit = OPT_TOPK_SLIM if m <= OPT_SMALL_ROWS else OPT_TOPK_SLIM_WIDE
     topk_slim = bool(opt & topk_bit)
+    # opt, as in the KDA layer launch: the route rows and the sort on group CTAs 0 .. n_g - 1, the shared
+    # down tasks on the CTAs after them
+    n_g = mf.route_groups(m)
+    tail_grp = mf.groups_apply(opt & OPT_TAIL_GROUPS, m, sort, n_f, n_s)
+    sd_place = bool(sd_base)
+    if tail_grp:
+        sd_base, topk_slim = n_g, False
     opt_tag = (
-        (OPT_SDOWN_PLACE if sd_base else 0)
+        (OPT_SDOWN_PLACE if sd_place else 0)
         | (topk_bit if topk_slim else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
+        | (OPT_TAIL_GROUPS if tail_grp else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -278,11 +313,29 @@ def dsa_post(
         sa: fx.Array[fx.Int32, WAVES, 16]
         sb: fx.Array[fx.Int32, WAVES, 16]
 
-    @fx.union
-    class Smem:
-        ab: AbLds
-        c: CLds
-        srt: SortLds
+    @fx.struct
+    class GrpLds:
+        hd: fx.Array[fx.Int32, mf.GROUP_ROWS * 64 * mf.HEAD_SLOTS * 2, 16]
+        sg: fx.Array[fx.Int32, mf.GROUP_ROWS * mf.E, 16]
+        bb: fx.Array[fx.Int32, mf.E, 16]
+        sa: fx.Array[fx.Int32, WAVES, 16]
+
+    if tail_grp:
+
+        @fx.union
+        class Smem:
+            ab: AbLds
+            c: CLds
+            srt: SortLds
+            grp: GrpLds
+
+    else:
+
+        @fx.union
+        class Smem:
+            ab: AbLds
+            c: CLds
+            srt: SortLds
 
     @fx.struct
     class Small:
@@ -537,7 +590,44 @@ def dsa_post(
                 )
             stamp(timeline, tls, tid, 4)
             # ---- T6 tail: routing + latent for the experts, shared SiTU + down
-            for row in range(bid, m, BLOCKS):
+            if const_expr(tail_grp):
+                gl = st.grp.peek()  # outside the dynamic branch, as the sort's below
+                if bid < n_g:
+                    a7 = ka(
+                        "bias",
+                        "lat_out",
+                        "topk_ids",
+                        "topk_w",
+                        "logits_out",
+                        "moe_out",
+                        "sort_buf",
+                        "scratch",
+                    )
+                    mf.route_group(
+                        cf,
+                        bid,
+                        m,
+                        rbf,
+                        nbf,
+                        gf.bn,
+                        a7.bias,
+                        a7.lat_out,
+                        a7.topk_ids,
+                        a7.topk_w,
+                        a7.logits_out,
+                        a7.moe_out,
+                        a7.sort_buf,
+                        lay_s,
+                        sp(a7, "ecnt"),
+                        sr(a7, "emark"),
+                        sr(a7, "rmark"),
+                        gl.hd.ptr,
+                        gl.sg.ptr,
+                        gl.bb.ptr,
+                        gl.sa.ptr,
+                    )
+            # (group builds: no route row a CTA)
+            for row in range(bid, 0 if tail_grp else m, BLOCKS):
                 if const_expr(sort):
                     a7 = ka(
                         "bias",
@@ -640,7 +730,7 @@ def dsa_post(
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
                 )
-            if const_expr(sort_post_situ):
+            if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()
                 if bid == sort_cta:
                     a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")

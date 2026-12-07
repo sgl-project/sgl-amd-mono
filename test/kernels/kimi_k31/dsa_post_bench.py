@@ -182,8 +182,21 @@ def run(args, m, rank, dev, cpu):
         tiles(int(o)) for o in (args.arms.split(",") if args.arms else [])
     ]
     arm_pls = [
-        dp.plan(m, o_, f_, s_, nf, nvm, tl_slots, nbk=nbk, gram_cache=any_gc)[0]
-        for o_, f_, s_ in arm_tiles
+        dp.plan(
+            m,
+            o_,
+            f_,
+            s_,
+            nf,
+            nvm,
+            tl_slots,
+            nbk=nbk,
+            gram_cache=any_gc,
+            tail_groups=dp.tail_groups(m, f_, s_, nf, args.sort, int(o)),
+        )[0]
+        for (o_, f_, s_), o in zip(
+            arm_tiles, [args.opt] + (args.arms.split(",") if args.arms else [])
+        )
     ]
     half_bytes = max(p.peer_offsets[1] for p in arm_pls)
     n_sgu = nf - mf.E_R - mf.L_R

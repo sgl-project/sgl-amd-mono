@@ -984,6 +984,9 @@ class Wide:
                     capture=cap,
                     timeline=len(self.layers) if _tl_dump() else False,
                     gram_cache=_gram_cache(),
+                    tail_groups=lay.tail_groups(
+                        b, cfg, NF, _launch_sort(b), _layer_opt()
+                    ),
                 )[0]
                 half, scratch = (
                     max(half, pl.peer_offsets[1]),
@@ -1001,6 +1004,9 @@ class Wide:
                 pk.nvb,
                 len(self.dsa_layers) if _tl_dump() else False,
                 gram_cache=_gram_cache(),
+                tail_groups=dp.tail_groups(
+                    b, cfg.front, cfg.sdown, NF, _launch_sort(b), _layer_opt()
+                ),
             )[0]
             half_dsa = max(half_dsa, pl.peer_offsets[1])
             scratch_dsa = max(scratch_dsa, pl.scratch_bytes())

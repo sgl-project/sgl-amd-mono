@@ -92,7 +92,7 @@ def timeline(pl, scratch, m, rank, slots=1, last=0):
         # every rank's [CTA, mark] ticks (10 ns from the rank's first CTA start), for a per-CTA reading
         torch.save(t, f"{os.environ['K31_TL_DUMP']}_m{m}.pt")
     print(f"timeline m {m}: mark  CTAs  first  median  last (us)", flush=True)
-    for k, name in enumerate(lay.MARKS):
+    for k, name in enumerate(lay.MARKS + lay.mf.FINE_MARKS):
         v = t[..., k]
         v = v[v >= 0].double() / 100.0
         if v.numel():
@@ -100,7 +100,7 @@ def timeline(pl, scratch, m, rank, slots=1, last=0):
                 f"  {k:2d} {name:11s} {v.numel():5d} {v.min():7.1f} {v.median():7.1f} {v.max():7.1f}",
                 flush=True,
             )
-    ends = [t[r, :, -1].max().item() / 100.0 for r in range(TP)]
+    ends = [t[r, :, lay.TL_FINE - 1].max().item() / 100.0 for r in range(TP)]
     print("  end by rank: " + " ".join(f"{e:5.1f}" for e in ends), flush=True)
 
 
@@ -359,7 +359,19 @@ def run(args, m, rank, dev, cpu):
     build["gram_cached"] = (0, nva + int(wa))
     arm_cfgs = [cfg] + [arm_cfg(args, m, lay, o) for o in arm_opts]
     arm_pls = [
-        lay.plan(m, c, L, nva, nvm, nf, cap, tl_slots, any_gc)[0] for c in arm_cfgs
+        lay.plan(
+            m,
+            c,
+            L,
+            nva,
+            nvm,
+            nf,
+            cap,
+            tl_slots,
+            any_gc,
+            lay.tail_groups(m, c, nf, args.sort, o),
+        )[0]
+        for c, o in zip(arm_cfgs, [args.opt] + arm_opts)
     ]
     build["half_bytes"] = max(p.peer_offsets[1] for p in arm_pls)
     launch, pl = lay.kda_layer(m, cfg, L, nf, **build, opt=args.opt)

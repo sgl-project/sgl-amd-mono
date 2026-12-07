@@ -274,3 +274,51 @@ def test_front_cols_tiles_keep_the_sums_and_fit_one_round() -> None:
         # tile_mma._shuffle: the f32 adds cover the tile in whole 64-element runs a wave
         assert g1.bm * g1.bn % (64 * 8) == 0 and g1.bm % g1.ks == 0, (b, fit[3])
     assert changed == set(range(97, 129)), sorted(changed)
+
+
+def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
+    """OPT_TAIL_GROUPS applies at 65 .. GROUP_MAX_ROWS rows of an aux16 sort build, under every option word's tiles:
+    there the group CTAs hold no front task and no situ row, the shared down tasks fit after them in one round, a
+    top-k wave and a copy wave a row fit a CTA, and the plans carry the groups' scratch regions only then."""
+    from sgl_amd_mono.common.plan import WAVES
+    from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
+    from sgl_amd_mono.kimi_k31.opt import OPT_FRONT_COLS, OPT_ROW_FIT, OPT_TAIL_GROUPS
+
+    assert 2 * mf.GROUP_ROWS == WAVES
+    assert mf.HEAD_SLOTS == mf.E // 64 + 1
+    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    applied = set()
+    for tiles in (0, OPT_ROW_FIT, OPT_FRONT_COLS, OPT_ROW_FIT | OPT_FRONT_COLS):
+        for b in range(wide.NARROW + 1, top + 1):
+            cfg = _cfg(wide._row_cfgs(b, tiles))
+            opt = tiles | OPT_TAIL_GROUPS
+            on = lay.tail_groups(b, cfg, wide.NF, "aux16", opt)
+            assert on == dp.tail_groups(b, cfg.front, cfg.sdown, wide.NF, "aux16", opt)
+            assert on == (mf.SORT_MAX_ROWS < b <= mf.GROUP_MAX_ROWS), (b, tiles)
+            assert not lay.tail_groups(b, cfg, wide.NF, "aux16", tiles)
+            assert not lay.tail_groups(b, cfg, wide.NF, "sgl", opt)
+            assert not lay.tail_groups(b, cfg, wide.NF, None, opt)
+            if not on:
+                continue
+            applied.add(b)
+            n_g = mf.route_groups(b)
+            gf, gs = cfg.front, cfg.sdown
+            n_f = -(-b // gf.bm) * -(-wide.NF // gf.bn) * gf.ks
+            n_s = -(-b // gs.bm) * (lay.H // gs.bn)
+            assert n_g * mf.GROUP_ROWS >= b and n_g + n_s <= BLOCKS, (b, n_g, n_s)
+            assert n_g <= BLOCKS - n_f and n_g <= BLOCKS - b, (b, n_g, n_f)
+    assert applied == set(range(mf.SORT_MAX_ROWS + 1, mf.GROUP_MAX_ROWS + 1))
+    cfg = _cfg(wide._row_cfgs(72))
+    for on in (False, True):
+        names = {
+            r.name
+            for r in lay.plan(72, cfg, 6, 2, 2, wide.NF, tail_groups=on)[0].regions
+        }
+        assert ({"ecnt", "emark", "rmark"} <= names) == on
+        names = {
+            r.name
+            for r in dp.plan(
+                72, cfg.oproj, cfg.front, cfg.sdown, wide.NF, 2, tail_groups=on
+            )[0].regions
+        }
+        assert ({"ecnt", "emark", "rmark"} <= names) == on
