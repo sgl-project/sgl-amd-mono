@@ -57,7 +57,8 @@ def _shuffle(tid, lane, wave, acc, cl, bm, bn, tm, tn, wy, wx, m0, lin):
             fx.ptr_store(acc[t][b], cl + row * (bn + 4) + col)
     gpu.barrier()
     per = 64 * e
-    assert bn % per == 0 or per % bn == 0
+    # the adds cover the tile once: whole runs of ``per`` elements a wave, e elements a lane inside a row
+    assert bm * bn % (per * WAVES) == 0 and bn % e == 0
     for i in range_constexpr(bm * bn // (per * WAVES)):
         idx = (i * WAVES + wave) * per + lane * e
         row, col = idx // bn, idx % bn
