@@ -30,4 +30,5 @@ WIDE_OPT = (
     | OPT_TOPK_SLIM_WIDE
     | OPT_HEADS_EARLY
     | OPT_ROW_FIT
+    | OPT_GRAM_CACHE
 )
