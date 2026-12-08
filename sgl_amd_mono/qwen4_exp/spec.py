@@ -12,6 +12,8 @@ are checked in ``config_disable_reasons`` as SGLang checks a spec's.
 
 from __future__ import annotations
 
+import logging
+
 try:
     from sglang.kernels.plugin_kernels.amd.spec import MonoSpec, Requirements
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
@@ -19,6 +21,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.qwen4_35b_a3b import spec as a3b
 from sgl_amd_mono.qwen38_flash_next import spec as q38
+
+logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -89,7 +93,10 @@ def _model_disable_reasons(model, hf_config, copies) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
-    return model_spec(hf_config).SPEC.build(model, hf_config, ctx)
+    spec = model_spec(hf_config).SPEC
+    # SGLang logs the routed steps under the family's name
+    logger.info("monokernel %s: %s serves this checkpoint", SPEC.name, spec.name)
+    return spec.build(model, hf_config, ctx)
 
 
 # SGLang routes both models by these limits; test_qwen4_35b_a3b_spec checks they agree

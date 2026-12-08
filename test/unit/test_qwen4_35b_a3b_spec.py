@@ -96,6 +96,26 @@ def test_each_checkpoint_selects_its_own_spec():
     assert not a3b.is_35b_a3b(flash_next_draft)
 
 
+def test_the_build_names_the_spec_it_selects(monkeypatch, caplog):
+    for module, hf_config in ((a3b, VL), (q38, FLASH_NEXT)):
+        monkeypatch.setattr(
+            module,
+            "SPEC",
+            SimpleNamespace(name=module.SPEC.name, build=lambda *a: a),
+        )
+        caplog.clear()
+        with caplog.at_level("INFO", logger=family.__name__):
+            assert family.SPEC.build("model", hf_config, "ctx") == (
+                "model",
+                hf_config,
+                "ctx",
+            )
+        assert (
+            f"monokernel qwen4_exp_family: {module.SPEC.name} serves this checkpoint"
+            in caplog.text
+        )
+
+
 def test_sglang_routes_both_models_by_the_same_limits():
     # SGLang reads the widths, TP sizes and grid of the registered family spec
     assert family.SPEC.devices == a3b.SPEC.devices
