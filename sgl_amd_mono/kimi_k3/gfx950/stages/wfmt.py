@@ -24,6 +24,10 @@ from sgl_amd_mono.common.ops import CM_NT, fp8_to_bf16x8, rsrc
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import ROWS
 
 BF16, FP8, FP8_SHUFFLED = 0, 1, 2
+# bf16 in the MFMA's operand tiles (``tile_bf16``): what one wave-wide 16 B a
+# lane load of a 16-row group reads is 1 KB in one piece, where the row-major
+# rows give it 16 pieces of 64 B. K1's in_proj only.
+BF16_TILED = 3
 
 
 # Byte offset of 8 contiguous FP8 elements at (``row``, ``k``) in a [N, ``ldw``]
@@ -73,7 +77,7 @@ def fp8_loads(w, fmt, lane, rg, chunks, k, rg_max=None, nbytes=None):
 
 # A lane's 8 weight values as the MFMA's bf16 operand.
 def operand(fmt, w):
-    if fmt == BF16:
+    if fmt in (BF16, BF16_TILED):
         return w.bitcast(fx.BFloat16)
     return fp8_to_bf16x8(w[0], w[1])
 
@@ -83,7 +87,7 @@ def operand(fmt, w):
 # a multiple of 16 when preshuffled, and an fp32 scale for each.
 def check(fmt, w, scale, rows: int, k: int) -> None:
     assert w.is_contiguous()
-    if fmt == BF16:
+    if fmt in (BF16, BF16_TILED):
         assert w.dtype == torch.bfloat16 and tuple(w.shape) == (rows, k), (
             w.dtype,
             tuple(w.shape),
@@ -100,6 +104,17 @@ def check(fmt, w, scale, rows: int, k: int) -> None:
         and scale.numel() == w.shape[0]
         and scale.is_contiguous()
     )
+
+
+def tile_bf16(w: torch.Tensor) -> torch.Tensor:
+    """A row-major bf16 [N, K] (N a multiple of 16, K of 128) -> ``BF16_TILED``,
+    the same shape: [N / 16][K / 128][q 4][g 4][r 16][8], the 16 B of row
+    16 rg + r at k = 128 ch + 32 q + 8 g at byte ((rg K / 128 + ch) 4 + q)
+    1024 + (16 g + r) 16, which is lane 16 g + r's operand of the MFMA."""
+    n, k = w.shape
+    assert w.dtype == torch.bfloat16 and n % ROWS == 0 and k % 128 == 0
+    t = w.reshape(n // ROWS, ROWS, k // 128, 4, 4, 8).permute(0, 2, 3, 4, 1, 5)
+    return t.contiguous().view(n, k)
 
 
 def preshuffle_fp8(w: torch.Tensor) -> torch.Tensor:

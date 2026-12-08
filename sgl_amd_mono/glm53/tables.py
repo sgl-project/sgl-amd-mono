@@ -81,7 +81,8 @@ def _step_rows(
         tl.store(indptr + 1 + r, ends)
     if SEED:
         j = tl.arange(0, K)
-        row_live = tl.sum(tl.where(mine, live.to(tl.int32), 0), axis=0) > 0
+        # A [K] mask, not a scalar one: Triton 3.9's interpreter refuses a scalar mask
+        row_live = j < tl.sum(tl.where(mine, live.to(tl.int32), 0), axis=0) * K
         row = tl.load(seed + s * seed_stride + j, mask=row_live, other=-1)
         if SEED_BY_POSITION:
             n = tl.sum(tl.where(mine, counts, 0), axis=0)

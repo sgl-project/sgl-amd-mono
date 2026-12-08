@@ -72,15 +72,30 @@ def _shuffle(tid, lane, wave, acc, cl, bm, bn, tm, tn, wy, wx, m0, lin):
 
 
 def _loads(
-    tid, xr, ldx, m, m0, wr, ldw, n, n0, k0, bm, bn, xcm=0, wrow=None, wfmt=BF16
+    tid,
+    xr,
+    ldx,
+    m,
+    m0,
+    wr,
+    ldw,
+    n,
+    n0,
+    k0,
+    bm,
+    bn,
+    xcm=0,
+    wrow=None,
+    wfmt=BF16,
+    part="xw",
 ):
     """One K step's pieces: x rows m0 .. + bm, W rows n0 .. + bn (clamped; ``wrow`` maps a
-    W row to the row it is stored at; ``wfmt`` selects bf16 or FP8/FP8-shuffled W loads)."""
+    W row to the row it is stored at; ``wfmt`` selects bf16 or FP8/FP8-shuffled W loads).
+    ``part``: "x" or "w" issues only that operand's pieces."""
     out = []
     for is_w, rows, base, r, ld, lim, cm, rmap in (
-        (False, bm, m0, xr, ldx, m, xcm, None),
-        (True, bn, n0, wr, ldw, n, CM_NT, wrow),
-    ):
+        ((False, bm, m0, xr, ldx, m, xcm, None),) if "x" in part else ()
+    ) + (((True, bn, n0, wr, ldw, n, CM_NT, wrow),) if "w" in part else ()):
         tot = rows * PIECES
         for i in range_constexpr((tot + THREADS - 1) // THREADS):
             e = (
@@ -88,7 +103,9 @@ def _loads(
                 if tot % THREADS
                 else tid + THREADS * i
             )
-            row = fx.min(base + e // PIECES, lim - 1)
+            # an x row past m reads past the descriptor's bound: zeros with no memory request
+            # (its output row is masked; x's descriptor holds m rows)
+            row = fx.min(base + e // PIECES, lim - 1) if is_w else base + e // PIECES
             if const_expr(rmap is not None):
                 row = rmap(row)
             if const_expr(is_w and wfmt != BF16):
@@ -158,6 +175,7 @@ def mma_tile(
     w_scale=None,
     wn_lim=None,
     wn0=None,
+    wpre=None,
 ):
     """One task: K columns k0 .. k0 + kt of the [bm, bn] tile at (m0, n0);
     ``emit(row, col, v, live)`` gets 4 output columns n0 + col .. of token
@@ -168,20 +186,21 @@ def mma_tile(
     is stored at (W rows gathered from slices of one buffer). ``wfmt`` + ``w_scale``:
     read FP8 / FP8-shuffled W, widen into LDS, and apply the fp32 per-row scale to the
     accumulators before emit/shuffle. ``wn_lim`` / ``wn0``: row limit and base inside
-    ``w`` when ``w`` is a sub-table of the global ``[0, n)`` output rows."""
+    ``w`` when ``w`` is a sub-table of the global ``[0, n)`` output rows. ``wpre``: the
+    first K steps' W pieces already issued (``w_preload``, before the task's x wait)."""
     assert wm * wn == WAVES and kt % BK == 0
     lane, wave = tid % 64, tid // 64
     tm, tn = bm // wm, bn // wn
     mt, nt = tm // 16, tn // 16
     assert mt * 16 == tm and nt * 16 == tn
     wy, wx = wave // wn, wave % wn
-    xr, wr = rsrc(x), rsrc(w)
+    xr, wr = rsrc(x, m * ldx * 2), rsrc(w)
     w_lim = n if wn_lim is None else wn_lim
     w_base = n0 if wn0 is None else wn0
     steps = kt // BK
     acc = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)] for _ in range(mt)]
 
-    def loads(j):
+    def loads(j, part="xw"):
         return _loads(
             tid,
             xr,
@@ -198,9 +217,14 @@ def mma_tile(
             xcm,
             wrow,
             wfmt,
+            part,
         )
 
-    pend = [loads(j) for j in range(min(depth, steps))]
+    if const_expr(wpre is not None):
+        assert len(wpre) == min(depth, steps)
+        pend = [loads(j, "x") + wpre[j] for j in range(min(depth, steps))]
+    else:
+        pend = [loads(j) for j in range(min(depth, steps))]
     rocdl.sched_barrier(0)
     _store(pend.pop(0), xs, ws, 0, bm, bn, wfmt)
     if depth < steps:
@@ -247,17 +271,63 @@ def mma_tile(
             emit(row, col, acc[t][b], None)
 
 
+def w_preload(
+    tid,
+    w,
+    ldw,
+    n,
+    n0,
+    k0,
+    kt,
+    bm,
+    bn,
+    depth=DEPTH,
+    wrow=None,
+    wfmt=BF16,
+    wn_lim=None,
+    wn0=None,
+):
+    """The W pieces of a task's first ``depth`` K steps (``mma_tile``'s ``wpre``): the
+    weights need no hand-off, so a CTA issues them before it waits for its x."""
+    wr = rsrc(w)
+    w_lim = n if wn_lim is None else wn_lim
+    w_base = n0 if wn0 is None else wn0
+    return [
+        _loads(
+            tid,
+            None,
+            0,
+            0,
+            0,
+            wr,
+            ldw,
+            w_lim,
+            w_base,
+            k0 + j * BK,
+            bm,
+            bn,
+            0,
+            wrow,
+            wfmt,
+            "w",
+        )
+        for j in range(min(depth, kt // BK))
+    ]
+
+
 _BUILDS: dict = {}
 
 
-def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="part"):
+def standalone(
+    m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="part", pre=False
+):
     """Grid (n tiles, ks, m tiles): bf16 out[m, n] at ks = 1; with ks > 1 by
     ``mode``: "part" f32 partials out[ks, m, n] that the consumer sums, "atom"
     f32 adds into a zeroed out[m, n], "atombf" packed bf16x2 adds into a zeroed
     bf16 out[m, n]; "lin" / "linbf" the same adds after an LDS shuffle, lane
     contiguous."""
     keyed = key_tuple(locals(), SOURCES)
-    key = (m, n, k, bm, bn, wm, wn, ks, depth, mode)
+    key = (m, n, k, bm, bn, wm, wn, ks, depth, mode, pre)
     if key in _BUILDS:
         return _BUILDS[key]
     kt = k // ks
@@ -278,7 +348,9 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
         ab: AbLds
         c: CLds
 
-    name = f"k31_mma_m{m}_n{n}_k{k}_t{bm}x{bn}_w{wm}x{wn}_ks{ks}_d{depth}_{mode}"
+    name = f"k31_mma_m{m}_n{n}_k{k}_t{bm}x{bn}_w{wm}x{wn}_ks{ks}_d{depth}_{mode}" + (
+        "_pre" if pre else ""
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def mma_kernel(x: Int64, w: Int64, out: Int64):
@@ -298,6 +370,7 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
         else:
             emit = None
             lin = atomic_lin(out, n, n0, m, n, mode == "linbf")
+        wpre = w_preload(tid, w, k, n, n0, sk * kt, kt, bm, bn, depth) if pre else None
         mma_tile(
             tid,
             x,
@@ -320,6 +393,7 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
             depth,
             lin,
             cl,
+            wpre=wpre,
         )
 
     @flyc.jit
