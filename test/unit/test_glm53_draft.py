@@ -196,6 +196,16 @@ def test_tp4_launches_up_to_four_rows():
     assert launched == [("DECODE", 4)]
 
 
+def test_a_draft_extend_between_kernel_widths_launches_at_the_next_width():
+    # EAGLE 5-1-6 extends 6 rows a request; only the kernel widths have launches
+    lm, _, launched = _wrapped(draft_tokens=6)
+    fb = _step("DRAFT_EXTEND_V2", 1, 6)
+    assert lm.forward(fb.input_ids, "p", fb) == ("launched", ("index", 8))
+    assert launched == [("DRAFT_EXTEND_V2", 1)]
+    fb = _step("DRAFT_EXTEND_V2", 2, 12)
+    assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+
+
 def test_tp2_runs_a_draft_extend_only_at_a_built_width():
     # TP2 builds width 4 only. With 2 draft tokens SGLang routes draft extends of 2,
     # 4, 6 and 8 rows: a 1-request extend (2 rows) has no launch, and runs SGLang's

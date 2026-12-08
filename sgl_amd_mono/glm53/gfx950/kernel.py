@@ -1802,7 +1802,7 @@ def build_glm5_monokernel(
                 nw4 = (xw4 + THREADS - 1) // THREADS
                 specs = []
                 for sx in samples:
-                    for i in range(nw4):
+                    for i in range_constexpr(nw4):
                         w = fx.min(fx.Int32(tid + i * THREADS), fx.Int32(xw4 - 1))
                         specs.append((mb("xq"), sx * xw4 + w, 1))
                     specs.append(

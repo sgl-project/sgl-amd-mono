@@ -39,8 +39,6 @@ CHECKPOINTS = [
         "RadixArk/Kimi-K3-DSpark",
         "moonshotai/Kimi-K3.1-Pro",
         "RadixArk/Kimi-K3.1-DFlash2",
-        "amd/MiniMax-M3-MXFP4",
-        "Inferact/MiniMax-M3-EAGLE3-GQA",
         "MiniMaxAI/MiniMax-M3.1-Flash",
         "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
         "Qwen/Qwen3.5-397B-A17B-FP8",
@@ -213,7 +211,7 @@ MODELS = {
         "packages": ["deepseek_v4"],
         "tp": 8,
         "paths": {"DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro"},
-        # the README's server: SGLang's two-pool fp8 unified KV
+        # SGLang's two-pool fp8 unified KV
         "model_env": "DEEPSEEK_V4_PRO_MODEL_PATH",
         "env": {
             "SGLANG_HACK_FLASHMLA_BACKEND": "unified_kv_triton",
@@ -347,7 +345,7 @@ MODELS = {
         # (a kimi_k3 package change runs kimi_k31), the nightly or the weekly run.
         # A dispatch with models=kimi_k3 still runs it.
         "pr": False,
-        "packages": ["kimi_k3"],
+        "packages": ["kimi_k3", "kimi_k31"],
         "tp": 8,
         "paths": {
             "KIMI_K3_MODEL_PATH": f"{HF}/moonshotai/Kimi-K3",
@@ -359,6 +357,7 @@ MODELS = {
             "test/kernels/test_kimi_k3_k1.py",
             "test/kernels/test_kimi_k3_k1_conv.py",
             "test/kernels/test_kimi_k3_mla_pre.py",
+            "test/kernels/test_kimi_k3_wide_fp8.py",
         ],
         "e2e_tests": ["test/e2e/test_kimi_k3_server.py"],
         "microbench": [
@@ -382,7 +381,7 @@ MODELS = {
         # Not in the PR test: no checkpoint on the CI nodes and no kernel tests of its
         # own (kimi_k3's run them), so a PR job would only re-run the unit tests.
         "pr": False,
-        "packages": ["kimi_k3"],
+        "packages": ["kimi_k3", "kimi_k31"],
         "tp": 8,
         "paths": {
             "KIMI_K3_QUARK_MODEL_PATH": f"{HF}/amd/Kimi-K3-Quark-MXFP4-AttnFP8",
@@ -408,47 +407,38 @@ MODELS = {
             "KIMI_K31_DFLASH_MODEL_PATH": f"{HF}/RadixArk/Kimi-K3.1-DFlash2",
         },
         "recipe": ("kimi_k31_server", "ARGS"),
-        "kernel_tests": ["test/kernels/test_kimi_k31_k1_ring.py"],
+        "kernel_tests": [
+            "test/kernels/test_kimi_k31_k1_ring.py",
+            "test/kernels/test_kimi_k3_k1.py",
+            "test/kernels/test_kimi_k3_kernels.py",
+            "test/kernels/test_kimi_k3_wide_fp8.py",
+        ],
         "e2e_tests": ["test/e2e/test_kimi_k31_server.py"],
         "microbench": [
-            "torchrun --nproc-per-node 8 test/kernels/kimi_k31/layer_bench.py --rows 16,128"
+            "torchrun --nproc-per-node 8 test/kernels/kimi_k31/layer_bench.py --rows 16,128",
+            # DSpark's raw-prefix capture: must equal the gathered prefix bit for bit
+            (
+                "torchrun --nproc-per-node 8 test/kernels/kimi_k31/layer_bench.py"
+                " --rows 16,128 --nvb-a 7 --nvb-m 7 --capture prefix"
+            ),
+            # 6 draft tokens a request, on the launch variant and weight layouts serving uses
+            (
+                "torchrun --nproc-per-node 8 test/kernels/kimi_k31/layer_bench.py --L 6 --rows 96,288"
+                " --nvb-a 2 --write-a --nvb-m 3 --restart --front-map --up-norm"
+            ),
+            "torchrun --nproc-per-node 8 test/kernels/kimi_k31/dsa_post_bench.py --rows 12,24,48 --L 6 --flush 256",
         ],
         "evals": TEXT_EVALS,
         # the recipe runs one request a step (DFLASH verify steps of one request)
         "concurrency": [1],
         "gate_concurrency": [1],
     },
-    "minimax_m3": {
-        "name": "MiniMax-M3 (MXFP4)",
-        # Deprecated on InferenceX (MiniMax-M3.1-Flash replaced it): not in the PR
-        # test, nor in the nightly. A dispatch with models=minimax_m3 still runs it.
-        "pr": False,
-        # SGLang refuses --enable-amd-monokernel for it until both merge
-        "blocked": "needs SGLang's page16 SHUFFLE K/V (sgl-project/sglang#41998, #41708)",
-        "packages": ["minimax_m3", "minimax"],
-        "tp": 4,
-        "paths": {
-            "MINIMAX_M3_MODEL_PATH": f"{HF}/amd/MiniMax-M3-MXFP4",
-            "MINIMAX_M3_EAGLE3_PATH": f"{HF}/Inferact/MiniMax-M3-EAGLE3-GQA",
-        },
-        "recipe": ("minimax_m3_server", "ARGS"),
-        "kernel_tests": [
-            "test/kernels/test_minimax_m3_compile.py",
-            "test/kernels/test_minimax_m3_rows.py",
-        ],
-        "e2e_tests": ["test/e2e/test_minimax_m3_server.py"],
-        "microbench": [],
-        "evals": TEXT_EVALS,
-        # EAGLE3 verify steps of 4 rows a request: 4 requests fill the 16-row width
-        "concurrency": [1, 2, 4, 8],
-        "gate_concurrency": [1, 4],
-    },
     "minimax_m31": {
         "name": "MiniMax-M3.1-Flash",
         # the weekly run (Saturdays): its unit and kernel tests (no MI355X launches
         # to serve yet)
         "weekly": True,
-        "packages": ["minimax_m31", "minimax"],
+        "packages": ["minimax_m31"],
         "tp": 4,
         # the launches cover MI350X only; the CI nodes are MI355X
         "gpus": ["mi350x"],

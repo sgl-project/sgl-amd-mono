@@ -5,7 +5,8 @@ path, and requests join and leave a running batch that steps past 8 rows and bac
 the normal prefill path (KL consistency); with MTP, verify steps of 1 and 2 requests
 (4 and 8 rows) on the kernels, and the NextN draft's extend of 1 and 2 requests on
 its launches (GSM8K and the draft's accept length); each covered layer against the
-normal one, in decode and verify steps, and in verify steps on the E4M3 MLA cache,
+normal one, in decode and verify steps, in verify steps of 6 rows a request (between
+the kernel widths, run at width 8), and in verify steps on the E4M3 MLA cache,
 the dense layers' MLPs, the tail's logits and each MTP draft step against SGLang's
 NextN included; the hidden states a covered step returns; and a fault on one rank
 that stops the server before any token of the failed step is sent."""
@@ -139,14 +140,6 @@ class TestMonokernelMtp(CustomTestCase):
     @pytest.mark.xfail(
         MXFP4, reason="https://github.com/ROCm/aiter/pull/7910", strict=False
     )
-    # SGLang 1.0 refuses a server when none of the captured draft decode graphs
-    # runs a spec's monokernels, and glm53_nextn_hip serves the draft extend only,
-    # so the server exits at startup (it fails on main too); expected to fail
-    # until the glm53 owners settle the NextN spec with SGLang's capture check
-    @pytest.mark.xfail(
-        reason="SGLang's capture check refuses glm53_nextn_hip's draft decode graphs",
-        strict=False,
-    )
     def test_gsm8k_and_accept_length_past_the_largest_width(self):
         # 12 requests at a time: verify steps of 1 and 2 requests run the kernels,
         # wider ones the normal path. A verify row that attends the wrong keys of
@@ -210,6 +203,14 @@ class TestMonokernelCheck(CustomTestCase):
             rows=(1, 3, 8),
             past=past,
         )
+
+    def test_each_covered_verify_layer_between_kernel_widths(self):
+        # 5 draft tokens: a verify step and its draft extend have 6 rows a request,
+        # which run at width 8 with 2 pad rows
+        mtp = [*MTP]
+        mtp[mtp.index("--speculative-num-steps") + 1] = "5"
+        mtp[mtp.index("--speculative-num-draft-tokens") + 1] = "6"
+        self._check_layers(mtp, ((1, 200),), new_tokens=16, rows=(6,))
 
     def _check_layers(self, extra_args, batches, new_tokens, rows, past=2048, kv=None):
         """SGLANG_AMD_MONO_CHECK (eager) on one server, each (requests, repeats)
@@ -295,10 +296,11 @@ class TestMonokernelCheck(CustomTestCase):
         )
         if "--speculative-algorithm" in extra_args:
             # each MTP draft step on the NextN launches, checked against SGLang's
+            steps = int(extra_args[extra_args.index("--speculative-num-steps") + 1])
             drafts = re.findall(r"monokernel check draft (\d) \((index|shared),", log)
             self.assertEqual(
                 {(int(n), kind) for n, kind in drafts},
-                {(1, "index"), (2, "shared"), (3, "shared")},
+                {(1, "index")} | {(n, "shared") for n in range(2, steps + 1)},
             )
         violations = re.findall(r"monokernel check violation: .*", log)
         self.assertEqual(violations, [], "\n".join(violations[:20]))
