@@ -44,6 +44,7 @@ CHECKPOINTS = [
         "Qwen/Qwen3.5-397B-A17B-FP8",
         "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8",
         "amd/Qwen3.8-2.4T-A95B-Quark-MXFP4",
+        "amd/Qwen3.8-27B-Quark-AWQ-MXFP4",
         "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
         "RadixArk/Muse-Spark-Open-DFlash2",
     )
@@ -511,6 +512,22 @@ MODELS = {
         "microbench": [],
         "evals": TEXT_EVALS,
         # NEXTN verify steps of 4 rows a request, up to 8 requests
+        "concurrency": [1, 2, 4, 8, 16],
+        "gate_concurrency": [1, 8],
+    },
+    "qwen3_8_dense": {
+        "name": "Qwen3.8-27B (MXFP4)",
+        # set from the first weekly report
+        "baseline": {},
+        "packages": ["qwen3_8_dense"],
+        "tp": 2,
+        "paths": {"QWEN3_8_27B_MODEL_PATH": f"{HF}/amd/Qwen3.8-27B-Quark-AWQ-MXFP4"},
+        "recipe": ("qwen3_8_dense_server", "ARGS"),
+        "kernel_tests": ["test/kernels/test_qwen3_8_dense_kernels.py"],
+        "e2e_tests": ["test/e2e/test_qwen3_8_dense_server.py"],
+        "microbench": [],
+        "evals": TEXT_EVALS,
+        # decode steps of up to 8 rows at TP2
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
     },
