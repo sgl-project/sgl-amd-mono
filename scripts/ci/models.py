@@ -43,6 +43,7 @@ CHECKPOINTS = [
         "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
         "Qwen/Qwen3.5-397B-A17B-FP8",
         "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8",
+        "Qwen/Qwen4-35B-A3B-1118",
         "amd/Qwen3.8-2.4T-A95B-Quark-MXFP4",
         "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
         "RadixArk/Muse-Spark-Open-DFlash2",
@@ -500,7 +501,8 @@ MODELS = {
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
-        "packages": ["qwen38_flash_next"],
+        # qwen4_exp: the family spec SGLang registers for its architecture
+        "packages": ["qwen38_flash_next", "qwen4_exp"],
         "tp": 1,
         "paths": {
             "QWEN38_FLASH_NEXT_MODEL_PATH": f"{HF}/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8"
@@ -513,6 +515,23 @@ MODELS = {
         # NEXTN verify steps of 4 rows a request, up to 8 requests
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
+    },
+    "qwen4_35b_a3b": {
+        "name": "Qwen4-35B-A3B (BF16)",
+        "packages": ["qwen4_35b_a3b", "qwen4_exp"],
+        "tp": 1,
+        "paths": {"QWEN4_35B_A3B_MODEL_PATH": f"{HF}/Qwen/Qwen4-35B-A3B-1118"},
+        "recipe": ("qwen4_35b_a3b_mtp_server", "ARGS"),
+        "kernel_tests": ["test/kernels/test_qwen4_35b_a3b_launches.py"],
+        # no serving tests yet: the recipe's server runs the accuracy and speed
+        # tests
+        "e2e_tests": [],
+        "microbench": [],
+        "evals": TEXT_EVALS,
+        # EAGLE verify steps of 4 rows a request, up to 6 requests; 8 runs
+        # SGLang's forward
+        "concurrency": [1, 2, 4, 8],
+        "gate_concurrency": [1, 4],
     },
     "muse_spark": {
         "name": "Muse-Spark",
