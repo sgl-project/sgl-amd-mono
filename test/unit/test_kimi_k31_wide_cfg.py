@@ -479,3 +479,16 @@ def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
             )[0].regions
         }
         assert ({"ecnt", "emark", "rmark"} <= names) == on
+
+
+def test_default_option_word_tiles_fit_one_round() -> None:
+    """The tiles of the word a server runs (``opt.WIDE_OPT``: every tile-config bit together) keep every tile
+    stage of every row count in one round."""
+    from sgl_amd_mono.kimi_k31.opt import WIDE_OPT
+
+    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    over = {}
+    for b in range(wide.NARROW + 1, top + 1):
+        if bad := _over(b, 1, wide._row_cfgs(b, WIDE_OPT)):
+            over[b] = bad
+    assert not over, over
