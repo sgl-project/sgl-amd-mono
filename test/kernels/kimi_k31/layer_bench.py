@@ -738,6 +738,31 @@ def run(args, m, rank, dev, cpu):
         torch.cuda.synchronize()
         dist.barrier(group=cpu)
     torch.cuda.synchronize()
+    if args.dump:
+        # the last replay's outputs, for a bit-for-bit comparison between builds (--det)
+        torch.save(
+            {
+                k: v.cpu()
+                for k, v in dict(
+                    mid=mid,
+                    pout=pout,
+                    core=core,
+                    lat_out=lat_out,
+                    sh_out=sh_out,
+                    tk_ids=tk_ids,
+                    tk_w=tk_w,
+                    logits_out=logits_out,
+                    conv_win=conv_win,
+                    # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
+                    **(
+                        {}
+                        if args.sort == "aux16" and m > mf.SORT_MAX_ROWS
+                        else {"sort": sortb}
+                    ),
+                ).items()
+            },
+            f"{args.dump}_m{m}_r{rank}.pt",
+        )
 
     stats = torch.tensor(
         [
@@ -813,6 +838,11 @@ def main():
     p.add_argument("--nvb-m", type=int, default=0)
     p.add_argument("--write-a", action="store_true")
     p.add_argument("--launches", type=int, default=8)
+    p.add_argument(
+        "--dump",
+        default="",
+        help="save the last replay's outputs to <dump>_m<rows>_r<rank>.pt",
+    )
     p.add_argument(
         "--wsets", type=int, default=1, help="weight copies the launches rotate"
     )

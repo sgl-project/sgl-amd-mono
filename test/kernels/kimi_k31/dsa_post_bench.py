@@ -548,6 +548,13 @@ def run(args, m, rank, dev, cpu):
                     tk_ids=tk_ids,
                     tk_w=tk_w,
                     logits=logits,
+                    # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
+                    **(
+                        {"sort": sortb}
+                        if args.sort
+                        and not (args.sort == "aux16" and m > mf.SORT_MAX_ROWS)
+                        else {}
+                    ),
                 ).items()
             },
             f"{args.dump}_m{m}_r{rank}.pt",
