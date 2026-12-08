@@ -343,9 +343,13 @@ def _launch_sort(b):
 
 
 def _layer_opt() -> int:
-    """The KDA layer and DSA post launches' option bits (``kimi_k31.opt``, small buckets only):
-    ``SGLANG_AMD_MONO_K31_WIDE_OPT``, 0 (none) unless set."""
-    return int(os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT", "0"))
+    """The KDA layer and DSA post launches' option bits (``kimi_k31.opt``): ``opt.WIDE_OPT`` (every bit, each bit
+    for bit the launch without it) unless ``SGLANG_AMD_MONO_K31_WIDE_OPT`` gives another word (debugging: 0 is the
+    launches before the bits)."""
+    from sgl_amd_mono.kimi_k31.opt import WIDE_OPT
+
+    env = os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT")
+    return WIDE_OPT if env is None else int(env)
 
 
 def _sort_views(buf, m, kind="sgl"):

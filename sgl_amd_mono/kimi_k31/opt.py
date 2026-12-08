@@ -17,3 +17,14 @@ OPT_HEADS_EARLY = 16
 # wide.py's tile configs: row tiles cut to the bucket (wide.FIT_*; same K pieces, same sums); the bit selects
 # configs, the launches themselves do not read it
 OPT_ROW_FIT = 32
+
+# what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
+# replaces the word, for debugging: 0 is the launches before the bits
+WIDE_OPT = (
+    OPT_SDOWN_PLACE
+    | OPT_TOPK_SLIM
+    | OPT_KDA_AHEAD
+    | OPT_TOPK_SLIM_WIDE
+    | OPT_HEADS_EARLY
+    | OPT_ROW_FIT
+)
