@@ -17,6 +17,8 @@ weights sigmoid(logit) renormalized); ``situ_row`` applies SiTU to the shared
 gate / up (bf16, as the shared MLP rounds), and the shared down GEMM follows.
 """
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -45,6 +47,7 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import THREADS
 from sgl_amd_mono.common.sync import _spin
 from sgl_amd_mono.kimi_k3.gfx950.attention.kda import ld_f32
+from sgl_amd_mono.kimi_k3.gfx950.stages.situ import situ_1rcp
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 
 TP = 8
@@ -55,6 +58,7 @@ R0, L0, S0 = 0, E_R, E_R + L_R  # column starts in a rank's front rows
 NF = E_R + L_R + 2 * SI  # 2096
 TOPK = 16
 LOG2E = 1.4426950408889634
+WIDE_SITU_1RCP = os.environ.get("SGLANG_AMD_MONO_KIMI_WIDE_SITU_1RCP") == "1"
 
 
 def gathered_tiles(bn):
@@ -449,8 +453,11 @@ def route_row(
     gpu.barrier()
 
 
-def _situ(g, u):
+def _situ(g, u, one_rcp=False):
     # SiTU(g, u) = 2 tanh(g / 4) (1 + tanh(g / 2)) x 25 tanh(u / 25)  (beta 4, linear beta 25)
+    if one_rcp:
+        return situ_1rcp(g, u)
+
     def tanh(x):
         e2 = hw_exp2(x * (2.0 * LOG2E))
         return (e2 - 1.0) * hw_rcp(e2 + 1.0)
@@ -459,7 +466,7 @@ def _situ(g, u):
 
 
 @flyc.jit
-def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark):
+def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark, one_rcp=False):
     """SiTU of the row's shared gate / up (bf16 in, bf16 out) -> hbuf; mark the row."""
     tid = c["tid"]
     t0 = S0 // bn
@@ -488,7 +495,7 @@ def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark):
         )
         gs = [x for w in (gv[0], gv[1]) for x in bf2_f32(w)]
         us = [x for w in (uv[0], uv[1]) for x in bf2_f32(w)]
-        h = [_situ(gs[e], us[e]) for e in range(4)]
+        h = [_situ(gs[e], us[e], one_rcp) for e in range(4)]
         words = fx.Vector.from_elements(
             [
                 bf16_pair(h[0], h[1]).bitcast(fx.Int32),

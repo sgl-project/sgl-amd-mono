@@ -176,6 +176,7 @@ def kda_layer(
     o_fmt=wfmt.BF16,
     state_bf16=False,
     ring=True,
+    situ_1rcp=mf.WIDE_SITU_1RCP,
 ):
     """Build the layer launch; returns (launch, plan). Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj
@@ -239,6 +240,7 @@ def kda_layer(
         o_fmt,
         state_bf16,
         ring,
+        situ_1rcp,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -376,6 +378,7 @@ def kda_layer(
         + (f"_ow{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + ("_sb" if state_bf16 else "")
         + ("_nr" if not ring else "")
+        + ("_situ1rcp" if situ_1rcp else "")
         + "_cs_pH_rp"
     )
 
@@ -959,6 +962,7 @@ def kda_layer(
                     sr(a8, "smark"),
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
+                    situ_1rcp,
                 )
             if const_expr(sort_post_situ):
                 sl = st.srt.peek()

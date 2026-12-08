@@ -33,6 +33,7 @@ Peer regions are double-buffered by the epoch's parity.
 """
 
 import math
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -105,6 +106,7 @@ from sgl_amd_mono.common.sync import (
 )
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import BETA, LBETA
+from sgl_amd_mono.kimi_k3.gfx950.stages.situ import situ_1rcp
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
     mark,
     stamp,
@@ -216,6 +218,7 @@ assert UG_SCV0 <= (W13_STEPS // 4) * 64  # ... and start at or before its first
 LMSQ_OFF = 1024  # ``lmsq_w1``: red words of a lnorm CTA's sums of squares
 
 _STREAM = fx.Stream(None)
+NARROW_SITU_1RCP = os.environ.get("SGLANG_AMD_MONO_KIMI_NARROW_SITU_1RCP") == "1"
 
 
 class MoeBuild(msgspec.Struct, frozen=True):
@@ -232,6 +235,7 @@ class MoeBuild(msgspec.Struct, frozen=True):
     # SGLang's Mxfp4MoEMethod produces for Kimi-K3 under AITER_SITUV2_A8W4.
     # Only the 16-row block index differs, so it costs one remap in ug_loads.
     guint: bool = False
+    situ_1rcp: bool = NARROW_SITU_1RCP
 
 
 def peer_pairs(s):
@@ -315,8 +319,10 @@ def tanh_aiter(x):
     return (x > fx.Float32(0.0)).select(t, -t)
 
 
-def situ_aiter(g, u):
+def situ_aiter(g, u, one_rcp=False):
     """The situv2 epilogue of aiter on fp32 accumulators."""
+    if one_rcp:
+        return situ_1rcp(g, u)
     sg = hw_rcp(fx.Float32(1.0) + hw_exp2(g * fx.Float32(-LOG2E)))
     a = (fx.Float32(BETA) * tanh_aiter(g * fx.Float32(1.0 / BETA))) * sg
     return (a * fx.Float32(LBETA)) * tanh_aiter(u * fx.Float32(1.0 / LBETA))
@@ -1319,7 +1325,7 @@ def stage_ug(c, task, ops):
     uv = first.select(
         row_sum(red, r, tt, waves=(2, 6)), row_sum(red, r, tt, waves=(3, 7))
     )
-    v = situ_aiter(gv, uv)
+    v = situ_aiter(gv, uv, c["situ_1rcp"])
     amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
     code = e8m0_roundup(amax)
     # no barrier around av: a packing lane reads its own wave's 8 lanes' values
@@ -2148,6 +2154,8 @@ def build(key: MoeBuild):
 
     keyed = key_tuple(key, SOURCES)
     name = f"k3_mono_moe_s{s}_r{int(key.reduce)}_t{int(key.timeline)}"
+    if key.situ_1rcp:
+        name += "_situ1rcp"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def moe(
@@ -2227,6 +2235,7 @@ def build(key: MoeBuild):
             "par": par,
             "xp": key.xp,
             "guint": key.guint,
+            "situ_1rcp": key.situ_1rcp,
             "lazy_inter": True,
             # the shared stages' timeline points (the route's, the router's)
             "tl_on": key.timeline,

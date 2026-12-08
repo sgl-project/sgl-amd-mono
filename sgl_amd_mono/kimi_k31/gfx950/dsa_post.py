@@ -128,6 +128,7 @@ def dsa_post(
     front_rows=None,
     sort=False,
     o_fmt=wfmt.BF16,
+    situ_1rcp=mf.WIDE_SITU_1RCP,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
@@ -153,6 +154,7 @@ def dsa_post(
         front_rows,
         sort,
         o_fmt,
+        situ_1rcp,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -250,6 +252,7 @@ def dsa_post(
         + ("_fr" + "x".join(map(str, front_rows)) if front_rows else "")
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
+        + ("_situ1rcp" if situ_1rcp else "")
         + "_pH"
     )
 
@@ -581,6 +584,7 @@ def dsa_post(
                     sr(a8, "smark"),
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
+                    situ_1rcp,
                 )
             if const_expr(sort_post_situ):
                 sl = st.srt.peek()

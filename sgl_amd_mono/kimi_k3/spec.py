@@ -953,6 +953,10 @@ NUMERICS = Numerics(
         # one row has the least averaging.
         "moe.out.cosine": 0.9998,
         "moe.out.rel": 0.02,
+        # Optional gfx950 routed/shared SiTU: bounded exp2 and one reciprocal
+        # deliberately reorder FP32 operations before the usual MXFP4/BF16 store.
+        # Relative L2 of the pre-store activation against the FP64 formula.
+        "situ_1rcp.activation.rel": 1e-6,
         # SGLANG_AMD_MONO_CHECK, which scores K1 against SGLang's own
         # attention on the real weights at TP8, over 28 steps of one request:
         #
