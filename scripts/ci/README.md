@@ -378,7 +378,9 @@ image's own copy (`/sgl-workspace/sgl-amd-mono`): `image-baked-mono-unit-tests` 
 `test/unit`, and `image-baked-mono-server-startup`, when that commit
 serves the model, its server with the monokernels on. A change in SGLang that the
 image's commit does not follow, such as a field added to an op, fails them the day
-the image picks it up.
+the image picks it up. A failure of the image's unit tests that passes on main in
+the same job (`unit-tests`) was fixed after the image's commit: it warns, and
+stays until SGLang's image takes a newer sgl-amd-mono.
 
 The nightly and weekly fail the same way on their checks. The nightly holds the
 GSM8K on score to the model's `baseline` in `models.py` (below it fails); a model

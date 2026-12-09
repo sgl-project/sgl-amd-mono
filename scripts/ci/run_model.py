@@ -431,6 +431,9 @@ class Run:
             for st in state.values():
                 counts[st] += 1
             counts["ran"] = sorted(state)
+            counts["passed_ids"] = sorted(
+                t for t, st in state.items() if st == "passed"
+            )
             # every failure by id and how it failed: the report quotes the first
             counts["failed_ids"] = sorted(sigs)
             counts["failed_msgs"] = sigs
@@ -834,7 +837,25 @@ class Run:
             # The nightly and weekly run every check.
             if state == FAIL and a.mode == "pr":
                 failed = name
+        self.image_baked_fixed_on_main()
         self.save()
+
+    def image_baked_fixed_on_main(self):
+        """The image's sgl-amd-mono is an older commit: a unit test that fails there
+        and passes on main in the same job was fixed after it, and stays failed
+        until SGLang's image takes a newer commit. Such failures warn; one main has
+        too, or did not pass, still fails."""
+        check = self.result["checks"].get("image-baked-mono-unit-tests", {})
+        baked = self.result["tests"].get("image-baked-mono-unit-tests", {})
+        main = self.result["tests"].get("unit-tests", {})
+        failed = baked.get("failed_ids")
+        if check.get("state") != FAIL or not failed or baked.get("rc") != 1:
+            return
+        if set(failed) <= set(main.get("passed_ids") or []):
+            check["state"] = WARN
+            check["detail"] += (
+                f"<br>All {len(failed)} pass on main: fixed after the image's commit"
+            )
 
     # -- the checks (models.CHECKS): each returns (state, detail) ---------------
 
