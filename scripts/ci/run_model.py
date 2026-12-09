@@ -877,18 +877,20 @@ class Run:
         """Every test under test/unit, in the real image on a GPU node: the verdict
         (the CPU job, cpu_tests.py, is a PR's first look, without AITER). A PR
         fails on the failures it adds: a test that fails the same way on its base
-        branch is named, and is the base branch's."""
+        branch is named, and is the base branch's. The base runs first, before any
+        of the PR's code, so nothing the PR's tests leave behind reaches it."""
         a = self.args
-        self.install(a.pr)
-        self.pytest("unit-tests", ["test/unit"], 1800)
-        mine = self.result["tests"].get("unit-tests", {})
-        # rc 1: every test ran and some failed; anything else is not comparable
-        if a.mode == "pr" and mine.get("rc") == 1 and mine.get("failed_msgs"):
+        if a.mode == "pr":
             try:
                 self.install(a.base)
                 self.pytest("unit-tests-base", ["test/unit"], 1800, src=a.base)
             except (RuntimeError, ET.ParseError) as e:  # no base: every failure counts
                 self.log(f"unit-tests on the base branch: {e}")
+        self.install(a.pr)
+        self.pytest("unit-tests", ["test/unit"], 1800)
+        mine = self.result["tests"].get("unit-tests", {})
+        # rc 1: every test ran and some failed; anything else is not comparable
+        if a.mode == "pr" and mine.get("rc") == 1 and mine.get("failed_msgs"):
             theirs = self.result["tests"].get("unit-tests-base", {}).get("failed_msgs")
             mine["known_on_base"] = sorted(
                 i
@@ -1018,7 +1020,9 @@ class Run:
             # or the nightly holds the score to the model's fixed baseline
             on = self.result["accuracy"].get("on", {})
             floor = self.m.get("baseline", {}) if a.mode == "nightly" else {}
-            evals = [e for e in evals if "score" in on.get(e, {}) and e not in floor]
+            evals = [
+                e for e in evals if "score" in on.get(e, {}) and floor.get(e) is None
+            ]
         self.side(
             "server-accuracy", "off", False, evals=evals, fresh=a.mode == "weekly"
         )

@@ -260,7 +260,8 @@ holding both GPU runners for hours:
 
 1. `test (common)` runs `unit-tests` and the common `kernel-tests`, as the
    nightly does (about 15 minutes). A unit test that fails the same way on the
-   base branch is a warning: `kernel-tests` and the model jobs still run. A
+   base branch (its `test/unit`, run first, before any of the PR's code) is a
+   warning: `kernel-tests` and the model jobs still run. A
    cluster job of `common` that never ran (Slurm, the node) does not stop the
    models either: the job fails, and the model jobs still run.
 2. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
