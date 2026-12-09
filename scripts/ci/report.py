@@ -94,7 +94,7 @@ def accuracy_result(key, r):
             states.append(FAIL if gate else WARN)
             parts.append(f"{name}: monokernels on: {on.get('error', 'no result')}")
             continue
-        # the nightly runs no off side: the model's fixed baseline, if it has one
+        # the nightly holds the on score to the model's fixed baseline, if it has one
         floor = m.get("baseline", {}).get(name)
         if r.get("mode") == "nightly" and floor is not None:
             low = on["score"] < floor
@@ -105,7 +105,7 @@ def accuracy_result(key, r):
             )
             continue
         if "score" not in off:
-            states.append(WARN)
+            states.append(FAIL if gate else WARN)
             why = off.get(
                 "error", off.get("skipped", "no monokernel-off reference yet")
             )

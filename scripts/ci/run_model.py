@@ -1001,7 +1001,8 @@ class Run:
     def server_accuracy(self, why):
         """The model's benchmarks (``models.evals_for``) with the monokernels on,
         against off: the monokernel-off reference, which the weekly run measures and
-        a PR test runs itself for a benchmark the reference lacks."""
+        the PR test and the nightly run themselves for a benchmark the reference
+        lacks (a new model, or a recipe changed since the weekly run)."""
         a = self.args
         # CI_EXTRA: the run-ci-extra label
         self.result["extra"] = bool(os.environ.get("CI_EXTRA"))
@@ -1012,12 +1013,15 @@ class Run:
             return WARN, f"not run ({why}): author-provided results needed"
         self.install(a.pr)
         self.side("server-accuracy", "on", True, evals=evals)
-        if a.mode == "nightly":
-            self.read_monokernel_off_ref(evals)
-        else:
-            self.side(
-                "server-accuracy", "off", False, evals=evals, fresh=a.mode == "weekly"
-            )
+        if a.mode != "weekly":
+            # no off side where it cannot change the verdict: the on side failed,
+            # or the nightly holds the score to the model's fixed baseline
+            on = self.result["accuracy"].get("on", {})
+            floor = self.m.get("baseline", {}) if a.mode == "nightly" else {}
+            evals = [e for e in evals if "score" in on.get(e, {}) and e not in floor]
+        self.side(
+            "server-accuracy", "off", False, evals=evals, fresh=a.mode == "weekly"
+        )
         return accuracy_result(self.key, self.result)
 
     # -- what the checks share ------------------------------------------------

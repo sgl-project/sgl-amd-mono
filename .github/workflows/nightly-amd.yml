@@ -4,7 +4,8 @@ name: Nightly (AMD)
 # (`nightly` in scripts/ci/models.py; the weekly run adds the `weekly` models), each
 # a list of checks (scripts/ci/README.md has the table: which checks run when).
 # Sunday to Friday the nightly runs server-accuracy on GSM8K, monokernels on,
-# against the monokernel-off reference: it catches what a PR that skipped
+# against the monokernel-off reference (an off side of its own when the reference
+# lacks the model's recipe): it catches what a PR that skipped
 # server-accuracy (more than 3 changed model packages) or a new image broke.
 # Saturday's weekly run measures server-speed and every benchmark, monokernels on
 # and off, at every kernel width; its off results become the monokernel-off

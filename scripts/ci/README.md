@@ -90,7 +90,7 @@ Nightly CI                   main + the newest SGLang image; a failed check stop
      ├─ server-tests ................... test/e2e/test_<model>_server.py
      ├─ kernel-tests ................... test/kernels/test_<model>_*.py
      ├─ kernel-speed
-     └─ server-accuracy ................ GSM8K, monokernels on, against the monokernel-off reference
+     └─ server-accuracy ................ GSM8K, monokernels on, against the monokernel-off reference (or an off side when it lacks the recipe)
 
 Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + every benchmark, on and off
 ```
@@ -306,8 +306,10 @@ these sides:
   depend on the package, so the weekly run's off result for the model's recipe is
   kept as the **monokernel-off reference** (`monokernel_off_ref`): the PR test and
   the nightly compare their on scores against it until the next weekly run. The PR
-  test runs the off side itself only when the reference has no entry yet, and
-  never writes the reference; the nightly does not run it. The reference is on
+  test and the nightly run the off side themselves only when the reference has
+  no entry for the model's recipe (a new model, or a recipe changed since the
+  weekly run), and never write the reference. GSM8K with neither a `baseline`
+  nor an off score to compare against fails. The reference is on
   shared storage (`$CI_SHARED_DIR/monokernel_off_ref`), since a job can land on
   either node, and the container mounts it directly: writable in the weekly run
   only, read-only in the PR test and the nightly. The weekly run hands the files
