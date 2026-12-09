@@ -46,11 +46,19 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     dev_emit,
 )
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
-from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile, w_preload
+from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
+    DEPTH,
+    RW,
+    mma_tile,
+    pad_units,
+    w_preload,
+)
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
     OPT_HEADS_EARLY,
     OPT_KDA_AHEAD,
+    OPT_PAD_SKIP,
+    OPT_ROUTER_TILES,
     OPT_SDOWN_PLACE,
     OPT_SMALL_ROWS,
     OPT_TOPK_SLIM,
@@ -79,7 +87,9 @@ MARKS = (
     "sdown",
     "end",
 )
-TL_POINTS = len(MARKS)
+# the tail's finer points (mf.FINE_MARKS) follow the launch's marks in a timeline build's record
+TL_FINE = len(MARKS)
+TL_POINTS = TL_FINE + len(mf.FINE_MARKS)
 GC_NBK = 8  # bank snapshots the Gram cache is laid out for
 
 
@@ -99,8 +109,20 @@ class LayerCfg:
         )
 
 
-def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False, gram_cache=False):
-    """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift)."""
+def plan(
+    m,
+    cfg,
+    L,
+    nvb_a,
+    nvb_m,
+    nf,
+    capture=False,
+    timeline=False,
+    gram_cache=False,
+    tail_groups=False,
+):
+    """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift). ``tail_groups``:
+    the build's ``tail_groups(...)`` (0 / False, 1 / True: group CTAs, 3: and OPT_ROUTER_TILES' router tiles)."""
     pp = pre.plan(m, cfg.up, cfg.inp, k1.NPROJ, nvb_a, L, True)
     po = post.plan(m, cfg.oproj, cfg.front, nf, nvb_m)
     p = Plan()
@@ -121,10 +143,11 @@ def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False, gram_cache=
         )
     gf, gs = cfg.front, cfg.sdown
     nbf = (m + gf.bm // gf.ks - 1) // (gf.bm // gf.ks)
-    tnf = (nf + gf.bn - 1) // gf.bn
+    ft = mf.front_tiles(gf.bn, mf.ROUTER_TILE[gf.bm][0] if tail_groups == 3 else None)
+    tnf = ft["tnf"]
     p.region("rgat", m * mf.E * 4)
     p.region("lgat", m * mf.LAT * 2)
-    p.region("fgf", TP * nbf * mf.gathered_tiles(gf.bn) * 8)
+    p.region("fgf", TP * nbf * ft["ntg"] * 8)
     p.region("fbuf", m * nf * 4, peer=False)
     p.region("sgu", m * 2 * mf.SI * 2, peer=False)
     p.region("smark", nbf * tnf * 8, peer=False)
@@ -144,7 +167,20 @@ def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False, gram_cache=
         p.region("tl", int(timeline) * BLOCKS * TL_POINTS * 8, peer=False)
     if gram_cache:  # OPT_GRAM_CACHE: a row's Gram entries among its bank snapshots (f32), kept through the step
         p.region("gcache", m * gc_pairs(GC_NBK) * 4, peer=False)
+    if tail_groups:  # OPT_TAIL_GROUPS (mf.route_group): the experts' pair counts, their zeroing, a row's top-k
+        p.region("ecnt", mf.E * (8 if m <= mf.SORT_MAX_ROWS else 4), peer=False)
+        p.region("emark", 8, peer=False)
+        p.region("rmark", m * 8, peer=False)
     return p.check(), pp, po
+
+
+def tail_groups(m, cfg, nf, sort, opt):
+    """The build's tail (``mf.tail_mode``): 0 as ever, 1 on group CTAs (the bucket's group bit applies), 3 with
+    OPT_ROUTER_TILES' router tiles too; its plan is laid out for it."""
+    gf, gs = cfg.front, cfg.sdown
+    n_s = ((m + gs.bm - 1) // gs.bm) * (H // gs.bn)
+    sort = ("sgl" if sort is True else sort) or None
+    return mf.tail_mode(opt, m, sort, gf, nf, n_s)
 
 
 @flyc.jit
@@ -160,6 +196,9 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
 _BUILDS: dict = {}
 EARLY_CNT = (
     16  # counters(): words past the sort's two, for OPT_HEADS_EARLY's half tiles
+)
+ROUTER_CNT = (
+    4  # counters(): front tiles an OPT_ROUTER_TILES build may add (mf.front_tiles)
 )
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
@@ -291,6 +330,12 @@ def kda_layer(
     if gram_cached is not None:
         assert nbk == GC_NBK and 0 <= gram_cached[0] <= nvb_a, (nbk, gram_cached)
         assert 0 <= gram_cached[1] <= nvb_m, (gram_cached, nvb_m)
+    # opt: the front's column tiles (mf.front_tiles): with OPT_ROUTER_TILES (tail mode 3) the router columns on
+    # their own narrow tiles, the first of the front's tasks
+    tmode = tail_groups(m, cfg, nf, sort, opt)
+    router = tmode == 3
+    rbn, rwm, rwn = mf.ROUTER_TILE[gf.bm] if router else (0, 0, 0)
+    ft = mf.front_tiles(gf.bn, rbn if router else None)
     pl, pp, po = plan(
         m,
         cfg,
@@ -301,6 +346,7 @@ def kda_layer(
         capture,
         launches if timeline == "slots" else bool(timeline),
         gram_cached is not None,
+        tmode,
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -326,7 +372,7 @@ def kda_layer(
     assert kto % k1.HD == 0
     nown_f = max(ktf // SL, 1)
     tno, tmo = H // go.bn, (m + go.bm - 1) // go.bm
-    tnf, tmf = (nf + gf.bn - 1) // gf.bn, (m + gf.bm - 1) // gf.bm
+    tnf, tmf = ft["tnf"], (m + gf.bm - 1) // gf.bm
     n_o, n_f = tmo * tno * go.ks, tmf * tnf * gf.ks
     cnt_i = tmu * tnu
     cnt_o = cnt_i + tmi * tni
@@ -360,6 +406,16 @@ def kda_layer(
     )
     topk_bit = OPT_TOPK_SLIM if m <= OPT_SMALL_ROWS else OPT_TOPK_SLIM_WIDE
     topk_slim = bool(opt & topk_bit)
+    # opt: the route rows and the sort on group CTAs 0 .. n_g - 1 (mf.route_group; idle since their seam rows: the
+    # front's tasks sit on the last n_f CTAs), the shared down tasks on the CTAs after them
+    n_g = mf.route_groups(m)
+    tail_grp = bool(tmode)
+    assert router or tail_grp == mf.groups_apply(
+        opt & mf.groups_bit(m), m, sort, n_f, n_s
+    )
+    sd_place = bool(sd_base)
+    if tail_grp:
+        sd_base, sd_place, topk_slim = n_g, False, False
     # opt: the head tasks sit on CTAs 0 .. n_k - 1, in_proj's on the last n_i; where they overlap a head starts
     # behind its CTA's in_proj task and only then issues its f_b rows and state (96 KB a head). With the bit
     # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
@@ -408,12 +464,19 @@ def kda_layer(
         cnt_end + 2
     ) * CNT_STRIDE  # early tiles' second-half counters (counters(): EARLY_CNT words)
     assert ne_tiles <= EARLY_CNT
+    # opt: no MFMA for a tile's 16-row units wholly past row m (mma_tile's pad_skip), a stage whose tiles hold one
+    ps_u, ps_i, ps_o, ps_f, ps_s = (
+        bool(opt & OPT_PAD_SKIP) and pad_units(m, g.bm) for g in (gu, gi, go, gf, gs)
+    )
     opt_tag = (
-        (OPT_SDOWN_PLACE if sd_base else 0)
+        (OPT_SDOWN_PLACE if sd_place else 0)
         | (topk_bit if topk_slim else 0)
         | (OPT_KDA_AHEAD if kda_ahead else 0)
         | (OPT_HEADS_EARLY if heads_early else 0)
         | (OPT_GRAM_CACHE if gram_cached is not None else 0)
+        | (mf.groups_bit(m) if tail_grp else 0)
+        | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
+        | (OPT_ROUTER_TILES if router else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -457,12 +520,31 @@ def kda_layer(
         sa: fx.Array[fx.Int32, WAVES, 16]
         sb: fx.Array[fx.Int32, WAVES, 16]
 
-    @fx.union
-    class Smem:
-        ab: AbLds
-        c: CLds
-        kw: KdwLds
-        srt: SortLds
+    @fx.struct
+    class GrpLds:
+        hd: fx.Array[fx.Int32, mf.GROUP_ROWS * 64 * mf.HEAD_SLOTS * 2, 16]
+        sg: fx.Array[fx.Int32, mf.GROUP_ROWS * mf.E, 16]
+        bb: fx.Array[fx.Int32, mf.E, 16]
+        sa: fx.Array[fx.Int32, WAVES, 16]
+
+    if tail_grp:
+
+        @fx.union
+        class Smem:
+            ab: AbLds
+            c: CLds
+            kw: KdwLds
+            srt: SortLds
+            grp: GrpLds
+
+    else:
+
+        @fx.union
+        class Smem:
+            ab: AbLds
+            c: CLds
+            kw: KdwLds
+            srt: SortLds
 
     @fx.struct
     class Small:
@@ -491,6 +573,71 @@ def kda_layer(
         + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
         + "_cs_pH_rp"
     )
+
+    def front_zone(env, sk, tile, n0, bn_, wm_, wn_, nlim):
+        """A front task of an OPT_ROUTER_TILES build (one row tile): K slice ``sk`` of column tile ``tile``, whose
+        columns n0 .. n0 + bn_ end at ``nlim`` (a router tile: mf.L0)."""
+        tid = env["tid"]
+        m0 = fx.Int32(0)
+        a6 = ka("wf", "cnt", "scratch")
+        wpre = w_preload(
+            tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
+        )
+        post._front_wait(
+            env["co"], m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
+        )
+        fbuf = env["sp"](a6, "fbuf")
+        mma_tile(
+            tid,
+            env["xm"],
+            H,
+            m,
+            m0,
+            a6.wf,
+            H,
+            nlim,
+            n0,
+            sk * ktf,
+            ktf,
+            gf.bm,
+            bn_,
+            wm_,
+            wn_,
+            env["xs"],
+            env["ws"],
+            None,
+            DEPTH,
+            atomic_lin(fbuf, nf, n0, m, nlim, False),
+            env["cl"],
+            wrow=wrow_f,
+            wpre=wpre,
+            pad_skip=ps_f,
+        )
+        _arrive_all(
+            tid,
+            a6.cnt + fx.Int64(4 * CNT_STRIDE * cnt_f),
+            tile,
+            gf.ks,
+            env["slot"],
+            CNT_STRIDE,
+        )
+        mf.finish_front(
+            env["cf"],
+            fbuf,
+            env["sp"](a6, "sgu"),
+            m,
+            sk * rbf,
+            rbf,
+            n0,
+            bn_,
+            sk,
+            tile,
+            nbf,
+            env["sr"](a6, "smark"),
+            tnf,
+            ft["ntg"],
+            nlim,
+        )
 
     def layer_body(
         lat_p: Int64,
@@ -554,6 +701,8 @@ def kda_layer(
             cf = coll.region_context(
                 peers, rank, epoch, slot_i, tail_offs, half, tid, bid, launches
             )
+            if const_expr(bool(timeline)):
+                cf["tl_fine"] = tls + TL_FINE
 
             def sr(a, region):
                 return sreg(a.scratch, soffs[region], region)
@@ -624,6 +773,7 @@ def kda_layer(
                     (e_, scaled),
                     cl,
                     wpre=wpre,
+                    pad_skip=ps_u,
                 )
                 _arrive_all(tid, a.cnt, tile, gu.ks, slot, CNT_STRIDE)
                 r0 = m0 + sk * rb_u
@@ -732,6 +882,7 @@ def kda_layer(
                             atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
                             cl,
                             wpre=wpre,
+                            pad_skip=ps_i,
                         )
                         cbase = (rhalf == 0).select(
                             fx.Int32(4 * CNT_STRIDE * cnt_i) + ctile * (4 * CNT_STRIDE),
@@ -787,6 +938,7 @@ def kda_layer(
                             atomic_lin(a3.ip_buf, nin, n0, m, nin, True),
                             cl,
                             wpre=wpre,
+                            pad_skip=ps_i,
                         )
                         _arrive_all(
                             tid,
@@ -878,6 +1030,7 @@ def kda_layer(
                         wn_lim=w_ip_lim,
                         wn0=w_ip_n0,
                         wpre=wpre,
+                        pad_skip=ps_i,
                     )
                     _arrive_all(
                         tid,
@@ -991,6 +1144,7 @@ def kda_layer(
                     wfmt=o_fmt,
                     w_scale=o_scale,
                     wpre=wpre,
+                    pad_skip=ps_o,
                 )
                 _arrive_all(
                     tid,
@@ -1070,70 +1224,150 @@ def kda_layer(
             xm = co["ag_own"].value
             g0 = first_task(bid, max(BLOCKS - n_f, 0))
             for task in range(g0, n_f, BLOCKS):
-                sk = task % gf.ks
-                tile = task // gf.ks
-                m0 = (tile // tnf) * gf.bm
-                n0 = (tile % tnf) * gf.bn
-                a6 = ka("wf", "cnt", "scratch")
-                wpre = w_preload(
-                    tid, a6.wf, H, nf, n0, sk * ktf, ktf, gf.bm, gf.bn, DEPTH, wrow_f
-                )
-                post._front_wait(
-                    co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
-                )
-                fbuf = sp(a6, "fbuf")
-                mma_tile(
-                    tid,
-                    xm,
-                    H,
-                    m,
-                    m0,
-                    a6.wf,
-                    H,
-                    nf,
-                    n0,
-                    sk * ktf,
-                    ktf,
-                    gf.bm,
-                    gf.bn,
-                    gf.wm,
-                    gf.wn,
-                    lds.xs.ptr,
-                    lds.ws.ptr,
-                    None,
-                    DEPTH,
-                    atomic_lin(fbuf, nf, n0, m, nf, False),
-                    cl,
-                    wrow=wrow_f,
-                    wpre=wpre,
-                )
-                _arrive_all(
-                    tid,
-                    a6.cnt + fx.Int64(4 * CNT_STRIDE * cnt_f),
-                    tile,
-                    gf.ks,
-                    slot,
-                    CNT_STRIDE,
-                )
-                r0 = m0 + sk * rbf
-                mf.finish_front(
-                    cf,
-                    fbuf,
-                    sp(a6, "sgu"),
-                    m,
-                    r0,
-                    rbf,
-                    n0,
-                    gf.bn,
-                    r0 // rbf,
-                    n0 // gf.bn,
-                    nbf,
-                    sr(a6, "smark"),
-                    tnf,
-                )
+                if const_expr(router):
+                    # the router tiles first, then the tiles from the first latent column on
+                    fenv = dict(
+                        tid=tid,
+                        co=co,
+                        cf=cf,
+                        sp=sp,
+                        sr=sr,
+                        xm=xm,
+                        xs=lds.xs.ptr,
+                        ws=lds.ws.ptr,
+                        cl=cl,
+                        slot=slot,
+                    )
+                    rsk = task % gf.ks
+                    rtile = task // gf.ks
+                    if rtile < ft["ntr"]:
+                        front_zone(fenv, rsk, rtile, rtile * rbn, rbn, rwm, rwn, mf.L0)
+                    else:
+                        front_zone(
+                            fenv,
+                            rsk,
+                            rtile,
+                            mf.L0 + (rtile - ft["ntr"]) * gf.bn,
+                            gf.bn,
+                            gf.wm,
+                            gf.wn,
+                            nf,
+                        )
+                else:
+                    sk = task % gf.ks
+                    tile = task // gf.ks
+                    m0 = (tile // tnf) * gf.bm
+                    n0 = (tile % tnf) * gf.bn
+                    a6 = ka("wf", "cnt", "scratch")
+                    wpre = w_preload(
+                        tid,
+                        a6.wf,
+                        H,
+                        nf,
+                        n0,
+                        sk * ktf,
+                        ktf,
+                        gf.bm,
+                        gf.bn,
+                        DEPTH,
+                        wrow_f,
+                    )
+                    post._front_wait(
+                        co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
+                    )
+                    fbuf = sp(a6, "fbuf")
+                    mma_tile(
+                        tid,
+                        xm,
+                        H,
+                        m,
+                        m0,
+                        a6.wf,
+                        H,
+                        nf,
+                        n0,
+                        sk * ktf,
+                        ktf,
+                        gf.bm,
+                        gf.bn,
+                        gf.wm,
+                        gf.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        None,
+                        DEPTH,
+                        atomic_lin(fbuf, nf, n0, m, nf, False),
+                        cl,
+                        wrow=wrow_f,
+                        wpre=wpre,
+                        pad_skip=ps_f,
+                    )
+                    _arrive_all(
+                        tid,
+                        a6.cnt + fx.Int64(4 * CNT_STRIDE * cnt_f),
+                        tile,
+                        gf.ks,
+                        slot,
+                        CNT_STRIDE,
+                    )
+                    r0 = m0 + sk * rbf
+                    mf.finish_front(
+                        cf,
+                        fbuf,
+                        sp(a6, "sgu"),
+                        m,
+                        r0,
+                        rbf,
+                        n0,
+                        gf.bn,
+                        r0 // rbf,
+                        n0 // gf.bn,
+                        nbf,
+                        sr(a6, "smark"),
+                        tnf,
+                    )
             stamp(timeline, tls, tid, 9)
             # ---- T6 tail: routing + latent for the experts, shared SiTU + down
-            for row in range(bid, m, BLOCKS):
+            if const_expr(tail_grp):
+                gl = st.grp.peek()  # outside the dynamic branch, as the sort's below
+                if bid < n_g:
+                    a7 = ka(
+                        "bias",
+                        "lat_out",
+                        "topk_ids",
+                        "topk_w",
+                        "logits_out",
+                        "sh_out",
+                        "sort_buf",
+                        "scratch",
+                    )
+                    mf.route_group(
+                        cf,
+                        bid,
+                        m,
+                        rbf,
+                        nbf,
+                        gf.bn,
+                        a7.bias,
+                        a7.lat_out,
+                        a7.topk_ids,
+                        a7.topk_w,
+                        a7.logits_out,
+                        a7.sh_out - fx.Int64(m * mf.LAT * 2),
+                        a7.sort_buf,
+                        lay_s,
+                        sp(a7, "ecnt"),
+                        sr(a7, "emark"),
+                        sr(a7, "rmark"),
+                        gl.hd.ptr,
+                        gl.sg.ptr,
+                        gl.bb.ptr,
+                        gl.sa.ptr,
+                        nt=ft["ntg"] if router else None,
+                        ntr=ft["ntr"] if router else None,
+                    )
+            # (group builds: no route row a CTA)
+            for row in range(bid, 0 if tail_grp else m, BLOCKS):
                 if const_expr(sort):
                     a7 = ka(
                         "bias",
@@ -1188,7 +1422,7 @@ def kda_layer(
                         a7.logits_out,
                         slim=topk_slim,
                     )
-            if const_expr(sort and not sort_post_situ):
+            if const_expr(sort and not sort_post_situ and not tail_grp):
                 sl = (
                     st.srt.peek()
                 )  # outside the dynamic branch: the storage object is not an IR value
@@ -1237,8 +1471,9 @@ def kda_layer(
                     sr(a8, "smark"),
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
+                    t0=ft["t0"] if router else None,
                 )
-            if const_expr(sort_post_situ):
+            if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()
                 if bid == sort_cta:
                     a7s = ka("cnt", "topk_ids", "topk_w", "sort_buf", "scratch")
@@ -1275,6 +1510,7 @@ def kda_layer(
                 if tid < rows:
                     cf["poll"]([(hmark, m0 + tid, 1)])
                 gpu.barrier()
+                mf._fine(cf, "d marks")
                 mma_tile(
                     tid,
                     hbuf,
@@ -1299,6 +1535,7 @@ def kda_layer(
                     cl,
                     CM_DEV,
                     wpre=wpre,
+                    pad_skip=ps_s,
                 )
             stamp(timeline, tls, tid, 12)
             # ---- DSpark capture of the previous layer
@@ -1419,6 +1656,7 @@ def counters(m, cfg, nf):
             + ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn)
             + 2  # sort builds: rows routed, sort launches
             + EARLY_CNT  # OPT_HEADS_EARLY builds: the second row half of an early in_proj tile
+            + ROUTER_CNT  # OPT_ROUTER_TILES builds: the front's tiles past the uniform ones
         )
         * CNT_STRIDE
     )

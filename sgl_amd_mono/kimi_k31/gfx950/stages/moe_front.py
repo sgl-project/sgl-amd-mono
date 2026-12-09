@@ -27,6 +27,7 @@ from sgl_amd_mono.common.mx import clamp_fp8, code_ceil, rcp_pow2
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_SYS,
+    ballot,
     bf2_f32,
     bf16_pair,
     block_excl_scan,
@@ -42,7 +43,7 @@ from sgl_amd_mono.common.ops import (
     write_lane_i32,
     xshfl,
 )
-from sgl_amd_mono.common.plan import THREADS
+from sgl_amd_mono.common.plan import BLOCKS, THREADS
 from sgl_amd_mono.common.sync import _spin
 from sgl_amd_mono.kimi_k3.gfx950.attention.kda import ld_f32
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
@@ -54,12 +55,62 @@ SI = 768  # shared intermediate a rank (2 shared experts x 3072 / TP)
 R0, L0, S0 = 0, E_R, E_R + L_R  # column starts in a rank's front rows
 NF = E_R + L_R + 2 * SI  # 2096
 TOPK = 16
+# a timeline build's finer tail points (``c["tl_fine"]``: the CTA's LDS record past the launch's own marks).
+# A route row / group: its tiles' flags in, copies issued, picks made, ids out; a group's top-k: keys made
+# ("k keys"), lists sorted ("k lists"). The sort: every row routed, pairs counted, blocks scanned. A situ row:
+# its tiles' marks in. A shared down task: its rows' marks in.
+FINE_MARKS = (
+    "r flags",
+    "r copy",
+    "r topk",
+    "r drain",
+    "s spin",
+    "s count",
+    "s scan",
+    "u flags",
+    "d marks",
+    "k keys",
+    "k lists",
+)
+
+
+def _fine(c, name):
+    if c.get("tl_fine") is not None:
+        from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp
+
+        stamp(True, c["tl_fine"], c["tid"], FINE_MARKS.index(name))
+
+
 LOG2E = 1.4426950408889634
 
 
 def gathered_tiles(bn):
     """Front tiles holding router / latent columns (0 .. S0)."""
     return (S0 + bn - 1) // bn
+
+
+# OPT_ROUTER_TILES (kimi_k31.opt): front row tile -> the router tiles' (columns, wave rows, wave columns)
+ROUTER_TILE = {64: (32, 4, 2), 96: (64, 2, 4), 128: (32, 4, 2)}
+
+
+def front_tiles(bn, rbn=None):
+    """The front's column tiles: ``tnf`` in all, the first ``ntg`` hold router / latent columns (the flags'
+    stride), the first ``ntr`` router columns, ``t0`` the first with shared columns. ``rbn`` (OPT_ROUTER_TILES):
+    tiles 0 .. ntr - 1 are the router columns alone, ``rbn`` wide, and tile ntr + j starts at column L0 + j bn."""
+    if rbn is None:
+        return dict(
+            tnf=(NF + bn - 1) // bn,
+            ntg=gathered_tiles(bn),
+            ntr=(L0 + bn - 1) // bn,
+            t0=S0 // bn,
+        )
+    ntr = (L0 + rbn - 1) // rbn
+    return dict(
+        tnf=ntr + (NF - L0 + bn - 1) // bn,
+        ntg=ntr + (S0 - L0 + bn - 1) // bn,
+        ntr=ntr,
+        t0=ntr + (S0 - L0) // bn,
+    )
 
 
 # ---- the routed experts' sort made in the launch (``sort`` builds), two kinds:
@@ -175,19 +226,24 @@ def _quant8(v):
 
 
 @flyc.jit
-def finish_front(c, fbuf, sgu, m, r0, rb, n0, bn, band, t, nbf, smark, tnf):
+def finish_front(
+    c, fbuf, sgu, m, r0, rb, n0, bn, band, t, nbf, smark, tnf, ntg=None, nlim=NF
+):
     """Rows r0 .. r0 + rb of finished front tile t (columns n0 ..): router / latent
     columns to every rank, shared columns to local scratch; zero the tile; flag
-    (this rank, band, t) on every rank and / or mark (band, t) locally."""
+    (this rank, band, t) on every rank and / or mark (band, t) locally. ``ntg``: the
+    flags' stride (``front_tiles``; None: ``gathered_tiles(bn)``); ``nlim``: the tile's
+    columns end there (a router tile of OPT_ROUTER_TILES: at L0)."""
     tid = c["tid"]
     rank = c["rank"]
     q4 = bn // 4
+    ntg = gathered_tiles(bn) if ntg is None else ntg
     rgs = [c["rgat_of"](p) for p in range(TP)]
     lgs = [c["lgat_of"](p) for p in range(TP)]
     for it in range(tid, rb * q4, THREADS):
         row = r0 + it // q4
         col = n0 + 4 * (it % q4)
-        if (row < m) & (col < NF):
+        if (row < m) & (col < nlim):
             v = fx.Vector(
                 bo.buffer_load(
                     rsrc(fbuf),
@@ -237,9 +293,7 @@ def finish_front(c, fbuf, sgu, m, r0, rb, n0, bn, band, t, nbf, smark, tnf):
     gpu.barrier()
     # a partial tile's pieces past row m hold no rows: their band (>= nbf) would flag another rank's
     if (n0 < S0) & (r0 < m):
-        coll.put_each_peer(
-            c, [("fgf", (rank * nbf + band) * gathered_tiles(bn) + t, fx.Int32(1))]
-        )
+        coll.put_each_peer(c, [("fgf", (rank * nbf + band) * ntg + t, fx.Int32(1))])
     if (n0 + bn > S0) & (tid == 0) & (r0 < m):
         c["put"](smark, band * tnf + t, fx.Int32(1))
 
@@ -335,6 +389,7 @@ def route_row(
     if tid < TP * nt:
         c["poll"]([(c["fgf_own"], ((tid // nt) * nbf + band) * nt + tid % nt, 1)])
     gpu.barrier()
+    _fine(c, "r flags")
     lg = rsrc(c["lgat_own"].value)
     rg = rsrc(c["rgat_own"].value)
     sorted_build = moe_out is not None
@@ -375,6 +430,7 @@ def route_row(
     if const_expr(logits_out is not None):
         for e in range(tid, E, THREADS):
             bo.buffer_store(_ld_sys(rg, row * E + e), rsrc(logits_out), row * E + e)
+    _fine(c, "r copy")
     if const_expr(slim):
         if wave == 0:
             _topk_slim(rg, row, lane, bias, topk_ids, topk_w, cm_rt)
@@ -443,10 +499,12 @@ def route_row(
                     row * TOPK + lane,
                     cache_modifier=cm_rt,
                 )
+    _fine(c, "r topk")
     if const_expr(sorted_build):
         # the row's ids / weights / codes out of this CTA before it counts (sort_rows reads them on one CTA)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
+        _fine(c, "r drain")
         if tid == 0:
             ptr = fx.inttoptr(
                 fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
@@ -503,6 +561,377 @@ def _topk_slim(rg, row, lane, bias, topk_ids, topk_w, cm_rt):
         )
 
 
+# ---- OPT_TAIL_GROUPS (kimi_k31.opt): the aux16 tail past SORT_MAX_ROWS rows on a few "group" CTAs. A group takes
+# GROUP_ROWS rows: wave w < GROUP_ROWS makes row w's top-k as soon as the router tiles are in (not the latent
+# tiles), wave GROUP_ROWS + w copies row w's latent and logits meanwhile. The sort is made by the groups together
+# instead of one CTA: an expert's pair count is a device atomic (its return value the pair's rank in the expert,
+# in the order the atomics land: ``sort_rows``' order-free scatter), every group scans the 896 counts itself and
+# scatters its own pairs. The route rows' CTAs are then free: the shared down tasks start behind nothing.
+GROUP_ROWS = 4
+HEAD_SLOTS = (
+    E // 64 + 1
+)  # a lane's sorted candidates and the spent lane's pad, (key, tie word) each
+GROUP_MAX_ROWS = 128
+
+
+def route_groups(m):
+    return (m + GROUP_ROWS - 1) // GROUP_ROWS
+
+
+def groups_bit(m):
+    """The option bit that puts a bucket of m rows on group CTAs (kimi_k31.opt)."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_TAIL_GROUPS, OPT_TAIL_GROUPS_SMALL
+
+    return OPT_TAIL_GROUPS_SMALL if m <= SORT_MAX_ROWS else OPT_TAIL_GROUPS
+
+
+def tail_mode(opt, m, sort, gf, nf, n_s):
+    """The tail of a build of m rows with ``sort``, front config ``gf`` (``nf`` columns) and n_s shared down
+    tasks under option word ``opt``: 0 as ever, 1 on group CTAs (``groups_apply``), 3 on group CTAs with the
+    router columns on their own tiles (OPT_ROUTER_TILES: one front row tile, and the groups still clear of the
+    front's tasks)."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_ROUTER_TILES
+
+    assert nf == NF
+    tm = (m + gf.bm - 1) // gf.bm
+    on = opt & groups_bit(m)
+    if not groups_apply(on, m, sort, tm * front_tiles(gf.bn)["tnf"] * gf.ks, n_s):
+        return 0
+    if opt & OPT_ROUTER_TILES and tm == 1 and gf.bm in ROUTER_TILE:
+        n_f = front_tiles(gf.bn, ROUTER_TILE[gf.bm][0])["tnf"] * gf.ks
+        if groups_apply(on, m, sort, n_f, n_s):
+            return 3
+    return 1
+
+
+def groups_apply(on, m, sort, n_f, n_s):
+    """Whether the bucket's group bit (``on``: opt & ``groups_bit(m)``) applies to a build of m rows with
+    ``sort``, n_f front tasks (on the last CTAs) and n_s shared down tasks: the groups on CTAs 0 ..
+    route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs, the shared down tasks after them
+    in one round."""
+    n_g = route_groups(m)
+    return bool(
+        on
+        and sort == "aux16"
+        and m <= GROUP_MAX_ROWS
+        and n_g + n_s <= BLOCKS
+        and n_g <= BLOCKS - max(n_f, m)
+    )
+
+
+def _topk_pre(lane, bias):
+    """What a lane's candidates need besides their logits (issued before the wait for the router tiles): the
+    biases and the tie words ((4095 - tie rank) << 10) | expert of experts lane + 64 i."""
+    per = E // 64
+    bs = [ld_f32(bias, lane + 64 * i) for i in range(per)]
+    pk = [
+        ((fx.Int32(4095) - _tie_rank(lane + 64 * i)) << 10) | (lane + 64 * i)
+        for i in range(per)
+    ]
+    return bs, pk
+
+
+@flyc.jit
+def _topk_wave(c, xs, lane, bs, pk0, hd, sg):
+    """``_topk_slim``'s picks and weights for one wave's row (``xs``: the lane's logits, experts lane + 64 i) ->
+    (expert of pick k in lane k, its weight). A lane sorts its candidates by key alone; only when some lane
+    holds two equal keys are they sorted again with the tie words (the same lists then as ``_topk_slim``'s).
+    The sorted (key, tie word) lists sit in LDS (``hd``: 64 x HEAD_SLOTS pairs, the spent lane's pad last) and a
+    pop moves the popped lane's read position; a pop takes the second wave maximum (the tie words) only when
+    two lanes' heads hold the maximum key. An expert's sigmoid waits in LDS (``sg``: E words) for the 16 picks."""
+    per = E // 64
+    ks = []
+    for i in range_constexpr(per):
+        e = lane + 64 * i
+        s = _sigmoid_aiter(xs[i])
+        ks.append(_okey(s + bs[i]))
+        fx.ptr_store(s.bitcast(fx.Int32), sg + e)
+    pk = list(pk0)
+    _fine(c, "k keys")
+    for x, y in NET:
+        if const_expr(y < per):
+            first = ks[x] >= ks[y]
+            kx, ky, px, py = ks[x], ks[y], pk[x], pk[y]
+            ks[x], ks[y] = first.select(kx, ky), first.select(ky, kx)
+            pk[x], pk[y] = first.select(px, py), first.select(py, px)
+    h = lane * (HEAD_SLOTS * 2)
+    tie = ks[0] == ks[1]
+    for i in range_constexpr(per):
+        fx.ptr_store(fx.Int32(ks[i]), hd + h + 2 * i)
+        fx.ptr_store(pk[i], hd + h + 2 * i + 1)
+        if const_expr(1 <= i < per - 1):
+            tie = tie | (ks[i] == ks[i + 1])
+    fx.ptr_store(fx.Int32(0), hd + h + 2 * per)
+    fx.ptr_store(fx.Int32(1023), hd + h + 2 * per + 1)
+    if ballot(tie) != fx.Int64(0):
+        k2, p2 = list(ks), list(pk)
+        for x, y in NET:
+            if const_expr(y < per):
+                first = (k2[x] > k2[y]) | ((k2[x] == k2[y]) & (p2[x] > p2[y]))
+                kx, ky, px, py = k2[x], k2[y], p2[x], p2[y]
+                k2[x], k2[y] = first.select(kx, ky), first.select(ky, kx)
+                p2[x], p2[y] = first.select(px, py), first.select(py, px)
+        for i in range_constexpr(per):
+            fx.ptr_store(fx.Int32(k2[i]), hd + h + 2 * i)
+            fx.ptr_store(p2[i], hd + h + 2 * i + 1)
+    hk = fx.ptr_load(hd + h)
+    hp = fx.ptr_load(hd + h + 1)
+    sel_i = fx.Int32(0)
+    _fine(c, "k lists")
+    for k in range_constexpr(TOPK):
+        mx = wave_umax(hk)
+        at = hk == mx
+        bal = ballot(at)
+        best = read_lane_i32(hp, fx.Int32(fx.cttz(bal)))
+        if (bal & (bal - fx.Int64(1))) != fx.Int64(0):
+            best = wave_umax(at.select(hp, fx.Int32(0)))
+        hit = at & (hp == best)
+        h = h + hit.select(fx.Int32(2), fx.Int32(0))
+        hk = fx.ptr_load(hd + h)
+        hp = fx.ptr_load(hd + h + 1)
+        sel_i = write_lane_i32(best & 1023, k, sel_i)
+    sig = fx.ptr_load(sg + sel_i)
+    tot = fx.Float32(0.0)
+    for k in range_constexpr(TOPK):
+        tot = tot + read_lane_i32(sig, k).bitcast(fx.Float32)
+    inv = div_rn(fx.Float32(1.0), tot, hw_rcp(tot))
+    return sel_i, sig.bitcast(fx.Float32) * inv
+
+
+@flyc.jit
+def route_group(
+    c,
+    g,
+    m,
+    rbf,
+    nbf,
+    bn,
+    bias,
+    lat_out,
+    topk_ids,
+    topk_w,
+    logits_out,
+    moe_out,
+    sbuf,
+    lay,
+    ecnt,
+    emark,
+    rmark,
+    hd,
+    sg,
+    bbl,
+    scan_a,
+    nt=None,
+    ntr=None,
+):
+    """Group CTA g of ``route_groups(m)`` (OPT_TAIL_GROUPS): ``route_row`` for rows GROUP_ROWS g .. and the
+    group's share of the aux16 sort (``sort_rows``' order-free variant: same blocks, an expert's pairs in the
+    order their atomics land). Scratch: ``ecnt`` int32 [E] (group 0 zeroes it, then puts ``emark``), ``rmark``
+    [m] (a row's ids / weights / expert counts are in). LDS: ``hd`` GROUP_ROWS x 64 x HEAD_SLOTS x 2 words,
+    ``sg`` GROUP_ROWS x E, ``bbl`` E, ``scan_a`` WAVES. Up to SORT_MAX_ROWS rows (OPT_TAIL_GROUPS_SMALL) the
+    sort is ``sort_rows``' ordered one, bit for bit: ``ecnt`` int32 [E, 2] holds an expert's rows as a mask
+    (atomic ORs), its popcount the pair count, the bits below a pair's row its rank. ``nt`` / ``ntr``: the
+    gathered tiles and the router tiles among them (``front_tiles``; None: those of uniform ``bn`` tiles)."""
+    tid = c["tid"]
+    lane, wave = tid % 64, tid // 64
+    ng = route_groups(m)
+    if const_expr(nt is None):
+        nt = gathered_tiles(bn)
+        ntr = (L0 + bn - 1) // bn  # the tiles holding router columns
+    nth = (
+        nt if TP * nt <= 64 else (nt + 1) // 2
+    )  # a copy lane polls one tile's flag, or two
+    per = E // 64
+    kw = wave % GROUP_ROWS
+    row = g * GROUP_ROWS + kw
+    live = row < m
+    is_k = live & (wave < GROUP_ROWS)
+    is_c = live & (wave >= GROUP_ROWS)
+    pair = is_k & (lane < TOPK)
+    band = fx.min(row, m - 1) // rbf
+    assert lay["kind"] == "aux16" and TP * nth <= 64 and TP * ntr <= 64
+    bm = sort_bm(lay["kind"])
+    o = lay["offs"]
+    a_ids = sbuf + fx.Int64(o["ids"])
+    a_w = sbuf + fx.Int64(o["w"])
+    a_eids = sbuf + fx.Int64(o["eids"])
+    a_nv = sbuf + fx.Int64(o["nv"])
+    a_dest = sbuf + fx.Int64(o["dest"])
+    a_mi = sbuf + fx.Int64(o["mi"])
+    ordered = m <= SORT_MAX_ROWS
+    ew = 2 if ordered else 1
+    p = fx.min(row * TOPK + lane, m * TOPK - 1)
+    # 0. the previous launch's pair rows back to pad, the expert counts to 0: long before the front is in
+    # (device scope: a plain store may sit in this CTA's cache past another group's store to the same row)
+    old = ld_i32(a_dest, p, CM_DEV)
+    if pair:
+        bo.buffer_store(fx.Int32(m), rsrc(a_ids), old, cache_modifier=CM_DEV)
+        bo.buffer_store(fx.Float32(0.0), rsrc(a_w), old, cache_modifier=CM_DEV)
+        bo.buffer_store(fx.Int32(m), rsrc(a_mi), old, cache_modifier=CM_DEV)
+    if g == 0:
+        for i in range(tid, ew * E, THREADS):
+            bo.buffer_store(fx.Int32(0), rsrc(ecnt), i, cache_modifier=CM_DEV)
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if (g == 0) & (tid == 0):
+        c["put"](emark, 0, fx.Int32(1))
+    bs, pk0 = _topk_pre(lane, bias)
+    # 1. a top-k wave: the counts zeroed, its row's router tiles in from every rank; a copy wave: every gathered tile
+    if is_k & (lane == 0):
+        c["poll"]([(emark, 0, 1)])
+    if is_k & (lane < TP * ntr):
+        c["poll"]([(c["fgf_own"], ((lane // ntr) * nbf + band) * nt + lane % ntr, 1)])
+    if const_expr(nth == nt):
+        if is_c & (lane < TP * nt):
+            c["poll"]([(c["fgf_own"], ((lane // nt) * nbf + band) * nt + lane % nt, 1)])
+    else:
+        if is_c & (lane < TP * nth):
+            fb = ((lane // nth) * nbf + band) * nt
+            c["poll"](
+                [
+                    (c["fgf_own"], fb + fx.min(2 * (lane % nth) + k, nt - 1), 1)
+                    for k in range(2)
+                ]
+            )
+    # 2. copy waves: the row's latent -> the experts' input, its MoE output row zeroed, its logits out
+    if is_c:
+        lg = rsrc(c["lgat_own"].value)
+        nr = LAT // 8 // 64
+        vs = [
+            fx.Vector(
+                bo.buffer_load(
+                    lg,
+                    (row * LAT + 8 * (lane + 64 * k)) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_SYS,
+                )
+            )
+            for k in range_constexpr(nr)
+        ]
+        z = fx.Int32(0)
+        for k in range_constexpr(nr):
+            bo.buffer_store(
+                vs[k], rsrc(lat_out), (row * LAT + 8 * (lane + 64 * k)) // 2
+            )
+            bo.buffer_store(
+                fx.Vector.from_elements([z, z, z, z], fx.Int32),
+                rsrc(moe_out),
+                (row * LAT + 8 * (lane + 64 * k)) // 2,
+            )
+        if const_expr(logits_out is not None):
+            rgc = rsrc(c["rgat_own"].value)
+            q4 = E // 4
+            lr = (q4 + 63) // 64
+            lv = [
+                fx.Vector(
+                    bo.buffer_load(
+                        rgc,
+                        row * E + 4 * fx.min(lane + 64 * k, q4 - 1),
+                        vec_width=4,
+                        dtype=T.f32,
+                        cache_modifier=CM_SYS,
+                    )
+                )
+                for k in range_constexpr(lr)
+            ]
+            for k in range_constexpr(lr):
+                if lane + 64 * k < q4:
+                    bo.buffer_store(
+                        lv[k], rsrc(logits_out), row * E + 4 * (lane + 64 * k)
+                    )
+    # 3. top-k waves: the picks; ids / weights out, an atomic an expert count (its old value: the pair's rank)
+    sel = fx.Int32(0)
+    wgt = fx.Float32(0.0)
+    rk = fx.Int32(0)
+    if is_k:
+        _fine(c, "r flags")
+        rgk = rsrc(c["rgat_own"].value)
+        sel, wgt = _topk_wave(
+            c,
+            [_ld_sys(rgk, row * E + lane + 64 * i) for i in range_constexpr(per)],
+            lane,
+            bs,
+            pk0,
+            hd + kw * (64 * HEAD_SLOTS * 2),
+            sg + kw * E,
+        )
+        _fine(c, "r topk")
+        if lane < TOPK:
+            bo.buffer_store(
+                sel, rsrc(topk_ids), row * TOPK + lane, cache_modifier=CM_DEV
+            )
+            bo.buffer_store(wgt, rsrc(topk_w), row * TOPK + lane, cache_modifier=CM_DEV)
+            if const_expr(ordered):
+                eptr = fx.inttoptr(
+                    fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+                    ecnt + fx.Int64(sel * 2 + row // 32) * 4,
+                )
+                fx.llvm.atomic_or(eptr, fx.Int32(1) << (row % 32), syncscope="agent")
+            else:
+                eptr = fx.inttoptr(
+                    fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+                    ecnt + fx.Int64(sel) * 4,
+                )
+                rk = fx.llvm.atomic_add(eptr, fx.Int32(1), syncscope="agent")
+        rocdl.s_waitcnt(vmcnt=0)
+        if lane == 0:
+            c["put"](rmark, row, fx.Int32(1))
+        _fine(c, "r drain")
+    # 4. every row's counts in
+    if tid < m:
+        c["poll"]([(rmark, tid, 1)])
+    gpu.barrier()
+    _fine(c, "s spin")
+    # 5. pairs -> blocks an expert -> blocks before it (every group makes the scan: experts tid and THREADS + tid,
+    # their block counts packed in one word, fewer than 2^15 blocks in all)
+    e1 = tid + THREADS
+    has1 = e1 < E
+    if const_expr(ordered):
+        # the masks of the scan's two experts and of the lane's pick (a pair lane), issued together
+        e1c = fx.min(e1, E - 1)
+        mk = [
+            ld_i32(ecnt, 2 * e + h, CM_DEV) for e in (tid, e1c, sel) for h in range(2)
+        ]
+        c0 = popcount(fx.Uint32(mk[0])) + popcount(fx.Uint32(mk[1]))
+        c1 = has1.select(
+            popcount(fx.Uint32(mk[2])) + popcount(fx.Uint32(mk[3])), fx.Int32(0)
+        )
+        low = row < 32
+        ml = low.select((fx.Int32(1) << fx.min(row, 31)) - fx.Int32(1), fx.Int32(-1))
+        mh = low.select(fx.Int32(0), (fx.Int32(1) << fx.max(row - 32, 0)) - fx.Int32(1))
+        rk = popcount(fx.Uint32(mk[4] & ml)) + popcount(fx.Uint32(mk[5] & mh))
+    else:
+        c0 = ld_i32(ecnt, tid, CM_DEV)
+        c1 = has1.select(ld_i32(ecnt, fx.min(e1, E - 1), CM_DEV), fx.Int32(0))
+    b0 = (c0 + bm - 1) // bm
+    b1 = (c1 + bm - 1) // bm
+    xs, ns = block_excl_scan(b0 | (b1 << 16), lane, wave, scan_a)
+    bb0 = xs & 0xFFFF
+    bb1 = (ns & 0xFFFF) + (xs >> 16)
+    fx.ptr_store(bb0, bbl + tid)
+    if has1:
+        fx.ptr_store(bb1, bbl + e1)
+    gpu.barrier()
+    _fine(c, "s scan")
+    # 6. the group's pairs; then expert e's blocks (group e % groups) and num_valid
+    if pair:
+        dest = fx.ptr_load(bbl + sel) * bm + rk
+        bo.buffer_store((lane << 24) | row, rsrc(a_ids), dest)
+        bo.buffer_store(wgt, rsrc(a_w), dest)
+        bo.buffer_store(row, rsrc(a_mi), dest)
+        bo.buffer_store(dest, rsrc(a_dest), row * TOPK + lane, cache_modifier=CM_DEV)
+    if tid % ng == g:
+        for k in range(b0):
+            bo.buffer_store(fx.Int32(tid), rsrc(a_eids), bb0 + k)
+    if has1 & (e1 % ng == g):
+        for k in range(b1):
+            bo.buffer_store(fx.Int32(e1), rsrc(a_eids), bb1 + k)
+    if (g == 0) & (tid == 0):
+        bo.buffer_store(((ns & 0xFFFF) + (ns >> 16)) * bm, rsrc(a_nv), 0)
+        bo.buffer_store(fx.Int32(m), rsrc(a_nv), 1)
+
+
 def _situ(g, u):
     # SiTU(g, u) = 2 tanh(g / 4) (1 + tanh(g / 2)) x 25 tanh(u / 25)  (beta 4, linear beta 25)
     def tanh(x):
@@ -513,14 +942,16 @@ def _situ(g, u):
 
 
 @flyc.jit
-def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark):
-    """SiTU of the row's shared gate / up (bf16 in, bf16 out) -> hbuf; mark the row."""
+def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark, t0=None):
+    """SiTU of the row's shared gate / up (bf16 in, bf16 out) -> hbuf; mark the row. ``t0``: the first
+    tile with shared columns (``front_tiles``; None: of uniform ``bn`` tiles)."""
     tid = c["tid"]
-    t0 = S0 // bn
+    t0 = S0 // bn if t0 is None else t0
     band = row // rbf
     if tid < tnf - t0:
         c["poll"]([(smark, band * tnf + t0 + tid, 1)])
     gpu.barrier()
+    _fine(c, "u flags")
     for u in range(tid, SI // 4, THREADS):
         gv = fx.Vector(
             bo.buffer_load(
@@ -625,6 +1056,7 @@ def sort_rows(
         target = (old + 1) * m
         _spin(lambda: ld_i32(cnt, cnt_word, CM_DEV), lambda v: (v - target) < 0)
     gpu.barrier()
+    _fine(c, "s spin")
     # 2. this launch's ids / weights, all at once
     es, ws = [], []
     for k in range_constexpr(pr):
@@ -649,6 +1081,7 @@ def sort_rows(
                     syncscope="workgroup",
                 )
         gpu.barrier()
+        _fine(c, "s count")
         # 4. pairs -> blocks an expert -> blocks before it, resetting masks[0..E-1] to 0 for step 5
         e1 = tid + THREADS
         has1 = e1 < E
@@ -675,6 +1108,7 @@ def sort_rows(
             bo.buffer_store(fx.Int32(m), rsrc(a_nv), 1)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
+        _fine(c, "s scan")
         # 5. scatter pairs with per-expert atomic rank in masks[0..E-1]
         for k in range_constexpr(pr):
             p = tid + k * THREADS
