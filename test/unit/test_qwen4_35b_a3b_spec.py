@@ -310,16 +310,10 @@ def test_a_routed_verify_rotates_by_the_positions_sglang_applies(mrope, batch_si
     assert lm.ran == []
 
 
-def _draft_mismatch(text) -> list[str]:
-    """SGLang's check of a found draft spec (install_monokernel_forward): its
-    hf_config requirements on the draft's config, whose text fields SGLang flattens
-    onto the top level; any mismatch keeps the draft's forward."""
-    flat = SimpleNamespace(**vars(text), architectures=[DRAFT])
-    return [
-        key
-        for key, want in q38_draft.SPEC.requires.hf_config.items()
-        if getattr(flat, key, None) != want
-    ]
+def _draft_config(text):
+    """The draft's config as SGLang hands it to a spec: the text fields stay in
+    ``text_config``, not on the top level (ModelConfig deep-copies the VL config)."""
+    return SimpleNamespace(text_config=text, architectures=[DRAFT])
 
 
 def test_the_35b_a3b_draft_keeps_sglangs_forward():
@@ -328,5 +322,24 @@ def test_the_35b_a3b_draft_keeps_sglangs_forward():
         backend=sgl_amd_mono.BACKEND, architectures=[DRAFT], isa="gfx950"
     )
     assert found is q38_draft.SPEC, why
-    assert _draft_mismatch(_replace(TEXT, num_hidden_layers=1))
-    assert not _draft_mismatch(_replace(FLASH_NEXT.text_config, num_hidden_layers=1))
+    a3b_draft = _draft_config(_replace(TEXT, num_hidden_layers=1))
+    flash_next_draft = _draft_config(
+        _replace(FLASH_NEXT.text_config, num_hidden_layers=1)
+    )
+    assert q38_draft._shape_mismatch(a3b_draft)
+    assert not q38_draft._shape_mismatch(flash_next_draft)
+    # SGLang raises on a spec's model reasons and only the hf_config requirements
+    # keep a forward, which a nested config never meets: the draft declines itself
+    assert not q38_draft.SPEC.requires.hf_config
+    assert q38_draft.SPEC.model_disable_reasons("model", a3b_draft, {}) == []
+
+    class Lm:
+        def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+            return "SGLang's forward", input_ids, input_embeds
+
+    built = q38_draft.SPEC.build(Lm(), a3b_draft, "ctx")
+    assert built.forward("plan", "ids", "pos", "fb") == (
+        "SGLang's forward",
+        "ids",
+        None,
+    )
