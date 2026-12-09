@@ -193,7 +193,6 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
-
     expect_server_exit = True
 
     def test_a_stalled_wait_stops_the_server_without_tokens(self):
