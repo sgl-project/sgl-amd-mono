@@ -88,7 +88,8 @@ sgl-amd-mono/
 
 Read [AGENTS.md](AGENTS.md): the dev guide (what belongs in this repository and
 how to write it), the contribution guide (the flow with SGLang and the PR) and
-the CI test guide (unit, kernel and serving tests and the comparison protocol).
+the CI test guide (unit, kernel and serving tests). [docs/verification.md](docs/verification.md)
+has the verification ladder and the comparison protocol.
 [scripts/ci/README.md](scripts/ci/README.md) describes the AMD PR test and the
 nightly.
 
