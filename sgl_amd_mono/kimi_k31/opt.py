@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Option bits of the wide launches (``gfx950.layer.kda_layer(opt=)``, ``gfx950.dsa_post.dsa_post(opt=)``;
 wide.py: ``SGLANG_AMD_MONO_K31_WIDE_OPT``): bits 1, 2 and 4 for buckets of up to ``OPT_SMALL_ROWS`` rows, bits
-8, 16 and 32 for the buckets past them; the outputs are the same. A bit that does not apply to a bucket is
-dropped from its build: the kernel is the one built without it."""
+8, 16 and 32 for the buckets past them, bit 64 for every bucket; the outputs are the same. A bit that does not
+apply to a bucket is dropped from its build: the kernel is the one built without it."""
 
 OPT_SDOWN_PLACE = (
     1  # shared down tasks from CTA m on: not behind the route rows of CTAs 0 .. m - 1
@@ -17,6 +17,9 @@ OPT_HEADS_EARLY = 16
 # wide.py's tile configs: row tiles cut to the bucket (wide.FIT_*; same K pieces, same sums); the bit selects
 # configs, the launches themselves do not read it
 OPT_ROW_FIT = 32
+# a seam's Gram entries among the bank snapshots come from the row's cache when an earlier seam of the step
+# exchanged them (``attnres.attnres_row(gcache=)``; the caller says how many snapshots: ``gram_cached=``)
+OPT_GRAM_CACHE = 64
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -27,4 +30,5 @@ WIDE_OPT = (
     | OPT_TOPK_SLIM_WIDE
     | OPT_HEADS_EARLY
     | OPT_ROW_FIT
+    | OPT_GRAM_CACHE
 )

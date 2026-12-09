@@ -39,7 +39,7 @@ from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pre
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import kda_wide as kdaw
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
-from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import red_words
+from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import gc_pairs, red_words
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     _arrive_all,
     _push_band_flag,
@@ -48,6 +48,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import DEPTH, RW, mma_tile, w_preload
 from sgl_amd_mono.kimi_k31.opt import (
+    OPT_GRAM_CACHE,
     OPT_HEADS_EARLY,
     OPT_KDA_AHEAD,
     OPT_SDOWN_PLACE,
@@ -79,6 +80,7 @@ MARKS = (
     "end",
 )
 TL_POINTS = len(MARKS)
+GC_NBK = 8  # bank snapshots the Gram cache is laid out for
 
 
 @dataclasses.dataclass
@@ -97,7 +99,7 @@ class LayerCfg:
         )
 
 
-def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False):
+def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False, gram_cache=False):
     """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift)."""
     pp = pre.plan(m, cfg.up, cfg.inp, k1.NPROJ, nvb_a, L, True)
     po = post.plan(m, cfg.oproj, cfg.front, nf, nvb_m)
@@ -139,7 +141,9 @@ def plan(m, cfg, L, nvb_a, nvb_m, nf, capture=False, timeline=False):
         p.region("capf", TP * m * 8)
         p.stage("capture", m, waits_on=("seam",), all_ranks=True)
     if timeline:
-        p.region("tl", BLOCKS * TL_POINTS * 8, peer=False)
+        p.region("tl", int(timeline) * BLOCKS * TL_POINTS * 8, peer=False)
+    if gram_cache:  # OPT_GRAM_CACHE: a row's Gram entries among its bank snapshots (f32), kept through the step
+        p.region("gcache", m * gc_pairs(GC_NBK) * 4, peer=False)
     return p.check(), pp, po
 
 
@@ -188,6 +192,7 @@ def kda_layer(
     state_bf16=False,
     ring=True,
     opt=0,
+    gram_cached=None,
 ):
     """Build the layer launch; returns (launch, plan). Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj
@@ -217,13 +222,24 @@ def kda_layer(
     rows of ``wf`` this rank's front rows start at, when ``wf`` is SGLang's merged front weight (no copy); None:
     ``wf`` holds this rank's [router | latent down | shared gate_up] rows contiguously. ``up_norm``: ``w_up`` is
     SGLang's up projection rows as is and ``bias`` continues with the latent norm weight (f32 [LAT]), which the
-    MoE tail scales the gathered latent by (else ``w_up`` is ``pre.fold_up``'s copy). ``opt``: OPT_* bits."""
+    MoE tail scales the gathered latent by (else ``w_up`` is ``pre.fold_up``'s copy). ``opt``: OPT_* bits.
+    ``gram_cached`` (OPT_GRAM_CACHE builds; else ignored): (a, m), the leading bank snapshots whose Gram
+    entries the scratch region ``gcache`` holds for this step when the attention seam / the MLP seam runs
+    (an earlier seam on this scratch stored them: ``attnres.attnres_row``)."""
     # sort: False / None (off), True or "sgl" (SGLang's BM32 small sort + mxfp8 quant), "aux16" (aiter's BM16 aux sort)
     sort = ("sgl" if sort is True else sort) or None
     assert sort is None or sort in mf.SORT_KINDS, sort
     capture = "attn_res" if capture is True else (capture or False)
     assert capture in (False, "attn_res", "prefix"), capture
-    keyed = key_tuple({**locals(), "front_rows": str(front_rows)}, SOURCES)
+    gram_cached = tuple(gram_cached or (0, 0)) if opt & OPT_GRAM_CACHE else None
+    keyed = key_tuple(
+        {
+            **locals(),
+            "front_rows": str(front_rows),
+            "gram_cached": str(gram_cached),
+        },
+        SOURCES,
+    )
     key = (
         m,
         cfg.key(),
@@ -252,6 +268,7 @@ def kda_layer(
         state_bf16,
         ring,
         opt,
+        gram_cached,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -271,7 +288,20 @@ def kda_layer(
     # the up and in_proj finishes read and zero linbf tiles
     assert gu.ks > 1 and gi.ks > 1
     assert not ip_split or (ip_fmt != wfmt.BF16 and k1.FA_0 % gi.bn == 0)
-    pl, pp, po = plan(m, cfg, L, nvb_a, nvb_m, nf, capture, timeline)
+    if gram_cached is not None:
+        assert nbk == GC_NBK and 0 <= gram_cached[0] <= nvb_a, (nbk, gram_cached)
+        assert 0 <= gram_cached[1] <= nvb_m, (gram_cached, nvb_m)
+    pl, pp, po = plan(
+        m,
+        cfg,
+        L,
+        nvb_a,
+        nvb_m,
+        nf,
+        capture,
+        launches if timeline == "slots" else bool(timeline),
+        gram_cached is not None,
+    )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
     half = max(half, half_bytes)
@@ -383,6 +413,7 @@ def kda_layer(
         | (topk_bit if topk_slim else 0)
         | (OPT_KDA_AHEAD if kda_ahead else 0)
         | (OPT_HEADS_EARLY if heads_early else 0)
+        | (OPT_GRAM_CACHE if gram_cached is not None else 0)
     )
     wrow_f = None
     if front_rows is not None:
@@ -447,7 +478,7 @@ def kda_layer(
     name = (
         f"k31_kda_layer_m{m}_{'_'.join('x'.join(map(str, g)) for g in cfg.key())}_L{L}_n{nf}_a{nvb_a}{int(write_a)}"
         f"_m{nvb_m}{int(write_m)}of{nbk}_l{launches}_p{kpt}_c{cap_tag}_t{int(t1)}_r{int(restart)}"
-        + ("_tl" if timeline else "")
+        + (("_tls" if timeline == "slots" else "_tl") if timeline else "")
         + ("_fr" + "x".join(map(str, front_rows)) if front_rows else "")
         + ("_un" if up_norm else "")
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
@@ -457,6 +488,7 @@ def kda_layer(
         + ("_sb" if state_bf16 else "")
         + ("_nr" if not ring else "")
         + (f"_o{opt_tag}" if opt_tag else "")
+        + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
         + "_cs_pH_rp"
     )
 
@@ -634,6 +666,10 @@ def kda_layer(
                     write_a,
                     capture,
                     t1,
+                    gcache=sp(a2, "gcache")
+                    if const_expr(gram_cached is not None)
+                    else None,
+                    nc=gram_cached[0] if const_expr(gram_cached is not None) else 0,
                 )
             stamp(timeline, tls, tid, 3)
             # ---- T3: in_proj -> KDA
@@ -1024,6 +1060,10 @@ def kda_layer(
                     False,
                     CM_DEV if write_a else 0,
                     H,
+                    gcache=sp(a5r, "gcache")
+                    if const_expr(gram_cached is not None)
+                    else None,
+                    nc=gram_cached[1] if const_expr(gram_cached is not None) else 0,
                 )
             stamp(timeline, tls, tid, 8)
             # ---- T6: MoE front
@@ -1268,8 +1308,12 @@ def kda_layer(
                     pre.capture_row(ca, row, m, a.cap_out, a.cap_ld)
             stamp(timeline, tls, tid, 13)
             if const_expr(timeline):
-                a = ka("scratch")
-                stamp_flush(timeline, tls, sp(a, "tl"), tid, bid, TL_POINTS)
+                a = ka("scratch", "slot_i")
+                # "slots": a record a launch slot (a live server's step keeps every layer's)
+                tl_b = (
+                    a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
+                )
+                stamp_flush(timeline, tls, sp(a, "tl"), tid, tl_b, TL_POINTS)
 
     ka = KernArgs(
         [

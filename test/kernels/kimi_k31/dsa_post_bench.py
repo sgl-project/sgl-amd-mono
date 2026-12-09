@@ -26,6 +26,8 @@ from chain_bench import EPS
 from gemm_coll_bench import graph_us
 from layer_bench import KO, LAT, SI, TOPK, TP, E, H, rel, situ, sort_check_aux16
 
+from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+
 BF = torch.bfloat16
 
 
@@ -41,15 +43,17 @@ def attn_res_f32_ref(prefix, bank, nvb, w_s, w_p, w_o):
     return F.rms_norm(mixed.float(), (H,), w_o.float(), EPS).to(BF)
 
 
-def timeline(pl, scratch, m, rank):
+def timeline(pl, scratch, m, rank, slots=1):
+    """``slots`` > 1 (K31_TL_SLOTS=1): a record a launch slot; the last launch's is printed and K31_TL_DUMP
+    saves every slot's raw ticks."""
     from sgl_amd_mono.common.plan import BLOCKS
     from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 
     o = pl.scratch_offsets[0]["tl"]
     tl = (
-        scratch[o : o + BLOCKS * dp.TL_POINTS * 8]
+        scratch[o : o + slots * BLOCKS * dp.TL_POINTS * 8]
         .view(torch.int64)
-        .view(BLOCKS, dp.TL_POINTS)
+        .view(slots, BLOCKS, dp.TL_POINTS)
         .clone()
     )
     every = [torch.empty_like(tl) for _ in range(TP)]
@@ -57,6 +61,9 @@ def timeline(pl, scratch, m, rank):
     if rank != 0:
         return
     t = torch.stack(every).cpu()
+    if slots > 1 and os.environ.get("K31_TL_DUMP"):
+        torch.save(t, f"{os.environ['K31_TL_DUMP']}_dsa_m{m}_slots.pt")
+    t = t[:, -1]
     t0 = torch.stack([t[r, :, 0][t[r, :, 0] > 0].min() for r in range(TP)]).view(
         TP, 1, 1
     )
@@ -83,6 +90,13 @@ def arms(args, m, rank, dev, build, half, call_one, nl, outs):
     for o in opts:
         la, pla = build(o)
         assert pla.peer_offsets[1] <= half, o
+        if o & OPT_GRAM_CACHE:
+            # the launches read one bank here (run()), as a step's do: ``build(o)``'s launch fills the cache,
+            # the timed one finds every snapshot's entries
+            call_one(0, la)
+            torch.cuda.synchronize()
+            dist.barrier()
+            la, pla = build(o, args.nvb_m)
 
         def fn(i, la=la):
             call_one(i, la)
@@ -146,6 +160,7 @@ def run(args, m, rank, dev, cpu):
     from sgl_amd_mono.kimi_k31.wide import cfg_rows
 
     nl, nf, nbk, nvm = args.launches, args.nf, args.nbk, args.nvb_m
+    tl_slots = (nl if os.environ.get("K31_TL_SLOTS") else 1) if args.timeline else 0
     sl = H // TP
     cols = slice(rank * sl, (rank + 1) * sl)
     col0 = 2 * rank * sl
@@ -157,12 +172,17 @@ def run(args, m, rank, dev, cpu):
         )
 
     go, gf, gs = tiles(args.opt)
+    # OPT_GRAM_CACHE: the checked launch finds nothing cached (right on any inputs)
+    any_gc = any(
+        int(o) & OPT_GRAM_CACHE
+        for o in [args.opt] + (args.arms.split(",") if args.arms else [])
+    )
     # every arm's launch shares the buffers: the largest half, scratch and counter block of them all
     arm_tiles = [(go, gf, gs)] + [
         tiles(int(o)) for o in (args.arms.split(",") if args.arms else [])
     ]
     arm_pls = [
-        dp.plan(m, o_, f_, s_, nf, nvm, args.timeline, nbk=nbk)[0]
+        dp.plan(m, o_, f_, s_, nf, nvm, tl_slots, nbk=nbk, gram_cache=any_gc)[0]
         for o_, f_, s_ in arm_tiles
     ]
     half_bytes = max(p.peer_offsets[1] for p in arm_pls)
@@ -173,7 +193,7 @@ def run(args, m, rank, dev, cpu):
         else None
     )
 
-    def build(opt):
+    def build(opt, gc=0):
         return dp.dsa_post(
             m,
             *tiles(opt),
@@ -183,11 +203,12 @@ def run(args, m, rank, dev, cpu):
             nbk=nbk,
             launches=nl,
             eps=EPS,
-            timeline=args.timeline,
+            timeline=("slots" if tl_slots > 1 else True) if args.timeline else False,
             front_rows=front_rows,
             sort=args.sort,
             o_fmt=wfmt.FP8_SHUFFLED if args.o_fp8 else wfmt.BF16,
             opt=opt,
+            gram_cached=gc,
         )
 
     launch, pl = build(args.opt)
@@ -535,7 +556,7 @@ def run(args, m, rank, dev, cpu):
             flush=True,
         )
     if args.timeline:
-        timeline(pl, scratch, m, rank)
+        timeline(pl, scratch, m, rank, tl_slots)
     if args.dump:
         # the last replay's outputs, for a bit-for-bit comparison between builds (--det)
         torch.save(
@@ -564,6 +585,10 @@ def run(args, m, rank, dev, cpu):
         if args.sort and not (args.sort == "aux16" and m > mf.SORT_MAX_ROWS):
             # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
             outs += sortb
+        if any_gc:
+            # one bank for every launch, as in a step (a row's Gram cache holds one bank's entries)
+            for b_ in bank[1:]:
+                b_.copy_(bank[0])
         ok &= arms(args, m, rank, dev, build, half, call_one, nl, outs)
     peers.close()
     scr_pb.close()

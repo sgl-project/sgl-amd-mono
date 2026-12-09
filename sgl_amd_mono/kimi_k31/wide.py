@@ -352,6 +352,69 @@ def _layer_opt() -> int:
     return WIDE_OPT if env is None else int(env)
 
 
+def _tl_dump() -> str:
+    """Debug: ``SGLANG_AMD_MONO_K31_WIDE_TL_DUMP=<dir>`` builds the wide launches with per-CTA stage stamps
+    (a record a launch slot) and a thread a rank samples them into ``<dir>/tl_<kind>_r<rank>_b<bucket>.pt``
+    while the file ``<dir>/go`` exists (create it once the server is up: a copy during a graph capture fails
+    the capture)."""
+    return os.environ.get("SGLANG_AMD_MONO_K31_WIDE_TL_DUMP", "")
+
+
+def _tl_sampler(wide, period=0.25, keep=400, flush_s=4.0):
+    """The stamp records of every bucket that ran since the last look, copied on a side stream (a copy
+    that overlaps a launch tears that launch's record: the reader drops records whose CTAs disagree)."""
+    import time
+
+    stream, go = None, _tl_dump() + "/go"
+    last, out, saved = {}, {}, time.time()
+    while True:
+        time.sleep(period)
+        if not os.path.exists(go):
+            continue
+        stream = stream or torch.cuda.Stream(device=wide.device)
+        for b, bufs in list(wide.bufs.items()):
+            for kind, key in (("kda", "scratch"), ("dsa", "scratch_dsa")):
+                span = bufs.get("tl_" + kind)
+                if span is None or len(out.get((b, kind), ())) >= keep:
+                    continue
+                with torch.cuda.stream(stream):
+                    t = bufs[key][span[0] : span[0] + span[1]].cpu()
+                if (b, kind) in last and torch.equal(last[(b, kind)], t):
+                    continue
+                last[(b, kind)] = t
+                out.setdefault((b, kind), []).append((time.time(), t.view(torch.int64)))
+        if time.time() - saved > flush_s:
+            saved = time.time()
+            for (b, kind), v in out.items():
+                torch.save(
+                    dict(
+                        t=[x[0] for x in v],
+                        tl=torch.stack([x[1] for x in v]),
+                        # slot -> (layer, nvb, block write, t1)
+                        slots={
+                            (wide.slots if kind == "kda" else wide.slots_dsa)[i]: (
+                                i,
+                                pk.nvb,
+                                int(getattr(pk, "write", 0)),
+                                int(getattr(pk, "t1", 0)),
+                            )
+                            for i, pk in (
+                                wide.layers if kind == "kda" else wide.dsa_layers
+                            ).items()
+                        },
+                    ),
+                    f"{_tl_dump()}/tl_{kind}_r{wide.rank}_b{b}.pt",
+                )
+
+
+def _gram_cache() -> bool:
+    """OPT_GRAM_CACHE (``kimi_k31.opt``): a seam reads the Gram entries among the bank snapshots that an
+    earlier seam of the step stored in its launch kind's scratch."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+
+    return bool(_layer_opt() & OPT_GRAM_CACHE)
+
+
 def _sort_views(buf, m, kind="sgl"):
     """Tensor views of the launch's sort buffer (``moe_front.sort_layout``): as SGLang's small sort returns them
     ("sgl"), or under ``register_presorted_moe``'s key names ("aux16")."""
@@ -888,21 +951,46 @@ class Wide:
 
         cfg = self._cfg(b)
         half, half_dsa, scratch, scratch_dsa = 0, 0, 0, 0
+        tl_kda, tl_dsa = (
+            set(),
+            set(),
+        )  # the stamp region's offset: one for every variant
         for pk in self.layers.values():
             nvb_a, nvb_m = pk.nvb, pk.nvb + int(pk.write)
             # sized for either capture stream too: the captured layers come later
             for cap in (False, "attn_res", "prefix"):
-                pl = lay.plan(b, cfg, L, nvb_a=nvb_a, nvb_m=nvb_m, nf=NF, capture=cap)[
-                    0
-                ]
+                pl = lay.plan(
+                    b,
+                    cfg,
+                    L,
+                    nvb_a=nvb_a,
+                    nvb_m=nvb_m,
+                    nf=NF,
+                    capture=cap,
+                    timeline=len(self.layers) if _tl_dump() else False,
+                    gram_cache=_gram_cache(),
+                )[0]
                 half, scratch = (
                     max(half, pl.peer_offsets[1]),
                     max(scratch, pl.scratch_bytes()),
                 )
+                if _tl_dump():
+                    tl_kda.add(pl.scratch_offsets[0]["tl"])
         for pk in self.dsa_layers.values():
-            pl = dp.plan(b, cfg.oproj, cfg.front, cfg.sdown, NF, pk.nvb)[0]
+            pl = dp.plan(
+                b,
+                cfg.oproj,
+                cfg.front,
+                cfg.sdown,
+                NF,
+                pk.nvb,
+                len(self.dsa_layers) if _tl_dump() else False,
+                gram_cache=_gram_cache(),
+            )[0]
             half_dsa = max(half_dsa, pl.peer_offsets[1])
             scratch_dsa = max(scratch_dsa, pl.scratch_bytes())
+            if _tl_dump():
+                tl_dsa.add(pl.scratch_offsets[0]["tl"])
         from sgl_amd_mono.common import guard
 
         self.half[b] = (
@@ -991,6 +1079,27 @@ class Wide:
         else:
             bufs["sort"] = torch.zeros(256, dtype=torch.uint8, device=dev)
             bufs["sortv"] = None
+        if _tl_dump():
+            from sgl_amd_mono.common.plan import BLOCKS
+
+            assert len(tl_kda) == 1 and len(tl_dsa) <= 1, (tl_kda, tl_dsa)
+            bufs["tl_kda"] = (
+                tl_kda.pop(),
+                len(self.layers) * BLOCKS * lay.TL_POINTS * 8,
+            )
+            if tl_dsa:
+                bufs["tl_dsa"] = (
+                    tl_dsa.pop(),
+                    len(self.dsa_layers) * BLOCKS * dp.TL_POINTS * 8,
+                )
+            if not getattr(self, "_tl_thread", None):
+                import threading
+
+                os.makedirs(_tl_dump(), exist_ok=True)
+                self._tl_thread = threading.Thread(
+                    target=_tl_sampler, args=(self,), daemon=True
+                )
+                self._tl_thread.start()
         self.bufs[b] = bufs
         _say(f"bucket {b}: peer {need / 1e6:.1f} MB, scratch {scratch / 1e6:.1f} MB")
         return bufs
@@ -1041,7 +1150,7 @@ class Wide:
             bufs["sort"].data_ptr(),
         )
 
-    def _build_launch(self, pk, b, L, v, cfg):
+    def _build_launch(self, pk, b, L, v, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
         return lay.kda_layer(
@@ -1069,6 +1178,8 @@ class Wide:
             state_bf16=self.state_bf16,
             ring=self.ring,
             opt=_layer_opt(),
+            timeline="slots" if _tl_dump() else False,
+            gram_cached=gram_cached,
         )[0]
 
     def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot):
@@ -1139,9 +1250,10 @@ class Wide:
             sort=_launch_sort(b),
             o_fmt=pk.o_fmt,
             opt=_layer_opt(),
+            timeline="slots" if _tl_dump() else False,
         )
 
-    def _build_dsa_launch(self, pk, b, cfg):
+    def _build_dsa_launch(self, pk, b, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 
         return dp.dsa_post(
@@ -1151,6 +1263,7 @@ class Wide:
             cfg.sdown,
             NF,
             **self._dsa_variant(pk, b),
+            gram_cached=gram_cached,
         )[0]
 
     def warmup(self, buckets=None):
@@ -1451,7 +1564,19 @@ class Wide:
             )
         return stream
 
-    def _dsa_step(self, pk, hidden, positions, fb, zero_allocator, b, bufs, rows, ping):
+    def _dsa_step(
+        self,
+        pk,
+        hidden,
+        positions,
+        fb,
+        zero_allocator,
+        b,
+        bufs,
+        rows,
+        ping,
+        gram_cached=None,
+    ):
         """One fusable DSA layer: attention up to ``forward_pre_o_proj``,
         ``dsa_post`` launch, then SGLang's routed experts onto ``lat_p[cur]``."""
         from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -1465,7 +1590,12 @@ class Wide:
         assert core.shape == (rows, KO), (core.shape, rows, KO)
         cur = 1 - ping
         _run_compiled(
-            self._build_dsa_launch(pk, b, bufs["cfg"]),
+            self._build_dsa_launch(
+                pk,
+                b,
+                bufs["cfg"],
+                **({} if gram_cached is None else {"gram_cached": gram_cached}),
+            ),
             *self._dsa_launch_args(
                 pk, b, bufs, core, prefix, cur, self.slots_dsa[pk.i]
             ),
@@ -1526,6 +1656,9 @@ class Wide:
         ping = 0
         entry_prefix = None  # SGLang's prefix the next run's first launch reads (kept alive until it is enqueued)
         bank_synced_nvb = 0
+        # OPT_GRAM_CACHE: the leading bank snapshots whose Gram entries a seam of this step has stored, in the
+        # KDA layer launches' scratch and in the DSA post launches' (a snapshot is written once a step)
+        gc_on, gc_kda, gc_dsa = _gram_cache(), 0, 0
 
         def sync_bank(res):
             nonlocal bank_synced_nvb
@@ -1553,7 +1686,9 @@ class Wide:
                     bufs,
                     rows,
                     ping,
+                    min(gc_dsa, nvb) if gc_on else None,
                 )
+                gc_dsa = max(gc_dsa, nvb)
                 # When i is in self.entry, the next KDA launch (i+1, t1=True) consumes
                 # pout[ping], sh[ping], and lat_p[ping] directly via entry_prefix=None
                 # (and performs DSpark capture of layer i if i is in captures).
@@ -1621,8 +1756,22 @@ class Wide:
                 tab = self._kda_table(pk, ks, b, bufs)
                 cur = 1 - ping
                 pre = entry_prefix if n == 0 else None
+                gram = None
+                if gc_on:
+                    assert not v["write_a"] or gc_kda <= v["nvb_a"], (li, gc_kda)
+                    nc_a = min(gc_kda, v["nvb_a"])
+                    gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
+                    gram = (nc_a, min(gc_kda, v["nvb_m"]))
+                    gc_kda = max(gc_kda, v["nvb_m"])
                 _run_compiled(
-                    self._build_launch(pk=pk, b=b, L=L, v=v, cfg=cfg),
+                    self._build_launch(
+                        pk=pk,
+                        b=b,
+                        L=L,
+                        v=v,
+                        cfg=cfg,
+                        **({} if gram is None else {"gram_cached": gram}),
+                    ),
                     *self._launch_args(pk, b, bufs, tab, ping, self.slots[li], pre),
                     torch.cuda.current_stream(),
                 )
