@@ -618,7 +618,7 @@ class Run:
             cmd = (
                 f"sgl-eval run {name} --base-url http://127.0.0.1:{PORT}/v1 "
                 f"--num-threads {threads} --out-dir {out} "
-                + " ".join(eval_args(self.m, name))
+                + shlex.join(eval_args(self.m, name))
             )
             if NUM_EXAMPLES:
                 cmd += f" --num-examples {NUM_EXAMPLES}"
@@ -682,14 +682,14 @@ class Run:
         model and server recipe: the latest weekly run's off-side result. The
         weekly run writes it, the PR test and the nightly read it. None on a trial
         run (MONO_CI_NUM_EXAMPLES): its few examples neither read nor write it.
-        The model's ``eval_args`` for the benchmark, if any, are part of the key:
-        a reference measured with other arguments is not read."""
+        For a benchmark the model has ``eval_args`` for, all of the benchmark's
+        sgl-eval arguments are part of the key: a reference measured with others
+        is not read."""
         if NUM_EXAMPLES:
             return None
         key = self.recipe()
-        extra = self.m.get("eval_args", {}).get(name)
-        if extra:
-            key = [key, extra]
+        if self.m.get("eval_args", {}).get(name):
+            key = [key, eval_args(self.m, name)]
         recipe = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
         return (
             Path(self.args.cache)
