@@ -224,7 +224,7 @@ A real report (from before `test (common)` ran `unit-tests` too):
 | ⏭️ not run | `kernel-tests`, `kernel-speed`, `server-accuracy`, `server-speed` | `server-tests` failed | – |
 ```
 
-The PR test's GPU jobs share the two runners with the nightly and with each
+The PR test's GPU jobs share the GPU runners with the nightly and with each
 other, so a run can wait hours for one. While it waits or runs, its pending
 status says where it stands: `Waiting for a GPU runner: ~N jobs ahead. Will run
 ...`, then `3/14 done; running <model>; 9 waiting, ~N jobs ahead`. The plan job
@@ -409,12 +409,19 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   names a node. A node added to the partition later is not excluded until it is
   added to that list; a node feature or reservation for the CI's two nodes would
   remove that step.
-- Runners: two, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
+- GPUs: a job asks for the GPUs its model needs (`job_gpus` in `models.py`: the
+  model's TP, more where a kernel test runs at a larger TP; 4 for `common`). An
+  8-GPU job takes a whole node, whichever of the two is free. A smaller one shares
+  v3-123 with others; v3-060 takes 8-GPU jobs only, so that an 8-GPU job always
+  gets a whole node in time. Each job's container sees only its own GPUs and has
+  its own network namespace (so fixed ports in the servers and tests cannot
+  collide); jobs on one node share the checkpoint mirror and the caches.
+- Runners: four, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
   that can submit jobs to the partition (a login node or a runner VM; today
   `crs-m2m-cpu-spur-arc-016`, account `z1_sglangci`). A runner takes one job at a
-  time and each job takes a whole node, whichever of the two is free, so the two
-  nodes run two models at once and never two jobs on one node. The runner's
-  `.env` holds no node setting.
+  time; a job the nodes have no room for waits in the cluster's queue, and that
+  wait counts toward the job's GitHub timeout. The runner's `.env` holds no node
+  setting.
 - Job-start hook: the repository is public, so a PR could add a workflow of its
   own that names the runners' label. `job_started_hook.sh`, which `runner.sh`
   copies next to the runners and sets as their `ACTIONS_RUNNER_HOOK_JOB_STARTED`,
@@ -426,7 +433,7 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   log ends with `(hook <hash>)`, the copy's git blob hash: when it differs from
   `git ls-tree origin/main scripts/ci/job_started_hook.sh`, the runners have an
   old copy.
-- `slurm_launch.sh` (on the runner) submits `slurm_job.sh` as a whole-node job,
+- `slurm_launch.sh` (on the runner) submits `slurm_job.sh` for the model's GPUs,
   streams its log and collects its results; `slurm_job.sh` (on the node) fetches
   the PR and base commits onto node-local disk, starts the SGLang ROCm container
   and runs `run_model.py` in it. The CI scripts come from the base branch; only

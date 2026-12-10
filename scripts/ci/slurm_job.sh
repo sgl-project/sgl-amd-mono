@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# Body of one slurm_launch.sh job: one model's checks on a whole MI355X node.
+# Body of one slurm_launch.sh job: one model's checks on an MI355X node.
+#
+# An 8-GPU job holds the node whole; a smaller one shares it with other jobs of
+# this CI. Each job runs in its own container, named after the job, that sees
+# only the GPUs the scheduler gave the job (their render devices) and has its own
+# network namespace, so the servers' and the tests' fixed ports cannot collide.
+# The jobs share the node's checkpoint mirror and the dataset and pip caches.
 #
 # Fetches the PR and base commits onto node-local scratch (the shared home is too
 # slow to hold checkouts), copies in the CI scripts the runner checked out from
@@ -9,7 +15,7 @@
 #
 # Environment (exported by slurm_launch.sh): CI_MODEL CI_CHECKS CI_MODE CI_HARNESS CI_REPO
 # CI_PR CI_PR_SHA CI_BASE_SHA CI_IMAGE CI_NODE_SCRATCH CI_MODEL_ROOT CI_RUN_DIR
-# CI_EXIT_FILE
+# CI_EXIT_FILE CI_GPUS
 
 exec 2>&1   # some schedulers' batch --output captures stdout only
 set -uo pipefail
@@ -33,7 +39,9 @@ MONOKERNEL_OFF_REF_SHARED="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/monokernel_o
 MONOKERNEL_OFF_REF_MOUNT=ro
 [[ "${CI_MODE:-pr}" == weekly ]] && MONOKERNEL_OFF_REF_MOUNT=rw
 
-echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL checks=${CI_CHECKS:-} image=$CI_IMAGE $(date -u +%FT%TZ)"
+CI_GPUS="${CI_GPUS:-8}"
+
+echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL gpus=$CI_GPUS checks=${CI_CHECKS:-} image=$CI_IMAGE $(date -u +%FT%TZ)"
 
 finish() {
     local rc=$?
@@ -68,6 +76,9 @@ cp -a "$CI_HARNESS" "$WS/harness/scripts/ci"
 MIRROR="$CI_NODE_SCRATCH/models"
 CHECKPOINT_SOURCES="${CHECKPOINT_SOURCES:-$HOME/.sgl_amd_mono_ci/checkpoint_sources}"
 mkdir -p "$MIRROR$CI_MODEL_ROOT"
+# Jobs on one node mirror one at a time: two copying one checkpoint would race.
+exec 9> "$MIRROR/.lock"
+flock 9
 mirror() {
     local path=$1 dst="$MIRROR$1" src stamp
     # (|| true: no sources file is fine, and a failed substitution would end the job under set -e)
@@ -98,6 +109,7 @@ fi
 for path in $paths; do
     mirror "$path"
 done
+flock -u 9
 # CI_STAGE_ONLY=1: fill the mirror and stop (staging a node ahead of the CI)
 [[ -n "${CI_STAGE_ONLY:-}" ]] && exit 0
 
@@ -106,11 +118,41 @@ checkout "$WS/base" "$CI_BASE_SHA"
 
 mkdir -p "$MONOKERNEL_OFF_REF_SHARED"
 
-# This CI's containers from an earlier job that did not clean up. The node is
-# held whole, so nothing else of ours runs here.
-docker ps -aq --filter "name=^sgl-amd-mono-ci-" | xargs -r docker rm -f
-echo "[mono-ci-job] GPU use before start:"
-rocm-smi --showuse --showmemuse 2>/dev/null | grep -E '^GPU\[' || true
+# This CI's containers whose job ended without removing them (killed before its
+# EXIT trap ran). Other jobs of ours may be running on the node: ask the scheduler
+# twice, as it sometimes answers empty for a live job.
+for name in $(docker ps -a --format '{{.Names}}' | grep -E '^sgl-amd-mono-ci-[0-9]+$' || true); do
+    id="${name#sgl-amd-mono-ci-}"
+    [[ "$id" == "$JOB_ID" ]] && continue
+    [[ -n "$(squeue -h -j "$id" -o %T 2>/dev/null)" ]] && continue
+    sleep 5
+    [[ -n "$(squeue -h -j "$id" -o %T 2>/dev/null)" ]] && continue
+    echo "[mono-ci-job] removing $name: job $id has ended"
+    docker rm -f "$name" >/dev/null 2>&1 || true
+done
+
+# The GPUs the scheduler gave this job: the job's own /dev/dri holds only their
+# render devices. The container is not in the job's cgroup, so it gets only these.
+shopt -s nullglob
+DEVICES=(/dev/dri/renderD*)
+shopt -u nullglob
+if (( ${#DEVICES[@]} != CI_GPUS )); then
+    echo "ERROR: asked for $CI_GPUS GPUs, the job sees ${DEVICES[*]} (SPUR_JOB_GPUS=${SPUR_JOB_GPUS:-})"
+    exit 1
+fi
+echo "[mono-ci-job] GPUs ${SPUR_JOB_GPUS:-} -> ${DEVICES[*]}"
+# Memory a removed container held can take a few seconds to drop.
+for attempt in 1 2 3 4 5 6; do
+    busy=""
+    for dev in "${DEVICES[@]}"; do
+        d="/sys/class/drm/${dev##*/}/device"
+        used=$(cat "$d/mem_info_vram_used") total=$(cat "$d/mem_info_vram_total")
+        (( used * 100 > total * 5 )) && busy+=" $dev:$((used >> 30))GiB"
+    done
+    [[ -z "$busy" ]] && break
+    (( attempt == 6 )) && { echo "ERROR: this job's GPUs hold memory:$busy"; docker ps -a; exit 1; }
+    sleep 10
+done
 
 # The cluster's anonymous pulls share one egress IP that Docker Hub rate-limits.
 if ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
@@ -122,8 +164,8 @@ if ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
 fi
 
 docker run -d --name "$NAME" \
-    --network host --ipc host \
-    --device /dev/kfd --device /dev/dri --group-add video \
+    --ipc host \
+    --device /dev/kfd ${DEVICES[@]/#/--device } --group-add video \
     --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
     --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 \
     -v "$WS:/ci" -v "$CACHE:/cache" -v "$MONOKERNEL_OFF_REF_SHARED:/cache/monokernel_off_ref:$MONOKERNEL_OFF_REF_MOUNT" \
