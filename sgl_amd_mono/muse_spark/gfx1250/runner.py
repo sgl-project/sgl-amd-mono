@@ -880,6 +880,8 @@ class MuseMonoRunner:
     ):
         """Layer ``i`` on ``rows`` rows (``q_len`` a request): (stream, next
         layer's attention input)."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
         L = self.views[i]
         kernels = self.use_kernels and rows % q_len == 0
         if not (kernels and self._k2_layer(L)):
@@ -925,16 +927,16 @@ class MuseMonoRunner:
                 # the step's attention plan, ahead of its first kernel launch (every step reaches this layer once,
                 # before any attention: no state to go stale)
                 lens = forward_batch.seq_lens
-                self.plan_kernel(rows, q_len)(
+                _run_compiled(self.plan_kernel(rows, q_len),
                     _ptr(lens), int(lens.dtype == torch.int64), q_len if forward_batch.forward_mode.is_target_verify() else 0,
-                    max(self.windows), 0, _ptr(self.scratch_attn), stream=cur,
+                    max(self.windows), 0, _ptr(self.scratch_attn), cur,
                 )  # fmt: skip
         if self._k1_done != i:  # else the previous merged launch ran this layer's K1
-            self.k1_kernel(rows)(
+            _run_compiled(self.k1_kernel(rows),
                 _ptr(attn_input), _ptr(L.w_qkvg), _ptr(cos_sin), _ptr(positions), _ptr(slots), _ptr(m),
                 k_cache, v_cache, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
                 _ptr(self.scratch_k1), _ptr(self.epoch), i, int(L.use_rope), int(is_swa),
-                int(slots.dtype == torch.int64), int(m.dtype == torch.int64), stream=cur,
+                int(slots.dtype == torch.int64), int(m.dtype == torch.int64), cur,
             )  # fmt: skip
         self._k1_done = -1
         last = i == len(self.modules) - 1
@@ -949,7 +951,7 @@ class MuseMonoRunner:
             kern = self.layer_kernel(
                 rows, q_len, next_k1, self._kind(i, rows, q_len), bf16_exp=bf16_exp
             )
-            kern(
+            _run_compiled(kern,
                 _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
                 _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta), _ptr(L.pre_w),
                 _ptr(L.w_router), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
@@ -960,31 +962,31 @@ class MuseMonoRunner:
                 v_cache1, _ptr(self.k), _ptr(self.v), _ptr(self.scratch_k1), int(L1.use_rope),
                 int(is_swa1), int(slots.dtype == torch.int64), int(m.dtype == torch.int64),
                 self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i,
-                int(last), stream=cur,
+                int(last), cur,
             )  # fmt: skip
             if next_k1:
                 self._k1_done = i + 1
             if CODE_PREFETCH:
                 self._pf_note(i, rows, kern)
             return stream, self.attn_in[:rows]
-        self.kattn_kernel(rows, q_len)(
+        _run_compiled(self.kattn_kernel(rows, q_len),
             _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
-            _ptr(self.epoch), i, stream=cur,
+            _ptr(self.epoch), i, cur,
         )  # fmt: skip
-        self.k2_kernel(rows)(
+        _run_compiled(self.k2_kernel(rows),
             _ptr(self.o), _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta),
             _ptr(L.pre_w), _ptr(L.w_router), 0, _ptr(L.bias), _ptr(self._pool_w(i, rows)),
             _ptr(L.xn_w), _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
-            self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i, stream=cur,
+            self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i, cur,
         )  # fmt: skip
         if L.kind != "mxfp4":
             return self._bf16_experts(i, rows, stream, pre_norm_dtype)
-        self.k3_kernel(rows)(
+        _run_compiled(self.k3_kernel(rows),
             _ptr(self.xin), _ptr(self.ids), _ptr(self.scores), int(self.modules[i].mlp.local_expert_start),
             *self._experts(i), _ptr(L.pen_w), _ptr(stream), _ptr(L.pfw),
             _ptr(L.alpha2), _ptr(L.beta2), _ptr(L.npw), _ptr(L.w_unpool_fp8 if self.fp8_dense else L.w_unpool), _ptr(self.attn_in),
             _ptr(self.scratch_k3), self.peers.local, _ptr(self.peers.addresses), self.rank,
-            _ptr(self.epoch), i, int(last), stream=cur,
+            _ptr(self.epoch), i, int(last), cur,
         )  # fmt: skip
         return stream, self.attn_in[:rows]
 
@@ -993,6 +995,7 @@ class MuseMonoRunner:
         K2, on K2's routed, normed input: under TP experts ``tpx_bf16`` (whole on every
         rank), else SGLang's bf16 experts and the expert-parallel all-reduce; then the
         unpooler fused into the FFN boundary, as the layer's own forward ends."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.kernels.ops.gemm.unpool_gemm_norm_residual import (
             unpool_gemm_norm_residual,
         )
@@ -1019,9 +1022,9 @@ class MuseMonoRunner:
                 launch, lay = tpx_fp8x.build_fused(
                     rows, TOP_K, MOE_HIDDEN, rs, cs, self.npes
                 )
-                launch(
+                _run_compiled(launch,
                     _ptr(self.xin), _ptr(self.ids), _ptr(w13), _ptr(s13), _ptr(w2), _ptr(s2), pb.local,
-                    _ptr(pb.addresses), self.rank, _ptr(self.epoch), i, stream=torch.cuda.current_stream(),
+                    _ptr(pb.addresses), self.rank, _ptr(self.epoch), i, 0, torch.cuda.current_stream(),
                 )  # fmt: skip
                 np_ = rows * TOP_K
                 ys = (
@@ -1145,6 +1148,8 @@ class MuseMonoRunner:
         attn_input,
     ):
         """Execute contiguous MXFP4 layers ``[start .. end)`` in ONE persistent kernel launch."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
         if self.pool is None:
             raise RuntimeError("Muse Spark monokernels: launch_loop before bind")
         if not (
@@ -1181,20 +1186,20 @@ class MuseMonoRunner:
                 )
             if start <= self._plan_layer < end:
                 lens = forward_batch.seq_lens
-                self.plan_kernel(rows, q_len)(
+                _run_compiled(self.plan_kernel(rows, q_len),
                     _ptr(lens), int(lens.dtype == torch.int64),
                     q_len if forward_batch.forward_mode.is_target_verify() else 0,
-                    max(self.windows), 0, _ptr(self.scratch_attn), stream=cur,
+                    max(self.windows), 0, _ptr(self.scratch_attn), cur,
                 )  # fmt: skip
         if self._k1_done != start:
             L0 = self.views[start]
             k_cache0, v_cache0, is_swa0 = self.caches[start]
             cos_sin0 = L0.cos_sin if L0.cos_sin is not None else self.any_cos_sin
-            self.k1_kernel(rows)(
+            _run_compiled(self.k1_kernel(rows),
                 _ptr(attn_input), _ptr(L0.w_qkvg), _ptr(cos_sin0), _ptr(positions), _ptr(slots), _ptr(m),
                 k_cache0, v_cache0, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
                 _ptr(self.scratch_k1), _ptr(self.epoch), start, int(L0.use_rope), int(is_swa0),
-                int(slots.dtype == torch.int64), int(m.dtype == torch.int64), stream=cur,
+                int(slots.dtype == torch.int64), int(m.dtype == torch.int64), cur,
             )  # fmt: skip
         self._k1_done = -1
         fwd = self.backend.forward_metadata
@@ -1225,7 +1230,7 @@ class MuseMonoRunner:
         )
         local_start = int(self.modules[start].mlp.local_expert_start)
         kern = self.layer_loop_kernel(rows, q_len)
-        kern(
+        _run_compiled(kern,
             _ptr(self.epoch), _ptr(desc_table), _ptr(self.q), _ptr(self.o), _ptr(self.g),
             _ptr(lens), _ptr(self.scratch_attn), _ptr(self.scratch_k1),
             _ptr(full_table), _ptr(swa_table),
@@ -1238,7 +1243,7 @@ class MuseMonoRunner:
             swa_table.shape[1], swa_table.numel() * 4,
             int(lens.dtype == torch.int64), extra, 0,
             int(slots.dtype == torch.int64), int(m.dtype == torch.int64),
-            stream=cur,
+            cur,
         )  # fmt: skip
         self._k1_done = end
         return stream, self.attn_in[:rows]

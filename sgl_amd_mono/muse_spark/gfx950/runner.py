@@ -795,6 +795,8 @@ class MuseMonoRunner:
         layer's attention input). When ``aux`` is given and ``aux_slot >= 0``,
         writes the layer's updated residual (bf16) into ``aux[:, slot*H:(slot+1)*H]``,
         fused into ``build_layer``'s boundary stage when merged."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
         L = self.views[i]
         kernels = self.use_kernels and rows % q_len == 0
         if not (kernels and self._k2_layer(L)):
@@ -834,11 +836,11 @@ class MuseMonoRunner:
         cur = torch.cuda.current_stream()
         cos_sin = L.cos_sin if L.cos_sin is not None else self.any_cos_sin
         if self._k1_done != i:  # else the previous merged launch ran this layer's K1
-            self.k1_kernel(rows)(
+            _run_compiled(self.k1_kernel(rows),
                 _ptr(attn_input), _ptr(L.w_qkvg), _ptr(cos_sin), _ptr(positions), _ptr(slots), _ptr(m),
                 k_cache, v_cache, _ptr(self.q), _ptr(self.k), _ptr(self.v), _ptr(self.g),
                 _ptr(self.scratch_k1), _ptr(self.epoch), i, int(L.use_rope), int(is_swa),
-                int(slots.dtype == torch.int64), int(m.dtype == torch.int64), stream=cur,
+                int(slots.dtype == torch.int64), int(m.dtype == torch.int64), cur,
             )  # fmt: skip
         self._k1_done = -1
         last = i == len(self.modules) - 1
@@ -859,7 +861,7 @@ class MuseMonoRunner:
             )
             aux_ptr = _ptr(aux) if (aux is not None and aux_slot >= 0) else 0
             aux_stride = int(aux.shape[1]) if (aux is not None and aux_slot >= 0) else 0
-            kern(
+            _run_compiled(kern,
                 _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
                 _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta), _ptr(L.pre_w),
                 *(_ptr(w) for w in self._router_w(i, rows)), _ptr(L.bias), _ptr(self._pool_w(i, rows)), _ptr(L.xn_w),
@@ -871,34 +873,34 @@ class MuseMonoRunner:
                 int(is_swa1), int(slots.dtype == torch.int64), int(m.dtype == torch.int64),
                 self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i,
                 int(last), aux_ptr, aux_stride, int(aux_slot if aux is not None else -1),
-                stream=cur,
+                cur,
             )  # fmt: skip
             if next_k1:
                 self._k1_done = i + 1
             if CODE_PREFETCH:
                 self._pf_note(i, rows, kern)
             return stream, self.attn_in[:rows]
-        self.kattn_kernel(rows, q_len, kind=self._kind(i, rows, q_len))(
+        _run_compiled(self.kattn_kernel(rows, q_len, kind=self._kind(i, rows, q_len)),
             _ptr(self.q), _ptr(self.o), *self._attn_args(i, rows, forward_batch, q_len),
-            _ptr(self.epoch), i, stream=cur,
+            _ptr(self.epoch), i, cur,
         )  # fmt: skip
-        self.k2_kernel(rows)(
+        _run_compiled(self.k2_kernel(rows),
             _ptr(self.o), _ptr(self.g), _ptr(stream), _ptr(L.w_o), _ptr(L.alpha), _ptr(L.beta),
             _ptr(L.pre_w), *(_ptr(w) for w in self._router_w(i, rows)), _ptr(L.bias), _ptr(self._pool_w(i, rows)),
             _ptr(L.xn_w), _ptr(self.ids), _ptr(self.scores), _ptr(self.xin), _ptr(self.scratch_k2),
-            self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i, stream=cur,
+            self.peers.local, _ptr(self.peers.addresses), self.rank, _ptr(self.epoch), i, cur,
         )  # fmt: skip
         if L.kind != "mxfp4":
             stream_out, attn_out = self._bf16_experts(i, rows, stream, pre_norm_dtype)
             if aux is not None and aux_slot >= 0:
                 aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(stream_out)
             return stream_out, attn_out
-        self.k3_kernel(rows)(
+        _run_compiled(self.k3_kernel(rows),
             _ptr(self.xin), _ptr(self.ids), _ptr(self.scores), int(self.modules[i].mlp.local_expert_start),
             *self._experts(i), _ptr(L.pen_w), _ptr(stream), _ptr(L.pfw),
             _ptr(L.alpha2), _ptr(L.beta2), _ptr(L.npw), _ptr(L.w_unpool_fp8 if self.fp8_dense else L.w_unpool), _ptr(self.attn_in),
             _ptr(self.scratch_k3), self.peers.local, _ptr(self.peers.addresses), self.rank,
-            _ptr(self.epoch), i, int(last), stream=cur,
+            _ptr(self.epoch), i, int(last), cur,
         )  # fmt: skip
         if aux is not None and aux_slot >= 0:
             aux[:, aux_slot * HIDDEN : (aux_slot + 1) * HIDDEN].copy_(stream)
@@ -909,6 +911,7 @@ class MuseMonoRunner:
         K2, on K2's routed, normed input: under TP experts ``tpx_bf16`` (whole on every
         rank), else SGLang's bf16 experts and the expert-parallel all-reduce; then the
         unpooler fused into the FFN boundary, as the layer's own forward ends."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.kernels.ops.gemm.unpool_gemm_norm_residual import (
             unpool_gemm_norm_residual,
         )
@@ -935,9 +938,9 @@ class MuseMonoRunner:
                 launch, lay = tpx_fp8x.build_fused(
                     rows, TOP_K, MOE_HIDDEN, rs, cs, self.npes
                 )
-                launch(
+                _run_compiled(launch,
                     _ptr(self.xin), _ptr(self.ids), _ptr(w13), _ptr(s13), _ptr(w2), _ptr(s2), pb.local,
-                    _ptr(pb.addresses), self.rank, _ptr(self.epoch), i, stream=torch.cuda.current_stream(),
+                    _ptr(pb.addresses), self.rank, _ptr(self.epoch), i, 0, torch.cuda.current_stream(),
                 )  # fmt: skip
                 np_ = rows * TOP_K
                 ys = (

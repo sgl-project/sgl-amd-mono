@@ -16,6 +16,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
@@ -755,14 +756,15 @@ def dn(mids, ids, w2, s2, y, depth: int = DEPTH):
     m, topk = ids.shape
     k_ = w2.shape[2]
     L = build("dn", m, topk, k_, cs, rs, np_, depth)
-    L(
+    _run_compiled(
+        L,
         mids.data_ptr(),
         ids.data_ptr(),
         w2.data_ptr(),
         s2.data_ptr(),
         y.data_ptr(),
         mids.numel() * 2,
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )
 
 
@@ -774,12 +776,13 @@ def ug(x, ids, w13, s13, mid, depth: int = DEPTH):
     m, topk = ids.shape
     k_ = x.shape[1]
     L = build("ug", m, topk, k_, rs, rs, np_, depth)
-    L(
+    _run_compiled(
+        L,
         x.data_ptr(),
         ids.data_ptr(),
         w13.data_ptr(),
         s13.data_ptr(),
         mid.data_ptr(),
         x.numel() * 2,
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )
