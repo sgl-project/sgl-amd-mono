@@ -19,6 +19,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr.typing import Int64, T
 
 from sgl_amd_mono.common import guard
@@ -155,11 +156,12 @@ class PhaseRuntime:
         self.epoch[:1].add_(1)
 
     def enter(self, kind: int) -> None:
-        self.launch[kind](
+        _run_compiled(
+            self.launch[kind],
             self.peer.addresses.data_ptr(),
             self.epoch.data_ptr(),
             self.peer.local,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def close(self) -> None:

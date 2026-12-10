@@ -49,6 +49,7 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
@@ -897,8 +898,8 @@ def gdn_pre(
         all(t.dtype == bf for t in (hidden, res_out, ln_w, w_ba, core)),
         "activations and dense weights must be bf16",
     )
-    f = build(key)
-    f(
+    _run_compiled(
+        build(key),
         *ABI.pack(
             {
                 "hidden": hidden.data_ptr(),
@@ -927,5 +928,5 @@ def gdn_pre(
                 "layer": layer,
             }
         ),
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )

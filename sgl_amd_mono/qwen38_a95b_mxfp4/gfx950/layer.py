@@ -61,6 +61,7 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
@@ -1648,8 +1649,8 @@ def layer_post(
     def ptr(t):
         return 0 if t is None else t.data_ptr()
 
-    f = build(key)
-    f(
+    _run_compiled(
+        build(key),
         *ABI.pack(
             {
                 "core": core.data_ptr(),
@@ -1675,5 +1676,5 @@ def layer_post(
                 "gate": ptr(gate),
             }
         ),
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )

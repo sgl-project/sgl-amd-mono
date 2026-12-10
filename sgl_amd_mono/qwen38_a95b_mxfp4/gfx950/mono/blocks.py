@@ -29,6 +29,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
@@ -645,4 +646,4 @@ def layer_block(
         "epoch": epoch.data_ptr(),
         "layer": layer,
     }
-    build_layer(key)(*LAYER_ABI.pack(vals), stream=torch.cuda.current_stream())
+    _run_compiled(build_layer(key), *LAYER_ABI.pack(vals), torch.cuda.current_stream())
