@@ -9,8 +9,8 @@ interface is the one of RFC sgl-project/sglang#43949.
 | | target verify (`spec.py`) | MTP draft (`draft.py`) |
 | --- | --- | --- |
 | model class | `Qwen4ExpForConditionalGeneration` | `Qwen4ExpForCausalLMMTP` |
-| SGLang step | NEXTN `TARGET_VERIFY`: topk 1, 3 draft steps, 4 draft tokens | `DRAFT_EXTEND_V2` and the draft `DECODE` steps |
-| rows | R <= 8 requests x L = 4 tokens (<= 32 rows) | extend: R x 4 rows; decode: R x 1 |
+| SGLang step | NEXTN `TARGET_VERIFY`: topk 1, 3 draft steps and 4 draft tokens, or 1 and 2 | `DRAFT_EXTEND_V2` and the draft `DECODE` steps |
+| rows | R <= 8 requests x L = 4 or 2 tokens (<= 32 rows) | extend: R x L rows; decode: R x 1 |
 | launches per step | 13 | 1 |
 | other steps | SGLang's forward | SGLang's forward |
 
@@ -202,7 +202,7 @@ One launch per draft step, same grid and mechanisms:
 2. The draft's QSA layer and its MoE (same stages as above).
 3. The draft's HC mixer; SGLang's logits processor samples the next draft token.
 
-Extend runs R x 4 rows, each decode step R x 1. Monokernel API 1 routes a draft model by the target's verify key,
+Extend runs R x L rows, each decode step R x 1. Monokernel API 1 routes a draft model by the target's verify key,
 which the draft never runs, so `draft.py` installs a wrapper in front of the draft model's forward at build. It
 decides by forward mode, batch size, row count and the hidden-state buffer (contiguous bf16 `[rows, 10240]`) only,
 so a captured CUDA graph replays the decision made at capture. It checks the draft's attention backend (`qsa`) once
@@ -268,7 +268,7 @@ of a step grows with it. Batches above 8 requests run SGLang's forward.
 
 - Model: Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8
 - conc <= 8
-- NEXTN with topk = 1, 3 draft steps, 4 draft tokens
+- NEXTN with topk = 1, 3 draft steps and 4 draft tokens, or 1 step and 2 draft tokens
 - TP = 1
 - bf16 KV cache; `triton` or `aiter` attention backend
 - contexts up to 294,848 tokens

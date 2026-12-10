@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen3.8-Flash-Next's MTP draft on gfx950: its spec and forward (RFC #43949).
 
-The NEXTN draft runs its own steps: a draft extend of R requests x 4 rows
+The NEXTN draft runs its own steps: a draft extend of R requests x the target's 4 or 2 rows
 (DRAFT_EXTEND_V2) and the chain's draft decode steps of R x 1 (DECODE on the
 draft's runner). Monokernel API version 1 routes a draft model by the target's
 key, ("target_verify", R, draft tokens), which the draft never runs, so the spec
@@ -119,7 +119,7 @@ DRAFT_ATTENTION_BACKENDS = frozenset({"qsa"})
 
 def _tokens_per_request(model) -> int:
     """A draft extend's rows a request: the target's verify rows."""
-    return target.TOKENS
+    return target.tokens()
 
 
 def _shape_mismatch(hf_config) -> list[str]:
@@ -349,7 +349,7 @@ def _build(model, hf_config, ctx):
         embed_w=model.model.embed_tokens.weight,
         cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
         layer_id=layer.attn.layer_id,
-        ntok_extend=target.TOKENS,
+        ntok_extend=target.tokens(),
         max_reqs=target.MAX_R,
         eos_token_id=int(target._text(hf_config).eos_token_id),
         device=model.model.embed_tokens.weight.device,
@@ -376,7 +376,7 @@ SPEC = MonoSpec(
     name="qwen38_flash_next_mtp_draft_hip",
     devices={
         "gfx950": DeviceLimits(
-            widths=tuple(range(1, target.MAX_R * target.TOKENS + 1)),
+            widths=tuple(range(1, target.MAX_R * max(target.TOKEN_CHOICES) + 1)),
             tp_sizes=(target.TP,),
             resident_blocks=BLOCKS,
         )
