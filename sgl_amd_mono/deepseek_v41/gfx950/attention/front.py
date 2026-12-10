@@ -12,6 +12,7 @@ from flydsl.expr.typing import T
 from sgl_amd_mono.common.epoch import gstore
 from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
+    CM_NT,
     bf16_round,
     butterfly,
     fp8_pack4,
@@ -66,6 +67,7 @@ from .gemv import (
     rows_store,
 )
 from .plan import (
+    COPIES,
     DATA,
     EPS,
     HALF,
@@ -83,7 +85,10 @@ from .plan import (
     WQKV_KPARTS,
     WQKV_TASKS,
     Dims,
+    flag_copy,
+    flag_stride,
     front_scratch,
+    on_copy,
     wqkv_order,
     wqkv_split,
 )
@@ -103,15 +108,22 @@ class FrontBuild(msgspec.Struct, frozen=True):
     # a row's window index slots: the window, plus the block's keys for the DSpark draft
     swa_width: int = WINDOW
     shuffled: bool = False  # wqkv and wq_b in aiter's (16, 16) preshuffle
+    tuned: bool = False  # a tuned build's paths (``layer.MonoBuild.tuned``)
 
 
 @flyc.jit
-def publish(c, region, i):
-    """This CTA's stores visible device-wide, then the flag pair (region, i)."""
+def publish(c, region, i, stride=0):
+    """This CTA's stores visible device-wide, then the flag pair (region, i); a tuned
+    build with ``stride``: each of its copies, ``stride`` pairs apart (``plan.COPIES``;
+    thread j stores copy j)."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] == 0:
-        c["mb"].put(region, i, fx.Int32(1))
+    if const_expr(c.get("tuned", False) and stride):
+        if c["tid"] < COPIES:
+            c["mb"].put(region, c["tid"] * stride + i, fx.Int32(1))
+    else:
+        if c["tid"] == 0:
+            c["mb"].put(region, i, fx.Int32(1))
 
 
 @flyc.jit
@@ -213,10 +225,19 @@ def stage_qkv(c, t):
     jj = fx.max(jr, 0)
     cs = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + jj), fx.Float32(1.0))
     sn = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + HALF + jj), fx.Float32(0.0))
-    specs = [(c["qkvp"], t * QKV_ROWS + qc[j], 1) for j in range(8)]
-    specs += [(c["qkvp"], t * QKV_ROWS + Q_RANK + tt * 2 + j, 1) for j in range(2)]
-    got = c["mb"].poll(specs)
-    vals = [bf16_round(got[j][0].bitcast(fx.Float32)) for j in range(10)]
+    if const_expr(c.get("tuned", False)):
+        # the partials as 16 B (two-pair) loads, one poll batch (threads past the q
+        # columns read the last ones: their values are masked below)
+        q0 = fx.min(tt * 8, Q_RANK - 8)
+        specs = [(c["qkvp"], t * QKV_ROWS + q0 + 2 * m, 2) for m in range(4)]
+        specs += [(c["qkvp"], t * QKV_ROWS + Q_RANK + tt * 2, 2)]
+        got = [w for pair in c["mb"].poll(specs) for w in pair]
+        vals = [bf16_round(got[j].bitcast(fx.Float32)) for j in range(10)]
+    else:
+        specs = [(c["qkvp"], t * QKV_ROWS + qc[j], 1) for j in range(8)]
+        specs += [(c["qkvp"], t * QKV_ROWS + Q_RANK + tt * 2 + j, 1) for j in range(2)]
+        got = c["mb"].poll(specs)
+        vals = [bf16_round(got[j][0].bitcast(fx.Float32)) for j in range(10)]
     xq = [((tt * 8 + j) < Q_RANK).select(vals[j], fx.Float32(0.0)) for j in range(8)]
     xk = vals[8:10]
     ssq = xq[0] * xq[0]
@@ -277,7 +298,7 @@ def stage_qkv(c, t):
     if const_expr(not tok_par):
         # QRDY once QX8 landed: the qr and KV record stores after it are read only past
         # this launch, and the publish's vmcnt(0) would wait on them too
-        publish(c, c["qrdy"], t)
+        publish(c, c["qrdy"], t, c["qrdy_stride"])
     if const_expr(c.get("index", False)):  # noqa: SIM102
         # the bf16 qr, SGLang's indexer's input (an index source's K1)
         if mine & (tt * 8 < Q_RANK):
@@ -510,12 +531,20 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "d": d,
         "swa_width": key.swa_width,
         "shuffled": key.shuffled,
+        "tuned": key.tuned,
+        # a tuned build past one token tile of the step loads the GEMV weights cached (read
+        # again a tile); keyed on the step, not the rank: under token parallel (even widths
+        # from 12) a rank's wqkv may hold one tile and reads its weights once, cached too
+        "w_cm": 0 if key.tuned and len(token_tiles(s)) > 1 else CM_NT,
+        # a tuned build's flag copies, this many pairs apart (``plan.flag_stride``)
+        "xrdy_stride": flag_stride(WQKV_KPARTS * s),
+        "qrdy_stride": flag_stride(s),
         "ldbf": lambda ptr, i: fx.Float32(
             fx.BFloat16(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.bf16))
         ),
         "args": args,
     }
-    for region, (off, _) in (layout or front_scratch(s, d)).items():
+    for region, (off, _) in (layout or front_scratch(s, d, key.tuned)).items():
         c[region] = scratch + fx.Int64(off)
     return c
 
@@ -644,10 +673,12 @@ def run_front(
                 lds_row(X_GROUPS),
             )
 
+    # a tuned build's XRDY copy (``plan.flag_copy``)
+    xcopy = flag_copy(c, bid, c["xrdy_stride"])
     if const_expr(len(wtiles) == 1):
         # wqkv_a: one row tile a CTA, all of K in LDS
         t0, n = wtiles[0]
-        await_flags(c, c["xrdy"], WQKV_KPARTS * own, lambda u: u)
+        await_flags(c, c["xrdy"], WQKV_KPARTS * own, lambda u: on_copy(xcopy, u))
         regs = x_loads(t0, n)
         x_store(regs, n)
         accs = stage_wqkv(c, kops, slots, n, halves)
@@ -662,7 +693,10 @@ def run_front(
             t0, n = wtiles[ti]
             if has_wqkv & (fx.Int32(ti) % ctas == group):
                 await_flags(
-                    c, c["xrdy"], WQKV_KPARTS * n, lambda u: WQKV_KPARTS * t0 + u
+                    c,
+                    c["xrdy"],
+                    WQKV_KPARTS * n,
+                    lambda u: on_copy(xcopy, WQKV_KPARTS * t0 + u),
                 )
                 x_store(x_loads(t0, n), n)
                 # nothing assigned in a traced branch: FlyDSL yields no None
@@ -738,7 +772,8 @@ def run_front(
             stage_wqb(c, wqb_task, bops, t0, n, ropes[ti])
             index_tile(ti, t0, n)
     else:
-        await_flags(c, c["qrdy"], s, lambda u: u)
+        qcopy = flag_copy(c, bid, c["qrdy_stride"])
+        await_flags(c, c["qrdy"], s, lambda u: on_copy(qcopy, u))
         stamp(c, 38)
         qx = (c["qx8"], c["qx8s"], QX_WORDS, 0, QX_WORDS, Q_RANK // 32, 0, Q_RANK // 32)
         regs = rows_loads(c, *qx, *tiles[0])
