@@ -85,9 +85,10 @@ from sgl_amd_mono.kimi_k3 import (
 logger = logging.getLogger(__name__)
 
 TP_SIZE = 8
-# K2's OPT_* bits (gfx950/layer.py: sentinel all-reduces, preloads, tagged x rows,
-# router partials, batched polls), each bit for bit the launch without it; unset
-# is layer.K2_OPT, all of them.
+# K2's OPT_* bits (gfx950/layer.py), each bit for bit the launch without it. The
+# value replaces layer.K2_OPT, the default: 891 is the launch before OPT_FAST,
+# 2622331 the one before OPT_EXPERTS, 3867643 before OPT_O_DEAD and
+# OPT_SLICE_SPLIT, 20653051 before OPT_DOWN_STREAM.
 K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 # The MLA (DSA) layers' projection front as one launch (gfx950/attention/mla_pre.py):
 # AttnRes, fused_qkv_a, the q / kv norms, q_b, g_proj and the indexer's wk,
@@ -95,6 +96,11 @@ K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
+# opt-in (SGLANG_AMD_MONO_K3_TILED=1): the narrow launches read their bf16 weights from copies laid
+# out in MFMA operand tiles, so a wave load is one 1 KB piece (same bits): K1's in_proj (~90 MB a
+# KDA layer) and the MLA front's stage 1-2 weights (~74 MB a DSA layer), about 8 GB per GPU. For
+# concurrency 1: at higher concurrency the KV and Mamba pools need that memory.
+TILED = os.environ.get("SGLANG_AMD_MONO_K3_TILED", "0") == "1"
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
 DCP_SIZES = (1, 8)
@@ -790,6 +796,17 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         # K1's conv rows come from its batch, so that is built first.
         batches[rows] = k1_mod.build_batch(layers[rows], device)
         _warmup(runner, layers[rows], rows)
+    if TILED:
+        logger.info(
+            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: K1 and the MLA front read tiled "
+            "weight copies, %.2f GiB more device memory on rank %d",
+            (
+                k1_mod.tiled_copy_bytes(backbone.layers)
+                + _mla_tiled_copy_bytes(backbone.layers)
+            )
+            / 2**30,
+            p.tp_rank,
+        )
     return _Built(model, runner, layers, batches)
 
 
@@ -1426,6 +1443,19 @@ def _mla_build(layer, rows: int):
     )
     if qn:
         w["w_kc"] = wkc.transpose(1, 2).contiguous().view(mp.NHQ * mp.KV, mp.QN)
+    # wfmt.tile_bf16 lays out bf16 only: a layer with an FP8 projection reads
+    # every stage 1 / 2 weight untiled
+    tiled_ok = TILED and qkv_fmt == wfmt.BF16 and qb_fmt == wfmt.BF16
+    if tiled_ok:
+        names = ("w_qkv", "w_g", "w_qb") + (
+            ("w_k", "w_p", "w_iq") if has_indexer else ()
+        )
+        # one tiled copy a layer, whatever the widths built
+        tiled = getattr(attn, "_sgl_amd_mono_mla_tiled", None)
+        if tiled is None:
+            tiled = {n: wfmt.tile_bf16(w[n]) for n in names}
+            attn._sgl_amd_mono_mla_tiled = tiled
+        w.update(tiled)
     key = mp.MlaPreBuild(
         tokens=rows,
         qn=qn,
@@ -1438,8 +1468,23 @@ def _mla_build(layer, rows: int):
         q_eps=attn.q_a_layernorm.variance_epsilon,
         kv_eps=attn.kv_a_layernorm.variance_epsilon,
         write_idx=(layer.prev_valid_blocks if layer.is_block_write_layer else -1),
+        tiled=tiled_ok,
     )
     return (key, w)
+
+
+def _mla_tiled_copy_bytes(layers) -> int:
+    """Device memory the MLA front's tiled weight copies of ``layers`` hold on this rank."""
+    copies = (
+        getattr(getattr(layer, "self_attn", None), "_sgl_amd_mono_mla_tiled", None)
+        for layer in layers
+    )
+    return sum(
+        w.numel() * w.element_size()
+        for c in copies
+        if c is not None
+        for w in c.values()
+    )
 
 
 def _mla_outputs(rows: int, device) -> dict:

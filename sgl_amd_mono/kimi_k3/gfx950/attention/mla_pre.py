@@ -5,17 +5,44 @@ a spec-verify step (S rows). One launch a layer, ``BLOCKS`` x ``THREADS``:
 
     attn CTAs 0 .. 55   the attention-side seam (K1's): slice -> gate -> mix,
                         input_layernorm -> the bf16 x rows (XRDY a slice)
-    stage 1, CTAs 56 .. the projections of x, a 16-row group a task (weights
-                        issued at launch, the second group's under the first's
-                        MFMAs): fused_qkv_a (132 groups), the output gate's g_proj
-                        (96), the indexer's wk (8) and weights_proj (2). The
-                        latent rows go to LAT (and the raw kv/rope latent out);
-                        a q / kv group also publishes its rows' sum of squares.
-    stage 2, every CTA  from the normed q latent: q_b (144 groups) and the
-                        indexer's wq_b (256). A task sums the 96 q groups' squares
+    stage 1, CTAs 56 .. the projections of x, a 16-row group a CTA (weights
+                        issued at launch; the 38 groups past the 200 CTAs on
+                        seam CTAs, after their seam): fused_qkv_a (132 groups),
+                        the output gate's g_proj (96), the indexer's wk (8) and
+                        weights_proj (2). The latent rows go to LAT (and the raw
+                        kv/rope latent out); a q / kv group also publishes its
+                        rows' sum of squares.
+    stage 2             from the normed q latent: q_b (144 groups) and the
+                        indexer's wq_b (256). A CTA sums the 96 q groups' squares
                         in group order (rstd as aiter's fused_qk_rmsnorm: sum / n
-                        + eps, then (x rstd) w), normalizes into LDS, GEMVs.
+                        + eps, then (x rstd) w), normalizes into LDS, GEMVs its
+                        groups: two on a q CTA, one or two on the other stage-1
+                        CTAs, three on the 18 seam CTAs without a stage-1 group.
+    stage 3 (qn)        q_nope @ w_kc, a (head, 128 kv_lora columns) a task, on
+                        the first 48 seam CTAs once the head's q_b rows are out.
     CTA 255             also the kv norm -> k_nope, and the normed q latent out.
+
+Without an indexer (``has_indexer=False``: Kimi-K3's MLA layers) the stage-1
+CTAs keep their groups less the indexer's (seam CTAs 28 .. 37 have no stage-1
+group, and the other stage-1 CTAs one q_b group); the seam CTAs take no stage 2,
+and the 40 q_b groups they held go one each to q CTAs 0 .. 39, idle otherwise
+(timed: no slower than the seam CTAs' three a CTA). fused_qkv_a, g_proj and q_b may be Quark FP8 (``qkv_fmt``, ``qb_fmt``:
+an fp32 scale a row, applied to the fp32 dot), only without an indexer; an FP8
+weight is never tiled.
+
+Where a group's weights are issued is the schedule (timeline: time_front.py). A
+CTA's weights arrive at about 20 KB / us whatever the other CTAs read, a wave's
+loads return in order, and a CTA's stores land behind the loads it issued
+earlier. So a CTA issues before a poll only what that poll may wait for:
+
+    a q CTA             its stage-1 group alone at launch: every CTA's stage 2
+                        waits for the last q group's squares. Its two stage-2
+                        groups' weights go out behind the squares.
+    another stage-1 CTA its stage-1 group and a stage-2 group at launch (nothing
+                        waits for its stage 1); a second stage-2 group's, on 50
+                        of them, after its stage 1.
+    a seam CTA          nothing during the seam; then a stage-1 group and no
+                        stage 2, or three stage-2 groups (and its absorb tile).
 
 Outputs (SGLang reads them through ``_mono_pre``): q [S, 2304] (q_b), latent
 [S, 576] (raw), k_nope [S, 512] (normed), q_lora [S, 1536] (normed), gate
@@ -36,6 +63,7 @@ from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_NT,
     bf16_round,
     bf_hi,
     bf_lo,
@@ -56,6 +84,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import gemv, wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, LDS_PAD, NA, ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     f32_of,
+    slice_loads,
     stage_gate,
     stage_mix,
     stage_slice,
@@ -102,25 +131,28 @@ S2 = (QB + IQ) // ROWS  # 400 stage-2 groups
 S2_IQ0 = QB // ROWS  # 144
 NCTA1 = BLOCKS - NA  # 200 stage-1 CTAs
 S1_EXTRA = S1 - NCTA1  # 38 stage-1 groups past the stage-1 CTAs
+S1_EXTRA_NOIDX = S1_WK0 - NCTA1  # 28 of them without the indexer's
 # stage 3 (qn): q_nope @ w_kc, a (head, 128 kv_lora columns) a task
 NHQ, QHD, QN = 12, 192, 128  # q heads a rank, a head's q_b rows, its nope part
 S3_TASKS = NHQ * (KV // 128)  # 48
-S2_EXTRA = S2 - BLOCKS  # 144 stage-2 groups past one a CTA
 KV_CTA = BLOCKS - 1  # the kv norm and the q_lora output
-TL_POINTS = (
-    8  # start, slice / x seen, gate / x in LDS, mix / dot, stage 1, stage 2, kv, end
-)
+# stage 2's groups by CTA, the q_b groups (the absorb waits for them) on the
+# CTAs that end stage 2 first: group g - G_Q on stage-1 CTA g past the q CTAs
+# (104); H_SEAM each, from H_SEAM0, on the seam CTAs without a stage-1 group
+# (54); H_Q0 + g and H_Q0 + G_Q + g on q CTA g (192); a second one, from H_N1, on
+# H_N of the other stage-1 CTAs from group H_N_G0, short of the kv CTA (50)
+H_SEAM = 3
+H_SEAM0 = NCTA1 - G_Q
+H_Q0 = H_SEAM0 + H_SEAM * (NA - S1_EXTRA)
+H_N1 = H_Q0 + 2 * G_Q
+H_N = S2 - H_N1
+H_N_G0 = NCTA1 - 1 - H_N
+TL_POINTS = 8  # start, slice / x seen, gate / x in LDS, mix / dot, stage 1, stage 2, q latent, end
 
-S1_EXTRA_NOIDX = S1_WK0 - NCTA1  # 28 stage-1 groups past NCTA1 without indexer
-S3_CTA0 = NA + S2_EXTRA  # CTAs with one stage-2 group
-S3_CTA0_NOIDX = S2_IQ0  # stage-3 CTAs past the 144 q_b CTAs without indexer
-assert (
-    S1_EXTRA <= NA
-    and S1_EXTRA_NOIDX <= NA
-    and NA + S2_EXTRA <= KV_CTA
-    and S3_CTA0 + S3_TASKS <= KV_CTA
-    and S3_CTA0_NOIDX + S3_TASKS <= KV_CTA
-)
+# the absorb's tasks on the first seam CTAs: free once the q_b groups are out
+assert S1_EXTRA <= NA and 0 < H_N and G_Q <= H_N_G0 and S3_TASKS <= NA
+assert S1_EXTRA_NOIDX <= S1_EXTRA and H_N1 >= S2_IQ0  # no q_b group past H_N1
+assert S2_IQ0 <= H_Q0  # no q_b group on a q CTA (the last to end stage 2)
 
 
 @dataclass(frozen=True)
@@ -134,10 +166,12 @@ class MlaPreBuild:
     write_idx: int = -1  # a block-write layer's block: the updated prefix stored there
     qn: bool = False  # stage 3: q_nope @ w_kc -> qn (the MLA absorb)
     timeline: bool = False
-    # new fields after timeline, so a positional timeline keeps its meaning
+    # stage 1 / 2's weights (w_qkv, w_g, w_k, w_p, w_qb, w_iq) in MFMA operand
+    # tiles (wfmt.tile_bf16): a wave load reads one 1 KB piece; the same bits
+    tiled: bool = False
     has_indexer: bool = True  # Kimi-K3.1 DSA indexer projections (False on Kimi-K3)
     qkv_fmt: int = wfmt.BF16  # w_qkv and w_g format (wfmt.BF16/FP8/FP8_SHUFFLED)
-    qb_fmt: int = wfmt.BF16  # weight format of w_qb
+    qb_fmt: int = wfmt.BF16  # w_qb format
 
 
 def scratch_layout(key: MlaPreBuild) -> dict:
@@ -186,17 +220,45 @@ def load_x(c):
     stamp(c["on"], c["tls"], tid, 2)  # x in LDS
 
 
-# Weight loads for one 16-row GEMV group in either bf16 or Quark FP8 layout.
-def _loads_fmt(fmt, lane, wave, w, rg, k, nbytes):
+def tiled_loads(c, w, rg, k, nbytes=None):
+    """``gemv.loads`` of rows 16 ``rg`` .. from a ``wfmt.tile_bf16`` weight
+    ([rows, ``k``]): the same operands, each load one 1 KB tile."""
+    per, n = gemv.chunks(k)
+    r_w = rsrc(w, nbytes)
+    out = []
+    for i in range(per):
+        tile = (rg * n + fx.min(c["wave"] + WAVES * i, n - 1)) * 4
+        out.append(
+            [
+                fx.Vector(
+                    bo.buffer_load(
+                        r_w,
+                        (tile + q) * 256 + c["lane"] * 4,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_NT,
+                    )
+                )
+                for q in range(4)
+            ]
+        )
+    return out
+
+
+def _loads_fmt(c, fmt, w, rg, k, nbytes=None):
+    """Rows 16 ``rg`` .. of ``w`` ([rows, ``k``]) for this wave: bf16 (tiled or
+    row-major) or Quark FP8 (``wfmt.fp8_loads``)."""
     if const_expr(fmt == wfmt.BF16):
-        return gemv.loads(lane, wave, w, rg * ROWS, k, nbytes=nbytes)
+        if const_expr(c["tiled"]):
+            return tiled_loads(c, w, rg, k, nbytes=nbytes)
+        return gemv.loads(c["lane"], c["wave"], w, rg * ROWS, k, nbytes=nbytes)
     per, n = gemv.chunks(k)
     return wfmt.fp8_loads(
         w=w,
         fmt=fmt,
-        lane=lane,
+        lane=c["lane"],
         rg=rg,
-        chunks=(fx.min(wave + WAVES * i, n - 1) for i in range(per)),
+        chunks=(fx.min(c["wave"] + WAVES * i, n - 1) for i in range(per)),
         k=k,
         rg_max=None,
         nbytes=nbytes,
@@ -204,15 +266,8 @@ def _loads_fmt(fmt, lane, wave, w, rg, k, nbytes):
 
 
 def s1_loads(c, g):
-    """Stage-1 group ``g``'s weights for this wave (past the last group, S1, or S1_WK0
-    without an indexer: zero-range loads)."""
+    """Stage-1 group ``g``'s weights for this wave."""
     a = c["args"]
-    s1_lim = S1 if const_expr(c["has_indexer"]) else S1_WK0
-    # past s1_lim (a CTA with one group): zero-range loads, no memory traffic -- the
-    # barrier after the first group's dot waits on them (timeline: 9 us when
-    # 162 CTAs re-read the last group)
-    nbytes = (g < s1_lim).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
-    g = fx.min(g, s1_lim - 1)
     if const_expr(c["has_indexer"]):
         w = (g < S1_GATE0).select(
             a["w_qkv"],
@@ -227,15 +282,7 @@ def s1_loads(c, g):
     else:
         w = (g < S1_GATE0).select(a["w_qkv"], a["w_g"])
         r0 = (g < S1_GATE0).select(g, g - S1_GATE0)
-    return _loads_fmt(
-        fmt=c["qkv_fmt"],
-        lane=c["lane"],
-        wave=c["wave"],
-        w=w,
-        rg=r0,
-        k=HIDDEN,
-        nbytes=nbytes,
-    )
+    return _loads_fmt(c, c["qkv_fmt"], w, r0, HIDDEN)
 
 
 @flyc.jit
@@ -287,28 +334,24 @@ def stage1(c, g, ops):
     gpu.barrier()
 
 
+def s2_lim(c):
+    """The stage-2 groups a build runs: q_b and wq_b, or q_b alone without an indexer."""
+    return S2 if c["has_indexer"] else S2_IQ0
+
+
 def s2_loads(c, h):
-    """Stage-2 group ``h``'s weights (q_b, then wq_b; past the last group, S2, or S2_IQ0
-    without an indexer: zero-range loads)."""
+    """Stage-2 group ``h``'s weights (q_b, then wq_b; past ``s2_lim``: the last
+    group's, zero-range: no traffic)."""
     a = c["args"]
-    s2_lim = S2 if const_expr(c["has_indexer"]) else S2_IQ0
-    nbytes = (h < s2_lim).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
-    h = fx.min(h, s2_lim - 1)
+    lim = s2_lim(c)
+    nbytes = (h < lim).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+    h = fx.min(h, lim - 1)
     if const_expr(c["has_indexer"]):
         w = (h < S2_IQ0).select(a["w_qb"], a["w_iq"])
         r0 = (h < S2_IQ0).select(h, h - S2_IQ0)
     else:
-        w = a["w_qb"]
-        r0 = h
-    return _loads_fmt(
-        fmt=c["qb_fmt"],
-        lane=c["lane"],
-        wave=c["wave"],
-        w=w,
-        rg=r0,
-        k=QL,
-        nbytes=nbytes,
-    )
+        w, r0 = a["w_qb"], h
+    return _loads_fmt(c, c["qb_fmt"], w, r0, QL, nbytes=nbytes)
 
 
 @flyc.jit
@@ -386,11 +429,10 @@ def stage2(c, h, ops):
     """Rows 16 h .. of q_b | wq_b against the normed q latent in LDS -> bf16 out."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
-    s2_lim = S2 if const_expr(c["has_indexer"]) else S2_IQ0
     acc = gemv.mfmas(lane, wave, c["xl"], QL + LDS_PAD, QL, s, ops, fmt=c["qb_fmt"])
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
-    mine = (tid < ROWS * s) & (h < s2_lim)
+    mine = (tid < ROWS * s) & (h < s2_lim(c))
     r = tid % ROWS
     t = fx.min(tid // ROWS, s - 1)
     raw = row_sum(red, r, t)
@@ -412,16 +454,47 @@ def stage2(c, h, ops):
 
 
 @flyc.jit
-def stage3(c, task):
+def stage2s(c, hs, ops):
+    """A CTA's stage 2: the normed q latent into LDS, then its groups ``hs``
+    (ascending; one past ``s2_lim``: none) against the weights ``ops`` issued
+    for them."""
+    lim = s2_lim(c)
+    if const_expr(c["has_indexer"]):
+        load_qlora(c)
+        stamp(c["on"], c["tls"], c["tid"], 6)  # the normed q latent in LDS
+    else:
+        # a CTA whose groups are all past q_b skips the q latent's poll too
+        if hs[0] < lim:
+            load_qlora(c)
+            stamp(c["on"], c["tls"], c["tid"], 6)
+    for i in range_constexpr(len(hs)):
+        if hs[i] < lim:
+            stage2(c, hs[i], ops[i])
+
+
+def s3_loads(c, task):
+    """Stage-3 task ``task``'s w_kc tile for this wave (past S3_TASKS: none, no
+    memory traffic): every wave the whole K = 128, its own 16 rows (columns of
+    the out)."""
+    nbytes = (task < S3_TASKS).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+    task = fx.min(task, S3_TASKS - 1)
+    row0 = (task // 4) * KV + (task % 4) * 128 + c["wave"] * ROWS
+    return gemv.loads(
+        c["lane"], fx.Int32(0), c["args"]["w_kc"], row0, QN, nbytes=nbytes
+    )
+
+
+@flyc.jit
+def stage3(c, task, ops):
     """q_nope @ w_kc (the MLA absorb) for head task // 4, kv_lora columns
     128 (task % 4) ..: the head's 8 nope q_b groups (stage 2's flags) into LDS,
-    a 16-column tile a wave over K = 128 (fp32), bf16 -> qn [S, 12, 512]."""
+    a 16-column tile a wave over K = 128 (``s3_loads``; fp32), bf16 -> qn [S,
+    12, 512]."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
     h = task // 4
     blk = task % 4
-    w0 = fx.Int32(0)  # every wave the whole K: its own 16 rows (columns of the out)
-    ops = gemv.loads(lane, w0, a["w_kc"], h * KV + blk * 128 + wave * ROWS, QN)
+    w0 = fx.Int32(0)
     c["poll"]([(c["qrdy"], h * (QHD // ROWS) + tid % (QN // ROWS), 1)])
     gpu.barrier()
     gemv.rows_to_lds(
@@ -505,10 +578,12 @@ def build(key: MlaPreBuild):
         return _BUILDS[key]
     s = key.tokens
     ns = key.nblocks + 1
-    if key.has_indexer:
-        assert key.qkv_fmt == wfmt.BF16 and key.qb_fmt == wfmt.BF16
     lay = scratch_layout(key)
     assert s * (HIDDEN + LDS_PAD) * 2 <= 136 * 1024 and s <= 8
+    if key.has_indexer:
+        assert key.qkv_fmt == wfmt.BF16 and key.qb_fmt == wfmt.BF16
+    # wfmt.tile_bf16 lays out bf16 only
+    assert not key.tiled or (key.qkv_fmt == wfmt.BF16 and key.qb_fmt == wfmt.BF16)
 
     @fx.struct
     class AttnLds:
@@ -532,6 +607,7 @@ def build(key: MlaPreBuild):
     name = (
         f"k3_mono_mla_pre_s{s}_nb{key.nblocks}_w{int(key.write_idx >= 0)}_t{int(key.timeline)}"
         + ("_qn" if key.qn else "")
+        + ("_ti" if key.tiled else "")
         + ("" if key.has_indexer else "_noidx")
         + (f"_qkv{key.qkv_fmt}" if key.qkv_fmt != wfmt.BF16 else "")
         + (f"_qb{key.qb_fmt}" if key.qb_fmt != wfmt.BF16 else "")
@@ -558,7 +634,7 @@ def build(key: MlaPreBuild):
             "S": s, "NS": ns, "NB": key.nblocks, "tid": tid, "bid": bid,
             "lane": tid % 64, "wave": tid // 64, "delta": False, "debug": False,
             "eps": key.eps, "out_eps": key.out_eps, "q_eps": key.q_eps,
-            "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False,
+            "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False, "tiled": key.tiled,
             "qlora_out": False, "qn": key.qn, "has_indexer": key.has_indexer,
             "qkv_fmt": key.qkv_fmt, "qb_fmt": key.qb_fmt,
             "put": mb.put, "poll": mb.poll, "red": lds.red.ptr,
@@ -580,55 +656,74 @@ def build(key: MlaPreBuild):
         on, tls = key.timeline, lds.tls.ptr
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
+        # without an indexer the seam CTAs S1_EXTRA_NOIDX .. S1_EXTRA - 1 (wk /
+        # weights_proj) have no stage-1 group; every CTA keeps its stage-2 groups
         s1_extra = S1_EXTRA if const_expr(key.has_indexer) else S1_EXTRA_NOIDX
         if bid < NA:
-            stage_slice(c, bid)
+            # every round's block / prefix words before the first LDS store, and
+            # the mix's norm words across the seam's waits
+            sld = slice_loads(c, bid)
+            stage_slice(c, bid, sld)
             stamp(on, tls, tid, 1)
             if bid < s:
                 stage_gate(c, bid)
             stamp(on, tls, tid, 2)
-            stage_mix(c, bid)
+            stage_mix(c, bid, sld)
             stamp(on, tls, tid, 3)
-            # stage 1's extra groups past the 200 stage-1 CTAs, on seam CTAs idle
-            # until stage 2's polls
+            # no weights across the seam: its polls and stores would wait for them
+            if const_expr(key.qn):
+                # an absorb task's tile (the first 48 seam CTAs), with the CTA's
+                # other weights: there long before the head's q_b rows
+                ops3 = s3_loads(c, bid)
             if bid < s1_extra:
+                # one of stage 1's 38 groups past the 200 stage-1 CTAs, and no
+                # stage 2: this CTA starts late and its weights take as long
                 ge = bid + NCTA1
                 opse = s1_loads(c, ge)
                 load_x(c)
                 stage1(c, ge, opse)
+                stamp(on, tls, tid, 4)
+            if const_expr(key.has_indexer):  # noqa: SIM102 (traced: `and` does not combine traced values)
+                if bid >= S1_EXTRA:
+                    # stage-2 groups alone: in flight until the q groups' squares
+                    hs = [
+                        H_SEAM0 + (bid - S1_EXTRA) * H_SEAM + i for i in range(H_SEAM)
+                    ]
+                    stage2s(c, hs, [s2_loads(c, h) for h in hs])
+            if const_expr(key.qn):  # noqa: SIM102 (traced: `and` does not combine traced values)
+                if bid < S3_TASKS:
+                    stage3(c, bid, ops3)
         if bid >= NA:
-            # stage 1: the first group's weights at launch, the second's after x
             g0 = bid - NA
-            ops = s1_loads(c, g0)
-            load_x(c)
-            stage1(c, g0, ops)
-            stamp(on, tls, tid, 4)
-        if const_expr(key.has_indexer):
-            h0 = bid
-            # stage 2's second round on stage-1 CTAs (one group each); the seam CTAs
-            # took stage 1's extra groups
-            h1 = ((bid >= NA) & (bid < NA + S2_EXTRA)).select(
-                bid - NA + BLOCKS, fx.Int32(S2)
-            )
-            ops2 = s2_loads(c, h0)
-            ops3 = s2_loads(c, h1)  # the second round's too, ahead of the polls
-            load_qlora(c)
-            stage2(c, h0, ops2)
-            if h1 < S2:
-                stage2(c, h1, ops3)
-            if const_expr(key.qn):
-                if (bid >= S3_CTA0) & (bid < S3_CTA0 + S3_TASKS):
-                    stage3(c, bid - S3_CTA0)
-        else:
-            # Without DSA indexer, stage 2 fits in S2_IQ0 CTAs and stage 3 overlaps
-            # concurrently on CTAs S3_CTA0_NOIDX .. S3_CTA0_NOIDX + S3_TASKS - 1.
-            if bid < S2_IQ0:
-                ops2_ni = s2_loads(c, bid)
-                load_qlora(c)
-                stage2(c, bid, ops2_ni)
-            if const_expr(key.qn):
-                if (bid >= S3_CTA0_NOIDX) & (bid < S3_CTA0_NOIDX + S3_TASKS):
-                    stage3(c, bid - S3_CTA0_NOIDX)
+            if g0 < G_Q:
+                # a q group: its weights alone ahead of the x poll, and its two
+                # stage-2 groups' behind its squares
+                ops = s1_loads(c, g0)
+                load_x(c)
+                stage1(c, g0, ops)
+                stamp(on, tls, tid, 4)
+                if const_expr(key.has_indexer):
+                    hq = [H_Q0 + g0, H_Q0 + G_Q + g0]
+                    stage2s(c, hq, [s2_loads(c, h) for h in hq])
+                else:
+                    # the seam's q_b groups, one each on q CTAs 0 .. 39
+                    hq = [H_SEAM0 + g0]
+                    stage2s(c, hq, [s2_loads(c, h) for h in hq])
+            if g0 >= G_Q:
+                # a kv / rope / gate / indexer group, and a stage-2 group's
+                # weights at launch too; a second one's after its stage 1
+                opn = s1_loads(c, g0)
+                opn2 = s2_loads(c, g0 - G_Q)
+                load_x(c)
+                stage1(c, g0, opn)
+                stamp(on, tls, tid, 4)
+                if const_expr(key.has_indexer):
+                    hn = ((g0 >= H_N_G0) & (g0 < H_N_G0 + H_N)).select(
+                        H_N1 + g0 - H_N_G0, fx.Int32(S2)
+                    )
+                    stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
+                else:  # the second group is wq_b's
+                    stage2s(c, [g0 - G_Q], [opn2])
         stamp(on, tls, tid, 5)
         if bid == KV_CTA:
             stage_kv(c)
@@ -642,8 +737,7 @@ def build(key: MlaPreBuild):
         w_g_s: Int64, w_k: Int64, w_p: Int64, w_qb: Int64, w_qb_s: Int64, w_iq: Int64,
         q_nw: Int64, kv_nw: Int64, q: Int64, latent: Int64, k_nope: Int64,
         q_lora: Int64, gate: Int64, idx_q: Int64, idx_k: Int64, idx_w: Int64,
-        w_kc: Int64, qn: Int64, scratch: Int64, layer: Int32, epoch: Int64, tl: Int64,
-        stream: fx.Stream = _STREAM,
+        w_kc: Int64, qn: Int64, scratch: Int64, layer: Int32, epoch: Int64, tl: Int64, stream: fx.Stream = _STREAM,
     ):  # fmt: skip
         _ = keyed
         mla_pre(
@@ -665,10 +759,13 @@ def mla_pre_launch(
 ):
     """Host launcher. ``w``: ares_nw, ares_qk, in_nw, w_qkv [2112, 7168], w_g
     [1536, 7168], w_k [128, 7168], w_p [32, 7168], w_qb [2304, 1536], w_iq
-    [4096, 1536], q_nw [1536], kv_nw [512] (bf16, contiguous); ``out``: q,
-    latent, k_nope, gate, idx_q, idx_k, idx_w (and q_lora, unused here) as the
-    module docstring shapes them. ``prefix`` is read, not written, unless the
-    layer is a block-write layer (its bank row)."""
+    [4096, 1536], q_nw [1536], kv_nw [512] (bf16, contiguous; w_qkv / w_g / w_qb
+    in ``key.qkv_fmt`` / ``key.qb_fmt``, an FP8 one with its fp32 row scales
+    w_qkv_s / w_g_s / w_qb_s; no w_k / w_p / w_iq without an indexer);
+    ``out``: q, latent, k_nope, gate, idx_q, idx_k, idx_w (the idx_* only with
+    an indexer; q_lora unused here) as the module docstring shapes them.
+    ``prefix`` is read, not written, unless the layer is a block-write layer
+    (its bank row)."""
     # A block-write layer stores its row at block write_idx; a bank without that
     # block puts the last token's row past the allocation.
     assert key.write_idx < blocks.shape[1], (

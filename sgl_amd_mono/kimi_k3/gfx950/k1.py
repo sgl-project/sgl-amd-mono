@@ -116,6 +116,21 @@ def _say(message: str) -> None:
         logger.info("Kimi-K3 K1: %s", message)
 
 
+# The line a weight format's engagement logs, built once a format: in eager
+# verify every covered layer reaches it on every step.
+_engaged: dict[int, str] = {}
+
+
+def _engaged_line(fmt: int) -> str:
+    line = _engaged.get(fmt)
+    if line is None:
+        from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+        name = {wfmt.BF16: "bf16", wfmt.BF16_TILED: "bf16 tiled"}.get(fmt, "fp8")
+        line = _engaged[fmt] = f"engaged on a decode step ({name} in_proj)"
+    return line
+
+
 # The SGLang names this launch reads, by file under the sglang package;
 # test/unit/test_contract.py pins them.
 SGLANG_READS = {
@@ -434,12 +449,40 @@ def _in_proj_operands(attn):
     return res
 
 
+def _k1_operands(attn):
+    """``_in_proj_operands`` as K1 reads them: under ``spec.TILED`` a bf16 in_proj
+    as a ``wfmt.BF16_TILED`` copy (cached on the module). A copy, and only
+    here: SGLang's own GEMMs and kimi_k31's wide path read the row-major
+    weight."""
+    ops = _in_proj_operands(attn)
+    from sgl_amd_mono.kimi_k3 import spec
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    if not spec.TILED or ops[0] != kda.W_BF16:
+        return ops
+    tiled = getattr(attn, "_sgl_amd_mono_k1_tiled", None)
+    if tiled is None:
+        tiled = (kda.W_BF16_TILED, wfmt.tile_bf16(ops[1]), *ops[2:])
+        attn._sgl_amd_mono_k1_tiled = tiled
+    return tiled
+
+
+def tiled_copy_bytes(layers) -> int:
+    """Device memory the tiled in_proj copies of ``layers`` hold on this rank."""
+    copies = (
+        getattr(getattr(layer, "self_attn", None), "_sgl_amd_mono_k1_tiled", None)
+        for layer in layers
+    )
+    return sum(c[1].numel() * c[1].element_size() for c in copies if c is not None)
+
+
 # (the in-projection's operands or None, why K1 cannot take this layer):
 # fail-loud at build rather than per step.
 def _unsupported_reasons(attn):
     operands, reasons = None, []
     try:
-        operands = _in_proj_operands(attn)
+        operands = _k1_operands(attn)
     except ValueError as e:
         reasons.append(str(e))
     conv = getattr(attn, "qkv_conv1d", None)
@@ -970,10 +1013,7 @@ def covered(packed: K1Layer, prefix, attn_res, state) -> bool:
         if not ok:
             _say(f"declined: {reason}")
             return False
-    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-
-    fmt = "bf16" if packed.key.wfmt == wfmt.BF16 else "fp8"
-    _say(f"engaged on a decode step ({fmt} in_proj)")
+    _say(_engaged_line(packed.key.wfmt))
     return True
 
 

@@ -219,16 +219,19 @@ A reviewer checks each of these on every kernel PR:
 | | Unit tests | Kernel tests | Serving tests |
 | --- | --- | --- | --- |
 | Location | `test/unit/` | `test/kernels/` | `test/e2e/` |
-| Runs on | a GitHub-hosted CPU runner, then a GPU node | the CI's MI355X nodes | the CI's MI355X nodes |
-| Started by | every push to a PR | the `run-ci` label | the `run-ci` label |
+| CI check | `unit-tests` | `kernel-tests` | `server-tests` |
+| Runs on | the CI's MI355X nodes, in the SGLang image (the `common` job); first on a GitHub-hosted CPU runner | the CI's MI355X nodes | the CI's MI355X nodes |
+| Started by | the `run-ci` label; the CPU run by every push to a PR | the `run-ci` label | the `run-ci` label |
 | Checks | the specs' admission and refusals, the SGLang contract, the digests | each launch against SGLang's reference ops | routing, KL against prefill, GSM8K, the fault stop |
 
-[scripts/ci/README.md](scripts/ci/README.md) has the stages, the tiers, which
-models a PR runs (`scripts/ci/models.py`), the nightly and weekly runs, and the
-gate. In short, with `run-ci` the PR test runs, for each model the PR touches:
-the server check, the serving tests, the kernel tests and timing scripts, then
-GSM8K with the monokernels on and off and the speed test against the base
-branch. It fails on a failing test, a server that logs no routing, a significant
+[scripts/ci/README.md](scripts/ci/README.md) has the checks, the table of which
+run when, which models a PR runs (`scripts/ci/models.py`), the nightly and weekly
+runs, and the gate. In short, with `run-ci` the PR test runs `unit-tests` and the shared
+`kernel-tests` (the `common` job), then, for each model the PR touches: `server-startup`, `server-tests`, `kernel-tests` and `kernel-speed`,
+then `server-accuracy` (GSM8K with the monokernels on and off) when the model's own
+code changed, and `server-speed` against the base branch when the model's or the
+shared code changed. It stops at the first
+check that fails. It fails on a failing test, a server that logs no routing, a significant
 GSM8K loss with the monokernels on, or a median TPOT more than 5% worse than
 the base branch at a covered concurrency.
 
@@ -238,8 +241,8 @@ the base branch at a covered concurrency.
   admission and each refusal reason, the plan and its widths, and the SGLang
   contract.
 - **Kernel tests** compare each launch with SGLang's reference ops at every TP
-  size and every width the spec declares (a PR run samples the widths; the
-  nightly sweeps them). Add a test of the graph replay across widths, and of the
+  size and every width the spec declares (with `MONO_CI_QUICK_KERNELS=1` a PR run and the nightly may sample the widths; the
+  weekly run sweeps them). Add a test of the graph replay across widths, and of the
   fail-stop: inject a stall on one rank and require every rank to stop.
 - **Serving tests** launch the model's recipe with and without
   `--enable-amd-monokernel` and check that the covered steps are routed, the

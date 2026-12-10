@@ -34,8 +34,9 @@ def _rms(x, w, eps):
 
 @unittest.skipIf(not torch.cuda.is_available(), "needs a GPU")
 class TestMlaPre(CustomTestCase):
-    def _run(self, rows, qn=False):
+    def _run(self, rows, qn=False, tiled=False):
         from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
+        from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
         dev = torch.device("cuda", 0)
         g = torch.Generator(device=dev).manual_seed(11)
@@ -73,15 +74,20 @@ class TestMlaPre(CustomTestCase):
             q_eps=1e-6,
             kv_eps=1e-6,
             qn=qn,
+            tiled=tiled,
         )
         scratch = torch.zeros(mp.scratch_bytes(key), dtype=torch.uint8, device=dev)
         epoch = torch.ones(1, dtype=torch.int32, device=dev)
         before = prefix.clone()
+        w_run = dict(w)
+        if tiled:
+            for n in ("w_qkv", "w_g", "w_k", "w_p", "w_qb", "w_iq"):
+                w_run[n] = wfmt.tile_bf16(w[n])
         mp.mla_pre_launch(
             key,
             prefix=prefix,
             blocks=blocks,
-            w=w,
+            w=w_run,
             out=out,
             scratch=scratch,
             layer=3,
@@ -143,6 +149,9 @@ class TestMlaPre(CustomTestCase):
     def test_eight_rows_absorb(self):
         self._run(8, qn=True)
 
+    def test_eight_rows_absorb_tiled(self):
+        self._run(8, qn=True, tiled=True)
+
     def test_bank_without_the_write_block_is_refused(self):
         # A block-write layer stores its row at block write_idx; a bank of exactly
         # write_idx blocks would put the last token's row past the allocation.
@@ -179,13 +188,15 @@ class TestMlaPre(CustomTestCase):
             return quant.contiguous(), scale
 
         nblocks = 4
+        # (rows, format, absorb, bf16 weights in wfmt.tile_bf16 tiles)
         cases = [
-            (1, wfmt.BF16, False),
-            (1, wfmt.FP8, True),
-            (8, wfmt.FP8, True),
-            (8, wfmt.FP8_SHUFFLED, True),
+            (1, wfmt.BF16, False, False),
+            (8, wfmt.BF16, True, True),
+            (1, wfmt.FP8, True, False),
+            (8, wfmt.FP8, True, False),
+            (8, wfmt.FP8_SHUFFLED, True, False),
         ]
-        for s_tok, fmt, use_qn in cases:
+        for s_tok, fmt, use_qn, tiled in cases:
             ares_nw = (1.0 + 0.1 * torch.randn(HIDDEN, device=dev)).to(BF)
             ares_qk = (0.1 * torch.randn(HIDDEN, device=dev)).to(BF)
             in_nw = (1.0 + 0.1 * torch.randn(HIDDEN, device=dev)).to(BF)
@@ -196,9 +207,10 @@ class TestMlaPre(CustomTestCase):
             w_qb_bf = 0.05 * torch.randn(mp.QB, mp.QL, device=dev, dtype=BF)
             w_kc = 0.05 * torch.randn(mp.NHQ, mp.QN, mp.KV, device=dev, dtype=BF)
             if fmt == wfmt.BF16:
-                w_qkv, w_qkv_s, w_qkv_d = w_qkv_bf, None, w_qkv_bf
-                w_g, w_g_s, w_g_d = w_g_bf, None, w_g_bf
-                w_qb, w_qb_s, w_qb_d = w_qb_bf, None, w_qb_bf
+                tile = wfmt.tile_bf16 if tiled else (lambda t: t)
+                w_qkv, w_qkv_s, w_qkv_d = tile(w_qkv_bf), None, w_qkv_bf
+                w_g, w_g_s, w_g_d = tile(w_g_bf), None, w_g_bf
+                w_qb, w_qb_s, w_qb_d = tile(w_qb_bf), None, w_qb_bf
             else:
                 w_qkv_q, w_qkv_s = quant_row(w_qkv_bf)
                 w_g_q, w_g_s = quant_row(w_g_bf)
@@ -240,6 +252,7 @@ class TestMlaPre(CustomTestCase):
                 qkv_fmt=fmt,
                 qb_fmt=fmt,
                 write_idx=nblocks,
+                tiled=tiled,
             )
             scratch = torch.zeros(mp.scratch_bytes(key), dtype=torch.uint8, device=dev)
             epoch = torch.zeros(1, dtype=torch.int64, device=dev)

@@ -71,9 +71,48 @@ def lds_floats(L):
     return 6 * L * HD + 16
 
 
+HEAD_WORDS = (
+    16,
+    HD * HD // THREADS,
+)  # i32 words of f_b, f32 words of state: ``head_issue``'s vectors
+
+
+def head_issue(a, req, h, tid, kpt=KPT):
+    """``kda_head``'s two large inputs that need no hand-off (ring builds with an f32 state, which the
+    launch only reads), as it loads them: the thread's f_b rows (16 i32) and its 32 / KPT x KPT words of the
+    state, each as one vector. A CTA that runs another task before its head issues them ahead of that task,
+    so the head does not start on 96 KB of loads."""
+    lane, wave = tid % 64, tid // 64
+    acc_idx = uniform(ld_i32(a["num_acc"], req)) - 1
+    slot0 = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + acc_idx))
+    fr = h * HD + wave * 16 + lane % 16
+    fbw = (fr * HD + (lane // 16) * 32) // 2
+    fb = []
+    for q in range(4):
+        v = fx.Vector(
+            bo.buffer_load(rsrc(a["w_fb"]), fbw + 4 * q, vec_width=4, dtype=T.i32)
+        )
+        fb += [v[e] for e in range(4)]
+    lpr, rpt = _split(kpt)
+    grp = tid // lpr
+    k0 = (tid % lpr) * kpt
+    base0 = rsrc(a["rstate"] + fx.Int64(fx.max(slot0, 0)) * fx.Int64(a["rs_seq"]) * 4)
+    st = []
+    for i in range(rpt):
+        for q in range(kpt // 4):
+            idx = (h * HD + grp * rpt + i) * HD + k0 + 4 * q
+            v = fx.Vector(bo.buffer_load(base0, idx, vec_width=4, dtype=T.f32))
+            st += [v[e] for e in range(4)]
+    return (
+        fx.Vector.from_elements(fb, fx.Int32),
+        fx.Vector.from_elements(st, fx.Float32),
+    )
+
+
 @flyc.jit
-def kda_head(c, req, h, lds, kpt=KPT):
-    """One (request, head) task; ``lds`` = ``lds_floats(L)`` f32 words."""
+def kda_head(c, req, h, lds, kpt=KPT, pre=None):
+    """One (request, head) task; ``lds`` = ``lds_floats(L)`` f32 words. ``pre``: ``head_issue``'s two
+    vectors of this (request, head), issued already."""
     L, tid = c["L"], c["tid"]
     state_bf16 = c["state_bf16"]
     ring = c["ring"]
@@ -113,12 +152,20 @@ def kda_head(c, req, h, lds, kpt=KPT):
     # inputs that need no hand-off, issued first: f_b rows, constants, the state
     fr = h * HD + wave * 16 + lane % 16
     fbw = (fr * HD + (lane // 16) * 32) // 2
-    fb = [
-        fx.Vector(
-            bo.buffer_load(rsrc(a["w_fb"]), fbw + 4 * q, vec_width=4, dtype=T.i32)
-        )
-        for q in range(4)
-    ]
+    assert pre is None or (ring and not state_bf16)
+    if const_expr(pre is None):
+        fb = [
+            fx.Vector(
+                bo.buffer_load(rsrc(a["w_fb"]), fbw + 4 * q, vec_width=4, dtype=T.i32)
+            )
+            for q in range(4)
+        ]
+    else:
+        pfb, pst = pre
+        fb = [
+            fx.Vector.from_elements([pfb[4 * q + e] for e in range(4)], fx.Int32)
+            for q in range(4)
+        ]
     aa = hw_exp2(ld_f32(a["a_log"], h) * fx.Float32(LOG2E))
     dt_bias = a["dt_bias"]
     dtb = [ld_f32(dt_bias, h * HD + wave * 16 + 4 * (lane // 16) + i) for i in range(4)]
@@ -141,7 +188,11 @@ def kda_head(c, req, h, lds, kpt=KPT):
                 f2, f3 = bf2_f32(v[1])
                 row += [live0.select(x, fx.Float32(0.0)) for x in (f0, f1, f2, f3)]
             else:
-                v = fx.Vector(bo.buffer_load(base0, idx, vec_width=4, dtype=T.f32))
+                if const_expr(pre is None):
+                    v = fx.Vector(bo.buffer_load(base0, idx, vec_width=4, dtype=T.f32))
+                else:
+                    w0 = (i * (kpt // 4) + q) * 4
+                    v = [pst[w0 + e] for e in range(4)]
                 row += [live0.select(v[e], fx.Float32(0.0)) for e in range(4)]
         st.append(row)
 
@@ -334,7 +385,8 @@ def kda_head(c, req, h, lds, kpt=KPT):
 
 
 @flyc.jit
-def kda_heads(c, lds, base=0, kpt=KPT):
-    """Every (request, head) task of the launch, task t on CTA (t + base) % BLOCKS."""
+def kda_heads(c, lds, base=0, kpt=KPT, pre=None):
+    """Every (request, head) task of the launch, task t on CTA (t + base) % BLOCKS. ``pre``: ``kda_head``'s,
+    of the CTA's one task (at most BLOCKS tasks then)."""
     for task in range(first_task(c["bid"], base), (c["S"] // c["L"]) * NH, BLOCKS):
-        kda_head(c, task // NH, task % NH, lds, kpt)
+        kda_head(c, task // NH, task % NH, lds, kpt, pre)
