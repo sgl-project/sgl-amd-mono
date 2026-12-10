@@ -3,8 +3,13 @@
 per-token FP8 quant, SGLang's rowwise-FP8 weight), the seam residual, Gemma
 post-attention norm, FP32 router, top-4, the routed A16W4 experts against AITER on
 SGLang's post-load MXFP4 layout (AITER (16, 16) shuffle, shuffled E8M0 group-32 scales,
-separated gate / up), and the MXFP8 shared expert against torch. Adapted from vLLM's
-tests/models/minimax_m3/amd_specialized_decode/test_ops.py (Apache-2.0)."""
+separated gate / up), and the MXFP8 shared expert against torch. Each rank layout runs
+(``LAYOUTS``): TP4's, and a TP8 rank's 384-wide experts as SGLang stores them, padded to
+512 with zeros or with garbage (a read of the padding shows) and unpadded under
+``SGLANG_AITER_K3_OPT``; the routed experts are checked against torch on their real
+values, and against AITER at TP4. ``test_check_tp`` runs each layout across TP ranks
+(``minimax_m31/check_tp.py`` under torchrun) where the node has the GPUs. Adapted from
+vLLM's tests/models/minimax_m3/amd_specialized_decode/test_ops.py (Apache-2.0)."""
 
 from types import SimpleNamespace
 
@@ -23,7 +28,16 @@ from sgl_amd_mono.minimax_m31 import a16w8, ffn  # noqa: E402
 from sgl_amd_mono.minimax_m31.runner import FfnRunner  # noqa: E402
 
 R = ffn.EXPERTS
-H, INTER = ffn.HIDDEN, ffn.INTER
+H = ffn.HIDDEN
+# a rank's widths and what fills SGLang's padding past them
+LAYOUTS = {
+    "tp4": (ffn.TP4_DIMS, "zero"),
+    "tp8": (ffn.rank_dims(8, 512), "zero"),
+    "tp8-garbage-pad": (ffn.rank_dims(8, 512), "garbage"),
+    "tp8-k3opt": (ffn.rank_dims(8, 384), "garbage"),
+}
+# E2M1 codes 0 .. 7; codes 8 .. 15 are their negatives
+FP4 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def _metrics(got, want):
@@ -33,13 +47,19 @@ def _metrics(got, want):
     return cos, rel
 
 
-@pytest.fixture(scope="module")
-def weights():
+def make_weights(dims=ffn.TP4_DIMS, pad="zero", seed=0):
+    """A rank's weights as SGLang leaves them: routed experts ``dims.inter`` wide,
+    stored ``dims.inter_stored`` wide (each w13 half's rows, w2's K) and their scales'
+    columns padded to 8 groups, the padding ``pad`` ("zero", as SGLang's loader fills
+    it, or "garbage", from its own generator: the real values are the same). ``raw``:
+    the real codes and scales. TP4's are the values this test has always drawn."""
     from aiter.ops.shuffle import shuffle_weight
     from aiter.utility.fp4_utils import e8m0_shuffle
 
     dev = torch.device("cuda")
-    g = torch.Generator(device=dev).manual_seed(0)
+    g = torch.Generator(device=dev).manual_seed(seed)
+    junk = torch.Generator(device=dev).manual_seed(seed + 1)
+    inter, stored = dims.inter, dims.inter_stored
 
     def codes(*shape):
         return torch.randint(0, 256, shape, dtype=torch.uint8, device=dev, generator=g)
@@ -50,6 +70,22 @@ def weights():
             119, 123, shape, dtype=torch.uint8, device=dev, generator=g
         )
 
+    def padded(t, dim, size):
+        shape = list(t.shape)
+        shape[dim] = size - shape[dim]
+        if pad == "zero":
+            fill = torch.zeros(shape, dtype=t.dtype, device=dev)
+        else:
+            fill = torch.randint(
+                0, 256, shape, dtype=t.dtype, device=dev, generator=junk
+            )
+        return torch.cat([t, fill], dim)
+
+    def halves(t):
+        # w13's gate and up halves, each padded to the stored rows
+        gate, up = t.split(inter, 1)
+        return torch.cat([padded(gate, 1, stored), padded(up, 1, stored)], 1)
+
     def kernel_format(w, s):
         # what SGLang's process_requantized_weights leaves for aiter's fused MoE
         rows = w.shape[1]
@@ -58,18 +94,26 @@ def weights():
         w.is_shuffled = True
         return w, s
 
-    w13, s13 = kernel_format(codes(R, 2 * INTER, H // 2), scales(R, 2 * INTER, H // 32))
-    w2, s2 = kernel_format(codes(R, H, INTER // 2), scales(R, H, INTER // 32))
+    raw = SimpleNamespace(w13=codes(R, 2 * inter, H // 2))
+    raw.s13 = scales(R, 2 * inter, H // 32)
+    raw.w2 = codes(R, H, inter // 2)
+    raw.s2 = scales(R, H, inter // 32)
+    w13, s13 = kernel_format(halves(raw.w13), halves(raw.s13))
+    w2, s2 = kernel_format(
+        padded(raw.w2, 2, stored // 2), padded(raw.s2, 2, -(-stored // 256) * 8)
+    )
 
     def mxfp8(rows, k):
         q = torch.randn(rows, k, device=dev, generator=g).mul(2).to(torch.float8_e4m3fn)
         return q, scales(rows, k // 32)
 
-    gate_up, gate_up_scale = mxfp8(2 * INTER, H)
-    down, down_scale = mxfp8(H, INTER)
+    gate_up, gate_up_scale = mxfp8(2 * inter, H)
+    down, down_scale = mxfp8(H, inter)
     w13s, s13s = a16w8.layout(gate_up, gate_up_scale)
     w2s, s2s = a16w8.layout(down, down_scale)
     w = SimpleNamespace(
+        dims=dims,
+        raw=raw,
         w13=w13,
         w2=w2,
         s13=s13,
@@ -89,11 +133,21 @@ def weights():
         router_bias=torch.randn(ffn.EXPERTS, device=dev, generator=g).mul(0.01),
     )
     # o_proj as SGLang keeps it for decode on gfx950: rowwise FP8, (16, 16) shuffled
-    dense = torch.randn(H, ffn.ATTN_K, device=dev, generator=g).mul(0.02)
+    dense = torch.randn(H, dims.attn_k, device=dev, generator=g).mul(0.02)
     w.wos = dense.abs().amax(1, keepdim=True).clamp(min=1e-12) / 448.0
     w.oproj = (dense / w.wos).clamp(-448, 448).to(torch.float8_e4m3fn)
     w.wo = shuffle_weight(w.oproj, (16, 16))
     return w
+
+
+@pytest.fixture(scope="module")
+def weights():
+    return make_weights()
+
+
+@pytest.fixture(scope="module", params=list(LAYOUTS))
+def layout_weights(request):
+    return make_weights(*LAYOUTS[request.param])
 
 
 def _native_experts(x, w, ids, wts):
@@ -115,17 +169,41 @@ def _native_experts(x, w, ids, wts):
     )
 
 
+def _scaled(values, scale):
+    """Values [rows, K] times their E8M0 group-32 scales [rows, K / 32]."""
+    return values * torch.exp2(scale.float() - 127).repeat_interleave(32, -1)
+
+
+def _mid(h, inter):
+    """SwiGLU-OAI of gate / up ``h`` [*, 2 inter], in bf16 as the launch keeps MID."""
+    gate = h[:, :inter].clamp(max=ffn.LIMIT)
+    up = h[:, inter:].clamp(-ffn.LIMIT, ffn.LIMIT)
+    return (gate * torch.sigmoid(gate * ffn.ALPHA) * (up + ffn.BETA)).bfloat16().float()
+
+
 def _native_shared(x, w):
     """The shared expert on its MXFP8 values, MID in bf16 as the launch keeps it."""
+    h = x.float() @ _scaled(w.gate_up.float(), w.gate_up_scale).T
+    return _mid(h, w.down.shape[1]) @ _scaled(w.down.float(), w.down_scale).T
 
-    def values(q, scale):
-        return q.float() * torch.exp2(scale.float() - 127).repeat_interleave(32, 1)
 
-    h = x.float() @ values(w.gate_up, w.gate_up_scale).T
-    gate = h[:, :INTER].clamp(max=ffn.LIMIT)
-    up = h[:, INTER:].clamp(-ffn.LIMIT, ffn.LIMIT)
-    mid = (gate * torch.sigmoid(gate * ffn.ALPHA) * (up + ffn.BETA)).bfloat16()
-    return mid.float() @ values(w.down, w.down_scale).T
+def _fp4(codes, scale):
+    """MXFP4 codes [rows, K / 2] (low nibble first) -> f32 [rows, K]."""
+    lut = torch.tensor(FP4 + tuple(-v for v in FP4), device=codes.device)
+    values = lut[torch.stack([codes & 15, codes >> 4], -1).long()].flatten(-2)
+    return _scaled(values, scale)
+
+
+def _torch_experts(x, w, ids, wts):
+    """The routed experts on their real MXFP4 values (``w.raw``, no padding), in f32
+    with MID in bf16, each pick weighted by its routing weight."""
+    out = torch.zeros(x.shape[0], H, device=x.device)
+    for e in ids.unique().tolist():
+        rows, k = (ids == e).nonzero(as_tuple=True)
+        h = x[rows].float() @ _fp4(w.raw.w13[e], w.raw.s13[e]).T
+        down = _mid(h, w.dims.inter) @ _fp4(w.raw.w2[e], w.raw.s2[e]).T
+        out.index_add_(0, rows, wts[rows, k, None] * down)
+    return out
 
 
 def _native_oproj(attn, w):
@@ -185,7 +263,7 @@ def _runner(weights, s):
     dev = torch.device("cuda")
     buf = torch.zeros(ffn.peer_bytes(1), dtype=torch.uint8, device=dev)
     peers = torch.tensor([buf.data_ptr()], dtype=torch.int64, device=dev)
-    runner = FfnRunner(1, 0, buf.data_ptr(), peers, dev, (s,))
+    runner = FfnRunner(1, 0, buf.data_ptr(), peers, dev, (s,), dims=weights.dims)
     runner.warm(weights)
     runner.peer_bufs = [buf]
     return runner
@@ -193,7 +271,8 @@ def _runner(weights, s):
 
 def _run(weights, s, seed=1):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    attn = torch.randn(s, ffn.ATTN_K, device="cuda", generator=g).mul(3).bfloat16()
+    k = weights.dims.attn_k
+    attn = torch.randn(s, k, device="cuda", generator=g).mul(3).bfloat16()
     residual = torch.randn(s, H, device="cuda", generator=g).mul(4).bfloat16()
     runner = _runner(weights, s)
     slots = torch.arange(s, dtype=torch.int64, device="cuda")
@@ -201,16 +280,24 @@ def _run(weights, s, seed=1):
     torch.cuda.synchronize()
     err = runner.epoch[list(guard.ERROR_WORDS)].tolist()
     assert not any(err), err
-    x = runner.region(s, "xn")[: s * H * 2].view(torch.bfloat16).view(s, H)
-    parts = _pairs(runner.region(s, "logit"), s * ffn.EXPERTS * ffn.ROUTER_PARTS)
-    parts = parts.view(torch.float32).view(s, ffn.EXPERTS, ffn.ROUTER_PARTS)
-    route = _pairs(runner.region(s, "route"), s * 2 * ffn.TOPK).view(s, 2 * ffn.TOPK)
     return SimpleNamespace(
         attn=attn,
         part=_pushed(runner, s),
         residual=residual,
         out=out,
         res_out=res_out,
+        **vars(_scratch_state(runner, s)),
+    )
+
+
+def _scratch_state(runner, s):
+    """What the last launch of width ``s`` left in its scratch: XN, the router's
+    logits, and each row's picked experts and routing weights."""
+    x = runner.region(s, "xn")[: s * H * 2].view(torch.bfloat16).view(s, H)
+    parts = _pairs(runner.region(s, "logit"), s * ffn.EXPERTS * ffn.ROUTER_PARTS)
+    parts = parts.view(torch.float32).view(s, ffn.EXPERTS, ffn.ROUTER_PARTS)
+    route = _pairs(runner.region(s, "route"), s * 2 * ffn.TOPK).view(s, 2 * ffn.TOPK)
+    return SimpleNamespace(
         x=x,
         logits=parts.sum(-1),
         ids=route[:, : ffn.TOPK].contiguous(),
@@ -219,20 +306,21 @@ def _run(weights, s, seed=1):
 
 
 @pytest.mark.parametrize("s", [1, 3, 8, 16])
-def test_ffn_stages_match_native(weights, s):
-    r = _run(weights, s)
-    cos, rel = _metrics(r.part, _native_oproj(r.attn, weights))
+def test_ffn_stages_match_native(layout_weights, s):
+    w = layout_weights
+    r = _run(w, s)
+    cos, rel = _metrics(r.part, _native_oproj(r.attn, w))
     assert cos > 0.99999 and rel < 2e-3, (cos, rel)
-    want_x, want_res = _native_norm(r.part, r.residual, weights.post_norm)
+    want_x, want_res = _native_norm(r.part, r.residual, w.post_norm)
     torch.testing.assert_close(r.res_out, want_res, rtol=0, atol=0)
     cos, rel = _metrics(r.x, want_x)
     assert cos > 0.99999 and rel < 4e-3, (cos, rel)
 
-    want_logits = r.x.float() @ weights.router.T
+    want_logits = r.x.float() @ w.router.T
     torch.testing.assert_close(r.logits, want_logits, rtol=1e-4, atol=1e-4)
 
-    ids, wts = _native_route(r.logits, weights.router_bias)
-    clear = _clear_choices(r.logits, weights.router_bias, 1e-4)
+    ids, wts = _native_route(r.logits, w.router_bias)
+    clear = _clear_choices(r.logits, w.router_bias, 1e-4)
     assert clear.any()
     got_ids, order = r.ids.sort(-1)
     want_ids, want_order = ids.sort(-1)
@@ -244,33 +332,89 @@ def test_ffn_stages_match_native(weights, s):
         atol=1e-6,
     )
 
-    want = _native_experts(r.x, weights, r.ids, r.wts).float()
-    want = want + _native_shared(r.x, weights.shared)
+    shared = _native_shared(r.x, w.shared)
+    want = _torch_experts(r.x, w, r.ids, r.wts) + shared
     cos, rel = _metrics(r.out, want)
     assert cos > 0.9999 and rel < 1e-2, (cos, rel)
+    if w.dims == ffn.TP4_DIMS:
+        # and against AITER's fused MoE, which computes a padded expert's padding too
+        want = _native_experts(r.x, w, r.ids, r.wts).float() + shared
+        cos, rel = _metrics(r.out, want)
+        assert cos > 0.9999 and rel < 1e-2, (cos, rel)
+
+
+@pytest.mark.parametrize("s", [1, 16])
+def test_tp8_padding_is_never_read(s):
+    """A TP8 rank's output is the same to the bit whether SGLang's padding holds zeros
+    or garbage (E8M0 codes up to 0xFF, NaN): the launch reads no padding row, K step or
+    scale."""
+    outs = []
+    for pad in ("zero", "garbage"):
+        w = make_weights(ffn.rank_dims(8, 512), pad)
+        r = _run(w, s)
+        outs.append((r.out, r.res_out))
+        del w
+    assert outs[0][0].isfinite().all()
+    assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
 
 
 @pytest.mark.parametrize("s", [8, 16])
-def test_o_proj_is_sglangs_to_rounding(weights, s):
+def test_o_proj_is_sglangs_to_rounding(layout_weights, s):
     """The launch's o_proj partial against SGLang's (``apply_fp8_ptpc_linear`` on the
     rowwise-FP8 weight: AITER's per-token FP8 quant, then ``gemm_a8w8_bpreshuffle``,
-    which runs the kernel AITER's tables pick for the shape; SGLang's
-    ``smallm_fp8_gemm`` has no config for (N, K) = (HIDDEN, ATTN_K)). That kernel sums
-    K and applies the two scales in its own f32 order, which need not be the launch's,
-    so the two can round to different bf16: each must be the exact product to within
-    its bf16 rounding and 256 f32 roundings of a partial sum (``_rounding_misses``)."""
+    which runs the kernel AITER's tables pick for the shape). That kernel sums K and
+    applies the two scales in its own f32 order, which need not be the launch's, so
+    the two can round to different bf16: each must be the exact product to within its
+    bf16 rounding and 256 f32 roundings of a partial sum (``_rounding_misses``; on
+    gfx950 the FP8 MFMA leaves AITER's GEMMs and the launch alike up to 52.3 off)."""
     import aiter
 
-    r = _run(weights, s)
+    w = layout_weights
+    r = _run(w, s)
     q, xs = aiter.per_token_quant_hip(r.attn, quant_dtype=aiter.dtypes.fp8)
-    want = aiter.gemm_a8w8_bpreshuffle(
-        q, weights.wo, xs, weights.wos, dtype=torch.bfloat16
-    )
-    misses = (
-        _rounding_misses(r.part, q, xs, weights),
-        _rounding_misses(want, q, xs, weights),
-    )
+    want = aiter.gemm_a8w8_bpreshuffle(q, w.wo, xs, w.wos, dtype=torch.bfloat16)
+    misses = _rounding_misses(r.part, q, xs, w), _rounding_misses(want, q, xs, w)
     assert misses == (0, 0), (misses, int((r.part != want).sum()))
+
+
+@pytest.mark.parametrize(
+    "tp, args",
+    [(4, ()), (8, ("--pad", "zero")), (8, ()), (8, ("--stored", "384"))],
+    ids=list(LAYOUTS),
+)
+def test_check_tp(tp, args):
+    """``minimax_m31/check_tp.py`` on ``tp`` GPUs at each layout of ``LAYOUTS`` (its
+    default padding is garbage): both all-reduces to the bit across the ranks. The PR
+    test (``MONO_CI_QUICK_KERNELS=1``) runs the first and last width."""
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    if torch.cuda.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    if os.environ.get("MONO_CI_QUICK_KERNELS"):
+        args = (*args, "--widths", "1,16")
+    here = os.path.dirname(__file__)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([here, *sys.path])}
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        f"--nproc-per-node={tp}",
+        f"--master-port={29640 + tp}",
+        os.path.join(here, "minimax_m31", "check_tp.py"),
+        *args,
+    ]
+    # its own session, so that a hung run's timeout stops every rank with the launcher
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+    try:
+        rc = proc.wait(timeout=600)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise
+    assert rc == 0, f"check_tp at TP{tp} {' '.join(args)}"
 
 
 _STALLED_LAUNCH = """
