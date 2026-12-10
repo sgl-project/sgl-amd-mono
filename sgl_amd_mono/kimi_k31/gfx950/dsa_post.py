@@ -44,6 +44,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
     RW,
     mma_tile,
     pad_units,
+    w_preload,
 )
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
@@ -60,9 +61,7 @@ SOURCES = kernel_sources(__name__)
 
 TP, H, SL, KO = coll.TP, post.H, post.H // coll.TP, post.KO
 CNT_STRIDE = 32
-ROUTER_CNT = (
-    4  # counters(): front tiles an OPT_ROUTER_TILES build may add (mf.front_tiles)
-)
+ROUTER_CNT = 4  # counters(): front tiles an OPT_ROUTER_TILES build may add (mf.front_tiles)
 MARKS = (
     "start",
     "t4 oproj",
@@ -139,9 +138,7 @@ def plan(
     )
     if timeline:
         p.region("tl", int(timeline) * BLOCKS * TL_POINTS * 8, peer=False)
-    if (
-        gram_cache
-    ):  # OPT_GRAM_CACHE, as in the KDA layer launch (this launch's own cache)
+    if gram_cache:  # OPT_GRAM_CACHE, as in the KDA layer launch (this launch's own cache)
         p.region("gcache", m * gc_pairs(nbk) * 4, peer=False)
     if (
         tail_groups
@@ -180,6 +177,7 @@ def dsa_post(
     o_fmt=wfmt.BF16,
     opt=0,
     gram_cached=None,
+    pre_ld=H,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
@@ -212,9 +210,11 @@ def dsa_post(
         o_fmt,
         opt,
         gram_cached,
+        pre_ld,
     )
     if key in _BUILDS:
         return _BUILDS[key]
+    assert pre_ld in (H, SL), pre_ld
     assert nf == mf.NF and gf.ks > 1 and gs.ks == 1 and KO % go.ks == 0
     assert go.ks > 0 and go.bm % go.ks == 0 and SL % go.bn == 0, (go,)
     assert (KO // go.ks) % BK == 0
@@ -382,7 +382,7 @@ def dsa_post(
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + (f"_opt{opt_tag}" if opt_tag else "")
         + (f"_gc{gram_cached}" if gram_cached is not None else "")
-        + "_pH"
+        + ("_pSL" if pre_ld == SL else "_pH")
     )
 
     def front_zone(env, sk, tile, n0, bn_, wm_, wn_, nlim):
@@ -390,10 +390,13 @@ def dsa_post(
         columns n0 .. n0 + bn_ end at ``nlim`` (a router tile: mf.L0)."""
         tid = env["tid"]
         m0 = fx.Int32(0)
+        a6 = ka("wf", "cnt", "scratch")
+        wpre = w_preload(
+            tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
+        )
         post._front_wait(
             env["co"], m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
         )
-        a6 = ka("wf", "cnt", "scratch")
         fbuf = env["sp"](a6, "fbuf")
         mma_tile(
             tid,
@@ -418,6 +421,7 @@ def dsa_post(
             atomic_lin(fbuf, nf, n0, m, nlim, False),
             env["cl"],
             wrow=wrow_f,
+            wpre=wpre,
             pad_skip=ps_f,
         )
         _arrive_all(
@@ -582,7 +586,7 @@ def dsa_post(
                     False,
                     0,
                     H,
-                    H,
+                    pre_ld,
                     a5.pfx_bytes,
                 )
             stamp(timeline, tls, tid, 2)
@@ -610,9 +614,7 @@ def dsa_post(
                     False,
                     0,
                     H,
-                    gcache=sp(a5r, "gcache")
-                    if const_expr(gram_cached is not None)
-                    else None,
+                    gcache=sp(a5r, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached if const_expr(gram_cached is not None) else 0,
                 )
             stamp(timeline, tls, tid, 3)
@@ -654,10 +656,13 @@ def dsa_post(
                     tile = task // gf.ks
                     m0 = (tile // tnf) * gf.bm
                     n0 = (tile % tnf) * gf.bn
+                    a6 = ka("wf", "cnt", "scratch")
+                    wpre = w_preload(
+                        tid, a6.wf, H, nf, n0, sk * ktf, ktf, gf.bm, gf.bn, DEPTH, wrow_f
+                    )
                     post._front_wait(
                         co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
                     )
-                    a6 = ka("wf", "cnt", "scratch")
                     fbuf = sp(a6, "fbuf")
                     mma_tile(
                         tid,
@@ -682,6 +687,7 @@ def dsa_post(
                         atomic_lin(fbuf, nf, n0, m, nf, False),
                         cl,
                         wrow=wrow_f,
+                        wpre=wpre,
                         pad_skip=ps_f,
                     )
                     _arrive_all(
@@ -838,21 +844,39 @@ def dsa_post(
                             sr(a7h, "srtmk"),
                         )
             stamp(timeline, tls, tid, 5)
-            for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
-                a8 = ka("scratch")
-                mf.situ_row(
-                    cf,
-                    row,
-                    m,
-                    rbf,
-                    tnf,
-                    gf.bn,
-                    sp(a8, "sgu"),
-                    sr(a8, "smark"),
-                    sp(a8, "hbuf"),
-                    sr(a8, "hmark"),
-                    t0=ft["t0"] if router else None,
-                )
+            if const_expr(tail_grp and n_g + m > BLOCKS):
+                if bid >= n_g:
+                    for row in range(bid - n_g, m, BLOCKS - n_g):
+                        a8 = ka("scratch")
+                        mf.situ_row(
+                            cf,
+                            row,
+                            m,
+                            rbf,
+                            tnf,
+                            gf.bn,
+                            sp(a8, "sgu"),
+                            sr(a8, "smark"),
+                            sp(a8, "hbuf"),
+                            sr(a8, "hmark"),
+                            t0=ft["t0"] if router else None,
+                        )
+            else:
+                for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
+                    a8 = ka("scratch")
+                    mf.situ_row(
+                        cf,
+                        row,
+                        m,
+                        rbf,
+                        tnf,
+                        gf.bn,
+                        sp(a8, "sgu"),
+                        sr(a8, "smark"),
+                        sp(a8, "hbuf"),
+                        sr(a8, "hmark"),
+                        t0=ft["t0"] if router else None,
+                    )
             if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()
                 if bid == sort_cta:
@@ -884,6 +908,9 @@ def dsa_post(
                 m0 = (task // tns) * gs.bm
                 n0 = (task % tns) * gs.bn
                 rows = fx.min(m0 + gs.bm, m) - m0
+                wpre = w_preload(
+                    tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
+                )
                 if tid < rows:
                     cf["poll"]([(hmark, m0 + tid, 1)])
                 gpu.barrier()
@@ -910,15 +937,14 @@ def dsa_post(
                     None,
                     cl,
                     CM_DEV,
+                    wpre=wpre,
                     pad_skip=ps_s,
                 )
             stamp(timeline, tls, tid, 7)
             if const_expr(timeline):
                 a = ka("scratch", "slot_i")
                 # "slots": a record a launch slot (a live server's step keeps every layer's)
-                tl_b = (
-                    a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
-                )
+                tl_b = a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
                 stamp_flush(timeline, tls, sp(a, "tl"), tid, tl_b, TL_POINTS)
 
     ka = KernArgs(

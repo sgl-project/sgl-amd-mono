@@ -27,7 +27,6 @@ from sgl_amd_mono.common.mx import clamp_fp8, code_ceil, rcp_pow2
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_SYS,
-    ballot,
     bf2_f32,
     bf16_pair,
     block_excl_scan,
@@ -35,6 +34,7 @@ from sgl_amd_mono.common.ops import (
     fp8_pack4,
     hw_exp2,
     hw_rcp,
+    ballot,
     ld_i32,
     popcount,
     read_lane_i32,
@@ -293,7 +293,9 @@ def finish_front(
     gpu.barrier()
     # a partial tile's pieces past row m hold no rows: their band (>= nbf) would flag another rank's
     if (n0 < S0) & (r0 < m):
-        coll.put_each_peer(c, [("fgf", (rank * nbf + band) * ntg + t, fx.Int32(1))])
+        coll.put_each_peer(
+            c, [("fgf", (rank * nbf + band) * ntg + t, fx.Int32(1))]
+        )
     if (n0 + bn > S0) & (tid == 0) & (r0 < m):
         c["put"](smark, band * tnf + t, fx.Int32(1))
 
@@ -571,7 +573,7 @@ GROUP_ROWS = 4
 HEAD_SLOTS = (
     E // 64 + 1
 )  # a lane's sorted candidates and the spent lane's pad, (key, tie word) each
-GROUP_MAX_ROWS = 128
+GROUP_MAX_ROWS = 320
 
 
 def route_groups(m):
@@ -607,15 +609,16 @@ def tail_mode(opt, m, sort, gf, nf, n_s):
 def groups_apply(on, m, sort, n_f, n_s):
     """Whether the bucket's group bit (``on``: opt & ``groups_bit(m)``) applies to a build of m rows with
     ``sort``, n_f front tasks (on the last CTAs) and n_s shared down tasks: the groups on CTAs 0 ..
-    route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs, the shared down tasks after them
-    in one round."""
+    route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs (which loop over CTAs
+    n_g .. BLOCKS - 1 when n_g + m > BLOCKS), the shared down tasks after them in one round."""
     n_g = route_groups(m)
     return bool(
         on
         and sort == "aux16"
         and m <= GROUP_MAX_ROWS
         and n_g + n_s <= BLOCKS
-        and n_g <= BLOCKS - max(n_f, m)
+        and n_g <= BLOCKS - n_f
+        and n_g < BLOCKS
     )
 
 
@@ -738,9 +741,7 @@ def route_group(
     if const_expr(nt is None):
         nt = gathered_tiles(bn)
         ntr = (L0 + bn - 1) // bn  # the tiles holding router columns
-    nth = (
-        nt if TP * nt <= 64 else (nt + 1) // 2
-    )  # a copy lane polls one tile's flag, or two
+    nth = nt if TP * nt <= 64 else (nt + 1) // 2  # a copy lane polls one tile's flag, or two
     per = E // 64
     kw = wave % GROUP_ROWS
     row = g * GROUP_ROWS + kw

@@ -71,10 +71,7 @@ def lds_floats(L):
     return 6 * L * HD + 16
 
 
-HEAD_WORDS = (
-    16,
-    HD * HD // THREADS,
-)  # i32 words of f_b, f32 words of state: ``head_issue``'s vectors
+HEAD_WORDS = (16, HD * HD // THREADS)  # i32 words of f_b, f32 words of state: ``head_issue``'s vectors
 
 
 def head_issue(a, req, h, tid, kpt=KPT):

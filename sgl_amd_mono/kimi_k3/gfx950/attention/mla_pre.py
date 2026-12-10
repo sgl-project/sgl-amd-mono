@@ -53,6 +53,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
@@ -60,6 +61,7 @@ from sgl_amd_mono.common.ops import (
     bf_hi,
     bf_lo,
     hw_rsq,
+    load_ptr64,
     row_sum,
     rsrc,
 )
@@ -71,15 +73,20 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import Mailbox, sreg
+from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, LDS_PAD, NA, ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     f32_of,
+    rearm_final,
     slice_loads,
+    slice_loads_split,
     stage_gate,
     stage_mix,
+    stage_reduce_final_half,
     stage_slice,
+    stage_slice_blocks,
+    stage_slice_prefix,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
@@ -159,6 +166,10 @@ class MlaPreBuild:
     # stage 1 / 2's weights (w_qkv, w_g, w_k, w_p, w_qb, w_iq) in MFMA operand
     # tiles (wfmt.tile_bf16): a wave load reads one 1 KB piece; the same bits
     tiled: bool = False
+    # reduce the previous K2's deferred sentinel FINAL partials into prefix
+    reduce_final: bool = False
+    fault_site: int = 0
+    fault_after: int = 0
 
 
 def scratch_layout(key: MlaPreBuild) -> dict:
@@ -512,9 +523,18 @@ def build(key: MlaPreBuild):
     lay = scratch_layout(key)
     assert s * (HIDDEN + LDS_PAD) * 2 <= 136 * 1024 and s <= 8
 
+    k2_flags_off = k2_finals_off = k2_sent_half = 0
+    if key.reduce_final:
+        from sgl_amd_mono.kimi_k3.gfx950 import layer as k2_mod
+
+        k2_flags_off = k2_mod.flags_offset()
+        k2_finals_off = k2_mod.sent_offset() + k2_mod.sent_layout()["finals"][0]
+        k2_sent_half = k2_mod.sent_half_bytes()
+
     @fx.struct
     class AttnLds:
         vals: fx.Array[fx.Float32, s * ns * COLS, 16]
+        dl: fx.Array[fx.Float32, s * COLS if key.reduce_final else 1, 16]
 
     @fx.struct
     class GemvLds:
@@ -535,6 +555,7 @@ def build(key: MlaPreBuild):
         f"k3_mono_mla_pre_s{s}_nb{key.nblocks}_w{int(key.write_idx >= 0)}_t{int(key.timeline)}"
         + ("_qn" if key.qn else "")
         + ("_ti" if key.tiled else "")
+        + ("_rf" if key.reduce_final else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -543,99 +564,136 @@ def build(key: MlaPreBuild):
         ares_qk: Int64, in_nw: Int64, w_qkv: Int64, w_g: Int64, w_k: Int64, w_p: Int64,
         w_qb: Int64, w_iq: Int64, q_nw: Int64, kv_nw: Int64, q: Int64, latent: Int64,
         k_nope: Int64, q_lora: Int64, gate: Int64, idx_q: Int64, idx_k: Int64,
-        idx_w: Int64, w_kc: Int64, qn: Int64, scratch: Int64, layer: Int32,
-        epoch: Int64, tl: Int64,
+        idx_w: Int64, w_kc: Int64, qn: Int64, scratch: Int64, peers: Int64, rank: Int32,
+        layer: Int32, epoch: Int64, tl: Int64,
     ):  # fmt: skip
         _ = keyed
-        tid = fx.thread_idx.x
-        bid = fx.block_idx.x
-        alloc = fx.SharedAllocator()
-        lds = alloc.allocate(Smem).peek()
-        role = alloc.allocate(RoleLds)
-        al, gl = role.attn.peek(), role.gemv.peek()
-        mb = Mailbox(step_tag(epoch, layer) - 1)
-        c = {
-            "S": s, "NS": ns, "NB": key.nblocks, "tid": tid, "bid": bid,
-            "lane": tid % 64, "wave": tid // 64, "delta": False, "debug": False,
-            "eps": key.eps, "out_eps": key.out_eps, "q_eps": key.q_eps,
-            "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False, "tiled": key.tiled,
-            "qlora_out": False, "qn": key.qn, "put": mb.put, "poll": mb.poll, "red": lds.red.ptr,
-            "vals": al.vals.ptr, "xl": gl.xl.ptr,
-            "xbuf": scratch + fx.Int64(lay["x"][0]),
-            "lat": scratch + fx.Int64(lay["lat"][0]),
-            "args": {
-                "prefix": prefix, "delta": 0, "blocks": blocks, "blk_sm": blk_sm,
-                "blk_sr": blk_sr, "ares_nw": ares_nw, "ares_qk": ares_qk, "in_nw": in_nw,
-                "x_dbg": 0, "w_qkv": w_qkv, "w_g": w_g, "w_k": w_k, "w_p": w_p,
-                "w_qb": w_qb, "w_iq": w_iq, "q_nw": q_nw, "kv_nw": kv_nw, "q": q,
-                "latent": latent, "k_nope": k_nope, "q_lora": q_lora, "gate": gate,
-                "idx_q": idx_q, "idx_k": idx_k, "idx_w": idx_w, "w_kc": w_kc, "qn": qn,
-            },
-        }  # fmt: skip
-        for region in ("part", "wgt", "msq", "xrdy", "ss", "qrdy"):
-            c[region] = sreg(scratch, lay[region][0], region)
-        on, tls = key.timeline, lds.tls.ptr
-        c["on"], c["tls"] = on, tls
-        stamp_begin(on, tls, tid, TL_POINTS)
-        if bid < NA:
-            # every round's block / prefix words before the first LDS store, and
-            # the mix's norm words across the seam's waits
-            sld = slice_loads(c, bid)
-            stage_slice(c, bid, sld)
-            stamp(on, tls, tid, 1)
-            if bid < s:
-                stage_gate(c, bid)
-            stamp(on, tls, tid, 2)
-            stage_mix(c, bid, sld)
-            stamp(on, tls, tid, 3)
-            # no weights across the seam: its polls and stores would wait for them
-            if const_expr(key.qn):
-                # an absorb task's tile (the first 48 seam CTAs), with the CTA's
-                # other weights: there long before the head's q_b rows
-                ops3 = s3_loads(c, bid)
-            if bid < S1_EXTRA:
-                # one of stage 1's 38 groups past the 200 stage-1 CTAs, and no
-                # stage 2: this CTA starts late and its weights take as long
-                ge = bid + NCTA1
-                opse = s1_loads(c, ge)
-                load_x(c)
-                stage1(c, ge, opse)
-                stamp(on, tls, tid, 4)
-            if bid >= S1_EXTRA:
-                # stage-2 groups alone: in flight until the q groups' squares
-                hs = [H_SEAM0 + (bid - S1_EXTRA) * H_SEAM + i for i in range(H_SEAM)]
-                stage2s(c, hs, [s2_loads(c, h) for h in hs])
-            if const_expr(key.qn):  # noqa: SIM102 (traced: `and` does not combine traced values)
-                if bid < S3_TASKS:
-                    stage3(c, bid, ops3)
-        if bid >= NA:
-            g0 = bid - NA
-            if g0 < G_Q:
-                # a q group: its weights alone ahead of the x poll, and its two
-                # stage-2 groups' behind its squares
-                ops = s1_loads(c, g0)
-                load_x(c)
-                stage1(c, g0, ops)
-                stamp(on, tls, tid, 4)
-                hq = [H_Q0 + g0, H_Q0 + G_Q + g0]
-                stage2s(c, hq, [s2_loads(c, h) for h in hq])
-            if g0 >= G_Q:
-                # a kv / rope / gate / indexer group, and a stage-2 group's
-                # weights at launch too; a second one's after its stage 1
-                opn = s1_loads(c, g0)
-                opn2 = s2_loads(c, g0 - G_Q)
-                load_x(c)
-                stage1(c, g0, opn)
-                stamp(on, tls, tid, 4)
-                hn = ((g0 >= H_N_G0) & (g0 < H_N_G0 + H_N)).select(
-                    H_N1 + g0 - H_N_G0, fx.Int32(S2)
-                )
-                stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
-        stamp(on, tls, tid, 5)
-        if bid == KV_CTA:
-            stage_kv(c)
-        stamp(on, tls, tid, 7)
-        stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
+        own = load_ptr64(peers, rank) if key.reduce_final else fx.Int64(0)
+        with guard.scope(
+            guard.Guard(
+                epoch,
+                own=own,
+                peers=peers,
+                rank=rank,
+                npes=8,
+                flags_offset=k2_flags_off,
+                fault_site=key.fault_site or None,
+                fault_after=key.fault_after,
+            )
+            if key.reduce_final
+            else None
+        ):
+            tid = fx.thread_idx.x
+            bid = fx.block_idx.x
+            alloc = fx.SharedAllocator()
+            lds = alloc.allocate(Smem).peek()
+            role = alloc.allocate(RoleLds)
+            al, gl = role.attn.peek(), role.gemv.peek()
+            mb = Mailbox(step_tag(epoch, layer) - 1)
+            c = {
+                "S": s, "NS": ns, "NB": key.nblocks, "tid": tid, "bid": bid,
+                "lane": tid % 64, "wave": tid // 64, "delta": key.reduce_final, "debug": False,
+                "eps": key.eps, "out_eps": key.out_eps, "q_eps": key.q_eps,
+                "kv_eps": key.kv_eps, "write_idx": key.write_idx, "gate_local": False, "tiled": key.tiled,
+                "qlora_out": False, "qn": key.qn, "put": mb.put, "poll": mb.poll, "red": lds.red.ptr,
+                "vals": al.vals.ptr, "xl": gl.xl.ptr,
+                "xbuf": scratch + fx.Int64(lay["x"][0]),
+                "lat": scratch + fx.Int64(lay["lat"][0]),
+                "args": {
+                    "prefix": prefix, "delta": 0, "blocks": blocks, "blk_sm": blk_sm,
+                    "blk_sr": blk_sr, "ares_nw": ares_nw, "ares_qk": ares_qk, "in_nw": in_nw,
+                    "x_dbg": 0, "w_qkv": w_qkv, "w_g": w_g, "w_k": w_k, "w_p": w_p,
+                    "w_qb": w_qb, "w_iq": w_iq, "q_nw": q_nw, "kv_nw": kv_nw, "q": q,
+                    "latent": latent, "k_nope": k_nope, "q_lora": q_lora, "gate": gate,
+                    "idx_q": idx_q, "idx_k": idx_k, "idx_w": idx_w, "w_kc": w_kc, "qn": qn,
+                },
+            }  # fmt: skip
+            if const_expr(key.reduce_final):
+                c["delta_lds"] = al.dl.ptr
+                lpar = fx.Int64((layer - 1) % 2) * k2_sent_half
+                c["finals_own"] = shift(preg(own, k2_finals_off, "finals"), lpar)
+            for region in ("part", "wgt", "msq", "xrdy", "ss", "qrdy"):
+                c[region] = sreg(scratch, lay[region][0], region)
+            on, tls = key.timeline, lds.tls.ptr
+            c["on"], c["tls"] = on, tls
+            stamp_begin(on, tls, tid, TL_POINTS)
+            if bid < NA:
+                if const_expr(key.reduce_final):
+                    sld = slice_loads_split(c, bid)
+                    stage_reduce_final_half(c, bid)
+                    stage_slice_blocks(c, bid, sld)
+                    gpu.barrier()
+                    stamp(on, tls, tid, 1)
+                    stage_slice_prefix(c, bid, sld)
+                    if bid < s:
+                        stage_gate(c, bid)
+                    stamp(on, tls, tid, 2)
+                    stage_mix(c, bid, sld)
+                    stamp(on, tls, tid, 3)
+                else:
+                    # every round's block / prefix words before the first LDS store, and
+                    # the mix's norm words across the seam's waits
+                    sld = slice_loads(c, bid)
+                    stage_slice(c, bid, sld)
+                    stamp(on, tls, tid, 1)
+                    if bid < s:
+                        stage_gate(c, bid)
+                    stamp(on, tls, tid, 2)
+                    stage_mix(c, bid, sld)
+                    stamp(on, tls, tid, 3)
+                # no weights across the seam: its polls and stores would wait for them
+                if const_expr(key.qn):
+                    # an absorb task's tile (the first 48 seam CTAs), with the CTA's
+                    # other weights: there long before the head's q_b rows
+                    ops3 = s3_loads(c, bid)
+                if bid < S1_EXTRA:
+                    # one of stage 1's 38 groups past the 200 stage-1 CTAs, and no
+                    # stage 2: this CTA starts late and its weights take as long
+                    ge = bid + NCTA1
+                    opse = s1_loads(c, ge)
+                    load_x(c)
+                    stage1(c, ge, opse)
+                    stamp(on, tls, tid, 4)
+                if bid >= S1_EXTRA:
+                    # stage-2 groups alone: in flight until the q groups' squares
+                    hs = [H_SEAM0 + (bid - S1_EXTRA) * H_SEAM + i for i in range(H_SEAM)]
+                    stage2s(c, hs, [s2_loads(c, h) for h in hs])
+                if const_expr(key.qn):  # noqa: SIM102 (traced: `and` does not combine traced values)
+                    if bid < S3_TASKS:
+                        stage3(c, bid, ops3)
+            if bid >= NA:
+                g0 = bid - NA
+                if g0 < G_Q:
+                    # a q group: its weights alone ahead of the x poll, and its two
+                    # stage-2 groups' behind its squares
+                    ops = s1_loads(c, g0)
+                    load_x(c)
+                    stage1(c, g0, ops)
+                    stamp(on, tls, tid, 4)
+                    hq = [H_Q0 + g0, H_Q0 + G_Q + g0]
+                    stage2s(c, hq, [s2_loads(c, h) for h in hq])
+                if g0 >= G_Q:
+                    # a kv / rope / gate / indexer group, and a stage-2 group's
+                    # weights at launch too; a second one's after its stage 1
+                    opn = s1_loads(c, g0)
+                    opn2 = s2_loads(c, g0 - G_Q)
+                    load_x(c)
+                    stage1(c, g0, opn)
+                    stamp(on, tls, tid, 4)
+                    if bid == KV_CTA:
+                        stage_kv(c)
+                    hn = ((g0 >= H_N_G0) & (g0 < H_N_G0 + H_N)).select(
+                        H_N1 + g0 - H_N_G0, fx.Int32(S2)
+                    )
+                    stage2s(c, [g0 - G_Q, hn], [opn2, s2_loads(c, hn)])
+            if const_expr(key.reduce_final):
+                # Re-arm sentinel FINAL words on non-stage3 CTAs (NA .. 2*NA-1),
+                # which all waited on every xrdy[0..NA-1] inside load_x(c).
+                if (bid >= NA) & (bid < 2 * NA):
+                    rearm_final(c, bid - NA)
+            stamp(on, tls, tid, 5)
+            stamp(on, tls, tid, 7)
+            stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
     @flyc.jit
     def launch(
@@ -643,14 +701,14 @@ def build(key: MlaPreBuild):
         ares_qk: Int64, in_nw: Int64, w_qkv: Int64, w_g: Int64, w_k: Int64, w_p: Int64,
         w_qb: Int64, w_iq: Int64, q_nw: Int64, kv_nw: Int64, q: Int64, latent: Int64,
         k_nope: Int64, q_lora: Int64, gate: Int64, idx_q: Int64, idx_k: Int64,
-        idx_w: Int64, w_kc: Int64, qn: Int64, scratch: Int64, layer: Int32,
-        epoch: Int64, tl: Int64, stream: fx.Stream = _STREAM,
+        idx_w: Int64, w_kc: Int64, qn: Int64, scratch: Int64, peers: Int64, rank: Int32,
+        layer: Int32, epoch: Int64, tl: Int64, stream: fx.Stream = _STREAM,
     ):  # fmt: skip
         _ = keyed
         mla_pre(
             prefix, blocks, blk_sm, blk_sr, ares_nw, ares_qk, in_nw, w_qkv, w_g, w_k,
             w_p, w_qb, w_iq, q_nw, kv_nw, q, latent, k_nope, q_lora, gate, idx_q, idx_k,
-            idx_w, w_kc, qn, scratch, layer, epoch, tl,
+            idx_w, w_kc, qn, scratch, peers, rank, layer, epoch, tl,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     _BUILDS[key] = launch
@@ -662,7 +720,18 @@ def ptr(t):
 
 
 def mla_pre_launch(
-    key: MlaPreBuild, *, prefix, blocks, w, out, scratch, layer, epoch, tl=None
+    key: MlaPreBuild,
+    *,
+    prefix,
+    blocks,
+    w,
+    out,
+    scratch,
+    layer,
+    epoch,
+    tl=None,
+    peers=None,
+    rank: int = 0,
 ):
     """Host launcher. ``w``: ares_nw, ares_qk, in_nw, w_qkv [2112, 7168], w_g
     [1536, 7168], w_k [128, 7168], w_p [32, 7168], w_qb [2304, 1536], w_iq
@@ -700,6 +769,6 @@ def mla_pre_launch(
         out["q"].data_ptr(), out["latent"].data_ptr(), out["k_nope"].data_ptr(),
         ptr(out.get("q_lora")), out["gate"].data_ptr(), out["idx_q"].data_ptr(),
         out["idx_k"].data_ptr(), out["idx_w"].data_ptr(), ptr(w.get("w_kc")),
-        ptr(out.get("qn")), scratch.data_ptr(), layer,
+        ptr(out.get("qn")), scratch.data_ptr(), ptr(peers), rank, layer,
         epoch.data_ptr(), ptr(tl), torch.cuda.current_stream(),
     )  # fmt: skip

@@ -35,11 +35,12 @@ PINNED = {
         "_Built.language_forward",
     ),
     ("KimiK3LinearModel", "forward"): (
-        "de1b4a8b58f8678a",
+        "fb98ed8cc9ad0647",
         "_Built._backbone",
     ),
     ("KimiK3DecoderLayer", "forward"): (
-        "373da46f0dd3bf07",
+        # SGLang #54827: KDA DWDP hook wait_issued() -> on_attn_end(layer_idx) (unused on routed steps)
+        "512c32231c5017bf",
         "_Built._layer",
     ),
     ("KimiK3DecoderLayer", "_run_self_attn"): (

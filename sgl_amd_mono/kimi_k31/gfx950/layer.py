@@ -194,12 +194,8 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
 
 
 _BUILDS: dict = {}
-EARLY_CNT = (
-    16  # counters(): words past the sort's two, for OPT_HEADS_EARLY's half tiles
-)
-ROUTER_CNT = (
-    4  # counters(): front tiles an OPT_ROUTER_TILES build may add (mf.front_tiles)
-)
+EARLY_CNT = 16  # counters(): words past the sort's two, for OPT_HEADS_EARLY's half tiles
+ROUTER_CNT = 4  # counters(): front tiles an OPT_ROUTER_TILES build may add (mf.front_tiles)
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
 
@@ -447,7 +443,8 @@ def kda_layer(
         and ip_fmt == wfmt.BF16
         and not ip_split
         and tmi == 1
-        and gi.bm % 32 == 0
+        and gi.bm % 64 == 0
+        and gi.bn % 64 == 0
         and m > gi.bm // 2
         and k1.PROJ % gi.bn == 0
         and k1.FA_0 == 4 * k1.PROJ
@@ -460,9 +457,7 @@ def kda_layer(
     ne_tiles = 2 + 4 * n_e  # early column tiles: f_a, beta, then (head, part)
     ne_tasks = ne_tiles * 2 * gi.ks
     nn_ct = ip_ct - n_e  # the other column tiles a part
-    w_ec = (
-        cnt_end + 2
-    ) * CNT_STRIDE  # early tiles' second-half counters (counters(): EARLY_CNT words)
+    w_ec = (cnt_end + 2) * CNT_STRIDE  # early tiles' second-half counters (counters(): EARLY_CNT words)
     assert ne_tiles <= EARLY_CNT
     # opt: no MFMA for a tile's 16-row units wholly past row m (mma_tile's pad_skip), a stage whose tiles hold one
     ps_u, ps_i, ps_o, ps_f, ps_s = (
@@ -816,9 +811,7 @@ def kda_layer(
                     write_a,
                     capture,
                     t1,
-                    gcache=sp(a2, "gcache")
-                    if const_expr(gram_cached is not None)
-                    else None,
+                    gcache=sp(a2, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached[0] if const_expr(gram_cached is not None) else 0,
                 )
             stamp(timeline, tls, tid, 3)
@@ -1000,9 +993,7 @@ def kda_layer(
                         w_ip_lim,
                         w_ip_n0,
                     )
-                    pre._rows_wait(
-                        ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i
-                    )
+                    pre._rows_wait(ca, "agf_own", m0, gi.bm, m, (sk * kti) // SL, nown_i)
                     mma_tile(
                         tid,
                         xa,
@@ -1099,18 +1090,7 @@ def kda_layer(
                 n0 = (tile % tno) * go.bn
                 a4 = ka("core", "wo", "acc_o", "cnt", "kda_tab")
                 wpre = w_preload(
-                    tid,
-                    a4.wo,
-                    KO,
-                    H,
-                    n0,
-                    sk * kto,
-                    kto,
-                    go.bm,
-                    go.bn,
-                    DEPTH,
-                    None,
-                    o_fmt,
+                    tid, a4.wo, KO, H, n0, sk * kto, kto, go.bm, go.bn, DEPTH, None, o_fmt
                 )
                 _heads_wait(ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD)
                 o_scale = (
@@ -1214,9 +1194,7 @@ def kda_layer(
                     False,
                     CM_DEV if write_a else 0,
                     H,
-                    gcache=sp(a5r, "gcache")
-                    if const_expr(gram_cached is not None)
-                    else None,
+                    gcache=sp(a5r, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached[1] if const_expr(gram_cached is not None) else 0,
                 )
             stamp(timeline, tls, tid, 8)
@@ -1260,17 +1238,7 @@ def kda_layer(
                     n0 = (tile % tnf) * gf.bn
                     a6 = ka("wf", "cnt", "scratch")
                     wpre = w_preload(
-                        tid,
-                        a6.wf,
-                        H,
-                        nf,
-                        n0,
-                        sk * ktf,
-                        ktf,
-                        gf.bm,
-                        gf.bn,
-                        DEPTH,
-                        wrow_f,
+                        tid, a6.wf, H, nf, n0, sk * ktf, ktf, gf.bm, gf.bn, DEPTH, wrow_f
                     )
                     post._front_wait(
                         co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
@@ -1458,21 +1426,39 @@ def kda_layer(
                             sr(a7h, "srtmk"),
                         )
             stamp(timeline, tls, tid, 10)
-            for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
-                a8 = ka("scratch")
-                mf.situ_row(
-                    cf,
-                    row,
-                    m,
-                    rbf,
-                    tnf,
-                    gf.bn,
-                    sp(a8, "sgu"),
-                    sr(a8, "smark"),
-                    sp(a8, "hbuf"),
-                    sr(a8, "hmark"),
-                    t0=ft["t0"] if router else None,
-                )
+            if const_expr(tail_grp and n_g + m > BLOCKS):
+                if bid >= n_g:
+                    for row in range(bid - n_g, m, BLOCKS - n_g):
+                        a8 = ka("scratch")
+                        mf.situ_row(
+                            cf,
+                            row,
+                            m,
+                            rbf,
+                            tnf,
+                            gf.bn,
+                            sp(a8, "sgu"),
+                            sr(a8, "smark"),
+                            sp(a8, "hbuf"),
+                            sr(a8, "hmark"),
+                            t0=ft["t0"] if router else None,
+                        )
+            else:
+                for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
+                    a8 = ka("scratch")
+                    mf.situ_row(
+                        cf,
+                        row,
+                        m,
+                        rbf,
+                        tnf,
+                        gf.bn,
+                        sp(a8, "sgu"),
+                        sr(a8, "smark"),
+                        sp(a8, "hbuf"),
+                        sr(a8, "hmark"),
+                        t0=ft["t0"] if router else None,
+                    )
             if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()
                 if bid == sort_cta:
@@ -1547,9 +1533,7 @@ def kda_layer(
             if const_expr(timeline):
                 a = ka("scratch", "slot_i")
                 # "slots": a record a launch slot (a live server's step keeps every layer's)
-                tl_b = (
-                    a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
-                )
+                tl_b = a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
                 stamp_flush(timeline, tls, sp(a, "tl"), tid, tl_b, TL_POINTS)
 
     ka = KernArgs(
@@ -1649,14 +1633,11 @@ def counters(m, cfg, nf):
     """int32 tile counters a layer build uses (up, in_proj, o_proj tiles)."""
     gu, gi, go, gf = cfg.up, cfg.inp, cfg.oproj, cfg.front
     return (
-        (
-            ((m + gu.bm - 1) // gu.bm) * (SL // gu.bn)
-            + ((m + gi.bm - 1) // gi.bm) * ((k1.NPROJ + gi.bn - 1) // gi.bn)
-            + ((m + go.bm - 1) // go.bm) * (H // go.bn)
-            + ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn)
-            + 2  # sort builds: rows routed, sort launches
-            + EARLY_CNT  # OPT_HEADS_EARLY builds: the second row half of an early in_proj tile
-            + ROUTER_CNT  # OPT_ROUTER_TILES builds: the front's tiles past the uniform ones
-        )
-        * CNT_STRIDE
-    )
+        ((m + gu.bm - 1) // gu.bm) * (SL // gu.bn)
+        + ((m + gi.bm - 1) // gi.bm) * ((k1.NPROJ + gi.bn - 1) // gi.bn)
+        + ((m + go.bm - 1) // go.bm) * (H // go.bn)
+        + ((m + gf.bm - 1) // gf.bm) * ((nf + gf.bn - 1) // gf.bn)
+        + 2  # sort builds: rows routed, sort launches
+        + EARLY_CNT  # OPT_HEADS_EARLY builds: the second row half of an early in_proj tile
+        + ROUTER_CNT  # OPT_ROUTER_TILES builds: the front's tiles past the uniform ones
+    ) * CNT_STRIDE

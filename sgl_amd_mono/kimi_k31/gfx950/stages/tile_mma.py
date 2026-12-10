@@ -133,9 +133,7 @@ def _x_piece(live, r, word, cm):
     """An x piece of a row below m (``live``); a row past m: zeros, no load (``pad_skip``)."""
     v = fx.Vector.filled(4, 0, fx.Int32)
     if live:
-        v = fx.Vector(
-            bo.buffer_load(r, word, vec_width=4, dtype=T.i32, cache_modifier=cm)
-        )
+        v = fx.Vector(bo.buffer_load(r, word, vec_width=4, dtype=T.i32, cache_modifier=cm))
     return v
 
 
@@ -155,10 +153,7 @@ def _x_zero(tid, xs, bm, d0):
     if (tid < 16 * per) & (zr >= 0) & (zr < bm) & (zr < ((d0 + 15) // 16) * 16):
         fx.ptr_store(
             fx.Vector.filled(4, 0, fx.Int32),
-            xs
-            + ((tid % per) // (RW // 4)) * bm * RW
-            + zr * RW
-            + ((tid % per) % (RW // 4)) * 4,
+            xs + ((tid % per) // (RW // 4)) * bm * RW + zr * RW + ((tid % per) % (RW // 4)) * 4,
         )
 
 
@@ -458,7 +453,9 @@ def standalone(
         else:
             emit = None
             lin = atomic_lin(out, n, n0, m, n, mode == "linbf")
-        wpre = w_preload(tid, w, k, n, n0, sk * kt, kt, bm, bn, depth) if pre else None
+        wpre = (
+            w_preload(tid, w, k, n, n0, sk * kt, kt, bm, bn, depth) if pre else None
+        )
         mma_tile(
             tid,
             x,
