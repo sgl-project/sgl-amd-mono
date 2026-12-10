@@ -22,6 +22,7 @@ Contract (identical to ``sgl_amd_mono/muse_spark/draft.py`` and ``kimi_k31/wide.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
 import math
@@ -209,6 +210,43 @@ def _capture_stock_methods() -> dict[
 _STOCK_CLASS_METHODS: dict[
     tuple[type, str], tuple[object, object, Path, str, str, bool]
 ] = _capture_stock_methods()
+# The SGLang draft sources this module reproduces (``_attn_pre_o_proj``,
+# ``_Draft.forward`` and the fused o_proj/post-norm/MLP launch), pinned by
+# ``source_digest``. A draft whose installed source differs runs the stock forward.
+# Update a digest only after checking the upstream diff against the reproduction.
+REVIEWED_SOURCES: dict[tuple[str, str, str], str] = {
+    ("sglang.srt.models.dflash", "DFlashAttention", "forward"): "12257cbeb8ca1262",
+    (
+        "sglang.srt.models.dflash",
+        "DFlashAttention",
+        "apply_attention_output",
+    ): "4d9ea2aabf7c7bf1",
+    ("sglang.srt.models.dflash", "DFlashMLP", "forward"): "4c922b884dab5c2e",
+    ("sglang.srt.models.dflash", "DFlashDecoderLayer", "forward"): "4a88c89a4f06e579",
+    ("sglang.srt.models.dflash", "DFlashDraftModel", "forward"): "fa08862b460a7177",
+    ("sglang.srt.models.dspark", "DSparkDraftModel", "forward"): "fa08862b460a7177",
+}
+
+
+def source_digest(fn) -> str:
+    """Short sha256 of ``fn``'s source (``inspect`` unwraps decorators)."""
+    return hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()[:16]
+
+
+def _source_drift_reasons() -> list[str]:
+    reasons = []
+    for (mod_name, cls_name, attr), want in REVIEWED_SOURCES.items():
+        where = f"{mod_name}.{cls_name}.{attr}"
+        try:
+            got = source_digest(getattr(getattr(sys.modules[mod_name], cls_name), attr))
+        except Exception as exc:
+            reasons.append(f"{where}: source unavailable ({type(exc).__name__})")
+            continue
+        if got != want:
+            reasons.append(f"{where} source {got} is not the reviewed {want}")
+    return reasons
+
+
 _STOCK_MODULE_CALL = torch.nn.Module.__call__
 _STOCK_MODULE_CALL_CODE = getattr(_STOCK_MODULE_CALL, "__code__", None)
 _STOCK_MODULE_CALL_IMPL = torch.nn.Module._call_impl
@@ -902,7 +940,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.models.dspark import DSparkDraftModel
     from sglang.srt.runtime_context import get_parallel
 
-    reasons: list[str] = []
+    reasons: list[str] = _source_drift_reasons()
     if (
         not _is_stock_sglang_method(DSparkDraftModel, "forward")
         or getattr(type(model), "forward", None) is not DSparkDraftModel.forward
@@ -1161,6 +1199,7 @@ def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Ten
             qkv.new_empty((qkv.shape[0], attn.kv_size)),
             qkv.new_empty((qkv.shape[0], attn.kv_size)),
         )
+        q = qkv.new_empty((qkv.shape[0], attn.q_size))
         table_qk_norm_rope_(
             qkv,
             positions,
@@ -1172,8 +1211,8 @@ def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Ten
             attn.head_dim,
             attn.q_norm.variance_epsilon,
             kv_out=kv_out,
+            q_out=q,
         )
-        q = qkv[:, : attn.q_size]
         k, v = kv_out
     else:
         from sglang.srt.models.dflash import apply_qk_norm
@@ -1391,7 +1430,9 @@ class DraftRunner:
 
         res_out = self.res_buf[layer_i % 2]
         if layer_i == NUM_LAYERS - 1:
-            # Fresh invocation-owned output so retained results never alias across forwards.
+            # Not h_buf: an eager forward's result stays valid across later forwards.
+            # Under graph replay this is the captured output, which (like every
+            # graph output) the next replay overwrites.
             h_out = torch.empty((rows, dpm.H), dtype=torch.bfloat16, device=self.device)
         else:
             h_out = self.h_buf[layer_i % 2][:rows]
