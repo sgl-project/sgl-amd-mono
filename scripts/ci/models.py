@@ -315,10 +315,11 @@ MODELS = {
         "tp": 2,
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "TP2_ARGS"),
-        # test_glm53_kernels.py, its TP2 cases included, runs under glm53; the
-        # serving test's recipe is TP8
+        # test_glm53_kernels.py, its TP2 cases included, runs under glm53.
         "kernel_tests": [],
-        "e2e_tests": [],
+        # The recipe serves without MTP; the serving test launches its own MTP4 and
+        # MTP6 servers (glm53_tp2_mtp_server.py) for the verify steps of up to 12 rows
+        "e2e_tests": ["test/e2e/test_glm53_tp2_mtp_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 2 test/kernels/glm53/time_layers.py --kind model --rows 4 --mxfp4"
         ],
