@@ -27,10 +27,8 @@ import inspect
 import logging
 import math
 import os
-import stat
 import struct
 import sys
-import tempfile
 import types
 from pathlib import Path
 
@@ -390,193 +388,16 @@ SGLANG_READS = {
 }
 
 
-def _check_safe_ancestor(st: os.stat_result, uid: int, path: Path) -> None:
-    mode = stat.S_IMODE(st.st_mode)
-    trusted_priv = st.st_uid in (0, uid) and (mode & 0o022) == 0
-    sticky_root = st.st_uid == 0 and bool(mode & stat.S_ISVTX)
-    if not stat.S_ISDIR(st.st_mode) or not (trusted_priv or sticky_root):
-        raise RuntimeError(
-            f"FlyDSL cache ancestor permits untrusted replacement: {path}"
-        )
-
-
-def _check_safe_entries(dir_fd: int, uid: int, path: Path) -> None:
-    """Verify existing cache entries are regular files or dirs, uid-owned, and non-writable by others."""
-    walk_flags = (
-        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    )
-    dup_fd = os.open(".", walk_flags, dir_fd=dir_fd)
-    try:
-        with os.scandir(dup_fd) as entries:
-            for entry in entries:
-                try:
-                    st = os.lstat(entry.name, dir_fd=dup_fd)
-                except FileNotFoundError:
-                    continue
-                mode = stat.S_IMODE(st.st_mode)
-                is_reg = stat.S_ISREG(st.st_mode)
-                is_dir = stat.S_ISDIR(st.st_mode)
-                if not (is_reg or is_dir) or st.st_uid != uid or (mode & 0o022) != 0:
-                    raise RuntimeError(
-                        f"FlyDSL cache contains unsafe existing entry {entry.name!r}: {path}"
-                    )
-                if is_dir:
-                    try:
-                        sub_fd = os.open(entry.name, walk_flags, dir_fd=dup_fd)
-                    except FileNotFoundError:
-                        continue
-                    try:
-                        sub_st = os.fstat(sub_fd)
-                        sub_mode = stat.S_IMODE(sub_st.st_mode)
-                        if (
-                            not stat.S_ISDIR(sub_st.st_mode)
-                            or sub_st.st_uid != uid
-                            or (sub_mode & 0o022) != 0
-                        ):
-                            raise RuntimeError(
-                                f"FlyDSL cache contains unsafe existing entry {entry.name!r}: {path}"
-                            )
-                        _check_safe_entries(sub_fd, uid, path / entry.name)
-                    finally:
-                        os.close(sub_fd)
-    finally:
-        os.close(dup_fd)
-
-
-def _check_safe_leaf(leaf_fd: int, st: os.stat_result, uid: int, path: Path) -> None:
-    mode = stat.S_IMODE(st.st_mode)
-    if (
-        not stat.S_ISDIR(st.st_mode)
-        or st.st_uid != uid
-        or mode != 0o700
-        or not os.access(path, os.W_OK | os.X_OK)
-    ):
-        raise RuntimeError(
-            f"FlyDSL cache directory must be owned by uid {uid} with mode 0700: {path}"
-        )
-    _check_safe_entries(leaf_fd, uid, path)
-
-
-def _normalize_no_dotdot(raw: str) -> Path:
-    raw_path = Path(raw)
-    if ".." in raw_path.parts:
-        raise RuntimeError(f"FlyDSL cache path must not contain '..' components: {raw}")
-    if not raw_path.is_absolute():
-        cwd = Path(os.getcwd())
-        if ".." in cwd.parts:
-            raise RuntimeError(f"FlyDSL cache cwd contains '..': {cwd}")
-        raw_path = cwd / raw_path
-    clean_parts = [p for p in raw_path.parts[1:] if p not in ("", ".")]
-    return Path("/") / Path(*clean_parts) if clean_parts else Path("/")
-
-
-def _open_verified_ancestors(path: Path) -> int:
-    """Walk and verify ``/`` plus every component of ``path`` as safe ancestors, returning leaf FD."""
-    walk_flags = (
-        getattr(os, "O_PATH", os.O_RDONLY)
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    uid = os.getuid()
-    cur_fd = os.open("/", walk_flags)
-    try:
-        _check_safe_ancestor(os.fstat(cur_fd), uid, path)
-        for part in path.parts[1:]:
-            try:
-                next_fd = os.open(part, walk_flags, dir_fd=cur_fd)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"FlyDSL cache path is unsafe or inaccessible: {path}"
-                ) from exc
-            os.close(cur_fd)
-            cur_fd = next_fd
-            _check_safe_ancestor(os.fstat(cur_fd), uid, path)
-    except Exception:
-        os.close(cur_fd)
-        raise
-    return cur_fd
-
-
-def _verify_private_cache_dir(path: Path) -> None:
-    parts = path.parts[1:]
-    if not parts:
-        raise RuntimeError(f"FlyDSL cache path cannot be filesystem root: {path}")
-    uid = os.getuid()
-    leaf_flags = (
-        getattr(os, "O_PATH", os.O_RDONLY)
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    parent_fd = _open_verified_ancestors(path.parent)
-    try:
-        try:
-            leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=parent_fd)
-        except OSError as exc:
-            raise RuntimeError(
-                f"FlyDSL cache path is unsafe or inaccessible: {path}"
-            ) from exc
-        try:
-            _check_safe_leaf(leaf_fd, os.fstat(leaf_fd), uid, path)
-        finally:
-            os.close(leaf_fd)
-    finally:
-        os.close(parent_fd)
-
-
-def _resolve_raw_temp_parent() -> Path:
-    """Reject raw '..' in TMPDIR/TEMP/TMP before letting tempfile select a usable parent."""
-    for var in ("TMPDIR", "TEMP", "TMP"):
-        raw = os.environ.get(var)
-        if raw:
-            _normalize_no_dotdot(raw)
-    return _normalize_no_dotdot(tempfile.gettempdir())
-
-
 def _ensure_writable_flydsl_cache() -> None:
-    uid = os.getuid()
-    leaf_name = f"flydsl_cache_{uid}"
+    """Point FlyDSL at a writable cache (aiter sets a read-only one), as the other
+    sgl-amd-mono runners do; a writable configured cache is used as is, like the
+    kimi_k31 wide launch."""
     cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if cur:
-        cur_path = _normalize_no_dotdot(cur)
-        literal_fallback: Path | None = None
-        try:
-            literal_fallback = _resolve_raw_temp_parent() / leaf_name
-        except Exception:
-            literal_fallback = None
-        is_fallback_target = literal_fallback is not None and (
-            cur_path == literal_fallback
-            or cur_path.resolve(strict=False) == literal_fallback
-        )
-        if not is_fallback_target:
-            _verify_private_cache_dir(cur_path)
-            os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(cur_path)
-            return
-    temp_parent = _resolve_raw_temp_parent()
-    fallback = temp_parent / leaf_name
-    leaf_flags = (
-        getattr(os, "O_PATH", os.O_RDONLY)
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    parent_fd = _open_verified_ancestors(temp_parent)
-    try:
-        try:
-            os.mkdir(leaf_name, mode=0o700, dir_fd=parent_fd)
-        except FileExistsError:
-            pass
-        try:
-            leaf_fd = os.open(leaf_name, leaf_flags, dir_fd=parent_fd)
-        except OSError as exc:
-            raise RuntimeError(
-                f"FlyDSL cache path is unsafe or inaccessible: {fallback}"
-            ) from exc
-        try:
-            _check_safe_leaf(leaf_fd, os.fstat(leaf_fd), uid, fallback)
-        finally:
-            os.close(leaf_fd)
-    finally:
-        os.close(parent_fd)
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(fallback)
+    if cur and os.access(cur, os.W_OK):
+        return
+    path = Path.home() / ".flydsl" / "cache"
+    path.mkdir(parents=True, exist_ok=True)
+    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
 
 
 def _is_exact_int(value, want: int) -> bool:

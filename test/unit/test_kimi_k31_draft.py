@@ -2,7 +2,6 @@
 """Unit tests for Kimi-K3.1 DSpark draft monokernel spec, plan, and forward wiring."""
 
 import os
-import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -895,91 +894,29 @@ def test_build_votes_and_draft_forward_routing():
     assert len(calls) == 1 + draft.NUM_LAYERS
 
 
-def test_flydsl_cache_rejects_unsafe_permissions_and_symlinks(tmp_path, monkeypatch):
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", "")
-    monkeypatch.delenv("TMPDIR", raising=False)
-    monkeypatch.delenv("TEMP", raising=False)
-    monkeypatch.delenv("TMP", raising=False)
-    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
-
-    cache_path = tmp_path / f"flydsl_cache_{os.getuid()}"
-    cache_path.mkdir(mode=0o755)
-    cache_path.chmod(0o755)
-    with pytest.raises(RuntimeError, match="mode 0700"):
-        draft._ensure_writable_flydsl_cache()
-
-    cache_path.rmdir()
-    real_target = tmp_path / "real_target"
-    real_target.mkdir(mode=0o700)
-    cache_path.symlink_to(real_target)
-    with pytest.raises(RuntimeError, match="unsafe or inaccessible"):
-        draft._ensure_writable_flydsl_cache()
-
-    cache_path.unlink()
+def test_flydsl_cache_keeps_a_writable_shared_dir(tmp_path, monkeypatch):
+    """A writable configured cache is used as is, like the kimi_k31 wide launch,
+    even when it is not private (aiter's shared jit cache is 0755)."""
+    shared = tmp_path / "flydsl_cache"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(shared))
     draft._ensure_writable_flydsl_cache()
-    assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(cache_path.resolve())
+    assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(shared)
 
-    alias = tmp_path / "cache_alias"
-    alias.symlink_to(cache_path)
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(alias))
+
+@pytest.mark.parametrize("configured", ["", "read_only"])
+def test_flydsl_cache_falls_back_to_home(tmp_path, monkeypatch, configured):
+    home = tmp_path / "home"
+    monkeypatch.setattr(draft.Path, "home", lambda: home)
+    if configured:
+        monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / configured))
+        monkeypatch.setattr(draft.os, "access", lambda path, mode: False)
+    else:
+        monkeypatch.delenv("FLYDSL_RUNTIME_CACHE_DIR", raising=False)
     draft._ensure_writable_flydsl_cache()
-    assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(cache_path.resolve())
-
-    cache_path.chmod(0o755)
-    with pytest.raises(RuntimeError, match="mode 0700"):
-        draft._ensure_writable_flydsl_cache()
-
-    dirty_cache = tmp_path / "dirty_private_cache"
-    dirty_cache.mkdir(mode=0o700)
-    dirty_cache.chmod(0o700)
-    bad_file = dirty_cache / "artifact.so"
-    bad_file.write_bytes(b"x")
-    bad_file.chmod(0o666)
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(dirty_cache))
-    with pytest.raises(RuntimeError, match="unsafe existing entry"):
-        draft._ensure_writable_flydsl_cache()
-
-    fifo_cache = tmp_path / "fifo_private_cache"
-    fifo_cache.mkdir(mode=0o700)
-    fifo_cache.chmod(0o700)
-    os.mkfifo(fifo_cache / "pipe", 0o600)
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(fifo_cache))
-    with pytest.raises(RuntimeError, match="unsafe existing entry"):
-        draft._ensure_writable_flydsl_cache()
-
-    good_explicit = tmp_path / "good_explicit_cache"
-    good_explicit.mkdir(mode=0o700)
-    good_explicit.chmod(0o700)
-    cache_path.rmdir()
-    cache_path.symlink_to(good_explicit)
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(good_explicit))
-    draft._ensure_writable_flydsl_cache()
-    assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(good_explicit)
-    cache_path.unlink()
-
-    bad_parent = tmp_path / "writable_parent"
-    bad_parent.mkdir(mode=0o777)
-    bad_parent.chmod(0o777)
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", "")
-    monkeypatch.setattr("tempfile.gettempdir", lambda: str(bad_parent))
-    with pytest.raises(RuntimeError, match="untrusted replacement"):
-        draft._ensure_writable_flydsl_cache()
-    assert not (bad_parent / f"flydsl_cache_{os.getuid()}").exists()
-
-    monkeypatch.undo()
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", "")
-    monkeypatch.delenv("TEMP", raising=False)
-    monkeypatch.delenv("TMP", raising=False)
-    monkeypatch.setenv("TMPDIR", f"{tmp_path}/x/../y")
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    with pytest.raises(RuntimeError, match=r"\.\."):
-        draft._ensure_writable_flydsl_cache()
-
-    monkeypatch.setenv("TMPDIR", str(tmp_path / "does_not_exist"))
-    monkeypatch.setenv("TEMP", str(tmp_path))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    draft._ensure_writable_flydsl_cache()
-    assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(cache_path)
+    assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(home / ".flydsl" / "cache")
+    assert (home / ".flydsl" / "cache").is_dir()
 
 
 def test_check_unquant_linear_reads_tp_group_world_size():
