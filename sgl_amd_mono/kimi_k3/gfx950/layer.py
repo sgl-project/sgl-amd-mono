@@ -669,7 +669,6 @@ def build(key: K2Build):
             c["tag_x"] = bool(key.opt & OPT_TAG_X)
             c["rlog_parts"] = bool(key.opt & OPT_RLOG_PARTS)
             c["batch"] = bool(key.opt & OPT_BATCH)
-            c["sdown_bal"] = bool(key.opt & OPT_SDOWN_FIRST)
             c["oproj_order"] = bool(key.opt & OPT_OPROJ_ORDER)
             c["lmsq_w1"] = bool(key.opt & OPT_LMSQ_W1)
             c["o_dead"] = bool(key.opt & OPT_O_DEAD)
