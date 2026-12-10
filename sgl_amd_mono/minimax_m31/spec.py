@@ -113,10 +113,11 @@ SGLANG_READS = {
     ),
 }
 
-# The checkpoint names of the shared experts' MXFP8 tensors
+# The checkpoint names of the shared experts' MXFP8 tensors: the NVFP4 checkpoint names the
+# scale ``weight_scale_inv``, the Quark export ``weight_scale`` (same e8m0 bytes)
 _CKPT_SHARED = re.compile(
     r"(?:language_model\.)?model\.layers\.(?P<i>\d+)\.block_sparse_moe\.shared_experts\."
-    r"(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale_inv)"
+    r"(?P<proj>gate|up|down)_proj\.(?P<kind>weight|weight_scale|weight_scale_inv)"
 )
 
 
@@ -124,12 +125,33 @@ def _text(hf_config):
     return getattr(hf_config, "text_config", None) or hf_config
 
 
+def _is_quark_export(q: dict) -> bool:
+    """A Quark export of M3.1: its attention, dense and shared-expert linears stay MXFP8
+    (fp8, block [1, 32], e8m0 scales) next to the MXFP4 routed experts, byte-identical to
+    the NVFP4 checkpoint's; the M3 Quark export lists no such per-layer config (the test
+    of SGLang's ``is_m31_quark_export``)."""
+    if str(q.get("quant_method", "")).lower() != "quark":
+        return False
+    for layer in (q.get("layer_quant_config") or {}).values():
+        w = (layer or {}).get("weight") or {}
+        if (
+            w.get("dtype") in ("fp8_e4m3", "fp8_e4m3fn")
+            and w.get("block_size") == [1, 32]
+            and "e8m0" in str(w.get("scale_type") or "")
+        ):
+            return True
+    return False
+
+
 def is_m31(hf_config) -> bool:
-    """MiniMax-M3.1-Flash's checkpoint: NVFP4 experts next to MXFP8 dense layers."""
+    """MiniMax-M3.1-Flash's checkpoint: NVFP4 experts next to MXFP8 dense layers, or the
+    Quark MXFP4 export of it."""
     q = getattr(hf_config, "quantization_config", None) or getattr(
         _text(hf_config), "quantization_config", None
     )
-    return isinstance(q, dict) and str(q.get("moe_quant_algo", "")).upper() == "NVFP4"
+    return isinstance(q, dict) and (
+        str(q.get("moe_quant_algo", "")).upper() == "NVFP4" or _is_quark_export(q)
+    )
 
 
 def config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -140,7 +162,10 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
 
     if not is_m31(hf_config):
         # the MiniMax-M3 architecture's other checkpoints (MiniMax-M3) have no kernels
-        return ["not a MiniMax-M3.1-Flash checkpoint (no NVFP4 experts)"]
+        return [
+            "not a MiniMax-M3.1-Flash checkpoint (neither NVFP4 experts nor its Quark "
+            "MXFP4 export)"
+        ]
     t = _text(hf_config)
     reasons = []
     for key, want in (
@@ -182,7 +207,8 @@ def config_disable_reasons(cfg, hf_config) -> list[str]:
 def load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
     """Keep this rank's shard of each sparse layer's MXFP8 shared expert, by its
     checkpoint name (``...layers.{i}.block_sparse_moe.shared_experts.{gate,up,down}_proj
-    .{weight,weight_scale_inv}``): the rows of gate / up, the columns of down."""
+    .{weight,weight_scale,weight_scale_inv}``): the rows of gate / up, the columns of
+    down. The Quark export's ``weight_scale`` is kept as ``weight_scale_inv``."""
     from sglang.srt.runtime_context import get_parallel
 
     m = _CKPT_SHARED.fullmatch(name)
@@ -193,9 +219,8 @@ def load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
     t = tensor.view(torch.uint8)
     n = t.shape[dim] // p.tp_size
     shard = t.narrow(dim, p.tp_rank * n, n).to(torch.cuda.current_device())
-    copies["shared expert mxfp8", int(m["i"]), m["proj"], m["kind"]] = (
-        shard.contiguous()
-    )
+    kind = "weight_scale_inv" if m["kind"] == "weight_scale" else m["kind"]
+    copies["shared expert mxfp8", int(m["i"]), m["proj"], kind] = shard.contiguous()
 
 
 def _sparse_ids(model) -> list[int]:
@@ -449,7 +474,8 @@ def build(model, hf_config, ctx):
     return _Built(model, runner, peer, weights, sparse)
 
 
-# check mode, 2 runs of 16 GSM8K prompts (49,476 and 44,004 launches); worst case:
+# check mode on DSpark verify steps (TestMonokernelCheck), 2 runs of 16 GSM8K prompts
+# (49,476 and 44,004 launches); worst case:
 # residual, every row: rel 0.042, cosine 0.99831
 # MLP output, rows routed alike (94%): rel 0.28, cosine 0.66
 NUMERICS = Numerics(
