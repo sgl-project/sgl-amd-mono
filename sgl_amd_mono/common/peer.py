@@ -142,25 +142,33 @@ class PeerBuffer:
                 raise
             # a local failure still joins the exchange below, so no peer is stranded
             failure = err
-        addresses = [self.local]
-        if npes > 1:
-            handles: list = [None] * npes
-            dist.all_gather_object(handles, (nbytes, own_handle), group=group)
-            addresses = []
-            # a rank that shared no handle failed locally and refuses below
-            if failure is None and all(handle is not None for _, handle in handles):
-                try:
-                    addresses = self._map_peers(handles, nbytes)
-                except RuntimeError as err:  # every rank must still reach the agreement
-                    failure = err
-            ok = torch.tensor([int(failure is None)], dtype=torch.int32)
-            dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
-            if not ok.item():
+        if npes <= 1:
+            try:
+                self.addresses = self._address_table([self.local], device)
+            except Exception:
                 self.close()
-                raise PeerMemoryError(
-                    f"peer memory handshake failed on {'this' if failure else 'another'} rank"
-                ) from failure
-        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
+                raise
+            return
+        handles: list = [None] * npes
+        dist.all_gather_object(handles, (nbytes, own_handle), group=group)
+        # a rank that shared no handle failed locally and refuses below
+        if failure is None and all(handle is not None for _, handle in handles):
+            try:
+                addresses = self._map_peers(handles, nbytes)
+                self.addresses = self._address_table(addresses, device)
+            except Exception as err:  # every rank must still reach the agreement
+                failure = err
+        ok = torch.tensor([int(failure is None)], dtype=torch.int32)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        if not ok.item():
+            self.close()
+            raise PeerMemoryError(
+                f"peer memory handshake failed on {'this' if failure else 'another'} rank"
+            ) from failure
+
+    @staticmethod
+    def _address_table(addresses: list[int], device: torch.device) -> torch.Tensor:
+        return torch.tensor(addresses, dtype=torch.int64, device=device)
 
     def _map_peers(self, handles: list, nbytes: int) -> list[int]:
         addresses = []

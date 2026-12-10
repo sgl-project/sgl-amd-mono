@@ -318,6 +318,14 @@ def test_model_disable_reasons_gpu():
     ):
         assert draft._model_disable_reasons(model, cfg, {}) == []
 
+        # A drifted SGLang source disables the fused draft at attach time
+        key = ("sglang.srt.models.dflash", "DFlashMLP", "forward")
+        with patch.dict(draft.REVIEWED_SOURCES, {key: "0" * 16}):
+            assert any(
+                "DFlashMLP.forward source" in r
+                for r in draft._model_disable_reasons(model, cfg, {})
+            )
+
         # Subclass overriding forward at class scope or instance override is rejected
         model.forward = lambda *a, **kw: None
         assert any(

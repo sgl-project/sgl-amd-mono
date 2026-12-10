@@ -15,6 +15,21 @@ import pytest
 
 from sgl_amd_mono.kimi_k31 import draft
 
+# Every SGLang source the routed draft step bypasses; written out here so that
+# deleting a pin from draft.REVIEWED_SOURCES fails instead of dropping its test.
+BYPASSED = {
+    ("sglang.srt.models.dflash", "DFlashAttention", "forward"),
+    ("sglang.srt.models.dflash", "DFlashAttention", "apply_attention_output"),
+    ("sglang.srt.models.dflash", "DFlashMLP", "forward"),
+    ("sglang.srt.models.dflash", "DFlashDecoderLayer", "forward"),
+    ("sglang.srt.models.dflash", "DFlashDraftModel", "forward"),
+    ("sglang.srt.models.dspark", "DSparkDraftModel", "forward"),
+}
+
+
+def test_every_bypassed_source_is_pinned():
+    assert set(draft.REVIEWED_SOURCES) == BYPASSED
+
 
 @pytest.mark.parametrize(
     ("mod_name", "cls_name", "attr"),

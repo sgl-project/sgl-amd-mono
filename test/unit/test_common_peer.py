@@ -44,14 +44,21 @@ def test_close_is_idempotent(retired):
     assert retired == [(0x1000, [])]
 
 
-def _construct_rank(rank: int, port: int, fail_rank: int, out) -> None:
+def _construct_rank(rank: int, port: int, fail_rank: int, stage: str, out) -> None:
     import torch
     import torch.distributed as dist
 
     def alloc(nbytes):
-        if rank == fail_rank:
+        if rank == fail_rank and stage == "alloc":
             raise RuntimeError("hipExtMallocWithFlags: out of memory")
         return 0x1000 * (rank + 1)
+
+    def address_table(addresses, device):
+        if rank == fail_rank and stage == "address_table":
+            raise MemoryError("address table")
+        return torch.tensor(addresses, dtype=torch.int64, device=device)
+
+    peer.PeerBuffer._address_table = staticmethod(address_table)
 
     peer._alloc_uncached = alloc
     peer._handle = lambda ptr: ptr.to_bytes(peer._IPC_HANDLE_BYTES, "little")
@@ -75,10 +82,12 @@ def _construct_rank(rank: int, port: int, fail_rank: int, out) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("stage", ["alloc", "address_table"])
 @pytest.mark.parametrize("fail_rank", [0, 1])
-def test_a_local_allocation_failure_refuses_on_every_rank(fail_rank):
-    """A rank whose allocation fails still joins the handle exchange, so its peer
-    refuses instead of waiting in ``all_gather_object``."""
+def test_a_local_allocation_failure_refuses_on_every_rank(fail_rank, stage):
+    """A rank whose allocation fails, before the handle exchange or after it while
+    building its address table, still votes, so every rank refuses together instead
+    of one waiting in a collective."""
     import multiprocessing as mp
     import socket
 
@@ -88,7 +97,7 @@ def test_a_local_allocation_failure_refuses_on_every_rank(fail_rank):
     ctx = mp.get_context("fork")
     out = ctx.Queue()
     procs = [
-        ctx.Process(target=_construct_rank, args=(r, port, fail_rank, out))
+        ctx.Process(target=_construct_rank, args=(r, port, fail_rank, stage, out))
         for r in range(2)
     ]
     for p in procs:
