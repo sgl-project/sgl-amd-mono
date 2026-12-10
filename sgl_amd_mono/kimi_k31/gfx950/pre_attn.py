@@ -598,6 +598,8 @@ def _seam(
     write,
     capture=False,
     wait=True,
+    gcache=None,
+    nc=0,
 ):
     tid = c["tid"]
     if const_expr(wait):
@@ -658,6 +660,8 @@ def _seam(
         0,
         emit_mixed,
         emit_prefix=emit_prefix,
+        gcache=gcache,
+        nc=nc,
     )
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()

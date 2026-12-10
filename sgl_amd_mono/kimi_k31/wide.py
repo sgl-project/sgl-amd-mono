@@ -197,6 +197,21 @@ SDOWN_ROW_RANGES = (
     (385, 480, "128:128:2:4:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
+# OPT_ROW_FIT (kimi_k31.opt): row tiles cut to the bucket where the tuned ones compute rows past it (a tile's MFMAs
+# run on its padding rows too). At 129 .. 192 rows o_proj and the shared down take two 128-row tiles a column
+# tile: 256 rows of work for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs.
+# Timed at 140 and 144 rows; in_proj / front tiles on a 1 x 8 wave grid (112 or 144 rows) were slower.
+FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
+FIT_SDOWN = ((129, 192, "96:64:2:4:1"),)
+# OPT_FRONT_COLS (kimi_k31.opt): at 97 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256
+# CTAs, each loading a 128-row x tile and a 128-row weight tile a K step. 96-column tiles are 22 x 8 = 176 tasks
+# with 3/4 of the weight bytes and MFMAs a task: the tile GEMM alone 21.3 -> 18.2 us at 120 rows, the launch
+# -0.6 .. -1.3 us at 108 rows (three interleaved pairs). Not at 65 .. 96 rows: a 96 x 96 tile has no 8-wave grid of
+# 16 x 16 MFMA tiles, and 128-row tiles there were no faster (84 rows).
+FIT_FRONT = ((97, 128, "128:96:4:2:8"),)
+# OPT_FRONT_COLS_SMALL (kimi_k31.opt): the same at 33 .. 64 rows, where a 64 x 96 tile has a 4 x 2 wave grid (16 x 48
+# a wave): the launch -1.1 us at 48 rows, -0.6 at 60 (KDA layer). 64-column tiles would be 264 tasks.
+FIT_FRONT_SMALL = ((33, 64, "64:96:4:2:8"),)
 
 
 def _row_override(
@@ -252,22 +267,58 @@ def buckets(L: int = 8, *, max_rows: int | None = None) -> tuple:
     return tuple(b for b in bs if b <= top)
 
 
-def cfg_rows(b: int, L: int) -> tuple[str, str, str, str, str]:
-    """The tile configs of an L-token bucket of b rows (they depend on b only)."""
+def cfg_rows(b: int, L: int, opt: int = 0) -> tuple[str, str, str, str, str]:
+    """The tile configs of an L-token bucket of b rows (they depend on b only). ``opt``: the launches' option
+    bits (``kimi_k31.opt``); OPT_ROW_FIT takes the FIT_OPROJ / FIT_SDOWN tiles, OPT_FRONT_COLS FIT_FRONT,
+    OPT_FRONT_COLS_SMALL FIT_FRONT_SMALL."""
     assert b % L == 0 and b // L in REQ_BUCKETS, (b, L)
-    return _row_cfgs(b)
+    return _row_cfgs(b, opt)
 
 
-def _row_cfgs(b: int) -> tuple[str, str, str, str, str]:
+def _row_cfgs(b: int, opt: int = 0) -> tuple[str, str, str, str, str]:
+    from sgl_amd_mono.kimi_k31.opt import (
+        OPT_FRONT_COLS,
+        OPT_FRONT_COLS_SMALL,
+        OPT_ROW_FIT,
+    )
+
     tuned_rows = next((k for k in _TUNED_ROW_KEYS if k >= b), _TUNED_ROW_KEYS[-1])
     up, inp, oproj, front, sdown = CFGS[tuned_rows]
-    return (
+    cfgs = (
         _row_override(b=b, ranges=UP_ROW_RANGES, default=up),
         _row_override(b=b, ranges=INP_ROW_RANGES, default=inp),
         _row_override(b=b, ranges=OPROJ_ROW_RANGES, default=oproj),
         _row_override(b=b, ranges=FRONT_ROW_RANGES, default=front),
         _row_override(b=b, ranges=SDOWN_ROW_RANGES, default=sdown),
     )
+    if opt & OPT_ROW_FIT:
+        up, inp, oproj, front, sdown = cfgs
+        cfgs = (
+            up,
+            inp,
+            _row_override(b=b, ranges=FIT_OPROJ, default=oproj),
+            front,
+            _row_override(b=b, ranges=FIT_SDOWN, default=sdown),
+        )
+    if opt & OPT_FRONT_COLS:
+        up, inp, oproj, front, sdown = cfgs
+        cfgs = (
+            up,
+            inp,
+            oproj,
+            _row_override(b=b, ranges=FIT_FRONT, default=front),
+            sdown,
+        )
+    if opt & OPT_FRONT_COLS_SMALL:
+        up, inp, oproj, front, sdown = cfgs
+        cfgs = (
+            up,
+            inp,
+            oproj,
+            _row_override(b=b, ranges=FIT_FRONT_SMALL, default=front),
+            sdown,
+        )
+    return cfgs
 
 
 def widths_at(L: int, *, use_env: bool = True) -> tuple:
@@ -321,6 +372,79 @@ def _launch_sort(b):
     if kind is None or b > mf.sort_max_rows(kind):
         return None
     return kind
+
+
+def _layer_opt() -> int:
+    """The KDA layer and DSA post launches' option bits (``kimi_k31.opt``): ``opt.WIDE_OPT`` (every bit, each bit
+    for bit the launch without it) unless ``SGLANG_AMD_MONO_K31_WIDE_OPT`` gives another word (debugging: 0 is the
+    launches before the bits)."""
+    from sgl_amd_mono.kimi_k31.opt import WIDE_OPT
+
+    env = os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT")
+    return WIDE_OPT if env is None else int(env)
+
+
+def _tl_dump() -> str:
+    """Debug: ``SGLANG_AMD_MONO_K31_WIDE_TL_DUMP=<dir>`` builds the wide launches with per-CTA stage stamps
+    (a record a launch slot) and a thread a rank samples them into ``<dir>/tl_<kind>_r<rank>_b<bucket>.pt``
+    while the file ``<dir>/go`` exists (create it once the server is up: a copy during a graph capture fails
+    the capture)."""
+    return os.environ.get("SGLANG_AMD_MONO_K31_WIDE_TL_DUMP", "")
+
+
+def _tl_sampler(wide, period=0.25, keep=400, flush_s=4.0):
+    """The stamp records of every bucket that ran since the last look, copied on a side stream (a copy
+    that overlaps a launch tears that launch's record: the reader drops records whose CTAs disagree)."""
+    import time
+
+    stream, go = None, _tl_dump() + "/go"
+    last, out, saved = {}, {}, time.time()
+    while True:
+        time.sleep(period)
+        if not os.path.exists(go):
+            continue
+        stream = stream or torch.cuda.Stream(device=wide.device)
+        for b, bufs in list(wide.bufs.items()):
+            for kind, key in (("kda", "scratch"), ("dsa", "scratch_dsa")):
+                span = bufs.get("tl_" + kind)
+                if span is None or len(out.get((b, kind), ())) >= keep:
+                    continue
+                with torch.cuda.stream(stream):
+                    t = bufs[key][span[0] : span[0] + span[1]].cpu()
+                if (b, kind) in last and torch.equal(last[(b, kind)], t):
+                    continue
+                last[(b, kind)] = t
+                out.setdefault((b, kind), []).append((time.time(), t.view(torch.int64)))
+        if time.time() - saved > flush_s:
+            saved = time.time()
+            for (b, kind), v in out.items():
+                torch.save(
+                    dict(
+                        t=[x[0] for x in v],
+                        tl=torch.stack([x[1] for x in v]),
+                        # slot -> (layer, nvb, block write, t1)
+                        slots={
+                            (wide.slots if kind == "kda" else wide.slots_dsa)[i]: (
+                                i,
+                                pk.nvb,
+                                int(getattr(pk, "write", 0)),
+                                int(getattr(pk, "t1", 0)),
+                            )
+                            for i, pk in (
+                                wide.layers if kind == "kda" else wide.dsa_layers
+                            ).items()
+                        },
+                    ),
+                    f"{_tl_dump()}/tl_{kind}_r{wide.rank}_b{b}.pt",
+                )
+
+
+def _gram_cache() -> bool:
+    """OPT_GRAM_CACHE (``kimi_k31.opt``): a seam reads the Gram entries among the bank snapshots that an
+    earlier seam of the step stored in its launch kind's scratch."""
+    from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+
+    return bool(_layer_opt() & OPT_GRAM_CACHE)
 
 
 def _sort_views(buf, m, kind="sgl"):
@@ -831,7 +955,10 @@ class Wide:
         from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
 
         return lay.LayerCfg(
-            *(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(b, self.L))
+            *(
+                Gemm(*(int(v) for v in c.split(":")))
+                for c in cfg_rows(b, self.L, _layer_opt())
+            )
         )
 
     def _variant(self, pk, *, captures, capture_stream):
@@ -856,21 +983,52 @@ class Wide:
 
         cfg = self._cfg(b)
         half, half_dsa, scratch, scratch_dsa = 0, 0, 0, 0
+        tl_kda, tl_dsa = (
+            set(),
+            set(),
+        )  # the stamp region's offset: one for every variant
         for pk in self.layers.values():
             nvb_a, nvb_m = pk.nvb, pk.nvb + int(pk.write)
             # sized for either capture stream too: the captured layers come later
             for cap in (False, "attn_res", "prefix"):
-                pl = lay.plan(b, cfg, L, nvb_a=nvb_a, nvb_m=nvb_m, nf=NF, capture=cap)[
-                    0
-                ]
+                pl = lay.plan(
+                    b,
+                    cfg,
+                    L,
+                    nvb_a=nvb_a,
+                    nvb_m=nvb_m,
+                    nf=NF,
+                    capture=cap,
+                    timeline=len(self.layers) if _tl_dump() else False,
+                    gram_cache=_gram_cache(),
+                    tail_groups=lay.tail_groups(
+                        b, cfg, NF, _launch_sort(b), _layer_opt()
+                    ),
+                )[0]
                 half, scratch = (
                     max(half, pl.peer_offsets[1]),
                     max(scratch, pl.scratch_bytes()),
                 )
+                if _tl_dump():
+                    tl_kda.add(pl.scratch_offsets[0]["tl"])
         for pk in self.dsa_layers.values():
-            pl = dp.plan(b, cfg.oproj, cfg.front, cfg.sdown, NF, pk.nvb)[0]
+            pl = dp.plan(
+                b,
+                cfg.oproj,
+                cfg.front,
+                cfg.sdown,
+                NF,
+                pk.nvb,
+                len(self.dsa_layers) if _tl_dump() else False,
+                gram_cache=_gram_cache(),
+                tail_groups=dp.tail_groups(
+                    b, cfg.front, cfg.sdown, NF, _launch_sort(b), _layer_opt()
+                ),
+            )[0]
             half_dsa = max(half_dsa, pl.peer_offsets[1])
             scratch_dsa = max(scratch_dsa, pl.scratch_bytes())
+            if _tl_dump():
+                tl_dsa.add(pl.scratch_offsets[0]["tl"])
         from sgl_amd_mono.common import guard
 
         self.half[b] = (
@@ -959,6 +1117,27 @@ class Wide:
         else:
             bufs["sort"] = torch.zeros(256, dtype=torch.uint8, device=dev)
             bufs["sortv"] = None
+        if _tl_dump():
+            from sgl_amd_mono.common.plan import BLOCKS
+
+            assert len(tl_kda) == 1 and len(tl_dsa) <= 1, (tl_kda, tl_dsa)
+            bufs["tl_kda"] = (
+                tl_kda.pop(),
+                len(self.layers) * BLOCKS * lay.TL_POINTS * 8,
+            )
+            if tl_dsa:
+                bufs["tl_dsa"] = (
+                    tl_dsa.pop(),
+                    len(self.dsa_layers) * BLOCKS * dp.TL_POINTS * 8,
+                )
+            if not getattr(self, "_tl_thread", None):
+                import threading
+
+                os.makedirs(_tl_dump(), exist_ok=True)
+                self._tl_thread = threading.Thread(
+                    target=_tl_sampler, args=(self,), daemon=True
+                )
+                self._tl_thread.start()
         self.bufs[b] = bufs
         _say(f"bucket {b}: peer {need / 1e6:.1f} MB, scratch {scratch / 1e6:.1f} MB")
         return bufs
@@ -1009,7 +1188,7 @@ class Wide:
             bufs["sort"].data_ptr(),
         )
 
-    def _build_launch(self, pk, b, L, v, cfg):
+    def _build_launch(self, pk, b, L, v, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
         return lay.kda_layer(
@@ -1036,6 +1215,9 @@ class Wide:
             o_fmt=pk.o_fmt,
             state_bf16=self.state_bf16,
             ring=self.ring,
+            opt=_layer_opt(),
+            timeline="slots" if _tl_dump() else False,
+            gram_cached=gram_cached,
         )[0]
 
     def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot):
@@ -1105,9 +1287,11 @@ class Wide:
             front_rows=pk.front_rows,
             sort=_launch_sort(b),
             o_fmt=pk.o_fmt,
+            opt=_layer_opt(),
+            timeline="slots" if _tl_dump() else False,
         )
 
-    def _build_dsa_launch(self, pk, b, cfg):
+    def _build_dsa_launch(self, pk, b, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 
         return dp.dsa_post(
@@ -1117,6 +1301,7 @@ class Wide:
             cfg.sdown,
             NF,
             **self._dsa_variant(pk, b),
+            gram_cached=gram_cached,
         )[0]
 
     def warmup(self, buckets=None):
@@ -1417,7 +1602,19 @@ class Wide:
             )
         return stream
 
-    def _dsa_step(self, pk, hidden, positions, fb, zero_allocator, b, bufs, rows, ping):
+    def _dsa_step(
+        self,
+        pk,
+        hidden,
+        positions,
+        fb,
+        zero_allocator,
+        b,
+        bufs,
+        rows,
+        ping,
+        gram_cached=None,
+    ):
         """One fusable DSA layer: attention up to ``forward_pre_o_proj``,
         ``dsa_post`` launch, then SGLang's routed experts onto ``lat_p[cur]``."""
         from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -1431,7 +1628,12 @@ class Wide:
         assert core.shape == (rows, KO), (core.shape, rows, KO)
         cur = 1 - ping
         _run_compiled(
-            self._build_dsa_launch(pk, b, bufs["cfg"]),
+            self._build_dsa_launch(
+                pk,
+                b,
+                bufs["cfg"],
+                **({} if gram_cached is None else {"gram_cached": gram_cached}),
+            ),
             *self._dsa_launch_args(
                 pk, b, bufs, core, prefix, cur, self.slots_dsa[pk.i]
             ),
@@ -1492,6 +1694,9 @@ class Wide:
         ping = 0
         entry_prefix = None  # SGLang's prefix the next run's first launch reads (kept alive until it is enqueued)
         bank_synced_nvb = 0
+        # OPT_GRAM_CACHE: the leading bank snapshots whose Gram entries a seam of this step has stored, in the
+        # KDA layer launches' scratch and in the DSA post launches' (a snapshot is written once a step)
+        gc_on, gc_kda, gc_dsa = _gram_cache(), 0, 0
 
         def sync_bank(res):
             nonlocal bank_synced_nvb
@@ -1519,7 +1724,9 @@ class Wide:
                     bufs,
                     rows,
                     ping,
+                    min(gc_dsa, nvb) if gc_on else None,
                 )
+                gc_dsa = max(gc_dsa, nvb)
                 # When i is in self.entry, the next KDA launch (i+1, t1=True) consumes
                 # pout[ping], sh[ping], and lat_p[ping] directly via entry_prefix=None
                 # (and performs DSpark capture of layer i if i is in captures).
@@ -1587,8 +1794,22 @@ class Wide:
                 tab = self._kda_table(pk, ks, b, bufs)
                 cur = 1 - ping
                 pre = entry_prefix if n == 0 else None
+                gram = None
+                if gc_on:
+                    assert not v["write_a"] or gc_kda <= v["nvb_a"], (li, gc_kda)
+                    nc_a = min(gc_kda, v["nvb_a"])
+                    gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
+                    gram = (nc_a, min(gc_kda, v["nvb_m"]))
+                    gc_kda = max(gc_kda, v["nvb_m"])
                 _run_compiled(
-                    self._build_launch(pk=pk, b=b, L=L, v=v, cfg=cfg),
+                    self._build_launch(
+                        pk=pk,
+                        b=b,
+                        L=L,
+                        v=v,
+                        cfg=cfg,
+                        **({} if gram is None else {"gram_cached": gram}),
+                    ),
                     *self._launch_args(pk, b, bufs, tab, ping, self.slots[li], pre),
                     torch.cuda.current_stream(),
                 )
