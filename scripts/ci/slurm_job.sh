@@ -76,9 +76,11 @@ cp -a "$CI_HARNESS" "$WS/harness/scripts/ci"
 MIRROR="$CI_NODE_SCRATCH/models"
 CHECKPOINT_SOURCES="${CHECKPOINT_SOURCES:-$HOME/.sgl_amd_mono_ci/checkpoint_sources}"
 mkdir -p "$MIRROR$CI_MODEL_ROOT"
-# Jobs on one node mirror one at a time: two copying one checkpoint would race.
+# Jobs on a node share the mirror: each holds a shared lock on it while it runs,
+# and a job that has to copy takes the lock exclusively, so it waits for the jobs
+# that read the mirror and for any other copy.
 exec 9> "$MIRROR/.lock"
-flock 9
+flock -s 9
 mirror() {
     local path=$1 dst="$MIRROR$1" src stamp
     # (|| true: no sources file is fine, and a failed substitution would end the job under set -e)
@@ -90,6 +92,9 @@ mirror() {
         return 0
     fi
     stamp="$(stat -c '%n %s %Y' "$src"/config.json "$src"/*.index.json 2>/dev/null || true)"
+    [[ -f "$dst/.mirror" && "$(cat "$dst/.mirror")" == "$stamp" ]] && return 0
+    flock -x 9
+    # another job may have copied it while this one waited
     [[ -f "$dst/.mirror" && "$(cat "$dst/.mirror")" == "$stamp" ]] && return 0
     echo "[mono-ci-job] mirroring $src to $dst $(date -u +%FT%TZ)"
     mkdir -p "$dst"
@@ -109,7 +114,7 @@ fi
 for path in $paths; do
     mirror "$path"
 done
-flock -u 9
+flock -s 9
 # CI_STAGE_ONLY=1: fill the mirror and stop (staging a node ahead of the CI)
 [[ -n "${CI_STAGE_ONLY:-}" ]] && exit 0
 
@@ -119,15 +124,14 @@ checkout "$WS/base" "$CI_BASE_SHA"
 mkdir -p "$MONOKERNEL_OFF_REF_SHARED"
 
 # This CI's containers whose job ended without removing them (killed before its
-# EXIT trap ran). Other jobs of ours may be running on the node: ask the scheduler
-# twice, as it sometimes answers empty for a live job.
+# EXIT trap ran). Other jobs of ours may be running on the node, so only a job
+# that accounting reports ended (an empty answer may be a live job).
 for name in $(docker ps -a --format '{{.Names}}' | grep -E '^sgl-amd-mono-ci-[0-9]+$' || true); do
     id="${name#sgl-amd-mono-ci-}"
     [[ "$id" == "$JOB_ID" ]] && continue
-    [[ -n "$(squeue -h -j "$id" -o %T 2>/dev/null)" ]] && continue
-    sleep 5
-    [[ -n "$(squeue -h -j "$id" -o %T 2>/dev/null)" ]] && continue
-    echo "[mono-ci-job] removing $name: job $id has ended"
+    state="$(sacct -n -j "$id" -o State 2>/dev/null | awk 'NF {print $1; exit}' || true)"
+    [[ "$state" =~ ^(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|BOOT_FAIL|DEADLINE) ]] || continue
+    echo "[mono-ci-job] removing $name: job $id has ended ($state)"
     docker rm -f "$name" >/dev/null 2>&1 || true
 done
 
