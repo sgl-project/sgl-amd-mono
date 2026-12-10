@@ -62,6 +62,8 @@ WHOLE_NODE_ONLY=crsuse2-m2m-v3-060
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CI_GPUS="$(python3 "$SCRIPT_DIR/models.py" gpus "$MODEL")"
+# server-speed gates on a few percent of TPOT: no neighbours on the node
+[[ ",$CHECKS," == *,server-speed,* ]] && CI_GPUS=8
 if (( CI_GPUS == 8 )); then
     SBATCH_GPUS=(--exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE")
 else

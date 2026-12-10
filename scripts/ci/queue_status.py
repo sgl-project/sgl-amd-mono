@@ -46,7 +46,7 @@ PR_TEST = "pr-test-amd.yml"
 NIGHTLY = "nightly-amd.yml"
 GPU_WORKFLOWS = (PR_TEST, NIGHTLY)
 # A nightly GPU job still waiting for a runner after this long cancels its run. The
-# nightly's jobs take ~4.5 GPU hours (about 2.5 h on the two runners), so a job
+# nightly's jobs take ~4.5 GPU hours (about 2.5 h on the two nodes), so a job
 # that starts by then still ends well inside the day.
 NIGHTLY_MAX_QUEUE_HOURS = float(os.environ.get("NIGHTLY_MAX_QUEUE_HOURS", "12"))
 

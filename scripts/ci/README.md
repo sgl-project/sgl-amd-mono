@@ -403,15 +403,16 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
 ## Infrastructure
 
 - Nodes: two MI355X nodes of a Slurm cluster, kept for this CI. Other CI shares
-  their partition, so `slurm_launch.sh` keeps its jobs off the other nodes. That
-  `SLURM_EXCLUDE` list is the only place that decides which nodes the CI uses
-  (it is in this repo, so every change to it is reviewed here); nothing else
-  names a node. A node added to the partition later is not excluded until it is
+  their partition, so `slurm_launch.sh` keeps its jobs off the other nodes. Its
+  `SLURM_EXCLUDE` list and `WHOLE_NODE_ONLY` (the node kept for 8-GPU jobs) are
+  the only places that name a node (they are in this repo, so every change to
+  them is reviewed here). A node added to the partition later is not excluded until it is
   added to that list; a node feature or reservation for the CI's two nodes would
   remove that step.
 - GPUs: a job asks for the GPUs its model needs (`job_gpus` in `models.py`: the
-  model's TP, more where a kernel test runs at a larger TP; 4 for `common`). An
-  8-GPU job takes a whole node, whichever of the two is free. A smaller one shares
+  model's TP, more where a kernel test runs at a larger TP; 4 for `common`), and
+  for a whole node when it runs `server-speed`, whose gate a neighbour's load
+  could move. An 8-GPU job takes a whole node, whichever of the two is free. A smaller one shares
   v3-123 with others; v3-060 takes 8-GPU jobs only, so that an 8-GPU job always
   gets a whole node in time. Each job's container sees only its own GPUs and has
   its own network namespace (so fixed ports in the servers and tests cannot
