@@ -187,6 +187,10 @@ def test_tokens_per_request():
             draft._tokens_per_request(SimpleNamespace(gamma=0, sample_from_anchor=True))
 
 
+# The draft's TP group; the fake model's projections are sharded over it.
+_TP_GROUP = SimpleNamespace(world_size=draft.TP, ranks=list(range(draft.TP)))
+
+
 class _ConformingInnerAttn(torch.nn.Module):
     def forward(self, q, k, v, forward_batch, **kwargs):
         return q
@@ -241,7 +245,7 @@ def _make_fake_model(device: torch.device):
         lin.weight = torch.empty(shape, dtype=torch.bfloat16, device=device)
         lin.bias = None
         lin.reduce_results = reduce_results
-        lin.tp_group = SimpleNamespace(world_size=draft.TP)
+        lin.tp_group = _TP_GROUP
         lin.quant_method = UnquantizedLinearMethod()
         return lin
 
@@ -301,7 +305,7 @@ def test_model_disable_reasons_rejects_cpu():
     cfg = SimpleNamespace(**draft.DRAFT_CONFIG)
     with patch(
         "sglang.srt.runtime_context.get_parallel",
-        return_value=SimpleNamespace(tp_size=8),
+        return_value=SimpleNamespace(tp_size=8, tp_group=_TP_GROUP),
     ):
         reasons = draft._model_disable_reasons(cpu_model, cfg, {})
         assert any("indexed GPU device" in r for r in reasons)
@@ -314,8 +318,24 @@ def test_model_disable_reasons_gpu():
     model = _make_fake_model(dev)
     with patch(
         "sglang.srt.runtime_context.get_parallel",
-        return_value=SimpleNamespace(tp_size=8),
+        return_value=SimpleNamespace(tp_size=8, tp_group=_TP_GROUP),
     ):
+        assert draft._model_disable_reasons(model, cfg, {}) == []
+
+        # A projection sharded over a different group of the same size is rejected:
+        # the fused reduce would sum the wrong shards
+        o_proj = model.layers[2].self_attn.o_proj
+        for other in (
+            SimpleNamespace(world_size=draft.TP, ranks=list(range(8, 16))),
+            SimpleNamespace(world_size=draft.TP, ranks=[1, 0, 2, 3, 4, 5, 6, 7]),
+            SimpleNamespace(world_size=draft.TP),  # logical group, no communicator
+        ):
+            o_proj.tp_group = other
+            assert any(
+                "draft layer 2 o_proj: tp_group ranks" in r
+                for r in draft._model_disable_reasons(model, cfg, {})
+            ), other
+        o_proj.tp_group = _TP_GROUP
         assert draft._model_disable_reasons(model, cfg, {}) == []
 
         # A drifted SGLang source disables the fused draft at attach time
@@ -820,6 +840,23 @@ def test_build_votes_and_draft_forward_routing():
         )
         == "orig_out"
     )
+    # No plan key (a call from outside SGLang's dispatch) also delegates
+    for no_key in (None, SimpleNamespace(key=None)):
+        assert (
+            wrapped.forward(no_key, None, pos7, None, input_embeds=x_ok) == "orig_out"
+        )
+    # A supported plan whose embedding rows differ is a caller bug, not a fallback
+    with (
+        patch("torch.cuda.device"),
+        pytest.raises(RuntimeError, match="does not match the routed plan"),
+    ):
+        wrapped.forward(
+            SimpleNamespace(key=SimpleNamespace(rows=14)),
+            None,
+            pos7,
+            None,
+            input_embeds=x_ok,
+        )
     with pytest.raises(TypeError):
         wrapped.forward(
             None,
@@ -831,7 +868,7 @@ def test_build_votes_and_draft_forward_routing():
         )
     with pytest.raises(TypeError):
         wrapped.forward(None, None, pos7, None, bogus_kw=1)
-    assert len(calls) == 1 and calls[0][0] == "original"
+    assert len(calls) == 3 and all(c[0] == "original" for c in calls)
     calls.clear()
 
     # Keyword-mixed valid call fuses cleanly under torch.no_grad()

@@ -842,6 +842,36 @@ def _linear_tp_size(mod) -> object:
     return 1 if tp_group is None else getattr(tp_group, "world_size", None)
 
 
+def _tp_membership_reasons(layers, runner_group) -> list[str]:
+    """The fused launch reduces over the peers of ``runner_group`` (the TP group),
+    so every projection it bypasses must be sharded over exactly those ranks, in
+    the same order. A size check alone passes an attn_tp or logical group of the
+    same size with different members."""
+    want = getattr(runner_group, "ranks", None)
+    if want is None:
+        return ["draft TP group has no rank list"]
+    want = list(want)
+    reasons = []
+    for i, layer in enumerate(layers):
+        attn = getattr(layer, "self_attn", None)
+        mlp = getattr(layer, "mlp", None)
+        for label, mod in (
+            ("qkv_proj", getattr(attn, "qkv_proj", None)),
+            ("o_proj", getattr(attn, "o_proj", None)),
+            ("gate_up_proj", getattr(mlp, "gate_up_proj", None)),
+            ("down_proj", getattr(mlp, "down_proj", None)),
+        ):
+            if mod is None:
+                continue  # reported by the per-module checks
+            got = getattr(getattr(mod, "tp_group", None), "ranks", None)
+            if got is None or list(got) != want:
+                reasons.append(
+                    f"draft layer {i} {label}: tp_group ranks {got} are not the TP "
+                    f"group's {want}"
+                )
+    return reasons
+
+
 def _check_unquant_linear(
     mod,
     expected_cls,
@@ -966,6 +996,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             f"draft layer count {0 if layers is None else len(layers)} != {NUM_LAYERS}"
         )
         return reasons
+    reasons += _tp_membership_reasons(layers, getattr(get_parallel(), "tp_group", None))
 
     norm = getattr(model, "norm", None)
     norm_w = getattr(norm, "weight", None)
@@ -1489,10 +1520,12 @@ class _Draft:
         ):
             return self.original(*args, **kwargs)
 
+        # SGLang routes only keys of supported widths, so these fall back only when
+        # called outside its dispatch; every rank sees the same key and agrees.
         plan_key = getattr(plan, "key", None)
-        expected_rows = None if plan_key is None else int(plan_key.rows)
-        if expected_rows is not None and expected_rows not in self.runner.widths:
+        if plan_key is None or int(plan_key.rows) not in self.runner.widths:
             return self.original(*args, **kwargs)
+        expected_rows = int(plan_key.rows)
 
         input_ids = bound.arguments["input_ids"]
         positions = bound.arguments["positions"]
@@ -1527,14 +1560,11 @@ class _Draft:
                     f"{tuple(getattr(input_embeds, 'shape', ()))}"
                 )
             rows, hidden_dim = int(input_embeds.shape[0]), int(input_embeds.shape[1])
-            if (
-                rows not in self.runner.widths
-                or hidden_dim != dpm.H
-                or (expected_rows is not None and expected_rows != rows)
-            ):
+            # The key's rows are input_ids' rows, so a mismatch is a caller bug.
+            if rows != expected_rows or hidden_dim != dpm.H:
                 raise RuntimeError(
                     f"kimi_k31 draft embedding shape {(rows, hidden_dim)} does not match "
-                    f"routed plan rows={expected_rows} / widths={sorted(self.runner.widths)}"
+                    f"the routed plan's {(expected_rows, dpm.H)}"
                 )
 
             stream = torch.cuda.current_stream(device=self.runner.device)
