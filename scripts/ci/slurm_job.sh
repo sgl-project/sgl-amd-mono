@@ -4,7 +4,8 @@
 # An 8-GPU job holds the node whole; a smaller one shares it with other jobs of
 # this CI. Each job runs in its own container, named after the job, that sees
 # only the GPUs the scheduler gave the job (their render devices) and has its own
-# network namespace, so the servers' and the tests' fixed ports cannot collide.
+# network and IPC namespaces, so the servers' and the tests' fixed ports and
+# shared memory cannot collide.
 # The jobs share the node's checkpoint mirror and the dataset and pip caches.
 #
 # Fetches the PR and base commits onto node-local scratch (the shared home is too
@@ -124,13 +125,14 @@ checkout "$WS/base" "$CI_BASE_SHA"
 mkdir -p "$MONOKERNEL_OFF_REF_SHARED"
 
 # This CI's containers whose job ended without removing them (killed before its
-# EXIT trap ran). Other jobs of ours may be running on the node, so only a job
-# that accounting reports ended (an empty answer may be a live job).
+# EXIT trap ran), and this job's own from before a requeue. Other jobs of ours may
+# be running on the node, so only a job that accounting reports ended (an empty
+# answer may be a live job; a long state is cut to 10 characters).
 for name in $(docker ps -a --format '{{.Names}}' | grep -E '^sgl-amd-mono-ci-[0-9]+$' || true); do
     id="${name#sgl-amd-mono-ci-}"
-    [[ "$id" == "$JOB_ID" ]] && continue
     state="$(sacct -n -j "$id" -o State 2>/dev/null | awk 'NF {print $1; exit}' || true)"
-    [[ "$state" =~ ^(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|BOOT_FAIL|DEADLINE) ]] || continue
+    [[ "$id" == "$JOB_ID" ]] && state="requeued"
+    [[ "$state" =~ ^(requeued|COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE) ]] || continue
     echo "[mono-ci-job] removing $name: job $id has ended ($state)"
     docker rm -f "$name" >/dev/null 2>&1 || true
 done
@@ -168,7 +170,6 @@ if ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
 fi
 
 docker run -d --name "$NAME" \
-    --ipc host \
     --device /dev/kfd ${DEVICES[@]/#/--device } --group-add video \
     --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
     --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 \
