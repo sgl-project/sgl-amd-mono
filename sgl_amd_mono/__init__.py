@@ -36,6 +36,11 @@ SPECS = {
         "MiniMaxM3SparseForConditionalGeneration",
         None,
     ): "sgl_amd_mono.minimax_m31.spec:SPEC",
+    # Mistral Large 4 serves as a Pixtral wrapper of its text model
+    (
+        "PixtralForConditionalGeneration",
+        "pixtral",
+    ): "sgl_amd_mono.mistral_large4.spec:SPEC",
     ("Qwen3_5MoeForCausalLM", None): "sgl_amd_mono.qwen38_a95b_mxfp4.spec:SPEC",
     ("KimiK3ForConditionalGeneration", None): "sgl_amd_mono.kimi_k3.spec:SPEC",
     ("KimiK31ForConditionalGeneration", None): "sgl_amd_mono.kimi_k31.spec:SPEC",
