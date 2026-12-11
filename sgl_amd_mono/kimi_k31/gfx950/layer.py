@@ -232,6 +232,7 @@ def kda_layer(
     ring=True,
     opt=0,
     gram_cached=None,
+    situ_1rcp=mf.WIDE_SITU_1RCP,
 ):
     """Build the layer launch; returns (launch, plan). Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj
@@ -308,6 +309,7 @@ def kda_layer(
         ring,
         opt,
         gram_cached,
+        situ_1rcp,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -571,6 +573,7 @@ def kda_layer(
         + ("_nr" if not ring else "")
         + (f"_o{opt_tag}" if opt_tag else "")
         + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
+        + ("_situ1rcp" if situ_1rcp else "")
         + "_cs_pH_rp"
     )
 
@@ -1471,6 +1474,7 @@ def kda_layer(
                     sr(a8, "smark"),
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
+                    situ_1rcp,
                     t0=ft["t0"] if router else None,
                 )
             if const_expr(sort_post_situ and not tail_grp):

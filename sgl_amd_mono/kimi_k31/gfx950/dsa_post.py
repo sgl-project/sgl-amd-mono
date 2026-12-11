@@ -180,6 +180,7 @@ def dsa_post(
     o_fmt=wfmt.BF16,
     opt=0,
     gram_cached=None,
+    situ_1rcp=mf.WIDE_SITU_1RCP,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
@@ -212,6 +213,7 @@ def dsa_post(
         o_fmt,
         opt,
         gram_cached,
+        situ_1rcp,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -382,6 +384,7 @@ def dsa_post(
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + (f"_opt{opt_tag}" if opt_tag else "")
         + (f"_gc{gram_cached}" if gram_cached is not None else "")
+        + ("_situ1rcp" if situ_1rcp else "")
         + "_pH"
     )
 
@@ -851,6 +854,7 @@ def dsa_post(
                     sr(a8, "smark"),
                     sp(a8, "hbuf"),
                     sr(a8, "hmark"),
+                    situ_1rcp,
                     t0=ft["t0"] if router else None,
                 )
             if const_expr(sort_post_situ and not tail_grp):
