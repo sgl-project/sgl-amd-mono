@@ -860,21 +860,39 @@ def dsa_post(
                             sr(a7h, "srtmk"),
                         )
             stamp(timeline, tls, tid, 5)
-            for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
-                a8 = ka("scratch")
-                mf.situ_row(
-                    cf,
-                    row,
-                    m,
-                    rbf,
-                    tnf,
-                    gf.bn,
-                    sp(a8, "sgu"),
-                    sr(a8, "smark"),
-                    sp(a8, "hbuf"),
-                    sr(a8, "hmark"),
-                    t0=ft["t0"] if router else None,
-                )
+            if const_expr(tail_grp and n_g + m > BLOCKS):
+                if bid >= n_g:
+                    for row in range(bid - n_g, m, BLOCKS - n_g):
+                        a8 = ka("scratch")
+                        mf.situ_row(
+                            cf,
+                            row,
+                            m,
+                            rbf,
+                            tnf,
+                            gf.bn,
+                            sp(a8, "sgu"),
+                            sr(a8, "smark"),
+                            sp(a8, "hbuf"),
+                            sr(a8, "hmark"),
+                            t0=ft["t0"] if router else None,
+                        )
+            else:
+                for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
+                    a8 = ka("scratch")
+                    mf.situ_row(
+                        cf,
+                        row,
+                        m,
+                        rbf,
+                        tnf,
+                        gf.bn,
+                        sp(a8, "sgu"),
+                        sr(a8, "smark"),
+                        sp(a8, "hbuf"),
+                        sr(a8, "hmark"),
+                        t0=ft["t0"] if router else None,
+                    )
             if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()
                 if bid == sort_cta:

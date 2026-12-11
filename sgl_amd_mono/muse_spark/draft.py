@@ -826,18 +826,20 @@ def _shard_fc(model, runner=None) -> bool:
     fc = getattr(model, "fc", None)
     w = getattr(fc, "weight", None)
     norm = getattr(model, "hidden_norm", None)
+    already_sharded = getattr(model, "_fc_tp_shard_range", None) is not None
+    full_out = w.shape[0] * TP if (w is not None and already_sharded) else (w.shape[0] if w is not None else 0)
     if (
         w is None
         or w.dtype != torch.bfloat16
         or w.dim() != 2
-        or w.shape[0] % TP
+        or full_out % TP
         or getattr(fc, "bias", None) is not None
     ):
         return False
     if (
         getattr(norm, "weight", None) is None
-        or tuple(norm.weight.shape) != (w.shape[0],)
-        or w.shape[0] & (w.shape[0] - 1)
+        or tuple(norm.weight.shape) != (full_out,)
+        or full_out & (full_out - 1)
     ):
         return False
     original = model.project_target_hidden
@@ -852,13 +854,14 @@ def _shard_fc(model, runner=None) -> bool:
             or target_hidden.shape[-1] != w.shape[1]
         ):
             return original(target_hidden)
-        n = w.shape[0] // TP
-        x, ws = target_hidden.to(w.dtype), w.narrow(0, p.tp_rank * n, n)
+        n = full_out // TP
+        x = target_hidden.to(w.dtype)
+        ws = w if already_sharded else w.narrow(0, p.tp_rank * n, n)
         if (
             runner is not None
             and runner.fc_peers is not None
             and 1 <= x.shape[0] <= 32
-            and w.shape == (8192, 40960)
+            and (full_out, w.shape[1]) == (8192, 40960)
             and abs(float(norm.variance_epsilon) - 1e-5) <= 1e-12
             and ws.is_contiguous()
             and norm.weight.is_contiguous()

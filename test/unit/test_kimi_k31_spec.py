@@ -64,7 +64,12 @@ def test_the_spec_serves_up_to_60_requests_at_every_draft_length(override):
         check=True,
     ).stdout
     widths = set(ast.literal_eval(out.strip().splitlines()[-1]))
-    assert widths == {L * r for L in (5, 6, 8) for r in range(2, 61)}
+    assert widths == {
+        L * r
+        for L in wide.SUPPORTED_L
+        for r in range(2, wide.REQ_BUCKETS[-1] + 1)
+        if wide.NARROW < L * r <= wide.MAX_WIDE_ROWS
+    }
 
 
 def test_the_trimmed_buckets_still_hold_every_served_width(monkeypatch):

@@ -35,7 +35,7 @@ PINNED = {
         "_Built.language_forward",
     ),
     ("KimiK3LinearModel", "forward"): (
-        "de1b4a8b58f8678a",
+        "fb98ed8cc9ad0647",
         "_Built._backbone",
     ),
     ("KimiK3DecoderLayer", "forward"): (
