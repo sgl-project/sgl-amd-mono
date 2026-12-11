@@ -1901,7 +1901,11 @@ class Wide:
                     b,
                     bufs["cfg"],
                     bufs["gs1"],
-                    **({} if pre_gram_cached is None else {"gram_cached": pre_gram_cached}),
+                    **(
+                        {}
+                        if pre_gram_cached is None
+                        else {"gram_cached": pre_gram_cached}
+                    ),
                     capture=pre_capture,
                 ),
                 *self._dsa_pre_launch_args(
@@ -1910,7 +1914,11 @@ class Wide:
                 torch.cuda.current_stream(),
             )
             core = _pre_o_proj_from_s1(
-                layer, bufs["dsa_s1"][:rows, : pre_pk.nin], positions, fb, zero_allocator
+                layer,
+                bufs["dsa_s1"][:rows, : pre_pk.nin],
+                positions,
+                fb,
+                zero_allocator,
             )
             prefix = bufs["mid"]
             pre_ld = SL
@@ -2061,10 +2069,9 @@ class Wide:
                 # Stay in column-sharded wide state when the next layer is either a KDA
                 # run taking our tail (i in self.entry) or another dsa_pre layer (e.g. 91->92).
                 entry_prefix = None
-                next_stays = (
-                    (i in self.entry and (i + 1) in self.layers)
-                    or (i + 1) in self.dsa_pre_layers
-                )
+                next_stays = (i in self.entry and (i + 1) in self.layers) or (
+                    i + 1
+                ) in self.dsa_pre_layers
                 if next_stays:
                     in_wide_col = True
                 else:

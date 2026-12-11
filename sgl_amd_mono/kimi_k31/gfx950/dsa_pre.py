@@ -14,7 +14,7 @@ DSA attention.
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu
+from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
@@ -49,7 +49,9 @@ SOURCES = kernel_sources(__name__)
 
 TP, H, SL, LAT, LSL = coll.TP, pre.H, pre.SL, pre.LAT, pre.LSL
 CNT_STRIDE = 32
-S1_NIN = 3808  # fused_qkv_a (2112) + g_proj (1536) + indexer.wk (128) + weights_proj (32)
+S1_NIN = (
+    3808  # fused_qkv_a (2112) + g_proj (1536) + indexer.wk (128) + weights_proj (32)
+)
 MARKS = (
     "start",
     "t1 push",
@@ -108,9 +110,7 @@ def plan(
     ct_u = SL // gu.bn
     nb_u = (m + rb_u - 1) // rb_u
     tasks_u = ((m + gu.bm - 1) // gu.bm) * ct_u * gu.ks
-    tasks_s1 = (
-        ((m + gs1.bm - 1) // gs1.bm) * ((nin + gs1.bn - 1) // gs1.bn) * gs1.ks
-    )
+    tasks_s1 = ((m + gs1.bm - 1) // gs1.bm) * ((nin + gs1.bn - 1) // gs1.bn) * gs1.ks
     p = Plan()
     p.region("lrs", TP * m * LSL * 2)
     p.region("srs", TP * m * SL * 2)
@@ -444,7 +444,9 @@ def dsa_pre(
                     False,
                     capture,
                     True,
-                    gcache=sp(a2, "gcache") if const_expr(gram_cached is not None) else None,
+                    gcache=sp(a2, "gcache")
+                    if const_expr(gram_cached is not None)
+                    else None,
                     nc=gram_cached if const_expr(gram_cached is not None) else 0,
                 )
             stamp(timeline, tls, tid, 3)
@@ -460,9 +462,7 @@ def dsa_pre(
                 wpre = w_preload(
                     tid, a3.w_s1, H, nin, n0, sk * kts1, kts1, gs1.bm, gs1.bn, DEPTH
                 )
-                pre._rows_wait(
-                    ca, "agf_own", m0, gs1.bm, m, (sk * kts1) // SL, nown_s1
-                )
+                pre._rows_wait(ca, "agf_own", m0, gs1.bm, m, (sk * kts1) // SL, nown_s1)
                 fbuf = sp(a3, "s1buf")
                 mma_tile(
                     tid,
