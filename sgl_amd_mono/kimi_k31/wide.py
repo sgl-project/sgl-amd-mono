@@ -559,60 +559,15 @@ def _routed_a8w4(moe):
     return fn if fn is not None else getattr(hip, "_forward_routed_a8w4", None)
 
 
-_PRESORT_LOG = os.environ.get("SGLANG_AMD_MONO_K31_PRESORT_LOG", "0") == "1"
-_PRESORT_SEEN = set()
-
-
-def _hook_aiter_sort():
-    """Debug: log once per M when aiter's own moe_sorting runs (i.e. no presort was taken)."""
-    import aiter.fused_moe as fm
-
-    cur = fm.moe_sorting
-    if getattr(cur, "_k31_log", False):
-        return
-    seen = set()
-
-    def moe_sorting(topk_ids, *a, **kw):
-        m = int(topk_ids.shape[0])
-        cap = torch.cuda.is_current_stream_capturing()
-        if (m, cap) not in seen:
-            seen.add((m, cap))
-            _say(f"presort: aiter moe_sorting runs M {m} capturing {cap} output_aux {kw.get('output_aux')}")
-        return cur(topk_ids, *a, **kw)
-
-    moe_sorting._k31_log = True
-    fm.moe_sorting = moe_sorting
-
-
-def _presort_log(moe, rows, b, path, used=None):
-    """``SGLANG_AMD_MONO_K31_PRESORT_LOG=1``: one line per distinct (rows, bucket, path, used, capturing)."""
-    _hook_aiter_sort()
-    cap = torch.cuda.is_current_stream_capturing()
-    key = (rows, b, path, used, cap)
-    if key in _PRESORT_SEEN:
-        return
-    _PRESORT_SEEN.add(key)
-    _say(f"presort rows {rows} bucket {b} path {path} used {used} capturing {cap} (layer {moe.layer_idx})")
-
-
-def _routed(moe, lat, logits, ids, w, out, sortv=None, b=None):
+def _routed(moe, lat, logits, ids, w, out, sortv=None):
     """SGLang's ``KimiK3MoE._forward_routed(lat, logits, lat, out)``, with the launch's (ids, w) in place of
     ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer)."""
     if not _launch_topk_ok(moe):
-        if _PRESORT_LOG:
-            _presort_log(moe, ids.shape[0], b, "sglang_topk")
         return moe._forward_routed(lat, logits, lat, out)
     fn = _routed_a8w4(moe)
     if fn is not None and fn(lat, logits, lat, out):
-        if _PRESORT_LOG:
-            _presort_log(moe, ids.shape[0], b, "a8w4")
         return
-    reg = _experts(moe, lat, ids, w, out, sortv)
-    if _PRESORT_LOG:
-        _presort_log(
-            moe, ids.shape[0], b, "experts" if sortv is not None else "experts_nosort",
-            None if reg is None else reg["used"],
-        )
+    _experts(moe, lat, ids, w, out, sortv)
 
 
 def _experts(moe, lat, ids, w, out, sortv):
@@ -650,7 +605,6 @@ def _experts(moe, lat, ids, w, out, sortv):
         clear()
     if y.data_ptr() != out.data_ptr():
         out.copy_(y)
-    return inj
 
 
 class _Layer:
@@ -1693,7 +1647,6 @@ class Wide:
             bufs["w"][:rows],
             bufs["lat_p"][cur][:rows],
             sortv=bufs["sortv"] if rows == b else None,
-            b=b,
         )
         return cur
 
@@ -1881,7 +1834,6 @@ class Wide:
                     lat_p[:rows],
                     # the launch sorted all b rows: usable only when the step fills its bucket (pad = M = rows)
                     sortv=bufs["sortv"] if rows == b else None,
-                    b=b,
                 )
                 ping = cur
             # leave: the last layer's MoE tail on SGLang
