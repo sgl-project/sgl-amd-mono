@@ -459,7 +459,7 @@ def _k1_operands(attn):
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
-    if not spec.TILED or ops[0] != kda.W_BF16:
+    if not spec.tiled_enabled() or ops[0] != kda.W_BF16:
         return ops
     tiled = getattr(attn, "_sgl_amd_mono_k1_tiled", None)
     if tiled is None:
