@@ -30,6 +30,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
+    CM_NT,
     bf2_f32,
     bf16_pair,
     bf16_round,
@@ -168,7 +169,7 @@ def o_loads(c, rg):
                         base + 16 * q,
                         vec_width=4,
                         dtype=T.i32,
-                        cache_modifier=0,
+                        cache_modifier=CM_NT,
                     )
                 )
                 for q in range(4)

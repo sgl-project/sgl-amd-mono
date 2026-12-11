@@ -676,8 +676,9 @@ def build(key: K2Build):
                 c["xt"] = sreg(scratch, tag_offset(), "xt")
             c["sent_ar"] = bool(key.opt & OPT_SENT)
             c["sent_latr"] = bool(key.opt & OPT_SENT_LATR)
-            # the K1 that takes a deferred reduce reads tagged pairs
-            c["sent_final"] = bool(key.opt & OPT_SENT_FINAL) and key.reduce
+            # Next layer's K1 / mla_pre (reduce_final=True) also reads sentinel finals
+            # from this layer parity's slot (rearmed after its seam, before next K2's up).
+            c["sent_final"] = bool(key.opt & OPT_SENT_FINAL)
             if const_expr(key.opt & OPT_SENTS):
                 # this layer parity's copy
                 lpar = fx.Int64(layer % 2) * sent_half_bytes()

@@ -621,7 +621,7 @@ def _weight_args(packed: K1Layer) -> dict:
     }
 
 
-def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
+def warmup(runner, packed: K1Layer, prefix, blocks, *, key=None) -> None:
     """Launch K1 once on this layer's real weights and throwaway activations.
 
     FlyDSL compiles a launcher on its first call, and the first real call is
@@ -631,21 +631,22 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
     """
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
 
-    need = kda.scratch_bytes(packed.key)
+    use_key = packed.key if key is None else key
+    need = kda.scratch_bytes(use_key)
     assert need <= runner.scratch.numel(), (
         f"K1 layer {packed.i} needs {need} B of scratch, the runner has "
         f"{runner.scratch.numel()}"
     )
     # A block-write layer stores its bank row at block write_idx: the bank must
     # hold that block, or the last token's row lands past the allocation.
-    assert packed.key.write_idx < blocks.shape[1], (
-        f"K1 layer {packed.i} writes bank block {packed.key.write_idx}, the "
+    assert use_key.write_idx < blocks.shape[1], (
+        f"K1 layer {packed.i} writes bank block {use_key.write_idx}, the "
         f"bank has {blocks.shape[1]}"
     )
-    rows, device = packed.key.qlen, runner.device
-    sdt = kda.state_dtype(packed.key)
+    rows, device = use_key.qlen, runner.device
+    sdt = kda.state_dtype(use_key)
     ring, slots = None, rows
-    if packed.key.ring:
+    if use_key.ring:
         slots = 1
         f32, bf16 = torch.float32, torch.bfloat16
         ring = tuple(
@@ -658,7 +659,7 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
             )
         )
     kda.kda_pre(
-        packed.key,
+        use_key,
         prefix=prefix,
         delta=None,
         blocks=blocks,
@@ -675,18 +676,20 @@ def warmup(runner, packed: K1Layer, prefix, blocks) -> None:
         # pool slot 0 (a null pointer here faults the warmup at address 0)
         rstate0=(
             torch.zeros(1, kda.NH, kda.HD, kda.HD, dtype=sdt, device=device)
-            if packed.key.init_committed
+            if use_key.init_committed
             else None
         ),
         init_slot=(
             torch.zeros(1, dtype=torch.int32, device=device)
-            if packed.key.init_committed
+            if use_key.init_committed
             else None
         ),
         core_out=torch.empty(rows, kda.PROJ, dtype=torch.bfloat16, device=device),
         scratch=runner.scratch,
         epoch=runner.epoch,
         layer=packed.i,
+        peers=runner.peer.addresses if use_key.reduce_final else None,
+        rank=runner.rank if use_key.reduce_final else 0,
     )
 
 
@@ -1017,7 +1020,9 @@ def covered(packed: K1Layer, prefix, attn_res, state) -> bool:
     return True
 
 
-def launch(runner, packed: K1Layer, prefix, attn_res, state) -> torch.Tensor:
+def launch(
+    runner, packed: K1Layer, prefix, attn_res, state, *, key=None
+) -> torch.Tensor:
     """Run K1 and return this layer's gated core output.
 
     Every index below stays on the device. Reading one out with ``int()`` is a
@@ -1026,7 +1031,8 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state) -> torch.Tensor:
     """
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
 
-    qlen = packed.key.qlen
+    use_key = packed.key if key is None else key
+    qlen = use_key.qlen
     device = prefix.device
     # prepare() filled the conv window for every layer, and the SSM scratch
     # for the layers that launch once it knew which those are. Until then this
@@ -1038,7 +1044,7 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state) -> torch.Tensor:
     else:
         inter = state["inter_ssm"]
         rstate = inter[mi].reshape(-1, *inter.shape[3:])
-    if not state["staged"] and not packed.key.init_committed:
+    if not state["staged"] and not use_key.init_committed:
         rstate.index_copy_(
             0,
             state["st_idx"][:, 0],
@@ -1047,7 +1053,7 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state) -> torch.Tensor:
 
     core = torch.empty(qlen, kda.PROJ, dtype=torch.bfloat16, device=device)
     kda.kda_pre(
-        packed.key,
+        use_key,
         prefix=prefix,
         delta=None,
         blocks=attn_res.block_residual,
@@ -1057,11 +1063,9 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state) -> torch.Tensor:
         num_acc=state["num_acc"],
         ring=ring,
         rstate0=(
-            state["committed_ssm"][packed.mamba_idx]
-            if packed.key.init_committed
-            else None
+            state["committed_ssm"][packed.mamba_idx] if use_key.init_committed else None
         ),
-        init_slot=state["slot_i32"] if packed.key.init_committed else None,
+        init_slot=state["slot_i32"] if use_key.init_committed else None,
         core_out=core,
         scratch=runner.scratch,
         epoch=runner.epoch,
@@ -1070,9 +1074,11 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state) -> torch.Tensor:
         # one address. These two differ by slot, so the host-bumped epoch
         # still carries the step. See gfx950/tag.py.
         layer=packed.i,
+        peers=runner.peer.addresses if use_key.reduce_final else None,
+        rank=runner.rank if use_key.reduce_final else 0,
     )
     # The hand-off to the conv window is finish()'s, once for every layer that engaged.
-    if packed.key.write_idx >= 0:
+    if use_key.write_idx >= 0:
         # The kernel wrote the bank row that AttnResidual.write would have.
         # write_idx is the count it was at. The count itself is the boundary's
         # host-side bookkeeping, and K1 replaced the boundary. K2 reads the

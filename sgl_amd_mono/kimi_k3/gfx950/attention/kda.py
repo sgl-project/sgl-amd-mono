@@ -42,6 +42,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
@@ -49,6 +50,7 @@ from sgl_amd_mono.common.ops import (
     hw_exp2,
     hw_rsq,
     ld_i32,
+    load_ptr64,
     mfma_bf16,
     row_sum,
     rsrc,
@@ -62,7 +64,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import Mailbox, sreg
+from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     COLS,
@@ -81,10 +83,15 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     bf16r,
     f32_of,
     ld_bf4,
+    rearm_final,
     slice_loads,
+    slice_loads_split,
     stage_gate,
     stage_mix,
+    stage_reduce_final_half,
     stage_slice,
+    stage_slice_blocks,
+    stage_slice_prefix,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
     stamp,
@@ -162,6 +169,11 @@ class KdaPreBuild:
     state_bf16: bool = False
     # FP8 in_proj split across fused_qkvg_proj [6144, H] and packed [f_a|b|pad] [144, H]
     split_fab: bool = False
+    # reduce the previous K2's deferred sentinel FINAL partials into the prefix
+    # inside the attention seam (overlapped with block loads via slice_split)
+    reduce_final: bool = False
+    fault_site: int = 0
+    fault_after: int = 0
 
 
 # The recurrent state's dtype (rstate, rstate0, SGLang's pools).
@@ -893,9 +905,18 @@ def build(key: KdaPreBuild):
     pin_words = pin_layout(L)["end"][1]
     assert CV0 + max(NCV, L * 32) <= THREADS
 
+    k2_flags_off = k2_finals_off = k2_sent_half = 0
+    if key.reduce_final:
+        from sgl_amd_mono.kimi_k3.gfx950 import layer as k2_mod
+
+        k2_flags_off = k2_mod.flags_offset()
+        k2_finals_off = k2_mod.sent_offset() + k2_mod.sent_layout()["finals"][0]
+        k2_sent_half = k2_mod.sent_half_bytes()
+
     @fx.struct
     class AttnLds:
         vals: fx.Array[fx.Float32, s * ns * COLS, 16]
+        dl: fx.Array[fx.Float32, s * COLS if key.reduce_final else 1, 16]
 
     @fx.struct
     class GemvLds:
@@ -932,6 +953,7 @@ def build(key: KdaPreBuild):
         + (f"_w{key.wfmt}" if key.wfmt != W_BF16 else "")
         + ("_b1" if key.state_bf16 else "")
         + ("_sf" if key.split_fab else "")
+        + ("_rf" if key.reduce_final else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -977,124 +999,164 @@ def build(key: KdaPreBuild):
         w_ins: Int64,
         w_in_fab: Int64,
         scratch: Int64,
+        peers: Int64,
+        rank: Int32,
         layer: Int32,
         epoch: Int64,
         tl: Int64,
     ):
         _ = keyed
-        tid = fx.thread_idx.x
-        bid = fx.block_idx.x
-        alloc = fx.SharedAllocator()
-        lds = alloc.allocate(Smem).peek()
-        role = alloc.allocate(RoleLds)
-        al, gl, kl = role.attn.peek(), role.gemv.peek(), role.kda.peek()
-        mb = Mailbox(step_tag(epoch, layer) - 1)
-        c = {
-            "S": s,
-            "L": L,
-            "NS": ns,
-            "NB": key.nblocks,
-            "SL": key.state_len,
-            "tid": tid,
-            "bid": bid,
-            "lane": tid % 64,
-            "wave": tid // 64,
-            "delta": key.delta,
-            "debug": key.debug,
-            "eps": key.eps,
-            "out_eps": key.out_eps,
-            "onorm_eps": key.onorm_eps,
-            "lb": key.lower_bound,
-            "tasks": (s // L) * NH * NVCH,
-            "one": min((s // L) * NH * NVCH, MAX_ONE),
-            "write_idx": key.write_idx,
-            "ring": key.ring,
-            "init_committed": key.init_committed,
-            "wfmt": key.wfmt,
-            "state_bf16": key.state_bf16,
-            "split_fab": key.split_fab,
-            "gate_local": False,
-            "put": mb.put,
-            "poll": mb.poll,
-            "red": lds.red.ptr,
-            "vals": al.vals.ptr,
-            "xl": gl.xl.ptr,
-            "gacc": gl.gacc.ptr,
-            "fa": kl.pin.ptr,  # f_a is the head of pin
-            "nrm": kl.nrm.ptr,
-            "gl": kl.gl.ptr,
-            "qkl": kl.qkl.ptr,
-            "decay": kl.decay.ptr,
-            "vloc": kl.vloc.ptr,
-            "ol": kl.ol.ptr,
-            "beta": kl.beta.ptr,
-            "xbuf": scratch + fx.Int64(lay["x"][0]),
-            "args": {
-                "prefix": prefix,
-                "delta": delta,
-                "blocks": blocks,
-                "blk_sm": blk_sm,
-                "blk_sr": blk_sr,
-                "ares_nw": ares_nw,
-                "ares_qk": ares_qk,
-                "in_nw": in_nw,
-                "w_in": w_in,
-                "w_fb": w_fb,
-                "conv_w": conv_w,
-                "conv_st": conv_st,
-                "cs_seq": cs_seq,
-                "cs_dim": cs_dim,
-                "cs_tok": cs_tok,
-                "a_log": a_log,
-                "dt_bias": dt_bias,
-                "on_w": on_w,
-                "rstate": rstate,
-                "rs_seq": rs_seq,
-                "st_idx": st_idx,
-                "st_stride": st_stride,
-                "num_acc": num_acc,
-                "ring_k": ring_k,
-                "ring_v": ring_v,
-                "ring_g": ring_g,
-                "ring_b": ring_b,
-                "rk_seq": rk_seq,
-                "rv_seq": rv_seq,
-                "rg_seq": rg_seq,
-                "rb_seq": rb_seq,
-                "ring_len": ring_len,
-                "rstate0": rstate0,
-                "rs0_seq": rs0_seq,
-                "init_slot": init_slot,
-                "core_out": core_out,
-                "x_dbg": x_dbg,
-                "proj_dbg": proj_dbg,
-                "w_ins": w_ins,
-                "w_in_fab": w_in_fab,
-            },
-        }
-        for region in ("part", "wgt", "msq", "xrdy", "proj", "onrm"):
-            c[region] = sreg(scratch, lay[region][0], region)
-        on, tls = key.timeline, lds.tls.ptr
-        c["on"], c["tls"] = on, tls
-        stamp_begin(on, tls, tid, TL_POINTS)
-        if bid < NA:
-            # every round's block / prefix words before the first LDS store, and
-            # the mix's norm words across the seam's waits
-            sld = slice_loads(c, bid)
-            stage_slice(c, bid, sld)
-            stamp(on, tls, tid, 1)
-            if bid < s:
-                stage_gate(c, bid)
-            stamp(on, tls, tid, 2)
-            stage_mix(c, bid, sld)
-            stamp(on, tls, tid, 3)
-        # in_proj's row groups: group ``bid`` on a CTA with a KDA task (in
-        # ``kda_tasks``), two each on the CTAs after those
-        rg0 = c["one"] + 2 * (bid - c["one"])
-        if (bid >= c["one"]) & (rg0 < GEMV_TASKS):
-            gemv_two(c, rg0)
-        kda_tasks(c, on, tls)
-        stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
+        own = load_ptr64(peers, rank) if key.reduce_final else fx.Int64(0)
+        with guard.scope(
+            guard.Guard(
+                epoch,
+                own=own,
+                peers=peers,
+                rank=rank,
+                npes=8,
+                flags_offset=k2_flags_off,
+                fault_site=key.fault_site or None,
+                fault_after=key.fault_after,
+            )
+            if key.reduce_final
+            else None
+        ):
+            tid = fx.thread_idx.x
+            bid = fx.block_idx.x
+            alloc = fx.SharedAllocator()
+            lds = alloc.allocate(Smem).peek()
+            role = alloc.allocate(RoleLds)
+            al, gl, kl = role.attn.peek(), role.gemv.peek(), role.kda.peek()
+            mb = Mailbox(step_tag(epoch, layer) - 1)
+            c = {
+                "S": s,
+                "L": L,
+                "NS": ns,
+                "NB": key.nblocks,
+                "SL": key.state_len,
+                "tid": tid,
+                "bid": bid,
+                "lane": tid % 64,
+                "wave": tid // 64,
+                "delta": key.delta or key.reduce_final,
+                "debug": key.debug,
+                "eps": key.eps,
+                "out_eps": key.out_eps,
+                "onorm_eps": key.onorm_eps,
+                "lb": key.lower_bound,
+                "tasks": (s // L) * NH * NVCH,
+                "one": min((s // L) * NH * NVCH, MAX_ONE),
+                "write_idx": key.write_idx,
+                "ring": key.ring,
+                "init_committed": key.init_committed,
+                "wfmt": key.wfmt,
+                "state_bf16": key.state_bf16,
+                "split_fab": key.split_fab,
+                "gate_local": False,
+                "put": mb.put,
+                "poll": mb.poll,
+                "red": lds.red.ptr,
+                "vals": al.vals.ptr,
+                "xl": gl.xl.ptr,
+                "gacc": gl.gacc.ptr,
+                "fa": kl.pin.ptr,  # f_a is the head of pin
+                "nrm": kl.nrm.ptr,
+                "gl": kl.gl.ptr,
+                "qkl": kl.qkl.ptr,
+                "decay": kl.decay.ptr,
+                "vloc": kl.vloc.ptr,
+                "ol": kl.ol.ptr,
+                "beta": kl.beta.ptr,
+                "xbuf": scratch + fx.Int64(lay["x"][0]),
+                "args": {
+                    "prefix": prefix,
+                    "delta": delta,
+                    "blocks": blocks,
+                    "blk_sm": blk_sm,
+                    "blk_sr": blk_sr,
+                    "ares_nw": ares_nw,
+                    "ares_qk": ares_qk,
+                    "in_nw": in_nw,
+                    "w_in": w_in,
+                    "w_fb": w_fb,
+                    "conv_w": conv_w,
+                    "conv_st": conv_st,
+                    "cs_seq": cs_seq,
+                    "cs_dim": cs_dim,
+                    "cs_tok": cs_tok,
+                    "a_log": a_log,
+                    "dt_bias": dt_bias,
+                    "on_w": on_w,
+                    "rstate": rstate,
+                    "rs_seq": rs_seq,
+                    "st_idx": st_idx,
+                    "st_stride": st_stride,
+                    "num_acc": num_acc,
+                    "ring_k": ring_k,
+                    "ring_v": ring_v,
+                    "ring_g": ring_g,
+                    "ring_b": ring_b,
+                    "rk_seq": rk_seq,
+                    "rv_seq": rv_seq,
+                    "rg_seq": rg_seq,
+                    "rb_seq": rb_seq,
+                    "ring_len": ring_len,
+                    "rstate0": rstate0,
+                    "rs0_seq": rs0_seq,
+                    "init_slot": init_slot,
+                    "core_out": core_out,
+                    "x_dbg": x_dbg,
+                    "proj_dbg": proj_dbg,
+                    "w_ins": w_ins,
+                    "w_in_fab": w_in_fab,
+                },
+            }
+            if const_expr(key.reduce_final):
+                c["delta_lds"] = al.dl.ptr
+                lpar = fx.Int64((layer - 1) % 2) * k2_sent_half
+                c["finals_own"] = shift(preg(own, k2_finals_off, "finals"), lpar)
+            for region in ("part", "wgt", "msq", "xrdy", "proj", "onrm"):
+                c[region] = sreg(scratch, lay[region][0], region)
+            on, tls = key.timeline, lds.tls.ptr
+            c["on"], c["tls"] = on, tls
+            stamp_begin(on, tls, tid, TL_POINTS)
+            if bid < NA:
+                if const_expr(key.reduce_final):
+                    sld = slice_loads_split(c, bid)
+                    stage_reduce_final_half(c, bid)
+                    stage_slice_blocks(c, bid, sld)
+                    gpu.barrier()
+                    stamp(on, tls, tid, 1)
+                    stage_slice_prefix(c, bid, sld)
+                    if bid < s:
+                        stage_gate(c, bid)
+                    stamp(on, tls, tid, 2)
+                    stage_mix(c, bid, sld)
+                    stamp(on, tls, tid, 3)
+                else:
+                    # every round's block / prefix words before the first LDS store, and
+                    # the mix's norm words across the seam's waits
+                    sld = slice_loads(c, bid)
+                    stage_slice(c, bid, sld)
+                    stamp(on, tls, tid, 1)
+                    if bid < s:
+                        stage_gate(c, bid)
+                    stamp(on, tls, tid, 2)
+                    stage_mix(c, bid, sld)
+                    stamp(on, tls, tid, 3)
+            # in_proj's row groups: group ``bid`` on a CTA with a KDA task (in
+            # ``kda_tasks``), two each on the CTAs after those
+            rg0 = c["one"] + 2 * (bid - c["one"])
+            if (bid >= c["one"]) & (rg0 < GEMV_TASKS):
+                gemv_two(c, rg0)
+            if const_expr(key.reduce_final):
+                # Re-arm sentinel FINAL words off the kda_tasks critical path on
+                # gemv_two-only CTAs (MAX_ONE .. MAX_ONE+NA-1), which all polled
+                # every xrdy[0..NA-1] inside load_x(c).
+                if (bid >= MAX_ONE) & (bid < MAX_ONE + NA):
+                    rearm_final(c, bid - MAX_ONE)
+            kda_tasks(c, on, tls)
+            stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
     @flyc.jit
     def launch(
@@ -1139,6 +1201,8 @@ def build(key: KdaPreBuild):
         w_ins: Int64,
         w_in_fab: Int64,
         scratch: Int64,
+        peers: Int64,
+        rank: Int32,
         layer: Int32,
         epoch: Int64,
         tl: Int64,
@@ -1187,6 +1251,8 @@ def build(key: KdaPreBuild):
             w_ins,
             w_in_fab,
             scratch,
+            peers,
+            rank,
             layer,
             epoch,
             tl,
@@ -1231,6 +1297,8 @@ def kda_pre(
     init_slot=None,
     w_in_scale=None,
     w_in_fab=None,
+    peers=None,
+    rank: int = 0,
 ):
     """Host launcher. ``conv_state`` [slots, dim, state_len] or a transposed view
     of [slots, state_len, dim] (strides read); ``rstate`` [slots, 12, 128, 128]
@@ -1335,6 +1403,8 @@ def kda_pre(
         ptr(w_in_scale),
         ptr(w_in_fab),
         scratch.data_ptr(),
+        ptr(peers),
+        rank,
         layer,
         epoch.data_ptr(),
         ptr(tl),
