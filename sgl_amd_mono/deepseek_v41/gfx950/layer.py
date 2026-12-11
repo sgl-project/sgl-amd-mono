@@ -41,10 +41,13 @@ from .attention import back as mb_back
 from .attention import front as mb_front
 from .attention import index_query
 from .attention.plan import (
+    COPIES,
     WINDOW,
     WQKV_TASKS,
     Dims,
+    back_copies,
     back_scratch,
+    front_copies,
     front_scratch,
     wqkv_split,
 )
@@ -103,6 +106,63 @@ class MonoBuild(msgspec.Struct, frozen=True):
     iq: bool = False
     # wqkv, wq_b and wo_b in SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE's (16, 16) layout; wo_a row-major
     shuffled: bool = False
+    # the generic code where the tuned paths would apply (``DSV41MonoRunner(generic=)``:
+    # the kernel tests' bit-for-bit reference)
+    generic: bool = False
+    # the FFN launch (``build_mono_ffn``): its MoE and scratch are the generic ones
+    ffn: bool = False
+
+    @property
+    def tuned(self) -> bool:
+        """A target layer at TP2 (gfx950): its MoE takes the tuned paths, bit-exact against
+        the generic ones (``stages.moe``, from vLLM #63027 and #68124). No tuned path reads
+        the compress ratio, so every ratio takes them. Its scratch layout is its own
+        (``scratch_layout``)."""
+        return (
+            not self.generic
+            and not self.ffn
+            and self.tp == 2
+            and (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
+            and self.ug_groups in (1, 2)
+            # the shared offload needs that many CTAs (``moe.DSH_RANKS``)
+            and moe.DSH_RANKS <= BLOCKS
+        )
+
+    @property
+    def tuned_tp4(self) -> bool:
+        """A target layer at TP4 (gfx950): K1 and K2 take the TP4 flag copies and K1 the
+        head-weight helpers, bit-exact against the generic ones (placement and issue order
+        only). TP2, TP8, the DSpark draft route, the FFN launch and ``generic=True`` build
+        as before."""
+        return (
+            not self.generic
+            and not self.ffn
+            and self.tp == 4
+            and (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
+        )
+
+
+def iw_help_at(key: MonoBuild) -> bool:
+    """Whether a K1 build hands its head weights' K splits to the helper CTAs
+    (``index_query.run_iw_help``): a TP4 index source with the fused index query and one
+    token tile's head weights on two CTAs (at most 16 rows), not token parallel, with CTAs
+    BLOCKS - IW_HELPERS .. free of slices, norms, gates, head weights and qkv."""
+    if not (key.tuned_tp4 and key.iq and key.index and not key.kt and not key.tok_par):
+        return False
+    s = key.tokens
+    own_n = s
+    norm0 = 2 * WQKV_TASKS if wqkv_split(s, own_n) else SLICES
+    gate0 = norm0 + own_n
+    iw0 = (gate0 + own_n) % BLOCKS
+    iw = 2 * -(-own_n // 16)
+    qkv0 = iw0 + iw if gate0 + 2 * own_n + iw <= BLOCKS else 0
+    iwh0 = BLOCKS - index_query.IW_HELPERS
+    return (
+        iw == 2
+        and gate0 + own_n + iw <= iwh0
+        and (qkv0 + own_n <= iwh0 or qkv0 >= BLOCKS)
+        and max(SLICES, norm0) <= iwh0
+    )
 
 
 ROUTE = ("experts", "topk", "ug_groups", "swa_width")
@@ -126,24 +186,40 @@ def _variant(key: MonoBuild) -> dict:
 
 
 def _moe_key(key: MonoBuild) -> MoeBuild:
-    return MoeBuild(key.tokens, key.tp, key.experts, key.topk, key.ug_groups)
+    return MoeBuild(
+        key.tokens, key.tp, key.experts, key.topk, key.ug_groups, tuned=key.tuned
+    )
 
 
 def _front_key(key: MonoBuild):
     return mb_front.FrontBuild(
-        key.tokens, key.tp, key.kt, key.swa_width, shuffled=key.shuffled
+        key.tokens,
+        key.tp,
+        key.kt,
+        key.swa_width,
+        shuffled=key.shuffled,
+        tuned=key.tuned,
+        copies=key.tuned_tp4,
     )
 
 
 def _back_key(key: MonoBuild):
     # 0: the window only (compress ratio 0); 1: also top-k compressed rows
     return mb_back.BackBuild(
-        key.tokens, key.tp, 1 if key.compressed else 0, shuffled=key.shuffled
+        key.tokens,
+        key.tp,
+        1 if key.compressed else 0,
+        shuffled=key.shuffled,
+        tuned=key.tuned,
+        copies=key.tuned_tp4,
     )
 
 
-def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
-    """Return each scratch region of width s -> (byte offset, bytes), without overlap."""
+def scratch_layout(
+    s: int, tp: int, timeline: bool = False, tuned: bool = False, **route
+) -> dict:
+    """Return each scratch region of width s -> (byte offset, bytes), without overlap
+    (``tuned``: a tuned build's layout, ``MonoBuild.tuned``, in a scratch of its own)."""
     d = Dims(tp)
     out: dict = {}
     off = 0
@@ -157,10 +233,13 @@ def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
         off = max(off, base + max(o + n for o, n in regions.values()))
         off = -(-off // 256) * 256
 
-    place(front_scratch(s, d))
+    place(front_scratch(s, d, tuned))
     place(seam.scratch_layout(s))
-    place(back_scratch(s, d, start=0))
-    regions = moe.scratch_layout(_moe_key(MonoBuild(s, tp, **route))).items()
+    place(back_scratch(s, d, start=0, tuned=tuned))
+    mkey = _moe_key(MonoBuild(s, tp, **route))
+    regions = moe.scratch_layout(
+        MoeBuild(s, tp, mkey.experts, mkey.topk, mkey.ug_groups, tuned=tuned)
+    ).items()
     mr = {n: v for n, v in regions if n not in COUNTERS}
     lo = min(o for o, _ in mr.values())
     place({n: (o - lo, n_) for n, (o, n_) in mr.items()})
@@ -168,13 +247,21 @@ def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
     place({"krdy": (0, s * 8)})  # an index source's key table, a flag a token
     if timeline:
         place({"timeline": (0, BLOCKS * TL_POINTS * 8)})
+    if tp == 4:
+        # a TP4 index source's head-weight helper splits (``iw_help_at``), last: no region moves
+        place({"iwh": (0, index_query.help_bytes())})
+        # a TP4 target K2's CRDY / ARDY flag copies (``back.BackBuild.copies``), last too
+        place(back_copies(s, d))
+        # a TP4 target K1's XRDY / QRDY flag copies (``front.FrontBuild.copies``), last too
+        place(front_copies(s))
     return out
 
 
 def scratch_bytes(
-    s: int = MAX_TOKENS, tp: int = 2, timeline: bool = False, **route
+    s: int = MAX_TOKENS, tp: int = 2, timeline: bool = False, tuned=False, **route
 ) -> int:
-    return max(o + n for o, n in scratch_layout(s, tp, timeline, **route).values())
+    layout = scratch_layout(s, tp, timeline, tuned, **route)
+    return max(o + n for o, n in layout.values())
 
 
 def peer_half_bytes(tp: int) -> int:
@@ -214,18 +301,24 @@ def store_x8(c, t, col, ys, live):
 
 @flyc.jit
 def publish_x8(c, t):
-    """Token t's two XRDY flags (one a wqkv K half) once its X8 / X8S landed."""
+    """Token t's two XRDY flags (one a wqkv K half) once its X8 / X8S landed (a tuned
+    build: every copy, thread 2 j + h copy j's flag of half h)."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] < 2:
-        c["mb"].put(c["xrdy"], 2 * t + c["tid"], fx.Int32(1))
+    if const_expr(c["tuned"]):
+        if c["tid"] < 2 * COPIES:
+            at = c["tid"] // 2 * c["xrdy_stride"] + 2 * t + c["tid"] % 2
+            c["mb"].put(c["xrdy"], at, fx.Int32(1))
+    else:
+        if c["tid"] < 2:
+            c["mb"].put(c["xrdy"], 2 * t + c["tid"], fx.Int32(1))
     gpu.barrier()
 
 
 def build_mono_k1(key: MonoBuild):
     s, tp = key.tokens, key.tp
     assert 1 <= s <= MAX_TOKENS
-    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
+    layout = scratch_layout(s, tp, key.timeline, key.tuned, **route_of(key))
     fkey = _front_key(key)
     FrontLds = mb_front.front_lds(s, Dims(tp))
     # token parallel: the seam, wqkv and qkv on this rank's rows
@@ -251,6 +344,13 @@ def build_mono_k1(key: MonoBuild):
     IW0 = (GATE0 + own_n) % BLOCKS  # the head weights' CTAs, past the gates'
     iw = 2 * -(-own_n // 16) if key.iq else 0
     QKV0 = IW0 + iw if GATE0 + 2 * own_n + iw <= BLOCKS else 0
+    # a TP4 index source of one token tile (``iw_help_at``): a head-weight CTA that reads
+    # its ten K splits (160 KB) alone delays its q wait, wq_b and index query to the end
+    # of K1. It keeps IW_KEEP splits; the rest run on the IW_HELPERS CTAs from IWH0, idle
+    # from their x wait to their q wait, and come back as tagged pairs. Each split's MFMA
+    # chain and the sum's split order are unchanged: the same bits
+    IWH0 = BLOCKS - index_query.IW_HELPERS
+    iw_help = iw_help_at(key)
     name = kernel_symbol(
         "dsv41_mono_k1",
         s=s,
@@ -260,6 +360,9 @@ def build_mono_k1(key: MonoBuild):
         i=key.index,
         **({"q": 1} if key.iq else {}),
         **_variant(key),
+        **({"tu": 1} if key.tuned else {}),
+        **({"h4": 1} if iw_help else {}),
+        **({"f8": 1} if fkey.copies else {}),
     )
     keyed = key_tuple(key, SOURCES)
     half = peer_half_bytes(tp)
@@ -370,13 +473,20 @@ def build_mono_k1(key: MonoBuild):
                 "iqs_out": iqs_out,
                 "iw_out": iw_out,
             }
-            flayout = {n: layout[n] for n in front_scratch(s, Dims(tp))}
+            flayout = {n: layout[n] for n in front_scratch(s, Dims(tp), key.tuned)}
+            if const_expr(fkey.copies):
+                # the polled flags' COPIES copies, in their trailing regions
+                flayout["xrdy"] = layout["xrdy_c"]
+                flayout["qrdy"] = layout["qrdy_c"]
             c = mb_front.front_context(
                 fkey, lds.front.peek(), fargs, scratch, tag, flayout
             )
             c["index"] = key.index
             if const_expr(key.iq):
                 c["iq_chains"] = index_query.iq_chains(s)
+            if const_expr(iw_help):
+                # the helpers' and the head-weight CTAs' loads IW_AHEAD steps ahead
+                c["iw_ahead"] = True
             if const_expr(key.timeline):
                 c["tl"] = timeline_row(scratch, layout["timeline"][0], bid)
             amb = Mailbox(tag)
@@ -467,7 +577,16 @@ def build_mono_k1(key: MonoBuild):
                         push = lambda row, h, w0, w1: push_head_pair(  # noqa: E731
                             cp, bases, pl["iwg"], row, h, [w0, w1]
                         )
-                    index_query.run_iw(c, c["args"], own_n, IW0, c["xl"], t0, push)
+                    help = None
+                    if const_expr(iw_help):
+                        help = scratch + fx.Int64(layout["iwh"][0])
+                        if bid >= IWH0:
+                            index_query.run_iw_help(
+                                c, c["args"], own_n, help, bid - IWH0, t0
+                            )
+                    index_query.run_iw(
+                        c, c["args"], own_n, IW0, c["xl"], t0, push, help
+                    )
 
             mb_front.run_front(
                 c,
@@ -695,7 +814,7 @@ def _seam_lds(s):
 def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     """Run the FFN seam, the MoE, its all-reduce into ``a["out"]``, and the epoch update."""
     s, tp = key.tokens, key.tp
-    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
+    layout = scratch_layout(s, tp, key.timeline, key.tuned, **route_of(key))
     mkey = _moe_key(key)
     rs = route_shape(mkey)
     # token parallel: the seam, norm and gates on this rank's rows
@@ -1006,7 +1125,7 @@ def build_mono_k2(key: MonoBuild):
     then ``run_ffn``."""
     s, tp = key.tokens, key.tp
     assert 1 <= s <= MAX_TOKENS
-    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
+    layout = scratch_layout(s, tp, key.timeline, key.tuned, **route_of(key))
     bkey = _back_key(key)
     rs = route_shape(_moe_key(key))
     assert rs.experts // 64 in SORT_NETS
@@ -1025,7 +1144,14 @@ def build_mono_k2(key: MonoBuild):
         moe: MoeLds  # type: ignore[valid-type]
 
     name = kernel_symbol(
-        "dsv41_mono_k2", s=s, tp=tp, c=key.compressed, i=key.index, **_variant(key)
+        "dsv41_mono_k2",
+        s=s,
+        tp=tp,
+        c=key.compressed,
+        i=key.index,
+        **_variant(key),
+        **({"tu": 1} if key.tuned else {}),
+        **({"c8": 1} if bkey.copies else {}),
     )
     keyed = key_tuple(key, SOURCES)
 
@@ -1125,7 +1251,11 @@ def build_mono_k2(key: MonoBuild):
                 "wob_s": wob_s,
                 "zrec": zrec,
             }
-            blayout = {n: layout[n] for n in back_scratch(s, Dims(tp))}
+            blayout = {n: layout[n] for n in back_scratch(s, Dims(tp), tuned=key.tuned)}
+            if const_expr(bkey.copies):
+                # the polled flags' COPIES copies, in their trailing regions
+                blayout["crdy"] = layout["crdy_c"]
+                blayout["ardy"] = layout["ardy_c"]
             views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
             c = mb_back.back_context(bkey, views, bargs, scratch, tag, blayout)
             if const_expr(key.timeline):

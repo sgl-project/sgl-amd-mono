@@ -29,9 +29,9 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import first_task
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import ld_f32, plus
 
-from .device import BLOCKS, WAVES, ld_i32
+from .device import BLOCKS, THREADS, WAVES, ld_i32
 from .gemv import _step_load, _step_mfma
-from .plan import HIDDEN, Q_RANK, ROPE, ROWS
+from .plan import HIDDEN, Q_RANK, ROPE, ROWS, flag_copy, on_copy
 
 HEADS = 32
 DIM = 128
@@ -42,6 +42,7 @@ IQ_BATCH = 5  # a chain's weight steps in flight together (registers)
 IW_SPLIT = 512
 IW_SPLITS = HIDDEN // IW_SPLIT  # 10
 IW_STEPS = IW_SPLIT // 32  # 16 MFMAs a partial
+IW_AHEAD = 4  # head-weight steps in flight a batch, TP4 helper builds (_iw_chains)
 IW_CHAINS = IW_SPLITS * (HEADS // 16)  # (split, 16-head tile)
 FP4_AMAX_FLOOR = 6 * 2.0**-126
 INV6 = float(np.float32(1.0 / 6.0))  # Triton's fp32 constant
@@ -76,37 +77,60 @@ def _iw_chains(c, x, w, t0, n, splits, ht, lds):
     """Head-weight partials, a chain each, their steps interleaved (one load
     trip for all): rows t0 .. t0 + n of x [T, HIDDEN] bf16 against heads 16 ht ..
     of w [HEADS, HIDDEN], K 512 split .. in 32-K MFMA steps -> ``lds``
-    [split][16 rows][16 heads] f32."""
+    [split][16 rows][16 heads] f32 (None: returned, a 4-lane vector a split)."""
     lane = c["lane"]
     row = lane % 16
     k8 = 8 * (lane // 16)
     live = row < n
     t = plus(t0, fx.min(row, n - 1))
     accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in splits]
-    for st in range_constexpr(IW_STEPS):
-        for j in range_constexpr(len(splits)):
-            k = splits[j] * IW_SPLIT + st * 32 + k8
-            xv = fx.Vector(
-                bo.buffer_load(
-                    rsrc(x),
-                    (t * HIDDEN + k) // 2,
-                    vec_width=4,
-                    dtype=T.i32,
-                    cache_modifier=CM_DEV,
+
+    def loads(st, j):
+        k = splits[j] * IW_SPLIT + st * 32 + k8
+        xv = fx.Vector(
+            bo.buffer_load(
+                rsrc(x),
+                (t * HIDDEN + k) // 2,
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        xv = live.select(xv, fx.Vector.filled(4, 0, fx.Int32))
+        wv = fx.Vector(
+            bo.buffer_load(
+                rsrc(w),
+                ((16 * ht + row) * HIDDEN + k) // 2,
+                vec_width=4,
+                dtype=T.i32,
+            )
+        )
+        return xv, wv
+
+    # a TP4 helper build (``layer.MonoBuild.tuned_tp4``) issues IW_AHEAD steps' loads
+    # before their MFMAs (each chain's MFMAs in the same K order: the same sums); every
+    # other build a step at a time, a chain's loads then its MFMA, as before
+    if const_expr(c.get("iw_ahead", False)):
+        for s0 in range_constexpr(0, IW_STEPS, IW_AHEAD):
+            ops = [
+                [loads(st, j) for j in range(len(splits))]
+                for st in range(s0, min(s0 + IW_AHEAD, IW_STEPS))
+            ]
+            for st in range_constexpr(s0, min(s0 + IW_AHEAD, IW_STEPS)):
+                for j in range_constexpr(len(splits)):
+                    xv, wv = ops[st - s0][j]
+                    accs[j] = mfma_bf16(
+                        xv.bitcast(fx.BFloat16), wv.bitcast(fx.BFloat16), accs[j]
+                    )
+    else:
+        for st in range_constexpr(IW_STEPS):
+            for j in range_constexpr(len(splits)):
+                xv, wv = loads(st, j)
+                accs[j] = mfma_bf16(
+                    xv.bitcast(fx.BFloat16), wv.bitcast(fx.BFloat16), accs[j]
                 )
-            )
-            xv = live.select(xv, fx.Vector.filled(4, 0, fx.Int32))
-            wv = fx.Vector(
-                bo.buffer_load(
-                    rsrc(w),
-                    ((16 * ht + row) * HIDDEN + k) // 2,
-                    vec_width=4,
-                    dtype=T.i32,
-                )
-            )
-            accs[j] = mfma_bf16(
-                xv.bitcast(fx.BFloat16), wv.bitcast(fx.BFloat16), accs[j]
-            )
+    if const_expr(lds is None):
+        return accs
     for j in range_constexpr(len(splits)):
         # D[row 4 (lane / 16) + q][head lane % 16]
         for q in range_constexpr(4):
@@ -115,19 +139,58 @@ def _iw_chains(c, x, w, t0, n, splits, ht, lds):
             fx.ptr_store(accs[j][q].bitcast(fx.Int32), lds + at)
 
 
+# ``stage_iw``'s helpers (a TP4 build, ``layer.MonoBuild.tuned_tp4``): a head-weight CTA
+# that reads all ten splits (160 KB of iw_w) alone ends the index K1 last at 6 rows; it
+# keeps IW_KEEP splits and IW_HELPERS CTAs run the rest, IW_HELP_PER chains each
+IW_KEEP = 2
+HELP_SPLITS = IW_SPLITS - IW_KEEP  # a head tile's splits on the helpers
+IW_HELP_PER = 2
+IW_HELPERS = (HEADS // 16) * HELP_SPLITS // IW_HELP_PER
+HELP_PAIRS = 64 * 4  # a split's (lane, q) accumulator words, a tagged pair each
+
+
+def help_pair(ht, j, lane, q):
+    """The IWH pair of head tile ht's helper split IW_KEEP + j, lane's word q."""
+    return ((ht * HELP_SPLITS + j) * 64 + lane) * 4 + q
+
+
+def help_bytes():
+    """IWH's bytes: both head tiles' helper splits, a tagged pair a word."""
+    return (HEADS // 16) * HELP_SPLITS * HELP_PAIRS * 8
+
+
 @flyc.jit
-def stage_iw(c, x, w, out, scale, t0, n, ht, lds, push=None):
+def stage_iw(c, x, w, out, scale, t0, n, ht, lds, push=None, help=None):
     """Head tile ht's head weights of rows t0 .. t0 + n -> ``out`` [T, HEADS]
     bf16: its IW_SPLITS partials, split s on wave s % WAVES (waves 0 .. take two,
     interleaved), summed in split order; ``lds`` holds them [split][16 rows][16
     heads] f32. ``push(row, head, w0, w1)`` (token parallel) hands a head pair on
-    to the other ranks."""
+    to the other ranks. ``help`` (IWH, ``run_iw_help``): waves 0 .. IW_KEEP run
+    splits 0 .. IW_KEEP, the rest come from the helper CTAs' chains (the same MFMAs
+    in the same order) as tagged pairs: the same bits, summed in the same order."""
     tid, wave = c["tid"], c["wave"]
     twice = IW_SPLITS - WAVES  # the waves with a second split
-    if wave < twice:
-        _iw_chains(c, x, w, t0, n, [wave, wave + WAVES], ht, lds)
+    if const_expr(help is not None):
+        if wave < IW_KEEP:
+            _iw_chains(c, x, w, t0, n, [wave], ht, lds)
+        # thread tid + THREADS p: helper split IW_KEEP + j, lane ln's word q
+        passes = HELP_SPLITS * HELP_PAIRS // THREADS
+        assert passes * THREADS == HELP_SPLITS * HELP_PAIRS
+        hidx = [tid + THREADS * p for p in range(passes)]
+        hv = c["mb"].poll(
+            [(help, help_pair(ht, i // HELP_PAIRS, i % HELP_PAIRS // 4, i % 4), 1) for i in hidx]
+        )  # fmt: skip
+        for p in range_constexpr(passes):
+            hj, hu = hidx[p] // HELP_PAIRS, hidx[p] % HELP_PAIRS
+            hl, hq = hu // 4, hu % 4
+            hr = 4 * (hl // 16) + hq
+            at = ((IW_KEEP + hj) * 16 + hr) * 16 + hl % 16
+            fx.ptr_store(hv[p][0], lds + at)
     else:
-        _iw_chains(c, x, w, t0, n, [wave], ht, lds)
+        if wave < twice:
+            _iw_chains(c, x, w, t0, n, [wave, wave + WAVES], ht, lds)
+        else:
+            _iw_chains(c, x, w, t0, n, [wave], ht, lds)
     gpu.barrier()
     if tid < n * 8:
         r, h = tid // 8, 2 * (tid % 8)
@@ -309,21 +372,52 @@ def stage_iquant(c, a, iq, t, h, num_pos):
 
 
 @flyc.jit
-def run_iw(c, a, rows, iw0, lds, row0=0, push=None):
+def run_iw_help(c, a, rows, help, h, row0=0):
+    """Helper h of one token tile's head weights (``stage_iw``'s ``help``): its wave w <
+    IW_HELP_PER runs helper chain g = IW_HELP_PER h + w, head tile g // HELP_SPLITS's
+    split IW_KEEP + g % HELP_SPLITS (``_iw_chains``, as stage_iw runs it) once the
+    rows' XRDY flags are seen (each wave polls them: no barrier, which would wait for
+    this CTA's weights in flight), and stores its accumulators as tagged pairs in IWH."""
+    assert rows <= 16
+    lane, wave = c["lane"], c["wave"]
+    xcopy = flag_copy(c, c["bid"], c["xrdy_stride"])
+    if wave < IW_HELP_PER:
+        if lane < 2 * rows:
+            c["mb"].poll([(c["xrdy"], on_copy(xcopy, fx.min(lane, 2 * rows - 1)), 1)])
+        g = h * IW_HELP_PER + wave
+        ht = g // HELP_SPLITS
+        j = g % HELP_SPLITS
+        (acc,) = _iw_chains(
+            c, a["normed_out"], a["iw_w"], fx.Int32(row0), rows, [IW_KEEP + j], ht, None
+        )
+        for q2 in range_constexpr(2):
+            c["mb"].put_words(
+                help,
+                help_pair(ht, j, lane, 2 * q2),
+                [acc[2 * q2].bitcast(fx.Int32), acc[2 * q2 + 1].bitcast(fx.Int32)],
+            )
+
+
+@flyc.jit
+def run_iw(c, a, rows, iw0, lds, row0=0, push=None, help=None):
     """The head weights of rows row0 .. row0 + rows (the step's, or token
     parallel this rank's), a (token tile, 16-head tile) a CTA from CTA ``iw0``,
     once its rows' norms published them (``xrdy``: two flags a row, at its local
     index)."""
     tiles = -(-rows // 16)
+    # a tuned build's XRDY copy (``plan.flag_copy``)
+    xcopy = flag_copy(c, c["bid"], c["xrdy_stride"])
     for task in range(first_task(c["bid"], iw0), 2 * tiles, BLOCKS):
         t0 = (task // 2) * 16
         n = fx.min(fx.Int32(16), rows - t0)
         if c["tid"] < 2 * n:
-            c["mb"].poll([(c["xrdy"], 2 * t0 + fx.min(c["tid"], 2 * n - 1), 1)])
+            c["mb"].poll(
+                [(c["xrdy"], on_copy(xcopy, 2 * t0 + fx.min(c["tid"], 2 * n - 1)), 1)]
+            )
         gpu.barrier()
         stage_iw(
             c, a["normed_out"], a["iw_w"], a["iw_out"], a["iw_scale"], plus(row0, t0),
-            n, task % 2, lds, push,
+            n, task % 2, lds, push, help,
         )  # fmt: skip
 
 
