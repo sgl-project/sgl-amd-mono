@@ -1598,9 +1598,20 @@ class Wide:
             win_row = torch.full((b // L,), -1, dtype=torch.int32, device=dev)
             # one launch per distinct build; the weight formats are per layer, so the
             # ranks agree on the warmed set before any collective launch
+            gc_on = _gram_cache()
             seen, need = set(), set()
-            for pk in self.layers.values():
+            gc_kda = 0
+            gc_map_kda = {}
+            for idx in sorted(self.layers):
+                pk = self.layers[idx]
                 v = self._variant(pk, captures=set(), capture_stream="attn_res")
+                gram = None
+                if gc_on:
+                    nc_a = min(gc_kda, v["nvb_a"])
+                    gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
+                    gram = (nc_a, min(gc_kda, v["nvb_m"]))
+                    gc_kda = max(gc_kda, v["nvb_m"])
+                gc_map_kda[pk.i] = gram
                 key = (
                     tuple(sorted(v.items())),
                     pk.ip_fmt,
@@ -1608,6 +1619,7 @@ class Wide:
                     pk.o_fmt,
                     pk.front_rows,
                     pk.up_norm,
+                    gram,
                 )
                 if key not in seen:
                     seen.add(key)
@@ -1616,6 +1628,7 @@ class Wide:
             for idx in warm_kda:
                 pk = self.layers[idx]
                 v = self._variant(pk, captures=set(), capture_stream="attn_res")
+                gram = gc_map_kda.get(idx)
                 tab = pa.kda_table(
                     dev,
                     **pk.kda_w,
@@ -1628,27 +1641,47 @@ class Wide:
                 )
                 self.epoch[0] += 1
                 _run_compiled(
-                    self._build_launch(pk=pk, b=b, L=L, v=v, cfg=bufs["cfg"]),
+                    self._build_launch(
+                        pk=pk,
+                        b=b,
+                        L=L,
+                        v=v,
+                        cfg=bufs["cfg"],
+                        **({} if gram is None else {"gram_cached": gram}),
+                    ),
                     *self._launch_args(pk, b, bufs, tab, 0, self.slots[pk.i]),
                     torch.cuda.current_stream(),
                 )
                 n += 1
             dsa_pre_layers = getattr(self, "dsa_pre_layers", {})
             seen_dsa, need_dsa = set(), set()
-            for pk in self.dsa_layers.values():
+            gc_dsa = 0
+            gc_map_dsa = {}
+            for idx in sorted(self.dsa_layers):
+                pk = self.dsa_layers[idx]
                 pre_ld = SL if pk.i in dsa_pre_layers else H
-                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt, pre_ld)
+                gc_val = min(gc_dsa, pk.nvb) if gc_on else None
+                gc_map_dsa[pk.i] = gc_val
+                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt, pre_ld, gc_val)
                 if bkey not in seen_dsa:
                     seen_dsa.add(bkey)
                     need_dsa.add(pk.i)
+                gc_dsa = max(gc_dsa, pk.nvb)
             warm_ids = _gather_rank_sets(self.group, need_dsa)
             for idx in warm_ids:
                 pk = self.dsa_layers[idx]
                 pre_ld = SL if pk.i in dsa_pre_layers else H
                 pre_kw = {} if pre_ld == H else {"pre_ld": pre_ld}
+                gc_val = gc_map_dsa.get(idx)
                 self.epoch[0] += 1
                 _run_compiled(
-                    self._build_dsa_launch(pk, b, bufs["cfg"], **pre_kw),
+                    self._build_dsa_launch(
+                        pk,
+                        b,
+                        bufs["cfg"],
+                        **({} if gc_val is None else {"gram_cached": gc_val}),
+                        **pre_kw,
+                    ),
                     *self._dsa_launch_args(
                         pk,
                         b,
@@ -1663,17 +1696,30 @@ class Wide:
                 )
                 n += 1
             seen_dp, need_dp = set(), set()
-            for pk in dsa_pre_layers.values():
-                bkey = (pk.nvb, pk.nin, pk.eps, pk.eps_n, pk.up_norm)
+            gc_dp = 0
+            gc_map_dp = {}
+            for idx in sorted(dsa_pre_layers):
+                pk = dsa_pre_layers[idx]
+                gc_val = min(gc_dp, pk.nvb) if gc_on else None
+                gc_map_dp[pk.i] = gc_val
+                bkey = (pk.nvb, pk.nin, pk.eps, pk.eps_n, pk.up_norm, gc_val)
                 if bkey not in seen_dp:
                     seen_dp.add(bkey)
                     need_dp.add(pk.i)
+                gc_dp = max(gc_dp, pk.nvb)
             warm_dp = _gather_rank_sets(self.group, need_dp)
             for idx in warm_dp:
                 pk = dsa_pre_layers[idx]
+                gc_val = gc_map_dp.get(idx)
                 self.epoch[0] += 1
                 _run_compiled(
-                    self._build_dsa_pre_launch(pk, b, bufs["cfg"], bufs["gs1"]),
+                    self._build_dsa_pre_launch(
+                        pk,
+                        b,
+                        bufs["cfg"],
+                        bufs["gs1"],
+                        **({} if gc_val is None else {"gram_cached": gc_val}),
+                    ),
                     *self._dsa_pre_launch_args(
                         pk, b, bufs, 0, self.slots_dsa_pre[pk.i]
                     ),

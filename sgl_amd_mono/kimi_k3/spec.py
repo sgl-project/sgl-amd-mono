@@ -42,6 +42,7 @@ launch once on real weights, not through FlyDSL's compile-only mode
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import logging
 import os
@@ -109,6 +110,9 @@ def tiled_enabled() -> bool:
 
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
+# Defer K2's sentinel FINAL all-reduce into the next layer's K1 / mla_pre seam
+# (bit-identical, hides xGMI across launch boundary and overlaps with block loads).
+DEFER_REDUCE = os.environ.get("SGLANG_AMD_MONO_K3_DEFER_REDUCE", "1") == "1"
 DCP_SIZES = (1, 8)
 
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``:
@@ -787,6 +791,31 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         for i in _covered_layers(hf_config):
             packed = _weights(backbone.layers[i], i, rows, runner)
             layers.setdefault(rows, {})[i] = packed
+        if DEFER_REDUCE:
+            from sgl_amd_mono.kimi_k3.gfx950.layer import OPT_SENT_FINAL
+
+            for i, packed in layers[rows].items():
+                nxt = layers[rows].get(i + 1)
+                if nxt is None or not (packed.key.opt & OPT_SENT_FINAL):
+                    continue
+                if nxt.k1 is None and nxt.mla is None:
+                    continue
+                packed.key_defer = msgspec.structs.replace(packed.key, reduce=False)
+                if nxt.k1 is not None:
+                    nxt.k1_defer_key = dataclasses.replace(
+                        nxt.k1.key,
+                        reduce_final=True,
+                        fault_site=runner.fault_site,
+                        fault_after=runner.fault_after,
+                    )
+                if nxt.mla is not None:
+                    mkey, _ = nxt.mla
+                    nxt.mla_defer_key = dataclasses.replace(
+                        mkey,
+                        reduce_final=True,
+                        fault_site=runner.fault_site,
+                        fault_after=runner.fault_after,
+                    )
         # FlyDSL compiles a launcher on its first call, and the first real call
         # is inside a CUDA graph capture, where compiling aborts the process.
         # A compile-only call cannot stand in: with zero arguments the buffer
@@ -905,6 +934,7 @@ def _warmup(runner, packed_layers: dict, rows: int) -> None:
             )
         return banks[nb]
 
+    runner.step_begin()
     for packed in packed_layers.values():
         # K1 first: on a served step it runs before this layer's K2, so the
         # waits pair up in the same order here as there.
@@ -924,6 +954,48 @@ def _warmup(runner, packed_layers: dict, rows: int) -> None:
         _k2_launch(
             runner, packed, core, runner.prefix[:rows], bank(packed.key.nblocks), out
         )
+    if any(p.key_defer is not None for p in packed_layers.values()):
+        # Warm deferred K2(reduce=False) -> K1/mla_pre(reduce_final=True) pairs on a
+        # fresh epoch so every sentinel FINAL push is immediately polled and rearmed.
+        runner.step_begin()
+        for i in sorted(packed_layers):
+            packed = packed_layers[i]
+            if packed.key_defer is None:
+                continue
+            nxt = packed_layers[i + 1]
+            _k2_launch(
+                runner,
+                packed,
+                core,
+                runner.prefix[:rows],
+                bank(packed.key_defer.nblocks),
+                out,
+                key=packed.key_defer,
+            )
+            if nxt.k1_defer_key is not None:
+                k1_mod.warmup(
+                    runner,
+                    nxt.k1,
+                    runner.prefix[:rows],
+                    bank(nxt.k1_defer_key.nblocks),
+                    key=nxt.k1_defer_key,
+                )
+            elif nxt.mla_defer_key is not None:
+                from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
+
+                _, w = nxt.mla
+                mp.mla_pre_launch(
+                    nxt.mla_defer_key,
+                    prefix=runner.prefix[:rows],
+                    blocks=bank(nxt.mla_defer_key.nblocks),
+                    w=w,
+                    out=_mla_outputs(rows, device),
+                    scratch=runner.scratch,
+                    layer=nxt.i,
+                    epoch=runner.epoch,
+                    peers=runner.peer.addresses,
+                    rank=runner.rank,
+                )
     torch.cuda.synchronize()
 
 
@@ -1155,6 +1227,10 @@ class _Layer(msgspec.Struct):
     # o_proj's storage and its FP8 scale (None for bf16): _o_proj_operands
     w_o: Any = None
     w_os: Any = None
+    # Deferred FINAL reduce keys (K2 reduce=False -> next layer K1/mla_pre reduce_final=True)
+    key_defer: Any = None
+    k1_defer_key: Any = None
+    mla_defer_key: Any = None
 
 
 def _k2_blocks(layer) -> int:
@@ -1330,7 +1406,7 @@ def _up_shard(moe, rank: int):
 
 
 def _k2_launch(
-    runner, packed: _Layer, core, prefix, blocks, out, prefix_in=None
+    runner, packed: _Layer, core, prefix, blocks, out, prefix_in=None, *, key=None
 ) -> None:
     """The launch itself: this layer's weights read in place, the activations
     the caller owns."""
@@ -1340,7 +1416,7 @@ def _k2_launch(
     module = packed.module
     moe, experts = module.mlp, module.mlp.experts
     k2.k2_launch(
-        packed.key,
+        packed.key if key is None else key,
         core=core,
         w_o=packed.w_o,
         w_os=packed.w_os,
@@ -1368,7 +1444,9 @@ def _k2_launch(
     )
 
 
-def _launch(runner, packed: _Layer, attn_res, core, forward_batch):
+def _launch(
+    runner, packed: _Layer, attn_res, core, forward_batch, *, defer_reduce: bool = False
+):
     """One layer, from the attention's TP-local core to the layer's output."""
     from sglang.srt.layers.layer_boundary.residual.batch import written_residual
 
@@ -1380,7 +1458,21 @@ def _launch(runner, packed: _Layer, attn_res, core, forward_batch):
         None if module.is_block_write_layer else written_residual(forward_batch)
     )
     _check(packed, core, prefix_sum, attn_res, rows)
-    prefix = runner.prefix[:rows]
+    prefix = runner.prefix_other(prefix_sum, rows)
+    if defer_reduce:
+        # K2 pushes sentinel FINAL partials and exits; next layer's K1/mla_pre
+        # reduces them into prefix inside its attention seam.
+        _k2_launch(
+            runner,
+            packed,
+            core,
+            prefix,
+            attn_res.block_residual,
+            prefix,
+            prefix_sum,
+            key=packed.key_defer,
+        )
+        return prefix
     out = torch.empty_like(prefix)
     # The kernel reads the stream from prefix_sum (lent out read-only), updates its
     # own prefix and writes out + prefix itself.
@@ -1548,8 +1640,18 @@ class _Built:
         # input (``captures_at_input`` is False whenever the bank is open).
         aux = AuxHiddenStateList()
         captures = m.dspark_layers_to_capture or ()
+        captures_set = set(captures)
+        self._pending_final = False
+        use_defer = DEFER_REDUCE and self._k1_state is not None and not self._check
         for i in range(m.start_layer, m.end_layer):
-            hidden = self._layer(i, hidden, forward_batch, zero_allocator)
+            hidden = self._layer(
+                i,
+                hidden,
+                forward_batch,
+                zero_allocator,
+                use_defer=use_defer,
+                captures=captures_set,
+            )
             if i in captures:
                 aux.append(m._dspark_capture_stream(i, hidden, forward_batch))
         # Once a step, after the last layer: the conv inputs handed back to
@@ -1569,14 +1671,28 @@ class _Built:
             return hidden, aux
         return hidden
 
-    def _layer(self, i, hidden, forward_batch, zero_allocator):
+    def _layer(
+        self,
+        i,
+        hidden,
+        forward_batch,
+        zero_allocator,
+        *,
+        use_defer: bool = False,
+        captures: set = frozenset(),
+    ):
         """One layer: the launch where it is covered, else the model's own."""
         from sglang.srt.layers.layer_boundary.residual.batch import fold, set_written
 
+        from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
+
+        pending_final = getattr(self, "_pending_final", False)
+        self._pending_final = False
         layer = self.backbone.layers[i]
         by_layer = self._by_width[self._plan.key.rows]
         packed = by_layer.get(i)
         if packed is None:  # the dense prefix keeps the model's forward
+            assert not pending_final
             out = layer(
                 positions=self._positions,
                 hidden_states=hidden,
@@ -1589,13 +1705,53 @@ class _Built:
                 out = fold(out, forward_batch)
             return out
         bank = self.backbone.attn_bank.current
-        core = self._core(layer, packed, hidden, bank, forward_batch, zero_allocator)
-        out = _launch(self.runner, packed, bank, core, forward_batch)
+        core = self._core(
+            layer,
+            packed,
+            hidden,
+            bank,
+            forward_batch,
+            zero_allocator,
+            reduce_final=pending_final,
+        )
+        nxt = by_layer.get(i + 1)
+        defer_next = (
+            use_defer
+            and packed.key_defer is not None
+            and i not in captures
+            and nxt is not None
+            and (
+                (nxt.mla_defer_key is not None and _mla_covered(nxt, hidden, bank))
+                or (
+                    nxt.k1_defer_key is not None
+                    and k1_mod.covered(nxt.k1, hidden, bank, self._k1_state)
+                )
+            )
+        )
+        out = _launch(
+            self.runner,
+            packed,
+            bank,
+            core,
+            forward_batch,
+            defer_reduce=defer_next,
+        )
+        self._pending_final = defer_next
         # The launch folded the residual in, so the stream is written rather
         # than finished through ffn_boundary.
         return set_written(out, forward_batch)
 
-    def _core(self, layer, packed, hidden, bank, forward_batch, zero_allocator):
+    def _core(
+        self,
+        layer,
+        packed,
+        hidden,
+        bank,
+        forward_batch,
+        zero_allocator,
+        *,
+        reduce_final: bool = False,
+    ):
         """This layer's TP-local attention output, which the layer launch takes.
 
         A KDA layer takes the K1 launch where it is covered: K1 runs the
@@ -1617,7 +1773,13 @@ class _Built:
         state = self._k1_state
         if packed.mla is not None and _mla_covered(packed, hidden, bank):
             return self._mla_core(
-                layer, packed, hidden, bank, forward_batch, zero_allocator
+                layer,
+                packed,
+                hidden,
+                bank,
+                forward_batch,
+                zero_allocator,
+                reduce_final=reduce_final,
             )
         if packed.k1 is not None and k1_mod.covered(packed.k1, hidden, bank, state):
             ref = None
@@ -1630,16 +1792,34 @@ class _Built:
                 )
             set_written(hidden, forward_batch)
             self._k1_engaged.append(packed.i)
-            core = k1_mod.launch(self.runner, packed.k1, hidden, bank, state)
+            core = k1_mod.launch(
+                self.runner,
+                packed.k1,
+                hidden,
+                bank,
+                state,
+                key=packed.k1_defer_key if reduce_final else None,
+            )
             if self._check:
                 from sgl_amd_mono.kimi_k3 import check as check_mod
 
                 check_mod.compare(self, packed.i, core, ref, bank)
             return core
+        assert not reduce_final, f"layer {packed.i} declined pending deferred FINAL reduce"
         x = layer.attn_boundary.prepare(hidden, forward_batch, capture_gathered=None)
         return self._pre_o_proj(layer, x, forward_batch, zero_allocator)
 
-    def _mla_core(self, layer, packed, hidden, bank, forward_batch, zero_allocator):
+    def _mla_core(
+        self,
+        layer,
+        packed,
+        hidden,
+        bank,
+        forward_batch,
+        zero_allocator,
+        *,
+        reduce_final: bool = False,
+    ):
         """An MLA layer: the projection front as one launch, then SGLang's MLA
         forward (RoPE, the KV write, the indexer's norms / quantization / logits /
         top-k, the sparse attention) on its outputs, up to o_proj's input."""
@@ -1649,17 +1829,20 @@ class _Built:
         from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
 
         key, w = packed.mla
+        use_key = packed.mla_defer_key if reduce_final else key
         rows = hidden.shape[0]
         out = self._mla_out[rows]
-        # The launch reads the stream and does not add to it, as K1 does.
+        # The launch reads the stream and (under reduce_final) updates it in place.
         set_written(hidden, forward_batch)
         mp.mla_pre_launch(
-            key, prefix=hidden, blocks=bank.block_residual, w=w, out=out,
+            use_key, prefix=hidden, blocks=bank.block_residual, w=w, out=out,
             scratch=self.runner.scratch, layer=packed.i, epoch=self.runner.epoch,
+            peers=self.runner.peer.addresses if reduce_final else None,
+            rank=self.runner.rank if reduce_final else 0,
         )  # fmt: skip
-        if key.write_idx >= 0:
+        if use_key.write_idx >= 0:
             bank._count_write(None)  # the launch wrote the bank row
-        off, nbytes = mp.scratch_layout(key)["x"]
+        off, nbytes = mp.scratch_layout(use_key)["x"]
         x = (
             self.runner.scratch[off : off + nbytes]
             .view(torch.bfloat16)
@@ -1669,7 +1852,7 @@ class _Built:
         attn.__dict__["_mono_pre"] = {
             "q": out["q"], "latent": out["latent"], "k_nope": out["k_nope"],
             "q_lora": out["q_lora"], "gate": out["gate"],
-            "q_nope_out": out["qn"] if key.qn else None,
+            "q_nope_out": out["qn"] if use_key.qn else None,
         }  # fmt: skip
         attn.indexer.__dict__["_mono_pre"] = {
             "q": out["idx_q"], "k": out["idx_k"], "w": out["idx_w"],
