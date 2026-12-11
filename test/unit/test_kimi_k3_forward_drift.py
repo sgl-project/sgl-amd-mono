@@ -39,12 +39,13 @@ PINNED = {
         "_Built._backbone",
     ),
     ("KimiK3DecoderLayer", "forward"): (
-        # SGLang #54827: KDA DWDP hook wait_issued() -> on_attn_end(layer_idx) (unused on routed steps)
-        "512c32231c5017bf",
+        # SGLang #57134: rename _kda_dwdp -> _dense_dwdp (unused on routed steps)
+        "60a3c30a1f35be57",
         "_Built._layer",
     ),
     ("KimiK3DecoderLayer", "_run_self_attn"): (
-        "c84f01330a176ef9",
+        # SGLang #56850: pass _sp_gather_buffer to sp_all_gather (SP prefill only, unused on routed steps)
+        "bbfd7b8828bccde1",
         "_Built._pre_o_proj",
     ),
     # what _run_self_attn runs outside a sequence-parallel prefill

@@ -18,8 +18,8 @@ from sglang.srt.models import kimi_k3
 PINNED = {
     ("KimiK3LinearModel", "forward"): ("fb98ed8cc9ad0647", "wide.Wide.backbone"),
     ("KimiK3DecoderLayer", "forward"): (
-        # SGLang #54827: KDA DWDP hook wait_issued() -> on_attn_end(layer_idx) (unused on routed steps)
-        "512c32231c5017bf",
+        # SGLang #57134: rename _kda_dwdp -> _dense_dwdp (unused on routed steps)
+        "60a3c30a1f35be57",
         "wide.Wide._tail_front / _dsa_step",
     ),
 }
