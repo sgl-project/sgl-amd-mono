@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run one model's checks as a whole-node Slurm job on one of the CI's two nodes.
+# Run one model's checks as a Slurm job on one of the CI's two nodes.
 #
 # The GitHub runner lives on a cluster host that can submit Slurm jobs (a login node
 # or a runner VM) and does no GPU work. This
-# script submits slurm_job.sh to whichever of the two nodes is free, streams the
+# script submits slurm_job.sh for the GPUs the model needs (models.py job_gpus),
+# streams the
 # job's log into the step output, unpacks the job's out/ into $CI_RESULTS, and
 # exits non-zero only when the job itself failed to run (the test outcome is in
 # result.json, which report.py judges). The job fetches the commits under test
@@ -51,11 +52,23 @@ if [[ ! "$TIME_LIMIT" =~ ^([0-9]+-)?[0-9]+:[0-9]{2}:[0-9]{2}$ ]]; then
 fi
 
 # The CI's two nodes are crsuse2-m2m-v3-060 and v3-123. The partition is shared
-# with SGLang's and Miles' CI, so keep the scheduler off its other nodes; with
-# --exclusive each job takes a whole node, whichever of the two is free.
+# with SGLang's and Miles' CI, so keep the scheduler off its other nodes.
 SLURM_EXCLUDE=crsuse2-m2m-v3-010,crsuse2-m2m-v3-022,crsuse2-m2m-v3-025,crsuse2-m2m-v3-090
+# An 8-GPU job takes a whole node (--exclusive), whichever of the two is free. A
+# smaller job asks for its GPUs only and shares v3-123 with others; v3-060 is
+# kept for 8-GPU jobs, so that small jobs packed on both nodes cannot keep them
+# from ever finding a whole node.
+WHOLE_NODE_ONLY=crsuse2-m2m-v3-060
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CI_GPUS="$(python3 "$SCRIPT_DIR/models.py" gpus "$MODEL")"
+# server-speed gates on a few percent of TPOT: no neighbours on the node
+[[ ",$CHECKS," == *,server-speed,* ]] && CI_GPUS=8
+if (( CI_GPUS == 8 )); then
+    SBATCH_GPUS=(--exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE")
+else
+    SBATCH_GPUS=(--gres="gpu:$CI_GPUS" --exclude="$SLURM_EXCLUDE,$WHOLE_NODE_ONLY")
+fi
 # The workflow's cleanup step cancels by this name.
 JOB_NAME="sgl-amd-mono-ci-${GITHUB_RUN_ID:-0}-${MODEL}"
 RUN_DIR="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/runs/${JOB_NAME}-${GITHUB_RUN_ATTEMPT:-1}"
@@ -67,7 +80,7 @@ cp -r "$SCRIPT_DIR" "$RUN_DIR/ci"
 # Read by slurm_job.sh; sbatch exports the submitting environment.
 export CI_MODE="${CI_MODE:-pr}" CI_MODEL="$MODEL" CI_CHECKS="$CHECKS" CI_HARNESS="$RUN_DIR/ci" CI_RUN_DIR="$RUN_DIR"
 export CI_REPO="${CI_REPO:-${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-sgl-project/sgl-amd-mono}}"
-export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}"
+export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}" CI_GPUS
 
 JOB_ID=""
 cleanup() {
@@ -124,10 +137,10 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     : > "$LOG"
     rm -f "$CI_EXIT_FILE"
     JOB_ID="$(sbatch --parsable -p "$SLURM_PARTITION" -A "$SLURM_ACCOUNT" -q "$SLURM_QOS" \
-        -N1 --exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE" -t "$TIME_LIMIT" \
+        -N1 "${SBATCH_GPUS[@]}" -t "$TIME_LIMIT" \
         -J "$JOB_NAME" --output "$LOG" "$CI_HARNESS/slurm_job.sh")"
     JOB_ID="${JOB_ID%%;*}"
-    echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL checks=$CHECKS image=$CI_IMAGE"
+    echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL gpus=$CI_GPUS checks=$CHECKS image=$CI_IMAGE"
 
     LOG_OFFSET=0
     misses=0
