@@ -3,7 +3,9 @@
 sgl-project/sglang#43949).
 
 Every layer is one launch for the whole decoder layer (``gfx950/kernel.py``); the
-dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. Layer 0 takes the
+dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. It serves the Quark
+checkpoint (MXFP4 experts) or the block-FP8 one (FP8 experts with 128 x 128 scales);
+the rest of the layer is block FP8 in both. Layer 0 takes the
 step's tokens (SGLang's embedding is not run) and writes the step's tables. Between
 layers the forward hands on ``_Owed`` (x, residual, post, comb): the kernel owes
 each layer's FFN post to the next layer's seam. After the last layer the tail launch
@@ -200,6 +202,7 @@ SGLANG_READS = {
     "srt/runtime_context.py": (
         "get_device",
         "get_exec",
+        "get_model",
         "get_parallel",
         "get_spec",
         "process_model_config",
@@ -284,7 +287,7 @@ def _replayssm_spec() -> bool:
 
 # The narrow launches' server args (the wide launch does not need them)
 _NARROW_ARGS = {
-    "kv_cache_dtype": ("auto", "bfloat16"),
+    "kv_cache_dtype": ("auto", "bfloat16", "fp8_e4m3"),
     # the launch updates the KDA state in place; ReplaySSM defers it to a ring
     "enable_linear_replayssm": (False,),
     # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
@@ -333,11 +336,24 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "needs the index cache in AITER's preshuffled layout, which the kernels "
             "write; without AITER's preshuffle paged MQA, SGLang keeps it row-major"
         )
-    quant = (getattr(hf_config, "quantization_config", None) or {}).get("quant_method")
-    if quant != "quark":
+    qc = getattr(hf_config, "quantization_config", None) or {}
+    quant = qc.get("quant_method")
+    block = qc.get("weight_block_size")
+    if quant == "fp8" and (
+        block is None
+        or list(block) != [128, 128]
+        or qc.get("fmt", "e4m3") != "e4m3"
+        or qc.get("activation_scheme", "dynamic") != "dynamic"
+    ):
         reasons.append(
-            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention), got "
-            f"{quant!r}"
+            f"needs a block-FP8 checkpoint with 128 x 128 E4M3 blocks and dynamic "
+            f"activations, got weight_block_size {block!r}, fmt {qc.get('fmt')!r}, "
+            f"activation_scheme {qc.get('activation_scheme')!r}"
+        )
+    elif quant not in ("quark", "fp8"):
+        reasons.append(
+            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention) or a "
+            f"block-FP8 one (128 x 128), got {quant!r}"
         )
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
@@ -766,10 +782,16 @@ class _Built:
         ):
             return
         reasons = []
-        if kv.dtype != torch.bfloat16 or kv.shape[1] < 512 or kv.stride(1) != 1:
+        # HIP TileLang / AITER / Triton: raw per-tensor E4M3 [slots, 512], no scales;
+        # bf16 is the same layout at 2 bytes a value
+        if (
+            kv.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or kv.shape[1] < 512
+            or kv.stride(1) != 1
+        ):
             reasons.append(
-                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs bf16 "
-                "[slots, >= 512] with unit stride"
+                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs bf16 or "
+                "fp8_e4m3 [slots, >= 512] with unit stride"
             )
         if (
             idx.dtype != torch.uint8
@@ -816,7 +838,12 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
 
 
 def _build(model, hf_config, ctx) -> _Built:
-    from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
+    from sglang.srt.runtime_context import (
+        get_model,
+        get_parallel,
+        get_spec,
+        process_model_config,
+    )
 
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.glm53_flash.gfx950.config import (
@@ -886,6 +913,13 @@ def _build(model, hf_config, ctx) -> _Built:
             "GLM-5.3-Flash monokernel: the dense MLPs' FP8 layouts differ between layers"
         )
     dense_sh = dense_formats.pop() if dense_formats else False
+    expert_formats = {weights[i][0].fp8 for i in layers if layers[i].kind != "dense"}
+    if len(expert_formats) > 1:
+        raise ValueError(
+            "GLM-5.3-Flash monokernel: the routed experts are FP8 in some layers and "
+            "MXFP4 in others"
+        )
+    expert_fp8 = expert_formats.pop() if expert_formats else False
     # layer 0 (from the tokens) has its own runtime; the other dense layers share one
     kinds = {"embed": [0]}
     for kind in ("dense", "kda", "dsa"):
@@ -906,6 +940,7 @@ def _build(model, hf_config, ctx) -> _Built:
         else 1
     )
     state_bf16 = _state_dtypes().temporal == torch.bfloat16
+    kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
     runtimes, heads = {}, {}
     cap = TP_MAX_ROWS.get(tp, max(WIDTHS))
     widths = sorted({_width(r) for r in ctx.widths if r <= cap})
@@ -948,6 +983,8 @@ def _build(model, hf_config, ctx) -> _Built:
                 tokens=kind == "embed",
                 verify=verify,
                 grouped=w >= GROUPED_FROM and kind not in ("dense", "embed"),
+                expert_fp8=expert_fp8 and kind not in ("dense", "embed"),
+                kv_fp8=kv_fp8 and kind == "dsa",
                 fault_site=fault_site,
                 fault_after=fault_after,
             )
