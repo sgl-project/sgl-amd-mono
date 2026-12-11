@@ -61,6 +61,18 @@ def _launch(extra_env=None, extra_args=(), log=None):
     )
 
 
+def _log_files(name):
+    """The server's stdout and stderr: in the CI's logs (MONO_CI_LOG_PREFIX), so a
+    run that times out still leaves them; temporary files elsewhere."""
+    prefix = os.environ.get("MONO_CI_LOG_PREFIX")
+    if not prefix:
+        return tuple(
+            tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err")
+        )
+    stem = f"{prefix}server-{name}-{time.strftime('%H%M%S')}"  # one pair a launch
+    return tuple(open(stem + s, "w+") for s in (".out", ".err"))
+
+
 def _logs(files) -> str:
     return "".join(Path(f.name).read_text() for f in files)
 
@@ -84,9 +96,7 @@ class TestMonokernelVerify(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.logs = tuple(
-            tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err")
-        )
+        cls.logs = _log_files("verify")
         cls.process = _launch(extra_args=["--watchdog-timeout", "600"], log=cls.logs)
 
     @classmethod
@@ -175,10 +185,8 @@ class TestMonokernelVerify(CustomTestCase):
 class TestMonokernelCheck(CustomTestCase):
     def test_the_weights_and_every_step_are_within_the_bounds(self):
         # eager verify steps, each against SGLang's forward of the same step
-        with (
-            tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
-            tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
-        ):
+        out, err = _log_files("check")
+        with out, err:
             process = _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
                 extra_args=[
@@ -204,10 +212,8 @@ class TestMonokernelFault(CustomTestCase):
     def test_a_stalled_wait_stops_the_server_without_tokens(self):
         # past startup (the epoch counts verify steps: 200 of them), the first wait
         # stalls; at the deadline (half the watchdog, 60 s at most) the launch stops
-        with (
-            tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
-            tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
-        ):
+        out, err = _log_files("fault")
+        with out, err:
             process = _launch(
                 extra_env={
                     "SGLANG_AMD_MONO_FAULT_INJECT": "0:1:200",
