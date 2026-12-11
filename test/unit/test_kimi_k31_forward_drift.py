@@ -17,8 +17,10 @@ from sglang.srt.models import kimi_k3
 
 PINNED = {
     ("KimiK3LinearModel", "forward"): ("de1b4a8b58f8678a", "wide.Wide.backbone"),
+    # SGLang #54827: only the DWDP hook after attention changed, which a routed
+    # verify step does not run
     ("KimiK3DecoderLayer", "forward"): (
-        "373da46f0dd3bf07",
+        "512c32231c5017bf",
         "wide.Wide._tail_front / _dsa_step",
     ),
 }

@@ -38,8 +38,10 @@ PINNED = {
         "de1b4a8b58f8678a",
         "_Built._backbone",
     ),
+    # SGLang #54827: the DWDP hook after attention is now on_attn_end(layer_idx);
+    # _Built._layer does not reproduce the DWDP hooks
     ("KimiK3DecoderLayer", "forward"): (
-        "373da46f0dd3bf07",
+        "512c32231c5017bf",
         "_Built._layer",
     ),
     ("KimiK3DecoderLayer", "_run_self_attn"): (
