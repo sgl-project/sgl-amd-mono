@@ -1516,6 +1516,9 @@ class Wide:
         prev, cur = ping, 1 - ping
         col0 = 2 * self.cols.start
         pre = bufs["pout"][prev] if prefix is None else prefix
+        fr_r, fr_l, fr_s = (
+            pk.front_rows if getattr(pk, "front_rows", None) is not None else (0, 0, 0)
+        )
         return (
             bufs["lat_p"][prev].data_ptr(),
             bufs["sh"][prev].data_ptr(),
@@ -1553,6 +1556,9 @@ class Wide:
             slot,
             pre.shape[0] * H * 2 - col0,
             bufs["sort"].data_ptr(),
+            fr_r,
+            fr_l,
+            fr_s,
         )
 
     def _build_launch(self, pk, b, L, v, cfg, gram_cached=None):
@@ -1574,7 +1580,7 @@ class Wide:
             t1=v["t1"],
             restart=v["restart"],
             half_bytes=self.half[b],
-            front_rows=pk.front_rows,
+            front_rows=pk.front_rows is not None,
             up_norm=pk.up_norm,
             sort=_launch_sort(b),
             ip_fmt=pk.ip_fmt,
@@ -1624,6 +1630,9 @@ class Wide:
             pre[:rows, self.cols] = prefix[:, self.cols]
             pre_ptr = pre.data_ptr() + col0
             pfx_bytes = rows * H * 2 - col0
+        fr_r, fr_l, fr_s = (
+            pk.front_rows if getattr(pk, "front_rows", None) is not None else (0, 0, 0)
+        )
         return (
             core_ptr,
             w["wo"].data_ptr(),
@@ -1651,6 +1660,9 @@ class Wide:
             slot,
             pfx_bytes,
             bufs["sort"].data_ptr(),
+            fr_r,
+            fr_l,
+            fr_s,
         )
 
     def _dsa_variant(self, pk, b, *, pre_ld=H):
@@ -1660,7 +1672,7 @@ class Wide:
             launches=len(self.dsa_layers),
             eps=pk.eps,
             half_bytes=self.half_dsa[b],
-            front_rows=pk.front_rows,
+            front_rows=pk.front_rows is not None,
             sort=_launch_sort(b),
             o_fmt=pk.o_fmt,
             opt=_layer_opt(),
@@ -1738,10 +1750,276 @@ class Wide:
             gram_cached=gram_cached,
         )[0]
 
-    def warmup(self, buckets=None):
-        """Compile every non-capture variant of every bucket by launching it once on
-        the real weights and dummy activations, with no KDA state (every slot -1).
-        Every rank runs the same launches in the same order, before any step."""
+    def _collect_bucket_warmup_plan(self, b, bufs, *, include_captures=False):
+        """Deduplicate a bucket's warmup launches and build picklable CPU compile specs."""
+        L = self.L
+        gc_on = _gram_cache()
+        cfg = bufs.get("cfg")
+        gs1 = bufs.get("gs1")
+        half_map = getattr(self, "half", {})
+        half_dsa_map = getattr(self, "half_dsa", {})
+        half_dp_map = getattr(self, "half_dsa_pre", {})
+        bb = getattr(self, "bb", None)
+        captures = (
+            set(getattr(bb, "dspark_layers_to_capture", None) or ())
+            if include_captures and bb is not None
+            else set()
+        )
+        capture_stream = _capture_stream(bb) if captures else "attn_res"
+        sort_kind = _launch_sort(b)
+        opt_val = _layer_opt()
+        timeline_val = "slots" if _tl_dump() else False
+
+        specs = []
+
+        # ---- KDA layers
+        seen, need = set(), set()
+        gc_kda = 0
+        gc_map_kda = {}
+        for idx in sorted(self.layers):
+            pk = self.layers[idx]
+            v = self._variant(pk, captures=set(), capture_stream="attn_res")
+            gram = None
+            if gc_on:
+                nc_a = min(gc_kda, v["nvb_a"])
+                gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
+                gram = (nc_a, min(gc_kda, v["nvb_m"]))
+                gc_kda = max(gc_kda, v["nvb_m"])
+            gc_map_kda[pk.i] = gram
+            has_fr = pk.front_rows is not None
+            wl = _needs_logits_out(getattr(pk, "moe", None), b)
+            key = (
+                tuple(sorted(v.items())),
+                pk.ip_fmt,
+                pk.ip_split,
+                pk.o_fmt,
+                has_fr,
+                pk.up_norm,
+                gram,
+                wl,
+            )
+            if key not in seen:
+                seen.add(key)
+                need.add(pk.i)
+            if cfg is not None and b in half_map:
+                cap_modes = [False]
+                if (pk.i - 1) in captures:
+                    cap_modes.append(capture_stream)
+                for cap in cap_modes:
+                    specs.append(
+                        (
+                            "kda_layer",
+                            dict(
+                                m=b,
+                                cfg_key=cfg.key(),
+                                L=L,
+                                nf=NF,
+                                nvb_a=v["nvb_a"],
+                                nvb_m=v["nvb_m"],
+                                write_a=v["write_a"],
+                                nbk=8,
+                                launches=len(self.layers),
+                                eps=pk.eps,
+                                eps_n=pk.onorm_eps,
+                                capture=cap,
+                                t1=v["t1"],
+                                restart=v["restart"],
+                                half_bytes=half_map[b],
+                                front_rows=has_fr,
+                                up_norm=pk.up_norm,
+                                sort=sort_kind,
+                                ip_fmt=pk.ip_fmt,
+                                ip_split=pk.ip_split,
+                                o_fmt=pk.o_fmt,
+                                state_bf16=self.state_bf16,
+                                ring=self.ring,
+                                opt=opt_val,
+                                timeline=timeline_val,
+                                gram_cached=gram,
+                                write_logits=wl,
+                            ),
+                        )
+                    )
+        warm_kda = _gather_rank_sets(self.group, need)
+
+        # ---- DSA post layers
+        dsa_pre_layers = getattr(self, "dsa_pre_layers", {})
+        seen_dsa, need_dsa = set(), set()
+        gc_dsa = 0
+        gc_map_dsa = {}
+        for idx in sorted(self.dsa_layers):
+            pk = self.dsa_layers[idx]
+            pre_ld = SL if pk.i in dsa_pre_layers else H
+            gc_val = min(gc_dsa, pk.nvb) if gc_on else None
+            gc_map_dsa[pk.i] = gc_val
+            has_fr = pk.front_rows is not None
+            wl = _needs_logits_out(getattr(pk, "moe", None), b)
+            bkey = (
+                pk.nvb,
+                has_fr,
+                pk.eps,
+                pk.o_fmt,
+                pre_ld,
+                gc_val,
+                wl,
+            )
+            if bkey not in seen_dsa:
+                seen_dsa.add(bkey)
+                need_dsa.add(pk.i)
+            gc_dsa = max(gc_dsa, pk.nvb)
+            if cfg is not None and b in half_dsa_map:
+                specs.append(
+                    (
+                        "dsa_post",
+                        dict(
+                            m=b,
+                            go_key=cfg.oproj.key(),
+                            gf_key=cfg.front.key(),
+                            gs_key=cfg.sdown.key(),
+                            nf=NF,
+                            nvb_m=pk.nvb,
+                            nbk=8,
+                            launches=len(self.dsa_layers),
+                            eps=pk.eps,
+                            half_bytes=half_dsa_map[b],
+                            front_rows=has_fr,
+                            sort=sort_kind,
+                            o_fmt=pk.o_fmt,
+                            opt=opt_val,
+                            timeline=timeline_val,
+                            gram_cached=gc_val,
+                            pre_ld=pre_ld,
+                            write_logits=wl,
+                        ),
+                    )
+                )
+        warm_ids = _gather_rank_sets(self.group, need_dsa)
+
+        # ---- DSA pre layers
+        seen_dp, need_dp = set(), set()
+        gc_dp = 0
+        gc_map_dp = {}
+        for idx in sorted(dsa_pre_layers):
+            pk = dsa_pre_layers[idx]
+            gc_val = min(gc_dp, pk.nvb) if gc_on else None
+            gc_map_dp[pk.i] = gc_val
+            bkey = (pk.nvb, pk.nin, pk.eps, pk.eps_n, pk.up_norm, gc_val)
+            if bkey not in seen_dp:
+                seen_dp.add(bkey)
+                need_dp.add(pk.i)
+            gc_dp = max(gc_dp, pk.nvb)
+            if cfg is not None and gs1 is not None and b in half_dp_map:
+                cap_modes = [False]
+                if (pk.i - 1) in captures:
+                    cap_modes.append(capture_stream)
+                for cap in cap_modes:
+                    specs.append(
+                        (
+                            "dsa_pre",
+                            dict(
+                                m=b,
+                                gu_key=cfg.up.key(),
+                                gs1_key=gs1.key(),
+                                nin=pk.nin,
+                                nvb_a=pk.nvb,
+                                nbk=8,
+                                launches=len(dsa_pre_layers),
+                                eps=pk.eps,
+                                eps_n=pk.eps_n,
+                                capture=cap,
+                                half_bytes=half_dp_map[b],
+                                timeline=timeline_val,
+                                up_norm=pk.up_norm,
+                                opt=opt_val,
+                                gram_cached=gc_val,
+                            ),
+                        )
+                    )
+        warm_dp = _gather_rank_sets(self.group, need_dp)
+
+        return (
+            warm_kda,
+            gc_map_kda,
+            warm_ids,
+            gc_map_dsa,
+            warm_dp,
+            gc_map_dp,
+            specs,
+        )
+
+    def _parallel_precompile(self, specs, *, workers=None):
+        """Compile all unique specs on CPU via spawned workers on rank 0, then sync."""
+        import torch.distributed as dist
+
+        from sgl_amd_mono.kimi_k31 import precompile
+
+        unique = precompile.deduplicate_specs(specs)
+        if not unique:
+            return dict(total=0, compiled=0, cached=0, elapsed_s=0.0, workers=0)
+
+        resolved_workers = (
+            precompile.default_compile_workers(len(unique))
+            if workers is None
+            else int(workers)
+        )
+        if resolved_workers <= 0:
+            return dict(total=len(unique), compiled=0, cached=0, elapsed_s=0.0, workers=0)
+
+        try:
+            from flydsl.utils import env as fly_env
+
+            if not fly_env.runtime.enable_cache:
+                _say(
+                    "parallel precompile skipped: FLYDSL_RUNTIME_ENABLE_CACHE is disabled"
+                )
+                return dict(
+                    total=len(unique), compiled=0, cached=0, elapsed_s=0.0, workers=0
+                )
+        except Exception:
+            pass
+
+        dist_active = self.group is not None and dist.is_initialized()
+        if dist_active:
+            world = dist.get_world_size(self.group)
+            gathered = [None] * world
+            dist.all_gather_object(gathered, unique, group=self.group)
+            union = precompile.deduplicate_specs(
+                [s for rank_specs in gathered for s in rank_specs]
+            )
+            is_leader = dist.get_rank(self.group) == 0
+            err_msg = None
+            stats = None
+            if is_leader:
+                try:
+                    stats = precompile.compile_specs_parallel(
+                        union, workers=resolved_workers, force_spawn=True
+                    )
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}"
+            src_global = dist.get_global_rank(self.group, 0)
+            payload = [err_msg, stats]
+            dist.broadcast_object_list(payload, src=src_global, group=self.group)
+            err_msg, stats = payload
+            if err_msg is not None:
+                raise RuntimeError(f"parallel precompile failed on rank 0: {err_msg}")
+        else:
+            stats = precompile.compile_specs_parallel(
+                unique, workers=resolved_workers, force_spawn=True
+            )
+
+        _say(
+            f"parallel precompile: {stats['total']} unique specs "
+            f"({stats['compiled']} cache misses, {stats['cached']} hits) "
+            f"in {stats['elapsed_s']:.1f}s with {stats['workers']} workers"
+        )
+        return stats
+
+    def warmup(self, buckets=None, *, workers=None, include_captures=False):
+        """Compile every non-capture variant of every bucket in parallel on CPU
+        (via spawned worker processes into ``FLYDSL_RUNTIME_CACHE_DIR``), then
+        launch each unique variant once on the real weights and dummy activations,
+        with no KDA state (every slot -1). Every rank runs the same launches in
+        the same order, before any step."""
         import time
 
         L = self.L
@@ -1779,43 +2057,35 @@ class Wide:
                 else torch.zeros(1, k1.NH, k1.HD, k1.HD, dtype=sdt, device=dev)
             ),
         )
-        n = 0
-        for b in buckets or self.buckets:
+        target_buckets = tuple(buckets or self.buckets)
+        bucket_plans = []
+        all_specs = []
+        for b in target_buckets:
             bufs = self._ensure(b=b, L=L)
+            plan_b = self._collect_bucket_warmup_plan(
+                b, bufs, include_captures=include_captures
+            )
+            bucket_plans.append((b, bufs, plan_b))
+            all_specs.extend(plan_b[6])
+
+        # Parallel CPU precompilation across all buckets BEFORE any dummy GPU launches.
+        pre_stats = self._parallel_precompile(all_specs, workers=workers)
+
+        dsa_pre_layers = getattr(self, "dsa_pre_layers", {})
+        n = 0
+        for b, bufs, (
+            warm_kda,
+            gc_map_kda,
+            warm_ids,
+            gc_map_dsa,
+            warm_dp,
+            gc_map_dp,
+            _,
+        ) in bucket_plans:
             st_idx = torch.full((b // L, L), -1, dtype=torch.int32, device=dev)
             init_slot = torch.full((b // L,), -1, dtype=torch.int32, device=dev)
             num_acc = torch.ones(b // L, dtype=torch.int32, device=dev)
             win_row = torch.full((b // L,), -1, dtype=torch.int32, device=dev)
-            # one launch per distinct build; the weight formats are per layer, so the
-            # ranks agree on the warmed set before any collective launch
-            gc_on = _gram_cache()
-            seen, need = set(), set()
-            gc_kda = 0
-            gc_map_kda = {}
-            for idx in sorted(self.layers):
-                pk = self.layers[idx]
-                v = self._variant(pk, captures=set(), capture_stream="attn_res")
-                gram = None
-                if gc_on:
-                    nc_a = min(gc_kda, v["nvb_a"])
-                    gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
-                    gram = (nc_a, min(gc_kda, v["nvb_m"]))
-                    gc_kda = max(gc_kda, v["nvb_m"])
-                gc_map_kda[pk.i] = gram
-                key = (
-                    tuple(sorted(v.items())),
-                    pk.ip_fmt,
-                    pk.ip_split,
-                    pk.o_fmt,
-                    pk.front_rows,
-                    pk.up_norm,
-                    gram,
-                    _needs_logits_out(getattr(pk, "moe", None), b),
-                )
-                if key not in seen:
-                    seen.add(key)
-                    need.add(pk.i)
-            warm_kda = _gather_rank_sets(self.group, need)
             for idx in warm_kda:
                 pk = self.layers[idx]
                 v = self._variant(pk, captures=set(), capture_stream="attn_res")
@@ -1844,29 +2114,6 @@ class Wide:
                     torch.cuda.current_stream(),
                 )
                 n += 1
-            dsa_pre_layers = getattr(self, "dsa_pre_layers", {})
-            seen_dsa, need_dsa = set(), set()
-            gc_dsa = 0
-            gc_map_dsa = {}
-            for idx in sorted(self.dsa_layers):
-                pk = self.dsa_layers[idx]
-                pre_ld = SL if pk.i in dsa_pre_layers else H
-                gc_val = min(gc_dsa, pk.nvb) if gc_on else None
-                gc_map_dsa[pk.i] = gc_val
-                bkey = (
-                    pk.nvb,
-                    pk.front_rows,
-                    pk.eps,
-                    pk.o_fmt,
-                    pre_ld,
-                    gc_val,
-                    _needs_logits_out(getattr(pk, "moe", None), b),
-                )
-                if bkey not in seen_dsa:
-                    seen_dsa.add(bkey)
-                    need_dsa.add(pk.i)
-                gc_dsa = max(gc_dsa, pk.nvb)
-            warm_ids = _gather_rank_sets(self.group, need_dsa)
             for idx in warm_ids:
                 pk = self.dsa_layers[idx]
                 pre_ld = SL if pk.i in dsa_pre_layers else H
@@ -1894,19 +2141,6 @@ class Wide:
                     torch.cuda.current_stream(),
                 )
                 n += 1
-            seen_dp, need_dp = set(), set()
-            gc_dp = 0
-            gc_map_dp = {}
-            for idx in sorted(dsa_pre_layers):
-                pk = dsa_pre_layers[idx]
-                gc_val = min(gc_dp, pk.nvb) if gc_on else None
-                gc_map_dp[pk.i] = gc_val
-                bkey = (pk.nvb, pk.nin, pk.eps, pk.eps_n, pk.up_norm, gc_val)
-                if bkey not in seen_dp:
-                    seen_dp.add(bkey)
-                    need_dp.add(pk.i)
-                gc_dp = max(gc_dp, pk.nvb)
-            warm_dp = _gather_rank_sets(self.group, need_dp)
             for idx in warm_dp:
                 pk = dsa_pre_layers[idx]
                 gc_val = gc_map_dp.get(idx)
@@ -1926,7 +2160,154 @@ class Wide:
                 )
                 n += 1
             torch.cuda.synchronize()
-        _say(f"warmup: {n} launches compiled and run in {time.time() - t0:.0f} s")
+        total_s = time.time() - t0
+        self._last_warmup_stats = {
+            **pre_stats,
+            "warmup_s": total_s,
+            "launches_run": n,
+            "buckets": list(target_buckets),
+        }
+        _say(f"warmup: {n} launches compiled and run in {total_s:.1f} s")
+        return self._last_warmup_stats
+
+    def _refresh_bucket_for_reload(self, b):
+        """Refresh a bucket's tile configs and tiny counter/sort buffers after hot-reload
+        while reusing existing GPU weights, peer buffers, activation pool, and KV/Mamba pools."""
+        if b not in self.bufs:
+            return self._ensure(b=b, L=self.L)
+        bufs = self.bufs[b]
+        if bufs.get("cfg") is None:
+            return bufs
+        from sgl_amd_mono.common import guard
+        from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
+        from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+        from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
+
+        (
+            cfg,
+            gs1,
+            half,
+            scratch,
+            half_dsa,
+            scratch_dsa,
+            half_dsa_pre,
+            scratch_dsa_pre,
+            max_s1_nin,
+            _tl_kda,
+            _tl_dsa,
+        ) = self._bucket_sizes(b, self.L)
+        bufs["cfg"] = cfg
+        bufs["gs1"] = gs1
+        dev = self.device
+
+        # Reuse existing peer/scratch buffers whenever new sizes fit; grow only if required.
+        if b in self.half and half > self.half[b]:
+            self.half[b] = half
+            need = 2 * half + guard.FLAG_BYTES
+            self.peers[b] = PeerBuffer(need, self.group, self.rank, TP, dev)
+            self.peers[b].bytes.zero_()
+        if b in self.half_dsa and half_dsa > self.half_dsa[b]:
+            self.half_dsa[b] = half_dsa
+            self.peers_dsa[b] = PeerBuffer(
+                2 * half_dsa + guard.FLAG_BYTES, self.group, self.rank, TP, dev
+            )
+            self.peers_dsa[b].bytes.zero_()
+        if b in self.half_dsa_pre and half_dsa_pre > self.half_dsa_pre[b]:
+            self.half_dsa_pre[b] = half_dsa_pre
+            self.peers_dsa_pre[b] = PeerBuffer(
+                2 * half_dsa_pre + guard.FLAG_BYTES, self.group, self.rank, TP, dev
+            )
+            self.peers_dsa_pre[b].bytes.zero_()
+
+        if bufs.get("scratch") is not None and scratch > bufs["scratch"].numel():
+            scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)
+            scr_pb.bytes.zero_()
+            bufs["scratch_pb"] = scr_pb
+            bufs["scratch"] = scr_pb.bytes
+        if (
+            bufs.get("scratch_dsa") is not None
+            and scratch_dsa > bufs["scratch_dsa"].numel()
+        ):
+            scr_pb = PeerBuffer(max(scratch_dsa, 256), self.group, self.rank, 1, dev)
+            scr_pb.bytes.zero_()
+            bufs["scratch_dsa_pb"] = scr_pb
+            bufs["scratch_dsa"] = scr_pb.bytes
+        if (
+            bufs.get("scratch_dsa_pre") is not None
+            and scratch_dsa_pre > bufs["scratch_dsa_pre"].numel()
+        ):
+            scr_pb = PeerBuffer(
+                max(scratch_dsa_pre, 256), self.group, self.rank, 1, dev
+            )
+            scr_pb.bytes.zero_()
+            bufs["scratch_dsa_pre_pb"] = scr_pb
+            bufs["scratch_dsa_pre"] = scr_pb.bytes
+
+        if bufs.get("cnt") is not None:
+            need_cnt = lay.counters(b, cfg, NF)
+            if bufs["cnt"].numel() < need_cnt:
+                bufs["cnt"] = torch.zeros(need_cnt, dtype=torch.int32, device=dev)
+            else:
+                bufs["cnt"].zero_()
+        if self.dsa_layers and bufs.get("cnt_dsa") is not None:
+            need_cnt_dsa = dp.counters(b, cfg.oproj, cfg.front, NF)
+            if bufs["cnt_dsa"].numel() < need_cnt_dsa:
+                bufs["cnt_dsa"] = torch.zeros(
+                    need_cnt_dsa, dtype=torch.int32, device=dev
+                )
+            else:
+                bufs["cnt_dsa"].zero_()
+        if getattr(self, "dsa_pre_layers", None) and bufs.get("cnt_dsa_pre") is not None:
+            need_cnt_dp = dpr.counters(b, cfg.up, gs1, max_s1_nin)
+            if bufs["cnt_dsa_pre"].numel() < need_cnt_dp:
+                bufs["cnt_dsa_pre"] = torch.zeros(
+                    need_cnt_dp, dtype=torch.int32, device=dev
+                )
+            else:
+                bufs["cnt_dsa_pre"].zero_()
+
+        kind = _launch_sort(b)
+        cur_kind = (
+            bufs["sortv"].get("kind")
+            if isinstance(bufs.get("sortv"), dict)
+            else None
+        )
+        if kind != cur_kind and "sort" in bufs:
+            if kind:
+                bufs["sort"] = torch.zeros(
+                    mf.sort_layout(b, kind)["nbytes"], dtype=torch.uint8, device=dev
+                )
+                mf.sort_init(bufs["sort"], b, kind)
+                bufs["sortv"] = _sort_views(bufs["sort"], b, kind)
+            else:
+                bufs["sort"] = torch.zeros(256, dtype=torch.uint8, device=dev)
+                bufs["sortv"] = None
+        return bufs
+
+    def hot_reload(self, buckets=None, *, workers=None, include_captures=True):
+        """Recompile and rebind updated monokernel launchers on this live ``Wide``
+        instance while preserving all GPU weights, peer buffers, and KV/Mamba pools."""
+        target_buckets = tuple(
+            buckets if buckets is not None else (sorted(self.bufs) or self.buckets)
+        )
+        for b in target_buckets:
+            self._refresh_bucket_for_reload(b)
+        stats = self.warmup(
+            buckets=target_buckets,
+            workers=workers,
+            include_captures=include_captures,
+        )
+        return dict(
+            compile_s=float(stats.get("elapsed_s", 0.0)),
+            warmup_s=float(stats.get("warmup_s", 0.0)),
+            total=int(stats.get("total", 0)),
+            compiled=int(stats.get("compiled", 0)),
+            cached=int(stats.get("cached", 0)),
+            workers=int(stats.get("workers", 0)),
+            buckets=list(target_buckets),
+        )
 
     # ------------------------------------------------------------ KDA state
     def _kda_step(self, fb, R, L, bufs):
@@ -2511,3 +2892,190 @@ class Wide:
         if m.dspark_layers_to_capture is not None:
             return hidden, aux
         return hidden
+
+
+# ------------------------------------------------------------ live hot-reload
+# Strict bottom-up dependency order so every dependent module sees freshly
+# reloaded helpers and recomputes its ``SOURCES = kernel_sources(__name__)``
+# digest after ``common.plan`` caches are cleared.
+_HOT_RELOAD_MODULES: tuple[str, ...] = (
+    "sgl_amd_mono.kimi_k31.opt",
+    "sgl_amd_mono.kimi_k31.plan",
+    "sgl_amd_mono.kimi_k31.presort",
+    "sgl_amd_mono.kimi_k31.gfx950.stages.coll",
+    "sgl_amd_mono.kimi_k31.gfx950.stages.attnres",
+    "sgl_amd_mono.kimi_k31.gfx950.stages.tile",
+    "sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma",
+    "sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll",
+    "sgl_amd_mono.kimi_k31.gfx950.stages.kda_wide",
+    "sgl_amd_mono.kimi_k31.gfx950.stages.moe_front",
+    "sgl_amd_mono.kimi_k31.gfx950.chain",
+    "sgl_amd_mono.kimi_k31.gfx950.pre_attn",
+    "sgl_amd_mono.kimi_k31.gfx950.layer",
+    "sgl_amd_mono.kimi_k31.gfx950.dsa_post",
+    "sgl_amd_mono.kimi_k31.gfx950.dsa_pre",
+    "sgl_amd_mono.kimi_k31.precompile",
+    "sgl_amd_mono.kimi_k31.wide",
+)
+
+
+def _clear_module_caches(mod) -> None:
+    """Clear in-memory build dicts and functools caches on a reloaded module."""
+    builds = getattr(mod, "_BUILDS", None)
+    if isinstance(builds, dict):
+        builds.clear()
+    for val in vars(mod).values():
+        cache_clear = getattr(val, "cache_clear", None)
+        if callable(cache_clear):
+            try:
+                cache_clear()
+            except Exception:
+                pass
+
+
+def reload_monokernel_modules() -> list[str]:
+    """Reload ``sgl_amd_mono.kimi_k31.*`` Python modules in dependency order and
+    clear in-memory source-digest, AST-rewrite, and FlyDSL build caches without
+    deleting unrelated entries in ``FLYDSL_RUNTIME_CACHE_DIR``."""
+    import importlib
+    import linecache
+    import sys
+
+    importlib.invalidate_caches()
+    linecache.checkcache()
+
+    # Clear source-digest caches BEFORE reloading kernel modules so each
+    # module's ``SOURCES = kernel_sources(__name__)`` hashes the updated files.
+    plan_mod = sys.modules.get("sgl_amd_mono.common.plan")
+    if plan_mod is not None:
+        for fn_name in ("_module_code", "kernel_sources"):
+            fn = getattr(plan_mod, fn_name, None)
+            if fn is not None and callable(getattr(fn, "cache_clear", None)):
+                fn.cache_clear()
+
+    fast_cache_mod = sys.modules.get("sgl_amd_mono.common.fast_cache")
+    if fast_cache_mod is not None:
+        clear_fc = getattr(fast_cache_mod, "clear_memory_cache", None)
+        if callable(clear_fc):
+            clear_fc()
+
+    # Clear FlyDSL AST rewrite cache so edited @flyc.jit / @flyc.kernel bodies
+    # are re-parsed from disk rather than served from stale code-object cache.
+    try:
+        from flydsl.compiler.ast_rewriter import ASTRewriter
+
+        clear_fn = getattr(ASTRewriter, "clear_cache", None)
+        if callable(clear_fn):
+            clear_fn()
+        else:
+            cache = getattr(ASTRewriter, "_rewrite_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
+    except Exception:
+        pass
+
+    # Clear any in-memory FlyDSL caches under aiter.ops.flydsl without touching disk cache.
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith("aiter.ops.flydsl"):
+            continue
+        for attr in ("_BUILDS", "_COMPILE_CACHE", "_KERNEL_CACHE"):
+            cache = getattr(mod, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
+    reloaded: list[str] = []
+    # Include any extra already-imported kimi_k31 submodules after the known ordered list.
+    ordered = list(_HOT_RELOAD_MODULES)
+    for mod_name in sorted(sys.modules):
+        if (
+            mod_name.startswith("sgl_amd_mono.kimi_k31.")
+            and mod_name not in ordered
+            and not mod_name.endswith(".spec")
+        ):
+            ordered.append(mod_name)
+
+    for mod_name in ordered:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        _clear_module_caches(mod)
+        mod = importlib.reload(mod)
+        _clear_module_caches(mod)
+        reloaded.append(mod_name)
+
+    return reloaded
+
+
+def find_wide_runner(model_runner):
+    """Locate the live ``Wide`` monokernel runner attached to ``model_runner``."""
+    direct = getattr(model_runner, "_wide", None)
+    if direct is not None:
+        return direct
+    model = getattr(model_runner, "model", None)
+    if model is None:
+        return None
+    direct_model = getattr(model, "_wide", None)
+    if direct_model is not None:
+        return direct_model
+    built = getattr(model, "_monokernel_built", None)
+    if built is not None and getattr(built, "_wide", None) is not None:
+        return built._wide
+    # Fallback: inspect the installed forward wrapper's closure cells.
+    fwd = getattr(model, "forward", None)
+    for cell in getattr(fwd, "__closure__", None) or ():
+        try:
+            obj = cell.cell_contents
+        except ValueError:
+            continue
+        w = getattr(obj, "_wide", None)
+        if w is not None:
+            return w
+    return None
+
+
+def hot_reload_monokernel(
+    model_runner,
+    buckets=None,
+    workers: int | None = None,
+) -> dict:
+    """Reload ``sgl_amd_mono.kimi_k31.*`` modules and recompile/rebind the live
+    ``Wide`` runner attached to ``model_runner`` without restarting the server
+    or reloading model weights."""
+    import sys
+
+    reloaded = reload_monokernel_modules()
+    new_wide_mod = sys.modules["sgl_amd_mono.kimi_k31.wide"]
+    w = new_wide_mod.find_wide_runner(model_runner)
+    if w is None:
+        return dict(
+            success=False,
+            message="No active kimi_k31 Wide monokernel instance found on model_runner.",
+            compile_s=0.0,
+            warmup_s=0.0,
+            total=0,
+            compiled=0,
+            cached=0,
+            buckets=[],
+            reloaded_modules=reloaded,
+        )
+
+    # Rebind live instance to the freshly reloaded Wide class in place so all
+    # existing GPU weights, peer buffers, activation pool, and KV/Mamba pools
+    # are preserved while all methods and tile configs pick up the new code.
+    w.__class__ = new_wide_mod.Wide
+    stats = w.hot_reload(buckets=buckets, workers=workers, include_captures=True)
+    return dict(
+        success=True,
+        message=(
+            f"Reloaded {len(reloaded)} modules and {stats['total']} specs "
+            f"({stats['compiled']} compiled, {stats['cached']} cached) "
+            f"for buckets {stats['buckets']}."
+        ),
+        compile_s=stats["compile_s"],
+        warmup_s=stats["warmup_s"],
+        total=stats["total"],
+        compiled=stats["compiled"],
+        cached=stats["cached"],
+        buckets=stats["buckets"],
+        reloaded_modules=reloaded,
+    )

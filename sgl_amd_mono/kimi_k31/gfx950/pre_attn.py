@@ -28,7 +28,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
-from sgl_amd_mono.common import guard
+from sgl_amd_mono.common import fast_cache, guard
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_SYS,
@@ -1085,5 +1085,6 @@ def pre_attn(
             kda_tab,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
+    fast_cache.attach(launch, kind=f"{__name__}:pre_attn", keyed=keyed)
     _BUILDS[key] = (launch, pl)
     return launch, pl

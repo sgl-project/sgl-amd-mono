@@ -243,6 +243,7 @@ def run(args, m, rank, dev, cpu):
             i,
             pfx_bytes,
             sortb[i].data_ptr(),
+            *(front_rows if front_rows is not None else (0, 0, 0)),
             torch.cuda.current_stream(),
         )
 

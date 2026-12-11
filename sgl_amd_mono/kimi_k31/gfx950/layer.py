@@ -20,7 +20,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64
 
-from sgl_amd_mono.common import guard
+from sgl_amd_mono.common import fast_cache, guard
 from sgl_amd_mono.common.ops import CM_DEV, KernArgs, load_ptr64
 from sgl_amd_mono.common.plan import (
     BLOCKS,
@@ -255,9 +255,10 @@ def kda_layer(
     router logits, for SGLang's own top-k and experts. ``half_bytes``: lay the peer
     buffer out with at least this half size (every variant sharing one buffer must
     agree on its halves and on where the guard's flags are). ``timeline``: per-CTA clock marks (MARKS) -> the
-    scratch region ``tl``, int64 [BLOCKS, TL_POINTS]. ``front_rows`` (router, latent down, shared gate_up): the
-    rows of ``wf`` this rank's front rows start at, when ``wf`` is SGLang's merged front weight (no copy); None:
-    ``wf`` holds this rank's [router | latent down | shared gate_up] rows contiguously. ``up_norm``: ``w_up`` is
+    scratch region ``tl``, int64 [BLOCKS, TL_POINTS]. ``front_rows``: ``bool`` (or legacy 3-tuple
+    ``(o_r, o_l, o_s)``; treated as ``bool`` at compile time) selecting whether ``wf`` is SGLang's merged front
+    weight (no copy), with per-rank row offsets passed as 3 ``Int32`` runtime launch args ``(fr_r, fr_l, fr_s)``;
+    ``False`` / ``None``: ``wf`` holds this rank's [router | latent down | shared gate_up] rows contiguously. ``up_norm``: ``w_up`` is
     SGLang's up projection rows as is and ``bias`` continues with the latent norm weight (f32 [LAT]), which the
     MoE tail scales the gathered latent by (else ``w_up`` is ``pre.fold_up``'s copy). ``opt``: OPT_* bits.
     ``gram_cached`` (OPT_GRAM_CACHE builds; else ignored): (a, m), the leading bank snapshots whose Gram
@@ -270,10 +271,15 @@ def kda_layer(
     assert capture in (False, "attn_res", "prefix"), capture
     gram_cached = tuple(gram_cached or (0, 0)) if opt & OPT_GRAM_CACHE else None
     write_logits = bool(write_logits)
+    if isinstance(front_rows, bool):
+        has_front_rows = front_rows
+    else:
+        assert front_rows is None or len(front_rows) == 3, front_rows
+        has_front_rows = front_rows is not None
     keyed = key_tuple(
         {
             **locals(),
-            "front_rows": str(front_rows),
+            "front_rows": has_front_rows,
             "gram_cached": str(gram_cached),
         },
         SOURCES,
@@ -297,7 +303,7 @@ def kda_layer(
         restart,
         half_bytes,
         timeline,
-        front_rows,
+        has_front_rows,
         up_norm,
         sort,
         ip_fmt,
@@ -486,18 +492,19 @@ def kda_layer(
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
     )
-    wrow_f = None
-    if front_rows is not None:
+    def _make_wrow_f(a6):
         n_r, n_l = mf.E_R, mf.L_R
-        o_r, o_l, o_s = front_rows
+        d_r = a6.fr_r
+        d_l = a6.fr_l - fx.Int32(n_r)
+        d_s = a6.fr_s - fx.Int32(n_r + n_l)
 
-        def wrow_f(row):
+        def _wrow_f(row):
             return row + (row < n_r).select(
-                fx.Int32(o_r),
-                (row < n_r + n_l).select(
-                    fx.Int32(o_l - n_r), fx.Int32(o_s - n_r - n_l)
-                ),
+                d_r,
+                (row < n_r + n_l).select(d_l, d_s),
             )
+
+        return _wrow_f
 
     # sort builds: small-m CTAs clear of route/sdown/situ; large-m aux16 runs after situ on BLOCKS-1
     assert (
@@ -570,7 +577,7 @@ def kda_layer(
         f"k31_kda_layer_m{m}_{'_'.join('x'.join(map(str, g)) for g in cfg.key())}_L{L}_n{nf}_a{nvb_a}{int(write_a)}"
         f"_m{nvb_m}{int(write_m)}of{nbk}_l{launches}_p{kpt}_c{cap_tag}_t{int(t1)}_r{int(restart)}"
         + (("_tls" if timeline == "slots" else "_tl") if timeline else "")
-        + ("_fr" + "x".join(map(str, front_rows)) if front_rows else "")
+        + ("_fr" if has_front_rows else "")
         + ("_un" if up_norm else "")
         + ({"sgl": "_srt", "aux16": "_srt16"}.get(sort, ""))
         + (f"_iw{ip_fmt}" if ip_fmt != wfmt.BF16 else "")
@@ -589,7 +596,12 @@ def kda_layer(
         tile ``tile = rm * tnf + ct`` (row base ``m0``, column tile ``ct``), whose columns
         ``n0 .. n0 + bn_`` end at ``nlim`` (a router tile: ``mf.L0``)."""
         tid = env["tid"]
-        a6 = ka("wf", "cnt", "scratch")
+        a6 = (
+            ka("wf", "cnt", "scratch", "fr_r", "fr_l", "fr_s")
+            if const_expr(has_front_rows)
+            else ka("wf", "cnt", "scratch")
+        )
+        wrow_f = _make_wrow_f(a6) if const_expr(has_front_rows) else None
         wpre = w_preload(
             tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
         )
@@ -687,6 +699,9 @@ def kda_layer(
         slot_i: Int32,
         pfx_bytes: Int64,
         sort_buf: Int64,
+        fr_r: Int32,
+        fr_l: Int32,
+        fr_s: Int32,
     ):
         own = load_ptr64(peers, rank)
         with guard.scope(
@@ -1269,7 +1284,12 @@ def kda_layer(
                     tile = task // gf.ks
                     m0 = (tile // tnf) * gf.bm
                     n0 = (tile % tnf) * gf.bn
-                    a6 = ka("wf", "cnt", "scratch")
+                    a6 = (
+                        ka("wf", "cnt", "scratch", "fr_r", "fr_l", "fr_s")
+                        if const_expr(has_front_rows)
+                        else ka("wf", "cnt", "scratch")
+                    )
+                    wrow_f = _make_wrow_f(a6) if const_expr(has_front_rows) else None
                     wpre = w_preload(
                         tid, a6.wf, H, nf, n0, sk * ktf, ktf, gf.bm, gf.bn, DEPTH, wrow_f
                     )
@@ -1626,6 +1646,9 @@ def kda_layer(
         slot_i: Int32,
         pfx_bytes: Int64,
         sort_buf: Int64,
+        fr_r: Int32 = 0,
+        fr_l: Int32 = 0,
+        fr_s: Int32 = 0,
         stream: fx.Stream = fx.Stream(None),
     ):  # noqa: B008
         _ = keyed
@@ -1666,8 +1689,12 @@ def kda_layer(
             slot_i,
             pfx_bytes,
             sort_buf,
+            fr_r,
+            fr_l,
+            fr_s,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
+    fast_cache.attach(launch, kind=f"{__name__}:kda_layer", keyed=keyed)
     _BUILDS[key] = (launch, pl)
     return launch, pl
 

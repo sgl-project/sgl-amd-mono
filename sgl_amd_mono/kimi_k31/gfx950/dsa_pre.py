@@ -17,7 +17,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64, T
 
-from sgl_amd_mono.common import guard
+from sgl_amd_mono.common import fast_cache, guard
 from sgl_amd_mono.common.ops import CM_DEV, KernArgs, bf16_pair, load_ptr64, rsrc
 from sgl_amd_mono.common.plan import (
     BLOCKS,
@@ -585,5 +585,6 @@ def dsa_pre(
             pfx_bytes,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
+    fast_cache.attach(launch, kind=f"{__name__}:dsa_pre", keyed=keyed)
     _BUILDS[key] = (launch, pl)
     return launch, pl
