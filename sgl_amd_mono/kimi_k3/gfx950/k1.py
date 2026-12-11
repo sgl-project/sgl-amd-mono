@@ -160,6 +160,9 @@ SGLANG_READS = {
         "replayssm_beta",
         # the request-scoped ring, which prepare() declines
         "replayssm_request_ring",
+        # cross-step KDA ReplaySSM lazy-fold flush when transitioning wide -> narrow
+        "replayssm_pending_accept_len",
+        "flush_kda_lazy_fold",
     ),
     "srt/runtime_context.py": ("get_exec",),
     # the server configuration K1's state handling rules out
@@ -778,6 +781,10 @@ def prepare(batch: Optional[K1Batch], forward_batch) -> Optional[dict]:
     row = rows[:1].long()
     st["slot"], st["row"] = slot, row
     st["slot_i32"] = slot.to(torch.int32)
+    if ring and getattr(pool.mamba_pool, "replayssm_pending_accept_len", None) is not None:
+        pool.mamba_pool.flush_kda_lazy_fold(
+            st["slot_i32"], in_graph=torch.cuda.is_current_stream_capturing()
+        )
     qlen = st["num_draft"]
     if batch.ramp is None:
         # Constants of the width, not of the step. Build them here, not at

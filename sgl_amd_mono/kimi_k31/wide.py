@@ -116,8 +116,16 @@ SGLANG_READS = {
     # the layer's place in the state pool
     "srt/layers/attention/hybrid_linear_attn_backend.py": ("state_layer",),
     "srt/mem_cache/kv/router.py": ("view_layer_id",),
-    # the non-ReplaySSM state (per-token snapshots) and the host-only request ring
-    "srt/mem_cache/memory_pool.py": ("intermediate_ssm", "replayssm_request_ring"),
+    # the non-ReplaySSM state (per-token snapshots), host-only request ring, and lazy-fold state
+    "srt/mem_cache/memory_pool.py": (
+        "intermediate_ssm",
+        "replayssm_request_ring",
+        "replayssm_pending_accept_len",
+        "arm_kda_lazy_fold",
+    ),
+    "kernels/ops/attention/linear/kda_replayssm_spec_decode.py": (
+        "clear_kda_replayssm_pending",
+    ),
 }
 
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
@@ -155,7 +163,7 @@ CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a
     256: (
         "128:32:4:2:8",
         "128:128:2:4:4",
-        "128:64:2:4:1",
+        "128:64:4:2:1",
         "128:128:2:4:8",
         "128:64:2:4:1",
     ),
@@ -176,9 +184,11 @@ CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a
 FRONT_ROW_RANGES = (
     (65, 96, "96:128:2:4:8"),
     (129, 192, "96:128:2:4:4"),
-    (193, 256, "128:128:2:4:4"),
+    (193, 256, "128:96:4:2:4"),
     (257, 320, "160:128:2:4:4"),
-    (385, 480, "160:128:2:4:4"),
+    (321, 384, "192:128:4:2:4"),
+    (385, 448, "224:128:2:4:4"),
+    (449, 480, "256:128:4:2:4"),
 )
 INP_ROW_RANGES = (
     (65, 96, "96:128:2:4:4"),
@@ -191,24 +201,23 @@ INP_ROW_RANGES = (
 OPROJ_ROW_RANGES = ((385, 480, "128:128:2:4:1"),)
 UP_ROW_RANGES = (
     (65, 96, "96:64:2:4:8"),
-    (129, 192, "96:64:2:4:8"),
-    (193, 256, "128:64:4:2:8"),
-    (257, 320, "160:64:2:4:8"),
-    (321, 384, "96:128:2:4:8"),
-    (385, 480, "128:128:2:4:8"),
+    (129, 192, "64:64:2:4:4"),
+    (193, 256, "64:64:2:4:4"),
+    (257, 480, "128:64:4:2:4"),
 )
 SDOWN_ROW_RANGES = (
     (129, 192, "96:128:2:4:1"),
     (193, 256, "128:128:2:4:1"),
     (257, 320, "160:128:2:4:1"),
-    (321, 384, "192:64:4:2:1"),
-    (385, 480, "128:128:2:4:1"),
+    (321, 384, "192:128:4:2:1"),
+    (385, 448, "224:128:2:4:1"),
+    (449, 480, "256:128:4:2:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 # OPT_ROW_FIT (kimi_k31.opt): row tiles cut to the bucket where the tuned ones compute rows past it (a tile's MFMAs
 # run on its padding rows too). At 129 .. 192 rows o_proj takes two 128-row tiles a column tile: 256 rows of work
 # for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs. Shared down already uses
-# fitted 96/128/160 x 128 tiles in SDOWN_ROW_RANGES (112 tasks so OPT_TAIL_GROUPS fits up to 320 rows).
+# fitted 96/128/160/192/224/256 x 128 tiles in SDOWN_ROW_RANGES (112 tasks so OPT_TAIL_GROUPS fits up to 480 rows).
 FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
 FIT_SDOWN = ()
 # OPT_FRONT_COLS (kimi_k31.opt): at 97 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256
@@ -1920,6 +1929,15 @@ class Wide:
                 pk.mamba_idx = backend.state_layer(
                     pk.layer.self_attn.attn.layer_id
                 ).view_layer_id
+            if self.ring and not self.state_bf16:
+                covered_ids = sorted(pk.mamba_idx for pk in self.layers.values())
+                num_mamba = cache.temporal.shape[0]
+                if covered_ids and covered_ids == list(
+                    range(covered_ids[0], num_mamba)
+                ):
+                    arm = getattr(pool.mamba_pool, "arm_kda_lazy_fold", None)
+                    if arm is not None:
+                        arm(start_layer=covered_ids[0])
         slots = meta.mamba_cache_indices[:R]
         vrows = select_verify_intermediate_state_indices(
             backend.verify_intermediate_state_indices,
@@ -1942,7 +1960,16 @@ class Wide:
             )
         bufs["win_row"].fill_(-1)
         bufs["win_row"][:R] = vrows_i32
-        return dict(cache=cache)
+        pending_acc = (
+            pool.mamba_pool.replayssm_pending_accept_len
+            if (
+                self.ring
+                and not self.state_bf16
+                and getattr(pool.mamba_pool, "_kda_lazy_fold_armed", False)
+            )
+            else None
+        )
+        return dict(cache=cache, pending_acc=pending_acc)
 
     def _kda_table(self, pk, ks, b, bufs):
         """The launch reads the conv state from SGLang's cache by slot (``st_idx`` or
@@ -1995,6 +2022,7 @@ class Wide:
                 conv_win=win,
                 win_row=bufs["win_row"],
                 ring=ring,
+                pending_acc=ks.get("pending_acc"),
             )
         return tab
 
@@ -2326,13 +2354,18 @@ class Wide:
             if i not in self.layers:
                 flush_bank(m.attn_bank.require())
                 in_wide_col = False
-                hidden = m.layers[i](
-                    positions=built._positions,
-                    hidden_states=hidden,
-                    forward_batch=fb,
-                    zero_allocator=zero_allocator,
-                    capture_gathered=None,
-                )
+                prev_wide_active = getattr(fb, "_kda_wide_active", False)
+                fb._kda_wide_active = ks.get("pending_acc") is not None
+                try:
+                    hidden = m.layers[i](
+                        positions=built._positions,
+                        hidden_states=hidden,
+                        forward_batch=fb,
+                        zero_allocator=zero_allocator,
+                        capture_gathered=None,
+                    )
+                finally:
+                    fb._kda_wide_active = prev_wide_active
                 if i in captures and (i + 1) not in self.layers:
                     aux.append(m._dspark_capture_stream(i, hidden, fb))
                 i += 1
@@ -2435,6 +2468,14 @@ class Wide:
                 in_wide_col = False
                 if run[-1] in captures:
                     aux.append(m._dspark_capture_stream(run[-1], hidden, fb))
+        if ks.get("pending_acc") is not None:
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                clear_kda_replayssm_pending,
+            )
+
+            clear_kda_replayssm_pending(
+                ks["pending_acc"], bufs["st_idx"][:R].view(-1), null_block_id=-1
+            )
         flush_bank(m.attn_bank.require())
         hidden = final_norm(hidden, fb, m._final_read, capture=None, skip_empty=True)
         m.attn_bank.close()

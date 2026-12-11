@@ -212,7 +212,7 @@ def kda_layer(
     launches=1,
     eps=1e-5,
     eps_n=1e-5,
-    kpt=16,
+    kpt=kdaw.KPT,
     capture=False,
     t1=True,
     restart=False,

@@ -573,7 +573,7 @@ GROUP_ROWS = 4
 HEAD_SLOTS = (
     E // 64 + 1
 )  # a lane's sorted candidates and the spent lane's pad, (key, tie word) each
-GROUP_MAX_ROWS = 320
+GROUP_MAX_ROWS = 480
 
 
 def route_groups(m):
@@ -750,7 +750,7 @@ def route_group(
     is_c = live & (wave >= GROUP_ROWS)
     pair = is_k & (lane < TOPK)
     band = fx.min(row, m - 1) // rbf
-    assert lay["kind"] == "aux16" and TP * nth <= 64 and TP * ntr <= 64
+    assert lay["kind"] == "aux16" and TP * nth <= 64 and TP * ntr <= 64 and m <= THREADS
     bm = sort_bm(lay["kind"])
     o = lay["offs"]
     a_ids = sbuf + fx.Int64(o["ids"])

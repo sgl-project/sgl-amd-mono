@@ -95,6 +95,7 @@ KDA_PTRS = (
     "w_o_scale",
     "rstate0",
     "init_slot",
+    "pending_acc",
 )
 KDA_INTS = (
     "cs_seq",
@@ -135,6 +136,7 @@ def kda_table(
     w_o_scale=None,
     rstate0=None,
     init_slot=None,
+    pending_acc=None,
 ):
     """The KDA stage's arguments (Kimi-K3's K1 layouts and strides), packed for the
     launch's ``kda_tab``.
@@ -174,6 +176,7 @@ def kda_table(
         w_o_scale=w_o_scale,
         rstate0=rstate0,
         init_slot=init_slot,
+        pending_acc=pending_acc,
     )
     ints = dict(
         cs_seq=conv_state.stride(0),

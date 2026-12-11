@@ -427,6 +427,7 @@ def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
 
     assert 2 * mf.GROUP_ROWS == WAVES
     assert mf.HEAD_SLOTS == mf.E // 64 + 1
+    assert mf.GROUP_MAX_ROWS == wide.MAX_WIDE_ROWS
     top = wide.MAX_WIDE_ROWS
     applied = set()
     for tiles in (0, OPT_ROW_FIT, OPT_FRONT_COLS, OPT_ROW_FIT | OPT_FRONT_COLS):
