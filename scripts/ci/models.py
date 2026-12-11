@@ -16,7 +16,8 @@ An entry's fields, and the check each feeds:
   of server-startup, server-speed and server-accuracy;
 * ``e2e_tests``: server-tests;
 * ``concurrency`` and ``gate_concurrency``: server-speed;
-* ``evals``: server-accuracy.
+* ``evals`` and ``eval_args`` ({benchmark: extra sgl-eval arguments}):
+  server-accuracy.
 
 An entry without a checkpoint on the CI nodes, or on a GPU the nodes do not
 have, still runs its kernel tests; the report names what it could not run.
@@ -168,6 +169,12 @@ def evals_for(model: dict, run: str, extra: bool = False):
         return names
     extra = extra and run == "pr"
     return [e for e in PR_EVALS + (EXTRA_EVALS if extra else []) if e in names]
+
+
+def eval_args(model: dict, name: str):
+    """The sgl-eval arguments of benchmark ``name`` for ``model``: the
+    benchmark's own, then the model's ``eval_args`` for it."""
+    return EVALS[name]["args"] + model.get("eval_args", {}).get(name, [])
 
 
 # One-sided significance level of the GSM8K test.
@@ -473,6 +480,9 @@ MODELS = {
         ],
         "microbench": [],
         "evals": TEXT_EVALS,
+        # GSM8K with thinking off: with it on and greedy decoding, a fifth of
+        # the answers repeat one sentence until max tokens, all of them wrong
+        "eval_args": {"gsm8k": ["--chat-template-kwarg", "enable_thinking=false"]},
         # EAGLE verify steps of 4 rows a request: 8 requests fill the 32-row width
         "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 8],
