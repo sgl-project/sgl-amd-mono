@@ -402,6 +402,14 @@ def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
     assert len(dispatched) == 2
     assert routed_calls == [(b, sortv), (12, None)]
 
+    # aux16 sortv routes all b rows even on a partial bucket (rows < b) when launch top-k is on
+    routed_calls.clear()
+    aux16_sortv = {"kind": "aux16"}
+    bufs["sortv"] = aux16_sortv
+    monkeypatch.setattr(wide, "_launch_topk_ok", lambda moe: True)
+    assert w._dsa_step(pk, h[:12], None, 12, None, b, bufs, 12, ping=0) == 1
+    assert routed_calls == [(b, aux16_sortv)]
+
 
 def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> None:
     """warmup() deduplicates collective dsa_post builds by key and bumps self.epoch[0] once per launch."""

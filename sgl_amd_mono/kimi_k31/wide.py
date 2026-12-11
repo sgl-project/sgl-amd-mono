@@ -1864,6 +1864,9 @@ class Wide:
         if defer and not _vector_aligned(routed):
             defer, routed = False, routed.to(x.dtype)
         sh = bufs["sh"][ping][:rows]
+        if rows < bufs["sh"][ping].shape[0]:
+            bufs["sh"][ping][rows:].zero_()
+            bufs["lat_p"][ping][rows:].zero_()
         if defer:
             routed = hip_moe._forward_shared_casting_routed(gate_up, sh, routed)
         else:
@@ -1997,14 +2000,27 @@ class Wide:
             ),
             torch.cuda.current_stream(),
         )
+        sortv = bufs["sortv"]
+        use_full_sort = (
+            sortv is not None
+            and (
+                rows == b
+                or (
+                    isinstance(sortv, dict)
+                    and sortv.get("kind") == "aux16"
+                    and _launch_topk_ok(pk.moe)
+                )
+            )
+        )
+        n_routed = b if use_full_sort else rows
         _routed(
             pk.moe,
-            bufs["lat"][:rows],
-            bufs["logits"][:rows],
-            bufs["ids"][:rows],
-            bufs["w"][:rows],
-            bufs["lat_p"][cur][:rows],
-            sortv=bufs["sortv"] if rows == b else None,
+            bufs["lat"][:n_routed],
+            bufs["logits"][:n_routed],
+            bufs["ids"][:n_routed],
+            bufs["w"][:n_routed],
+            bufs["lat_p"][cur][:n_routed],
+            sortv=sortv if use_full_sort else None,
         )
         return cur
 
@@ -2065,6 +2081,8 @@ class Wide:
                 bufs["bank"][:rows, bank_synced_nvb:nvb] = res.block_residual[
                     :rows, bank_synced_nvb:nvb, cols
                 ]
+                if rows < b:
+                    bufs["bank"][rows:, bank_synced_nvb:nvb].zero_()
                 bank_synced_nvb = nvb
             wide_nvb = max(wide_nvb, bank_synced_nvb)
             return wide_nvb
@@ -2143,10 +2161,12 @@ class Wide:
                     rows,
                     ping,
                 )
-                if prefix.stride() == (H, 1):
+                if rows == b and prefix.stride() == (H, 1):
                     entry_prefix = prefix
                 else:
                     bufs["pout"][ping][:rows, cols] = prefix[:, cols]
+                    if rows < b:
+                        bufs["pout"][ping][rows:, cols].zero_()
                 i += 1
                 continue
             if i not in self.layers:
@@ -2170,6 +2190,14 @@ class Wide:
             ].t1:  # else its first launch runs the previous layer's MoE tail
                 full = fold(hidden, fb)
                 bufs["mid"][:rows] = full[:, cols]
+                if rows < b:
+                    bufs["mid"][rows:].zero_()
+                    bufs["pout"][0][rows:].zero_()
+                    bufs["pout"][1][rows:].zero_()
+                    bufs["sh"][0][rows:].zero_()
+                    bufs["sh"][1][rows:].zero_()
+                    bufs["lat_p"][0][rows:].zero_()
+                    bufs["lat_p"][1][rows:].zero_()
             # copy only the bank rows bufs["bank"] does not hold yet: the launches write theirs into it
             # themselves (then gathered into SGLang's bank)
             sync_bank(res)
@@ -2215,15 +2243,28 @@ class Wide:
                 if pk.write:
                     wide_nvb = max(wide_nvb, pk.nvb + 1)
                 lat_p = bufs["lat_p"][cur]
+                sortv = bufs["sortv"]
+                use_full_sort = (
+                    sortv is not None
+                    and (
+                        rows == b
+                        or (
+                            isinstance(sortv, dict)
+                            and sortv.get("kind") == "aux16"
+                            and _launch_topk_ok(pk.moe)
+                        )
+                    )
+                )
+                n_routed = b if use_full_sort else rows
                 _routed(
                     pk.moe,
-                    bufs["lat"][:rows],
-                    bufs["logits"][:rows],
-                    bufs["ids"][:rows],
-                    bufs["w"][:rows],
-                    lat_p[:rows],
-                    # the launch sorted all b rows: usable only when the step fills its bucket (pad = M = rows)
-                    sortv=bufs["sortv"] if rows == b else None,
+                    bufs["lat"][:n_routed],
+                    bufs["logits"][:n_routed],
+                    bufs["ids"][:n_routed],
+                    bufs["w"][:n_routed],
+                    lat_p[:n_routed],
+                    # aux16: route all b rows (padded tail zeroed) to reuse launch presort on partial buckets
+                    sortv=sortv if use_full_sort else None,
                 )
                 ping = cur
             # leave: stay in column-sharded state if the next layer runs dsa_pre;
