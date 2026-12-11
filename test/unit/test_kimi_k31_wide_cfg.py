@@ -343,9 +343,10 @@ def test_tail_groups_small_apply_up_to_the_ordered_sort_rows() -> None:
 
 
 def test_router_tiles_cover_the_front_and_keep_the_groups_clear() -> None:
-    """OPT_ROUTER_TILES (tail mode 3) applies to the group builds whose front is one row tile: the router tiles
-    then the tiles from the first latent column cover the front once, the flags' stride and the first shared
-    tile follow ``mf.front_tiles``, the groups stay clear of the front's tasks, and the counters fit."""
+    """OPT_ROUTER_TILES (tail mode 3) applies to group builds with tm <= 2 front row tiles whose
+    router tile fits beside route_groups(m): the router tiles then the tiles from the first latent
+    column cover the front once, the flags' stride and the first shared tile follow ``mf.front_tiles``,
+    the groups stay clear of the front's tasks, and the counters fit."""
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
     from sgl_amd_mono.kimi_k31.opt import (
         OPT_FRONT_COLS,
@@ -367,18 +368,21 @@ def test_router_tiles_cover_the_front_and_keep_the_groups_clear() -> None:
             assert mode == dp.tail_groups(
                 b, gf, gs, wide.NF, "aux16", tiles | grp | OPT_ROUTER_TILES
             )
+            rt = mf.router_tile(b, gf)
             assert mode == (
                 0
                 if b > mf.GROUP_MAX_ROWS
                 else 3
-                if b <= gf.bm and gf.bm in mf.ROUTER_TILE
+                if rt is not None
                 else 1
-            ), (b, tiles, mode)
+            ), (b, tiles, mode, rt)
             assert lay.tail_groups(b, cfg, wide.NF, "aux16", tiles | grp) == (mode > 0)
             if mode != 3:
                 continue
             applied.add(b)
-            rbn, wm, wn = mf.ROUTER_TILE[gf.bm]
+            rbn, wm, wn = rt
+            tm = -(-b // gf.bm)
+            assert tm <= 2
             assert wm * wn == 8 and gf.bm % (16 * wm) == 0 and rbn % (16 * wn) == 0
             assert gf.bm * rbn % (64 * 8) == 0
             ft, uni = mf.front_tiles(gf.bn, rbn), mf.front_tiles(gf.bn)
@@ -392,10 +396,12 @@ def test_router_tiles_cover_the_front_and_keep_the_groups_clear() -> None:
                 j for j, n0 in enumerate(main0) if n0 + gf.bn > mf.S0
             )
             assert 8 * ft["ntr"] <= 64 and 8 * -(-ft["ntg"] // 2) <= 64
-            n_f, n_s = ft["tnf"] * gf.ks, -(-b // gs.bm) * (lay.H // gs.bn)
+            n_f, n_s = tm * ft["tnf"] * gf.ks, -(-b // gs.bm) * (lay.H // gs.bn)
             n_g = mf.route_groups(b)
-            assert n_f <= BLOCKS and n_g <= BLOCKS - max(n_f, b) and n_g + n_s <= BLOCKS
-            assert ft["tnf"] - uni["tnf"] <= min(lay.ROUTER_CNT, dp.ROUTER_CNT)
+            _, n_situ = mf.situ_pack(b, True)
+            assert n_f <= BLOCKS and n_g + n_f <= BLOCKS and n_s <= BLOCKS
+            assert n_g + n_situ <= BLOCKS, (b, n_g, n_situ)
+            assert tm * (ft["tnf"] - uni["tnf"]) <= min(lay.ROUTER_CNT, dp.ROUTER_CNT)
             sizes = {
                 r.name: r.nbytes
                 for r in lay.plan(b, cfg, 6, 2, 2, wide.NF, tail_groups=mode)[0].regions
@@ -403,24 +409,156 @@ def test_router_tiles_cover_the_front_and_keep_the_groups_clear() -> None:
             nbf = -(-b // (gf.bm // gf.ks))
             assert sizes["fgf"] == 8 * nbf * ft["ntg"] * 8
             assert sizes["smark"] == nbf * ft["tnf"] * 8
-    assert applied == set(range(33, 129)), sorted(applied)[:4]
+    assert applied == set(range(33, 449)), (min(applied), max(applied))
+
+
+def test_kda_head_major_slicing_bijection_and_min_rounds() -> None:
+    """Multi-round KDA contiguous head-major slicing visits every (req, h) exactly once in
+    ceil(R * NH / BLOCKS) rounds and keeps >95% of CTAs on a single head across rounds."""
+    for n_req in range(2, 121):
+        n_total = n_req * k1.NH
+        if n_total <= BLOCKS:
+            continue
+        q_per, rem = divmod(n_total, BLOCKS)
+        visited = []
+        max_rounds = 0
+        single_head_ctas = 0
+        for bid in range(BLOCKS):
+            if bid < rem:
+                t_start = bid * (q_per + 1)
+                n_local = q_per + 1
+            else:
+                t_start = rem * (q_per + 1) + (bid - rem) * q_per
+                n_local = q_per
+            max_rounds = max(max_rounds, n_local)
+            heads = set()
+            for it in range(n_local):
+                t = t_start + it
+                h, req = t // n_req, t % n_req
+                visited.append((req, h))
+                heads.add(h)
+            if len(heads) <= 1:
+                single_head_ctas += 1
+        assert len(visited) == n_total
+        assert len(set(visited)) == n_total
+        assert set(visited) == {(r, h) for r in range(n_req) for h in range(k1.NH)}
+        assert max_rounds == (n_total + BLOCKS - 1) // BLOCKS
+        assert single_head_ctas >= BLOCKS - (k1.NH - 1)
+    # R=64 (M=384 L=6, M=256 L=4): 768 = 3 * 256 -> strictly 3 rounds, 248/256 single-head
+    assert (64 * k1.NH) % BLOCKS == 0
+
+
+def test_situ_pack_collapses_rounds_and_covers_all_rows() -> None:
+    """situ_pack packs 2 rows/CTA (3 rows/CTA at m >= 341 and 4 rows/CTA at m >= 439 under
+    tail_grp) so situ_row runs in one round through m <= 480 (covering M=256, 384, 432, 456, 480)
+    and covers every row [0, m)."""
+    from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
+
+    for m in range(wide.NARROW + 1, wide.MAX_WIDE_ROWS + 1):
+        cfg = _cfg(wide._row_cfgs(m, wide._layer_opt()))
+        rbf = cfg.front.bm // cfg.front.ks
+        for tail_grp in (False, True):
+            nrows, n_situ = mf.situ_pack(m, tail_grp)
+            assert nrows in (2, 3, 4)
+            assert rbf >= nrows - 1
+            rows = [
+                stask * nrows + sub
+                for stask in range(n_situ)
+                for sub in range(nrows)
+                if stask * nrows + sub < m
+            ]
+            assert rows == list(range(m))
+            if tail_grp:
+                assert mf.route_groups(m) + n_situ <= BLOCKS, (m, nrows, n_situ)
+    assert mf.situ_pack(456, True) == (4, 114)
+    assert mf.situ_pack(480, True) == (4, 120)
+
+
+def test_wave11b_2a_m256_and_m432_tiles() -> None:
+    """M=256, 384, 432, 456, 480 use ks=8 UP and ks=2 OPROJ tiles."""
+    opt = wide._layer_opt()
+    for m, L, want_up, want_op, want_tmode in (
+        (256, 4, "128:64:4:2:8", "128:128:4:2:2", 3),
+        (384, 6, "128:128:2:4:8", "192:128:4:2:2", 3),
+        (432, 6, "128:128:2:4:8", "224:128:2:4:2", 3),
+        (456, 6, "128:128:2:4:8", "256:128:1:8:2", 1),
+        (480, 6, "128:128:2:4:8", "256:128:1:8:2", 1),
+    ):
+        cfgs = wide.cfg_rows(m, L, opt)
+        assert cfgs[0] == want_up and cfgs[2] == want_op, (m, cfgs)
+        assert not _over(m, L, cfgs)
+        cfg = _cfg(cfgs)
+        assert lay.tail_groups(m, cfg, wide.NF, "aux16", opt) == want_tmode
+        assert dp.tail_groups(m, cfg.front, cfg.sdown, wide.NF, "aux16", opt) == want_tmode
 
 
 def test_pad_units_are_the_whole_16_row_units_past_a_one_tile_bucket() -> None:
-    """``tile_mma.pad_units`` (OPT_PAD_SKIP): the stage's one row tile holds a 16-row MFMA unit with no row, or
-    (a tile of more than 64 rows) any row past the bucket."""
+    """``tile_mma.pad_units`` (OPT_PAD_SKIP):
+    - one row tile (``m <= bm``): holds a 16-row MFMA unit with no row, or (a tile of more than 64 rows)
+      any row past the bucket;
+    - multiple row tiles (``m > bm``): tail row tile holds >= 32 padded rows on ``bm <= 160`` or
+      ``bm % 64 == 0`` tiles (avoiding 4-chunk tail-clamped register pressure on ``bm = 224``)."""
     from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import pad_units
 
     assert [m for m in range(1, 65) if pad_units(m, 64)] == list(range(1, 49))
     assert [m for m in range(65, 97) if pad_units(m, 96)] == list(range(65, 96))
     assert pad_units(108, 128) and pad_units(120, 128) and not pad_units(128, 128)
-    assert not pad_units(66, 64) and not pad_units(288, 192)
+    # Multi-row-tile (tm >= 2) buckets with >= 32 tail-padded rows
+    for m, bm in (
+        (66, 64),
+        (216, 128),
+        (288, 128),
+        (288, 160),
+        (288, 192),
+        (336, 192),
+        (408, 128),
+        (432, 128),
+        (456, 128),
+        (456, 256),
+        (480, 128),
+        (480, 256),
+    ):
+        assert pad_units(m, bm), (m, bm)
+    # Exact multiples, < 32 tail-padded rows, or bm=224 (4-chunk non-pow64) stay False
+    for m, bm in (
+        (256, 128),
+        (384, 128),
+        (384, 192),
+        (240, 128),
+        (360, 192),
+        (408, 224),
+        (432, 224),
+    ):
+        assert not pad_units(m, bm), (m, bm)
+
+
+def test_wave11e_sdown_and_front_cu_fill_tiles() -> None:
+    """Wave-11E CU-fill tiles: 224-CTA bn=64 SDOWN for M=193..448 (preserving tmode=3) and
+    204-CTA 160:128:2:4:4 FRONT for M=449..480 (preserving tmode=1)."""
+    opt = wide._layer_opt()
+    for m, L, want_fr, want_sd, want_tmode in (
+        (256, 4, "128:96:4:2:4", "128:64:4:2:1", 3),
+        (264, 6, "160:128:2:4:4", "160:64:2:4:1", 3),
+        (288, 6, "160:128:2:4:4", "160:64:2:4:1", 3),
+        (384, 4, "192:128:4:2:4", "192:64:4:2:1", 3),
+        (384, 6, "192:128:4:2:4", "192:64:4:2:1", 3),
+        (432, 6, "224:128:2:4:4", "224:64:2:4:1", 3),
+        (456, 6, "160:128:2:4:4", "256:128:4:2:1", 1),
+        (480, 6, "160:128:2:4:4", "256:128:4:2:1", 1),
+    ):
+        cfgs = wide.cfg_rows(m, L, opt)
+        assert cfgs[3] == want_fr and cfgs[4] == want_sd, (m, cfgs)
+        assert not _over(m, L, cfgs)
+        cfg = _cfg(cfgs)
+        assert lay.tail_groups(m, cfg, wide.NF, "aux16", opt) == want_tmode
+        assert dp.tail_groups(m, cfg.front, cfg.sdown, wide.NF, "aux16", opt) == want_tmode
 
 
 def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
     """OPT_TAIL_GROUPS applies at 65 .. GROUP_MAX_ROWS rows of an aux16 sort build, under every option word's tiles:
-    there the group CTAs hold no front task and no situ row, the shared down tasks fit after them in one round, a
-    top-k wave and a copy wave a row fit a CTA, and the plans carry the groups' scratch regions only then."""
+    there group 0 stays clear of front tasks (n_f < BLOCKS), situ_row stays clear of group CTAs, shared down runs
+    in one round (n_s <= BLOCKS, starting from sd_base = n_g), a top-k wave and a copy wave a row fit a CTA, and
+    the plans carry the groups' scratch regions only then."""
     from sgl_amd_mono.common.plan import WAVES
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
     from sgl_amd_mono.kimi_k31.opt import OPT_FRONT_COLS, OPT_ROW_FIT, OPT_TAIL_GROUPS
@@ -447,8 +585,8 @@ def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
             gf, gs = cfg.front, cfg.sdown
             n_f = -(-b // gf.bm) * -(-wide.NF // gf.bn) * gf.ks
             n_s = -(-b // gs.bm) * (lay.H // gs.bn)
-            assert n_g * mf.GROUP_ROWS >= b and n_g + n_s <= BLOCKS, (b, n_g, n_s)
-            assert n_g <= BLOCKS - n_f and n_g < BLOCKS, (b, n_g, n_f)
+            assert n_g * mf.GROUP_ROWS >= b and n_s <= BLOCKS, (b, n_g, n_s)
+            assert n_f < BLOCKS and n_g < BLOCKS, (b, n_g, n_f)
     assert applied == set(range(mf.SORT_MAX_ROWS + 1, mf.GROUP_MAX_ROWS + 1))
     cfg = _cfg(wide._row_cfgs(72))
     for on in (False, True):

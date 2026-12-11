@@ -61,7 +61,7 @@ SOURCES = kernel_sources(__name__)
 
 TP, H, SL, KO = coll.TP, post.H, post.H // coll.TP, post.KO
 CNT_STRIDE = 32
-ROUTER_CNT = 4  # counters(): front tiles an OPT_ROUTER_TILES build may add (mf.front_tiles)
+ROUTER_CNT = 8  # counters(): front tiles an OPT_ROUTER_TILES build may add (up to tm == 2)
 MARKS = (
     "start",
     "t4 oproj",
@@ -118,7 +118,8 @@ def plan(
     assert gf.ks > 0 and gf.bm % gf.ks == 0, (gf.bm, gf.ks)
     nbf = (m + gf.bm // gf.ks - 1) // (gf.bm // gf.ks)
     # tail_groups: the build's ``tail_groups(...)`` (0 / False, 1 / True: group CTAs, 3: and the router tiles)
-    ft = mf.front_tiles(gf.bn, mf.ROUTER_TILE[gf.bm][0] if tail_groups == 3 else None)
+    rt = mf.router_tile(m, gf) if tail_groups == 3 else None
+    ft = mf.front_tiles(gf.bn, rt[0] if rt is not None else None)
     tnf = ft["tnf"]
     p.region("rgat", m * mf.E * 4)
     p.region("lgat", m * mf.LAT * 2)
@@ -178,6 +179,7 @@ def dsa_post(
     opt=0,
     gram_cached=None,
     pre_ld=H,
+    write_logits=True,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
@@ -192,6 +194,7 @@ def dsa_post(
     sort = ("sgl" if sort is True else sort) or None
     assert sort is None or sort in mf.SORT_KINDS, sort
     gram_cached = int(gram_cached or 0) if opt & OPT_GRAM_CACHE else None
+    write_logits = bool(write_logits)
     keyed = key_tuple({**locals(), "front_rows": str(front_rows)}, SOURCES)
     key = (
         m,
@@ -211,6 +214,7 @@ def dsa_post(
         opt,
         gram_cached,
         pre_ld,
+        write_logits,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -225,7 +229,7 @@ def dsa_post(
     # opt, as in the KDA layer launch: the front's column tiles (OPT_ROUTER_TILES: tail mode 3)
     tmode = tail_groups(m, gf, gs, nf, sort, opt)
     router = tmode == 3
-    rbn, rwm, rwn = mf.ROUTER_TILE[gf.bm] if router else (0, 0, 0)
+    rbn, rwm, rwn = mf.router_tile(m, gf) if router else (0, 0, 0)
     ft = mf.front_tiles(gf.bn, rbn if router else None)
     pl, po = plan(
         m,
@@ -289,9 +293,18 @@ def dsa_post(
     assert router or tail_grp == mf.groups_apply(
         opt & mf.groups_bit(m), m, sort, n_f, n_s
     )
+    situ_r, n_situ = mf.situ_pack(m, tail_grp)
     sd_place = bool(sd_base)
     if tail_grp:
-        sd_base, sd_place, topk_slim = n_g, False, False
+        # When n_g + n_situ > BLOCKS, situ_row runs an extra round on CTAs n_g .. n_g + n_situ - BLOCKS - 1;
+        # place sdown on the highest CTAs (BLOCKS - n_s .. BLOCKS - 1) so it lands on fewer-round
+        # situ_row CTAs while staying clear of route_group CTAs 0 .. n_g - 1.
+        sd_base = (
+            BLOCKS - n_s
+            if n_g + n_situ > BLOCKS and n_s <= BLOCKS - n_g
+            else n_g
+        )
+        sd_place, topk_slim = False, False
     # opt, as in the KDA layer launch: no MFMA for a tile's 16-row units wholly past row m
     ps_o, ps_f, ps_s = (
         bool(opt & OPT_PAD_SKIP) and pad_units(m, g.bm) for g in (go, gf, gs)
@@ -382,14 +395,15 @@ def dsa_post(
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + (f"_opt{opt_tag}" if opt_tag else "")
         + (f"_gc{gram_cached}" if gram_cached is not None else "")
+        + ("" if write_logits else "_nlg")
         + ("_pSL" if pre_ld == SL else "_pH")
     )
 
-    def front_zone(env, sk, tile, n0, bn_, wm_, wn_, nlim):
-        """A front task of an OPT_ROUTER_TILES build (one row tile): K slice ``sk`` of column tile ``tile``, whose
-        columns n0 .. n0 + bn_ end at ``nlim`` (a router tile: mf.L0)."""
+    def front_zone(env, sk, tile, m0, ct, n0, bn_, wm_, wn_, nlim):
+        """A front task of an OPT_ROUTER_TILES build (tm <= 2 row tiles): K slice ``sk`` of
+        tile ``tile = rm * tnf + ct`` (row base ``m0``, column tile ``ct``), whose columns
+        ``n0 .. n0 + bn_`` end at ``nlim`` (a router tile: ``mf.L0``)."""
         tid = env["tid"]
-        m0 = fx.Int32(0)
         a6 = ka("wf", "cnt", "scratch")
         wpre = w_preload(
             tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
@@ -432,17 +446,18 @@ def dsa_post(
             env["slot"],
             CNT_STRIDE,
         )
+        r0 = m0 + sk * rbf
         mf.finish_front(
             env["cf"],
             fbuf,
             env["sp"](a6, "sgu"),
             m,
-            sk * rbf,
+            r0,
             rbf,
             n0,
             bn_,
-            sk,
-            tile,
+            r0 // rbf,
+            ct,
             nbf,
             env["sr"](a6, "smark"),
             tnf,
@@ -638,14 +653,24 @@ def dsa_post(
                     )
                     rsk = task % gf.ks
                     rtile = task // gf.ks
-                    if rtile < ft["ntr"]:
-                        front_zone(fenv, rsk, rtile, rtile * rbn, rbn, rwm, rwn, mf.L0)
+                    if const_expr(tmf == 1):
+                        rm0 = fx.Int32(0)
+                        rct = rtile
+                    else:
+                        rm0 = (rtile // tnf) * gf.bm
+                        rct = rtile % tnf
+                    if rct < ft["ntr"]:
+                        front_zone(
+                            fenv, rsk, rtile, rm0, rct, rct * rbn, rbn, rwm, rwn, mf.L0
+                        )
                     else:
                         front_zone(
                             fenv,
                             rsk,
                             rtile,
-                            mf.L0 + (rtile - ft["ntr"]) * gf.bn,
+                            rm0,
+                            rct,
+                            mf.L0 + (rct - ft["ntr"]) * gf.bn,
                             gf.bn,
                             gf.wm,
                             gf.wn,
@@ -724,7 +749,7 @@ def dsa_post(
                         "lat_out",
                         "topk_ids",
                         "topk_w",
-                        "logits_out",
+                        *(("logits_out",) if write_logits else ()),
                         "moe_out",
                         "sort_buf",
                         "scratch",
@@ -740,7 +765,7 @@ def dsa_post(
                         a7.lat_out,
                         a7.topk_ids,
                         a7.topk_w,
-                        a7.logits_out,
+                        a7.logits_out if const_expr(write_logits) else None,
                         a7.moe_out,
                         a7.sort_buf,
                         lay_s,
@@ -762,7 +787,7 @@ def dsa_post(
                         "lat_out",
                         "topk_ids",
                         "topk_w",
-                        "logits_out",
+                        *(("logits_out",) if write_logits else ()),
                         "moe_out",
                         "sort_buf",
                         "cnt",
@@ -778,7 +803,7 @@ def dsa_post(
                         a7.lat_out,
                         a7.topk_ids,
                         a7.topk_w,
-                        a7.logits_out,
+                        a7.logits_out if const_expr(write_logits) else None,
                         qout=(
                             a7.sort_buf + fx.Int64(lay_s["offs"]["q"])
                             if sort_q
@@ -795,7 +820,13 @@ def dsa_post(
                         slim=topk_slim,
                     )
                 else:
-                    a7 = ka("bias", "lat_out", "topk_ids", "topk_w", "logits_out")
+                    a7 = ka(
+                        "bias",
+                        "lat_out",
+                        "topk_ids",
+                        "topk_w",
+                        *(("logits_out",) if write_logits else ()),
+                    )
                     mf.route_row(
                         cf,
                         row,
@@ -807,7 +838,7 @@ def dsa_post(
                         a7.lat_out,
                         a7.topk_ids,
                         a7.topk_w,
-                        a7.logits_out,
+                        a7.logits_out if const_expr(write_logits) else None,
                         slim=topk_slim,
                     )
             if const_expr(sort and not sort_post_situ and not tail_grp):
@@ -844,13 +875,13 @@ def dsa_post(
                             sr(a7h, "srtmk"),
                         )
             stamp(timeline, tls, tid, 5)
-            if const_expr(tail_grp and n_g + m > BLOCKS):
+            if const_expr(tail_grp and n_g + n_situ > BLOCKS):
                 if bid >= n_g:
-                    for row in range(bid - n_g, m, BLOCKS - n_g):
+                    for stask in range(bid - n_g, n_situ, BLOCKS - n_g):
                         a8 = ka("scratch")
                         mf.situ_row(
                             cf,
-                            row,
+                            stask * situ_r,
                             m,
                             rbf,
                             tnf,
@@ -860,13 +891,16 @@ def dsa_post(
                             sp(a8, "hbuf"),
                             sr(a8, "hmark"),
                             t0=ft["t0"] if router else None,
+                            nrows=situ_r,
                         )
             else:
-                for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
+                for stask in range(
+                    first_task(bid, max(BLOCKS - n_situ, 0)), n_situ, BLOCKS
+                ):
                     a8 = ka("scratch")
                     mf.situ_row(
                         cf,
-                        row,
+                        stask * situ_r,
                         m,
                         rbf,
                         tnf,
@@ -876,6 +910,7 @@ def dsa_post(
                         sp(a8, "hbuf"),
                         sr(a8, "hmark"),
                         t0=ft["t0"] if router else None,
+                        nrows=situ_r,
                     )
             if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()

@@ -94,6 +94,9 @@ def _loads(
     """One K step's pieces: x rows m0 .. + bm, W rows n0 .. + bn (clamped; ``wrow`` maps a
     W row to the row it is stored at; ``wfmt`` selects bf16 or FP8/FP8-shuffled W loads).
     ``part``: "x" or "w" issues only that operand's pieces."""
+    rows_per_i = THREADS // PIECES
+    tail = (m % bm) if (pad_skip and m % bm != 0) else bm
+    multi_m = m > bm
     out = []
     for is_w, rows, base, r, ld, lim, cm, rmap in (
         ((False, bm, m0, xr, ldx, m, xcm, None),) if "x" in part else ()
@@ -110,6 +113,8 @@ def _loads(
             row = fx.min(base + e // PIECES, lim - 1) if is_w else base + e // PIECES
             if const_expr(rmap is not None):
                 row = rmap(row)
+            r_lo = i * rows_per_i
+            r_hi = min((i + 1) * rows_per_i, bm)
             if const_expr(is_w and wfmt != BF16):
                 byte = fp8_tile_byte(wfmt, row, k0 + (e % PIECES) * 8, ld)
                 v = fx.Vector(
@@ -117,8 +122,21 @@ def _loads(
                         r, byte // 4, vec_width=2, dtype=T.i32, cache_modifier=cm
                     )
                 )
-            elif const_expr(pad_skip and not is_w and i >= 1):
-                v = _x_piece(row < m, r, (row * ld + k0 + (e % PIECES) * 8) // 2, cm)
+            elif const_expr(pad_skip and not is_w and i >= 1 and r_hi > tail):
+                if const_expr(r_lo >= tail):
+                    if const_expr(not multi_m):
+                        v = None
+                    else:
+                        v = _x_piece(
+                            m0 + bm <= m,
+                            r,
+                            (row * ld + k0 + (e % PIECES) * 8) // 2,
+                            cm,
+                        )
+                else:
+                    v = _x_piece(
+                        row < m, r, (row * ld + k0 + (e % PIECES) * 8) // 2, cm
+                    )
             else:
                 word = (row * ld + k0 + (e % PIECES) * 8) // 2
                 v = fx.Vector(
@@ -145,32 +163,43 @@ def _x_store(live, v, p):
 
 
 @flyc.jit
-def _x_zero(tid, xs, bm, d0):
-    """``pad_skip``: the x rows d0 .. of the tile (the rows past m) up to the end of their 16-row MFMA unit
-    cleared in both LDS buffers once a task: their pieces are neither loaded nor stored after this."""
-    per = 2 * (RW // 4)
-    zr = d0 + tid // per
-    if (tid < 16 * per) & (zr >= 0) & (zr < bm) & (zr < ((d0 + 15) // 16) * 16):
+def _x_zero(tid, xs, bm, d0, rem_pad):
+    """``pad_skip``: clear the ``rem_pad`` (< 16) x rows ``d0 .. d0 + rem_pad`` in both LDS
+    buffers once a task (power-of-2 bit indexing: 16 rows x 2 buffers x 16 lanes = 512 threads)."""
+    r_off = tid // 32
+    sub = tid % 32
+    buf = sub // 16
+    w4 = sub % 16
+    zr = d0 + r_off
+    if (r_off < rem_pad) & (w4 < RW // 4) & (zr < bm):
         fx.ptr_store(
             fx.Vector.filled(4, 0, fx.Int32),
-            xs + ((tid % per) // (RW // 4)) * bm * RW + zr * RW + ((tid % per) % (RW // 4)) * 4,
+            xs + buf * bm * RW + zr * RW + w4 * 4,
         )
 
 
-def _store(pieces, xs, ws, buf, bm, bn, wfmt=BF16, live_rows=None):
+def _store(
+    pieces, xs, ws, buf, bm, bn, wfmt=BF16, live_rows=None, tail=None
+):
     """Write a step's pieces into LDS buffer ``buf`` (a clamped duplicate rewrites
     the same words with the same data). ``live_rows`` (``pad_skip``): x rows of the tile below m; past a
     thread's first x piece the pieces of the other rows are not stored."""
     nx = len(pieces) - (bn * PIECES + THREADS - 1) // THREADS
+    rows_per_i = THREADS // PIECES
+    t_lim = bm if tail is None else tail
     for j, (e, v) in enumerate(pieces):
-        if const_expr(1 <= j < nx and live_rows is not None):
-            _x_store(
-                e // PIECES < live_rows,
-                v,
-                xs + buf * bm * RW + (e // PIECES) * RW + (e % PIECES) * 4,
-            )
-            continue
         if const_expr(j < nx):
+            if const_expr(v is None):
+                continue
+            r_lo = j * rows_per_i
+            r_hi = min((j + 1) * rows_per_i, bm)
+            if const_expr(live_rows is not None and j >= 1 and r_hi > t_lim):
+                _x_store(
+                    (live_rows >= bm) if const_expr(r_lo >= t_lim) else (e // PIECES < live_rows),
+                    v,
+                    xs + buf * bm * RW + (e // PIECES) * RW + (e % PIECES) * 4,
+                )
+                continue
             lds, rows = xs, bm
         else:
             lds, rows = ws, bn
@@ -189,17 +218,26 @@ def _frag(lds, buf, rows, row, kk, lane):
 
 
 def pad_units(m, bm):
-    """Whether ``mma_tile``'s ``pad_skip`` is for a stage of m rows on bm-row tiles: one row tile that holds a
-    16-row MFMA unit with no row below m, or any row past m among the x pieces a thread loads past its first
-    (tiles of more than THREADS / PIECES rows: -1.2 us a launch at 84 and 90 rows). Not with several row
-    tiles: the full ones would only carry the branches (timed: +0.4 us a launch at 96 rows, +3.5 at 288)."""
-    return m <= bm and (bm - m >= 16 or (bm * PIECES > THREADS and m < bm))
+    """Whether ``mma_tile``'s ``pad_skip`` is for a stage of m rows on bm-row tiles:
+    - one row tile (``m <= bm``): holds a 16-row MFMA unit with no row below m, or any row
+      past m among the x pieces a thread loads past its first (``bm > THREADS / PIECES``);
+    - multiple row tiles (``m > bm``): the tail row tile holds at least two whole 16-row
+      MFMA units wholly past m (``rem = m % bm != 0`` and ``bm - rem >= 32``) on tiles
+      without 4-chunk tail-clamped register pressure (``bm <= 160 or bm % 64 == 0``).
+      Always-live units and x chunks stay unbranched.
+    """
+    rem = m % bm
+    if rem == 0:
+        return False
+    if m <= bm:
+        return bm - rem >= 16 or bm * PIECES > THREADS
+    return bm - rem >= 32 and (bm <= 160 or bm % 64 == 0)
 
 
 @flyc.jit
 def _unit_mma(live, acc_t, a, xs, buf, bm, row, kk, lane):
     """One 16-row unit's MFMAs of a K half step (``mma_tile``'s, ``pad_skip``): made only when the unit holds
-    a row below m (``live``, the same for every lane of the wave); its accumulators stay 0 otherwise."""
+    a row below m (``live``, uniform across the wave); its accumulators stay 0 otherwise."""
     if live:
         xb = _frag(xs, buf, bm, row, kk, lane).bitcast(fx.BFloat16)
         acc_t = [
@@ -263,6 +301,10 @@ def mma_tile(
     steps = kt // BK
     acc = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)] for _ in range(mt)]
 
+    pad_skip = bool(pad_skip) and (m % bm != 0)
+    tail = (m % bm) if pad_skip else bm
+    multi_m = m > bm
+
     def loads(j, part="xw"):
         return _loads(
             tid,
@@ -285,18 +327,19 @@ def mma_tile(
         )
 
     # pad_skip: a thread's x pieces past its first (tile rows THREADS / PIECES ..) are loaded and stored only
-    # for rows below m (timed: a branch on the first piece costs more than its load and store)
+    # for rows below m on chunks past tail (always-live chunks stay unbranched, wholly-tail chunks check m0+bm<=m)
     live_rows = None
     if const_expr(pad_skip and bm * PIECES > THREADS):
         live_rows = m - m0
-        _x_zero(tid, xs, bm, live_rows)
+        if const_expr(tail >= THREADS // PIECES and tail % 16 != 0):
+            _x_zero(tid, xs, bm, live_rows, 16 - (tail % 16))
     if const_expr(wpre is not None):
         assert len(wpre) == min(depth, steps)
         pend = [loads(j, "x") + wpre[j] for j in range(min(depth, steps))]
     else:
         pend = [loads(j) for j in range(min(depth, steps))]
     rocdl.sched_barrier(0)
-    _store(pend.pop(0), xs, ws, 0, bm, bn, wfmt, live_rows)
+    _store(pend.pop(0), xs, ws, 0, bm, bn, wfmt, live_rows, tail)
     if depth < steps:
         pend.append(loads(depth))
     gpu.barrier()
@@ -309,26 +352,36 @@ def mma_tile(
             ]
             for t in range_constexpr(mt):
                 if const_expr(pad_skip):
-                    acc[t] = _unit_mma(
-                        m0 + wy * tm + t * 16 < m,
-                        acc[t],
-                        a,
-                        xs,
-                        buf,
-                        bm,
-                        wy * tm + t * 16 + lane % 16,
-                        kk,
-                        lane,
-                    )
-                    continue
-                xb = _frag(xs, buf, bm, wy * tm + t * 16 + lane % 16, kk, lane).bitcast(
-                    fx.BFloat16
-                )
+                    d = tail - t * 16
+                    lim = 0 if d <= 0 else min(wm, (d + tm - 1) // tm)
+                    if const_expr(lim == 0 and not multi_m):
+                        continue
+                    if const_expr(lim < wm):
+                        live_t = (
+                            (m0 + bm <= m)
+                            if const_expr(lim == 0)
+                            else (m0 + wy * tm + t * 16 < m)
+                        )
+                        acc[t] = _unit_mma(
+                            live_t,
+                            acc[t],
+                            a,
+                            xs,
+                            buf,
+                            bm,
+                            wy * tm + t * 16 + lane % 16,
+                            kk,
+                            lane,
+                        )
+                        continue
+                xb = _frag(
+                    xs, buf, bm, wy * tm + t * 16 + lane % 16, kk, lane
+                ).bitcast(fx.BFloat16)
                 for b in range_constexpr(nt):
                     acc[t][b] = mfma_bf16(a[b].bitcast(fx.BFloat16), xb, acc[t][b])
         rocdl.sched_barrier(0)
         if j + 1 < steps:
-            _store(pend.pop(0), xs, ws, 1 - buf, bm, bn, wfmt, live_rows)
+            _store(pend.pop(0), xs, ws, 1 - buf, bm, bn, wfmt, live_rows, tail)
             if j + 1 + depth < steps:
                 pend.append(loads(j + 1 + depth))
             rocdl.sched_barrier(0)

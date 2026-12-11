@@ -90,7 +90,42 @@ def gathered_tiles(bn):
 
 
 # OPT_ROUTER_TILES (kimi_k31.opt): front row tile -> the router tiles' (columns, wave rows, wave columns)
-ROUTER_TILE = {64: (32, 4, 2), 96: (64, 2, 4), 128: (32, 4, 2)}
+ROUTER_TILE = {
+    64: (32, 4, 2),
+    96: (64, 2, 4),
+    128: (32, 4, 2),
+    160: (64, 2, 4),
+    192: (32, 4, 2),
+    224: (64, 2, 4),
+}
+# Wider fallback router tiles when the primary narrow tile overflows BLOCKS - n_g at tm == 2
+# (e.g. M=225..256 with gf=128:96:4:2:4: rbn=32 needs n_f=200 + n_g>56 > 256; rbn=64 fits in 248).
+ROUTER_TILE_ALT = {
+    128: (64, 2, 4),
+    192: (64, 4, 2),
+}
+
+
+def router_tile(m, gf):
+    """Selected ``(rbn, wm, wn)`` router tile for ``m`` rows and front config ``gf``, or None.
+
+    Supports ``tm <= 2`` row tiles, trying ``ROUTER_TILE[gf.bm]`` first and falling back to
+    ``ROUTER_TILE_ALT[gf.bm]`` so ``n_g + tm * tnf * gf.ks <= BLOCKS`` holds whenever possible."""
+    tm = (m + gf.bm - 1) // gf.bm
+    if tm > 2 or gf.bm not in ROUTER_TILE:
+        return None
+    n_g = route_groups(m)
+    cands = (ROUTER_TILE[gf.bm],) + (
+        (ROUTER_TILE_ALT[gf.bm],) if gf.bm in ROUTER_TILE_ALT else ()
+    )
+    for rt in cands:
+        rbn = rt[0]
+        if rbn >= gf.bn:
+            continue
+        n_f = tm * front_tiles(gf.bn, rbn)["tnf"] * gf.ks
+        if n_g + n_f <= BLOCKS:
+            return rt
+    return None
 
 
 def front_tiles(bn, rbn=None):
@@ -590,8 +625,8 @@ def groups_bit(m):
 def tail_mode(opt, m, sort, gf, nf, n_s):
     """The tail of a build of m rows with ``sort``, front config ``gf`` (``nf`` columns) and n_s shared down
     tasks under option word ``opt``: 0 as ever, 1 on group CTAs (``groups_apply``), 3 on group CTAs with the
-    router columns on their own tiles (OPT_ROUTER_TILES: one front row tile, and the groups still clear of the
-    front's tasks)."""
+    router columns on their own tiles (OPT_ROUTER_TILES: up to two front row tiles, and the groups still clear
+    of the front's tasks)."""
     from sgl_amd_mono.kimi_k31.opt import OPT_ROUTER_TILES
 
     assert nf == NF
@@ -599,25 +634,29 @@ def tail_mode(opt, m, sort, gf, nf, n_s):
     on = opt & groups_bit(m)
     if not groups_apply(on, m, sort, tm * front_tiles(gf.bn)["tnf"] * gf.ks, n_s):
         return 0
-    if opt & OPT_ROUTER_TILES and tm == 1 and gf.bm in ROUTER_TILE:
-        n_f = front_tiles(gf.bn, ROUTER_TILE[gf.bm][0])["tnf"] * gf.ks
-        if groups_apply(on, m, sort, n_f, n_s):
-            return 3
+    if opt & OPT_ROUTER_TILES:
+        rt = router_tile(m, gf)
+        if rt is not None:
+            n_f = tm * front_tiles(gf.bn, rt[0])["tnf"] * gf.ks
+            if groups_apply(on, m, sort, n_f, n_s):
+                return 3
     return 1
 
 
 def groups_apply(on, m, sort, n_f, n_s):
     """Whether the bucket's group bit (``on``: opt & ``groups_bit(m)``) applies to a build of m rows with
     ``sort``, n_f front tasks (on the last CTAs) and n_s shared down tasks: the groups on CTAs 0 ..
-    route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs (which loop over CTAs
-    n_g .. BLOCKS - 1 when n_g + m > BLOCKS), the shared down tasks after them in one round."""
+    route_groups(m) - 1 keep group 0 clear of front tasks (``n_f < BLOCKS`` so group 0 zeroes ``ecnt`` and
+    puts ``emark`` immediately), ``situ_row`` stays on CTAs >= n_g (via ``situ_pack``), and ``sdown`` runs in
+    one round (``n_s <= BLOCKS``, starting from ``sd_base = n_g`` so non-route CTAs launch immediately after
+    ``situ_row`` and any overflow tasks spill onto ``route_group`` CTAs once their routing finishes)."""
     n_g = route_groups(m)
     return bool(
         on
         and sort == "aux16"
         and m <= GROUP_MAX_ROWS
-        and n_g + n_s <= BLOCKS
-        and n_g <= BLOCKS - n_f
+        and n_s <= BLOCKS
+        and n_f < BLOCKS
         and n_g < BLOCKS
     )
 
@@ -942,53 +981,99 @@ def _situ(g, u):
     return (2.0 * tanh(g * 0.25)) * (1.0 + tanh(g * 0.5)) * (25.0 * tanh(u * 0.04))
 
 
+def situ_pack(m, tail_grp=False):
+    """Rows packed into one ``situ_row`` CTA and resulting task count ``ceil(m / nrows)``.
+
+    Each row uses ``SI // 4 = 192`` threads, so packing 2 rows/CTA uses ``384 <= 512`` threads
+    with zero intra-wave divergence. When ``tail_grp`` holds ``route_groups(m)`` CTAs and 2-row
+    packing still exceeds ``BLOCKS - n_g`` (``m >= 341``), packs 3 rows/CTA (``576`` items, wave 0
+    runs a second 64-lane slice) through ``m <= 438``, and 4 rows/CTA (``768`` items, waves 0..3
+    run a second slice, still 2 loop iterations with zero intra-wave divergence) when 3-row packing
+    exceeds ``BLOCKS - n_g`` (``m >= 439``), collapsing ``situ_row`` to 1 single round through
+    ``m <= 480``."""
+    nrows = 2
+    if tail_grp:
+        n_g = route_groups(m)
+        if n_g + (m + 2) // 3 > BLOCKS:
+            nrows = 4
+        elif n_g + (m + 1) // 2 > BLOCKS:
+            nrows = 3
+    return nrows, (m + nrows - 1) // nrows
+
+
 @flyc.jit
-def situ_row(c, row, m, rbf, tnf, bn, sgu, smark, hbuf, hmark, t0=None):
-    """SiTU of the row's shared gate / up (bf16 in, bf16 out) -> hbuf; mark the row. ``t0``: the first
-    tile with shared columns (``front_tiles``; None: of uniform ``bn`` tiles)."""
+def situ_row(c, row0, m, rbf, tnf, bn, sgu, smark, hbuf, hmark, t0=None, nrows=1):
+    """SiTU of ``nrows`` consecutive rows ``row0 .. min(row0 + nrows, m)`` of shared gate / up
+    (bf16 in, bf16 out) -> hbuf; mark each live row in ``hmark``. ``t0``: the first tile with
+    shared columns (``front_tiles``; None: of uniform ``bn`` tiles)."""
     tid = c["tid"]
     t0 = S0 // bn if t0 is None else t0
-    band = row // rbf
-    if tid < tnf - t0:
-        c["poll"]([(smark, band * tnf + t0 + tid, 1)])
+    nt_s = tnf - t0
+    assert nrows >= 1 and (nrows == 1 or rbf >= nrows - 1) and 2 * nt_s <= THREADS
+    band0 = row0 // rbf
+    if const_expr(nrows == 1 or rbf % nrows == 0):
+        if tid < nt_s:
+            c["poll"]([(smark, band0 * tnf + t0 + tid, 1)])
+    else:
+        band1 = fx.min(row0 + nrows - 1, m - 1) // rbf
+        if tid < nt_s:
+            c["poll"]([(smark, band0 * tnf + t0 + tid, 1)])
+        if (band1 != band0) & (tid >= nt_s) & (tid < 2 * nt_s):
+            c["poll"]([(smark, band1 * tnf + t0 + (tid - nt_s), 1)])
     gpu.barrier()
     _fine(c, "u flags")
-    for u in range(tid, SI // 4, THREADS):
-        gv = fx.Vector(
-            bo.buffer_load(
-                rsrc(sgu),
-                (row * 2 * SI + 4 * u) // 2,
-                vec_width=2,
-                dtype=T.i32,
-                cache_modifier=CM_DEV,
+    per = SI // 4
+    total = nrows * per
+    for k in range_constexpr((total + THREADS - 1) // THREADS):
+        it = tid + k * THREADS
+        sub = it // per if const_expr(nrows > 1) else fx.Int32(0)
+        u = it % per if const_expr(nrows > 1) else it
+        row = row0 + sub
+        ok = (
+            (row < m)
+            if const_expr((k + 1) * THREADS <= total)
+            else ((it < total) & (row < m))
+        )
+        if ok:
+            gv = fx.Vector(
+                bo.buffer_load(
+                    rsrc(sgu),
+                    (row * 2 * SI + 4 * u) // 2,
+                    vec_width=2,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
             )
-        )
-        uv = fx.Vector(
-            bo.buffer_load(
-                rsrc(sgu),
-                (row * 2 * SI + SI + 4 * u) // 2,
-                vec_width=2,
-                dtype=T.i32,
-                cache_modifier=CM_DEV,
+            uv = fx.Vector(
+                bo.buffer_load(
+                    rsrc(sgu),
+                    (row * 2 * SI + SI + 4 * u) // 2,
+                    vec_width=2,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
             )
-        )
-        gs = [x for w in (gv[0], gv[1]) for x in bf2_f32(w)]
-        us = [x for w in (uv[0], uv[1]) for x in bf2_f32(w)]
-        h = [_situ(gs[e], us[e]) for e in range(4)]
-        words = fx.Vector.from_elements(
-            [
-                bf16_pair(h[0], h[1]).bitcast(fx.Int32),
-                bf16_pair(h[2], h[3]).bitcast(fx.Int32),
-            ],
-            fx.Int32,
-        )
-        bo.buffer_store(
-            words, rsrc(hbuf), (row * SI + 4 * u) // 2, cache_modifier=CM_DEV
-        )
+            gs = [x for w in (gv[0], gv[1]) for x in bf2_f32(w)]
+            us = [x for w in (uv[0], uv[1]) for x in bf2_f32(w)]
+            h = [_situ(gs[e], us[e]) for e in range(4)]
+            words = fx.Vector.from_elements(
+                [
+                    bf16_pair(h[0], h[1]).bitcast(fx.Int32),
+                    bf16_pair(h[2], h[3]).bitcast(fx.Int32),
+                ],
+                fx.Int32,
+            )
+            bo.buffer_store(
+                words, rsrc(hbuf), (row * SI + 4 * u) // 2, cache_modifier=CM_DEV
+            )
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if tid == 0:
-        c["put"](hmark, row, fx.Int32(1))
+    if const_expr(nrows == 1):
+        if tid == 0:
+            c["put"](hmark, row0, fx.Int32(1))
+    else:
+        if (tid < nrows) & (row0 + tid < m):
+            c["put"](hmark, row0 + tid, fx.Int32(1))
 
 
 @flyc.jit

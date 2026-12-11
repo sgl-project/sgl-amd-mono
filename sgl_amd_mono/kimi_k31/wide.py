@@ -188,7 +188,7 @@ FRONT_ROW_RANGES = (
     (257, 320, "160:128:2:4:4"),
     (321, 384, "192:128:4:2:4"),
     (385, 448, "224:128:2:4:4"),
-    (449, 480, "256:128:4:2:4"),
+    (449, 480, "160:128:2:4:4"),
 )
 INP_ROW_RANGES = (
     (65, 96, "96:128:2:4:4"),
@@ -196,28 +196,34 @@ INP_ROW_RANGES = (
     (193, 256, "128:128:2:4:2"),
     (257, 320, "160:128:2:4:2"),
     (385, 448, "224:128:2:4:2"),
-    (449, 480, "256:128:4:2:2"),
+    (449, 480, "256:128:1:8:2"),
 )
-OPROJ_ROW_RANGES = ((385, 480, "128:128:2:4:1"),)
+OPROJ_ROW_RANGES = (
+    (193, 256, "128:128:4:2:2"),
+    (257, 320, "160:128:2:4:2"),
+    (321, 384, "192:128:4:2:2"),
+    (385, 448, "224:128:2:4:2"),
+    (449, 480, "256:128:1:8:2"),
+)
 UP_ROW_RANGES = (
     (65, 96, "96:64:2:4:8"),
     (129, 192, "64:64:2:4:4"),
-    (193, 256, "64:64:2:4:4"),
-    (257, 480, "128:64:4:2:4"),
+    (193, 256, "128:64:4:2:8"),
+    (257, 480, "128:128:2:4:8"),
 )
 SDOWN_ROW_RANGES = (
     (129, 192, "96:128:2:4:1"),
-    (193, 256, "128:128:2:4:1"),
-    (257, 320, "160:128:2:4:1"),
-    (321, 384, "192:128:4:2:1"),
-    (385, 448, "224:128:2:4:1"),
+    (193, 256, "128:64:4:2:1"),
+    (257, 320, "160:64:2:4:1"),
+    (321, 384, "192:64:4:2:1"),
+    (385, 448, "224:64:2:4:1"),
     (449, 480, "256:128:4:2:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 # OPT_ROW_FIT (kimi_k31.opt): row tiles cut to the bucket where the tuned ones compute rows past it (a tile's MFMAs
 # run on its padding rows too). At 129 .. 192 rows o_proj takes two 128-row tiles a column tile: 256 rows of work
-# for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs. Shared down already uses
-# fitted 96/128/160/192/224/256 x 128 tiles in SDOWN_ROW_RANGES (112 tasks so OPT_TAIL_GROUPS fits up to 480 rows).
+# for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs. Shared down uses fitted
+# 96/128/160/192/224/256 row tiles in SDOWN_ROW_RANGES (224 tasks via bn=64 across 193..448 rows, 112 tasks elsewhere).
 FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
 FIT_SDOWN = ()
 # OPT_FRONT_COLS (kimi_k31.opt): at 97 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256
@@ -581,6 +587,18 @@ def _routed_a8w4(moe):
     hip = _moe_hip(moe)
     fn = getattr(hip, "forward_routed_a8w4", None)
     return fn if fn is not None else getattr(hip, "_forward_routed_a8w4", None)
+
+
+def _needs_logits_out(moe, b: int) -> bool:
+    """Whether ``_routed`` may read ``bufs['logits']`` for bucket ``b``: only when
+    launch top-k is off or the A8W4 MoE path (m >= 2048) could run on this bucket."""
+    if moe is None or not _launch_topk_ok(moe):
+        return True
+    if _routed_a8w4(moe) is not None:
+        min_tokens = getattr(_moe_hip(moe), "_a8w4_moe_min_tokens", None)
+        if min_tokens is not None and b >= min_tokens:
+            return True
+    return False
 
 
 _PRESORT_LOG = os.environ.get("SGLANG_AMD_MONO_K31_PRESORT_LOG", "0") == "1"
@@ -1567,6 +1585,7 @@ class Wide:
             opt=_layer_opt(),
             timeline="slots" if _tl_dump() else False,
             gram_cached=gram_cached,
+            write_logits=_needs_logits_out(getattr(pk, "moe", None), b),
         )[0]
 
     def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot, *, pre_ld=H):
@@ -1647,6 +1666,7 @@ class Wide:
             opt=_layer_opt(),
             timeline="slots" if _tl_dump() else False,
             pre_ld=pre_ld,
+            write_logits=_needs_logits_out(getattr(pk, "moe", None), b),
         )
 
     def _build_dsa_launch(self, pk, b, cfg, gram_cached=None, *, pre_ld=H):
@@ -1790,6 +1810,7 @@ class Wide:
                     pk.front_rows,
                     pk.up_norm,
                     gram,
+                    _needs_logits_out(getattr(pk, "moe", None), b),
                 )
                 if key not in seen:
                     seen.add(key)
@@ -1832,7 +1853,15 @@ class Wide:
                 pre_ld = SL if pk.i in dsa_pre_layers else H
                 gc_val = min(gc_dsa, pk.nvb) if gc_on else None
                 gc_map_dsa[pk.i] = gc_val
-                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt, pre_ld, gc_val)
+                bkey = (
+                    pk.nvb,
+                    pk.front_rows,
+                    pk.eps,
+                    pk.o_fmt,
+                    pre_ld,
+                    gc_val,
+                    _needs_logits_out(getattr(pk, "moe", None), b),
+                )
                 if bkey not in seen_dsa:
                     seen_dsa.add(bkey)
                     need_dsa.add(pk.i)

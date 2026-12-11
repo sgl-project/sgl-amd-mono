@@ -143,7 +143,8 @@ def plan(
         )
     gf, gs = cfg.front, cfg.sdown
     nbf = (m + gf.bm // gf.ks - 1) // (gf.bm // gf.ks)
-    ft = mf.front_tiles(gf.bn, mf.ROUTER_TILE[gf.bm][0] if tail_groups == 3 else None)
+    rt = mf.router_tile(m, gf) if tail_groups == 3 else None
+    ft = mf.front_tiles(gf.bn, rt[0] if rt is not None else None)
     tnf = ft["tnf"]
     p.region("rgat", m * mf.E * 4)
     p.region("lgat", m * mf.LAT * 2)
@@ -195,7 +196,7 @@ def _heads_wait(c, m0, bm, m, L, h0, nh):
 
 _BUILDS: dict = {}
 EARLY_CNT = 16  # counters(): words past the sort's two, for OPT_HEADS_EARLY's half tiles
-ROUTER_CNT = 4  # counters(): front tiles an OPT_ROUTER_TILES build may add (mf.front_tiles)
+ROUTER_CNT = 8  # counters(): front tiles an OPT_ROUTER_TILES build may add (up to tm == 2)
 CNT_STRIDE = 32  # int32s between tile counters: one 128 B line each (split-K pieces of many tiles arrive at once)
 
 
@@ -228,6 +229,7 @@ def kda_layer(
     ring=True,
     opt=0,
     gram_cached=None,
+    write_logits=True,
 ):
     """Build the layer launch; returns (launch, plan). Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj
@@ -267,6 +269,7 @@ def kda_layer(
     capture = "attn_res" if capture is True else (capture or False)
     assert capture in (False, "attn_res", "prefix"), capture
     gram_cached = tuple(gram_cached or (0, 0)) if opt & OPT_GRAM_CACHE else None
+    write_logits = bool(write_logits)
     keyed = key_tuple(
         {
             **locals(),
@@ -304,6 +307,7 @@ def kda_layer(
         ring,
         opt,
         gram_cached,
+        write_logits,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -330,7 +334,7 @@ def kda_layer(
     # their own narrow tiles, the first of the front's tasks
     tmode = tail_groups(m, cfg, nf, sort, opt)
     router = tmode == 3
-    rbn, rwm, rwn = mf.ROUTER_TILE[gf.bm] if router else (0, 0, 0)
+    rbn, rwm, rwn = mf.router_tile(m, gf) if router else (0, 0, 0)
     ft = mf.front_tiles(gf.bn, rbn if router else None)
     pl, pp, po = plan(
         m,
@@ -409,9 +413,18 @@ def kda_layer(
     assert router or tail_grp == mf.groups_apply(
         opt & mf.groups_bit(m), m, sort, n_f, n_s
     )
+    situ_r, n_situ = mf.situ_pack(m, tail_grp)
     sd_place = bool(sd_base)
     if tail_grp:
-        sd_base, sd_place, topk_slim = n_g, False, False
+        # When n_g + n_situ > BLOCKS, situ_row runs an extra round on CTAs n_g .. n_g + n_situ - BLOCKS - 1;
+        # place sdown on the highest CTAs (BLOCKS - n_s .. BLOCKS - 1) so it lands on fewer-round
+        # situ_row CTAs while staying clear of route_group CTAs 0 .. n_g - 1.
+        sd_base = (
+            BLOCKS - n_s
+            if n_g + n_situ > BLOCKS and n_s <= BLOCKS - n_g
+            else n_g
+        )
+        sd_place, topk_slim = False, False
     # opt: the head tasks sit on CTAs 0 .. n_k - 1, in_proj's on the last n_i; where they overlap a head starts
     # behind its CTA's in_proj task and only then issues its f_b rows and state (96 KB a head). With the bit
     # the heads sit on CTAs past the up tasks' and the seam rows' (idle from the launch's pushes to their
@@ -493,7 +506,8 @@ def kda_layer(
     gems = (gu, gi, go, gf, gs)
     bmx, bnx = max(g.bm for g in gems), max(g.bn for g in gems)
     cwords = max(g.bm * (g.bn + 4) for g in gems)
-    kwl = kdaw.lds_floats(L)
+    kda_cache_fb = (n_k > BLOCKS) and not heads_early
+    kwl = kdaw.lds_floats(L, cache_fb=kda_cache_fb)
 
     @fx.struct
     class AbLds:
@@ -566,14 +580,15 @@ def kda_layer(
         + ("_nr" if not ring else "")
         + (f"_o{opt_tag}" if opt_tag else "")
         + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
+        + ("" if write_logits else "_nlg")
         + "_cs_pH_rp"
     )
 
-    def front_zone(env, sk, tile, n0, bn_, wm_, wn_, nlim):
-        """A front task of an OPT_ROUTER_TILES build (one row tile): K slice ``sk`` of column tile ``tile``, whose
-        columns n0 .. n0 + bn_ end at ``nlim`` (a router tile: mf.L0)."""
+    def front_zone(env, sk, tile, m0, ct, n0, bn_, wm_, wn_, nlim):
+        """A front task of an OPT_ROUTER_TILES build (tm <= 2 row tiles): K slice ``sk`` of
+        tile ``tile = rm * tnf + ct`` (row base ``m0``, column tile ``ct``), whose columns
+        ``n0 .. n0 + bn_`` end at ``nlim`` (a router tile: ``mf.L0``)."""
         tid = env["tid"]
-        m0 = fx.Int32(0)
         a6 = ka("wf", "cnt", "scratch")
         wpre = w_preload(
             tid, a6.wf, H, nlim, n0, sk * ktf, ktf, gf.bm, bn_, DEPTH, wrow_f
@@ -616,17 +631,18 @@ def kda_layer(
             env["slot"],
             CNT_STRIDE,
         )
+        r0 = m0 + sk * rbf
         mf.finish_front(
             env["cf"],
             fbuf,
             env["sp"](a6, "sgu"),
             m,
-            sk * rbf,
+            r0,
             rbf,
             n0,
             bn_,
-            sk,
-            tile,
+            r0 // rbf,
+            ct,
             nbf,
             env["sr"](a6, "smark"),
             tnf,
@@ -1080,7 +1096,14 @@ def kda_layer(
                             kpt,
                         )
             else:
-                kdaw.kda_heads(ca, st.kw.peek().v.ptr, kda_base, kpt, kpre)
+                kdaw.kda_heads(
+                    ca,
+                    st.kw.peek().v.ptr,
+                    kda_base,
+                    kpt,
+                    kpre,
+                    cache_fb=kda_cache_fb,
+                )
             stamp(timeline, tls, tid, 5)
             # ---- T4: o_proj (core_out of this launch)
             for task in range(bid, n_o, BLOCKS):
@@ -1218,14 +1241,24 @@ def kda_layer(
                     )
                     rsk = task % gf.ks
                     rtile = task // gf.ks
-                    if rtile < ft["ntr"]:
-                        front_zone(fenv, rsk, rtile, rtile * rbn, rbn, rwm, rwn, mf.L0)
+                    if const_expr(tmf == 1):
+                        rm0 = fx.Int32(0)
+                        rct = rtile
+                    else:
+                        rm0 = (rtile // tnf) * gf.bm
+                        rct = rtile % tnf
+                    if rct < ft["ntr"]:
+                        front_zone(
+                            fenv, rsk, rtile, rm0, rct, rct * rbn, rbn, rwm, rwn, mf.L0
+                        )
                     else:
                         front_zone(
                             fenv,
                             rsk,
                             rtile,
-                            mf.L0 + (rtile - ft["ntr"]) * gf.bn,
+                            rm0,
+                            rct,
+                            mf.L0 + (rct - ft["ntr"]) * gf.bn,
                             gf.bn,
                             gf.wm,
                             gf.wn,
@@ -1304,7 +1337,7 @@ def kda_layer(
                         "lat_out",
                         "topk_ids",
                         "topk_w",
-                        "logits_out",
+                        *(("logits_out",) if write_logits else ()),
                         "sh_out",
                         "sort_buf",
                         "scratch",
@@ -1320,7 +1353,7 @@ def kda_layer(
                         a7.lat_out,
                         a7.topk_ids,
                         a7.topk_w,
-                        a7.logits_out,
+                        a7.logits_out if const_expr(write_logits) else None,
                         a7.sh_out - fx.Int64(m * mf.LAT * 2),
                         a7.sort_buf,
                         lay_s,
@@ -1342,7 +1375,7 @@ def kda_layer(
                         "lat_out",
                         "topk_ids",
                         "topk_w",
-                        "logits_out",
+                        *(("logits_out",) if write_logits else ()),
                         "sh_out",
                         "sort_buf",
                         "cnt",
@@ -1358,7 +1391,7 @@ def kda_layer(
                         a7.lat_out,
                         a7.topk_ids,
                         a7.topk_w,
-                        a7.logits_out,
+                        a7.logits_out if const_expr(write_logits) else None,
                         qout=(
                             a7.sort_buf + fx.Int64(lay_s["offs"]["q"])
                             if sort_q
@@ -1375,7 +1408,13 @@ def kda_layer(
                         slim=topk_slim,
                     )
                 else:
-                    a7 = ka("bias", "lat_out", "topk_ids", "topk_w", "logits_out")
+                    a7 = ka(
+                        "bias",
+                        "lat_out",
+                        "topk_ids",
+                        "topk_w",
+                        *(("logits_out",) if write_logits else ()),
+                    )
                     mf.route_row(
                         cf,
                         row,
@@ -1387,7 +1426,7 @@ def kda_layer(
                         a7.lat_out,
                         a7.topk_ids,
                         a7.topk_w,
-                        a7.logits_out,
+                        a7.logits_out if const_expr(write_logits) else None,
                         slim=topk_slim,
                     )
             if const_expr(sort and not sort_post_situ and not tail_grp):
@@ -1426,13 +1465,13 @@ def kda_layer(
                             sr(a7h, "srtmk"),
                         )
             stamp(timeline, tls, tid, 10)
-            if const_expr(tail_grp and n_g + m > BLOCKS):
+            if const_expr(tail_grp and n_g + n_situ > BLOCKS):
                 if bid >= n_g:
-                    for row in range(bid - n_g, m, BLOCKS - n_g):
+                    for stask in range(bid - n_g, n_situ, BLOCKS - n_g):
                         a8 = ka("scratch")
                         mf.situ_row(
                             cf,
-                            row,
+                            stask * situ_r,
                             m,
                             rbf,
                             tnf,
@@ -1442,13 +1481,16 @@ def kda_layer(
                             sp(a8, "hbuf"),
                             sr(a8, "hmark"),
                             t0=ft["t0"] if router else None,
+                            nrows=situ_r,
                         )
             else:
-                for row in range(first_task(bid, max(BLOCKS - m, 0)), m, BLOCKS):
+                for stask in range(
+                    first_task(bid, max(BLOCKS - n_situ, 0)), n_situ, BLOCKS
+                ):
                     a8 = ka("scratch")
                     mf.situ_row(
                         cf,
-                        row,
+                        stask * situ_r,
                         m,
                         rbf,
                         tnf,
@@ -1458,6 +1500,7 @@ def kda_layer(
                         sp(a8, "hbuf"),
                         sr(a8, "hmark"),
                         t0=ft["t0"] if router else None,
+                        nrows=situ_r,
                     )
             if const_expr(sort_post_situ and not tail_grp):
                 sl = st.srt.peek()

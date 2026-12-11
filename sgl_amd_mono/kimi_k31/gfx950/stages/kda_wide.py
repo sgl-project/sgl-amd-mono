@@ -67,10 +67,15 @@ def _split(kpt):
     return lpr, HD * HD // (THREADS * kpt)
 
 
-def lds_floats(L):
+FB_LDS_FLOATS = 4 * THREADS * 4  # 8192 f32 words (32 KB): per-CTA cached w_fb for one head
+PREFETCH_NEXT_STATE = True  # pipeline round r+1's 64 KB state load ahead of round r's gated RMSNorm
+
+
+def lds_floats(L, cache_fb=False):
     """f32 words of LDS a task uses: fa, q|k, decay, v, o (L x 128 each, q|k 2x), beta,
-    plus the previous ring snapshot (k, decay, v, beta) for overlapped cross-step lazy-fold."""
-    return 9 * L * HD + 32
+    plus the previous ring snapshot (k, decay, v, beta) for overlapped cross-step lazy-fold,
+    and optionally ``FB_LDS_FLOATS`` (32 KB) for caching ``w_fb`` across multi-round tasks."""
+    return 9 * L * HD + 32 + (FB_LDS_FLOATS if cache_fb else 0)
 
 
 HEAD_WORDS = (16, HD * HD // THREADS)  # i32 words of f_b, f32 words of state: ``head_issue``'s vectors
@@ -109,9 +114,46 @@ def head_issue(a, req, h, tid, kpt=KPT):
     )
 
 
+def _issue_state_f32_raw(a, req, h, tid, kpt, ring):
+    """Issue raw vec4 f32 state loads (8 x 16B = 64 KB/CTA) with no ``live0.select``
+    so callers can overlap the HBM loads across branches/barriers without forcing early waitcnt."""
+    lpr, rpt = _split(kpt)
+    nq = kpt // 4
+    grp = tid // lpr
+    lt = tid % lpr
+    if const_expr(ring):
+        acc_idx = uniform(ld_i32(a["num_acc"], req)) - 1
+        slot0 = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + acc_idx))
+        rs_ptr, rs_seq = a["rstate"], a["rs_seq"]
+    else:
+        slot0 = uniform(ld_i32(a["init_slot"], req))
+        rs_ptr, rs_seq = a["rstate0"], a["rs0_seq"]
+    base0 = rsrc(rs_ptr + fx.Int64(fx.max(slot0, 0)) * fx.Int64(rs_seq) * 4)
+    vs = []
+    for k in range_constexpr(8):
+        ri, qi = k // nq, k % nq
+        idx = (h * HD + grp * rpt + ri) * HD + qi * (lpr * 4) + lt * 4
+        vs.append(fx.Vector(bo.buffer_load(base0, idx, vec_width=4, dtype=T.f32)))
+    return tuple(vs)
+
+
 @flyc.jit
-def kda_head(c, req, h, lds, kpt=KPT, pre=None):
-    """One (request, head) task; ``lds`` = ``lds_floats(L)`` f32 words. ``pre``: ``head_issue``'s two
+def kda_head(
+    c,
+    req,
+    h,
+    lds,
+    kpt=KPT,
+    pre=None,
+    *,
+    defer_kdone=False,
+    cache_fb=False,
+    new_h=True,
+    save_fb=False,
+    st_in=None,
+    next_task=None,
+):
+    """One (request, head) task; ``lds`` = ``lds_floats(L, cache_fb)`` f32 words. ``pre``: ``head_issue``'s two
     vectors of this (request, head), issued already."""
     L, tid = c["L"], c["tid"]
     state_bf16 = c["state_bf16"]
@@ -130,6 +172,7 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
     decay_p = lds + 7 * L * HD + 16
     vloc_p = lds + 8 * L * HD + 16
     beta_p = lds + 9 * L * HD + 16
+    fb_lds = lds + 9 * L * HD + 32
     acc_idx = uniform(ld_i32(a["num_acc"], req)) - 1
     st_idx, st_stride = a["st_idx"], a["st_stride"]
     if const_expr(ring):
@@ -159,7 +202,24 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
     fr = h * HD + wave * 16 + lane % 16
     fbw = (fr * HD + (lane // 16) * 32) // 2
     assert pre is None or (ring and not state_bf16)
-    if const_expr(pre is None):
+    if const_expr(cache_fb):
+        assert pre is None
+        fb_r = rsrc(a["w_fb"])
+        zi4 = fx.Vector.filled(4, 0, fx.Int32)
+        fb0 = fb1 = fb2 = fb3 = zi4
+        if new_h:
+            fb0 = fx.Vector(bo.buffer_load(fb_r, fbw + 0, vec_width=4, dtype=T.i32))
+            fb1 = fx.Vector(bo.buffer_load(fb_r, fbw + 4, vec_width=4, dtype=T.i32))
+            fb2 = fx.Vector(bo.buffer_load(fb_r, fbw + 8, vec_width=4, dtype=T.i32))
+            fb3 = fx.Vector(bo.buffer_load(fb_r, fbw + 12, vec_width=4, dtype=T.i32))
+        else:
+            f4t = fx.Vector.make_type(4, fx.Float32)
+            fb0 = fx.Vector(fx.ptr_load(fb_lds + (0 * THREADS + tid) * 4, result_type=f4t)).bitcast(fx.Int32)
+            fb1 = fx.Vector(fx.ptr_load(fb_lds + (1 * THREADS + tid) * 4, result_type=f4t)).bitcast(fx.Int32)
+            fb2 = fx.Vector(fx.ptr_load(fb_lds + (2 * THREADS + tid) * 4, result_type=f4t)).bitcast(fx.Int32)
+            fb3 = fx.Vector(fx.ptr_load(fb_lds + (3 * THREADS + tid) * 4, result_type=f4t)).bitcast(fx.Int32)
+        fb = [fb0, fb1, fb2, fb3]
+    elif const_expr(pre is None):
         fb = [
             fx.Vector(
                 bo.buffer_load(rsrc(a["w_fb"]), fbw + 4 * q, vec_width=4, dtype=T.i32)
@@ -201,22 +261,22 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
                 fx.Float32,
             )
         if const_expr(pre is None):
-            v = fx.Vector(bo.buffer_load(base0, idx, vec_width=4, dtype=T.f32))
-            return live0.select(v, z4)
+            return fx.Vector(bo.buffer_load(base0, idx, vec_width=4, dtype=T.f32))
         w0 = (ri * nq + qi) * 4
-        return live0.select(
-            fx.Vector.from_elements([pst[w0 + e] for e in range(4)], fx.Float32), z4
-        )
+        return fx.Vector.from_elements([pst[w0 + e] for e in range(4)], fx.Float32)
 
     # Hold the 32 state floats as 8 vec4 SSA values (rpt * nq == 8 for all kpt).
-    v0 = _load_st_vec(0 // nq, 0 % nq)
-    v1 = _load_st_vec(1 // nq, 1 % nq)
-    v2 = _load_st_vec(2 // nq, 2 % nq)
-    v3 = _load_st_vec(3 // nq, 3 % nq)
-    v4 = _load_st_vec(4 // nq, 4 % nq)
-    v5 = _load_st_vec(5 // nq, 5 % nq)
-    v6 = _load_st_vec(6 // nq, 6 % nq)
-    v7 = _load_st_vec(7 // nq, 7 % nq)
+    if const_expr(st_in is not None):
+        v0, v1, v2, v3, v4, v5, v6, v7 = st_in
+    else:
+        v0 = _load_st_vec(0 // nq, 0 % nq)
+        v1 = _load_st_vec(1 // nq, 1 % nq)
+        v2 = _load_st_vec(2 // nq, 2 % nq)
+        v3 = _load_st_vec(3 // nq, 3 % nq)
+        v4 = _load_st_vec(4 // nq, 4 % nq)
+        v5 = _load_st_vec(5 // nq, 5 % nq)
+        v6 = _load_st_vec(6 // nq, 6 % nq)
+        v7 = _load_st_vec(7 // nq, 7 % nq)
 
     # Cross-step ReplaySSM lazy-fold (phase 1): while ``v0..v7`` and ``fb`` are in
     # flight from HBM, snapshot previous ring tokens 0 .. p_acc - 1 into the prev-ring
@@ -346,6 +406,12 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
             [fx.ptr_load(fa_l + (t * HD + kb + e)) for e in range(8)], fx.Float32
         ).to(fx.BFloat16)
         gacc = mfma_bf16(fb[q].bitcast(fx.BFloat16), xb, gacc)
+    if const_expr(cache_fb):
+        # fb[0..3] have already arrived for the gate MFMA above; save once per head into LDS
+        # (bank-conflict-free chunk-transposed layout; fb is dead after this).
+        if save_fb:
+            for q in range_constexpr(4):
+                fx.ptr_store(fb[q].bitcast(fx.Float32), fb_lds + (q * THREADS + tid) * 4)
     for i in range_constexpr(4):
         kk = wave * 16 + 4 * (lane // 16) + i
         g = bf16r(gacc[i]) + dtb[i]
@@ -367,6 +433,18 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
             fx.ptr_store(x0 * sc, qkl + (row * HD + lane))
             fx.ptr_store(x1 * sc, qkl + (row * HD + 64 + lane))
     gpu.barrier()
+
+    # Mask padded requests (slot0 < 0) right before first use of v0..v7 so the
+    # raw HBM state loads overlap freely across lazy-fold phase 1, conv, gates, and l2norm.
+    if const_expr(not state_bf16):
+        v0 = live0.select(v0, z4)
+        v1 = live0.select(v1, z4)
+        v2 = live0.select(v2, z4)
+        v3 = live0.select(v3, z4)
+        v4 = live0.select(v4, z4)
+        v5 = live0.select(v5, z4)
+        v6 = live0.select(v6, z4)
+        v7 = live0.select(v7, z4)
 
     # Cross-step ReplaySSM lazy-fold (phase 2): ``v0..v7`` have arrived while
     # conv/gates/l2norm ran and ``fb``/``dtb`` are now dead. Fold 0..p_acc-1 via
@@ -555,6 +633,18 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
                 fx.ptr_store(o, ol + (j * HD + r))
     gpu.barrier()
 
+    # Pipeline round r+1's 64 KB fp32 state load while v0..v7 of round r are dead
+    # and BEFORE gated RMSNorm runs (and before round r+1's conv/gates/l2norm!).
+    st_next = None
+    if const_expr(next_task is not None):
+        has_next, req_n, h_n = next_task
+        nv0 = nv1 = nv2 = nv3 = nv4 = nv5 = nv6 = nv7 = z4
+        if has_next:
+            nv0, nv1, nv2, nv3, nv4, nv5, nv6, nv7 = _issue_state_f32_raw(
+                a, req_n, h_n, tid, kpt, ring
+            )
+        st_next = (nv0, nv1, nv2, nv3, nv4, nv5, nv6, nv7)
+
     # gated RMSNorm: wave j = token j
     for jj in range_constexpr((L + WAVES - 1) // WAVES):
         j = fx.min(wave + WAVES * jj, L - 1)
@@ -579,18 +669,117 @@ def kda_head(c, req, h, lds, kpt=KPT, pre=None):
                     (req * L + j) * PROJ + h * HD + e,
                     cache_modifier=CM_DEV,
                 )
-    if const_expr("kdone" in c):
-        # o_proj in the same launch reads this head's core_out (possibly on another XCD)
-        rocdl.s_waitcnt(vmcnt=0)
+    if const_expr(defer_kdone):
+        # Caller drains once and signals kdone for all its rounds after the loop;
+        # sync LDS only when another round follows so round r+1 cannot clobber ``ol``.
+        if const_expr(next_task is not None):
+            if next_task[0]:
+                gpu.barrier()
+        else:
+            gpu.barrier()
+    else:
+        if const_expr("kdone" in c):
+            # o_proj in the same launch reads this head's core_out (possibly on another XCD)
+            rocdl.s_waitcnt(vmcnt=0)
+            gpu.barrier()
+            if tid == 0:
+                c["put"](c["kdone"], req * NH + h, fx.Int32(1))
         gpu.barrier()
-        if tid == 0:
-            c["put"](c["kdone"], req * NH + h, fx.Int32(1))
-    gpu.barrier()
+    return st_next
 
 
 @flyc.jit
-def kda_heads(c, lds, base=0, kpt=KPT, pre=None):
-    """Every (request, head) task of the launch, task t on CTA (t + base) % BLOCKS. ``pre``: ``kda_head``'s,
-    of the CTA's one task (at most BLOCKS tasks then)."""
-    for task in range(first_task(c["bid"], base), (c["S"] // c["L"]) * NH, BLOCKS):
-        kda_head(c, task // NH, task % NH, lds, kpt, pre)
+def kda_heads(c, lds, base=0, kpt=KPT, pre=None, cache_fb=False):
+    """Every (request, head) task of the launch.
+
+    - Single-round (``R * NH <= BLOCKS``): task ``t`` on CTA ``(t + base) % BLOCKS``,
+      supporting ``pre`` (``OPT_KDA_AHEAD``).
+    - Multi-round (``R * NH > BLOCKS``): contiguous head-major slicing of
+      ``t = h * R + req in [0, R * NH)`` into ``BLOCKS`` balanced intervals of size
+      ``floor(N/BLOCKS)`` or ``ceil(N/BLOCKS)`` so:
+        1. Max rounds is strictly ``ceil(R * NH / BLOCKS)`` (zero extra-round stragglers
+           at e.g. ``R=64`` where ``768 = 3 * 256``),
+        2. >95% of CTAs stay on the exact same head ``h`` across all rounds and reuse
+           ``w_fb`` from LDS (``cache_fb=True``) instead of reloading 32 KB/round from HBM,
+        3. ``kdone`` signaling is deferred to one ``s_waitcnt(vmcnt=0)`` + parallel ``put``
+           after the CTA's rounds, eliminating inter-round store-drain stalls and letting
+           round ``r+1``'s 64 KB state load pipeline ahead of round ``r``'s gated RMSNorm.
+    """
+    n_req = c["S"] // c["L"]
+    n_total = n_req * NH
+    if const_expr(n_total <= BLOCKS):
+        for task in range(first_task(c["bid"], base), n_total, BLOCKS):
+            kda_head(c, task // NH, task % NH, lds, kpt, pre)
+        return
+    assert pre is None, "head_issue prefetch is single-round only"
+    q_per = n_total // BLOCKS
+    rem = n_total % BLOCKS
+    assert q_per + (1 if rem else 0) <= THREADS
+    eff_bid = first_task(c["bid"], base)
+    if const_expr(rem == 0):
+        t_start = eff_bid * fx.Int32(q_per)
+        n_local = fx.Int32(q_per)
+    else:
+        is_extra = eff_bid < fx.Int32(rem)
+        t_start = is_extra.select(
+            eff_bid * fx.Int32(q_per + 1),
+            fx.Int32(rem * (q_per + 1)) + (eff_bid - fx.Int32(rem)) * fx.Int32(q_per),
+        )
+        n_local = is_extra.select(fx.Int32(q_per + 1), fx.Int32(q_per))
+
+    use_prefetch = PREFETCH_NEXT_STATE and not c["state_bf16"]
+    prev_h = fx.Int32(-1)
+    if const_expr(use_prefetch):
+        t0 = t_start
+        v0, v1, v2, v3, v4, v5, v6, v7 = _issue_state_f32_raw(
+            c["args"], t0 % n_req, t0 // n_req, c["tid"], kpt, c["ring"]
+        )
+        for it in range(n_local):
+            t = t_start + it
+            h = t // n_req
+            req = t % n_req
+            has_next = (it + fx.Int32(1)) < n_local
+            tn = has_next.select(t + fx.Int32(1), t)
+            new_h = h != prev_h
+            v0, v1, v2, v3, v4, v5, v6, v7 = kda_head(
+                c,
+                req,
+                h,
+                lds,
+                kpt,
+                None,
+                defer_kdone=True,
+                cache_fb=cache_fb,
+                new_h=new_h,
+                save_fb=new_h & has_next,
+                st_in=(v0, v1, v2, v3, v4, v5, v6, v7),
+                next_task=(has_next, tn % n_req, tn // n_req),
+            )
+            prev_h = h
+    else:
+        for it in range(n_local):
+            t = t_start + it
+            h = t // n_req
+            req = t % n_req
+            has_next = (it + fx.Int32(1)) < n_local
+            new_h = h != prev_h
+            kda_head(
+                c,
+                req,
+                h,
+                lds,
+                kpt,
+                None,
+                defer_kdone=True,
+                cache_fb=cache_fb,
+                new_h=new_h,
+                save_fb=new_h & has_next,
+            )
+            prev_h = h
+    if const_expr("kdone" in c):
+        rocdl.s_waitcnt(vmcnt=0)
+        gpu.barrier()
+        if c["tid"] < n_local:
+            tt = t_start + c["tid"]
+            c["put"](c["kdone"], (tt % n_req) * NH + (tt // n_req), fx.Int32(1))
+        gpu.barrier()
