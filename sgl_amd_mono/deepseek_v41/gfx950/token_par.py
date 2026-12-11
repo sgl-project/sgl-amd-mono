@@ -23,6 +23,8 @@ QX_WORDS = Q_RANK // 4  # the q latent's e4m3 words
 QX_GROUPS = Q_RANK // 32
 KG_WORDS = DATA // 4 + 2  # a window record's data words, then its two scale words
 LINE = 128  # every peer region starts on a cache line
+MAX_ROWS = 48  # a step's rows at most (``layer.MAX_TOKENS``)
+SENT_REGIONS = ("attns", "xgs", "nbgs")
 
 # a row's bytes in each per-row seam argument (``own_view``)
 ROW_BYTES = {
@@ -60,7 +62,25 @@ def peer_layout(s: int, tp: int) -> dict[str, tuple[int, int]]:
     ATTN and FFN hold the sublayers' partials ``[source rank][row][hidden / 2]``; the
     token-parallel gathers follow, ``[row][..]`` each: XG the MoE input rows, QG / QGS
     the q latent's MXFP8 words / codes, KG the window records, NBG and QRG an index
-    source's normed rows and qr, and IWG its index head weights (bf16 pairs)."""
+    source's normed rows and qr, and IWG its index head weights (bf16 pairs). The
+    sentinel regions (``SENT_REGIONS``) follow: ATTNS K2's attention partials
+    (``sync.sent_ix``), XGS and NBGS the gathered MoE input and normed rows [row][hidden / 2]."""
+    out = _tagged_layout(s, tp)
+    # the sentinel regions (a word a bf16 pair: half a tagged pair's bytes over XGMI) at one
+    # place for every width: a word is SENT between a step's push and read, whatever the
+    # width of the steps around it
+    full = _tagged_layout(MAX_ROWS, tp)
+    at = max(o + n for o, n in full.values())
+    rows = MAX_ROWS * HIDDEN // 2 * 4  # a sentinel region of every row's bf16 pairs
+    for name, nbytes in zip(SENT_REGIONS, (tp * rows, rows, rows)):
+        at = -(-at // LINE) * LINE
+        out[name] = (at, nbytes)
+        at += nbytes
+    return out
+
+
+def _tagged_layout(s: int, tp: int) -> dict[str, tuple[int, int]]:
+    """``peer_layout``'s tagged regions at width s."""
     row = s * HIDDEN // 2
     return pair_layout(
         [

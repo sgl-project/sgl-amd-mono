@@ -1,9 +1,10 @@
 """Check K2, the attention back fused into the FFN launch, stage by stage (torchrun, TP2 or TP4).
 
 XO against a torch attention, X8B and the pushed wo_b partial against wo_a / wo_b of K2's own
-XO / X8B, the output bit for bit against the FFN launch fed that partial; the index-source,
-window-only and token-parallel (this rank's rows) K2 bit for bit against the K2 of the same keys;
-then a graph replay."""
+XO / X8B, the output bit for bit against the FFN launch fed that partial (K2's ``tagged_attn``
+build, whose partials stay where they can be read); the served K2 (sentinel pushes), the
+index-source, window-only and token-parallel (this rank's rows) K2 bit for bit against the K2 of
+the same keys; then a graph replay."""
 
 import argparse
 import os
@@ -138,8 +139,8 @@ def attention_xo(q, swa_keys, comp_keys, lists, sink, pos, cos_sin):
 
 
 def pushed_partials(runner, rows, tp):
-    """[tp, rows, 5120] bf16: every rank's wo_b partial as the last K2 pushed it into this
-    rank's ATTN region (bf16 pairs next to their tags, ``seam.attn_region_pair``)."""
+    """[tp, rows, 5120] bf16: every rank's wo_b partial as the last K2 (``tagged_attn``) pushed
+    it into this rank's ATTN region (bf16 pairs next to their tags, ``seam.attn_region_pair``)."""
     from sgl_amd_mono.deepseek_v41.gfx950.layer import (
         peer_half_bytes,
     )
@@ -272,7 +273,7 @@ def main():
         runner.kt[: M * (WINDOW + TOPK)] = kt.reshape(-1)
         runner.klen[: 2 * M] = klen
         out, res_o, post_o, comb_o, pre_o = runner.k2(
-            aw, mw, M, pos, swa_raw, SWA_BLOCK, comp_raw, COMP_BLOCK
+            aw, mw, M, pos, swa_raw, SWA_BLOCK, comp_raw, COMP_BLOCK, tagged_attn=True
         )
         torch.cuda.synchronize()
         if args.timeline:
@@ -293,7 +294,7 @@ def main():
         wa = deq_fp8_block(*woa).reshape(d.groups, O_RANK, -1)
         ya = torch.einsum("tgk,grk->tgr", xo.view(M, d.groups, -1), wa)
         x8b_ref = mxfp8_qdq(ya.bfloat16().float().reshape(M, -1), "vllm")
-        # wo_b: the partial K2 pushed (before the FFN launch below overwrites the region)
+        # wo_b: the partial the tagged K2 pushed (before the FFN launch below overwrites the region)
         pushed = pushed_partials(runner, M, tp)
         own = pushed[rank]
         part_ref = (x8b @ deq_fp8_block(*wob).T).bfloat16()
@@ -325,6 +326,10 @@ def main():
             "ffn stages": same,
         }
         outs = (out, res_o, post_o, comb_o, pre_o)
+        # the served K2: its partials as sentinel words that its own FFN seam consumes
+        served = runner.k2(aw, mw, M, pos, swa_raw, SWA_BLOCK, comp_raw, COMP_BLOCK)
+        torch.cuda.synchronize()
+        checks["sentinel push"] = all(torch.equal(a, b) for a, b in zip(served, outs))
         # an index source's K2 builds the table from K1's slots and top-k: same table and outputs
         slot, keys = source_keys(M, lists, dev)
         runner.kt.fill_(-7)

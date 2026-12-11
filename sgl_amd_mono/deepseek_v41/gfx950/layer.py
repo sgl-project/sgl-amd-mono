@@ -7,8 +7,12 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import Int32, Int64, T
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, gpu
+from flydsl.expr import math as fmath
+from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr.math import fma
+from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.epoch import (
@@ -21,8 +25,19 @@ from sgl_amd_mono.common.epoch import (
 from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_SYS,
+    batched_rounds,
+    bf2_f32,
+    bf16_pair,
+    bf16_round,
+    bf_hi,
+    bf_lo,
     butterfly,
+    first_rounds,
     fp8_pack4,
+    fresh,
+    ld_i32,
+    mfma_bf16,
     peer_bases,
     rsrc,
 )
@@ -35,11 +50,28 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
 )
 from sgl_amd_mono.common.stamps import TL_POINTS, stamp, timeline_row
-from sgl_amd_mono.common.sync import Mailbox, preg, publish, sreg
+from sgl_amd_mono.common.sync import (
+    Mailbox,
+    poll_sent,
+    preg,
+    publish,
+    put_sent,
+    sent_ix,
+    sent_sum,
+    sent_word,
+    sreg,
+)
 
 from .attention import back as mb_back
 from .attention import front as mb_front
 from .attention import index_query
+from .attention.plan import (
+    COPIES,
+    KEYS,
+    Q_RANK,
+    ROWS,
+)
+from .attention.plan import TOPK as KEY_TOPK
 from .attention.plan import (
     WINDOW,
     WQKV_TASKS,
@@ -50,11 +82,12 @@ from .attention.plan import (
 )
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
-from .stages.gemv import plus
+from .stages.gemv import ld_bf, plus, token_tiles
 from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
+from .stages.router import PARTS as ROUTER_PARTS
+from .stages.router import ROWS as ROUTER_ROWS
+from .stages.router import _k0s as router_k0s
 from .token_par import (
-    chunk_pairs,
-    half_pair,
     own_view,
     peer_layout,
     peer_offsets,
@@ -103,6 +136,9 @@ class MonoBuild(msgspec.Struct, frozen=True):
     iq: bool = False
     # wqkv, wq_b and wo_b in SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE's (16, 16) layout; wo_a row-major
     shuffled: bool = False
+    # K2 pushes wo_b's partials to the ATTN region as tagged pairs (the FFN launch's form), where
+    # check_k2 reads them back, not as sentinel words to ATTNS (consumed by K2's own FFN seam)
+    tagged_attn: bool = False
 
 
 ROUTE = ("experts", "topk", "ug_groups", "swa_width")
@@ -166,6 +202,9 @@ def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
     place({n: (o - lo, n_) for n, (o, n_) in mr.items()})
     place({"normed": (0, s * HIDDEN * 2), "xrdy_moe": (s * HIDDEN * 2 + 256, s * 8)})
     place({"krdy": (0, s * 8)})  # an index source's key table, a flag a token
+    place(
+        {"iwp": (0, -(-s // 16) * IWP_PAIRS * 8)}
+    )  # an index source's late head weights
     if timeline:
         place({"timeline": (0, BLOCKS * TL_POINTS * 8)})
     return out
@@ -214,12 +253,553 @@ def store_x8(c, t, col, ys, live):
 
 @flyc.jit
 def publish_x8(c, t):
-    """Token t's two XRDY flags (one a wqkv K half) once its X8 / X8S landed."""
+    """Token t's two XRDY flags (one a wqkv K half), in each of their copies, once
+    its X8 / X8S landed."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] < 2:
-        c["mb"].put(c["xrdy"], 2 * t + c["tid"], fx.Int32(1))
+    if c["tid"] < 2 * COPIES:
+        c["mb"].put(
+            c["xrdy"],
+            (c["tid"] // 2) * c["xrdy_stride"] + 2 * t + c["tid"] % 2,
+            fx.Int32(1),
+        )
     gpu.barrier()
+
+
+# the head weights: a row tile's head tile on one CTA, its splits but the last IW_SPLITS -
+# WAVES a wave each, and the last ones' chains (both head tiles) on a third CTA, which
+# hands its partials over in IWP. A wave issues its chain's weights before the wait on
+# the rows, then all of its row loads: one round trip after the rows land.
+IW_TASKS = 3  # CTAs a row tile
+ROUTER_TOUCH = True
+IW_LATE = index_query.IW_SPLITS - WAVES  # the splits on the third CTA
+IWP_PAIRS = (
+    2 * IW_LATE * 16 * 16
+)  # a row tile's late partials: (head tile, split, head, row)
+
+
+def _iw_chain(c, x, w, t0, n, split, ht, wait):
+    """``index_query._iw_chains`` of one split, bit for bit, with every load issued
+    before its MFMAs (there each MFMA waited on its own loads), the weights before
+    ``wait()`` (the CTA's wait on the rows): the partial, D[row 4 (lane / 16) + q][head
+    lane % 16]."""
+    lane = c["lane"]
+    row = lane % 16
+    k8 = 8 * (lane // 16)
+    live = row < n
+    t = plus(t0, fx.min(row, n - 1))
+    rx, rw = rsrc(x), rsrc(w)
+    ks = [
+        split * index_query.IW_SPLIT + st * 32 + k8
+        for st in range(index_query.IW_STEPS)
+    ]
+    wvs = [
+        fx.Vector(
+            bo.buffer_load(
+                rw, ((16 * ht + row) * HIDDEN + k) // 2, vec_width=4, dtype=T.i32
+            )
+        )
+        for k in ks
+    ]
+    wait()
+    xvs = [
+        fx.Vector(
+            bo.buffer_load(
+                rx,
+                (t * HIDDEN + k) // 2,
+                vec_width=4,
+                dtype=T.i32,
+                cache_modifier=CM_DEV,
+            )
+        )
+        for k in ks
+    ]
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for xv, wv in zip(xvs, wvs):
+        xv = live.select(xv, fx.Vector.filled(4, 0, fx.Int32))
+        acc = mfma_bf16(xv.bitcast(fx.BFloat16), wv.bitcast(fx.BFloat16), acc)
+    return acc
+
+
+@flyc.jit
+def stage_iw_late(c, x, w, t0, n, tile, wait):
+    """The row tile's late splits of both head tiles into IWP, a wave each (the other
+    waves repeat them, so every wave reaches ``wait``'s barrier)."""
+    lane, wave = c["lane"], c["wave"]
+    u = wave % (2 * IW_LATE)
+    ht, j = u // IW_LATE, u % IW_LATE
+    acc = _iw_chain(c, x, w, t0, n, WAVES + j, ht, wait)
+    if wave < 2 * IW_LATE:
+        # pairs (head, row 4 (lane / 16) ..): the lane's 4 in two 16 B stores
+        at = ((tile * 2 + ht) * IW_LATE + j) * 256 + (lane % 16) * 16 + 4 * (lane // 16)
+        for q in range_constexpr(0, 4, 2):
+            words = [acc[q].bitcast(fx.Int32), acc[q + 1].bitcast(fx.Int32)]
+            c["mb"].put_words(c["iwp"], at + q, words)
+
+
+@flyc.jit
+def stage_iw(c, x, w, out, scale, t0, n, ht, tile, lds, wait, push=None):
+    """``index_query.stage_iw``, bit for bit: split ``wave`` here, the late ones from
+    IWP, summed in split order into ``out``."""
+    tid, lane, wave = c["tid"], c["lane"], c["wave"]
+    heads, splits = index_query.HEADS, index_query.IW_SPLITS
+    part = _iw_chain(c, x, w, t0, n, wave, ht, wait)
+    for q in range_constexpr(4):
+        r = 4 * (lane // 16) + q
+        fx.ptr_store(
+            part[q].bitcast(fx.Int32), lds + ((wave * 16 + r) * 16 + lane % 16)
+        )
+    # a thread a late partial: (split, head, row) -> lds [split][row][head]
+    j, h, r = tid // 256, (tid // 16) % 16, tid % 16
+    (v,) = c["mb"].poll([(c["iwp"], ((tile * 2 + ht) * IW_LATE) * 256 + tid, 1)])
+    fx.ptr_store(v[0], lds + (((WAVES + j) * 16 + r) * 16 + h))
+    gpu.barrier()
+    if tid < n * 8:
+        r, h = tid // 8, 2 * (tid % 8)
+        ws = []
+        for d in range_constexpr(2):
+            acc = fx.ptr_load(lds + (r * 16 + h + d)).bitcast(fx.Float32)
+            for sp in range_constexpr(1, splits):
+                at = (sp * 16 + r) * 16 + h + d
+                acc = acc + fx.ptr_load(lds + at).bitcast(fx.Float32)
+            ws.append(bf16_round(bf16_round(acc) * scale))
+        word = (
+            fx.Vector.from_elements(ws, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0]
+        )
+        row = plus(t0, r)
+        bo.buffer_store(word, rsrc(out), (row * heads + 16 * ht + h) // 2)
+        if const_expr(push is not None):
+            push(row, 16 * ht + h, ws[0], ws[1])
+    gpu.barrier()
+
+
+def wqb_touch(c, wqb, tp):
+    """Load this CTA's wq_b weight rows (``front.run_front``'s tasks bid + BLOCKS i, 16 rows
+    of Q_RANK bytes each, in both layouts) so they sit in the caches when its wq_b loads
+    issue, late on a CTA whose head weights ran first; ``wqb_sink`` keeps the loads."""
+    per = Dims(tp).wqb_tasks // BLOCKS
+    task_bytes = ROWS * Q_RANK
+    lines = task_bytes // 16
+    r = rsrc(wqb)
+    out = []
+    for i in range_constexpr(per):
+        base = (c["bid"] + BLOCKS * i) * task_bytes
+        for k in range_constexpr(-(-lines // THREADS)):
+            u = fx.min(c["tid"] + THREADS * k, lines - 1)
+            out.append(
+                fx.Vector(
+                    bo.buffer_load(r, (base + u * 16) // 4, vec_width=4, dtype=T.i32)
+                )
+            )
+    return out
+
+
+def wqb_sink(words):
+    """Fold ``wqb_touch``'s words into one an empty asm statement takes, so the loads stay."""
+    acc = fx.Int32(0)
+    for v in words:
+        for e in range_constexpr(4):
+            acc = acc | v[e]
+    llvm.inline_asm(None, [as_ir_value(acc)], "", "v", has_side_effects=True)
+
+
+@flyc.jit
+def run_iw(c, a, rows, iw0, lds, row0=0, push=None):
+    """``index_query.run_iw``'s head weights on IW_TASKS CTAs a row tile from CTA ``iw0``."""
+    assert IWP_PAIRS == 2 * THREADS
+    tiles = -(-rows // 16)
+    for task in range(first_task(c["bid"], iw0), IW_TASKS * tiles, BLOCKS):
+        tile = task // IW_TASKS
+        role = task % IW_TASKS
+        t0 = tile * 16
+        n = fx.min(fx.Int32(16), rows - t0)
+
+        def wait(t0=t0, n=n):
+            # the rows' norms published them (``xrdy``: two flags a row)
+            if c["tid"] < 2 * n:
+                c["mb"].poll([(c["xrdy"], 2 * t0 + fx.min(c["tid"], 2 * n - 1), 1)])
+            gpu.barrier()
+
+        x, w = a["normed_out"], a["iw_w"]
+        if role == 2:
+            stage_iw_late(c, x, w, plus(row0, t0), n, tile, wait)
+        else:
+            stage_iw(
+                c, x, w, a["iw_out"], a["iw_scale"], plus(row0, t0), n, role, tile,
+                lds, wait, push,
+            )  # fmt: skip
+
+
+# ---------------------------------------------------------------- the seam's slice
+# ``seam.stage_slice``'s outputs, value for value, from fewer and wider memory operations:
+# a thread a (token, column pair), its four streams' rows, comb row, post and pre mixes in
+# one batch of loads, R_new stored as bf16 pairs and the layer input summed in registers
+# (``seam.slice_input`` reread every value from LDS and the pre mix from memory after the
+# barrier); the sums of squares and the mix projection are ``seam.stage_slice``'s.
+SLICE_PAIRS = seam.COLS // 2  # a slice's column pairs a token
+# LDS row strides of a slice's R_new (``rl``) and mix weights (``fl``): two words past KT,
+# so the mix's 16 rows a read fall in 16 banks (KT words apart, they shared one)
+RL_ROW = seam.KT + 2
+
+
+def _i32(addr, i, width=1):
+    """``width`` words at word ``i`` of buffer ``addr`` (one load)."""
+    v = bo.buffer_load(rsrc(addr), i, vec_width=width, dtype=T.i32)
+    return fx.Vector(v) if width > 1 else fx.Int32(v)
+
+
+def slice_item_loads(c, c0, item):
+    """Item ``item`` (token item / 16, column pair item % 16) of a slice at column c0:
+    its loads that wait on nothing (rows, comb, post, pre)."""
+    a = c["args"]
+    t, col = item // SLICE_PAIRS, c0 + 2 * (item % SLICE_PAIRS)
+    rows = [
+        _i32(a["res_in"], ((t * seam.HC + h) * HIDDEN + col) // 2)
+        for h in range(seam.HC)
+    ]
+    pre = _i32(a["pre_in"], t * seam.HC, 4)
+    if const_expr(not c.get("fold", True)):
+        return rows, None, None, None, pre
+    comb = [
+        _i32(a["comb_in"], t * seam.HC * seam.HC + 4 * k, 4) for k in range(seam.HC)
+    ]
+    post = _i32(a["post_in"], t * seam.HC, 4)
+    # the owed sublayer output: K1's from memory, the FFN seam's from LDS (``stage_reduce``)
+    pend = None
+    if const_expr(c.get("pend_lds") is None):
+        pend = _i32(a["pend"], (t * HIDDEN + col) // 2)
+    return rows, comb, post, pend, pre
+
+
+def slice_items_first(c, task):
+    """The first batch of ``slice_items``' loads and the slice's mix weights, issued
+    ahead of a wait they do not depend on (``seam.slice_prefetch``'s place)."""
+    n = c["S"] * SLICE_PAIRS
+    first = first_rounds(
+        c["tid"], n, lambda i: slice_item_loads(c, task * seam.COLS, i)
+    )
+    return first, seam.slice_fn_loads(c, task)
+
+
+@flyc.jit
+def slice_item(c, task, item, got):
+    """R_new of item ``item``'s two columns in its four streams, as ``seam.slice_row``,
+    then its layer input pair as ``seam.slice_input``."""
+    s, a, rl = c["S"], c["args"], c["rl"]
+    c0 = task * seam.COLS
+    t, cc = item // SLICE_PAIRS, 2 * (item % SLICE_PAIRS)
+    col = c0 + cc
+    rows, comb, post, pend_w, pre = got
+    r = [bf2_f32(w) for w in rows]  # r[h][d]
+    vs = []  # vs[o][d]
+    for o in range_constexpr(seam.HC):
+        pair = []
+        for d in range_constexpr(2):
+            if const_expr(not c.get("fold", True)):
+                v = r[o][d]
+            else:
+                cm = [comb[h][o].bitcast(fx.Float32) for h in range(seam.HC)]
+                if const_expr(pend_w is None):
+                    pend = seam.pend_value(c, t, col + d, cc + d)
+                else:
+                    pend = bf2_f32(pend_w)[d]
+                v = post[o].bitcast(fx.Float32) * pend + (r[0][d] * cm[0])
+                for h in range_constexpr(1, seam.HC - 1):
+                    v = v + cm[h] * r[h][d]
+                if const_expr(c.get("sgl", False)):
+                    v = bf16_round(v + cm[seam.HC - 1] * r[seam.HC - 1][d])
+                else:
+                    v = bf16_round(fma(cm[seam.HC - 1], r[seam.HC - 1][d], v))
+            pair.append(v)
+        vs.append(pair)
+        bo.buffer_store(
+            fx.Vector.from_elements(pair, fx.Float32)
+            .to(fx.BFloat16)
+            .bitcast(fx.Int32)[0],
+            rsrc(a["res_out"]),
+            ((t * seam.HC + o) * HIDDEN + col) // 2,
+        )
+        fx.ptr_store(
+            fx.Vector.from_elements(pair, fx.Float32),
+            rl + (t * RL_ROW + o * seam.COLS + cc),
+        )
+    # the layer input: bf16 R_new times pre, summed in stream order (``seam.slice_input``)
+    outs, means = [], []
+    for d in range_constexpr(2):
+        acc = fx.Float32(0.0)
+        total = fx.Float32(0.0)
+        for h in range_constexpr(seam.HC):
+            acc = acc + pre[h].bitcast(fx.Float32) * vs[h][d]
+            total = vs[h][d] if h == 0 else total + vs[h][d]
+        outs.append(acc)
+        means.append(total * fx.Float32(1.0 / seam.HC))
+    c["put_bf"](c["lin"], t * HIDDEN + col, outs)
+    aux_on = c.get("aux_on")
+    if const_expr(aux_on is not None):
+        if aux_on:
+            for k in range_constexpr(2):
+                bo.buffer_store(
+                    means[k].to(fx.BFloat16),
+                    rsrc(a["aux_out"]),
+                    t * a["aux_stride"] + col + k,
+                )
+
+
+def seam_lds(tokens: int, ffn: bool):
+    """``seam.k1_lds`` / ``seam.ffn_lds`` with ``red`` holding every token tile's mix
+    partials at once (``slice_mix``)."""
+    red_words = WAVES * 2 * 64 * 4 * len(token_tiles(tokens))
+
+    if ffn:
+
+        @fx.struct
+        class SeamLds:
+            red: fx.Array[fx.Float32, red_words, 16]
+            rl: fx.Array[fx.Float32, tokens * RL_ROW, 16]
+            fl: fx.Array[fx.Float32, seam.MIX * RL_ROW, 16]
+            pl: fx.Array[fx.Float32, tokens * seam.COLS, 16]
+
+    else:
+
+        @fx.struct
+        class SeamLds:
+            red: fx.Array[fx.Float32, red_words, 16]
+            rl: fx.Array[fx.Float32, tokens * RL_ROW, 16]
+            fl: fx.Array[fx.Float32, seam.MIX * RL_ROW, 16]
+
+    return SeamLds
+
+
+@flyc.jit
+def slice_mix(c, task):
+    """``seam.slice_mix`` of every token tile at once: the tiles' MFMAs, one barrier,
+    then each (token, mix) summed over the waves in wave order."""
+    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    rl, fl, red = c["rl"], c["fl"], c["red"]
+    kw = seam.KT // WAVES
+    tiles = token_tiles(s)
+    tile_words = WAVES * 2 * 64 * 4
+    for ti in range_constexpr(len(tiles)):
+        t0, n = tiles[ti]
+        tok = plus(t0, fx.min(lane % 16, n - 1))
+        cs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
+        for kk in range_constexpr(kw // 4):
+            colk = wave * kw + lane // 16 + 4 * kk
+            b = fx.ptr_load(rl + (tok * RL_ROW + colk))
+            for h in range_constexpr(2):
+                row = h * 16 + lane % 16
+                av = fx.ptr_load(fl + (fx.min(row, seam.MIX - 1) * RL_ROW + colk))
+                av = (row < seam.MIX).select(av, fx.Float32(0.0))
+                ops = rocdl._split_mfma_operands([av, b, cs[h], 0, 0, 0])
+                cs[h] = fx.Vector(
+                    rocdl.mfma_f32_16x16x4f32(T.vec(4, T.f32), *ops).result
+                )
+        for h in range_constexpr(2):
+            fx.ptr_store(
+                cs[h], red + (ti * tile_words + ((wave * 2 + h) * 64 + lane) * 4)
+            )
+    gpu.barrier()
+    for pas in range_constexpr(0, seam.MIX * s, THREADS):
+        idx = plus(pas, tid)
+        if idx < seam.MIX * s:
+            # consecutive threads, consecutive tokens of one mix: their partials 4 words
+            # apart (a token's mixes sat in 4 banks)
+            j = idx // s
+            t = idx % s
+            ti = t // 16
+            tl = t % 16
+            h = j // 16
+            ln = 16 * ((j % 16) // 4) + tl
+            tot = fx.Float32(0.0)
+            for w in range_constexpr(WAVES):
+                at = ti * tile_words + ((w * 2 + h) * 64 + ln) * 4 + j % 4
+                tot = tot + fx.ptr_load(red + at)
+            c["put"](c["pmix"], (task * s + t) * seam.PART + j, tot)
+    gpu.barrier()
+
+
+@flyc.jit
+def stage_slice(c, task, pre=None):
+    """``seam.stage_slice`` on ``slice_item`` (``pre``: ``slice_items_first``)."""
+    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    rl, fl = c["rl"], c["fl"]
+    first, fn = (None, seam.slice_fn_loads(c, task)) if pre is None else pre
+    batched_rounds(
+        tid,
+        s * SLICE_PAIRS,
+        lambda i: slice_item_loads(c, task * seam.COLS, i),
+        lambda i, got: slice_item(c, task, i, got),
+        first=first,
+    )
+    for i in range_constexpr(len(fn)):
+        e = tid + THREADS * i
+        if e < seam.MIX * seam.KT:
+            fx.ptr_store(fn[i], fl + (e // seam.KT * RL_ROW + e % seam.KT))
+    gpu.barrier()
+    # sum of squares: token t on wave t % WAVES, two columns a lane, a wave's tokens
+    # loaded together and reduced side by side
+    rounds = -(-s // WAVES)
+    xs = []
+    for k in range_constexpr(rounds):
+        t = fx.min(wave + WAVES * k, s - 1)
+        pair = fx.ptr_load(
+            rl + (t * RL_ROW + 2 * lane), result_type=fx.Vector.make_type(2, fx.Float32)
+        )
+        xs.append((pair[0], pair[1]))
+    sqs = [butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1)) for x0, x1 in xs]
+    for k in range_constexpr(rounds):
+        t = wave + WAVES * k
+        if (lane == 0) & (t < s):
+            c["put"](c["pmix"], (task * s + t) * seam.PART + seam.MIX, sqs[k])
+    slice_mix(c, task)
+
+
+@flyc.jit
+def norm_rows(c, t):
+    """``seam.stage_norm`` of token t, value for value, returning each chunk's (column,
+    8 values, live) instead of handing them to a store: the caller stores them, publishes,
+    and only then pushes them to the other ranks (a publish waits on every store before)."""
+    tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
+    a = c["args"]
+    tt = fx.min(tid, 255)
+    mine = tid < 256
+    cols = [tt * 8 + 2048 * ch for ch in range(3)]
+    at = [fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
+    wts = [[ld_bf(a["norm_w"], at[ch] + j) for j in range(8)] for ch in range(3)]
+    words = c["poll"](
+        [
+            (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1)
+            for ch in range(3)
+            for k in range(4)
+        ]
+    )
+    xs = []
+    for ch in range_constexpr(3):
+        v = []
+        for k in range_constexpr(4):
+            v += [bf_lo(words[4 * ch + k][0]), bf_hi(words[4 * ch + k][0])]
+        xs.append([(cols[ch] < HIDDEN).select(x, fx.Float32(0.0)) for x in v])
+    assert c.get("sgl", False)
+    # SGLang's rmsnorm_fake_quant_row reduction tree, step for step
+    e = [
+        fma(xs[2][j], xs[2][j], fma(xs[0][j], xs[0][j], xs[1][j] * xs[1][j]))
+        for j in range(8)
+    ]
+    acc = ((e[0] + e[2]) + (e[4] + e[6])) + ((e[1] + e[3]) + (e[5] + e[7]))
+    acc = butterfly(acc, (8, 4, 2, 1, 16, 32))
+    if (lane == 0) & mine:
+        fx.ptr_store(acc, red + wave)
+    gpu.barrier()
+    # rstd = 1 / sqrt_rn(sum / K + eps), IEEE division and sqrt
+    tot = butterfly(fx.ptr_load(red + lane % 4), (2, 1))
+    var = tot / fx.Float32(float(HIDDEN)) + fx.Float32(seam.EPS)
+    r = fx.Float32(1.0) / fmath.sqrt(var)
+    out = []
+    for ch in range_constexpr(3):
+        ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
+        out.append((at[ch], ys, mine & (cols[ch] < HIDDEN)))
+    gpu.barrier()
+    return out
+
+
+@flyc.jit
+def stage_kt(c, t, lds):
+    """``front.stage_kt`` of token t (device scope), value for value, from one round of
+    loads: the window's slots go through ``lds`` (WINDOW words), so no load waits on the
+    lengths (there the window loads' index needed ntopk, a round trip later)."""
+    tid = c["tid"]
+    a = c["args"]
+    sw = WINDOW
+    live = ld_i32(a["slot"], a["slot_words"] * t) >= 0
+    swa_len = ld_i32(a["swa_lens"], t)
+    topk_len = ld_i32(a["topk_lens"], t)
+    if tid < sw:
+        fx.ptr_store(ld_i32(a["swa_idx"], t * sw + tid), lds + tid)
+    rounds = (KEYS + THREADS - 1) // THREADS
+    ks = [fresh(tid) + THREADS * i for i in range(rounds)]
+    locals_ = [ld_i32(a["topk"], t * KEY_TOPK + fx.min(k, KEY_TOPK - 1)) for k in ks]
+    gpu.barrier()
+    nswa = live.select(fx.min(swa_len, fx.Int32(sw)), fx.Int32(0))
+    ntopk = live.select(fx.min(topk_len, fx.Int32(KEY_TOPK)), fx.Int32(0))
+    kv_len = ntopk + nswa
+    for i in range_constexpr(rounds):
+        k = ks[i]
+        sidx = fx.min(fx.max(k - ntopk, 0), sw - 1)
+        s_slot = fx.ptr_load(lds + sidx)
+        val = ((k < kv_len) & (s_slot >= 0)).select(s_slot, fx.Int32(-1))
+        local = locals_[i]
+        c_val = (local >= 0).select(local | fx.Int32(-2147483648), fx.Int32(-1))
+        val = (k < ntopk).select(c_val, val)
+        if k < KEYS:
+            bo.buffer_store(val, rsrc(a["kt"]), t * KEYS + k, cache_modifier=CM_DEV)
+    if tid == 0:
+        bo.buffer_store(kv_len, rsrc(a["klen"]), t, cache_modifier=CM_DEV)
+        bo.buffer_store(ntopk, rsrc(a["klen"]), c["S"] + t, cache_modifier=CM_DEV)
+    gpu.barrier()
+
+
+def k1_plan(key: MonoBuild):
+    """K1's CTAs: this rank's rows and the first task of the norms, the gates, the index
+    head weights and the qkv, and whether the head weights run before the wqkv."""
+    plan = _k1_plan(key, past_wqkv=True)
+    if key.iq and not plan[5]:
+        # no room left for the head weights before the wqkv: the norms after the slices
+        late = _k1_plan(key, past_wqkv=False)
+        plan = late if late[5] else plan
+    return plan
+
+
+# the gates a CTA free of the slices, the wqkv, the norms and the head weights takes early
+# (a token after another, from the norms on): at most this many, so its wq_b weights,
+# issued after them, still land before q
+EARLY_GATES = 3
+
+
+def _k1_plan(key: MonoBuild, past_wqkv: bool):
+    """``k1_plan``: (own_n, NORM0, GATE0, IW0, QKV0, early_iw, GATE_CTAS, early_gates):
+    the gates on GATE_CTAS CTAs from GATE0 (BLOCKS: one a CTA), early (after the norms)
+    or in the wait on q."""
+    s, tp = key.tokens, key.tp
+    # token parallel: the seam, wqkv and qkv on this rank's rows
+    own_n = s // tp if key.tok_par else s
+    split = wqkv_split(s, own_n)
+    # front.run_front's CTAs of a wqkv unit: a split row tile's halves on two CTAs, else a
+    # row tile's token tiles on CTAs task, task + WQKV_TASKS, ..
+    wqkv_ctas = min(
+        2 * WQKV_TASKS if split else WQKV_TASKS * len(token_tiles(own_n)), BLOCKS
+    )
+    iw = IW_TASKS * -(-own_n // 16) if key.iq else 0
+    if (
+        not split
+        and past_wqkv
+        and wqkv_ctas + own_n + iw <= BLOCKS
+        and wqkv_ctas > SLICES
+    ):
+        # past one token tile the wqkv units take more CTAs than the slices: a wqkv CTA
+        # issues its weights before the norm and its wq_b weights before the qkv, whose
+        # waits then return behind them, so the norms and the qkv go past the wqkv's
+        # CTAs, the head weights after them, and the gates on the CTAs left, early, where
+        # there are enough, else past the slices in the wait on q
+        NORM0 = QKV0 = wqkv_ctas
+        IW0 = NORM0 + own_n
+        free = BLOCKS - (IW0 + iw)
+        if free * EARLY_GATES >= own_n:
+            return own_n, NORM0, IW0 + iw, IW0, QKV0, bool(iw), free, True
+        return own_n, NORM0, SLICES, IW0, QKV0, bool(iw), BLOCKS, False
+    # the norms past the slices' CTAs (the wqkv waits on them), and past a split wqkv's
+    NORM0 = 2 * WQKV_TASKS if split else SLICES
+    GATE0 = NORM0 + own_n
+    assert GATE0 + own_n <= BLOCKS
+    # early: on CTAs with no slice, norm, gate or wqkv unit, the head weights wait only on
+    # the norms, before the wqkv
+    first_free = max(SLICES, GATE0 + own_n, wqkv_ctas)
+    early_iw = bool(iw) and first_free + iw <= BLOCKS
+    IW0 = first_free if early_iw else (GATE0 + own_n) % BLOCKS
+    if early_iw:
+        QKV0 = IW0 + iw if IW0 + iw + own_n <= BLOCKS else GATE0 + own_n
+    else:
+        QKV0 = IW0 + iw if GATE0 + 2 * own_n + iw <= BLOCKS else 0
+    return own_n, NORM0, GATE0, IW0, QKV0, early_iw, BLOCKS, False
 
 
 def build_mono_k1(key: MonoBuild):
@@ -228,29 +808,17 @@ def build_mono_k1(key: MonoBuild):
     layout = scratch_layout(s, tp, key.timeline, **route_of(key))
     fkey = _front_key(key)
     FrontLds = mb_front.front_lds(s, Dims(tp))
-    # token parallel: the seam, wqkv and qkv on this rank's rows
-    own_n = s // tp if key.tok_par else s
-    # the norms past the slices' CTAs (the wqkv waits on them), and past a split wqkv's
-    NORM0 = 2 * WQKV_TASKS if wqkv_split(s, own_n) else SLICES
-    GATE0 = NORM0 + own_n
-    assert GATE0 + own_n <= BLOCKS
-
-    @fx.struct
-    class SeamLds:
-        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
-        rl: fx.Array[fx.Float32, s * seam.KT, 16]
-        fl: fx.Array[fx.Float32, seam.MIX * seam.KT, 16]
+    own_n, NORM0, GATE0, IW0, QKV0, early_iw, GATE_CTAS, early_gates = k1_plan(key)
+    iw_ctas = IW_TASKS * -(-own_n // 16)
+    SeamLds = seam_lds(s, False)
 
     @fx.union
     class K1Lds:
-        seam: SeamLds
+        seam: SeamLds  # type: ignore[valid-type]
         front: FrontLds  # type: ignore[valid-type]
 
     # the index query here (``index_query``) only where it is reproduced
     assert not key.iq or (key.index and index_query.fused(s, key.tok_par)), key
-    IW0 = (GATE0 + own_n) % BLOCKS  # the head weights' CTAs, past the gates'
-    iw = 2 * -(-own_n // 16) if key.iq else 0
-    QKV0 = IW0 + iw if GATE0 + 2 * own_n + iw <= BLOCKS else 0
     name = kernel_symbol(
         "dsv41_mono_k1",
         s=s,
@@ -377,6 +945,7 @@ def build_mono_k1(key: MonoBuild):
             c["index"] = key.index
             if const_expr(key.iq):
                 c["iq_chains"] = index_query.iq_chains(s)
+                c["iwp"] = sreg(scratch, layout["iwp"][0], "iwp")
             if const_expr(key.timeline):
                 c["tl"] = timeline_row(scratch, layout["timeline"][0], bid)
             amb = Mailbox(tag)
@@ -432,42 +1001,80 @@ def build_mono_k1(key: MonoBuild):
                 pl = peer_offsets(s, tp)
                 mb_front.token_par_context(c, own_n, t0, rank, bases, sym + par, pl)
 
+            def head_weights():
+                push = None
+                if const_expr(key.tok_par):
+                    cp = {"put_bf": amb.put_bf, "rank": rank, "d": ca["d"]}
+                    push = lambda row, h, w0, w1: push_head_pair(  # noqa: E731
+                        cp, bases, pl["iwg"], row, h, [w0, w1]
+                    )
+                run_iw(c, c["args"], own_n, IW0, c["xl"], t0, push)
+
+            def early_head_weights():
+                if first_task(bid, IW0) < iw_ctas:
+                    touched = wqb_touch(c, wqb, tp)
+                    head_weights()
+                    wqb_sink(touched)
+
             def seam_slice():
                 stamp(c, 32)
                 for task in range(first_task(bid, 0), SLICES, BLOCKS):
-                    seam.stage_slice(ca, task)
+                    stage_slice(ca, task)
                 gpu.barrier()
                 stamp(c, 33)
+                if const_expr(key.iq and early_iw):
+                    # CTAs with no slice, norm or wqkv unit: the head weights wait only on
+                    # the norms, ahead of the wqkv's weights (none here) and wq_b's
+                    early_head_weights()
 
             def store(t, col, ys, live):
                 store_x8(c, t, col, ys, live)
                 if const_expr(key.index):
                     # the normed input, SGLang's compressor and indexer's input
                     store_normed(normed_out, plus(t0, t), col, ys, live)
-                    if const_expr(key.tok_par):
-                        push_bf_row(ca, bases, pl["nbg"], plus(t0, t), col, ys, live)
+
+            def gates():
+                first = first_task(bid, GATE0)
+                if first < GATE_CTAS:
+                    for t in range(first, own_n, GATE_CTAS):
+                        seam.stage_gate(ca, t)
 
             def seam_norm():
+                if const_expr(not key.iq and wqkv_split(s, own_n)):
+                    # a wqkv CTA past the slices waits on x from here: it reads its wq_b
+                    # rows meanwhile, so its wq_b loads (issued after its wqkv) hit its L2
+                    if (bid >= SLICES) & (bid < 2 * WQKV_TASKS):
+                        wqb_sink(wqb_touch(c, wqb, tp))
                 for t in range(first_task(bid, NORM0), own_n, BLOCKS):
-                    seam.stage_norm(ca, t, store)
-                    publish_x8(c, t)
+                    if const_expr(key.index and key.tok_par):
+                        # the pushes to the other ranks after the publish, whose wait on
+                        # this CTA's stores would otherwise wait on the link
+                        rows = norm_rows(ca, t)
+                        for col, ys, live in rows:
+                            store_x8(c, t, col, ys, live)
+                            store_normed(normed_out, plus(t0, t), col, ys, live)
+                        publish_x8(c, t)
+                        for col, ys, live in rows:
+                            push_bf_sent(
+                                ca, bases, pl["nbgs"], plus(t0, t), col, ys, live
+                            )
+                    else:
+                        seam.stage_norm(ca, t, store)
+                        publish_x8(c, t)
                 gpu.barrier()
+                if const_expr(early_gates):
+                    # CTAs with no wqkv unit: their LDS is free until the qkv
+                    gates()
                 stamp(c, 34)
 
             def seam_gate():
                 # only K2 reads the mixes, so they fill q's wait; the gate's LDS aliases the front's
                 gpu.barrier()
-                for t in range(first_task(bid, GATE0), own_n, BLOCKS):
-                    seam.stage_gate(ca, t)
-                if const_expr(key.iq):
+                if const_expr(not early_gates):
+                    gates()
+                if const_expr(key.iq and not early_iw):
                     # the head weights fill the same wait: the wqkv's LDS is free by now
-                    push = None
-                    if const_expr(key.tok_par):
-                        cp = {"put_bf": amb.put_bf, "rank": rank, "d": ca["d"]}
-                        push = lambda row, h, w0, w1: push_head_pair(  # noqa: E731
-                            cp, bases, pl["iwg"], row, h, [w0, w1]
-                        )
-                    index_query.run_iw(c, c["args"], own_n, IW0, c["xl"], t0, push)
+                    head_weights()
 
             mb_front.run_front(
                 c,
@@ -489,7 +1096,9 @@ def build_mono_k1(key: MonoBuild):
                     if t // own_n != rank:
                         mb_front.record_from(c, preg(own, pl["kg"], "kg"), t)
                         if const_expr(key.index):
-                            gather_row(ca, preg(own, pl["nbg"], "nbg"), t, normed_out)
+                            gather_sent(
+                                ca, preg(own, pl["nbgs"], "nbgs"), t, normed_out
+                            )
                             mb_front.qr_from(c, preg(own, pl["qrg"], "qrg"), t)
                         if const_expr(key.iq):
                             index_query.iw_from(c, preg(own, pl["iwg"], "iwg"), t)
@@ -645,6 +1254,41 @@ def push_attn_pair(c, bases, own, s, t, col, vs):
 
 
 @flyc.jit
+def push_attn_sent(c, bases, off, own, s, t, col, vs):
+    """Push this rank's wo_b partial pair of row t at ``col`` into every rank's sentinel
+    ATTNS region at ``off`` (a word a pair: half a tagged pair's bytes over XGMI);
+    token parallel (``own`` rows a rank), only to the row's owner, at its row there."""
+    word = sent_word(bf16_pair(vs[0], vs[1]))
+    for p in range_constexpr(len(bases)):
+        dst = preg(bases[p], off, "attns")
+        if const_expr(own is None):
+            put_sent(dst, sent_ix(c["rank"], col, t, s, HIDDEN), word)
+        else:
+            if t // own == p:
+                put_sent(dst, sent_ix(c["rank"], col, t - p * own, own, HIDDEN), word)
+
+
+@flyc.jit
+def stage_reduce_sent(c, task, own_attns):
+    """``seam.stage_reduce`` from the sentinel ATTNS region: the ranks' words of each
+    (token, column pair) of this slice, summed in rank order into ``pend_lds``."""
+    s, tid = c["S"], c["tid"]
+    c0 = task * seam.COLS
+    n = s * seam.COLS // 2
+    for pas in range_constexpr(0, n, THREADS):
+        idx = plus(pas, tid)
+        if idx < n:
+            # [16-column block][token][8 pairs]: consecutive threads, consecutive words
+            blk, r = idx // (8 * s), idx % (8 * s)
+            t, col = r // 8, c0 + 16 * blk + 2 * (r % 8)
+            acc0, acc1 = sent_sum(own_attns, col, t, s, HIDDEN, c["d"].tp)
+            lds = c["pend_lds"] + (t * seam.COLS + col - c0)
+            fx.ptr_store(bf16_round(acc0), lds)
+            fx.ptr_store(bf16_round(acc1), lds + 1)
+    gpu.barrier()
+
+
+@flyc.jit
 def push_head_pair(c, bases, off, t, h, vs):
     """Row t's index head weights h, h + 1 to every other rank's IWG."""
     for p in range_constexpr(c["d"].tp):
@@ -653,42 +1297,42 @@ def push_head_pair(c, bases, off, t, h, vs):
 
 
 @flyc.jit
-def push_bf_row(c, bases, off, t, col, ys, live):
-    """Row t's 8 bf16 values at ``col`` to every other rank's peer region ``off``."""
+def push_bf_sent(c, bases, off, t, col, ys, live):
+    """Row t's 8 bf16 values at ``col`` to every other rank's sentinel region ``off``
+    [row][hidden / 2]: 4 words in one 16 B store (a tagged pair's half the bytes)."""
     if live:
+        words = [sent_word(bf16_pair(ys[2 * k], ys[2 * k + 1])) for k in range(4)]
         for p in range_constexpr(c["d"].tp):
             if c["rank"] != p:
                 dst = preg(bases[p], off, "gather")
-                for h in range_constexpr(2):
-                    at = t * HIDDEN + 2 * half_pair(HIDDEN // 2, col // 8, h)
-                    c["put_bf"](dst, at, ys[4 * h : 4 * h + 4])
+                bo.buffer_store(
+                    fx.Vector.from_elements(words, fx.Int32),
+                    rsrc(dst.value),
+                    (t * HIDDEN + col) // 2,
+                    cache_modifier=CM_SYS,
+                )
 
 
 @flyc.jit
-def gather_row(c, src, t, dst):
-    """Row t of a bf16 [row][HIDDEN] peer region ``src`` -> ``dst`` (device scope)."""
+def gather_sent(c, src, t, dst):
+    """Row t of a bf16 [row][hidden / 2] sentinel region ``src``, once none of its words
+    is SENT (re-armed), -> ``dst`` (device scope)."""
     tid = c["tid"]
-    for k in range_constexpr(-(-(HIDDEN // 4) // THREADS)):
-        q = tid + THREADS * k
-        if q < HIDDEN // 4:
-            (w,) = c["poll"]([(src, t * (HIDDEN // 2) + 2 * q, 2)])
-            bo.buffer_store(
-                fx.Vector.from_elements([w[0], w[1]], fx.Int32),
-                rsrc(dst),
-                t * (HIDDEN // 2) + chunk_pairs(HIDDEN // 2, q),
-                cache_modifier=CM_DEV,
-            )
+    words = HIDDEN // 2
+    assert words % THREADS == 0
+    idxs = [t * words + tid + THREADS * k for k in range(words // THREADS)]
+    got = poll_sent(src, idxs)
+    for k in range_constexpr(len(idxs)):
+        bo.buffer_store(got[k], rsrc(dst), idxs[k], cache_modifier=CM_DEV)
 
 
-def _seam_lds(s):
-    @fx.struct
-    class SeamLds:
-        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
-        rl: fx.Array[fx.Float32, s * seam.KT, 16]
-        fl: fx.Array[fx.Float32, seam.MIX * seam.KT, 16]
-        pl: fx.Array[fx.Float32, s * seam.COLS, 16]
-
-    return SeamLds
+def ffn_plan(s: int, own_n: int, tok_par: bool):
+    """The FFN seam's CTAs: the first task of the gates, the norms and (token parallel) the gathers."""
+    GATE0 = SLICES
+    NORM0 = SLICES + own_n
+    GATHER0 = NORM0 + own_n  # the other ranks' MoE input rows (token parallel)
+    assert not tok_par or GATHER0 + s <= BLOCKS
+    return GATE0, NORM0, GATHER0
 
 
 @flyc.jit
@@ -700,10 +1344,7 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     rs = route_shape(mkey)
     # token parallel: the seam, norm and gates on this rank's rows
     own_n = s // tp if const_expr(key.tok_par) else s
-    GATE0 = SLICES
-    NORM0 = SLICES + own_n
-    GATHER0 = NORM0 + own_n  # the other ranks' MoE input rows (token parallel)
-    assert not key.tok_par or GATHER0 + s <= BLOCKS
+    GATE0, NORM0, GATHER0 = ffn_plan(s, own_n, key.tok_par)
     bid = fx.block_idx.x
     tid = fx.thread_idx.x
     sl = lds.seam.peek()
@@ -750,7 +1391,8 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     if const_expr(key.tok_par):
         t0 = rank * own_n
         ca = own_view(ca, t0, own_n)
-        xg = peer_offsets(s, tp)["xg"]
+        xg = peer_offsets(s, tp)["xgs"]
+    attns = peer_offsets(s, tp)["attns"]
     normed = scratch + fx.Int64(layout["normed"][0])
     for region in ("lin", "pmix"):
         ca[region] = sreg(scratch, layout[region][0], region)
@@ -785,26 +1427,60 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
         cb["own_view"] = {**cb, "S": own_n, "args": {**margs, "out": out_own}}
     for task in range(first_task(bid, 0), SLICES, BLOCKS):
         # the slice's own loads go out ahead of the wait on the ranks' partials
-        pre = seam.slice_prefetch(ca, task)
+        pre = slice_items_first(ca, task)
         if const_expr(part is not None):
+            # the FFN launch: its partials arrive whole, as tagged pairs
             seam.stage_push(ca, task, part)
-        seam.stage_reduce(ca, task)
-        seam.stage_slice(ca, task, pre)
+            seam.stage_reduce(ca, task)
+        elif const_expr(key.tagged_attn):
+            seam.stage_reduce(ca, task)
+        else:
+            stage_reduce_sent(ca, task, preg(own, attns, "attns"))
+        stage_slice(ca, task, pre)
     stamp(ca, 17)
+    router_touch = None
+    if const_expr(ROUTER_TOUCH and s < moe.ROUTER_EARLY_FROM):
+        # narrow, the router loads its gate rows after the wait on x: a router CTA reads
+        # them once now, so they come from its L2 then (masked off elsewhere: no traffic)
+        per_group = rs.experts // ROUTER_ROWS * ROUTER_PARTS
+        rtask = first_task(bid, rs.router0)
+        live = rtask < rs.router_tasks
+        rt = fx.min(rtask, rs.router_tasks - 1)
+        tile, rpart = rt % per_group // ROUTER_PARTS, rt % ROUTER_PARTS
+        nb = live.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+        row = tile * ROUTER_ROWS + ca["lane"] % 16
+        router_touch = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(a["gate_w"], nb),
+                    (row * HIDDEN + k0) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+            for k0 in router_k0s(rpart, ca["lane"], ca["wave"])
+        ]
 
     def store(t, col, ys, live):
         store_normed(normed, plus(t0, t), col, ys, live)
-        if const_expr(key.tok_par):
-            # the row for every other rank's MoE (``gather_row``)
-            push_bf_row(ca, bases, xg, plus(t0, t), col, ys, live)
 
     for t in range(first_task(bid, NORM0), own_n, BLOCKS):
-        seam.stage_norm(ca, t, store)
-        publish(cb["put"], cb["xrdy"], plus(t0, t), 1, tid == 0)
+        if const_expr(key.tok_par):
+            # the row for every other rank's MoE (``gather_sent``), pushed after the
+            # publish, whose wait on this CTA's stores would otherwise wait on the link
+            rows = norm_rows(ca, t)
+            for col, ys, live in rows:
+                store(t, col, ys, live)
+            publish(cb["put"], cb["xrdy"], plus(t0, t), 1, tid == 0)
+            for col, ys, live in rows:
+                push_bf_sent(ca, bases, xg, plus(t0, t), col, ys, live)
+        else:
+            seam.stage_norm(ca, t, store)
+            publish(cb["put"], cb["xrdy"], plus(t0, t), 1, tid == 0)
     if const_expr(key.tok_par):
         for t in range(first_task(bid, GATHER0), s, BLOCKS):
             if t // own_n != rank:
-                gather_row(ca, preg(own, xg, "xg"), t, normed)
+                gather_sent(ca, preg(own, xg, "xgs"), t, normed)
                 publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
     gpu.barrier()
     stamp(ca, 18)
@@ -816,6 +1492,8 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
             seam.stage_gate(ca, t)
         stamp(ca, 23)
 
+    if const_expr(router_touch is not None):
+        wqb_sink(router_touch)
     moe.run_moe(cb, mkey, bid, before_ug=gates)
     stamp(ca, 27)
 
@@ -838,7 +1516,7 @@ def build_mono_ffn(key: MonoBuild):
     MoeLds = moe.moe_smem(s, rs)
     half = peer_half_bytes(tp)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s)
+    SeamLds = seam_lds(s, True)
 
     @fx.union
     class FfnLds:
@@ -1015,10 +1693,15 @@ def build_mono_k2(key: MonoBuild):
     MoeLds = moe.moe_smem(s, rs)
     half = peer_half_bytes(tp)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s)
+    SeamLds = seam_lds(s, True)
+
+    @fx.struct
+    class KtLds:
+        w: fx.Array[fx.Int32, WINDOW, 16]
 
     @fx.union
     class K2Lds:
+        kt: KtLds
         split: SplitLds  # type: ignore[valid-type]
         gemv: GemvLds  # type: ignore[valid-type]
         seam: SeamLds  # type: ignore[valid-type]
@@ -1133,9 +1816,16 @@ def build_mono_k2(key: MonoBuild):
             amb = Mailbox(tag)
 
             cp = {"put_bf": amb.put_bf, "rank": rank}
-            c["wob_out"] = lambda t, col, v0, v1: push_attn_pair(
-                cp, bases, s // tp if key.tok_par else None, s, t, col, [v0, v1]
-            )
+            own_rows = s // tp if key.tok_par else None
+            if const_expr(key.tagged_attn):
+                c["wob_out"] = lambda t, col, v0, v1: push_attn_pair(
+                    cp, bases, own_rows, s, t, col, [v0, v1]
+                )
+            else:
+                attns = peer_offsets(s, tp)["attns"]
+                c["wob_out"] = lambda t, col, v0, v1: push_attn_sent(
+                    cp, bases, attns, own_rows, s, t, col, [v0, v1]
+                )
             epoch_begin({"bid": bid, "tid": fx.thread_idx.x}, epoch, ep)
             if const_expr(key.index):
                 # the indexer's top-k came after K1; each split task waits on its token's krdy
@@ -1156,7 +1846,7 @@ def build_mono_k2(key: MonoBuild):
                     },
                 }
                 for t in range(first_task(bid, BLOCKS - s), s, BLOCKS):
-                    mb_front.stage_kt(ckt, t)
+                    stage_kt(ckt, t, lds.kt.peek().w.ptr)
                     mb_back.publish(c, c["krdy"], t)
             mb_back.run_back(c, bkey, bid)
             gpu.barrier()

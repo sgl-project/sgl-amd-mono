@@ -13,7 +13,8 @@
 
 Lane (g, l) of tile nt holds key 4 l + nt, so a step's page is one lookup and its four tiles'
 scales one dword. The logits match aiter ``pa_mqa_logits_fp4_rowgroup`` only in its arithmetic
-order: relu as x + |x| against half the weight, the lane's heads in one fma chain, then the
+order: relu as x + |x| against half the weight (here max(x, 0) against the weight, the
+same products), the lane's heads in one fma chain, then the
 permlane swaps that leave lane (g, l) key 4 l + g's logit.
 """
 
@@ -22,9 +23,7 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr
-from flydsl.expr import math as fmath
-from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, T, as_ir_value
 
 from sgl_amd_mono.common.mx import FP4, mfma_scaled
@@ -34,6 +33,7 @@ from sgl_amd_mono.common.ops import (
     ld_i32,
     permlane_swap,
     rsrc,
+    uniform,
 )
 from sgl_amd_mono.common.plan import BLOCKS, WAVES
 
@@ -172,7 +172,7 @@ def _stage_rows(c, lead, span, first_keys=None):
 
 
 def _rows(c, rows):
-    """The piece's first ``rows`` rows from LDS: (bound, query [mi], scale dword, half-weights).
+    """The piece's first ``rows`` rows from LDS: (bound, query [mi], scale dword, weights).
 
     Rows past the span repeat its last with bound 0, so they write nothing."""
     lane, lds = c["lane"], c["rows_lds"]
@@ -181,7 +181,8 @@ def _rows(c, rows):
     out = []
     for r in range_constexpr(rows):
         row = lds + r * ROW_WORDS
-        bound = fx.ptr_load(lds + (BOUNDS_AT + r))
+        # wave-uniform: the stores' buffer descriptors are then scalar (no waterfall loop)
+        bound = uniform(fx.ptr_load(lds + (BOUNDS_AT + r)))
         q = [
             fx.ptr_load(row + ((mi * 16 + l) * 16 + g * 4), result_type=v4)
             for mi in range(M_TILES)
@@ -192,7 +193,7 @@ def _rows(c, rows):
             w4 = fx.ptr_load(
                 row + (Q_WORDS + QS_WORDS + mi * 16 + g * 4), result_type=v4
             ).bitcast(fx.Float32)
-            w.append([w4[e] * fx.Float32(0.5) for e in range(4)])
+            w.append([w4[e] for e in range(4)])
         out.append((bound, q, qs, w))
     return out
 
@@ -280,7 +281,9 @@ def _step(c, rows, outs, kv, kvs, st, after_mfmas):
             for mi in range_constexpr(M_TILES):
                 for e in range_constexpr(4):
                     x = accs[r][mi][e]
-                    t = x + fmath.absf(x)
+                    # relu(x) w in one op a value: (x + |x|) (w / 2) as two, LLVM split the
+                    # add into an and and a packed add
+                    t = fx.max(x, fx.Float32(0.0))
                     total = (
                         _vop("v_mul_f32 $0, $1, $2", t, w[mi][e])
                         if total is None
@@ -364,11 +367,9 @@ def stage_iscore4(c, lead, span, ch0, ch1, rows):
     def step_of(k):
         return s_lo + pair + (first + k) * (WAVES // 2)
 
-    # the table row: a REINDEX token's own, a FULL piece's request's
-    if const_expr(rows > 1):
-        trow = fx.max(ld_i32(c["args"]["ibatch"], lead), 0)
-    else:
-        trow = lead
+    # the table row: a REINDEX token's own; a FULL piece's lead's, a row of its request (whose
+    # rows share one page table), so no load of ``ibatch`` goes first
+    trow = lead
     pages = [_page(c, trow, step_of(fx.Int32(k))) for k in range(2 * DEPTH)]
     if const_expr(rows > 1):
         _stage_rows(c, lead, span)

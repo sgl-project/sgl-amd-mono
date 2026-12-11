@@ -35,7 +35,7 @@ from .layer import (
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS
 from .stages.moe_shape import TOPK as ROUTE_TOPK
-from .token_par import token_par
+from .token_par import SENT_REGIONS, peer_layout, token_par
 
 __all__ = [
     "BLOCKS",
@@ -339,6 +339,12 @@ class DSV41MonoRunner:
         half = peer_half_bytes(tp)
         self.peer = PeerBuffer(2 * half + guard.FLAG_BYTES, group, rank, tp, dev)
         self.peer.bytes.zero_()
+        # the sentinel regions start (and stay, between a push and its read) all SENT
+        lay = peer_layout(MAX_TOKENS, tp)
+        for region in SENT_REGIONS:
+            off, n = lay[region]
+            for par in range(2):
+                self.peer.bytes[par * half + off : par * half + off + n].fill_(255)
         self._kernels: dict = {}
         # the index sources' indexer (``enable_k2i``): the target's runner only
         self.k2i = None
@@ -483,9 +489,14 @@ class DSV41MonoRunner:
         return self._kernels[key]
 
     def k2_kernel(
-        self, tokens: int, compressed: bool = True, index: bool = False, tok_par=False
+        self,
+        tokens: int,
+        compressed: bool = True,
+        index: bool = False,
+        tok_par=False,
+        tagged_attn: bool = False,
     ):
-        key = (tokens, "k2", compressed, index, tok_par)
+        key = (tokens, "k2", compressed, index, tok_par, tagged_attn)
         if key not in self._kernels:
             no_capture(f"K2 width {tokens}")
             self._kernels[key] = build_mono_k2(
@@ -500,6 +511,7 @@ class DSV41MonoRunner:
                     fault_after=self.fault_after,
                     timeline=self.timeline_on,
                     tok_par=tok_par,
+                    tagged_attn=tagged_attn,
                     **self.route_at(tokens),
                 )
             )
@@ -752,11 +764,14 @@ class DSV41MonoRunner:
         keys: tuple | None = None,
         index: bool = False,
         tok_par: bool = False,
+        tagged_attn: bool = False,
     ):
         """Run K2 on K1's outputs: attention back, TP reduce, FFN seam, MoE and all-reduce.
 
         ``comp`` None: a window-only layer. ``index``: an index source; K2 first builds
-        the key table from ``keys``, whose top-k the indexer selected after K1."""
+        the key table from ``keys``, whose top-k the indexer selected after K1.
+        ``tagged_attn``: wo_b's partials stay in the ATTN region for a check to read
+        (``MonoBuild.tagged_attn``)."""
         M = rows
         if not self.supports(M):
             raise RuntimeError(f"DSv4.1 mono decode: {M} rows")
@@ -794,7 +809,7 @@ class DSV41MonoRunner:
             table = (self.klen, self.klen, self.klen, self.no_topk, self.no_topk_lens)
         slot_ptr, *key_ptrs = (t.data_ptr() for t in table)
         _run_compiled(
-            self.k2_kernel(M, compressed, index, tok_par),
+            self.k2_kernel(M, compressed, index, tok_par, tagged_attn),
             self.q.data_ptr(),
             swa.data_ptr(),
             swa.stride(0),

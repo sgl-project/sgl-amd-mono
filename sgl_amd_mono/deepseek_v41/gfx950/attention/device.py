@@ -20,6 +20,7 @@ WAVES = THREADS // 64
 
 # gfx95x cache policy bits: SC0 = 1, SC1 = 16 (device scope), NT = 2 (read once)
 CM_DEV = 16
+CM_SYS = 17  # SC0 | SC1: system scope, a peer rank's memory (see common.ops)
 
 FP8_MAX = 448.0
 FP8, FP4 = 0, 4  # f8f6f4 MFMA operand formats
@@ -105,16 +106,16 @@ class Mailbox:
     def __init__(self, tag):
         self.tag = tag
 
-    def put(self, base, i, v):
+    def put(self, base, i, v, cm=CM_DEV):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
         bo.buffer_store(
             fx.Vector.from_elements([bits, self.tag], fx.Int32),
             rsrc(base),
             i * 2,
-            cache_modifier=CM_DEV,
+            cache_modifier=cm,
         )
 
-    def put_bf(self, base, i, vs):
+    def put_bf(self, base, i, vs, cm=CM_DEV):
         """Elements i .. i + len(vs) (2 or 4, i aligned) as bf16 pairs, one store."""
         words = []
         for j in range_constexpr(len(vs) // 2):
@@ -123,10 +124,10 @@ class Mailbox:
             fx.Vector.from_elements(words, fx.Int32),
             rsrc(base),
             i,
-            cache_modifier=CM_DEV,
+            cache_modifier=cm,
         )
 
-    def put_words(self, base, i, words):
+    def put_words(self, base, i, words, cm=CM_DEV):
         """Raw 32-bit words (1 or 2) at pairs i.. (fp8 words must come this way)."""
         vals = []
         for w in words:
@@ -135,10 +136,10 @@ class Mailbox:
             fx.Vector.from_elements(vals, fx.Int32),
             rsrc(base),
             i * 2,
-            cache_modifier=CM_DEV,
+            cache_modifier=cm,
         )
 
-    def poll(self, specs, batch=POLL_MAX):
+    def poll(self, specs, batch=POLL_MAX, cm=CM_DEV):
         """Poll the pairs in ``specs`` until every tag is current; return the value words."""
         if const_expr(len(specs) == 0):
             return []
@@ -155,7 +156,7 @@ class Mailbox:
                         fx.Int32(i) * 2,
                         vec_width=2 * n,
                         dtype=T.i32,
-                        cache_modifier=CM_DEV,
+                        cache_modifier=cm,
                     )
                 )
                 words += [w[e] for e in range(2 * n)]
