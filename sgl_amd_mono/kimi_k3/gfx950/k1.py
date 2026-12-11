@@ -450,7 +450,7 @@ def _in_proj_operands(attn):
 
 
 def _k1_operands(attn):
-    """``_in_proj_operands`` as K1 reads them: under ``spec.TILED`` a bf16 in_proj
+    """``_in_proj_operands`` as K1 reads them: under ``spec.tiled_enabled()`` a bf16 in_proj
     as a ``wfmt.BF16_TILED`` copy (cached on the module). A copy, and only
     here: SGLang's own GEMMs and kimi_k31's wide path read the row-major
     weight."""
