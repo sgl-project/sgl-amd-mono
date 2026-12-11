@@ -181,6 +181,7 @@ def dsa_post(
     o_fmt=wfmt.BF16,
     opt=0,
     gram_cached=None,
+    pre_ld=H,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
@@ -213,9 +214,11 @@ def dsa_post(
         o_fmt,
         opt,
         gram_cached,
+        pre_ld,
     )
     if key in _BUILDS:
         return _BUILDS[key]
+    assert pre_ld in (H, SL), pre_ld
     assert nf == mf.NF and gf.ks > 1 and gs.ks == 1 and KO % go.ks == 0
     assert go.ks > 0 and go.bm % go.ks == 0 and SL % go.bn == 0, (go,)
     assert (KO // go.ks) % BK == 0
@@ -383,7 +386,7 @@ def dsa_post(
         + (f"_o{o_fmt}" if o_fmt != wfmt.BF16 else "")
         + (f"_opt{opt_tag}" if opt_tag else "")
         + (f"_gc{gram_cached}" if gram_cached is not None else "")
-        + "_pH"
+        + ("_pSL" if pre_ld == SL else "_pH")
     )
 
     def front_zone(env, sk, tile, n0, bn_, wm_, wn_, nlim):
@@ -587,7 +590,7 @@ def dsa_post(
                     False,
                     0,
                     H,
-                    H,
+                    pre_ld,
                     a5.pfx_bytes,
                 )
             stamp(timeline, tls, tid, 2)
