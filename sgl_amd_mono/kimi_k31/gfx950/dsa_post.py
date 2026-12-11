@@ -661,7 +661,17 @@ def dsa_post(
                     n0 = (tile % tnf) * gf.bn
                     a6 = ka("wf", "cnt", "scratch")
                     wpre = w_preload(
-                        tid, a6.wf, H, nf, n0, sk * ktf, ktf, gf.bm, gf.bn, DEPTH, wrow_f
+                        tid,
+                        a6.wf,
+                        H,
+                        nf,
+                        n0,
+                        sk * ktf,
+                        ktf,
+                        gf.bm,
+                        gf.bn,
+                        DEPTH,
+                        wrow_f,
                     )
                     post._front_wait(
                         co, m0, gf.bm, m, (sk * ktf) // SL, nown_f, False, None, False
@@ -929,7 +939,9 @@ def dsa_post(
             if const_expr(timeline):
                 a = ka("scratch", "slot_i")
                 # "slots": a record a launch slot (a live server's step keeps every layer's)
-                tl_b = a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
+                tl_b = (
+                    a.slot_i * BLOCKS + bid if const_expr(timeline == "slots") else bid
+                )
                 stamp_flush(timeline, tls, sp(a, "tl"), tid, tl_b, TL_POINTS)
 
     ka = KernArgs(
