@@ -10,12 +10,16 @@ interface is the one of RFC sgl-project/sglang#43949.
 | --- | --- | --- |
 | model class | `Qwen4ExpForConditionalGeneration` | `Qwen4ExpForCausalLMMTP` |
 | SGLang step | NEXTN `TARGET_VERIFY`: topk 1, 3 draft steps, 4 draft tokens | `DRAFT_EXTEND_V2` and the draft `DECODE` steps |
-| rows | R <= 8 requests x L = 4 tokens (<= 32 rows) | extend: R x 4 rows; decode: R x 1 |
+| rows | R requests x L = 4 tokens | extend: R x 4 rows; decode: R x 1 |
 | launches per step | 13 | 1 |
 | other steps | SGLang's forward | SGLang's forward |
 
-GPU: gfx950 (MI355X), TP 1 only. Weights: the Quark checkpoint `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8`
-(MXFP4 experts, W8A8 FP8 attention / GDN projections, FP8 PLE n-gram table).
+GPU: gfx950 (MI355X), TP 1 only. The stages below describe the Quark checkpoint
+`amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` (up to 8 requests).
+`Qwen/Qwen3.8-Flash-Next-FP8` uses the same schedule at up to 2 requests:
+GDN/QSA linears are BF16 (`stage_in_proj` also computes GDN b/a), and the MoE
+quantizes activations in groups of 128 and sums scaled f32 partials. Both
+formats use BF16 KV, the FP8 PLE table and AITER shared-expert fusion.
 
 | file | contents |
 | --- | --- |
@@ -181,6 +185,8 @@ A wait that never completes, because of a bug or a corrupted input, would hang t
   `e8m0_shuffle`d scales, the intermediate size padded from 640 to 768), with the shared expert fused at index 512.
 - W8A8 FP8 projections that SGLang keeps AITER-shuffled (`in_proj_qkvz`, `out_proj`, `qkv_proj`,
   `indexer.index_qk_proj`, `o_proj`), with f32 per-channel scales.
+- Native FP8 experts: the AITER `(16, 16)` shuffle, no TP1 padding and contiguous f32 blocks
+  (`w13`: `[513, 10, 20]`, `w2`: `[513, 20, 5]`), including the loaded shared expert at slot 512.
 - The token embedding, the FP8 PLE n-gram table and its scale, and the norm weights.
 
 Copied, and logged by SGLang at startup with their sizes: the bf16 tensors the kernel needs in its own MFMA tile
@@ -206,10 +212,12 @@ Extend runs R x 4 rows, each decode step R x 1. Monokernel API 1 routes a draft 
 which the draft never runs, so `draft.py` installs a wrapper in front of the draft model's forward at build. It
 decides by forward mode, batch size, row count and the hidden-state buffer (contiguous bf16 `[rows, 10240]`) only,
 so a captured CUDA graph replays the decision made at capture. It checks the draft's attention backend (`qsa`) once
-per step mode and logs each draft key at its first launch. A draft step of 1-8 requests the launch cannot read
-raises instead of running SGLang's draft forward. `_build` turns SGLang's QSA MTP index sharing off for the draft:
-with it on, SGLang's draft decode reuses the selection SGLang's draft extend stored, which a launched extend never
-writes, so a batch growing past 8 requests would decode on a stale selection.
+per step mode and logs each draft key at its first launch. A draft step at a covered width the launch cannot read
+raises instead of running SGLang's draft forward. With FP8, when SGLang enables QSA MTP index sharing, the draft
+extend writes the last accepted row's compact logical token indices and sequence length to SGLang's shared
+request slots. Draft decode reads that selection, adds the newly drafted positions, and skips index scoring
+and top-k. Both monokernel and SGLang steps use the same slots when a batch crosses the request limit.
+MXFP4 keeps index sharing off.
 
 `DraftRunner` reads the input ids, and hidden states that are not the previous draft step's output, from copies at
 fixed addresses, and writes each step's streams to the one of two buffers its input does not overlap, so the tables
@@ -224,14 +232,14 @@ a warmup builds are the ones its graph capture finds.
   scratch; one global row: positions, KV locations, `seq_lens`, `req_to_token`, RoPE table, mamba slot map, ...),
   cached by the addresses they hold so graph replays reuse them. `VerifyRunner.launch` issues the 13 launches with
   the residual streams (and their sum-of-squares partials) ping-ponging between two buffers, then advances the epoch.
-- **Build keys** (`gfx950/config.MonoBuild`): the cache strides (`req_to_token`, the verify scratch, the MRoPE
+- **Build keys** (`gfx950/config.MonoBuild`): the weight format, cache strides (`req_to_token`, the verify scratch, the MRoPE
   position stride), the mamba slot map's width and the SSM state dtype (f32, or bf16 with
   `SGLANG_MAMBA_SSM_DTYPE=bfloat16`) are compile-time constants. The pools do not exist at build, so each batch
   size's launches compile at its first forward (the decode graph runner's eager warmup), and FlyDSL keeps them in
   its disk cache, so a restart with the same pool layout loads them. Building tables or kernels inside a capture
   raises.
-- **CUDA graphs**: every captured batch size 1-8 runs the launches; larger batches and eager steps the launches do
-  not take run SGLang's forward.
+- **CUDA graphs**: captured batches within the checkpoint's request limit run the launches. The wider graphs
+  and eager steps outside the covered widths run SGLang's forward.
 - **No SGLang changes**: the plugin uses SGLang's monokernel interface and the SGLang names each module declares in
   `SGLANG_READS`; it runs with `--enable-amd-monokernel` (`--monokernel-backend amd` before sgl-project/sglang#45389).
 
@@ -243,34 +251,38 @@ a warmup builds are the ones its graph capture finds.
   shuffles and that the layout constants match SGLang's AITER MoE weight sizes.
 - **Kernel test** (`test/kernels/test_qwen38_flash_next_launches.py`, one gfx950 GPU, no checkpoint: 12 layers and an
   MTP head of random weights in SGLang's post-load layouts): every launch kind (prelude, PLE, middle, final mixer, MTP
-  draft extend and decode) at 1 and 8 requests and 7 padded to 8, verify steps on MRoPE positions. Each step leaves
+  draft extend and decode) at 1–8 requests for MXFP4 (1 and 8 in quick CI) and 1–2 for FP8, with a padded verify
+  case per format and MRoPE verify positions. Each step leaves
   the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
   and a padded one's layer 0-3 states but KV slot 0 (see Limitations); the prelude's n-gram embedding and context are
-  bitwise a torch reference's; every MoE block matches an f32 router and an a16w4 torch MoE.
-  The GDN and QSA layers are covered by check mode.
+  bitwise a torch reference's. Every MoE block is checked against an f32 router and a reference MoE (torch for
+  MXFP4, SGLang's block-FP8 GEMM for FP8). FP8 also checks the BF16 input projections, MoE gate/up activations,
+  and that draft index sharing writes SGLang's logical indices and replays the extend–decode pair.
 - **Check mode** (`SGLANG_AMD_MONO_CHECK=1`): at build, the weights the launches read of layers 0, 1 and 3 (and
-  experts 0, 255, 511 and the shared expert) are compared exactly against the checkpoint's safetensors. Then
+  experts 0, 255, 511 and, for Quark, the shared expert) are compared exactly against the checkpoint's safetensors. Then
   every eager routed verify step first runs SGLang's forward on the same inputs (restoring the committed GDN and PLE
   state it advances), and the launches' logits and hidden states are compared against it on the step's worst row
   (cosine and relative L2, against the `NUMERICS` bounds). A miss is logged as a violation. Check mode does not
   cover the draft.
 - **E2E** (`test/e2e/test_qwen38_flash_next_server.py`): routing of every verify batch size and of the draft steps,
-  GSM8K at 1, 4 and 16 requests and the overall accept length (past the 8-request switch point and back), KL of decode
-  against prefill, a passkey deep in a ~126k-token prompt, check mode, and the guarded-wait fault path.
+  GSM8K within and past the checkpoint's request limit with overall accept length, KL of decode against prefill,
+  a passkey deep in a ~126k-token prompt, check mode, and the guarded-wait fault path.
+  Set `QWEN38_FLASH_NEXT_FP8_MODEL_PATH` to the native FP8 checkpoint to use the AITER block-FP8 recipe.
 
 ## 9. Batch size
 
-The kernel takes at most 8 requests (32 rows, `config.MAX_T`). As the batch grows,
+The kernel builds for at most 8 requests on MXFP4 and 2 on FP8. As the batch grows,
 the union of routed experts covers more of the 512 experts (up to 321 slots at 32 rows), so the MoE weight stream
-of a step grows with it. Batches above 8 requests run SGLang's forward.
+of a step grows with it. Stock is faster above 2 native FP8 requests and keeps its wider graph buckets.
 
 ## 10. Limitations
 
-- Model: Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8
-- conc <= 8
+- monokernel concurrency: up to 8 for MXFP4 and 2 for block FP8
 - NEXTN with topk = 1, 3 draft steps, 4 draft tokens
 - TP = 1
 - bf16 KV cache; `triton` or `aiter` attention backend
+- ReplaySSM disabled and full per-token GDN verify snapshots
+  ([SGLang #54360](https://github.com/sgl-project/sglang/pull/54360))
 - contexts up to 294,848 tokens
 - with SGLang's 4-slot index-key ring, a verify row past the pending group overwrites one of its members, and a
   rejected row's key stays in its slot, so the group can later compress with it, as in SGLang's own verify; the

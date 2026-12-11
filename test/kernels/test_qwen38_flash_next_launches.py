@@ -2,18 +2,19 @@
 """Each Qwen3.8-Flash-Next launch kind on one gfx950 GPU, on random weights in
 SGLang's post-load gfx950 layouts (no checkpoint): 12 layers (launches [0], [1-3]
 with the PLE, [4-7], [8-11] with the final mixer) and the MTP head, on pools of
-SGLang's shapes with random state. Verify steps (prelude, PLE, middle, final-mixer
-launches, MRoPE positions) of 1, 8 and 7 + 1 pad requests, MTP draft extend and
-decode steps of 1 and 8. Every step leaves the error words zero and its outputs
+SGLang's shapes with random state. Verify and both draft modes cover 1–8 MXFP4
+requests (1 and 8 in quick CI) and 1–2 FP8 requests, with padded verify per format.
+Every step leaves the error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's
 ring, its scratch rows), also from a CUDA graph, which replays an unpadded step
 bitwise and a padded one's layers 0-3 states but KV slot 0 (see the README's
 Limitations). The prelude's n-gram embedding and context are bitwise a torch
-reference's. Every MoE block's router logits match an f32 router, its output an
-a16w4 torch MoE on the launch's input and routes. The GDN and QSA layers are checked
-against SGLang's forward by check mode (``test/e2e``)."""
+reference's. Every MoE block's router logits match an f32 router, its output a
+torch (MXFP4) or SGLang block-FP8 reference. FP8 also checks BF16 input
+projections and gate/up activations."""
 
 import contextlib
+import os
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -31,10 +32,12 @@ if (
 from aiter.utility.fp4_utils import mxfp4_to_f32  # noqa: E402
 
 from sgl_amd_mono.common import guard  # noqa: E402
+from sgl_amd_mono.qwen38_flash_next import FP8_MAX_R  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import packing  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import weights as W  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950.config import (  # noqa: E402
+    FP8_BLOCK,
     GDN_CONV_DIM,
     GDN_HV,
     HC_DIM,
@@ -49,12 +52,29 @@ RING = 8  # index-key ring slots a request: two groups, as SGLang's QSA pool kee
 KINDS = ["qsa" if i % 4 == 3 else "gdn" for i in range(12)]
 EOS, VOCAB = 248044, 248320
 L, MAX_R = 4, 8  # verify rows a request (3 draft steps + 1), requests
-REQUESTS = (1, 8)  # 7 + 1 pad builds the launches of 8
 # request r's context: every context % 4, past one 8192-block index segment, and a
 # step crossing the first segment boundary
 CONTEXTS = (60, 1203, 9000, 70001, 32766, 2048, 140003, 60)
 # request r's KV slots start at BASES[r]
 BASES = [64 + sum((c + L + 127) // 64 * 64 for c in CONTEXTS[:r]) for r in range(MAX_R)]
+
+
+def _requests(max_reqs):
+    if os.environ.get("MONO_CI_QUICK_KERNELS"):
+        return (1, max_reqs)
+    return range(1, max_reqs + 1)
+
+
+def _cases(verify):
+    for block_fp8, name, cap in (
+        (False, "mxfp4", MAX_R),
+        (True, "block-fp8", FP8_MAX_R),
+    ):
+        for r in _requests(cap):
+            args = (block_fp8, r, 0) if verify else (block_fp8, r)
+            yield pytest.param(*args, id=f"{name}-R={r}")
+        if verify:
+            yield pytest.param(block_fp8, cap - 1, 1, id=f"{name}-R={cap - 1}+1 pad")
 
 
 def gen(seed: int) -> torch.Generator:
@@ -83,7 +103,7 @@ def _random(shapes: dict, g) -> dict:
     return out
 
 
-def _moe(g) -> dict:
+def _moe(g, block_fp8=False) -> dict:
     """FusedMoE's MXFP4 params as SGLang keeps them on gfx950 (AITER): the routed
     experts and the shared one (index 512), the intermediate dim zero-padded 640 ->
     768, ``shuffle_weight(w, (16, 16))`` and ``e8m0_shuffle``'d scales. Random codes,
@@ -92,6 +112,19 @@ def _moe(g) -> dict:
     from aiter.utility.fp4_utils import e8m0_shuffle
 
     E, I, IP = N_EXPERTS + 1, MOE_INTER, LY.MOE_INTER_PAD
+    if block_fp8:
+
+        def fp8(rows, k):
+            w = torch.randn(E, rows, k, generator=g, device=DEV).to(torch.float8_e4m3fn)
+            scale = torch.rand(
+                E, rows // FP8_BLOCK, k // FP8_BLOCK, generator=g, device=DEV
+            )
+            scale = (0.5 + scale) * k**-0.5
+            return shuffle_weight(w, (16, 16)), scale
+
+        gu, gu_s = fp8(2 * I, HIDDEN)
+        dn, dn_s = fp8(HIDDEN, I)
+        return {"gu": gu, "gu_s": gu_s, "dn": dn, "dn_s": dn_s}
 
     def mxfp4(rows, k):
         u8 = dict(dtype=torch.uint8, generator=g, device=DEV)
@@ -109,7 +142,7 @@ def _moe(g) -> dict:
     return m
 
 
-def _proj(kind: str, g) -> dict:
+def _proj(kind: str, g, block_fp8=False) -> dict:
     """A layer's merged FP8 projections as SGLang keeps them (``weights.GDN_PROJ`` /
     ``QSA_PROJ``): random codes, (16, 16)-shuffled, f32 per-channel scales 1 / sqrt(K);
     in_proj_ba's pad rows zero, scale 1."""
@@ -118,6 +151,10 @@ def _proj(kind: str, g) -> dict:
     out = {}
     for key, (_, rows, k) in (W.GDN_PROJ if kind == "gdn" else W.QSA_PROJ).items():
         real = 2 * GDN_HV if key == "ba" else rows
+        if block_fp8:
+            w = torch.randn(real, k, generator=g, device=DEV)
+            out[key] = ((w * k**-0.5).bfloat16(), None)
+            continue
         w = torch.randn(rows, k, generator=g, device=DEV)
         s = torch.full((rows,), k**-0.5, device=DEV)
         w[real:], s[real:] = 0, 1
@@ -319,14 +356,16 @@ def _router(small: dict, p: str = "") -> torch.Tensor:
 
 
 @pytest.fixture(scope="module")
-def target():
+def target(request):
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import VerifyRunner
 
+    block_fp8 = request.param
+    max_reqs = FP8_MAX_R if block_fp8 else MAX_R
     g, layers, small = gen(0), {}, {}
     for i, kind in enumerate(KINDS):
         lw = small[i] = _small(kind, i == 1, g)
         pack = packing.pack_gdn_layer if kind == "gdn" else packing.pack_qsa_layer
-        layers[i] = pack(lw, moe=_moe(g), proj=_proj(kind, g))
+        layers[i] = pack(lw, moe=_moe(g, block_fp8), proj=_proj(kind, g, block_fp8))
         if i == 1:
             layers[i]["ple"] = packing.pack_ple(lw)
     mix = _mixer("m", g)
@@ -335,36 +374,41 @@ def target():
              "up": packing.pack_bf16(mix["m.input_mix_weight_up.weight"])}  # fmt: skip
     ngram = _ngram(g)
     runner = VerifyRunner(kinds=KINDS, layers=layers, final=final, ngram=ngram,
-                          embed_w=embedding(), cos_sin=cos_sin, ntok=L, max_reqs=MAX_R,
-                          eos_token_id=EOS, device=DEV)  # fmt: skip
+                          embed_w=embedding(), cos_sin=cos_sin, ntok=L, max_reqs=max_reqs,
+                          eos_token_id=EOS, device=DEV, block_fp8=block_fp8)  # fmt: skip
     runner.set_deadline(30.0)
     t = SimpleNamespace(ngram=ngram, runner=runner, pools=Pools(KINDS))
     t.pools.install()
-    steps = [step_batch(R) for R in REQUESTS]
+    steps = [step_batch(R) for R in _requests(max_reqs)]
     precompile(k for b in steps for k in runner.prepare_step(b, b.mrope_positions)[1])
     t.snap = t.pools.snapshot()
-    t.blocks = {i: (_router(small[i]), layers[i]["moe"]) for i in layers}
+    t.blocks = {i: (_router(small[i]), layers[i]) for i in layers}
     return t
 
 
 @pytest.fixture(scope="module")
-def draft():
+def draft(request):
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
 
+    block_fp8 = request.param
+    max_reqs = FP8_MAX_R if block_fp8 else MAX_R
     g = gen(1)
     lw = {f"layers.0.{k}": v for k, v in _small("qsa", False, g).items()}
     lw |= _random(W._MTP_FUSION, g) | _mixer("hyper_connection_mixer", g)
-    views = packing.pack_mtp(lw, moe=_moe(g), proj=_proj("qsa", g))
+    views = packing.pack_mtp(
+        lw, moe=_moe(g, block_fp8), proj=_proj("qsa", g, block_fp8)
+    )
     runner = DraftRunner(views=views, embed_w=embedding(), cos_sin=cos_sin, layer_id=0,
-                         ntok_extend=L, max_reqs=MAX_R, eos_token_id=EOS, device=DEV)  # fmt: skip
+                         ntok_extend=L, max_reqs=max_reqs, eos_token_id=EOS, device=DEV,
+                         block_fp8=block_fp8)  # fmt: skip
     runner.set_deadline(30.0)
     d = SimpleNamespace(runner=runner, pools=Pools(["qsa"]))
     d.pools.install()
-    steps = [step_batch(R, rows) for R in REQUESTS for rows in (L, 1)]
-    hs = torch.zeros(MAX_R * L, HC_DIM, dtype=torch.bfloat16, device=DEV)
+    steps = [step_batch(R, rows) for R in _requests(max_reqs) for rows in (L, 1)]
+    hs = torch.zeros(max_reqs * L, HC_DIM, dtype=torch.bfloat16, device=DEV)
     precompile(runner.prepare_step(b, hs[: b.input_ids.numel()])[1] for b in steps)
     d.snap = d.pools.snapshot()
-    d.blocks = [(_router(lw, "layers.0."), views["layer"]["moe"])]
+    d.blocks = [(_router(lw, "layers.0."), views["layer"])]
     return d
 
 
@@ -492,28 +536,74 @@ def _deq(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     return (v * torch.exp2(s.float() - 127)[..., None]).flatten(-2)
 
 
-def _torch_moe(x: torch.Tensor, moe: dict, logits: torch.Tensor) -> torch.Tensor:
-    """The MXFP4-weight, bf16-activation MoE on the top-10 of softmax(logits)
-    renormalized plus the shared expert (sigmoid gate), f32 [S, HIDDEN]."""
+def _block_fp8_mm(x, w, ws):
+    from sglang.srt.layers.quantization.fp8_utils import w8a8_block_fp8_matmul_triton
+
+    # Native MFMA rounds the dot differently from a dequantized FP32 GEMM.
+    # A small gate/up rounding difference can move a BF16 maximum and thus
+    # change the FP8 codes for the whole group entering the down GEMM.
+    v = x.float().unflatten(-1, (-1, FP8_BLOCK))
+    amax = v.abs().amax(dim=-1, keepdim=True)
+    s = torch.where(amax == 0, 1.0, amax * (1.0 / 448))
+    q = (v * s.reciprocal()).clamp(-448, 448).to(torch.float8_e4m3fn).flatten(-2)
+    return w8a8_block_fp8_matmul_triton(
+        q.contiguous(),
+        w.view(torch.float8_e4m3fn).contiguous(),
+        s.squeeze(-1).contiguous(),
+        ws.contiguous(),
+        [FP8_BLOCK, FP8_BLOCK],
+        torch.float32,
+    )
+
+
+def _reference_moe(x, moe, logits, block_fp8):
+    """Top-10 renormalized routes plus the shared expert's sigmoid gate."""
     p = logits[:, :N_EXPERTS].softmax(-1)
     wts, ids = p.topk(TOPK, -1)
     wts = torch.cat([wts / wts.sum(-1, keepdim=True), logits[:, N_EXPERTS:].sigmoid()], 1)  # fmt: skip
     ids = torch.cat([ids, torch.full_like(ids[:, :1], N_EXPERTS)], 1)
     y = torch.zeros(x.shape[0], HIDDEN, device=x.device)
+    mids = x.new_empty((x.shape[0], TOPK + 1, MOE_INTER)) if block_fp8 else None
     for e in ids.unique().tolist():
-        g, u, d, gs, us, ds = packing.unshuffle_moe_expert(moe, e)
+        g, u, d, gs, us, ds = packing.unshuffle_moe_expert(moe, e, block_fp8=block_fp8)
         rows, k = (ids == e).nonzero(as_tuple=True)
-        xe = x[rows].float()
-        mid = (F.silu(xe @ _deq(g, gs).T) * (xe @ _deq(u, us).T)).bfloat16().float()
-        y.index_add_(0, rows, wts[rows, k, None] * (mid @ _deq(d, ds).T))
-    return y
+        xe = x[rows]
+        if block_fp8:
+            gu = _block_fp8_mm(xe, torch.cat([g, u]), torch.cat([gs, us]))
+            gate, up = gu.chunk(2, dim=-1)
+            mid = (F.silu(gate) * up).bfloat16()
+            mids[rows, k] = mid
+            down = _block_fp8_mm(mid, d, ds)
+        else:
+            xe = xe.float()
+            mid = (F.silu(xe @ _deq(g, gs).T) * (xe @ _deq(u, us).T)).bfloat16()
+            down = mid.float() @ _deq(d, ds).T
+        y.index_add_(0, rows, wts[rows, k, None] * down)
+    return y, mids
+
+
+def _check_bf16_proj(runner, key, tag, li, layer):
+    S = key.nreq * key.ntok
+    x = _mailbox(runner, key, li, "a.mixx", S * HIDDEN // 2, tag)[0]
+    x = x.view(torch.bfloat16).view(S, HIDDEN)
+    if key.layers[li] == "gdn":
+        name, w = "ip", (layer["ip"], layer["ba"])
+    else:
+        name, w = "qp", (layer["qp"], layer["qp2"])
+    want = torch.cat([F.linear(x, t) for t in w], dim=-1).float()
+    out = _mailbox(runner, key, li, name, want.numel() // 2, tag)[0]
+    got = out.view(torch.bfloat16).view_as(want).float()
+    rel = (got - want).norm() / want.norm()
+    assert rel < 0.003, f"launch layer {li}: {name} BF16 relative error {rel}"
 
 
 def _check_moe(runner, key, tag: int, blocks: list) -> None:
-    """The launch's MoE blocks (``blocks``: (router, experts) a layer) from its
+    """The launch's MoE blocks (``blocks``: (router, layer views)) from its
     mailboxes: the input x, the router logits, the down partials of every group."""
     S = key.nreq * key.ntok
-    for li, (router, moe) in enumerate(blocks):
+    for li, (router, layer) in enumerate(blocks):
+        if key.block_fp8:
+            _check_bf16_proj(runner, key, tag, li, layer)
         x = _mailbox(runner, key, li, "m.mixx", S * HIDDEN // 2, tag)[0]
         x = x.view(torch.bfloat16).view(S, -1)
         logits = _mailbox(runner, key, li, "logit", S * LY.ROUTER_ROWS, tag)[0]
@@ -525,12 +615,23 @@ def _check_moe(runner, key, tag: int, blocks: list) -> None:
         words, ok = _mailbox(runner, key, li, "dpart", groups * S * HIDDEN, tag, False)
         live = ok.view(groups, -1).all(1)
         y = words.view(torch.float32).view(groups, S, HIDDEN)[live].sum(0)
-        cos = F.cosine_similarity(y, _torch_moe(x, moe, logits), dim=1)
+        ref, mid_ref = _reference_moe(x, layer["moe"], logits, key.block_fp8)
+        cos = F.cosine_similarity(y, ref, dim=1)
         assert cos.min() > 0.9999, f"launch layer {li}: MoE cosine {cos.min()}"
+        if key.block_fp8:
+            rel = (y - ref).norm() / ref.norm()
+            assert rel < 0.01, f"launch layer {li}: MoE relative error {rel}"
+            mid = _mailbox(runner, key, li, "mid", mid_ref.numel() // 2, tag)[0]
+            mid = mid.view(torch.bfloat16).view_as(mid_ref).float()
+            mid_ref = mid_ref.float()
+            rel = (mid - mid_ref).norm(dim=-1) / mid_ref.norm(dim=-1).clamp_min(1e-30)
+            assert rel.max() < 0.003, (
+                f"launch layer {li}: MoE gate/up relative error {rel.max()}"
+            )
 
 
 @pytest.mark.parametrize(
-    "requests,pads", [(1, 0), (8, 0), (7, 1)], ids=["R=1", "R=8", "R=7+1 pad"]
+    "target,requests,pads", _cases(verify=True), indirect=["target"], scope="module"
 )
 def test_verify_step(target, requests, pads):
     b = step_batch(requests, seed=requests, pads=pads)
@@ -547,7 +648,9 @@ def test_verify_step(target, requests, pads):
 
 
 @pytest.mark.parametrize("rows", [L, 1], ids=["extend", "decode"])
-@pytest.mark.parametrize("requests", REQUESTS, ids=["R=1", "R=8"])
+@pytest.mark.parametrize(
+    "draft,requests", _cases(verify=False), indirect=["draft"], scope="module"
+)
 def test_draft_step(draft, requests, rows):
     b = step_batch(requests, rows, seed=10 + requests)
     hs = torch.randn(requests * rows, HC_DIM, generator=gen(11), device=DEV).bfloat16()
@@ -556,3 +659,68 @@ def test_draft_step(draft, requests, rows):
         _check_moe(draft.runner, key, tag, draft.blocks)
 
     _run_step(draft, b, lambda: draft.runner.launch(b, hs), check)
+
+
+@pytest.mark.parametrize("draft", [True], indirect=True, ids=["block-fp8"])
+@pytest.mark.parametrize("requests", [1, FP8_MAX_R])
+def test_draft_index_share(draft, requests):
+    from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QSAMTPSharedSparseIndices,
+    )
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    pools, runner = draft.pools, draft.runner
+    pools.install()
+    pools.restore(draft.snap)
+    shared = QSAMTPSharedSparseIndices(
+        layer_ids=[0],
+        num_requests=pools.req_to_token.shape[0],
+        token_topk=LY.MTP_INDEX_WIDTH,
+        tail_width=L,
+        device=DEV,
+    )
+    buffers = (shared.indices, shared.captured_len)
+    extend, decode = step_batch(requests, L), step_batch(requests, 1)
+    extend.forward_mode, decode.forward_mode = (
+        ForwardMode.DRAFT_EXTEND_V2,
+        ForwardMode.DECODE,
+    )
+    accept = torch.arange(1, requests + 1, dtype=torch.int32, device=DEV)
+    extend.spec_info = SimpleNamespace(num_front_tokens=0, num_accept_tokens=accept)
+    decode.positions.add_(accept)
+    decode.out_cache_loc.add_(accept)
+    hs = torch.randn(requests * L, HC_DIM, generator=gen(11), device=DEV).bfloat16()
+
+    def check(key, tag):
+        counts = _mailbox(
+            runner, key, 0, "sel", requests * L * LY.SEL_STRIDE, tag, False
+        )
+        sel = counts[0].view(-1, LY.SEL_STRIDE)
+        rows = torch.arange(requests, device=DEV) * L + accept - 1
+        blocks = sel[rows, :1024:2]
+        blocks = torch.where(
+            torch.arange(512, device=DEV) < sel[rows, 1024, None], blocks, -1
+        )
+        seq = extend.positions[rows] + 1
+        expected = torch_expand_qsa_block_indices(blocks, seq - 1, seq, 4, 2048)
+        assert torch.equal(
+            shared.indices[0, extend.req_pool_indices, : LY.MTP_INDEX_WIDTH], expected
+        )
+        assert torch.equal(shared.captured_len[0, extend.req_pool_indices], seq)
+
+    with _after_each_launch(runner, check):
+        runner.launch(extend, hs, buffers)
+    eager = [x.clone() for x in runner.launch(decode, hs[:requests], buffers)]
+    pools.restore(draft.snap)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.launch(extend, hs, buffers)
+        replay = runner.launch(decode, hs[:requests], buffers)
+    shared.indices.fill_(-1)
+    shared.captured_len.zero_()
+    graph.replay()
+    assert not any(err := _error_words(runner)), err
+    assert all(x.isfinite().all() for x in eager)
+    assert all(_same(x, y) for x, y in zip(eager, replay))
+    pools.restore(draft.snap)

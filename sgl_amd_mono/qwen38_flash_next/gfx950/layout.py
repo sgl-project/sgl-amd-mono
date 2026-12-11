@@ -8,6 +8,7 @@ mailbox is row-major [S][n], row t = request t // L, draft step t % L."""
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, padded
 
 from .config import (
+    FP8_BLOCK,
     GDN_HV,
     GDN_QKVZ,
     HC_DIM,
@@ -32,7 +33,7 @@ NPART = HIDDEN // 16
 
 # GDN
 IP_ROWS = GDN_QKVZ + 2 * GDN_HV  # 16480: [q k v | z | b | a]
-IP_RG_MAIN = GDN_QKVZ // 16  # 1024 = 4 per CTA; the core tasks compute the b/a rows
+IP_RG_MAIN = GDN_QKVZ // 16  # 1024 = 4 per CTA; b/a use separate weights
 MAX_CORE_SPLIT = 8  # the scratch's bound on core_split
 
 
@@ -76,6 +77,13 @@ GU_SBYTES = 2 * MOE_INTER_PAD * GU_SGROUPS
 DN_BYTES = HIDDEN * MOE_INTER_PAD // 2  # w2: 384-byte rows
 DN_SGROUPS = (MOE_INTER_PAD // 32 + 7) // 8 * 8  # 24
 DN_SBYTES = HIDDEN * DN_SGROUPS
+
+# Native block-FP8 weights use the same (16, 16) shuffle but have no padding at
+# TP1. Scales are contiguous fp32 [expert, N/128, K/128], with gate then up.
+FP8_GU_BYTES = 2 * MOE_INTER * HIDDEN
+FP8_DN_BYTES = HIDDEN * MOE_INTER
+FP8_GU_SCALE = (2 * MOE_INTER // FP8_BLOCK, HIDDEN // FP8_BLOCK)
+FP8_DN_SCALE = (HIDDEN // FP8_BLOCK, MOE_INTER // FP8_BLOCK)
 
 
 def max_slots(T):
@@ -170,7 +178,7 @@ PLE_PARTS = HIDDEN // PLE_CH_PER_CTA  # 64 ple_h producers per branch
 N_PTR = 40
 # FP8 projections: F32 per-output-channel weight scales
 P_IP_S, P_OUT_S, P_BA_S = 32, 33, 34
-# QSA: SGLang keeps qkv_proj and indexer.index_qk_proj as separate FP8 params (rows
+# QSA: SGLang keeps qkv_proj and indexer.index_qk_proj as separate params (rows
 # [0, 832 * 16) / the rest of QP)
 P_IP2, P_IP2_S = 35, 36
 QP_RG_QKV = (24 * 512 + 512 + 512) // 16  # 832
@@ -191,6 +199,12 @@ G_MTP_HIN = 20
 # pre_fc_norm_embedding [HIDDEN], pre_fc_norm_hidden [HC_DIM] (bf16)
 G_MTP_PE, G_MTP_PH = 21, 22
 G_MTP_FCE, G_MTP_FCH = 23, 24  # packed bf16 fc_embedding / fc_hidden [HIDDEN, HIDDEN]
+# SGLang's shared draft selection: logical token indices and captured sequence
+# length, indexed by request pool slot, plus the per-request bonus-inclusive accept count.
+G_MTP_INDICES, G_MTP_CAPTURED_LEN, G_MTP_ACCEPT = 25, 26, 27
+MTP_INDEX_WIDTH = (
+    ATT_CHUNKS - 1
+) * ATT_CHUNK + 3  # selected blocks and uncompressed tail
 NGRAM_HEADS, NGRAM_DIM, HEADS_PER_NGRAM = 16, 160, 8
 PRELUDE_CTA0 = 224  # CTAs [224, 224 + T): PLE n-gram rows of verify row t
 CONV_SLOT_BYTES = 10240 * 3 * 2  # bf16 [10240, 3] per mamba slot
