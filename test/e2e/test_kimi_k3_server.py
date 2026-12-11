@@ -16,7 +16,6 @@ this file covers what only a server shows: that the routing is live, that the
 tokens are right, and that a failed wait is fail-stop.
 """
 
-import os
 import re
 import tempfile
 import time
@@ -27,6 +26,7 @@ import pytest
 import requests
 import torch
 from kimi_k3_server import ARGS, ENV, MODEL
+from monokernel_launch import launch
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
@@ -34,11 +34,9 @@ from sglang.test.kl_test_utils import (
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
-LAUNCH_TIMEOUT = 3600
 # Both paths score 0.975 to 0.990 on this recipe, over three samples each, so
 # the bound is for gross failures and not for a regression of a question or
 # two. It does bite: a conv hand-off that was wrong for every covered layer
@@ -64,14 +62,8 @@ def _gfx950_gpus() -> int:
 
 def _launch(recipe=RECIPE, extra_env=None, extra_args=(), log=None):
     model, recipe_env, args = recipe
-    env = {**os.environ, **recipe_env, **(extra_env or {})}
-    return popen_launch_server(
-        model,
-        DEFAULT_URL_FOR_TEST,
-        timeout=LAUNCH_TIMEOUT,
-        other_args=args + ["--enable-amd-monokernel", *extra_args],
-        env=env,
-        return_stdout_stderr=log,
+    return launch(
+        model, args, recipe_env, extra_env=extra_env, extra_args=extra_args, log=log
     )
 
 

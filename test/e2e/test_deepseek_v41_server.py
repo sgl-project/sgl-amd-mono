@@ -6,7 +6,6 @@ back, covered steps match the prefill path in KL, DSpark prompts past the candid
 (two-level steps) find a passkey, and a fault on one rank stops the server before any token of
 the failed step is sent."""
 
-import os
 import re
 import tempfile
 import time
@@ -21,6 +20,7 @@ from deepseek_v41_server import (
     ENV,
     MODEL,
 )
+from monokernel_launch import launch
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import (
     compare_kl_divergence,
@@ -32,11 +32,9 @@ from sglang.test.kl_test_utils import (
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
-LAUNCH_TIMEOUT = 3600
 # the normal path scores 0.88 to 0.91 on this recipe: the bound is for gross failures
 GSM8K_BOUND = 0.85
 # decode vs prefill mean KL on 8 LongBench-v2 prompts: ~0.007 normal, 0.011 mono (one prompt 0.022)
@@ -88,15 +86,7 @@ def _long_prompts():
 
 
 def _launch(args=ARGS, extra_env=None, extra_args=(), log=None):
-    env = {**os.environ, **ENV, **(extra_env or {})}
-    return popen_launch_server(
-        MODEL,
-        DEFAULT_URL_FOR_TEST,
-        timeout=LAUNCH_TIMEOUT,
-        other_args=args + ["--enable-amd-monokernel", *extra_args],
-        env=env,
-        return_stdout_stderr=log,
-    )
+    return launch(MODEL, args, ENV, extra_env=extra_env, extra_args=extra_args, log=log)
 
 
 class _Serving:

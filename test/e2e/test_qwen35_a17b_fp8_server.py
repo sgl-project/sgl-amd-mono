@@ -14,6 +14,7 @@ import unittest
 from types import SimpleNamespace
 
 import requests
+from monokernel_launch import launch
 from qwen35_a17b_fp8_server import ARGS, ENV, MODEL
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
@@ -22,11 +23,9 @@ from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
-LAUNCH_TIMEOUT = 3600
 GSM8K_BOUND = 0.90
 KL_BOUND = 0.06
 
@@ -67,14 +66,7 @@ def _launch(extra_env=None, extra_args=(), log=None):
     env = {**os.environ, **ENV, **(extra_env or {})}
     env.setdefault("CUDA_VISIBLE_DEVICES", "4,5,6,7")
     _refuse_if_devices_are_busy(_visible_devices(env))
-    return popen_launch_server(
-        MODEL,
-        DEFAULT_URL_FOR_TEST,
-        timeout=LAUNCH_TIMEOUT,
-        other_args=ARGS + ["--enable-amd-monokernel", *extra_args],
-        env=env,
-        return_stdout_stderr=log,
-    )
+    return launch(MODEL, ARGS, env, extra_args=extra_args, log=log)
 
 
 class TestMonokernelDecode(CustomTestCase):
