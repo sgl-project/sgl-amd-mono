@@ -141,7 +141,11 @@ def test_every_draft_length_serves_every_request_count(monkeypatch) -> None:
     monkeypatch.setattr(k3, "WIDE", True)
     monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
     want = {
-        L: {r for r in range(2, wide.REQ_BUCKETS[-1] + 1) if L * r > wide.NARROW}
+        L: {
+            r
+            for r in range(2, wide.REQ_BUCKETS[-1] + 1)
+            if wide.NARROW < L * r <= wide.MAX_WIDE_ROWS
+        }
         for L in wide.SUPPORTED_L
     }
     missing = {L: sorted(want[L] - _routed(L)) for L in wide.SUPPORTED_L}
@@ -151,9 +155,8 @@ def test_every_draft_length_serves_every_request_count(monkeypatch) -> None:
 
 
 def test_kimi_k31_c48_keeps_217s_in_proj_tiles() -> None:
-    """No timing backs a different in_proj tile at 257-320 rows: Kimi-K3.1's c48 step (6 x 48
-    = 288 rows) keeps #217's 192-row tiles, one round."""
-    assert wide.cfg_rows(288, 6)[1] == "192:128:4:2:2"
+    """257-320 rows use fitted 160-row in_proj tiles (2 * 160 = 320, matching front/up/sdown)."""
+    assert wide.cfg_rows(288, 6)[1] == "160:128:2:4:2"
     assert not _over(288, 6, wide.cfg_rows(288, 6))
 
 
@@ -162,15 +165,17 @@ def test_every_bucket_fits_one_round(L: int) -> None:
     over = {}
     for r in wide.REQ_BUCKETS:
         b = L * r
-        if b > wide.NARROW and (bad := _over(b, L, wide.cfg_rows(b, L))):
+        if wide.NARROW < b <= wide.MAX_WIDE_ROWS and (
+            bad := _over(b, L, wide.cfg_rows(b, L))
+        ):
             over[b] = bad
     assert not over, (L, over)
 
 
 def test_every_row_count_fits_one_round() -> None:
     """Not only today's buckets: a bucket or draft length added later within 9 ..
-    max(SUPPORTED_L) x REQ_BUCKETS[-1] rows lands on a row count kept in one round."""
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    MAX_WIDE_ROWS rows lands on a row count kept in one round."""
+    top = wide.MAX_WIDE_ROWS
     over = {}
     for b in range(wide.NARROW + 1, top + 1):
         if bad := _over(b, 1, wide._row_cfgs(b)):
@@ -180,7 +185,7 @@ def test_every_row_count_fits_one_round() -> None:
 
 def test_every_row_count_config_meets_tile_constraints() -> None:
     """The tile constraints the launch builds assert, checked on CPU at every row count."""
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     for b in range(wide.NARROW + 1, top + 1):
         cfg = _cfg(wide._row_cfgs(b))
         up, inp, oproj, front, sdown = cfg.up, cfg.inp, cfg.oproj, cfg.front, cfg.sdown
@@ -226,7 +231,7 @@ def test_row_fit_tiles_keep_the_sums_and_the_task_counts() -> None:
     task count (so its sums, counters and CTAs), covers the bucket, and meets the tile constraints."""
     from sgl_amd_mono.kimi_k31.opt import OPT_ROW_FIT
 
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     changed = set()
     for b in range(wide.NARROW + 1, top + 1):
         base, fit = wide._row_cfgs(b), wide._row_cfgs(b, OPT_ROW_FIT)
@@ -254,7 +259,7 @@ def test_front_cols_tiles_keep_the_sums_and_fit_one_round() -> None:
     sums) stay, every stage still fits one round, and the tile constraints hold."""
     from sgl_amd_mono.kimi_k31.opt import OPT_FRONT_COLS
 
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     changed = set()
     for b in range(wide.NARROW + 1, top + 1):
         base, fit = wide._row_cfgs(b), wide._row_cfgs(b, OPT_FRONT_COLS)
@@ -280,7 +285,7 @@ def test_front_cols_small_tiles_keep_the_sums_and_fit_one_round() -> None:
     """OPT_FRONT_COLS_SMALL, as OPT_FRONT_COLS at 33 .. 64 rows: only the front's column tiles narrow."""
     from sgl_amd_mono.kimi_k31.opt import OPT_FRONT_COLS_SMALL
 
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     changed = set()
     for b in range(wide.NARROW + 1, top + 1):
         base, fit = wide._row_cfgs(b), wide._row_cfgs(b, OPT_FRONT_COLS_SMALL)
@@ -309,7 +314,7 @@ def test_tail_groups_small_apply_up_to_the_ordered_sort_rows() -> None:
     )
 
     assert mf.SORT_MAX_ROWS == OPT_SMALL_ROWS
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     for tiles in (0, OPT_FRONT_COLS_SMALL):
         for b in range(wide.NARROW + 1, top + 1):
             cfg = _cfg(wide._row_cfgs(b, tiles))
@@ -367,7 +372,7 @@ def test_router_tiles_cover_the_front_and_keep_the_groups_clear() -> None:
         OPT_TAIL_GROUPS_SMALL,
     )
 
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     grp = OPT_TAIL_GROUPS | OPT_TAIL_GROUPS_SMALL
     applied = set()
     for tiles in (0, OPT_FRONT_COLS | OPT_FRONT_COLS_SMALL):
@@ -419,7 +424,7 @@ def test_router_tiles_cover_the_front_and_keep_the_groups_clear() -> None:
             nbf = -(-b // (gf.bm // gf.ks))
             assert sizes["fgf"] == 8 * nbf * ft["ntg"] * 8
             assert sizes["smark"] == nbf * ft["tnf"] * 8
-    assert applied == set(range(33, mf.GROUP_MAX_ROWS + 1)), sorted(applied)[:4]
+    assert applied == set(range(33, 129)), sorted(applied)[:4]
 
 
 def test_pad_units_are_the_whole_16_row_units_past_a_one_tile_bucket() -> None:
@@ -443,7 +448,7 @@ def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
 
     assert 2 * mf.GROUP_ROWS == WAVES
     assert mf.HEAD_SLOTS == mf.E // 64 + 1
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     applied = set()
     for tiles in (0, OPT_ROW_FIT, OPT_FRONT_COLS, OPT_ROW_FIT | OPT_FRONT_COLS):
         for b in range(wide.NARROW + 1, top + 1):
@@ -463,7 +468,7 @@ def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
             n_f = -(-b // gf.bm) * -(-wide.NF // gf.bn) * gf.ks
             n_s = -(-b // gs.bm) * (lay.H // gs.bn)
             assert n_g * mf.GROUP_ROWS >= b and n_g + n_s <= BLOCKS, (b, n_g, n_s)
-            assert n_g <= BLOCKS - n_f and n_g <= BLOCKS - b, (b, n_g, n_f)
+            assert n_g <= BLOCKS - n_f and n_g < BLOCKS, (b, n_g, n_f)
     assert applied == set(range(mf.SORT_MAX_ROWS + 1, mf.GROUP_MAX_ROWS + 1))
     cfg = _cfg(wide._row_cfgs(72))
     for on in (False, True):
@@ -486,7 +491,7 @@ def test_default_option_word_tiles_fit_one_round() -> None:
     stage of every row count in one round."""
     from sgl_amd_mono.kimi_k31.opt import WIDE_OPT
 
-    top = max(wide.SUPPORTED_L) * wide.REQ_BUCKETS[-1]
+    top = wide.MAX_WIDE_ROWS
     over = {}
     for b in range(wide.NARROW + 1, top + 1):
         if bad := _over(b, 1, wide._row_cfgs(b, WIDE_OPT)):

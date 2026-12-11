@@ -733,13 +733,13 @@ def test_wide_config_falls_back_to_narrow_on_unsupported_draft_length(monkeypatc
     assert wide.widths_at(1) == ()
     assert k3._wide_build_rows((1, 8, 12, 16), 1) == []
 
-    # Unsupported L <= MAX_ROWS (e.g. L=4) falls back cleanly to narrow widths.
-    four = _plain_decode_cfg(
-        speculative_algorithm="DSPARK", speculative_num_draft_tokens=4
+    # Unsupported L <= MAX_ROWS (e.g. L=3) falls back cleanly to narrow widths.
+    three = _plain_decode_cfg(
+        speculative_algorithm="DSPARK", speculative_num_draft_tokens=3
     )
-    assert k3.SPEC.config_disable_reasons(four, K3) == []
-    assert k3._wide_step_shape("DSPARK", 4, 16, 16) == (4, False)
-    token = sgl_amd_mono._RESOLVING_CFG.set(four)
+    assert k3.SPEC.config_disable_reasons(three, K3) == []
+    assert k3._wide_step_shape("DSPARK", 3, 16, 16) == (3, False)
+    token = sgl_amd_mono._RESOLVING_CFG.set(three)
     try:
         assert k3.SPEC.widths("gfx950") == tuple(range(1, k3.MAX_ROWS + 1))
     finally:
@@ -775,21 +775,21 @@ def test_locked_decode_capture_sizes_and_attn_tp_gather_refusals(monkeypatch):
     monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
     monkeypatch.delenv("SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT", raising=False)
 
-    # Locked [4, 8] at L=4 has no narrow width; unlocked [4, 8] lets SGLang add 1, 2.
+    # Locked [4, 8] at L=3 has no narrow width; unlocked [4, 8] lets SGLang add 1, 2.
     bs_48 = SimpleNamespace(decode=SimpleNamespace(bs=[4, 8], backend="full"))
-    unlocked_four = _plain_decode_cfg(
+    unlocked_three = _plain_decode_cfg(
         speculative_algorithm="DSPARK",
-        speculative_num_draft_tokens=4,
+        speculative_num_draft_tokens=3,
         cuda_graph_config=bs_48,
     )
-    assert k3.SPEC.config_disable_reasons(unlocked_four, K3) == []
-    locked_four = _plain_decode_cfg(
+    assert k3.SPEC.config_disable_reasons(unlocked_three, K3) == []
+    locked_three = _plain_decode_cfg(
         speculative_algorithm="DSPARK",
-        speculative_num_draft_tokens=4,
+        speculative_num_draft_tokens=3,
         cuda_graph_config=bs_48,
         _cuda_graph_config_locked={("decode", "bs")},
     )
-    reasons_locked = k3.SPEC.config_disable_reasons(locked_four, K3)
+    reasons_locked = k3.SPEC.config_disable_reasons(locked_three, K3)
     assert any("batch size <= 2" in r for r in reasons_locked), reasons_locked
 
     # Plain decode with max_running_requests=1 and locked bs=[2] clamps to [1].

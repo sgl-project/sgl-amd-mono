@@ -123,9 +123,10 @@ SGLANG_READS = {
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
 # Requests a bucket holds. The launch's sort serves only a step that fills its bucket (else aiter runs its
 # own sort on every MoE layer), so every request count up to 32 is a bucket.
-REQ_BUCKETS = (*range(2, 33), *range(36, 61, 4))
-SUPPORTED_L = (5, 6, 8)
-BUCKETS = tuple(8 * r for r in REQ_BUCKETS)
+REQ_BUCKETS = (*range(2, 33), *range(36, 81, 4), 88, 96, 112, 120)
+SUPPORTED_L = (4, 5, 6, 8)
+MAX_WIDE_ROWS = 480  # SORT_MAX_ROWS_AUX16 and tile table ceiling
+BUCKETS = tuple(8 * r for r in REQ_BUCKETS if 8 * r <= MAX_WIDE_ROWS)
 CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a bucket of b rows takes
     # the smallest key >= b (the largest key past them all), then the *_ROW_RANGES overrides below
     16: (
@@ -173,15 +174,16 @@ CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a
 # round there, except in_proj, whose 224-row tiles would take 300 tasks: 256-row tiles, untimed.
 FRONT_ROW_RANGES = (
     (65, 96, "96:128:2:4:8"),
-    (129, 191, "96:128:2:4:4"),
-    (192, 192, "64:128:2:4:4"),
-    (193, 288, "96:128:2:4:4"),
+    (129, 192, "96:128:2:4:4"),
+    (193, 256, "128:128:2:4:4"),
+    (257, 320, "160:128:2:4:4"),
     (385, 480, "160:128:2:4:4"),
 )
 INP_ROW_RANGES = (
     (65, 96, "96:128:2:4:4"),
     (129, 192, "192:128:4:2:4"),
     (193, 256, "128:128:2:4:2"),
+    (257, 320, "160:128:2:4:2"),
     (385, 448, "224:128:2:4:2"),
     (449, 480, "256:128:4:2:2"),
 )
@@ -190,22 +192,24 @@ UP_ROW_RANGES = (
     (65, 96, "96:64:2:4:8"),
     (129, 192, "96:64:2:4:8"),
     (193, 256, "128:64:4:2:8"),
-    (257, 288, "96:64:2:4:4"),
-    (289, 384, "96:128:2:4:8"),
+    (257, 320, "160:64:2:4:8"),
+    (321, 384, "96:128:2:4:8"),
     (385, 480, "128:128:2:4:8"),
 )
 SDOWN_ROW_RANGES = (
-    (257, 288, "96:128:2:4:1"),
-    (289, 384, "192:64:4:2:1"),
+    (129, 192, "96:128:2:4:1"),
+    (193, 256, "128:128:2:4:1"),
+    (257, 320, "160:128:2:4:1"),
+    (321, 384, "192:64:4:2:1"),
     (385, 480, "128:128:2:4:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 # OPT_ROW_FIT (kimi_k31.opt): row tiles cut to the bucket where the tuned ones compute rows past it (a tile's MFMAs
-# run on its padding rows too). At 129 .. 192 rows o_proj and the shared down take two 128-row tiles a column
-# tile: 256 rows of work for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs.
-# Timed at 140 and 144 rows; in_proj / front tiles on a 1 x 8 wave grid (112 or 144 rows) were slower.
+# run on its padding rows too). At 129 .. 192 rows o_proj takes two 128-row tiles a column tile: 256 rows of work
+# for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs. Shared down already uses
+# fitted 96/128/160 x 128 tiles in SDOWN_ROW_RANGES (112 tasks so OPT_TAIL_GROUPS fits up to 320 rows).
 FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
-FIT_SDOWN = ((129, 192, "96:64:2:4:1"),)
+FIT_SDOWN = ()
 # OPT_FRONT_COLS (kimi_k31.opt): at 97 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256
 # CTAs, each loading a 128-row x tile and a 128-row weight tile a K step. 96-column tiles are 22 x 8 = 176 tasks
 # with 3/4 of the weight bytes and MFMAs a task: the tile GEMM alone 21.3 -> 18.2 us at 120 rows, the launch
@@ -263,7 +267,7 @@ def req_buckets() -> tuple:
 
 
 def buckets(L: int = 8, *, max_rows: int | None = None) -> tuple:
-    bs = tuple(L * r for r in req_buckets())
+    bs = tuple(L * r for r in req_buckets() if NARROW < L * r <= MAX_WIDE_ROWS)
     if max_rows is None:
         return bs
     top = next((b for b in bs if b >= max_rows), bs[-1])
@@ -332,9 +336,19 @@ def widths_at(L: int, *, use_env: bool = True) -> tuple:
     SGLang's own path."""
     if L not in SUPPORTED_L:
         return ()
-    rs = req_buckets() if use_env else REQ_BUCKETS
-    lo = max((x for x in REQ_BUCKETS if x < rs[0]), default=1)
-    return tuple(L * r for r in range(max(2, lo + 1), rs[-1] + 1) if L * r > NARROW)
+    rs = tuple(
+        r
+        for r in (req_buckets() if use_env else REQ_BUCKETS)
+        if NARROW < L * r <= MAX_WIDE_ROWS
+    )
+    if not rs:
+        return ()
+    lo = max((x for x in REQ_BUCKETS if x < rs[0] and L * x > NARROW), default=1)
+    return tuple(
+        L * r
+        for r in range(max(2, lo + 1), rs[-1] + 1)
+        if NARROW < L * r <= MAX_WIDE_ROWS
+    )
 
 
 def wide_widths(*, use_env: bool = True) -> tuple:
@@ -1020,6 +1034,7 @@ class Wide:
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
         self.peers_dsa_pre, self.half_dsa_pre = {}, {}
+        self._pool = None
         self._size(L, max_rows)
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
@@ -1101,12 +1116,9 @@ class Wide:
             restart=pk.write,
         )
 
-    def _ensure(self, *, b, L):
-        """Peer buffer and activation buffers of bucket b (collective on first use:
-        every rank reaches it on the same step)."""
-        if b in self.bufs:
-            return self.bufs[b]
-        from sgl_amd_mono.common.peer import PeerBuffer
+    def _bucket_sizes(self, b, L):
+        """Compute (cfg, gs1, half, scratch, half_dsa, scratch_dsa, half_dsa_pre,
+        scratch_dsa_pre, max_s1_nin, tl_kda, tl_dsa) for bucket ``b``."""
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
@@ -1176,8 +1188,88 @@ class Wide:
             half_dsa_pre = max(half_dsa_pre, pl.peer_offsets[1])
             scratch_dsa_pre = max(scratch_dsa_pre, pl.scratch_bytes())
             max_s1_nin = max(max_s1_nin, pk.nin)
-        from sgl_amd_mono.common import guard
+        return (
+            cfg,
+            gs1,
+            half,
+            scratch,
+            half_dsa,
+            scratch_dsa,
+            half_dsa_pre,
+            scratch_dsa_pre,
+            max_s1_nin,
+            tl_kda,
+            tl_dsa,
+        )
 
+    def _ensure_pool(self, L):
+        """Allocate one shared activation buffer pool sized for all buckets in
+        ``self.buckets``. Only one bucket executes at a time on the default stream.
+        Peer rings and scratch mailboxes are NEVER pooled across buckets because
+        region offsets depend on ``b`` and raw BF16 payloads of a larger bucket
+        would alias the monotonic epoch flags of a smaller bucket."""
+        if self._pool is not None:
+            return self._pool
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
+
+        max_b = max(self.buckets)
+        max_s1_nin = 0
+        for pb in self.buckets:
+            _, _, _, _, _, _, _, _, nin, _, _ = self._bucket_sizes(pb, L)
+            max_s1_nin = max(max_s1_nin, nin)
+        dev, bf = self.device, torch.bfloat16
+
+        def z(*shape, dt=bf):
+            return torch.zeros(*shape, dtype=dt, device=dev)
+
+        self._pool = dict(
+            max_b=max_b,
+            mid=z(max_b, SL),
+            bank=z(max_b, 8, SL),
+            pout=[z(max_b, H), z(max_b, H)],
+            lat=z(max_b, LAT),
+            flat=[z(max_b * (LAT + H)), z(max_b * (LAT + H))],
+            ids=z(max_b, 16, dt=torch.int32),
+            w=z(max_b, 16, dt=torch.float32),
+            logits=z(max_b, E, dt=torch.float32),
+            cap=z(max_b, H),
+            core=z(max_b, k1.PROJ),
+            ip_buf=z(max_b, k1.NPROJ),
+            acc_u=z(max_b, SL),
+            acc_o=z(max_b * H),
+            dsa_s1=z(max_b, max_s1_nin) if self.dsa_pre_layers else None,
+        )
+        _say(f"shared activation pool (max_b={max_b})")
+        return self._pool
+
+    def _ensure(self, *, b, L):
+        """Peer buffer and activation buffers of bucket b (collective on first use:
+        every rank reaches it on the same step)."""
+        if b in self.bufs:
+            return self.bufs[b]
+        from sgl_amd_mono.common import guard
+        from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
+        from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+
+        (
+            cfg,
+            gs1,
+            half,
+            scratch,
+            half_dsa,
+            scratch_dsa,
+            half_dsa_pre,
+            scratch_dsa_pre,
+            max_s1_nin,
+            tl_kda,
+            tl_dsa,
+        ) = self._bucket_sizes(b, L)
+        dev, bf = self.device, torch.bfloat16
+        # Dedicated peer rings & scratch mailboxes per bucket so raw BF16 payloads
+        # of one bucket size never alias epoch mailboxes of another bucket size.
         self.half[b] = (
             half  # one layout for every variant: same halves, the guard's flags after both
         )
@@ -1188,7 +1280,11 @@ class Wide:
             # Dedicated peer ring for dsa_post so DSA mailbox flags never alias KDA raw BF16 payloads.
             self.half_dsa[b] = half_dsa
             self.peers_dsa[b] = PeerBuffer(
-                2 * half_dsa + guard.FLAG_BYTES, self.group, self.rank, TP, self.device
+                2 * half_dsa + guard.FLAG_BYTES,
+                self.group,
+                self.rank,
+                TP,
+                self.device,
             )
             self.peers_dsa[b].bytes.zero_()
         if self.dsa_pre_layers:
@@ -1202,16 +1298,6 @@ class Wide:
                 self.device,
             )
             self.peers_dsa_pre[b].bytes.zero_()
-        dev, bf = self.device, torch.bfloat16
-
-        def z(*shape, dt=bf):
-            return torch.zeros(*shape, dtype=dt, device=dev)
-
-        from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
-
-        # the routed latent and shared partials of a ping share one buffer: the column exit
-        # reduces the pair in one collective, as SGLang's fused front does
-        flat = [z(b * (LAT + H)), z(b * (LAT + H))]
         # the launch's hand-off mailboxes uncached (as the K3 launches): a consumer reads a line at its home memory,
         # not through the producer XCD's L2. A one-rank peer buffer, never freed while the process lives.
         scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)
@@ -1233,24 +1319,60 @@ class Wide:
         scr_dsa_pre = scr_dsa_pre_pb.bytes if scr_dsa_pre_pb is not None else None
         if scr_dsa_pre is not None:
             scr_dsa_pre.zero_()
-        bufs = dict(
-            cfg=cfg,
-            gs1=gs1,
-            mid=z(b, SL),
-            bank=z(b, 8, SL),
-            pout=[z(b, H), z(b, H)],
-            lat=z(b, LAT),
-            flat=flat,
-            lat_p=[f[: b * LAT].view(b, LAT) for f in flat],
-            sh=[f[b * LAT :].view(b, H) for f in flat],
-            ids=z(b, 16, dt=torch.int32),
-            w=z(b, 16, dt=torch.float32),
-            logits=z(b, E, dt=torch.float32),
-            cap=z(b, H),
-            core=z(b, k1.PROJ),
-            ip_buf=z(b, k1.NPROJ),
-            acc_u=z(b, SL),
-            acc_o=z(b * H),
+
+        use_pool = not _tl_dump() and bool(self.buckets) and b <= max(self.buckets)
+        if use_pool:
+            pool = self._ensure_pool(L)
+            flat = [pool["flat"][0][: b * (LAT + H)], pool["flat"][1][: b * (LAT + H)]]
+            bufs = dict(
+                cfg=cfg,
+                gs1=gs1,
+                mid=pool["mid"][:b],
+                bank=pool["bank"][:b],
+                pout=[pool["pout"][0][:b], pool["pout"][1][:b]],
+                lat=pool["lat"][:b],
+                flat=flat,
+                lat_p=[f[: b * LAT].view(b, LAT) for f in flat],
+                sh=[f[b * LAT :].view(b, H) for f in flat],
+                ids=pool["ids"][:b],
+                w=pool["w"][:b],
+                logits=pool["logits"][:b],
+                cap=pool["cap"][:b],
+                core=pool["core"][:b],
+                ip_buf=pool["ip_buf"][:b],
+                acc_u=pool["acc_u"][:b],
+                acc_o=pool["acc_o"][: b * H],
+                dsa_s1=pool["dsa_s1"][:b] if self.dsa_pre_layers else None,
+            )
+        else:
+
+            def z(*shape, dt=bf):
+                return torch.zeros(*shape, dtype=dt, device=dev)
+
+            # the routed latent and shared partials of a ping share one buffer: the column exit
+            # reduces the pair in one collective, as SGLang's fused front does
+            flat = [z(b * (LAT + H)), z(b * (LAT + H))]
+            bufs = dict(
+                cfg=cfg,
+                gs1=gs1,
+                mid=z(b, SL),
+                bank=z(b, 8, SL),
+                pout=[z(b, H), z(b, H)],
+                lat=z(b, LAT),
+                flat=flat,
+                lat_p=[f[: b * LAT].view(b, LAT) for f in flat],
+                sh=[f[b * LAT :].view(b, H) for f in flat],
+                ids=z(b, 16, dt=torch.int32),
+                w=z(b, 16, dt=torch.float32),
+                logits=z(b, E, dt=torch.float32),
+                cap=z(b, H),
+                core=z(b, k1.PROJ),
+                ip_buf=z(b, k1.NPROJ),
+                acc_u=z(b, SL),
+                acc_o=z(b * H),
+                dsa_s1=z(b, max_s1_nin) if self.dsa_pre_layers else None,
+            )
+        bufs.update(
             cnt=torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
             cnt_dsa=(
                 torch.zeros(
@@ -1270,7 +1392,6 @@ class Wide:
                 if self.dsa_pre_layers
                 else None
             ),
-            dsa_s1=z(b, max_s1_nin) if self.dsa_pre_layers else None,
             scratch=scr,
             scratch_pb=scr_pb,
             scratch_dsa=scr_dsa,
