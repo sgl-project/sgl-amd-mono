@@ -444,6 +444,12 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   a line. A checkpoint on no shared storage has to be downloaded by hand straight
   into each node's mirror (`$CI_NODE_SCRATCH/models/<path in models.py>`); the job
   then uses it as it is (it has no source to re-check it against).
+- FlyDSL's compiled kernels stay on the node across jobs, in
+  `$CI_NODE_SCRATCH/cache/flydsl/<image ID>` (`FLYDSL_RUNTIME_CACHE_DIR` in the
+  container): one directory per image, so a new FlyDSL or compiler starts empty.
+  A new directory starts as a copy of the prebuilt kernels AITER ships
+  (`aiter/jit/flydsl_cache`), and each job removes the directories no job has used
+  for 7 days. Without it, every job compiles its kernels from cold.
 - GPQA is a gated dataset: the job fills its cache with the token in
   `~/.sgl_amd_mono_ci/hf_token` on the runner account, before any PR code runs.
 
