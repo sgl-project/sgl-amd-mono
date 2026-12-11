@@ -2001,15 +2001,12 @@ class Wide:
             torch.cuda.current_stream(),
         )
         sortv = bufs["sortv"]
-        use_full_sort = (
-            sortv is not None
-            and (
-                rows == b
-                or (
-                    isinstance(sortv, dict)
-                    and sortv.get("kind") == "aux16"
-                    and _launch_topk_ok(pk.moe)
-                )
+        use_full_sort = sortv is not None and (
+            rows == b
+            or (
+                isinstance(sortv, dict)
+                and sortv.get("kind") == "aux16"
+                and _launch_topk_ok(pk.moe)
             )
         )
         n_routed = b if use_full_sort else rows
@@ -2244,15 +2241,12 @@ class Wide:
                     wide_nvb = max(wide_nvb, pk.nvb + 1)
                 lat_p = bufs["lat_p"][cur]
                 sortv = bufs["sortv"]
-                use_full_sort = (
-                    sortv is not None
-                    and (
-                        rows == b
-                        or (
-                            isinstance(sortv, dict)
-                            and sortv.get("kind") == "aux16"
-                            and _launch_topk_ok(pk.moe)
-                        )
+                use_full_sort = sortv is not None and (
+                    rows == b
+                    or (
+                        isinstance(sortv, dict)
+                        and sortv.get("kind") == "aux16"
+                        and _launch_topk_ok(pk.moe)
                     )
                 )
                 n_routed = b if use_full_sort else rows
