@@ -1805,7 +1805,9 @@ class _Built:
 
                 check_mod.compare(self, packed.i, core, ref, bank)
             return core
-        assert not reduce_final, f"layer {packed.i} declined pending deferred FINAL reduce"
+        assert not reduce_final, (
+            f"layer {packed.i} declined pending deferred FINAL reduce"
+        )
         x = layer.attn_boundary.prepare(hidden, forward_batch, capture_gathered=None)
         return self._pre_o_proj(layer, x, forward_batch, zero_allocator)
 

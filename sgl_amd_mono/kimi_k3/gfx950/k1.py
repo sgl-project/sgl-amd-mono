@@ -1020,7 +1020,9 @@ def covered(packed: K1Layer, prefix, attn_res, state) -> bool:
     return True
 
 
-def launch(runner, packed: K1Layer, prefix, attn_res, state, *, key=None) -> torch.Tensor:
+def launch(
+    runner, packed: K1Layer, prefix, attn_res, state, *, key=None
+) -> torch.Tensor:
     """Run K1 and return this layer's gated core output.
 
     Every index below stays on the device. Reading one out with ``int()`` is a
@@ -1061,9 +1063,7 @@ def launch(runner, packed: K1Layer, prefix, attn_res, state, *, key=None) -> tor
         num_acc=state["num_acc"],
         ring=ring,
         rstate0=(
-            state["committed_ssm"][packed.mamba_idx]
-            if use_key.init_committed
-            else None
+            state["committed_ssm"][packed.mamba_idx] if use_key.init_committed else None
         ),
         init_slot=state["slot_i32"] if use_key.init_committed else None,
         core_out=core,

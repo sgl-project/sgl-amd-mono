@@ -656,7 +656,9 @@ def build(key: MlaPreBuild):
                     stamp(on, tls, tid, 4)
                 if bid >= S1_EXTRA:
                     # stage-2 groups alone: in flight until the q groups' squares
-                    hs = [H_SEAM0 + (bid - S1_EXTRA) * H_SEAM + i for i in range(H_SEAM)]
+                    hs = [
+                        H_SEAM0 + (bid - S1_EXTRA) * H_SEAM + i for i in range(H_SEAM)
+                    ]
                     stage2s(c, hs, [s2_loads(c, h) for h in hs])
                 if const_expr(key.qn):  # noqa: SIM102 (traced: `and` does not combine traced values)
                     if bid < S3_TASKS:
