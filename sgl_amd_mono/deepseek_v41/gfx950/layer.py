@@ -29,7 +29,6 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
-    WAVES,
     first_task,
     kernel_sources,
     key_tuple,
@@ -222,35 +221,37 @@ def publish_x8(c, t):
     gpu.barrier()
 
 
-def build_mono_k1(key: MonoBuild):
+def k1_plan(key: MonoBuild):
+    """K1's CTAs: this rank's rows and the first task of the norms, the gates, the index head weights and the qkv."""
     s, tp = key.tokens, key.tp
-    assert 1 <= s <= MAX_TOKENS
-    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
-    fkey = _front_key(key)
-    FrontLds = mb_front.front_lds(s, Dims(tp))
     # token parallel: the seam, wqkv and qkv on this rank's rows
     own_n = s // tp if key.tok_par else s
     # the norms past the slices' CTAs (the wqkv waits on them), and past a split wqkv's
     NORM0 = 2 * WQKV_TASKS if wqkv_split(s, own_n) else SLICES
     GATE0 = NORM0 + own_n
     assert GATE0 + own_n <= BLOCKS
+    IW0 = (GATE0 + own_n) % BLOCKS  # the head weights' CTAs, past the gates'
+    iw = 2 * -(-own_n // 16) if key.iq else 0
+    QKV0 = IW0 + iw if GATE0 + 2 * own_n + iw <= BLOCKS else 0
+    return own_n, NORM0, GATE0, IW0, QKV0
 
-    @fx.struct
-    class SeamLds:
-        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
-        rl: fx.Array[fx.Float32, s * seam.KT, 16]
-        fl: fx.Array[fx.Float32, seam.MIX * seam.KT, 16]
+
+def build_mono_k1(key: MonoBuild):
+    s, tp = key.tokens, key.tp
+    assert 1 <= s <= MAX_TOKENS
+    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
+    fkey = _front_key(key)
+    FrontLds = mb_front.front_lds(s, Dims(tp))
+    own_n, NORM0, GATE0, IW0, QKV0 = k1_plan(key)
+    SeamLds = seam.k1_lds(s)
 
     @fx.union
     class K1Lds:
-        seam: SeamLds
+        seam: SeamLds  # type: ignore[valid-type]
         front: FrontLds  # type: ignore[valid-type]
 
     # the index query here (``index_query``) only where it is reproduced
     assert not key.iq or (key.index and index_query.fused(s, key.tok_par)), key
-    IW0 = (GATE0 + own_n) % BLOCKS  # the head weights' CTAs, past the gates'
-    iw = 2 * -(-own_n // 16) if key.iq else 0
-    QKV0 = IW0 + iw if GATE0 + 2 * own_n + iw <= BLOCKS else 0
     name = kernel_symbol(
         "dsv41_mono_k1",
         s=s,
@@ -680,15 +681,13 @@ def gather_row(c, src, t, dst):
             )
 
 
-def _seam_lds(s):
-    @fx.struct
-    class SeamLds:
-        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
-        rl: fx.Array[fx.Float32, s * seam.KT, 16]
-        fl: fx.Array[fx.Float32, seam.MIX * seam.KT, 16]
-        pl: fx.Array[fx.Float32, s * seam.COLS, 16]
-
-    return SeamLds
+def ffn_plan(s: int, own_n: int, tok_par: bool):
+    """The FFN seam's CTAs: the first task of the gates, the norms and (token parallel) the gathers."""
+    GATE0 = SLICES
+    NORM0 = SLICES + own_n
+    GATHER0 = NORM0 + own_n  # the other ranks' MoE input rows (token parallel)
+    assert not tok_par or GATHER0 + s <= BLOCKS
+    return GATE0, NORM0, GATHER0
 
 
 @flyc.jit
@@ -700,10 +699,7 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     rs = route_shape(mkey)
     # token parallel: the seam, norm and gates on this rank's rows
     own_n = s // tp if const_expr(key.tok_par) else s
-    GATE0 = SLICES
-    NORM0 = SLICES + own_n
-    GATHER0 = NORM0 + own_n  # the other ranks' MoE input rows (token parallel)
-    assert not key.tok_par or GATHER0 + s <= BLOCKS
+    GATE0, NORM0, GATHER0 = ffn_plan(s, own_n, key.tok_par)
     bid = fx.block_idx.x
     tid = fx.thread_idx.x
     sl = lds.seam.peek()
@@ -838,7 +834,7 @@ def build_mono_ffn(key: MonoBuild):
     MoeLds = moe.moe_smem(s, rs)
     half = peer_half_bytes(tp)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s)
+    SeamLds = seam.ffn_lds(s)
 
     @fx.union
     class FfnLds:
@@ -1015,7 +1011,7 @@ def build_mono_k2(key: MonoBuild):
     MoeLds = moe.moe_smem(s, rs)
     half = peer_half_bytes(tp)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s)
+    SeamLds = seam.ffn_lds(s)
 
     @fx.union
     class K2Lds:
