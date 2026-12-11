@@ -827,7 +827,11 @@ def _shard_fc(model, runner=None) -> bool:
     w = getattr(fc, "weight", None)
     norm = getattr(model, "hidden_norm", None)
     already_sharded = getattr(model, "_fc_tp_shard_range", None) is not None
-    full_out = w.shape[0] * TP if (w is not None and already_sharded) else (w.shape[0] if w is not None else 0)
+    full_out = (
+        w.shape[0] * TP
+        if (w is not None and already_sharded)
+        else (w.shape[0] if w is not None else 0)
+    )
     if (
         w is None
         or w.dtype != torch.bfloat16

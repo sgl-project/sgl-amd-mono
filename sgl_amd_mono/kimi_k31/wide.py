@@ -1345,6 +1345,7 @@ class Wide:
                 dsa_s1=pool["dsa_s1"][:b] if self.dsa_pre_layers else None,
             )
         else:
+
             def z(*shape, dt=bf):
                 return torch.zeros(*shape, dtype=dt, device=dev)
 

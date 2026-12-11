@@ -165,7 +165,9 @@ def test_every_bucket_fits_one_round(L: int) -> None:
     over = {}
     for r in wide.REQ_BUCKETS:
         b = L * r
-        if wide.NARROW < b <= wide.MAX_WIDE_ROWS and (bad := _over(b, L, wide.cfg_rows(b, L))):
+        if wide.NARROW < b <= wide.MAX_WIDE_ROWS and (
+            bad := _over(b, L, wide.cfg_rows(b, L))
+        ):
             over[b] = bad
     assert not over, (L, over)
 
