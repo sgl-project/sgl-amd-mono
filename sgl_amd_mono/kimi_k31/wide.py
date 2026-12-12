@@ -29,6 +29,8 @@ import os
 
 import torch
 
+from sgl_amd_mono.kimi_k31.hot_reload import select_builder
+
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_spec",),
@@ -1191,7 +1193,7 @@ class Wide:
     def _build_launch(self, pk, b, L, v, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
-        return lay.kda_layer(
+        return select_builder(lay.kda_layer)(
             b,
             cfg,
             L,
@@ -1294,7 +1296,7 @@ class Wide:
     def _build_dsa_launch(self, pk, b, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 
-        return dp.dsa_post(
+        return select_builder(dp.dsa_post)(
             b,
             cfg.oproj,
             cfg.front,
