@@ -602,3 +602,42 @@ def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
             )[0].regions
         }
         assert ({"ecnt", "emark", "rmark"} <= names) == on
+
+
+def test_oproj_split_k_starts_clean_after_direct_store(monkeypatch):
+    """c96 grows from 48 to 64 requests. A former padding row becomes live."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import torch
+
+    from sgl_amd_mono.common import peer
+
+    monkeypatch.setattr(
+        peer,
+        "PeerBuffer",
+        lambda *args: SimpleNamespace(bytes=torch.empty(1, dtype=torch.uint8)),
+    )
+    monkeypatch.setattr(wide, "_tl_dump", lambda: "")
+    monkeypatch.setattr(wide, "_launch_sort", lambda b: None)
+    runner = object.__new__(wide.Wide)
+    runner.L, runner.device, runner.buckets = 4, "cpu", (192, 256)
+    runner.bufs, runner.peers, runner.half = {}, {}, {}
+    runner.half_dsa, runner.half_dsa_pre = {}, {}
+    runner.layers, runner.dsa_layers, runner.dsa_pre_layers = {}, {}, {}
+    runner._pool, runner.group, runner.rank = None, None, 0
+
+    direct = runner._ensure(b=192, L=4)
+    split = runner._ensure(b=256, L=4)
+    assert direct["cfg"].oproj.ks == 1 and split["cfg"].oproj.ks > 1
+    out = direct["acc_o"].view(192, wide.H)
+    out.fill_(1)
+    out[185].fill_(float("nan"))
+    assert torch.count_nonzero(split["acc_o"]) == 0
+
+    # A tile change at reload must also start from zero when it enables split-K.
+    changed = replace(direct["cfg"], oproj=split["cfg"].oproj)
+    monkeypatch.setattr(runner, "_cfg", lambda b: changed)
+    refreshed = runner._refresh_bucket_for_reload(192)
+    out.fill_(2)
+    assert torch.count_nonzero(refreshed["acc_o"]) == 0

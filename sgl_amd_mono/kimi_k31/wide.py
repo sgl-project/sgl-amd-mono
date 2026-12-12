@@ -1304,6 +1304,9 @@ class Wide:
             core=z(max_b, k1.PROJ),
             ip_buf=z(max_b, k1.NPROJ),
             acc_u=z(max_b, SL),
+            # A single K slice overwrites its output and leaves it behind. Split-K
+            # adds into zero and clears on read, even across graph bucket changes.
+            out_o=torch.empty(max_b * H, dtype=bf, device=dev),
             acc_o=z(max_b * H),
             dsa_s1=z(max_b, max_s1_nin) if self.dsa_pre_layers else None,
         )
@@ -1409,7 +1412,7 @@ class Wide:
                 core=pool["core"][:b],
                 ip_buf=pool["ip_buf"][:b],
                 acc_u=pool["acc_u"][:b],
-                acc_o=pool["acc_o"][: b * H],
+                acc_o=pool["out_o" if cfg.oproj.ks == 1 else "acc_o"][: b * H],
                 dsa_s1=pool["dsa_s1"][:b] if self.dsa_pre_layers else None,
             )
         else:
@@ -2198,6 +2201,9 @@ class Wide:
             _tl_kda,
             _tl_dsa,
         ) = self._bucket_sizes(b, self.L)
+        if (bufs["cfg"].oproj.ks == 1) != (cfg.oproj.ks == 1):
+            # Other graphs may still use the old view with the previous store mode.
+            bufs["acc_o"] = torch.zeros_like(bufs["acc_o"])
         bufs["cfg"] = cfg
         bufs["gs1"] = gs1
         dev = self.device
