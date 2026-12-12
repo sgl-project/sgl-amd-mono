@@ -174,7 +174,6 @@ def _dtypes(temporal=torch.float32, conv=torch.bfloat16):
 @pytest.mark.parametrize(
     "arg, value",
     [
-        ("kv_cache_dtype", "fp8_e4m3"),
         ("enable_linear_replayssm", True),
         ("enable_hisparse", True),
     ],

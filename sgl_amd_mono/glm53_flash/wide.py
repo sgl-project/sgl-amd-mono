@@ -77,6 +77,19 @@ def _say(msg):
         print(f"[glm53 wide] {msg}", flush=True)
 
 
+def _run(v, *args):
+    """Run a build's launch. A call of the ``@flyc.jit`` function traces the launch
+    again before it finds its code (about a second for a layer launch), so the first
+    call compiles a ``CompiledFunction`` (which also runs it) and later calls use it."""
+    compiled = v.get("compiled")
+    if compiled is None:
+        import flydsl.compiler as flyc
+
+        v["compiled"] = flyc.compile(v["launch"], *args)
+    else:
+        compiled(*args)
+
+
 def is_covered(layer) -> bool:
     """A KDA layer with the routed MoE: the wide launch's layer."""
     from sglang.srt.models.glm5_next import Glm5NextMoE
@@ -511,7 +524,8 @@ class Wide:
             v["epoch"],
             v["scratch"],
         )
-        v["launch"](
+        _run(
+            v,
             *[t.data_ptr() for t in ptrs],
             v["peers"].addresses.data_ptr(),
             self.rank,
@@ -519,7 +533,7 @@ class Wide:
             bufs["sbuf"].data_ptr(),
             cur["moe"].data_ptr(),
             m,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def _seam(self, bufs, kind, t1, mhc4, out4, r_in, prev, ly, cur, m):
@@ -549,7 +563,8 @@ class Wide:
             + [p(v["epoch"]), p(v["scratch"])]
         )
         assert len(ptrs) == 48, len(ptrs)
-        v["launch"](
+        _run(
+            v,
             *ptrs,
             v["peers"].addresses.data_ptr(),
             self.rank,
@@ -557,7 +572,7 @@ class Wide:
             bufs["sbuf"].data_ptr() if route else 0,
             p(cur["moe"]) if route else 0,
             m,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def _attention(self, dl, positions, x, fb, zero_allocator):
