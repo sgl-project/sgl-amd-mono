@@ -58,19 +58,26 @@ def test_plain_decode_does_not_pack_k1_weights(monkeypatch):
     ],
 )
 def test_dense_prefix_only_folds_for_a_launch_that_needs_a_written_stream(
-    k1, state, mla, fold
+    monkeypatch, k1, state, mla, fold
 ):
-    import torch
-    from sglang.srt.layers.layer_boundary.residual.stream import (
-        DeclaredSum,
-        ResidualStream,
-    )
+    import sys
 
-    stream = ResidualStream(torch.tensor([3.0]))
-    owed = stream.record(
-        torch.tensor([2.0]),
-        SimpleNamespace(is_plain_add=True, bind=None),
-        declared_sum=DeclaredSum(None, lambda x: 2 * x),
+    import torch
+
+    # Exercise the hand-off without importing SGLang's server and vision stack.
+    owed = object()
+    batch = SimpleNamespace(pending=owed)
+    written = torch.tensor([7.0])
+
+    def finish(out, forward_batch):
+        assert out is owed and forward_batch.pending is owed
+        forward_batch.pending = None
+        return written
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.layer_boundary.residual.batch",
+        SimpleNamespace(fold=finish, set_written=None),
     )
     model = k3._Built.__new__(k3._Built)
     model.backbone = SimpleNamespace(layers=[lambda **kw: owed])
@@ -78,13 +85,9 @@ def test_dense_prefix_only_folds_for_a_launch_that_needs_a_written_stream(
     model._plan = SimpleNamespace(key=SimpleNamespace(rows=1))
     model._by_width = {1: {1: SimpleNamespace(k1=k1, mla=mla)}}
     model._k1_state = state
-    out = model._layer(0, None, SimpleNamespace(residual_stream=stream), None)
-    if fold:
-        torch.testing.assert_close(out, torch.tensor([7.0]))
-        assert stream.pending is None
-    else:
-        assert out is owed
-        assert stream.pending.owed is not None
+    out = model._layer(0, None, batch, None)
+    assert out is (written if fold else owed)
+    assert batch.pending is (None if fold else owed)
 
 
 def test_the_forward_covers_every_moe_layer():
