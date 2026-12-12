@@ -154,6 +154,10 @@ def _cfg(**kw):
     return SimpleNamespace(
         **{
             "page_size": 256,
+            "kv_cache_dtype": "auto",
+            "enable_linear_replayssm": False,
+            "enable_linear_replayssm_spec": False,
+            "enable_hisparse": False,
             "speculative_algorithm": None,
             "linear_attn_backend": "triton",
             "linear_attn_decode_backend": None,
@@ -165,6 +169,23 @@ def _cfg(**kw):
 
 def _dtypes(temporal=torch.float32, conv=torch.bfloat16):
     return lambda config: SimpleNamespace(temporal=temporal, conv=conv)
+
+
+@pytest.mark.parametrize(
+    "arg, value",
+    [
+        ("enable_linear_replayssm", True),
+        ("enable_hisparse", True),
+    ],
+)
+def test_the_narrow_launches_refuse_the_args_they_do_not_serve(monkeypatch, arg, value):
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    reasons = flash.SPEC.config_disable_reasons(_cfg(**{arg: value}), FLASH)
+    assert reasons == [f"{arg} {value!r} is not one of {list(flash._NARROW_ARGS[arg])}"]
 
 
 def test_config_reasons_name_each_mismatch(monkeypatch):
@@ -200,7 +221,7 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
     other = SimpleNamespace(
         text_config=text,
         architectures=FLASH.architectures,
-        quantization_config={"quant_method": "fp8"},
+        quantization_config={"quant_method": "gptq"},
     )
     reasons = flash.SPEC.config_disable_reasons(_cfg(page_size=64), other)
     joined = " | ".join(reasons)
@@ -215,6 +236,74 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
     ):
         assert want in joined, joined
     assert len(reasons) == 7, reasons
+
+
+@pytest.mark.parametrize(
+    "qc, want",
+    [
+        ({"quant_method": "fp8", "weight_block_size": [128, 128]}, None),
+        (
+            {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+                "fmt": "e4m3",
+                "activation_scheme": "dynamic",
+            },
+            None,
+        ),
+        ({"quant_method": "fp8"}, "block-FP8 checkpoint"),
+        ({"quant_method": "fp8", "weight_block_size": [64, 64]}, "128 x 128"),
+        (
+            {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+                "activation_scheme": "static",
+            },
+            "dynamic activations",
+        ),
+    ],
+)
+def test_a_block_fp8_checkpoint_needs_128_blocks_and_dynamic_activations(
+    monkeypatch, qc, want
+):
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    hf = SimpleNamespace(**{**vars(FLASH), "quantization_config": qc})
+    reasons = flash.SPEC.config_disable_reasons(_cfg(), hf)
+    if want is None:
+        assert reasons == []
+    else:
+        assert len(reasons) == 1 and want in reasons[0], reasons
+
+
+def _fp8_experts_layer(shuffled=True, interleaved=False, scale=torch.float32):
+    w = SimpleNamespace(is_shuffled=shuffled, dtype=torch.float8_e4m3fn)
+    experts = SimpleNamespace(
+        w13_weight=w,
+        w2_weight=SimpleNamespace(is_shuffled=shuffled),
+        w13_weight_scale_inv=torch.zeros(1, dtype=scale),
+        _aiter_gate_up_interleaved=interleaved,
+    )
+    return SimpleNamespace(mlp=SimpleNamespace(experts=experts))
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        ({}, None),
+        ({"shuffled": False}, "shuffled layout"),
+        ({"interleaved": True}, "GU-interleaved"),
+        ({"scale": torch.bfloat16}, "f32 128 x 128"),
+    ],
+)
+def test_block_fp8_experts_must_be_shuffled_gate_then_up_with_f32_scales(kw, want):
+    from sgl_amd_mono.glm53_flash.gfx950.weights import experts_reason
+
+    reason = experts_reason(_fp8_experts_layer(**kw))
+    assert reason == want if want is None else want in reason, reason
 
 
 def test_the_state_dtype_is_the_pool_s_not_the_checkpoint_s(monkeypatch):
@@ -306,7 +395,7 @@ def test_the_spec_requires_sglang_jit_grouped_topk_off():
 
 
 def _layer(kda=True, shuffled=True, scale_dims=3, fused=True, indexer=True):
-    w13 = SimpleNamespace(is_shuffled=shuffled)
+    w13 = SimpleNamespace(is_shuffled=shuffled, dtype=torch.uint8)
     experts = SimpleNamespace(
         w13_weight=w13, w13_weight_scale=torch.zeros((1,) * scale_dims)
     )
@@ -333,6 +422,10 @@ def _lp(**kw):
     )
 
 
+def _exec():
+    return SimpleNamespace(mamba=SimpleNamespace(enable_linear_replayssm_spec=False))
+
+
 def test_model_reasons(monkeypatch):
     import sglang.srt.runtime_context as runtime_context
 
@@ -341,6 +434,7 @@ def test_model_reasons(monkeypatch):
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(tp_size=4)
     )
+    monkeypatch.setattr(runtime_context, "get_exec", _exec)
     refused = {}
 
     def view(name):
@@ -387,6 +481,7 @@ def test_model_reasons_of_the_tail_the_embedding_and_the_dense_layers(monkeypatc
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(tp_size=4)
     )
+    monkeypatch.setattr(runtime_context, "get_exec", _exec)
 
     def refuse(why):
         def f(*args):
@@ -725,9 +820,10 @@ def test_a_step_that_captures_hidden_states_hands_on_the_normed_rows(monkeypatch
     assert torch.equal(on.out, off.out)
 
 
-def _build_keys(monkeypatch, temporal, widths=(2, 4, 8)):
+def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False, kv_fp8=False):
     """The build keys ``_build`` makes, on fake weights and runtimes, with the KDA
-    state pool in ``temporal``."""
+    state pool in ``temporal``, block-FP8 experts with ``fp8``, and an FP8 MLA
+    cache with ``kv_fp8``."""
     import sglang.srt.configs.mamba_utils as mamba_utils
     import sglang.srt.runtime_context as runtime_context
 
@@ -743,6 +839,7 @@ def _build_keys(monkeypatch, temporal, widths=(2, 4, 8)):
     monkeypatch.setattr(
         runtime_context, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
     )
+    monkeypatch.setattr(runtime_context, "get_exec", _exec)
     monkeypatch.setattr(
         runtime_context,
         "process_model_config",
@@ -751,11 +848,16 @@ def _build_keys(monkeypatch, temporal, widths=(2, 4, 8)):
     monkeypatch.setattr(
         runtime_context, "get_device", lambda: SimpleNamespace(watchdog_timeout=300)
     )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_model",
+        lambda: SimpleNamespace(kv_cache_dtype="fp8_e4m3" if kv_fp8 else "bfloat16"),
+    )
     dsa = SimpleNamespace(fp8=(True,) * 3, shuffled=(False,) * 3)
     monkeypatch.setattr(
         weights, "dense_weights", lambda *a: SimpleNamespace(shuffled=False)
     )
-    monkeypatch.setattr(weights, "layer_weights", lambda *a: None)
+    monkeypatch.setattr(weights, "layer_weights", lambda *a: SimpleNamespace(fp8=fp8))
     monkeypatch.setattr(weights, "kda_weights", lambda *a: None)
     monkeypatch.setattr(weights, "dsa_weights", lambda *a: dsa)
     monkeypatch.setattr(weights, "embed_weights", lambda *a: None)
@@ -805,6 +907,23 @@ def test_a_bf16_state_pool_builds_every_kda_launch_for_a_bf16_state(monkeypatch)
         }
         for k in keys:
             assert k.state_bf16 == (bf16 and kind(k) in ("embed", "dense", "kda")), k
+
+
+@_needs_gpu
+@pytest.mark.parametrize("fp8", [False, True])
+def test_block_fp8_experts_build_every_moe_launch_for_fp8_experts(monkeypatch, fp8):
+    keys = _build_keys(monkeypatch, torch.float32, fp8=fp8)
+    for k in keys:
+        moe = not (k.dense or k.head)
+        assert k.expert_fp8 == (fp8 and moe), k
+
+
+@_needs_gpu
+@pytest.mark.parametrize("kv_fp8", [False, True])
+def test_fp8_kv_builds_every_dsa_launch_for_an_fp8_mla_cache(monkeypatch, kv_fp8):
+    keys = _build_keys(monkeypatch, torch.float32, kv_fp8=kv_fp8)
+    for k in keys:
+        assert k.kv_fp8 == (kv_fp8 and k.dsa), k
 
 
 def _kda_cache(rec, ir, slots=3, heads=2, p3=6, rows=2, verify=4):
