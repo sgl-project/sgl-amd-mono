@@ -800,7 +800,7 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         _warmup(runner, layers[rows], rows)
     if tiled_enabled():
         logger.info(
-            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: K1 and the MLA front read tiled "
+            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: narrow launches read tiled "
             "weight copies, %.2f GiB more device memory on rank %d",
             (
                 k1_mod.tiled_copy_bytes(backbone.layers)
@@ -1584,9 +1584,15 @@ class _Built:
                 zero_allocator=zero_allocator,
                 capture_gathered=None,
             )
-            # the first covered layer's K1 needs a written residual, not the prefix's owed one
-            if (i + 1) in by_layer and not isinstance(out, torch.Tensor):
-                out = fold(out, forward_batch)
+            # Only a launch replacing attn_boundary.prepare needs the prefix
+            # folded here. Stock attention consumes the owed output itself.
+            if not isinstance(out, torch.Tensor):
+                front = by_layer.get(i + 1)
+                if front is not None and (
+                    front.mla is not None
+                    or (front.k1 is not None and self._k1_state is not None)
+                ):
+                    out = fold(out, forward_batch)
             return out
         bank = self.backbone.attn_bank.current
         core = self._core(layer, packed, hidden, bank, forward_batch, zero_allocator)
