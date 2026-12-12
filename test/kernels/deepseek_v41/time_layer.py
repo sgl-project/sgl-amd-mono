@@ -69,6 +69,11 @@ def main():
     ap.add_argument(
         "--timeline", action="store_true", help="the last layer's stage marks"
     )
+    ap.add_argument(
+        "--merge",
+        action="store_true",
+        help="defer each K2 so the next K1 launches with it where they merge (TP4, 6 rows)",
+    )
     args = ap.parse_args()
     if args.timeline:  # the launches build with stage marks
         os.environ["SGLANG_AMD_MONO_TIMELINE"] = "1"
@@ -104,8 +109,9 @@ def main():
                     )  # fmt: skip
                     x, res, post, comb, pre = runner.k2(
                         L.k2, L.ffn, M, pos, swa_raw, SWA_BLOCK, comp_raw,
-                        COMP_BLOCK, slot=slot, keys=keys,
+                        COMP_BLOCK, slot=slot, keys=keys, defer=args.merge,
                     )  # fmt: skip
+            runner.flush()  # the last layer's K2 (nothing deferred without --merge)
             return x
 
         out = chain()  # eager: builds the launches and the width's scratch

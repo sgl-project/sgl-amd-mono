@@ -53,6 +53,8 @@ class MoeBuild(msgspec.Struct, frozen=True):
     topk: int = TOPK
     # FP4 groups an ug task (``RouteShape.ug_groups``)
     ug_groups: int = 2
+    # a tuned build's paths (``layer.MonoBuild.tuned``)
+    tuned: bool = False
 
 
 class RouteShape(msgspec.Struct, frozen=True):
@@ -64,6 +66,7 @@ class RouteShape(msgspec.Struct, frozen=True):
     tp: int
     # FP4 groups an ug task: 1 (K quarters) doubles the tasks so CTAs end ug closer (sglang#43984)
     ug_groups: int = 2
+    tuned: bool = False  # ``MoeBuild.tuned``
 
     @property
     def dims(self) -> Dims:
@@ -212,4 +215,6 @@ class RouteShape(msgspec.Struct, frozen=True):
 
 
 def route_shape(key: MoeBuild) -> RouteShape:
-    return RouteShape(key.experts, key.topk, key.tokens, key.tp, key.ug_groups)
+    return RouteShape(
+        key.experts, key.topk, key.tokens, key.tp, key.ug_groups, key.tuned
+    )
