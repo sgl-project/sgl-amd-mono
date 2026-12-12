@@ -1304,7 +1304,10 @@ class Wide:
             core=z(max_b, k1.PROJ),
             ip_buf=z(max_b, k1.NPROJ),
             acc_u=z(max_b, SL),
-            acc_o=z(max_b * H),
+            # o_proj at ks > 1 merges into acc_o by atomics and leaves it zeroed; at ks = 1 it stores
+            # its output there and leaves it. Sharing one acc_o let a ks > 1 bucket add the previous
+            # ks = 1 bucket's rows (NaN from pad rows) into layer 1, so each kind gets its own.
+            acc_o=[z(max_b * H), z(max_b * H)],
             dsa_s1=z(max_b, max_s1_nin) if self.dsa_pre_layers else None,
         )
         _say(f"shared activation pool (max_b={max_b})")
@@ -1409,7 +1412,7 @@ class Wide:
                 core=pool["core"][:b],
                 ip_buf=pool["ip_buf"][:b],
                 acc_u=pool["acc_u"][:b],
-                acc_o=pool["acc_o"][: b * H],
+                acc_o=pool["acc_o"][int(cfg.oproj.ks > 1)][: b * H],
                 dsa_s1=pool["dsa_s1"][:b] if self.dsa_pre_layers else None,
             )
         else:
