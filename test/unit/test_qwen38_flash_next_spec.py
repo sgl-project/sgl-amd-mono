@@ -6,6 +6,7 @@ wrapper routes to its launch (and the guards that keep every draft step of up to
 requests on it), its build keys and its fallback forward. SGLang checks the
 declared requirements, the same way for every spec."""
 
+import ast
 import inspect
 from types import SimpleNamespace
 from unittest import mock
@@ -323,6 +324,53 @@ def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     with pytest.raises(ValueError, match="shares one sparse selection"):
         lm.forward(fb.input_ids, "p", fb)
     assert runner.launched == [("DECODE", 2)]
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["sharing off", "sharing on"])
+@pytest.mark.parametrize("hybrid", [False, True], ids=["qsa", "hybrid"])
+def test_the_draft_reads_the_selection_on_sglangs_qsa_backend(
+    monkeypatch, hybrid, shared
+):
+    # SGLang's own backend classes, built without a GPU; the hybrid wrapper keeps
+    # the QSA hooks on its full-attention side
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QwenSparseAttnBackend,
+    )
+    from sglang.srt.model_executor import forward_context
+
+    qsa = object.__new__(QwenSparseAttnBackend)
+    qsa._mtp_shared_sparse_indices = object() if shared else None
+    step_backend = qsa
+    if hybrid:
+        step_backend = object.__new__(HybridLinearAttnBackend)
+        step_backend.full_attn_backend = qsa
+    monkeypatch.setattr(forward_context, "get_attn_backend", lambda: step_backend)
+    assert SHARES_MTP_SPARSE_INDICES() is shared
+
+
+def test_every_name_the_draft_probes_by_string_is_declared():
+    # getattr/hasattr with a literal name read SGLang attributes that no import
+    # shows; each must be in SGLANG_READS, whose names test_contract.py checks
+    # against the installed SGLang (names passed in variables are not scanned)
+    tree = ast.parse(inspect.getsource(mtp))
+    probed = {
+        node.args[1].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("getattr", "hasattr")
+        and len(node.args) > 1
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    }
+    declared = {name for names in mtp.SGLANG_READS.values() for name in names}
+    assert "set_mtp_shared_sparse_indices" in probed
+    assert not probed - declared, (
+        f"declare in SGLANG_READS: {sorted(probed - declared)}"
+    )
 
 
 def test_the_draft_writes_the_buffer_its_input_does_not_overlap():
