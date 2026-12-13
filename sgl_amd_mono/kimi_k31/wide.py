@@ -386,6 +386,21 @@ def _say(msg):
         print(f"[k31 wide] {msg}", flush=True)
 
 
+# Pooled buffers a launch reads at rest (all zero): a split-K GEMM merges into them by atomics and its
+# consumer zeroes what it reads -> the LayerCfg GEMM that merges. At ks = 1 that GEMM stores its output and
+# leaves it, so each is pooled per kind (``Wide._rest_view``): a bucket never inherits another kind's rows.
+POOL_ZERO_REST = {"acc_o": "oproj", "ip_buf": "inp", "acc_u": "up"}
+# Pooled buffers every launch writes (for the rows it reads) before reading, so nothing carries between buckets.
+POOL_WRITTEN = frozenset(
+    ("mid", "bank", "pout", "lat", "flat", "ids", "w", "logits", "cap", "core", "dsa_s1")
+)
+
+
+def _rest_kind(cfg, name) -> int:
+    """0 if bucket cfg's GEMM merging into zero-rest buffer ``name`` stores (ks = 1), 1 if it adds (ks > 1)."""
+    return int(getattr(cfg, POOL_ZERO_REST[name]).ks > 1)
+
+
 def _launch_sort(b):
     """The sort kind bucket b's launches also make (with the output zeroing), or None
     (``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT=1``, needs ``..._LAUNCH_TOPK=1``; m <= 64):
@@ -1088,6 +1103,10 @@ class Wide:
         self.layers = {i: _Layer(bb, i, rank, cov | self.entry) for i in idx}
         self.dsa_layers = {i: _DSALayer(bb, i, rank) for i in dsa_idx}
         self.dsa_pre_layers = {i: _DSAPreLayer(bb, i, rank) for i in dsa_pre_idx}
+        # dsa_s1 rows (stride max nin vs the kernel's nin) and the gram cache offset (past m * nin) hold one width
+        nins = sorted({pk.nin for pk in self.dsa_pre_layers.values()})
+        if len(nins) > 1:
+            raise ValueError(f"DSA pre layers with different Stage-1 widths {nins} are not supported")
         a1 = torch.cuda.memory_allocated()
         for i in dsa_idx:
             if i not in self.entry and (i + 1) in self.layers:
@@ -1302,16 +1321,27 @@ class Wide:
             logits=z(max_b, E, dt=torch.float32),
             cap=z(max_b, H),
             core=z(max_b, k1.PROJ),
-            ip_buf=z(max_b, k1.NPROJ),
-            acc_u=z(max_b, SL),
-            # o_proj at ks > 1 merges into acc_o by atomics and leaves it zeroed; at ks = 1 it stores
-            # its output there and leaves it. Sharing one acc_o let a ks > 1 bucket add the previous
-            # ks = 1 bucket's rows (NaN from pad rows) into layer 1, so each kind gets its own.
-            acc_o=[z(max_b * H), z(max_b * H)],
+            # POOL_ZERO_REST: [ks = 1 kind, ks > 1 kind], each allocated once a bucket of that kind needs it
+            ip_buf=[None, None],
+            acc_u=[None, None],
+            acc_o=[None, None],
             dsa_s1=z(max_b, max_s1_nin) if self.dsa_pre_layers else None,
         )
+        self._rest_shapes = dict(ip_buf=(max_b, k1.NPROJ), acc_u=(max_b, SL), acc_o=(max_b * H,))
+        # a new pooled buffer must say whether buckets may inherit its rows
+        unclassified = set(self._pool) - {"max_b"} - set(POOL_ZERO_REST) - POOL_WRITTEN
+        assert not unclassified, f"classify pooled {sorted(unclassified)} in POOL_ZERO_REST or POOL_WRITTEN"
         _say(f"shared activation pool (max_b={max_b})")
         return self._pool
+
+    def _rest_view(self, name, cfg, n):
+        """The first n rows of pooled zero-rest buffer ``name`` of bucket cfg's kind (``_rest_kind``)."""
+        kinds, k = self._pool[name], _rest_kind(cfg, name)
+        if kinds[k] is None:
+            kinds[k] = torch.zeros(
+                self._rest_shapes[name], dtype=torch.bfloat16, device=self.device
+            )
+        return kinds[k][:n]
 
     def _ensure(self, *, b, L):
         """Peer buffer and activation buffers of bucket b (collective on first use:
@@ -1410,9 +1440,9 @@ class Wide:
                 logits=pool["logits"][:b],
                 cap=pool["cap"][:b],
                 core=pool["core"][:b],
-                ip_buf=pool["ip_buf"][:b],
-                acc_u=pool["acc_u"][:b],
-                acc_o=pool["acc_o"][int(cfg.oproj.ks > 1)][: b * H],
+                ip_buf=self._rest_view("ip_buf", cfg, b),
+                acc_u=self._rest_view("acc_u", cfg, b),
+                acc_o=self._rest_view("acc_o", cfg, b * H),
                 dsa_s1=pool["dsa_s1"][:b] if self.dsa_pre_layers else None,
             )
         else:
@@ -1443,6 +1473,7 @@ class Wide:
                 dsa_s1=z(b, max_s1_nin) if self.dsa_pre_layers else None,
             )
         bufs.update(
+            pooled=use_pool,
             cnt=torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
             cnt_dsa=(
                 torch.zeros(
@@ -2204,6 +2235,11 @@ class Wide:
         bufs["cfg"] = cfg
         bufs["gs1"] = gs1
         dev = self.device
+        # the new cfg may change a merging GEMM's kind: point at that kind's zero-rest pool
+        if bufs.get("pooled"):
+            for name in POOL_ZERO_REST:
+                n = b * H if name == "acc_o" else b
+                bufs[name] = self._rest_view(name, cfg, n)
 
         # Reuse existing peer/scratch buffers whenever new sizes fit; grow only if required.
         if b in self.half and half > self.half[b]:
@@ -2248,6 +2284,11 @@ class Wide:
             bufs["scratch_dsa_pre_pb"] = scr_pb
             bufs["scratch_dsa_pre"] = scr_pb.bytes
 
+        # new code may move scratch regions within the old size: zero-rest regions must not land on old words
+        for key in ("scratch", "scratch_dsa", "scratch_dsa_pre"):
+            if bufs.get(key) is not None:
+                bufs[key].zero_()
+
         if bufs.get("cnt") is not None:
             need_cnt = lay.counters(b, cfg, NF)
             if bufs["cnt"].numel() < need_cnt:
@@ -2272,12 +2313,8 @@ class Wide:
                 bufs["cnt_dsa_pre"].zero_()
 
         kind = _launch_sort(b)
-        cur_kind = (
-            bufs["sortv"].get("kind")
-            if isinstance(bufs.get("sortv"), dict)
-            else None
-        )
-        if kind != cur_kind and "sort" in bufs:
+        # the sort layout may change under the same kind: restore the resting pads either way
+        if "sort" in bufs:
             if kind:
                 bufs["sort"] = torch.zeros(
                     mf.sort_layout(b, kind)["nbytes"], dtype=torch.uint8, device=dev
@@ -2295,6 +2332,13 @@ class Wide:
         target_buckets = tuple(
             buckets if buckets is not None else (sorted(self.bufs) or self.buckets)
         )
+        # every bucket's zero-rest pools return to rest, and KDA tables are rebuilt for the new layout
+        if self._pool is not None:
+            for name in POOL_ZERO_REST:
+                for t in self._pool[name]:
+                    if t is not None:
+                        t.zero_()
+        self.tabs.clear()
         for b in target_buckets:
             self._refresh_bucket_for_reload(b)
         stats = self.warmup(

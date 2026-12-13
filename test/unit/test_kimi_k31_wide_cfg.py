@@ -602,3 +602,35 @@ def test_tail_groups_fit_beside_the_front_and_the_shared_down() -> None:
             )[0].regions
         }
         assert ({"ecnt", "emark", "rmark"} <= names) == on
+
+
+def test_pooled_zero_rest_buffers_are_never_shared_across_kinds(monkeypatch) -> None:
+    """A pooled buffer read at rest is shared only by buckets whose merging GEMM leaves it at rest: with one
+    acc_o, an o_proj ks = 1 bucket (65..192 rows) left its output there and the next ks > 1 bucket added it
+    into layer 1, NaN from pad rows corrupting the request that took the row over."""
+    import types
+
+    import torch
+
+    monkeypatch.setattr(wide, "_say", lambda msg: None)
+    for L in wide.SUPPORTED_L:
+        buckets = [L * r for r in wide.REQ_BUCKETS if wide.NARROW < L * r <= wide.MAX_WIDE_ROWS]
+        fake = types.SimpleNamespace(
+            _pool=None,
+            buckets=buckets,
+            device="cpu",
+            dsa_pre_layers={},
+            _bucket_sizes=lambda b, L: (None,) * 8 + (0, None, None),
+        )
+        wide.Wide._ensure_pool(fake, L)  # asserts every pooled buffer is classified
+        for name in wide.POOL_ZERO_REST:
+            storage = {}
+            for b in buckets:
+                cfg = _cfg(wide.cfg_rows(b, L, wide._layer_opt()))
+                view = wide.Wide._rest_view(fake, name, cfg, b)
+                assert isinstance(view, torch.Tensor)
+                storage.setdefault(view.data_ptr(), set()).add(wide._rest_kind(cfg, name))
+            assert all(len(kinds) == 1 for kinds in storage.values()), (L, name, storage)
+        # o_proj mixes both kinds at every draft length, so the case is exercised
+        kinds = {wide._rest_kind(_cfg(wide.cfg_rows(b, L, wide._layer_opt())), "acc_o") for b in buckets}
+        assert kinds == {0, 1}, (L, kinds)
