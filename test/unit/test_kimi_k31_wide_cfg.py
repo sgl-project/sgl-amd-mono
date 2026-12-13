@@ -499,8 +499,11 @@ def test_default_option_word_tiles_fit_one_round() -> None:
     assert not over, over
 
 
-def test_oproj_split_k_starts_clean_after_direct_store(monkeypatch):
-    """A 32-request graph leaves output where a 16-request graph adds partials."""
+@pytest.mark.parametrize(
+    "L,large,small", [(4, 128, 64), (5, 120, 60), (6, 120, 60), (8, 128, 64)]
+)
+def test_oproj_split_k_starts_clean_after_direct_store(monkeypatch, L, large, small):
+    """A smaller graph must not inherit a direct projection from the larger graph."""
     from types import SimpleNamespace
 
     import torch
@@ -515,15 +518,15 @@ def test_oproj_split_k_starts_clean_after_direct_store(monkeypatch):
     monkeypatch.setattr(wide, "_tl_dump", lambda: "")
     monkeypatch.setattr(wide, "_launch_sort", lambda b: None)
     runner = object.__new__(wide.Wide)
-    runner.L, runner.device, runner.buckets = 4, "cpu", (128, 64)
+    runner.L, runner.device, runner.buckets = L, "cpu", (large, small)
     runner.bufs, runner.peers, runner.half = {}, {}, {}
     runner.layers, runner.dsa_layers, runner.dsa_pre_layers = {}, {}, {}
-    runner._pool, runner.group, runner.rank = None, None, 0
+    runner._pool, runner.group, runner.rank = {}, None, 0
 
-    direct = runner._ensure(b=128, L=4)
-    split = runner._ensure(b=64, L=4)
+    direct = runner._ensure(b=large, L=L)
+    split = runner._ensure(b=small, L=L)
     assert direct["cfg"].oproj.ks == 1 and split["cfg"].oproj.ks > 1
-    out = direct["acc_o"].view(128, wide.H)
+    out = direct["acc_o"].view(large, wide.H)
     out.fill_(1)
-    out[61].fill_(float("nan"))
+    out[small - 3].fill_(float("nan"))
     assert torch.count_nonzero(split["acc_o"]) == 0

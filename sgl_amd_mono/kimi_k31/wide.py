@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wide-row verify steps (R requests x L rows, R >= 2, L = the server's draft tokens,
-5, 6 or 8) on the layer launch (``gfx950/layer.py``), eager v0.
+4, 5, 6 or 8) on the layer launch (``gfx950/layer.py``), eager v0.
 
 A step walks the layers as SGLang's backbone does, except for every run of covered
 layers (KDA attention + latent MoE: all but layer 0, which has a dense MLP, and the
@@ -167,10 +167,10 @@ CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a
     ),
 }
 # Sorted (lo, hi, cfg) row ranges overriding CFGS where its tiles need a second BLOCKS round or pad a row tile past b.
-# They keep all five tile stages in one round at every row count up to max(SUPPORTED_L) x REQ_BUCKETS[-1] (unit
+# They keep all five tile stages in one round at every row count up to MAX_WIDE_ROWS (unit
 # tested): 256's up takes 448 tasks anywhere in 129 .. 256 rows and 384's up and shared down 336 in 257 .. 384, so
 # their ranges span those whole; past 384 rows all five stages would overflow without the 385 .. 480 ranges.
-# Timed up to 448 rows; 449 .. 480 (only 8 tokens at 57 .. 60 requests) keep the 385 .. 448 tiles, which stay in one
+# Timed up to 448 rows; 449 .. 480 keep the 385 .. 448 tiles, which stay in one
 # round there, except in_proj, whose 224-row tiles would take 300 tasks: 256-row tiles, untimed.
 FRONT_ROW_RANGES = (
     (65, 96, "96:128:2:4:8"),
@@ -1034,7 +1034,7 @@ class Wide:
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
         self.peers_dsa_pre, self.half_dsa_pre = {}, {}
-        self._pool = None
+        self._pool = {}
         self._size(L, max_rows)
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
@@ -1116,9 +1116,12 @@ class Wide:
             restart=pk.write,
         )
 
-    def _bucket_sizes(self, b, L):
-        """Compute (cfg, gs1, half, scratch, half_dsa, scratch_dsa, half_dsa_pre,
-        scratch_dsa_pre, max_s1_nin, tl_kda, tl_dsa) for bucket ``b``."""
+    def _ensure(self, *, b, L):
+        """Peer buffer and activation buffers of bucket b (collective on first use:
+        every rank reaches it on the same step)."""
+        if b in self.bufs:
+            return self.bufs[b]
+        from sgl_amd_mono.common.peer import PeerBuffer
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
@@ -1127,7 +1130,7 @@ class Wide:
         gs1 = dpr.s1_cfg(b)
         half, half_dsa, half_dsa_pre = 0, 0, 0
         scratch, scratch_dsa, scratch_dsa_pre = 0, 0, 0
-        max_s1_nin = 0
+        s1_nin = 0
         tl_kda, tl_dsa = (
             set(),
             set(),
@@ -1187,92 +1190,12 @@ class Wide:
             )
             half_dsa_pre = max(half_dsa_pre, pl.peer_offsets[1])
             scratch_dsa_pre = max(scratch_dsa_pre, pl.scratch_bytes())
-            max_s1_nin = max(max_s1_nin, pk.nin)
-        return (
-            cfg,
-            gs1,
-            half,
-            scratch,
-            half_dsa,
-            scratch_dsa,
-            half_dsa_pre,
-            scratch_dsa_pre,
-            max_s1_nin,
-            tl_kda,
-            tl_dsa,
-        )
-
-    def _ensure_pool(self, L):
-        """Allocate one shared activation buffer pool sized for all buckets in
-        ``self.buckets``. Only one bucket executes at a time on the default stream.
-        Peer rings and scratch mailboxes are NEVER pooled across buckets because
-        region offsets depend on ``b`` and raw BF16 payloads of a larger bucket
-        would alias the monotonic epoch flags of a smaller bucket."""
-        if self._pool is not None:
-            return self._pool
-        from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
-
-        max_b = max(self.buckets)
-        max_s1_nin = 0
-        for pb in self.buckets:
-            _, _, _, _, _, _, _, _, nin, _, _ = self._bucket_sizes(pb, L)
-            max_s1_nin = max(max_s1_nin, nin)
-        dev, bf = self.device, torch.bfloat16
-
-        def z(*shape, dt=bf):
-            return torch.zeros(*shape, dtype=dt, device=dev)
-
-        self._pool = dict(
-            max_b=max_b,
-            mid=z(max_b, SL),
-            bank=z(max_b, 8, SL),
-            pout=[z(max_b, H), z(max_b, H)],
-            lat=z(max_b, LAT),
-            flat=[z(max_b * (LAT + H)), z(max_b * (LAT + H))],
-            ids=z(max_b, 16, dt=torch.int32),
-            w=z(max_b, 16, dt=torch.float32),
-            logits=z(max_b, E, dt=torch.float32),
-            cap=z(max_b, H),
-            core=z(max_b, k1.PROJ),
-            ip_buf=z(max_b, k1.NPROJ),
-            acc_u=z(max_b, SL),
-            # A single K slice overwrites its output and leaves it behind. Split-K
-            # adds into zero and clears on read, even across graph bucket changes.
-            out_o=torch.empty(max_b * H, dtype=bf, device=dev),
-            acc_o=z(max_b * H),
-            dsa_s1=z(max_b, max_s1_nin) if self.dsa_pre_layers else None,
-        )
-        _say(f"shared activation pool (max_b={max_b})")
-        return self._pool
-
-    def _ensure(self, *, b, L):
-        """Peer buffer and activation buffers of bucket b (collective on first use:
-        every rank reaches it on the same step)."""
-        if b in self.bufs:
-            return self.bufs[b]
+            # The Stage 1 kernel and the Gram cache use one row stride.
+            if s1_nin and s1_nin != pk.nin:
+                raise ValueError("DSA pre layers must share a Stage 1 width")
+            s1_nin = pk.nin
         from sgl_amd_mono.common import guard
-        from sgl_amd_mono.common.peer import PeerBuffer
-        from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
-        from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
-        from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
-        from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
-        (
-            cfg,
-            gs1,
-            half,
-            scratch,
-            half_dsa,
-            scratch_dsa,
-            half_dsa_pre,
-            scratch_dsa_pre,
-            max_s1_nin,
-            tl_kda,
-            tl_dsa,
-        ) = self._bucket_sizes(b, L)
-        dev, bf = self.device, torch.bfloat16
-        # Dedicated peer rings & scratch mailboxes per bucket so raw BF16 payloads
-        # of one bucket size never alias epoch mailboxes of another bucket size.
         self.half[b] = (
             half  # one layout for every variant: same halves, the guard's flags after both
         )
@@ -1283,11 +1206,7 @@ class Wide:
             # Dedicated peer ring for dsa_post so DSA mailbox flags never alias KDA raw BF16 payloads.
             self.half_dsa[b] = half_dsa
             self.peers_dsa[b] = PeerBuffer(
-                2 * half_dsa + guard.FLAG_BYTES,
-                self.group,
-                self.rank,
-                TP,
-                self.device,
+                2 * half_dsa + guard.FLAG_BYTES, self.group, self.rank, TP, self.device
             )
             self.peers_dsa[b].bytes.zero_()
         if self.dsa_pre_layers:
@@ -1301,6 +1220,29 @@ class Wide:
                 self.device,
             )
             self.peers_dsa_pre[b].bytes.zero_()
+        dev, bf = self.device, torch.bfloat16
+
+        # Decode buckets execute serially. Only activations can share storage:
+        # peer and scratch offsets depend on b, including the epoch flags.
+        shared = not _tl_dump() and self.buckets and b <= max(self.buckets)
+        pool = self._pool if shared else {}
+        capacity = max(self.buckets) if shared else b
+
+        def rows(key, *shape, dt=bf):
+            if key not in pool:
+                pool[key] = torch.zeros(capacity, *shape, dtype=dt, device=dev)
+            return pool[key][:b]
+
+        def accumulator(name, gemm, width):
+            # Split-K adds into zero and clears on read. A direct store leaves
+            # its result behind, including NaNs in a graph's padding rows.
+            return rows((name, gemm.ks > 1), width)
+
+        from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
+
+        # the routed latent and shared partials of a ping share one buffer: the column exit
+        # reduces the pair in one collective, as SGLang's fused front does
+        flat = [rows(("flat", i), LAT + H).view(-1) for i in range(2)]
         # the launch's hand-off mailboxes uncached (as the K3 launches): a consumer reads a line at its home memory,
         # not through the producer XCD's L2. A one-rank peer buffer, never freed while the process lives.
         scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)
@@ -1322,60 +1264,24 @@ class Wide:
         scr_dsa_pre = scr_dsa_pre_pb.bytes if scr_dsa_pre_pb is not None else None
         if scr_dsa_pre is not None:
             scr_dsa_pre.zero_()
-
-        use_pool = not _tl_dump() and bool(self.buckets) and b <= max(self.buckets)
-        if use_pool:
-            pool = self._ensure_pool(L)
-            flat = [pool["flat"][0][: b * (LAT + H)], pool["flat"][1][: b * (LAT + H)]]
-            bufs = dict(
-                cfg=cfg,
-                gs1=gs1,
-                mid=pool["mid"][:b],
-                bank=pool["bank"][:b],
-                pout=[pool["pout"][0][:b], pool["pout"][1][:b]],
-                lat=pool["lat"][:b],
-                flat=flat,
-                lat_p=[f[: b * LAT].view(b, LAT) for f in flat],
-                sh=[f[b * LAT :].view(b, H) for f in flat],
-                ids=pool["ids"][:b],
-                w=pool["w"][:b],
-                logits=pool["logits"][:b],
-                cap=pool["cap"][:b],
-                core=pool["core"][:b],
-                ip_buf=pool["ip_buf"][:b],
-                acc_u=pool["acc_u"][:b],
-                acc_o=pool["out_o" if cfg.oproj.ks == 1 else "acc_o"][: b * H],
-                dsa_s1=pool["dsa_s1"][:b] if self.dsa_pre_layers else None,
-            )
-        else:
-
-            def z(*shape, dt=bf):
-                return torch.zeros(*shape, dtype=dt, device=dev)
-
-            # the routed latent and shared partials of a ping share one buffer: the column exit
-            # reduces the pair in one collective, as SGLang's fused front does
-            flat = [z(b * (LAT + H)), z(b * (LAT + H))]
-            bufs = dict(
-                cfg=cfg,
-                gs1=gs1,
-                mid=z(b, SL),
-                bank=z(b, 8, SL),
-                pout=[z(b, H), z(b, H)],
-                lat=z(b, LAT),
-                flat=flat,
-                lat_p=[f[: b * LAT].view(b, LAT) for f in flat],
-                sh=[f[b * LAT :].view(b, H) for f in flat],
-                ids=z(b, 16, dt=torch.int32),
-                w=z(b, 16, dt=torch.float32),
-                logits=z(b, E, dt=torch.float32),
-                cap=z(b, H),
-                core=z(b, k1.PROJ),
-                ip_buf=z(b, k1.NPROJ),
-                acc_u=z(b, SL),
-                acc_o=z(b * H),
-                dsa_s1=z(b, max_s1_nin) if self.dsa_pre_layers else None,
-            )
-        bufs.update(
+        bufs = dict(
+            cfg=cfg,
+            gs1=gs1,
+            mid=rows("mid", SL),
+            bank=rows("bank", 8, SL),
+            pout=[rows(("pout", i), H) for i in range(2)],
+            lat=rows("lat", LAT),
+            flat=flat,
+            lat_p=[f[: b * LAT].view(b, LAT) for f in flat],
+            sh=[f[b * LAT :].view(b, H) for f in flat],
+            ids=rows("ids", 16, dt=torch.int32),
+            w=rows("w", 16, dt=torch.float32),
+            logits=rows("logits", E, dt=torch.float32),
+            cap=rows("cap", H),
+            core=rows("core", k1.PROJ),
+            ip_buf=accumulator("ip_buf", cfg.inp, k1.NPROJ),
+            acc_u=accumulator("acc_u", cfg.up, SL),
+            acc_o=accumulator("acc_o", cfg.oproj, H).view(-1),
             cnt=torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
             cnt_dsa=(
                 torch.zeros(
@@ -1388,13 +1294,14 @@ class Wide:
             ),
             cnt_dsa_pre=(
                 torch.zeros(
-                    dpr.counters(b, cfg.up, gs1, max_s1_nin),
+                    dpr.counters(b, cfg.up, gs1, s1_nin),
                     dtype=torch.int32,
                     device=dev,
                 )
                 if self.dsa_pre_layers
                 else None
             ),
+            dsa_s1=rows("dsa_s1", s1_nin) if self.dsa_pre_layers else None,
             scratch=scr,
             scratch_pb=scr_pb,
             scratch_dsa=scr_dsa,
