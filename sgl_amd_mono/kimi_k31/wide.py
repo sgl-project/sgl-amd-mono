@@ -29,7 +29,7 @@ import os
 
 import torch
 
-from sgl_amd_mono.kimi_k31.hot_reload import select_builder
+from sgl_amd_mono.common.hot_reload import select_builder
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {

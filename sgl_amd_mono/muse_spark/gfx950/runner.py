@@ -30,6 +30,7 @@ from pathlib import Path
 import torch
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.hot_reload import select_builder
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
@@ -932,7 +933,7 @@ class MuseMonoRunner:
 
                 pb = self.tpx_fused
                 rs, cs = w13.shape[1] // 2, w2.shape[1]
-                launch, lay = tpx_fp8x.build_fused(
+                launch, lay = select_builder(tpx_fp8x.build_fused)(
                     rows, TOP_K, MOE_HIDDEN, rs, cs, self.npes
                 )
                 launch(
