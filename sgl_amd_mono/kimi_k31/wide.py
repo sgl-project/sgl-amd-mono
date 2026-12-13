@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wide-row verify steps (R requests x L rows, R >= 2, L = the server's draft tokens,
-5, 6 or 8) on the layer launch (``gfx950/layer.py``), eager v0.
+4, 5, 6 or 8) on the layer launch (``gfx950/layer.py``), eager v0.
 
 A step walks the layers as SGLang's backbone does, except for every run of covered
 layers (KDA attention + latent MoE: all but layer 0, which has a dense MLP, and the
@@ -123,9 +123,10 @@ SGLANG_READS = {
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
 # Requests a bucket holds. The launch's sort serves only a step that fills its bucket (else aiter runs its
 # own sort on every MoE layer), so every request count up to 32 is a bucket.
-REQ_BUCKETS = (*range(2, 33), *range(36, 61, 4))
-SUPPORTED_L = (5, 6, 8)
-BUCKETS = tuple(8 * r for r in REQ_BUCKETS)
+REQ_BUCKETS = (*range(2, 33), *range(36, 81, 4), 88, 96, 112, 120)
+SUPPORTED_L = (4, 5, 6, 8)
+MAX_WIDE_ROWS = 480  # SORT_MAX_ROWS_AUX16 and tile table ceiling
+BUCKETS = tuple(8 * r for r in REQ_BUCKETS if 8 * r <= MAX_WIDE_ROWS)
 CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a bucket of b rows takes
     # the smallest key >= b (the largest key past them all), then the *_ROW_RANGES overrides below
     16: (
@@ -166,22 +167,23 @@ CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a
     ),
 }
 # Sorted (lo, hi, cfg) row ranges overriding CFGS where its tiles need a second BLOCKS round or pad a row tile past b.
-# They keep all five tile stages in one round at every row count up to max(SUPPORTED_L) x REQ_BUCKETS[-1] (unit
+# They keep all five tile stages in one round at every row count up to MAX_WIDE_ROWS (unit
 # tested): 256's up takes 448 tasks anywhere in 129 .. 256 rows and 384's up and shared down 336 in 257 .. 384, so
 # their ranges span those whole; past 384 rows all five stages would overflow without the 385 .. 480 ranges.
-# Timed up to 448 rows; 449 .. 480 (only 8 tokens at 57 .. 60 requests) keep the 385 .. 448 tiles, which stay in one
+# Timed up to 448 rows; 449 .. 480 keep the 385 .. 448 tiles, which stay in one
 # round there, except in_proj, whose 224-row tiles would take 300 tasks: 256-row tiles, untimed.
 FRONT_ROW_RANGES = (
     (65, 96, "96:128:2:4:8"),
-    (129, 191, "96:128:2:4:4"),
-    (192, 192, "64:128:2:4:4"),
-    (193, 288, "96:128:2:4:4"),
+    (129, 192, "96:128:2:4:4"),
+    (193, 256, "128:128:2:4:4"),
+    (257, 320, "160:128:2:4:4"),
     (385, 480, "160:128:2:4:4"),
 )
 INP_ROW_RANGES = (
     (65, 96, "96:128:2:4:4"),
     (129, 192, "192:128:4:2:4"),
     (193, 256, "128:128:2:4:2"),
+    (257, 320, "160:128:2:4:2"),
     (385, 448, "224:128:2:4:2"),
     (449, 480, "256:128:4:2:2"),
 )
@@ -190,22 +192,24 @@ UP_ROW_RANGES = (
     (65, 96, "96:64:2:4:8"),
     (129, 192, "96:64:2:4:8"),
     (193, 256, "128:64:4:2:8"),
-    (257, 288, "96:64:2:4:4"),
-    (289, 384, "96:128:2:4:8"),
+    (257, 320, "160:64:2:4:8"),
+    (321, 384, "96:128:2:4:8"),
     (385, 480, "128:128:2:4:8"),
 )
 SDOWN_ROW_RANGES = (
-    (257, 288, "96:128:2:4:1"),
-    (289, 384, "192:64:4:2:1"),
+    (129, 192, "96:128:2:4:1"),
+    (193, 256, "128:128:2:4:1"),
+    (257, 320, "160:128:2:4:1"),
+    (321, 384, "192:64:4:2:1"),
     (385, 480, "128:128:2:4:1"),
 )
 _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 # OPT_ROW_FIT (kimi_k31.opt): row tiles cut to the bucket where the tuned ones compute rows past it (a tile's MFMAs
-# run on its padding rows too). At 129 .. 192 rows o_proj and the shared down take two 128-row tiles a column
-# tile: 256 rows of work for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs.
-# Timed at 140 and 144 rows; in_proj / front tiles on a 1 x 8 wave grid (112 or 144 rows) were slower.
+# run on its padding rows too). At 129 .. 192 rows o_proj takes two 128-row tiles a column tile: 256 rows of work
+# for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs. Shared down already uses
+# fitted 96/128/160 x 128 tiles in SDOWN_ROW_RANGES (112 tasks so OPT_TAIL_GROUPS fits up to 320 rows).
 FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
-FIT_SDOWN = ((129, 192, "96:64:2:4:1"),)
+FIT_SDOWN = ()
 # OPT_FRONT_COLS (kimi_k31.opt): at 97 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256
 # CTAs, each loading a 128-row x tile and a 128-row weight tile a K step. 96-column tiles are 22 x 8 = 176 tasks
 # with 3/4 of the weight bytes and MFMAs a task: the tile GEMM alone 21.3 -> 18.2 us at 120 rows, the launch
@@ -263,7 +267,7 @@ def req_buckets() -> tuple:
 
 
 def buckets(L: int = 8, *, max_rows: int | None = None) -> tuple:
-    bs = tuple(L * r for r in req_buckets())
+    bs = tuple(L * r for r in req_buckets() if NARROW < L * r <= MAX_WIDE_ROWS)
     if max_rows is None:
         return bs
     top = next((b for b in bs if b >= max_rows), bs[-1])
@@ -332,9 +336,19 @@ def widths_at(L: int, *, use_env: bool = True) -> tuple:
     SGLang's own path."""
     if L not in SUPPORTED_L:
         return ()
-    rs = req_buckets() if use_env else REQ_BUCKETS
-    lo = max((x for x in REQ_BUCKETS if x < rs[0]), default=1)
-    return tuple(L * r for r in range(max(2, lo + 1), rs[-1] + 1) if L * r > NARROW)
+    rs = tuple(
+        r
+        for r in (req_buckets() if use_env else REQ_BUCKETS)
+        if NARROW < L * r <= MAX_WIDE_ROWS
+    )
+    if not rs:
+        return ()
+    lo = max((x for x in REQ_BUCKETS if x < rs[0] and L * x > NARROW), default=1)
+    return tuple(
+        L * r
+        for r in range(max(2, lo + 1), rs[-1] + 1)
+        if NARROW < L * r <= MAX_WIDE_ROWS
+    )
 
 
 def wide_widths(*, use_env: bool = True) -> tuple:
@@ -1020,6 +1034,7 @@ class Wide:
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
         self.peers_dsa_pre, self.half_dsa_pre = {}, {}
+        self._pool = {}
         self._size(L, max_rows)
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
@@ -1115,7 +1130,7 @@ class Wide:
         gs1 = dpr.s1_cfg(b)
         half, half_dsa, half_dsa_pre = 0, 0, 0
         scratch, scratch_dsa, scratch_dsa_pre = 0, 0, 0
-        max_s1_nin = 0
+        s1_nin = 0
         tl_kda, tl_dsa = (
             set(),
             set(),
@@ -1175,7 +1190,10 @@ class Wide:
             )
             half_dsa_pre = max(half_dsa_pre, pl.peer_offsets[1])
             scratch_dsa_pre = max(scratch_dsa_pre, pl.scratch_bytes())
-            max_s1_nin = max(max_s1_nin, pk.nin)
+            # The Stage 1 kernel and the Gram cache use one row stride.
+            if s1_nin and s1_nin != pk.nin:
+                raise ValueError("DSA pre layers must share a Stage 1 width")
+            s1_nin = pk.nin
         from sgl_amd_mono.common import guard
 
         self.half[b] = (
@@ -1204,14 +1222,27 @@ class Wide:
             self.peers_dsa_pre[b].bytes.zero_()
         dev, bf = self.device, torch.bfloat16
 
-        def z(*shape, dt=bf):
-            return torch.zeros(*shape, dtype=dt, device=dev)
+        # Decode buckets execute serially. Only activations can share storage:
+        # peer and scratch offsets depend on b, including the epoch flags.
+        shared = not _tl_dump() and self.buckets and b <= max(self.buckets)
+        pool = self._pool if shared else {}
+        capacity = max(self.buckets) if shared else b
+
+        def rows(key, *shape, dt=bf):
+            if key not in pool:
+                pool[key] = torch.zeros(capacity, *shape, dtype=dt, device=dev)
+            return pool[key][:b]
+
+        def accumulator(name, gemm, width):
+            # Split-K adds into zero and clears on read. A direct store leaves
+            # its result behind, including NaNs in a graph's padding rows.
+            return rows((name, gemm.ks > 1), width)
 
         from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
 
         # the routed latent and shared partials of a ping share one buffer: the column exit
         # reduces the pair in one collective, as SGLang's fused front does
-        flat = [z(b * (LAT + H)), z(b * (LAT + H))]
+        flat = [rows(("flat", i), LAT + H).view(-1) for i in range(2)]
         # the launch's hand-off mailboxes uncached (as the K3 launches): a consumer reads a line at its home memory,
         # not through the producer XCD's L2. A one-rank peer buffer, never freed while the process lives.
         scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)
@@ -1236,21 +1267,21 @@ class Wide:
         bufs = dict(
             cfg=cfg,
             gs1=gs1,
-            mid=z(b, SL),
-            bank=z(b, 8, SL),
-            pout=[z(b, H), z(b, H)],
-            lat=z(b, LAT),
+            mid=rows("mid", SL),
+            bank=rows("bank", 8, SL),
+            pout=[rows(("pout", i), H) for i in range(2)],
+            lat=rows("lat", LAT),
             flat=flat,
             lat_p=[f[: b * LAT].view(b, LAT) for f in flat],
             sh=[f[b * LAT :].view(b, H) for f in flat],
-            ids=z(b, 16, dt=torch.int32),
-            w=z(b, 16, dt=torch.float32),
-            logits=z(b, E, dt=torch.float32),
-            cap=z(b, H),
-            core=z(b, k1.PROJ),
-            ip_buf=z(b, k1.NPROJ),
-            acc_u=z(b, SL),
-            acc_o=z(b * H),
+            ids=rows("ids", 16, dt=torch.int32),
+            w=rows("w", 16, dt=torch.float32),
+            logits=rows("logits", E, dt=torch.float32),
+            cap=rows("cap", H),
+            core=rows("core", k1.PROJ),
+            ip_buf=accumulator("ip_buf", cfg.inp, k1.NPROJ),
+            acc_u=accumulator("acc_u", cfg.up, SL),
+            acc_o=accumulator("acc_o", cfg.oproj, H).view(-1),
             cnt=torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
             cnt_dsa=(
                 torch.zeros(
@@ -1263,14 +1294,14 @@ class Wide:
             ),
             cnt_dsa_pre=(
                 torch.zeros(
-                    dpr.counters(b, cfg.up, gs1, max_s1_nin),
+                    dpr.counters(b, cfg.up, gs1, s1_nin),
                     dtype=torch.int32,
                     device=dev,
                 )
                 if self.dsa_pre_layers
                 else None
             ),
-            dsa_s1=z(b, max_s1_nin) if self.dsa_pre_layers else None,
+            dsa_s1=rows("dsa_s1", s1_nin) if self.dsa_pre_layers else None,
             scratch=scr,
             scratch_pb=scr_pb,
             scratch_dsa=scr_dsa,
