@@ -137,3 +137,60 @@ def test_muse_layout_and_cross_model_isolation(tmp_path, monkeypatch, change):
     assert forward() == "stock"
     with pytest.raises(ValueError, match="expected one of"):
         snapshot(path, "kimi_k31")
+
+
+def test_wide_restores_buckets_only_at_forward_boundaries(monkeypatch):
+    import torch
+
+    from sgl_amd_mono.kimi_k31.gfx950 import stages
+    from sgl_amd_mono.kimi_k31.wide import Wide
+
+    def sort_init(buf, rows, kind):
+        assert kind == "aux16"
+        buf.fill_(rows)
+
+    monkeypatch.setattr(
+        stages, "moe_front", SimpleNamespace(sort_init=sort_init), raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    wide = object.__new__(Wide)
+    wide.tabs = {"old": 1}
+    pool = torch.full((8,), float("nan"))
+    private = torch.full((4,), float("nan"))
+    wide.bufs = {
+        8: dict(
+            acc_o=pool,
+            acc_u=pool.clone(),
+            ip_buf=pool.clone(),
+            scratch=torch.ones(8),
+            cnt=torch.ones(2),
+            sort=torch.ones(4),
+            sortv={"kind": "aux16"},
+        ),
+        4: dict(acc_o=private, scratch_dsa=torch.ones(4), cnt_dsa=None, sortv=None),
+    }
+
+    def run():
+        return wide._ensure(b=8, L=4)
+
+    def check_clean(bufs):
+        assert bufs["acc_o"] is pool and wide.bufs[4]["acc_o"] is private
+        for key in ("ip_buf", "acc_u", "acc_o", "scratch", "cnt"):
+            assert not bufs[key].any()
+        assert not private.any() and not wide.bufs[4]["scratch_dsa"].any()
+        assert (bufs["sort"] == 8).all() and not wide.tabs
+
+    base = _builder("kda")
+    swap = candidate_forward(run, base, _builder("edit"), layout=layout)
+    assert run()["acc_o"].isnan().all()
+    check_clean(swap())
+    pool.fill_(7)
+    private.fill_(float("nan"))
+    wide.tabs["rebuilt"] = 1
+    assert (swap()["acc_o"] == 7).all() and wide.tabs
+    check_clean(run())
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="warm up"):
+        swap()
+    assert run()["acc_o"] is pool

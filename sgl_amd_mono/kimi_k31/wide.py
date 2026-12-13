@@ -29,7 +29,7 @@ import os
 
 import torch
 
-from sgl_amd_mono.common.hot_reload import select_builder
+from sgl_amd_mono.common.hot_reload import forward_revision, select_builder
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
@@ -974,9 +974,41 @@ class Wide:
             restart=pk.write,
         )
 
+    _reload_revision = None
+
+    def _reset_for_reload(self, revision):
+        """Restore resting values once, in eager warmup before graph recapture."""
+        from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
+
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("warm up the wide launch before capturing a new forward")
+        # The installed cfg and layouts stay fixed. Keep the addresses, including
+        # those of private debug buckets, on both candidate entry and restore.
+        self._reload_revision = revision
+        self.tabs.clear()
+        for b, bufs in self.bufs.items():
+            for key in (
+                "ip_buf",
+                "acc_u",
+                "acc_o",
+                "scratch",
+                "scratch_dsa",
+                "scratch_dsa_pre",
+                "cnt",
+                "cnt_dsa",
+                "cnt_dsa_pre",
+            ):
+                if bufs.get(key) is not None:
+                    bufs[key].zero_()
+            if bufs["sortv"] is not None:
+                mf.sort_init(bufs["sort"], b, bufs["sortv"]["kind"])
+
     def _ensure(self, *, b, L):
         """Peer buffer and activation buffers of bucket b (collective on first use:
         every rank reaches it on the same step)."""
+        revision = forward_revision()
+        if revision is not self._reload_revision:
+            self._reset_for_reload(revision)
         if b in self.bufs:
             return self.bufs[b]
         from sgl_amd_mono.common.peer import PeerBuffer

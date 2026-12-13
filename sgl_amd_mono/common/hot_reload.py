@@ -30,6 +30,12 @@ def select_builder(original):
     return candidate[1]
 
 
+def forward_revision():
+    """An opaque identity for a live edit, without retaining its code on restore."""
+    candidate = _CANDIDATE.get()
+    return candidate[2] if candidate is not None else None
+
+
 def candidate_forward(original, installed, replacement, *, layout):
     if not callable(installed) or not callable(replacement) or replacement is installed:
         raise ValueError("expected a new launch builder")
@@ -51,9 +57,11 @@ def candidate_forward(original, installed, replacement, *, layout):
             selected = True
         return launch, plan
 
+    candidate = (installed, checked, object())
+
     @functools.wraps(original)
     def forward(*args, **kwargs):
-        token = _CANDIDATE.set((installed, checked))
+        token = _CANDIDATE.set(candidate)
         try:
             return original(*args, **kwargs)
         finally:
