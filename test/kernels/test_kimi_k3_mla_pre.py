@@ -8,6 +8,7 @@ the projection SGLang computes from it: fused_qkv_a's latent, q / kv RMSNorm
 g_proj / wk / weights_proj from x. Each against its reference by cosine; stage
 2 also against its own normed input, so a stage-1 norm error cannot hide it."""
 
+import os
 import unittest
 
 import torch
@@ -30,6 +31,119 @@ def _cos(a, b):
 def _rms(x, w, eps):
     x = x.float()
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w.float()
+
+
+def _quant_row_fp8(weight_bf16):
+    weight_f32 = weight_bf16.float()
+    scale = (weight_f32.abs().amax(dim=1) / 448.0).clamp(min=1e-12).contiguous()
+    quant = (weight_f32 / scale.unsqueeze(1)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return quant.contiguous(), scale
+
+
+def _fp8_stock_linear(x_bf16, w_q, w_s):
+    # Stock SGLang Quark W8A8 dynamic per-token FP8 linear on ROCm.
+    from sglang.srt.layers.quantization.fp8_utils import (
+        apply_fp8_linear,
+        use_aiter_bpreshuffle_gemm,
+    )
+
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    n_rows = w_q.shape[0]
+    w_packed = wfmt.preshuffle_fp8(w_q) if use_aiter_bpreshuffle_gemm(n_rows) else w_q
+    return apply_fp8_linear(
+        x_bf16,
+        w_packed.t(),
+        w_s.unsqueeze(1),
+        use_per_token_if_dynamic=True,
+    )
+
+
+def _pack_proj_weight(*, w_bf, fmt, wfmt, tiled):
+    if fmt == wfmt.BF16:
+        w = wfmt.tile_bf16(w_bf) if tiled else w_bf
+        return w, None, None, w_bf
+    w_q, w_s = _quant_row_fp8(w_bf)
+    w = wfmt.preshuffle_fp8(w_q) if fmt == wfmt.FP8_SHUFFLED else w_q
+    w_d = (w_q.float() * w_s.unsqueeze(1)).to(BF)
+    return w, w_s, w_q, w_d
+
+
+def _prepare_no_indexer_weights(
+    *, mp, wfmt, hidden, dev, qkv_fmt, qb_fmt, use_qn, tiled
+):
+    ares_nw = (1.0 + 0.1 * torch.randn(hidden, device=dev)).to(BF)
+    ares_qk = (0.1 * torch.randn(hidden, device=dev)).to(BF)
+    in_nw = (1.0 + 0.1 * torch.randn(hidden, device=dev)).to(BF)
+    q_nw = (1.0 + 0.1 * torch.randn(mp.QL, device=dev)).to(BF)
+    kv_nw = (1.0 + 0.1 * torch.randn(mp.KV, device=dev)).to(BF)
+    w_qkv_bf = 0.05 * torch.randn(mp.LATW, hidden, device=dev, dtype=BF)
+    w_g_bf = 0.05 * torch.randn(mp.GATE, hidden, device=dev, dtype=BF)
+    w_qb_bf = 0.05 * torch.randn(mp.QB, mp.QL, device=dev, dtype=BF)
+    w_kc = 0.05 * torch.randn(mp.NHQ, mp.QN, mp.KV, device=dev, dtype=BF)
+    w_qkv, w_qkv_s, w_qkv_q, w_qkv_d = _pack_proj_weight(
+        w_bf=w_qkv_bf, fmt=qkv_fmt, wfmt=wfmt, tiled=tiled
+    )
+    w_g, w_g_s, w_g_q, w_g_d = _pack_proj_weight(
+        w_bf=w_g_bf, fmt=qkv_fmt, wfmt=wfmt, tiled=tiled
+    )
+    w_qb, w_qb_s, w_qb_q, w_qb_d = _pack_proj_weight(
+        w_bf=w_qb_bf, fmt=qb_fmt, wfmt=wfmt, tiled=tiled
+    )
+    weights = {
+        "ares_nw": ares_nw, "ares_qk": ares_qk, "in_nw": in_nw,
+        "w_qkv": w_qkv, "w_qkv_s": w_qkv_s, "w_g": w_g, "w_g_s": w_g_s,
+        "w_qb": w_qb, "w_qb_s": w_qb_s, "q_nw": q_nw, "kv_nw": kv_nw,
+    }  # fmt: skip
+    if use_qn:
+        weights["w_kc"] = w_kc.transpose(1, 2).contiguous().view(mp.NHQ * mp.KV, mp.QN)
+    ref = {
+        "ares_nw": ares_nw, "ares_qk": ares_qk, "in_nw": in_nw,
+        "q_nw": q_nw, "kv_nw": kv_nw, "w_kc": w_kc,
+        "w_qkv_d": w_qkv_d, "w_g_d": w_g_d, "w_qb_d": w_qb_d,
+        "w_qkv_q": w_qkv_q, "w_qkv_s": w_qkv_s, "w_g_q": w_g_q, "w_g_s": w_g_s,
+        "w_qb_q": w_qb_q, "w_qb_s": w_qb_s,
+    }  # fmt: skip
+    return weights, ref
+
+
+def _no_indexer_reference(
+    *, mp, prefix, blocks_ref, nblocks, key, ref, use_qn, stock_fp8: bool
+):
+    s_tok = prefix.shape[0]
+    srcs = [blocks_ref[:, idx, :] for idx in range(nblocks)] + [prefix]
+    stack = torch.stack(srcs, dim=1)
+    wgts = torch.softmax(
+        (_rms(stack, ref["ares_nw"], key.eps) * ref["ares_qk"].float()).sum(dim=-1),
+        dim=-1,
+    )
+    mixed = (wgts.unsqueeze(-1) * stack.float()).sum(dim=1)
+    x_in = _rms(mixed, ref["in_nw"], key.out_eps).to(BF)
+    if stock_fp8 and ref["w_qkv_q"] is not None:
+        lat = _fp8_stock_linear(x_in, ref["w_qkv_q"], ref["w_qkv_s"])
+        gate_ref = _fp8_stock_linear(x_in, ref["w_g_q"], ref["w_g_s"])
+    else:
+        lat = (x_in.float() @ ref["w_qkv_d"].float().T).to(BF)
+        gate_ref = (x_in.float() @ ref["w_g_d"].float().T).to(BF)
+    ql_n = _rms(lat[:, : mp.QL], ref["q_nw"], key.q_eps).to(BF)
+    kn_ref = _rms(lat[:, mp.QL : mp.QL + mp.KV], ref["kv_nw"], key.kv_eps).to(BF)
+    if stock_fp8 and ref["w_qb_q"] is not None:
+        q_ref = _fp8_stock_linear(ql_n, ref["w_qb_q"], ref["w_qb_s"])
+    else:
+        q_ref = (ql_n.float() @ ref["w_qb_d"].float().T).to(BF)
+    want = {"q": q_ref, "latent": lat[:, mp.QL :], "k_nope": kn_ref, "gate": gate_ref}
+    if use_qn:
+        want["qn"] = (
+            torch.bmm(
+                q_ref.view(s_tok, mp.NHQ, mp.QHD)[:, :, : mp.QN]
+                .transpose(0, 1)
+                .float(),
+                ref["w_kc"].float(),
+            )
+            .transpose(0, 1)
+            .to(BF)
+        )
+    return want
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "needs a GPU")
@@ -173,85 +287,42 @@ class TestMlaPre(CustomTestCase):
         from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
         from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
         from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
+        from sgl_amd_mono.kimi_k3.spec import NUMERICS
 
         torch.manual_seed(0)
         dev = torch.device("cuda", 0)
-
-        def quant_row(weight_bf16):
-            weight_f32 = weight_bf16.float()
-            scale = (weight_f32.abs().amax(dim=1) / 448.0).clamp(min=1e-12).contiguous()
-            quant = (
-                (weight_f32 / scale.unsqueeze(1))
-                .clamp(-448, 448)
-                .to(torch.float8_e4m3fn)
-            )
-            return quant.contiguous(), scale
-
+        cos_min = NUMERICS.bound("mla_pre_fp8.out.cosine")
+        rel_max = NUMERICS.bound("mla_pre_fp8.out.rel")
+        stock_cos_min = NUMERICS.bound("mla_pre_fp8.stock.cosine")
+        stock_rel_max = NUMERICS.bound("mla_pre_fp8.stock.rel")
         nblocks = 4
-        # (rows, format, absorb, bf16 weights in wfmt.tile_bf16 tiles)
+        quick = os.environ.get("MONO_CI_QUICK_KERNELS") == "1"
+        fp8_rows = (1, 8) if quick else tuple(range(1, 9))
         cases = [
-            (1, wfmt.BF16, False, False),
-            (8, wfmt.BF16, True, True),
-            (1, wfmt.FP8, True, False),
-            (8, wfmt.FP8, True, False),
-            (8, wfmt.FP8_SHUFFLED, True, False),
+            (1, wfmt.BF16, wfmt.BF16, False, False, nblocks),
+            (8, wfmt.BF16, wfmt.BF16, True, True, nblocks),
+            *((s, wfmt.FP8, wfmt.FP8, True, False, nblocks) for s in fp8_rows),
+            *(
+                (s, wfmt.FP8_SHUFFLED, wfmt.FP8_SHUFFLED, True, False, nblocks)
+                for s in fp8_rows
+            ),
+            (4, wfmt.FP8_SHUFFLED, wfmt.BF16, False, False, nblocks),
+            (4, wfmt.BF16, wfmt.FP8_SHUFFLED, True, False, -1),
+            (2, wfmt.FP8, wfmt.BF16, False, False, -1),
         ]
-        for s_tok, fmt, use_qn, tiled in cases:
-            ares_nw = (1.0 + 0.1 * torch.randn(HIDDEN, device=dev)).to(BF)
-            ares_qk = (0.1 * torch.randn(HIDDEN, device=dev)).to(BF)
-            in_nw = (1.0 + 0.1 * torch.randn(HIDDEN, device=dev)).to(BF)
-            q_nw = (1.0 + 0.1 * torch.randn(mp.QL, device=dev)).to(BF)
-            kv_nw = (1.0 + 0.1 * torch.randn(mp.KV, device=dev)).to(BF)
-            w_qkv_bf = 0.05 * torch.randn(mp.LATW, HIDDEN, device=dev, dtype=BF)
-            w_g_bf = 0.05 * torch.randn(mp.GATE, HIDDEN, device=dev, dtype=BF)
-            w_qb_bf = 0.05 * torch.randn(mp.QB, mp.QL, device=dev, dtype=BF)
-            w_kc = 0.05 * torch.randn(mp.NHQ, mp.QN, mp.KV, device=dev, dtype=BF)
-            if fmt == wfmt.BF16:
-                tile = wfmt.tile_bf16 if tiled else (lambda t: t)
-                w_qkv, w_qkv_s, w_qkv_d = tile(w_qkv_bf), None, w_qkv_bf
-                w_g, w_g_s, w_g_d = tile(w_g_bf), None, w_g_bf
-                w_qb, w_qb_s, w_qb_d = tile(w_qb_bf), None, w_qb_bf
-            else:
-                w_qkv_q, w_qkv_s = quant_row(w_qkv_bf)
-                w_g_q, w_g_s = quant_row(w_g_bf)
-                w_qb_q, w_qb_s = quant_row(w_qb_bf)
-                w_qkv = (
-                    wfmt.preshuffle_fp8(w_qkv_q)
-                    if fmt == wfmt.FP8_SHUFFLED
-                    else w_qkv_q
-                )
-                w_g = wfmt.preshuffle_fp8(w_g_q) if fmt == wfmt.FP8_SHUFFLED else w_g_q
-                w_qb = (
-                    wfmt.preshuffle_fp8(w_qb_q) if fmt == wfmt.FP8_SHUFFLED else w_qb_q
-                )
-                w_qkv_d = (w_qkv_q.float() * w_qkv_s.unsqueeze(1)).to(BF)
-                w_g_d = (w_g_q.float() * w_g_s.unsqueeze(1)).to(BF)
-                w_qb_d = (w_qb_q.float() * w_qb_s.unsqueeze(1)).to(BF)
-            weights = {
-                "ares_nw": ares_nw,
-                "ares_qk": ares_qk,
-                "in_nw": in_nw,
-                "w_qkv": w_qkv,
-                "w_qkv_s": w_qkv_s,
-                "w_g": w_g,
-                "w_g_s": w_g_s,
-                "w_qb": w_qb,
-                "w_qb_s": w_qb_s,
-                "q_nw": q_nw,
-                "kv_nw": kv_nw,
-            }
-            if use_qn:
-                weights["w_kc"] = (
-                    w_kc.transpose(1, 2).contiguous().view(mp.NHQ * mp.KV, mp.QN)
-                )
+        for s_tok, qkv_fmt, qb_fmt, use_qn, tiled, write_idx in cases:
+            weights, ref = _prepare_no_indexer_weights(
+                mp=mp, wfmt=wfmt, hidden=HIDDEN, dev=dev, qkv_fmt=qkv_fmt, qb_fmt=qb_fmt,
+                use_qn=use_qn, tiled=tiled,
+            )  # fmt: skip
             key = mp.MlaPreBuild(
                 tokens=s_tok,
                 nblocks=nblocks,
                 qn=use_qn,
                 has_indexer=False,
-                qkv_fmt=fmt,
-                qb_fmt=fmt,
-                write_idx=nblocks,
+                qkv_fmt=qkv_fmt,
+                qb_fmt=qb_fmt,
+                write_idx=write_idx,
                 tiled=tiled,
             )
             scratch = torch.zeros(mp.scratch_bytes(key), dtype=torch.uint8, device=dev)
@@ -268,6 +339,7 @@ class TestMlaPre(CustomTestCase):
             for _ in range(2):
                 epoch += 1
                 prefix = torch.randn(s_tok, HIDDEN, dtype=BF, device=dev)
+                prefix_ref = prefix.clone()
                 blocks = torch.randn(s_tok, nblocks + 2, HIDDEN, dtype=BF, device=dev)
                 blocks_ref = blocks.clone()
                 mp.mla_pre_launch(
@@ -281,45 +353,130 @@ class TestMlaPre(CustomTestCase):
                     epoch=epoch,
                 )
                 torch.cuda.synchronize()
-                srcs = [blocks_ref[:, idx, :] for idx in range(nblocks)] + [prefix]
-                stack = torch.stack(srcs, dim=1)
-                wgts = torch.softmax(
-                    (_rms(stack, ares_nw, key.eps) * ares_qk.float()).sum(dim=-1),
-                    dim=-1,
-                )
-                mixed = (wgts.unsqueeze(-1) * stack.float()).sum(dim=1).to(BF)
-                x_in = _rms(mixed, in_nw, key.out_eps).to(BF)
-                lat = (x_in.float() @ w_qkv_d.float().T).to(BF)
-                gate_ref = (x_in.float() @ w_g_d.float().T).to(BF)
-                ql_n = _rms(lat[:, : mp.QL], q_nw, key.q_eps).to(BF)
-                kn_ref = _rms(lat[:, mp.QL : mp.QL + mp.KV], kv_nw, key.kv_eps).to(BF)
-                q_ref = (ql_n.float() @ w_qb_d.float().T).to(BF)
-                checks = [
-                    (out["q"], q_ref),
-                    (out["latent"], lat[:, mp.QL :]),
-                    (out["k_nope"], kn_ref),
-                    (out["gate"], gate_ref),
-                ]
-                if use_qn:
-                    qn_ref = (
-                        torch.bmm(
-                            q_ref.view(s_tok, mp.NHQ, mp.QHD)[:, :, : mp.QN]
-                            .transpose(0, 1)
-                            .float(),
-                            w_kc.float(),
+                self.assertTrue(torch.equal(prefix, prefix_ref))
+                has_fp8 = qkv_fmt != wfmt.BF16 or qb_fmt != wfmt.BF16
+                ref_modes = (False, True) if has_fp8 else (False,)
+                for stock_fp8 in ref_modes:
+                    c_min = stock_cos_min if stock_fp8 else cos_min
+                    r_max = stock_rel_max if stock_fp8 else rel_max
+                    want_map = _no_indexer_reference(
+                        mp=mp, prefix=prefix_ref, blocks_ref=blocks_ref,
+                        nblocks=nblocks, key=key, ref=ref, use_qn=use_qn,
+                        stock_fp8=stock_fp8,
+                    )  # fmt: skip
+                    for name, want in want_map.items():
+                        got = out[name]
+                        cos = _cos(got, want)
+                        self.assertGreater(
+                            cos,
+                            c_min,
+                            (s_tok, qkv_fmt, qb_fmt, use_qn, stock_fp8, name, cos),
                         )
-                        .transpose(0, 1)
-                        .to(BF)
+                        rel = (
+                            (got.float() - want.float()).norm() / want.float().norm()
+                        ).item()
+                        self.assertLess(
+                            rel,
+                            r_max,
+                            (s_tok, qkv_fmt, qb_fmt, use_qn, stock_fp8, name, rel),
+                        )
+                if write_idx >= 0:
+                    self.assertTrue(torch.equal(blocks[:, write_idx, :], prefix_ref))
+                    for idx in range(blocks.shape[1]):
+                        if idx != write_idx:
+                            self.assertTrue(
+                                torch.equal(blocks[:, idx, :], blocks_ref[:, idx, :])
+                            )
+                else:
+                    self.assertTrue(torch.equal(blocks, blocks_ref))
+
+    def test_fp8_no_indexer_cuda_graph_replay_across_widths(self):
+        from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
+        from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+        from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
+
+        torch.manual_seed(7)
+        dev = torch.device("cuda", 0)
+        nblocks = 4
+        weights, _ = _prepare_no_indexer_weights(
+            mp=mp, wfmt=wfmt, hidden=HIDDEN, dev=dev,
+            qkv_fmt=wfmt.FP8_SHUFFLED, qb_fmt=wfmt.FP8_SHUFFLED,
+            use_qn=True, tiled=False,
+        )  # fmt: skip
+        epoch = torch.zeros(1, dtype=torch.int32, device=dev)
+        keys = {
+            s_tok: mp.MlaPreBuild(
+                tokens=s_tok, nblocks=nblocks, qn=True, has_indexer=False,
+                qkv_fmt=wfmt.FP8_SHUFFLED, qb_fmt=wfmt.FP8_SHUFFLED, write_idx=nblocks,
+            )
+            for s_tok in (1, 8)
+        }  # fmt: skip
+        # Serving shares one runner.scratch allocation across widths.
+        scratch = torch.zeros(
+            max(mp.scratch_bytes(k) for k in keys.values()),
+            dtype=torch.uint8,
+            device=dev,
+        )
+        graphs = {}
+        for s_tok, key in keys.items():
+            prefix = torch.randn(s_tok, HIDDEN, dtype=BF, device=dev)
+            blocks = torch.randn(s_tok, nblocks + 2, HIDDEN, dtype=BF, device=dev)
+            out = {
+                "q": torch.empty(s_tok, mp.QB, dtype=BF, device=dev),
+                "latent": torch.empty(s_tok, mp.KV + mp.ROPE, dtype=BF, device=dev),
+                "k_nope": torch.empty(s_tok, mp.KV, dtype=BF, device=dev),
+                "gate": torch.empty(s_tok, mp.GATE, dtype=BF, device=dev),
+                "qn": torch.empty(s_tok, mp.NHQ, mp.KV, dtype=BF, device=dev),
+            }
+            epoch.add_(1)
+            mp.mla_pre_launch(
+                key, prefix=prefix, blocks=blocks, w=weights, out=out,
+                scratch=scratch, layer=3, epoch=epoch,
+            )  # fmt: skip
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                epoch.add_(1)
+                mp.mla_pre_launch(
+                    key, prefix=prefix, blocks=blocks, w=weights, out=out,
+                    scratch=scratch, layer=3, epoch=epoch,
+                )  # fmt: skip
+            graphs[s_tok] = (key, prefix, blocks, out, graph)
+
+        def _raw_bytes(t: torch.Tensor) -> torch.Tensor:
+            return t.contiguous().view(torch.uint8)
+
+        for s_tok in (8, 1, 8):
+            key, prefix, blocks, out, graph = graphs[s_tok]
+            fresh_prefix = torch.randn_like(prefix)
+            prefix.copy_(fresh_prefix)
+            fresh_blocks = torch.randn_like(blocks)
+            blocks.copy_(fresh_blocks)
+            x_off, x_len = mp.scratch_layout(key)["x"]
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(prefix, fresh_prefix))
+            for idx in range(blocks.shape[1]):
+                if idx != nblocks:
+                    self.assertTrue(
+                        torch.equal(blocks[:, idx, :], fresh_blocks[:, idx, :])
                     )
-                    checks.append((out["qn"], qn_ref))
-                for got, want in checks:
-                    cos = _cos(got, want)
-                    self.assertGreater(cos, 0.9995, (s_tok, fmt, use_qn, cos))
-                    rel = (
-                        (got.float() - want.float()).norm() / want.float().norm()
-                    ).item()
-                    self.assertLess(rel, 0.05, (s_tok, fmt, use_qn, rel))
-                self.assertTrue(torch.equal(blocks[:, nblocks, :], prefix))
+            replayed = {k: _raw_bytes(v).clone() for k, v in out.items()}
+            replayed["bank"] = _raw_bytes(blocks[:, nblocks, :]).clone()
+            replayed["x"] = scratch[x_off : x_off + x_len].clone()
+            prefix.copy_(fresh_prefix)
+            blocks.copy_(fresh_blocks)
+            epoch.add_(1)
+            mp.mla_pre_launch(
+                key, prefix=prefix, blocks=blocks, w=weights, out=out,
+                scratch=scratch, layer=3, epoch=epoch,
+            )  # fmt: skip
+            torch.cuda.synchronize()
+            eager = {k: _raw_bytes(v) for k, v in out.items()}
+            eager["bank"] = _raw_bytes(blocks[:, nblocks, :])
+            eager["x"] = scratch[x_off : x_off + x_len]
+            for name, got in replayed.items():
+                self.assertTrue(torch.equal(got, eager[name]), (s_tok, name))
 
 
 if __name__ == "__main__":

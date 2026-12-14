@@ -42,13 +42,9 @@ launch once on real weights, not through FlyDSL's compile-only mode
 
 from __future__ import annotations
 
-import ast
-import functools
 import importlib.util
-import inspect
 import logging
 import os
-import textwrap
 from typing import Any
 
 import msgspec
@@ -80,6 +76,10 @@ from sgl_amd_mono.kimi_k3 import (
     LINEAR_ATTN_CONFIG,
     MAX_BLOCKS,
     MAX_ROWS,
+)
+from sgl_amd_mono.kimi_k3.mla_guard import (
+    log_mla_skip_once,
+    mono_pre_supports_non_dsa,
 )
 
 logger = logging.getLogger(__name__)
@@ -146,14 +146,15 @@ SGLANG_READS = {
         "QuarkW8A8Fp8",
         "weight_qscheme",
         "is_static_input_scheme",
+        "per_token",
         "weight_scale",
     ),
     "srt/layers/quantization/fp8_utils.py": (
         "use_aiter_bpreshuffle_gemm",
         "use_aiter_bpreshuffle_gemm(output_size)",
     ),
-    # o_proj's bias, which the launch has no term for
-    "srt/layers/linear.py": ("bias",),
+    # linear projection weight and bias (the launches have no bias term)
+    "srt/layers/linear.py": ("bias", "weight"),
     # the experts' activation, which the launch computes as SiTU
     "srt/layers/moe/fused_moe_triton/layer.py": ("moe_runner_config",),
     "srt/layers/moe/moe_runner/base.py": ("activation",),
@@ -179,6 +180,22 @@ SGLANG_READS = {
         "set_written",
         "start",
         "written_residual",
+    ),
+    "srt/layers/layer_boundary/adapters/attention.py": (
+        "AttentionInputs",
+        "clear_attn_inputs",
+        "get_attn_tp_context",
+        "set_attn_inputs",
+    ),
+    "srt/layers/attn_residual.py": (
+        "_count_write",
+        "block_residual",
+        "num_valid_blocks",
+    ),
+    "srt/layers/layer_boundary/residual/attn_bank.py": (
+        "close",
+        "current",
+        "open",
     ),
     "srt/runtime_context.py": (
         "get_parallel",
@@ -212,14 +229,18 @@ SGLANG_READS = {
         "speculative_num_draft_tokens",
     ),
     "srt/arg_groups/fields/parallel.py": (
+        "attn_dcp_size",
         "dcp_size",
         "dcp_comm_backend",
         "attn_cp_size",
         "enable_prefill_cp",
         "disable_attn_tp_gather",
         "moe_dense_tp_size",
+        "tp_group",
+        "tp_rank",
         "tp_size",
     ),
+    "srt/distributed/parallel_state.py": ("cpu_group",),
     # the KV offload paths Feature.KV_OFFLOAD admits besides HiCache
     "srt/arg_groups/fields/*.py": (
         "enable_lmcache",
@@ -228,17 +249,56 @@ SGLANG_READS = {
     ),
     # the attention stops here and the launch runs o_proj; both attention
     # classes expose it. The rest are what the forward and the checks read.
-    "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
-        "DeepseekMLARocmForwardMixin",
-        "forward_absorb_rocm_prepare",
-        '"_mono_pre"',
+    "srt/models/deepseek_v2.py": (
+        "fused_qkv_a_proj_with_mqa",
+        "indexer",
+        "input_layernorm",
+        "kv_a_layernorm",
+        "prepare_qkv_latent",
+        "q_a_layernorm",
+        "q_b_proj",
+        "use_dsa",
+        "w_kc",
+        "w_scale",
     ),
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py": (
+        '"_mono_pre"',
+        '"k_nope"',
+        '"latent"',
+        '"q"',
+        '"q_lora"',
+        '"q_nope_out"',
+    ),
+    "srt/layers/attention/dsa/dsa_indexer.py": (
+        "wk",
+        "weights_proj",
+        "wq_b",
+    ),
+    "srt/layers/attention/dsa/indexer_prologue_hip.py": (
+        '"_mono_pre"',
+        '"k"',
+        '"q"',
+        '"w"',
+    ),
+    "srt/layers/layernorm.py": ("variance_epsilon",),
     "srt/models/kimi_k3.py": (
+        '"_mono_pre"',
+        '"gate"',
         "AuxHiddenStateList",
         "_cdiv",
+        "attn_bank",
         "forward_pre_o_proj",
+        "g_proj",
+        "input_layernorm",
+        "is_block_write_layer",
         "layer_idx",
+        "prev_valid_blocks",
+        "qkv_conv1d",
+        "self_attn",
+        "self_attention_res_norm",
+        "self_attention_res_proj",
         "use_latent_moe",
+        "use_output_gate",
         "routed_expert_norm",
         "routed_expert_up_proj",
         "use_attn_residuals",
@@ -249,6 +309,7 @@ SGLANG_READS = {
         "layers",
         "language_model",
     ),
+    "srt/models/kimi_k3_amd/kimi_k3_hip.py": ('"gate"',),
 }
 
 
@@ -778,6 +839,41 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return reasons
 
 
+def _agree_mla_across_ranks(*, packed_layers: dict, group, tp_size: int) -> None:
+    if (
+        tp_size <= 1
+        or not torch.distributed.is_available()
+        or not torch.distributed.is_initialized()
+    ):
+        return
+    local = {i: packed.mla is not None for i, packed in packed_layers.items()}
+    gathered: list[dict[int, bool]] = [{} for _ in range(tp_size)]
+    torch.distributed.all_gather_object(gathered, local, group=group)
+    for i, packed in packed_layers.items():
+        votes = [rank_map.get(i, False) for rank_map in gathered]
+        if any(votes) and not all(votes):
+            if packed.mla is not None:
+                packed_layers[i] = msgspec.structs.replace(packed, mla=None)
+            log_mla_skip_once(
+                key=("mla_rank_disagree", i),
+                msg=(
+                    f"monokernel: skipping MLA front for layer {i}: "
+                    "TP ranks disagreed on eligibility"
+                ),
+            )
+
+
+def _log_mla_front_summary(packed_layers: dict) -> None:
+    built = [p.mla[0] for p in packed_layers.values() if p.mla is not None]
+    if not built:
+        return
+    non_dsa = sum(not key.has_indexer for key in built)
+    log_mla_skip_once(
+        key=("mla_front_built", len(built), non_dsa),
+        msg=f"monokernel: MLA front built for {len(built)} layer(s) ({non_dsa} non-DSA)",
+    )
+
+
 def _build_narrow(model, hf_config, ctx, narrow_widths):
     """Pack every covered layer and compile the narrow (<= MAX_ROWS) widths."""
     from sglang.srt.runtime_context import get_parallel
@@ -796,6 +892,10 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         for i in _covered_layers(hf_config):
             packed = _weights(backbone.layers[i], i, rows, runner)
             layers.setdefault(rows, {})[i] = packed
+        _agree_mla_across_ranks(
+            packed_layers=layers[rows], group=p.tp_group.cpu_group, tp_size=p.tp_size
+        )
+        _log_mla_front_summary(layers[rows])
         # FlyDSL compiles a launcher on its first call, and the first real call
         # is inside a CUDA graph capture, where compiling aborts the process.
         # A compile-only call cannot stand in: with zero arguments the buffer
@@ -1032,6 +1132,14 @@ NUMERICS = Numerics(
         "k1_fp8.ring_g.rel": 0.025,
         "k1_fp8.ring_b.cosine": 0.9999,
         "k1_fp8.ring_b.rel": 0.015,
+        # Narrow mla_pre with Quark FP8 projections (bf16 activation x dequantized
+        # FP8 row weight; SGLang quantizes activations per token).
+        "mla_pre_fp8.out.cosine": 0.9995,
+        "mla_pre_fp8.out.rel": 0.05,
+        # Same launch against stock per-token dynamic E4M3 activation quant
+        # (two FP8 projections in series: fused_qkv_a -> q_b).
+        "mla_pre_fp8.stock.cosine": 0.9985,
+        "mla_pre_fp8.stock.rel": 0.06,
     },
 )
 
@@ -1205,132 +1313,21 @@ def _weights(layer, i: int, rows: int, runner) -> _Layer:
     )
 
 
-def _test_guards_indexer(test: ast.AST) -> bool:
-    if isinstance(test, ast.BoolOp):
-        if isinstance(test.op, ast.And):
-            return any(_test_guards_indexer(value) for value in test.values)
-        return all(_test_guards_indexer(value) for value in test.values)
-    if isinstance(test, ast.Attribute):
-        return (
-            isinstance(test.value, ast.Name)
-            and test.value.id == "self"
-            and test.attr in ("use_dsa", "indexer")
-        )
-    if (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.IsNot)
-        and isinstance(test.comparators[0], ast.Constant)
-        and test.comparators[0].value is None
-    ):
-        return _test_guards_indexer(test.left)
-    return False
-
-
-def _tests_pre_present(test: ast.AST, pre_names: set[str]) -> bool:
-    if isinstance(test, ast.BoolOp):
-        return any(_tests_pre_present(value, pre_names) for value in test.values)
-    if isinstance(test, ast.Name):
-        return test.id in pre_names
-    if (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.IsNot)
-        and isinstance(test.left, ast.Name)
-        and test.left.id in pre_names
-        and isinstance(test.comparators[0], ast.Constant)
-        and test.comparators[0].value is None
-    ):
-        return True
-    return False
-
-
-def _is_self_indexer_call(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "self"
-        and node.func.attr == "indexer"
-    )
-
-
-def _node_guards_self_indexer(node: ast.AST, guarded: bool) -> bool:
-    if isinstance(node, ast.If):
-        if not guarded and any(
-            _is_self_indexer_call(sub) for sub in ast.walk(node.test)
-        ):
-            return False
-        body_guarded = guarded or _test_guards_indexer(node.test)
-        return all(
-            _node_guards_self_indexer(stmt, body_guarded) for stmt in node.body
-        ) and all(_node_guards_self_indexer(stmt, guarded) for stmt in node.orelse)
-    if not guarded and _is_self_indexer_call(node):
-        return False
-    return all(
-        _node_guards_self_indexer(child, guarded)
-        for child in ast.iter_child_nodes(node)
-    )
-
-
-@functools.lru_cache(maxsize=32)
-def _fn_guards_mono_pre_non_dsa(fn) -> bool:
-    """True when ``forward_absorb_rocm_prepare`` guards ``self.indexer(...)`` under
-    ``self.use_dsa`` / ``self.indexer`` in its ``_mono_pre`` branch (sglang#53130)."""
-    try:
-        src = textwrap.dedent(inspect.getsource(fn))
-        tree = ast.parse(src)
-    except (OSError, TypeError, SyntaxError):
-        return False
-    pre_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(sub, ast.Constant) and sub.value == "_mono_pre"
-            for sub in ast.walk(node.value)
-        ):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    pre_names.add(target.id)
-    if not pre_names:
-        return False
-    found_branch = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.If) and _tests_pre_present(node.test, pre_names):
-            found_branch = True
-            if not all(
-                _node_guards_self_indexer(stmt, guarded=False) for stmt in node.body
-            ):
-                return False
-    return found_branch
-
-
-def _mono_pre_supports_non_dsa(attn) -> bool:
-    fn = getattr(attn, "forward_absorb_rocm_prepare", None)
-    if fn is None:
-        try:
-            from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm import (
-                DeepseekMLARocmForwardMixin,
-            )
-
-            fn = DeepseekMLARocmForwardMixin.forward_absorb_rocm_prepare
-        except (ImportError, AttributeError):
-            return False
-    return _fn_guards_mono_pre_non_dsa(getattr(fn, "__func__", fn))
-
-
 # Resolve an MLA linear projection as contiguous bf16 or Quark per-channel FP8;
 # raises ValueError naming the misfit.
 def _mla_proj_operands(linear, name: str, shape: tuple[int, int]):
-    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-
     if linear is None:
         raise ValueError(f"{name} is missing")
     # GPTQ / AWQ-style linears keep qweight and have no weight.
     weight = getattr(linear, "weight", None)
     if weight is None:
         raise ValueError(f"{name} has no weight")
-    if getattr(linear, "bias", None) is not None:
+    if not isinstance(weight, torch.Tensor):
+        raise ValueError(f"{name} weight is {type(weight).__name__}, not a tensor")
+    if linear.bias is not None:
         raise ValueError(f"{name} has a bias, which the launch does not add")
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
     if weight.dtype == torch.bfloat16:
         if tuple(weight.shape) != shape or not weight.is_contiguous():
             raise ValueError(
@@ -1338,46 +1335,24 @@ def _mla_proj_operands(linear, name: str, shape: tuple[int, int]):
             )
         return wfmt.BF16, weight, None
     shuffled, storage, scale = _quark_fp8_storage(linear=linear, name=name)
+    if not linear.scheme.per_token:
+        raise ValueError(f"the FP8 {name} does not use per-token dynamic activations")
     if tuple(storage.shape) != shape:
         raise ValueError(f"the FP8 {name} is {tuple(storage.shape)}, not {shape}")
     return (wfmt.FP8_SHUFFLED if shuffled else wfmt.FP8), storage, scale
 
 
-def _mla_build(layer, rows: int):
-    """An MLA layer's projection-front key and the weights it reads in place, or
-    None (a KDA layer, or weights the launch does not take: SGLang's path)."""
-    from sglang.srt.runtime_context import get_parallel
-
-    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
-    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-    from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
-
-    attn = layer.self_attn
-    fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
-    if hasattr(attn, "qkv_conv1d") or fused is None:
-        return None
-    if get_parallel().attn_dcp_size > 1:
-        # under DCP SGLang's MLA forward computes every head's q itself (the
-        # replicated q_b); the front hands over this rank's 12
-        return None
-    layer_id = getattr(layer, "layer_idx", getattr(layer, "layer_id", -1))
-    idx = getattr(attn, "indexer", None)  # an MLA layer without one has no attribute
-    has_indexer = idx is not None
-    if not has_indexer and not _mono_pre_supports_non_dsa(attn):
-        logger.info(
-            "monokernel: no MLA front for layer %d: SGLang forward_absorb_rocm_prepare "
-            "does not guard non-DSA _mono_pre against self.indexer (needs sglang#53130)",
-            layer_id,
-        )
-        return None
+def _mla_stage_projs(
+    *, attn, fused, has_indexer: bool, layer_id: int, mp, wfmt, hidden: int
+):
     try:
         qkv_fmt, w_qkv, w_qkv_s = _mla_proj_operands(
-            linear=fused, name="fused_qkv_a_proj_with_mqa", shape=(mp.LATW, HIDDEN)
+            linear=fused, name="fused_qkv_a_proj_with_mqa", shape=(mp.LATW, hidden)
         )
         g_fmt, w_g, w_g_s = _mla_proj_operands(
             linear=getattr(attn, "g_proj", None),
             name="g_proj",
-            shape=(mp.GATE, HIDDEN),
+            shape=(mp.GATE, hidden),
         )
         qb_fmt, w_qb, w_qb_s = _mla_proj_operands(
             linear=getattr(attn, "q_b_proj", None),
@@ -1401,48 +1376,146 @@ def _mla_build(layer, rows: int):
             layer_id,
         )
         return None
-    w = {
-        "ares_nw": layer.self_attention_res_norm.weight,
-        "ares_qk": layer.self_attention_res_proj.weight.view(HIDDEN),
-        "in_nw": layer.input_layernorm.weight,
-        "w_qkv": w_qkv,
-        "w_qkv_s": w_qkv_s,
-        "w_g": w_g,
-        "w_g_s": w_g_s,
-        "w_qb": w_qb,
-        "w_qb_s": w_qb_s,
-        "q_nw": attn.q_a_layernorm.weight,
-        "kv_nw": attn.kv_a_layernorm.weight,
+    return qkv_fmt, qb_fmt, w_qkv, w_qkv_s, w_g, w_g_s, w_qb, w_qb_s
+
+
+def _mla_indexer_weights(*, idx, layer_id: int, mp, hidden: int) -> dict | None:
+    mods = {"w_k": "wk", "w_p": "weights_proj", "w_iq": "wq_b"}
+    biased = [
+        m
+        for m in mods.values()
+        if getattr(getattr(idx, m, None), "bias", None) is not None
+    ]
+    if biased:  # stages 1 and 2 read the weights only
+        logger.info(
+            "monokernel: no MLA front for layer %d: biased %s", layer_id, biased
+        )
+        return None
+    weights = {
+        n: getattr(getattr(idx, m, None), "weight", None) for n, m in mods.items()
     }
-    if has_indexer:
-        mods = {"w_k": "wk", "w_p": "weights_proj", "w_iq": "wq_b"}
-        biased = [
-            m
-            for m in mods.values()
-            if getattr(getattr(idx, m, None), "bias", None) is not None
-        ]
-        if biased:  # stages 1 and 2 read the weights only
-            logger.info(
-                "monokernel: no MLA front for layer %d: biased %s", layer_id, biased
+    want_idx = {
+        "w_k": (mp.IK, hidden),
+        "w_p": (mp.IW, hidden),
+        "w_iq": (mp.IQ, mp.QL),
+    }
+    for n, shp in want_idx.items():
+        t = weights[n]
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.dtype != torch.bfloat16
+            or tuple(t.shape) != shp
+            or not t.is_contiguous()
+        ):
+            desc = (
+                (t.dtype, tuple(t.shape))
+                if isinstance(t, torch.Tensor)
+                else (None if t is None else type(t).__name__)
+            )
+            logger.info("monokernel: no MLA front for layer %d: %s is %s", layer_id, n, desc)  # fmt: skip
+            return None
+    return weights
+
+
+def _mla_norm_weights(*, layer, attn, layer_id: int, mp, hidden: int) -> dict | None:
+    ares_qk = getattr(getattr(layer, "self_attention_res_proj", None), "weight", None)
+    if (
+        not isinstance(ares_qk, torch.Tensor)
+        or ares_qk.dtype != torch.bfloat16
+        or tuple(ares_qk.shape) not in ((1, hidden), (hidden,))
+        or not ares_qk.is_contiguous()
+    ):
+        desc = (
+            (ares_qk.dtype, tuple(ares_qk.shape))
+            if isinstance(ares_qk, torch.Tensor)
+            else (None if ares_qk is None else type(ares_qk).__name__)
+        )
+        logger.info("monokernel: no MLA front for layer %d: ares_qk is %s", layer_id, desc)  # fmt: skip
+        return None
+    raw = {
+        "ares_nw": (getattr(getattr(layer, "self_attention_res_norm", None), "weight", None), (hidden,)),
+        "in_nw": (getattr(getattr(layer, "input_layernorm", None), "weight", None), (hidden,)),
+        "q_nw": (getattr(getattr(attn, "q_a_layernorm", None), "weight", None), (mp.QL,)),
+        "kv_nw": (getattr(getattr(attn, "kv_a_layernorm", None), "weight", None), (mp.KV,)),
+    }  # fmt: skip
+    out = {"ares_qk": ares_qk.view(hidden)}
+    for name, (tensor, shp) in raw.items():
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.dtype != torch.bfloat16
+            or tuple(tensor.shape) != shp
+            or not tensor.is_contiguous()
+        ):
+            desc = (
+                (tensor.dtype, tuple(tensor.shape))
+                if isinstance(tensor, torch.Tensor)
+                else (None if tensor is None else type(tensor).__name__)
+            )
+            logger.info("monokernel: no MLA front for layer %d: %s is %s", layer_id, name, desc)  # fmt: skip
+            return None
+        out[name] = tensor
+    return out
+
+
+def _mla_build(layer, rows: int):
+    """An MLA layer's projection-front key and the weights it reads in place, or
+    None (a KDA layer, or weights the launch does not take: SGLang's path)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
+
+    attn = layer.self_attn
+    fused = getattr(attn, "fused_qkv_a_proj_with_mqa", None)
+    if hasattr(attn, "qkv_conv1d") or fused is None:
+        return None
+    if get_parallel().attn_dcp_size > 1:
+        # under DCP SGLang's MLA forward computes every head's q itself (the
+        # replicated q_b); the front hands over this rank's 12
+        return None
+    layer_id = layer.layer_idx
+    idx = getattr(attn, "indexer", None)  # an MLA layer without one has no attribute
+    has_indexer = idx is not None
+    if not has_indexer:
+        # Shared-topk DSA layers can have use_dsa=True with indexer=None.
+        if attn.use_dsa:
+            log_mla_skip_once(
+                key="dsa_no_indexer",
+                msg="monokernel: skipping MLA front for indexer-less DSA layers",
             )
             return None
-        for n, m in mods.items():
-            w[n] = getattr(getattr(idx, m, None), "weight", None)
-        want_idx = {
-            "w_k": (mp.IK, HIDDEN),
-            "w_p": (mp.IW, HIDDEN),
-            "w_iq": (mp.IQ, mp.QL),
-        }
-        for n, shp in want_idx.items():
-            t = w[n]
-            if (
-                not isinstance(t, torch.Tensor)
-                or t.dtype != torch.bfloat16
-                or tuple(t.shape) != shp
-                or not t.is_contiguous()
-            ):
-                logger.info("monokernel: no MLA front for layer %d: %s is %s", layer_id, n, None if t is None else (t.dtype, tuple(t.shape)))  # fmt: skip
-                return None
+        if not mono_pre_supports_non_dsa(attn):
+            return None
+    if getattr(fused, "weight", None) is None:
+        logger.info("monokernel: no MLA front for layer %d: fused_qkv_a_proj_with_mqa has no weight", layer_id)  # fmt: skip
+        return None
+    from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre as mp
+    from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
+
+    projs = _mla_stage_projs(
+        attn=attn, fused=fused, has_indexer=has_indexer,
+        layer_id=layer_id, mp=mp, wfmt=wfmt, hidden=HIDDEN,
+    )  # fmt: skip
+    if projs is None:
+        return None
+    qkv_fmt, qb_fmt, w_qkv, w_qkv_s, w_g, w_g_s, w_qb, w_qb_s = projs
+    norms = _mla_norm_weights(
+        layer=layer, attn=attn, layer_id=layer_id, mp=mp, hidden=HIDDEN
+    )
+    if norms is None:
+        return None
+    w = {
+        **norms,
+        "w_qkv": w_qkv, "w_qkv_s": w_qkv_s,
+        "w_g": w_g, "w_g_s": w_g_s,
+        "w_qb": w_qb, "w_qb_s": w_qb_s,
+    }  # fmt: skip
+    if has_indexer:
+        idx_weights = _mla_indexer_weights(
+            idx=idx, layer_id=layer_id, mp=mp, hidden=HIDDEN
+        )
+        if idx_weights is None:
+            return None
+        w.update(idx_weights)
     # the absorb's weight as SGLang's bf16 bmm multiplies it: w_kc itself, unscaled
     wkc, wsc = getattr(attn, "w_kc", None), getattr(attn, "w_scale", None)
     qn = (
@@ -1864,6 +1937,10 @@ class _Built:
         from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
 
         key, w = packed.mla
+        log_mla_skip_once(
+            key=("mla_front_engaged", key.has_indexer),
+            msg=f"monokernel: MLA front engaged (has_indexer={key.has_indexer})",
+        )
         rows = hidden.shape[0]
         out = self._mla_out[rows]
         # The launch reads the stream and does not add to it, as K1 does.
