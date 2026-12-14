@@ -510,6 +510,8 @@ MODELS = {
         "baseline": {},
         "packages": ["qwen35_a17b"],
         "tp": 4,
+        # its server tests pin their servers to GPUs 4-7
+        "job_gpus": 8,
         "paths": {"QWEN35_FP8_MODEL_PATH": f"{HF}/Qwen/Qwen3.5-397B-A17B-FP8"},
         # InferenceX MI355X FP8: EAGLE, 3 steps, top-1, 4 draft tokens; ARGS_CI
         # lifts its 9236-token context so the accuracy benchmarks fit
