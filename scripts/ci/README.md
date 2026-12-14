@@ -35,7 +35,7 @@ after, on that commit: `image-baked-mono-unit-tests` (in `common`) and
 | `unit-tests (CPU)`, every push | ✓ | | | | | | |
 | `common`, in every run | ✓ | ✓ | | | | | |
 | PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
-| PR: shared code changed, or code of more than 3 models | | ✓ | ✓ | ✓ | ✓ | | ✓ |
+| PR: shared code changed, or code in more than 3 model packages | | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | PR: the model's own code changed | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | nightly | | ✓ | ✓ | ✓ | ✓ | ✓ (GSM8K) | |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
