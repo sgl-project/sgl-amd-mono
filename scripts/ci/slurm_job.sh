@@ -24,7 +24,9 @@ set -uo pipefail
 : "${CI_MODEL:?}" "${CI_HARNESS:?}" "${CI_REPO:?}" "${CI_PR_SHA:?}" "${CI_BASE_SHA:?}"
 : "${CI_IMAGE:?}" "${CI_NODE_SCRATCH:?}" "${CI_MODEL_ROOT:?}" "${CI_RUN_DIR:?}" "${CI_EXIT_FILE:?}"
 JOB_ID="${SLURM_JOB_ID:-${SPUR_JOB_ID:-$$}}"
-WS="$CI_NODE_SCRATCH/job-$JOB_ID"
+# A fresh one per attempt: a requeued job must not run what the last attempt's
+# container could have written.
+WS="$(mkdir -p "$CI_NODE_SCRATCH" && mktemp -d "$CI_NODE_SCRATCH/job-$JOB_ID.XXXXXX")" || exit 1
 CACHE="$CI_NODE_SCRATCH/cache"
 NAME="sgl-amd-mono-ci-$JOB_ID"
 # The CI's HF token (read access to gated datasets such as GPQA), if the runner
@@ -51,7 +53,7 @@ finish() {
     [[ -z "${NET:-}" ]] || docker network rm "$NET" >/dev/null 2>&1 || true
     # The container wrote as root; remove its files from inside one (never pulling).
     { docker image inspect "$CI_IMAGE" >/dev/null 2>&1 \
-        && docker run --rm -v "$CI_NODE_SCRATCH:/s" "$CI_IMAGE" rm -rf "/s/job-$JOB_ID" >/dev/null 2>&1; } \
+        && docker run --rm -v "$CI_NODE_SCRATCH:/s" "$CI_IMAGE" rm -rf "/s/${WS##*/}" >/dev/null 2>&1; } \
         || rm -rf "$WS" 2>/dev/null || true
     echo "$rc" > "$CI_EXIT_FILE"
     echo "[mono-ci-job] exit $rc $(date -u +%FT%TZ)"
@@ -83,10 +85,10 @@ mkdir -p "$MIRROR$CI_MODEL_ROOT"
 # exclusively, so it waits for the jobs that read it. A job holds the
 # checkpoint's gate while it takes that lock, so jobs that come later wait behind
 # a copy instead of keeping it from ever starting.
-mkdir -p "$MIRROR/.locks"
 mirror() {
     local path=$1 dst="$MIRROR$1" src stamp lock gate
-    exec {gate}> "$MIRROR/.locks/${path//\//_}.gate" {lock}> "$MIRROR/.locks/${path//\//_}"
+    mkdir -p "$MIRROR/.locks$path"
+    exec {gate}> "$MIRROR/.locks$path/.gate" {lock}> "$MIRROR/.locks$path/.lock"
     flock -x "$gate"
     # (|| true: no sources file is fine, and a failed substitution would end the job under set -e)
     src="$(awk -v p="$path" '$1 == p {print $2; exit}' "$CHECKPOINT_SOURCES" 2>/dev/null || true)"
@@ -130,17 +132,23 @@ checkout "$WS/base" "$CI_BASE_SHA"
 mkdir -p "$MONOKERNEL_OFF_REF_SHARED"
 
 # This CI's containers and networks whose job ended without removing them (killed
-# before its EXIT trap ran), and this job's own from before a requeue. Other jobs of
-# ours may be running on the node, so only a job that accounting reports ended (an
-# empty answer may be a live job; a long state is cut to 10 characters). By ID, as
-# a requeued job's new container has the old one's name.
+# before its EXIT trap ran), and this job's own from before a requeue. A job that
+# holds the node removes all of them. Otherwise other jobs of ours may be running
+# on the node, so only a job that accounting reports ended (an empty answer may be
+# a live job; a long state is cut to 10 characters). By ID, as a requeued job's
+# new container has the old one's name.
 remove_ended() {
     local kind id name state
     while read -r kind id name; do
-        state="$(sacct -n -j "${name#sgl-amd-mono-ci-}" -o State 2>/dev/null </dev/null | awk 'NF {print $1; exit}' || true)"
-        [[ "$name" == "$NAME" ]] && state="requeued"
-        [[ "$state" =~ ^(requeued|COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE) ]] || continue
-        echo "[mono-ci-job] removing $kind $name ($id): its job has ended ($state)"
+        if [[ "$name" == "$NAME" ]]; then
+            state="this job before a requeue"
+        elif (( CI_GPUS == 8 )); then
+            state="this job holds the node"
+        else
+            state="$(sacct -n -j "${name#sgl-amd-mono-ci-}" -o State 2>/dev/null </dev/null | awk 'NF {print $1; exit}' || true)"
+            [[ "$state" =~ ^(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE) ]] || continue
+        fi
+        echo "[mono-ci-job] removing $kind $name ($id): $state"
         if [[ "$kind" == container ]]; then
             docker rm -f "$id" >/dev/null 2>&1 || true
         else
@@ -166,8 +174,10 @@ echo "[mono-ci-job] GPUs ${SPUR_JOB_GPUS:-} -> ${DEVICES[*]}"
 for attempt in 1 2 3 4 5 6; do
     remove_ended
     busy=""
-    for c in $(docker ps -q --filter name='^sgl-amd-mono-ci-'); do
-        mapped=" $(docker inspect -f '{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}' "$c" 2>/dev/null || true) "
+    running="$(docker ps -q --filter name='^sgl-amd-mono-ci-')"
+    for c in $running; do
+        # (one that cannot be inspected counts as mapping all of them)
+        mapped=" $(docker inspect -f '{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}' "$c" 2>/dev/null || echo /dev/dri) "
         for dev in "${DEVICES[@]}"; do
             [[ "$mapped" == *" $dev "* || "$mapped" == *" /dev/dri "* ]] && busy+=" $dev:container-$c"
         done
