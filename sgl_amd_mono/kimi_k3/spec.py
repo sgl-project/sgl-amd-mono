@@ -455,12 +455,8 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             )
         if _cfg_needs_attn_tp_gather(cfg):
             reasons.append("mlp-sync padding is on")
-        # without the ReplaySSM ring, K1 and the wide launch write the verify
-        # scratch at the request's batch position
-        if (
-            cfg.speculative_algorithm is not None
-            and getattr(cfg, "enable_unified_memory", False)
-            and not cfg.enable_linear_replayssm_spec
+        if cfg.speculative_algorithm is not None and getattr(
+            cfg, "enable_unified_memory", False
         ):
             reasons.append(UNIFIED_SCRATCH_REASON)
     if cfg is not None:
@@ -562,7 +558,8 @@ UNIFIED_RING_REASON = (
 )
 UNIFIED_SCRATCH_REASON = (
     "speculative decoding with --enable-unified-memory keeps the verify scratch "
-    "per request unit; the launches write it at the request's batch position"
+    "and the ReplaySSM ring per request unit; the launches write the scratch at "
+    "the request's batch position and decline the request-scoped ring"
 )
 
 

@@ -1612,13 +1612,14 @@ def test_unified_memory_replayssm_refused_in_wide_config(monkeypatch):
 
 @pytest.mark.parametrize(
     "algo, ring, refused",
-    [("DSPARK", False, True), ("DSPARK", True, False), (None, False, False)],
+    [("DSPARK", False, True), ("DSPARK", True, True), (None, False, False)],
 )
-def test_unified_memory_verify_scratch_refused_without_ring(
+def test_unified_memory_refused_with_speculative_decoding(
     monkeypatch, algo, ring, refused
 ):
-    """Without the ReplaySSM ring the launches write the verify scratch by batch
-    position, which --enable-unified-memory keeps per request unit."""
+    """--enable-unified-memory keeps the verify scratch and the ReplaySSM ring per
+    request unit: the launches write the scratch by batch position and decline
+    the request-scoped ring."""
     monkeypatch.setattr(k3, "WIDE", False)
     monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
     monkeypatch.setattr(k3, "_cfg_needs_attn_tp_gather", lambda cfg: False)
