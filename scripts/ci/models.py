@@ -14,7 +14,7 @@ An entry's fields, and the check each feeds:
 * ``recipe`` (a module under ``test/e2e`` and its argument list; or ``env`` /
   ``args`` given here) and ``paths`` (the checkpoints on the CI nodes): the server
   of server-startup, server-speed and server-accuracy;
-* ``e2e_tests``: server-tests;
+* ``e2e_tests`` and ``server_tests_timeout`` (seconds, 6 h if unset): server-tests;
 * ``concurrency`` and ``gate_concurrency``: server-speed;
 * ``evals``: server-accuracy.
 
@@ -315,10 +315,11 @@ MODELS = {
         "tp": 2,
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "TP2_ARGS"),
-        # test_glm53_kernels.py, its TP2 cases included, runs under glm53; the
-        # serving test's recipe is TP8
+        # test_glm53_kernels.py, its TP2 cases included, runs under glm53.
         "kernel_tests": [],
-        "e2e_tests": [],
+        # The recipe serves without MTP; the serving test launches its own MTP4 and
+        # MTP6 servers (glm53_tp2_mtp_server.py) for the verify steps of up to 12 rows
+        "e2e_tests": ["test/e2e/test_glm53_tp2_mtp_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 2 test/kernels/glm53/time_layers.py --kind model --rows 4 --mxfp4"
         ],
@@ -513,6 +514,9 @@ MODELS = {
         "recipe": ("qwen38_flash_next_server", "ARGS"),
         "kernel_tests": ["test/kernels/test_qwen38_flash_next_launches.py"],
         "e2e_tests": ["test/e2e/test_qwen38_flash_next_server.py"],
+        # about 1.7x a healthy run of the whole file in the CI, each server compiling
+        # its launches cold
+        "server_tests_timeout": 180 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # NEXTN verify steps of 4 rows a request, up to 8 requests

@@ -941,7 +941,7 @@ class Run:
         self.pytest(
             "server-tests",
             self.m["e2e_tests"],
-            6 * 3600,
+            self.m.get("server_tests_timeout", 6 * 3600),
             first_failure=self.args.mode == "pr",
         )
         return tests_result(self.result, "server-tests")

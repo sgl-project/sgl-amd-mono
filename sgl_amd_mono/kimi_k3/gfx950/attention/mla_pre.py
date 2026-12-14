@@ -717,6 +717,8 @@ def build(key: MlaPreBuild):
                 load_x(c)
                 stage1(c, g0, opn)
                 stamp(on, tls, tid, 4)
+                if bid == KV_CTA:
+                    stage_kv(c)
                 if const_expr(key.has_indexer):
                     hn = ((g0 >= H_N_G0) & (g0 < H_N_G0 + H_N)).select(
                         H_N1 + g0 - H_N_G0, fx.Int32(S2)
@@ -725,8 +727,6 @@ def build(key: MlaPreBuild):
                 else:  # the second group is wq_b's
                     stage2s(c, [g0 - G_Q], [opn2])
         stamp(on, tls, tid, 5)
-        if bid == KV_CTA:
-            stage_kv(c)
         stamp(on, tls, tid, 7)
         stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
