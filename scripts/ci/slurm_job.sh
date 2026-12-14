@@ -48,9 +48,10 @@ echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL gpus=$CI_GP
 
 finish() {
     local rc=$?
-    tar czf "$CI_RUN_DIR/out.tgz" -C "$WS/out" . 2>/dev/null || true
     [[ -z "${CID:-}" ]] || docker rm -f "$CID" >/dev/null 2>&1 || true
     [[ -z "${NET:-}" ]] || docker network rm "$NET" >/dev/null 2>&1 || true
+    # (out/ is the PR's to write: not through a link to other jobs' files)
+    [[ -L "$WS/out" ]] || tar czf "$CI_RUN_DIR/out.tgz" -C "$WS/out" . 2>/dev/null || true
     # The container wrote as root; remove its files from inside one (never pulling).
     { docker image inspect "$CI_IMAGE" >/dev/null 2>&1 \
         && docker run --rm -v "$CI_NODE_SCRATCH:/s" "$CI_IMAGE" rm -rf "/s/${WS##*/}" >/dev/null 2>&1; } \
