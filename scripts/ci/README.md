@@ -416,8 +416,8 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   could move. An 8-GPU job takes a whole node, whichever of the two is free. A smaller one shares
   v3-123 with others; v3-060 takes 8-GPU jobs only, so that an 8-GPU job always
   gets a whole node in time. Each job's container sees only its own GPUs and has
-  its own network namespace (so fixed ports in the servers and tests cannot
-  collide); jobs on one node share the checkpoint mirror and the caches.
+  its own bridge network (so fixed ports in the servers and tests cannot
+  collide, and no other job's container can reach them); jobs on one node share the checkpoint mirror and the caches.
 - Runners: four, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
   that can submit jobs to the partition (a login node or a runner VM; today
   `crs-m2m-cpu-spur-arc-016`, account `z1_sglangci`). A runner takes one job at a
