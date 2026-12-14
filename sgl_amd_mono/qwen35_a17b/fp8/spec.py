@@ -58,6 +58,7 @@ from sgl_amd_mono.qwen35_a17b.fp8.gfx950.shapes import BY_O_K, TP_SIZES, for_tp
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "enable_linear_replayssm",
+        "enable_unified_memory",
         "speculative_algorithm",
         "speculative_eagle_topk",
         "speculative_num_steps",
@@ -148,6 +149,11 @@ def _speculative_reasons(cfg) -> list[str]:
         reasons.append(
             "--enable-linear-replayssm: the verify step writes SGLang's per-token "
             "SSM scratch, which ReplaySSM replaces with a ring"
+        )
+    if getattr(cfg, "enable_unified_memory", False):
+        reasons.append(
+            "MTP with --enable-unified-memory keeps the verify scratch per request "
+            "unit; the verify step writes it at the request's batch position"
         )
     return reasons
 
