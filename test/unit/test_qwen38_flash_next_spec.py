@@ -72,6 +72,24 @@ def _config_reasons(cfg=CFG, hf_config=VL, flydsl=True):
         return q38._config_disable_reasons(cfg, hf_config)
 
 
+@pytest.mark.parametrize(
+    "spec, unified, ok",
+    [("EAGLE", False, True), ("EAGLE", True, False), (None, True, True)],
+)
+def test_mtp_refuses_request_unit_verify_scratch(spec, unified, ok):
+    # unified memory keeps the verify scratch per request unit; a verify launch
+    # writes it at the request's batch position
+    cfg = _replace(
+        CFG,
+        context_length=MAX_CTX - 64,
+        speculative_algorithm=spec,
+        enable_unified_memory=unified,
+    )
+    reasons = _config_reasons(cfg)
+    assert (reasons == []) == ok, reasons
+    assert ok or "per request unit" in reasons[0], reasons
+
+
 def test_the_plugin_registers_the_target_and_the_draft():
     # what SGLang's load_plugins() runs, from the sglang.srt.plugins entry point
     sgl_amd_mono.register_specs()
