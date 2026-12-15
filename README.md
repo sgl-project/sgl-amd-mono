@@ -23,6 +23,7 @@ value.
 
 | Model | GPU | Tensor parallel | Covered steps | Details |
 | --- | --- | --- | --- | --- |
+| Amazon Ergo (MXFP4) | MI355X | 4; 8 | DSpark target verify, 7, 9 or 14 rows | [ergo](sgl_amd_mono/ergo/README.md) |
 | DeepSeek-V4.1-Flash | MI350X, MI355X | 2; 4 | Decode, DSpark target verify and draft | [deepseek_v41](sgl_amd_mono/deepseek_v41/spec.py) |
 | GLM-5.3-Flash | MI355X | 2; 4; 8 | Decode and MTP target verify | [glm53_flash](sgl_amd_mono/glm53_flash/spec.py) |
 | GLM-5.3, GLM-5.2 (bf16 or MXFP4) | MI355X | 4; 8; 2 (MXFP4 only) | Decode, MTP target verify and NextN draft | [glm53](sgl_amd_mono/glm53/README.md) |
