@@ -9,7 +9,11 @@ turns into the draft tokens. The draft is a dense Qwen3-style stack (5 sliding
 layers, hidden 8192, 64 / 8 heads of 128, intermediate 28672, a grouped two-tap
 convolution around each sublayer) with no head of its own.
 
-Stage 2 (the default): the five layers run as one launch, D-draft
+The gfx950 wide path uses the loaded tiled MLP weights for 32 or 64
+rows. At 192 to 512 rows in steps of 64 it shards whole eight-token
+blocks between TP projections. Other wide batches use SGLang's draft.
+
+At 8 and 16 rows, stage 2 (the default) runs the five layers in one launch, D-draft
 (``gfx950/draft_layer.py``), each layer's stages those of D-pre (the input norm's
 fused add, the attention convolution's coefficients and conv0, the qkv projection,
 the per-head q / k norm + table RoPE, q out and k / v into the fp8 cache), D-attn
@@ -67,9 +71,12 @@ def _k(name: str):
     return importlib.import_module(f"{_PKG}.{name}")
 
 
-# D-MLP's LDS (its staged weight round included, ``draft_mlp.dm_lds_bytes``) holds 16
-# rows at most: wider steps run the draft model's own forward
-DRAFT_WIDTHS = tuple(w for w in WIDTHS if w <= 16)
+# D-MLP's phased LDS union holds up to 16 rows. At large widths each
+# rank owns complete eight-token blocks between the TP projections.
+SHARDED_WIDTHS = tuple(w for w in WIDTHS if w in range(192, 513, 64))
+TILED_WIDTHS = tuple(w for w in WIDTHS if not GFX1250 and w in (32, 64))
+WIDE_WIDTHS = TILED_WIDTHS + SHARDED_WIDTHS
+DRAFT_WIDTHS = tuple(w for w in WIDTHS if w <= 16 or w in WIDE_WIDTHS)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +128,9 @@ SGLANG_READS = {
         "post_attention_layernorm",
         "attention_conv",
         "mlp_conv",
+        "post_self_attn_layernorm",
+        "post_feedforward_layernorm",
+        "fused",
         "self_attn",
         "mlp",
         "kernel_projection",
@@ -147,6 +157,7 @@ SGLANG_READS = {
         "req_pool_indices",
         "seq_lens",
     ),
+    "srt/layers/quantization/unquant.py": ("small_m_tiled_weight",),
 }
 
 # on by default; SGLANG_AMD_MONO_DRAFT_KERNELS=0 keeps the draft on SGLang's modules (stage 0)
@@ -595,6 +606,8 @@ def _tokens_per_request(model) -> int:
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     reasons = []
+    if TILED_WIDTHS and getattr(hf_config, "hidden_act", "silu") != "silu":
+        reasons.append("the tiled draft MLP requires SiLU")
     for k, want in DRAFT_CONFIG.items():
         got = getattr(hf_config, k, None)
         if got != want:
@@ -643,6 +656,36 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         if layer.attention_conv is None or layer.mlp_conv is None:
             reasons.append(f"draft layer {i}: no grouped convolutions")
         a = layer.self_attn
+        if (
+            WIDE_WIDTHS
+            and USE_KERNELS
+            and layer.attention_conv is not None
+            and layer.mlp_conv is not None
+        ):
+            if (
+                layer.post_feedforward_layernorm is not None
+                or layer.post_self_attn_layernorm is not None
+            ):
+                reasons.append(f"draft layer {i}: unexpected extra norms in wide draft")
+            if not layer.attention_conv.fused or not layer.mlp_conv.fused:
+                reasons.append(
+                    f"draft layer {i}: wide draft needs fused grouped convolution"
+                )
+            if TILED_WIDTHS:
+                for proj, shape in (
+                    (layer.mlp.gate_up_proj, (112, 64, 64, 128)),
+                    (layer.mlp.down_proj, (256, 14, 32, 256)),
+                ):
+                    tiles = getattr(proj, "small_m_tiled_weight", None)
+                    if (
+                        not isinstance(tiles, torch.Tensor)
+                        or tiles.shape != shape
+                        or tiles.dtype != torch.bfloat16
+                        or not tiles.is_contiguous()
+                    ):
+                        reasons.append(
+                            f"draft layer {i}: expected loaded BF16 tiles {shape}"
+                        )
         if a.num_heads * TP != DRAFT_CONFIG["num_attention_heads"] or a.num_kv_heads * TP != DRAFT_CONFIG["num_key_value_heads"]:  # fmt: skip
             reasons.append(
                 f"draft layer {i}: heads {a.num_heads} / {a.num_kv_heads} a rank"
@@ -704,6 +747,9 @@ class _Draft:
             raise ValueError("the Muse Spark DFlash2 draft forward needs input_embeds")
         rows = int(plan.key.rows)
         hidden, residual = input_embeds, None
+        if rows in WIDE_WIDTHS:
+            out = _k("wide_draft").forward(m, hidden, positions, forward_batch)
+            return LogitsProcessorOutput(next_token_logits=None, hidden_states=out)
         if SKIP_LAYERS:
             return LogitsProcessorOutput(
                 next_token_logits=None, hidden_states=m.norm(hidden)
@@ -857,7 +903,7 @@ def _shard_fc(model, runner=None) -> bool:
         if (
             runner is not None
             and runner.fc_peers is not None
-            and 1 <= x.shape[0] <= 32
+            and 1 <= x.shape[0] <= 64
             and w.shape == (8192, 40960)
             and abs(float(norm.variance_epsilon) - 1e-5) <= 1e-12
             and ws.is_contiguous()
@@ -914,7 +960,8 @@ def _build(model, hf_config, ctx) -> _Draft:
     widths = list(ctx.widths)
     start = len(widths) * p.tp_rank // max(p.tp_size, 1)
     for rows in widths[start:] + widths[:start]:
-        runner.precompile(rows)
+        if rows <= 16:
+            runner.precompile(rows)
     if SHARD_FC and p.tp_size == TP and _shard_fc(model, runner):
         logger.info("monokernel: muse_spark DFlash2 draft: the context projection TP-sharded (%s rows a rank)", model.fc.weight.shape[0] // TP)  # fmt: skip
     logger.info("monokernel: muse_spark DFlash2 draft attached at stage %d (%s)", STAGE, "the MLP half as D-MLP launches" if STAGE < 2 else "D-pre, D-attn, D-post and D-MLP launches a layer")  # fmt: skip
@@ -946,7 +993,7 @@ SPEC = MonoSpec(
     # an SGLang without the flag builds the paged KV indices anyway
     unread_metadata=(
         frozenset({_PAGED_KV_INDICES})
-        if _PAGED_KV_INDICES is not None and STAGE >= 2
+        if _PAGED_KV_INDICES is not None and STAGE >= 2 and not WIDE_WIDTHS
         else frozenset()
     ),
 )

@@ -44,7 +44,12 @@ from sgl_amd_mono.muse_spark.gfx950.config import (
     TOP_K,
     WINDOW,
 )
-from sgl_amd_mono.muse_spark.weights import LayerViews, expert_kind, layer_reasons
+from sgl_amd_mono.muse_spark.weights import (
+    LayerViews,
+    expert_kind,
+    layer_reasons,
+    wide_layer_reasons,
+)
 
 # Muse Spark's text config (config.json, text_config): 46 sliding + 16 full layers
 LAYERS = HF_CONFIG["num_hidden_layers"]
@@ -89,9 +94,40 @@ def test_the_plugin_registers_the_architecture():
         backend=sgl_amd_mono.BACKEND, architectures=["DFlash2DraftModel"], isa="gfx950"
     )
     assert found is draft.SPEC, why
-    assert draft.SPEC.tokens_per_request is not None and draft.SPEC.widths(
-        "gfx950"
-    ) == muse.SPEC.widths("gfx950")
+    assert draft.SPEC.tokens_per_request is not None
+    assert draft.SPEC.widths("gfx950") == tuple(
+        width
+        for width in muse.SPEC.widths("gfx950")
+        if width <= 16 or width in (32, 64, 192, 256, 320, 384, 448, 512)
+    )
+
+
+def test_wide_decode_does_not_group_unrelated_requests():
+    # 32 decode rows and a four-request DFlash verify share the same row
+    # count, but only the latter may share one page-table row per eight tokens.
+    original = mock.Mock()
+    model = SimpleNamespace(model=SimpleNamespace(language_model=None))
+    built = muse._Built(model, SimpleNamespace(wide_runner=object()), original)
+    key = registry.ShapeKey(forward_mode="decode", batch_size=32, tokens_per_request=1)
+    batch = mock.Mock()
+    assert built.forward(SimpleNamespace(key=key), 1, 2, batch) is original.return_value
+    original.assert_called_once_with(1, 2, batch, None)
+
+
+def test_wide_check_uses_independent_reference_inputs():
+    # Stock layers may update their input buffers and return an additional
+    # FP8 pair. Neither should affect the serving layer's BF16 input.
+    hidden = torch.ones(3, 8, dtype=torch.bfloat16)
+    stream = hidden.float()
+    live = torch.tensor([True, False, True])
+    layer = mock.Mock(return_value=(stream + 1, hidden + 1, object()))
+    model = SimpleNamespace(layers=[layer], _ffn_boundaries=[object()])
+    check = muse._WideCheck(model, torch.arange(3), object(), live)
+    ref = check.reference(0, stream, hidden)
+    assert layer.call_args.args[1].data_ptr() != stream.data_ptr()
+    assert layer.call_args.kwargs["attn_input"].data_ptr() != hidden.data_ptr()
+    assert layer.call_args.kwargs["pre_norm_dtype"] == torch.bfloat16
+    torch.testing.assert_close(ref, layer.return_value[:2])
 
 
 def test_the_draft_config_is_accepted():
@@ -144,8 +180,7 @@ def test_each_unsupported_setting_is_one_reason(cfg, text):
 
 
 def test_the_recipe_routes_verify_batches_of_one_to_eight():
-    # the served widths come from SGLANG_AMD_MONO_MUSE_WIDTHS (default 8: the
-    # verify batch of one request; wider launches lose to SGLang's kernels)
+    # The default covers one and two requests; the server recipe opts into wider graphs.
     from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
 
     assert muse.SPEC.widths("gfx950") == WIDTHS and 8 in WIDTHS
@@ -157,7 +192,7 @@ def test_the_recipe_routes_verify_batches_of_one_to_eight():
     assert covered_capture_sizes(
         widths=(8,), tokens_per_request=8, sizes=[1, 2, 4, 8, 16, 32]
     ) == [1, 2, 4, 8, 16, 32]
-    # without speculation the same launches serve decode batches of 8 to 64
+    # Capture sizes are independent of the spec forwarding wide plain decode to stock.
     assert covered_capture_sizes(
         widths=(8, 16, 32, 64), tokens_per_request=1, sizes=[1, 8, 128]
     ) == [8, 16, 32, 64, 128]
@@ -292,6 +327,64 @@ def _layer(sliding=True, experts=None, **changes):
             owner = getattr(owner, head)
         setattr(owner, name, value)
     return layer
+
+
+def _wide_layer(bf16=False):
+    """The dense FP8 pairs and preshuffled views already held by the SGLang loader."""
+    layer = _layer(experts=_bf16_experts() if bf16 else _mxfp4_experts())
+    moe = layer.mlp
+    moe.local_expert_start = 0
+    e = moe.experts
+    if not bf16:
+        e.a4w4_weights = (
+            e.w13_weight,
+            e.w2_weight,
+            e.w13_weight_scale.flatten(0, 1),
+            e.w2_weight_scale.flatten(0, 1),
+        )
+    moe.post_expert_proj.small_m_fp8_weight = (
+        _meta(HIDDEN, MOE_HIDDEN, dtype=torch.float8_e4m3fn),
+        _meta(HIDDEN, dtype=torch.float32),
+    )
+    moe.router_pooler_packed_weight = _meta(4608, HIDDEN)
+    moe.router_pooler_fp8_weight = _meta(MOE_HIDDEN, HIDDEN, dtype=torch.float8_e4m3fn)
+    moe.router_pooler_fp8_scale = _meta(MOE_HIDDEN, dtype=torch.float32)
+    return layer
+
+
+def test_wide_verify_expert_layouts():
+    first, interior = _wide_layer(bf16=True), _wide_layer()
+    for i in (0, 61):
+        assert wide_layer_reasons(first, i, 0) == []
+        assert "bf16" in wide_layer_reasons(interior, i, 0)[0]
+    assert wide_layer_reasons(interior, 1, 0) == []
+    assert "mxfp4" in wide_layer_reasons(first, 1, 0)[0]
+    e = interior.mlp.experts
+    w13, w2, s13, s2 = e.a4w4_weights
+    e.a4w4_weights = w13.transpose(1, 2), w2, s13, s2[:-1]
+    reasons = wide_layer_reasons(interior, 1, 0)
+    assert len(reasons) == 2 and "w13" in reasons[0] and "s2" in reasons[1]
+    e.a4w4_weights = None
+    assert "a4w4_weights" in wide_layer_reasons(interior, 1, 0)[0]
+    # None of the extra views are needed at 8 or 16 rows.
+    assert layer_reasons(interior, 1) == []
+
+
+def test_wide_verify_refuses_incompatible_dense_views():
+    layer = _wide_layer()
+    layer.mlp.local_expert_start = 32
+    layer.mlp.router_pooler_fp8_scale = _meta(MOE_HIDDEN)
+    layer.mlp.post_expert_proj.small_m_fp8_weight = (
+        _meta(HIDDEN, MOE_HIDDEN, dtype=torch.float8_e4m3fn),
+        _meta(HIDDEN * 2, dtype=torch.float32)[::2],
+    )
+    reasons = wide_layer_reasons(layer, 8, 0)
+    assert len(reasons) == 3
+    assert (
+        "rank-ordered" in reasons[0]
+        and "unpool scale" in reasons[1]
+        and "router_pooler_fp8_scale" in reasons[2]
+    )
 
 
 def test_the_checks_accept_every_layer_kind():

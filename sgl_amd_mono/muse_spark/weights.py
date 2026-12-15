@@ -106,6 +106,8 @@ SGLANG_READS = {
         "w2_weight",
         "w13_weight_scale",
         "w2_weight_scale",
+        "a4w4_weights",
+        "small_m_fp8_weight",
         "MuseSpark1xMxfp4Experts",
         "MuseSpark1xNativeExperts",
     ),
@@ -123,7 +125,11 @@ SGLANG_READS = {
         "_alpha",
         "_beta",
     ),
-    "srt/rocm_muse_spark/router_pooler.py": ('"router_pooler_packed_weight"',),
+    "srt/rocm_muse_spark/router_pooler.py": (
+        '"router_pooler_packed_weight"',
+        '"router_pooler_fp8_weight"',
+        '"router_pooler_fp8_scale"',
+    ),
     "srt/layers/rotary_embedding/*.py": (
         "cos_sin_cache",
         "is_neox_style",
@@ -270,17 +276,9 @@ def gfx1250_packed_experts(experts):
     return None
 
 
-def _gfx1250_expert_reasons(experts, i: int) -> list[str]:
-    """gfx1250: the MXFP4 experts as SGLang left them after loading, shuffled once into
-    aiter's gfx1250 layout (``gfx1250_packed_experts``). The kernels read those
-    in place, so only their bytes are checked (the layout is aiter's)."""
+def _packed_expert_reasons(packed, i: int) -> list[str]:
+    """Both layouts store the same number of bytes, but have different lane orders."""
     E, what = LOCAL_EXPERTS, f"layer {i} experts"
-    packed = gfx1250_packed_experts(experts)
-    if packed is None:
-        return [
-            f"{what}: no gfx1250 A8W4 layout (SGLANG_ROCM_MUSE_GFX1250_A8W4, or a MoE backend "
-            "that shuffles the stored tensors in place)"
-        ]
     why = []
     want = (
         ("w13", E * 2 * INTER * MOE_HIDDEN // 2),
@@ -289,11 +287,69 @@ def _gfx1250_expert_reasons(experts, i: int) -> list[str]:
         ("s2", E * MOE_HIDDEN * INTER // MXFP4_GROUP),
     )
     for t, (name, nbytes) in zip(packed, want):
+        if not isinstance(t, torch.Tensor):
+            why.append(f"{what} {name}: missing")
+            continue
         got = t.numel() * t.element_size()
         if not t.is_contiguous() or got != nbytes:
             why.append(
                 f"{what} {name}: {got} bytes contiguous={t.is_contiguous()}, want {nbytes}"
             )
+    return why
+
+
+def _gfx1250_expert_reasons(experts, i: int) -> list[str]:
+    """gfx1250: the MXFP4 experts as SGLang left them after loading, shuffled once into
+    aiter's gfx1250 layout (``gfx1250_packed_experts``). The kernels read those
+    in place, so only their bytes are checked (the layout is aiter's)."""
+    what = f"layer {i} experts"
+    packed = gfx1250_packed_experts(experts)
+    if packed is None:
+        return [
+            f"{what}: no gfx1250 A8W4 layout (SGLANG_ROCM_MUSE_GFX1250_A8W4, or a MoE backend "
+            "that shuffles the stored tensors in place)"
+        ]
+    return _packed_expert_reasons(packed, i)
+
+
+def wide_layer_reasons(layer, i: int, rank: int) -> list[str]:
+    """Raw pointers in wide verify require the loader's exact dense and expert layouts."""
+    moe = layer.mlp
+    why = []
+    if getattr(moe, "local_expert_start", None) != rank * LOCAL_EXPERTS:
+        why.append(f"layer {i}: wide verify needs rank-ordered EP8 experts")
+    pair = getattr(moe.post_expert_proj, "small_m_fp8_weight", None)
+    if not isinstance(pair, tuple) or len(pair) != 2:
+        why.append(f"layer {i} unpool: wide verify needs small_m_fp8_weight")
+    else:
+        why += _tensor_reasons(
+            pair[0], torch.float8_e4m3fn, (HIDDEN, MOE_HIDDEN), f"layer {i} unpool"
+        )
+        why += _tensor_reasons(
+            pair[1], torch.float32, (HIDDEN,), f"layer {i} unpool scale"
+        )
+    for name, dtype, shape in (
+        (
+            "router_pooler_packed_weight",
+            torch.bfloat16,
+            (MOE_HIDDEN + 2 * EXPERTS, HIDDEN),
+        ),
+        ("router_pooler_fp8_weight", torch.float8_e4m3fn, (MOE_HIDDEN, HIDDEN)),
+        ("router_pooler_fp8_scale", torch.float32, (MOE_HIDDEN,)),
+    ):
+        why += _tensor_reasons(
+            getattr(moe, name, None), dtype, shape, f"layer {i} {name}"
+        )
+    # The alternating shard banks span the 60 consecutive MXFP4 layers.
+    want = "bf16" if i in (0, 61) else "mxfp4"
+    if expert_kind(layer) != want or QUANT_BF16:
+        why.append(f"layer {i}: wide verify requires {want} checkpoint experts")
+    elif want == "mxfp4":
+        packed = getattr(moe.experts, "a4w4_weights", None)
+        if not isinstance(packed, tuple) or len(packed) != 4:
+            why.append(f"layer {i}: wide verify needs preshuffled experts.a4w4_weights")
+        else:
+            why += _packed_expert_reasons(packed, i)
     return why
 
 

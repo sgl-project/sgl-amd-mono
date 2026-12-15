@@ -187,7 +187,16 @@ class MuseMonoRunner:
     """The buffers, kernels and launches of one TP rank's Muse Spark layers."""
 
     def __init__(
-        self, *, views, modules, boundaries, rank: int, npes: int, cpu_group, device
+        self,
+        *,
+        views,
+        modules,
+        boundaries,
+        rank: int,
+        npes: int,
+        cpu_group,
+        device,
+        wide_widths=(),
     ):
         from sgl_amd_mono.muse_spark.gfx950.stages.ffn import k3_scratch_layout
         from sgl_amd_mono.muse_spark.gfx950.stages.post_attn import (
@@ -279,6 +288,19 @@ class MuseMonoRunner:
         self._k2: dict = {}
         self._k3: dict = {}
         self._layer: dict = {}
+        self.wide_runner = None
+        if wide_widths and self.use_kernels:
+            from sgl_amd_mono.muse_spark.gfx950.wide_runner import WideTargetRunner
+
+            self.wide_runner = WideTargetRunner(
+                widths=wide_widths,
+                views=self.views,
+                modules=self.modules,
+                rank=rank,
+                npes=npes,
+                cpu_group=cpu_group,
+                device=dev,
+            )
         self.backend = None
         self.pool = None
         self.caches = None  # per layer: (k cache ptr, v cache ptr, is a sliding layer)
@@ -293,6 +315,8 @@ class MuseMonoRunner:
         """Every wait's deadline, as the guard block's clock ticks."""
         self.deadline_s = float(seconds)
         ticks = guard.deadline_ticks(seconds)
+        if self.wide_runner is not None:
+            self.wide_runner.set_deadline(ticks)
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
@@ -549,6 +573,9 @@ class MuseMonoRunner:
         """Compile every launch of a width (FlyDSL's disk cache then serves the
         other ranks and the next start)."""
         if not self.use_kernels:
+            return
+        if rows > 16:
+            # Wider steps use SGLang attention and the wide MoE runner.
             return
         compile_only(self.k1_kernel(rows))
         if rows % q_len == 0:
