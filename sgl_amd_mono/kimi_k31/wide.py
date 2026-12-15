@@ -1989,7 +1989,7 @@ class Wide:
 
         unique = precompile.deduplicate_specs(specs)
         if not unique:
-            return dict(total=0, compiled=0, cached=0, elapsed_s=0.0, workers=0)
+            return precompile._compile_stats(total=0)
 
         resolved_workers = (
             precompile.default_compile_workers(len(unique))
@@ -1997,7 +1997,7 @@ class Wide:
             else int(workers)
         )
         if resolved_workers <= 0:
-            return dict(total=len(unique), compiled=0, cached=0, elapsed_s=0.0, workers=0)
+            return precompile._compile_stats(total=len(unique))
 
         try:
             from flydsl.utils import env as fly_env
@@ -2006,9 +2006,7 @@ class Wide:
                 _say(
                     "parallel precompile skipped: FLYDSL_RUNTIME_ENABLE_CACHE is disabled"
                 )
-                return dict(
-                    total=len(unique), compiled=0, cached=0, elapsed_s=0.0, workers=0
-                )
+                return precompile._compile_stats(total=len(unique))
         except Exception:
             pass
 
@@ -2044,7 +2042,8 @@ class Wide:
         _say(
             f"parallel precompile: {stats['total']} unique specs "
             f"({stats['compiled']} cache misses, {stats['cached']} hits) "
-            f"in {stats['elapsed_s']:.1f}s with {stats['workers']} workers"
+            f"in {stats['elapsed_s']:.1f}s with {stats['workers']} workers "
+            f"({stats['index_hits']} fast-index hits, {stats['worker_hits']} worker hits)"
         )
         return stats
 

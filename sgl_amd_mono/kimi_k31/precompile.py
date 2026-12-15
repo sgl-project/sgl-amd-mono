@@ -228,6 +228,21 @@ def _probe_fast_cache_hits(
     return cached, misses
 
 
+def _compile_stats(
+    *, total, compiled=0, cached=0, index_hits=0, elapsed_s=0.0, workers=0
+):
+    """Preserve the aggregate cache count and distinguish hits requiring a worker."""
+    return dict(
+        total=total,
+        compiled=compiled,
+        cached=cached,
+        index_hits=index_hits,
+        worker_hits=cached - index_hits,
+        elapsed_s=elapsed_s,
+        workers=workers,
+    )
+
+
 def compile_specs_parallel(
     specs: Sequence[tuple[str, dict[str, Any]]],
     *,
@@ -247,7 +262,7 @@ def compile_specs_parallel(
     total = len(unique)
     t0 = time.perf_counter()
     if total == 0:
-        return dict(total=0, compiled=0, cached=0, elapsed_s=0.0, workers=0)
+        return _compile_stats(total=0)
 
     resolved_arch = (
         arch
@@ -270,7 +285,7 @@ def compile_specs_parallel(
     else:
         max_workers = max(1, min(int(workers), total))
     if max_workers == 0:
-        return dict(total=total, compiled=0, cached=0, elapsed_s=0.0, workers=0)
+        return _compile_stats(total=total)
 
     fast_hits, pending = _probe_fast_cache_hits(
         unique, arch=resolved_arch, cache_dir=resolved_cache_dir
@@ -287,12 +302,11 @@ def compile_specs_parallel(
 
     if not pending:
         elapsed = time.perf_counter() - t0
-        return dict(
+        return _compile_stats(
             total=total,
-            compiled=0,
             cached=n_cached,
+            index_hits=len(fast_hits),
             elapsed_s=elapsed,
-            workers=0,
         )
 
     eff_workers = max(1, min(max_workers, len(pending)))
@@ -338,10 +352,11 @@ def compile_specs_parallel(
                     )
 
     elapsed = time.perf_counter() - t0
-    return dict(
+    return _compile_stats(
         total=total,
         compiled=n_compiled,
         cached=n_cached,
+        index_hits=len(fast_hits),
         elapsed_s=elapsed,
         workers=eff_workers,
     )
@@ -858,7 +873,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"[k31 precompile] done: {stats['total']} unique specs "
         f"({stats['compiled']} compiled, {stats['cached']} cached) "
-        f"in {stats['elapsed_s']:.2f}s with {stats['workers']} worker(s)",
+        f"in {stats['elapsed_s']:.2f}s with {stats['workers']} worker(s) "
+        f"({stats['index_hits']} fast-index hits, {stats['worker_hits']} worker hits)",
         flush=True,
     )
     return 0
