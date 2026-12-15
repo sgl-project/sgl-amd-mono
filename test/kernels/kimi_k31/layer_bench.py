@@ -209,9 +209,12 @@ def run(args, m, rank, dev, cpu):
     nva, nvm, wa = args.nvb_a, args.nvb_m, args.write_a
     sl = H // TP
     cols = slice(rank * sl, (rank + 1) * sl)
-    from sgl_amd_mono.kimi_k31.wide import cfg_rows
+    from sgl_amd_mono.kimi_k31.wide import _layer_opt, cfg_rows
 
-    cfg = lay.LayerCfg(*(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(m, L)))
+    opt = _layer_opt() if args.serving_opt else 0
+    cfg = lay.LayerCfg(
+        *(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(m, L, opt))
+    )
     for st in ("up", "inp", "oproj", "front", "sdown"):
         ovr = (
             dict(kv.split("=") for kv in getattr(args, st).split(","))
@@ -250,6 +253,7 @@ def run(args, m, rank, dev, cpu):
         front_rows=front_rows,
         up_norm=args.up_norm,
         sort=args.sort,
+        opt=opt,
     )
     if rank == 0 and args.plan:
         print(pl.describe(), flush=True)
@@ -538,6 +542,7 @@ def run(args, m, rank, dev, cpu):
             i % step,
             pfx_rows * H * 2 - col0,
             sortb[i if sb is None else sb].data_ptr(),
+            *(front_rows if front_rows is not None else (0, 0, 0)),
             stream=torch.cuda.current_stream(),
         )
 
@@ -696,6 +701,11 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--rows", default="16,128")
     p.add_argument("--L", type=int, default=8)
+    p.add_argument(
+        "--serving-opt",
+        action="store_true",
+        help="Use the serving SGLANG_AMD_MONO_K31_WIDE_OPT mask for tile selection and the kernel (default: mask 0)",
+    )
     p.add_argument("--nf", type=int, default=2096)
     p.add_argument("--nbk", type=int, default=8)
     p.add_argument("--nvb-a", type=int, default=0)

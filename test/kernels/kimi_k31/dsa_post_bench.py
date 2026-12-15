@@ -79,13 +79,14 @@ def run(args, m, rank, dev, cpu):
     from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
     from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
-    from sgl_amd_mono.kimi_k31.wide import cfg_rows
+    from sgl_amd_mono.kimi_k31.wide import _layer_opt, cfg_rows
 
     nl, nf, nbk, nvm = args.launches, args.nf, args.nbk, args.nvb_m
     sl = H // TP
     cols = slice(rank * sl, (rank + 1) * sl)
     col0 = 2 * rank * sl
-    _, _, go_s, gf_s, gs_s = cfg_rows(m, args.L)
+    opt = _layer_opt() if args.serving_opt else 0
+    _, _, go_s, gf_s, gs_s = cfg_rows(m, args.L, opt)
     go = Gemm(*(int(v) for v in go_s.split(":")))
     gf = Gemm(*(int(v) for v in gf_s.split(":")))
     gs = Gemm(*(int(v) for v in gs_s.split(":")))
@@ -108,6 +109,7 @@ def run(args, m, rank, dev, cpu):
         timeline=args.timeline,
         front_rows=front_rows,
         sort=args.sort,
+        opt=opt,
         o_fmt=wfmt.FP8_SHUFFLED if args.o_fp8 else wfmt.BF16,
     )
     half = pl.peer_offsets[1]
@@ -451,6 +453,11 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--rows", default=None)
     p.add_argument("--L", type=int, default=6)
+    p.add_argument(
+        "--serving-opt",
+        action="store_true",
+        help="Use the serving SGLANG_AMD_MONO_K31_WIDE_OPT mask for tile selection and the kernel (default: mask 0)",
+    )
     p.add_argument("--nf", type=int, default=2096)
     p.add_argument("--nbk", type=int, default=8)
     p.add_argument("--nvb-m", type=int, default=3)
