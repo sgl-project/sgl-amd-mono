@@ -559,7 +559,7 @@ UNIFIED_RING_REASON = (
 UNIFIED_SCRATCH_REASON = (
     "speculative decoding with --enable-unified-memory keeps the verify scratch "
     "and the ReplaySSM ring per request unit; the launches write the scratch at "
-    "the request's batch position and decline the request-scoped ring"
+    "the static pool's row and decline the request-scoped ring"
 )
 
 

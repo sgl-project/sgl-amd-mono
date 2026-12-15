@@ -1618,7 +1618,7 @@ def test_unified_memory_refused_with_speculative_decoding(
     monkeypatch, algo, ring, refused
 ):
     """--enable-unified-memory keeps the verify scratch and the ReplaySSM ring per
-    request unit: the launches write the scratch by batch position and decline
+    request unit: the launches write the scratch at the static pool's row and decline
     the request-scoped ring."""
     monkeypatch.setattr(k3, "WIDE", False)
     monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)

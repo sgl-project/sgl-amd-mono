@@ -153,7 +153,7 @@ def _speculative_reasons(cfg) -> list[str]:
     if getattr(cfg, "enable_unified_memory", False):
         reasons.append(
             "MTP with --enable-unified-memory keeps the verify scratch per request "
-            "unit; the verify step writes it at the request's batch position"
+            "unit; the verify step writes it at the static pool's row"
         )
     return reasons
 

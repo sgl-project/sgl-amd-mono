@@ -73,10 +73,10 @@ def _config_reasons(cfg=CFG, hf_config=VL, flydsl=True):
 
 
 @pytest.mark.parametrize(
-    "spec, unified, ok",
-    [("EAGLE", False, True), ("EAGLE", True, False), (None, True, True)],
+    "spec, unified, refused",
+    [("EAGLE", False, False), ("EAGLE", True, True), (None, True, False)],
 )
-def test_mtp_refuses_request_unit_verify_scratch(spec, unified, ok):
+def test_mtp_refuses_request_unit_verify_scratch(spec, unified, refused):
     # unified memory keeps the verify scratch per request unit; a verify launch
     # writes it at the request's batch position
     cfg = _replace(
@@ -85,9 +85,9 @@ def test_mtp_refuses_request_unit_verify_scratch(spec, unified, ok):
         speculative_algorithm=spec,
         enable_unified_memory=unified,
     )
+    # SGLang's Requirements, not this check, refuse a server without EAGLE
     reasons = _config_reasons(cfg)
-    assert (reasons == []) == ok, reasons
-    assert ok or "per request unit" in reasons[0], reasons
+    assert any("per request unit" in r for r in reasons) == refused, reasons
 
 
 def test_the_plugin_registers_the_target_and_the_draft():
