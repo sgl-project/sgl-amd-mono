@@ -765,9 +765,12 @@ def stage_og_rows(c, o_flag=None, QL=8, g_pre=None, swz=False):
         o_cm = CM_DEV  # the attention's device-scope stores, earlier in this launch
         rocdl.sched_barrier(0)
         RT = (QL * GQA + 15) // 16  # the attention's row tiles a (request, KV head)
-        poll_flags(
-            c, [(o_flag, (S // QL) * LOCAL_KV_HEADS * RT * c.get("merge_split", 1))]
-        )
+        count = (S // QL) * LOCAL_KV_HEADS * RT * c.get("merge_split", 1)
+        copies = c.get("broadcast", 1)
+        if const_expr(copies > 1):
+            poll_flags(c, [(o_flag, (c["bid"] % copies) * count, count)])
+        else:
+            poll_flags(c, [(o_flag, count)])
         if const_expr(not tagged):
             acquire_loads()
     if const_expr(tagged):
@@ -2546,6 +2549,8 @@ def stage_route(c, t, route_flag=None, pre_polled=False):
     a = c["args"]
     pre = c["pshard"]  # (the replicated pooler's route keeps its order)
     RW = WAVES - 1 if pre else 0
+    copies = c.get("broadcast", 1)
+    assert copies == 1 or (pre and R_PARTS == WAVES and copies * c["S"] <= MAX_TOKENS)
     if const_expr(pre and R_PARTS == WAVES and pre_polled):
         # Logits were already polled into red[512..] before stage_pool_reduce's
         # lds_barrier() and remote XGMI pushes; wave RW reduces directly with zero polls.
@@ -2568,7 +2573,11 @@ def stage_route(c, t, route_flag=None, pre_polled=False):
                 sc_s = sigmoid(logit_s * fx.Float32(ROUTER_MULT))
                 fx.ptr_store(sc_s, sig + e_s)
                 keys_sw.append(route_key(sc_s + bias_sw[h_s], e_s))
-            top_sw = top8_extract(keys_sw)
+            top_sw = (
+                top8_sorted(keys_sw)
+                if const_expr(copies > 1)
+                else top8_extract(keys_sw)
+            )
             pid_sw = fx.Int32(0)
             packed_sw = [fx.Int32(0), fx.Int32(0)]
             for p_s in range_constexpr(TOP_K):
@@ -2593,8 +2602,12 @@ def stage_route(c, t, route_flag=None, pre_polled=False):
                 )
             if const_expr(route_flag is not None):
                 release_stores()
-                if lane == 0:
-                    c["put_words"](route_flag, 2 * t, packed_sw)
+                if const_expr(copies > 1):
+                    if lane < copies:
+                        c["put_words"](route_flag, 2 * (t + lane * c["S"]), packed_sw)
+                else:
+                    if lane == 0:
+                        c["put_words"](route_flag, 2 * t, packed_sw)
     elif const_expr(pre and R_PARTS == WAVES):
         lds_barrier()  # ensure stage_pool_reduce finished reading ``red``
         bias_sw = [fx.Float32(0.0) for _ in range(4)]
@@ -2631,7 +2644,11 @@ def stage_route(c, t, route_flag=None, pre_polled=False):
                 sc_s = sigmoid(logit_s * fx.Float32(ROUTER_MULT))
                 fx.ptr_store(sc_s, sig + e_s)
                 keys_sw.append(route_key(sc_s + bias_sw[h_s], e_s))
-            top_sw = top8_extract(keys_sw)
+            top_sw = (
+                top8_sorted(keys_sw)
+                if const_expr(copies > 1)
+                else top8_extract(keys_sw)
+            )
             pid_sw = fx.Int32(0)
             packed_sw = [fx.Int32(0), fx.Int32(0)]
             for p_s in range_constexpr(TOP_K):
@@ -2656,8 +2673,12 @@ def stage_route(c, t, route_flag=None, pre_polled=False):
                 )
             if const_expr(route_flag is not None):
                 release_stores()
-                if lane == 0:
-                    c["put_words"](route_flag, 2 * t, packed_sw)
+                if const_expr(copies > 1):
+                    if lane < copies:
+                        c["put_words"](route_flag, 2 * (t + lane * c["S"]), packed_sw)
+                else:
+                    if lane == 0:
+                        c["put_words"](route_flag, 2 * t, packed_sw)
     else:
         if wave == RW:
             if const_expr(pre):
@@ -2998,9 +3019,11 @@ def run_k2(c, route_flag=None, xin_flag=None, o_flag=None, QL=8):
         # so it never stalls behind a remote XGMI ack.
         S, tid = c["S"], c["tid"]
         X0 = xn_cta0(c)
+        copies = c.get("broadcast", 1)
         if ((bid < X0) | (bid >= X0 + S)) & ((bid < ROUTE0) | (bid >= ROUTE0 + S)):
             # (the route flag only: K3 starts its plan on the routing, before xin)
             if tid == (WAVES - 1) * 64:
-                c["poll"]([(route_flag, 2 * (S - 1), 1)])
+                offset = (bid % copies) * S if const_expr(copies > 1) else 0
+                c["poll"]([(route_flag, 2 * (offset + S - 1), 1)])
             lds_barrier()
     stamp(c, 7)  # end

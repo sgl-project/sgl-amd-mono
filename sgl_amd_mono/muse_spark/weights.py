@@ -618,25 +618,35 @@ class LayerViews(msgspec.Struct, frozen=True):
 # j1, j0, lane bit 5 .. 0): the ``mxfp4.FP4_LOAD_LAYOUT`` ("a8f") lane map's labels (r: the
 # tile's row bits, k: the 64 B chunk's, g: the 16 B piece's). ``ffn`` asserts the match.
 TILE_ORDER = ("k1", "r0", "g1", "k0", "r3", "r2", "r1", "g0")
+MFMA_TILE_ORDER = ("k1", "k0", "g1", "g0", "r3", "r2", "r1", "r0")
 
 
-def tile_shuffle(t: torch.Tensor) -> torch.Tensor:
+def tile_shuffle(t: torch.Tensor, order=TILE_ORDER) -> torch.Tensor:
     """Packed MXFP4 rows [E, rows, 2048 B] re-laid a 16-row tile at a time as [wave 8]
-    [register 4][lane 64][16 B] in ``TILE_ORDER``: the bytes a K3 lane loads into each
-    register (``ffn.fp4_tile_loads``, the FP4_LOAD_LAYOUT lane map) unchanged, a wave's
-    load of a register 1 KB contiguous instead of whole lines spread over the tile's rows
-    (#142 measured the contiguous form 18% faster streaming)."""
+    [register 4][lane 64][16 B]. Either order makes a wave's register load
+    contiguous; MFMA_TILE_ORDER also puts each register on its consuming lane."""
     E, R, B = t.shape
     assert R % 16 == 0 and B == 2048, (R, B)
     # the row-major tile's dims: rows r3 .. r0, then wave, k1, k0, g1, g0, the 16 bytes
     src = ("r3", "r2", "r1", "r0", "wave", "k1", "k0", "g1", "g0")
-    perm = [0, 1, 2 + src.index("wave")] + [2 + src.index(x) for x in TILE_ORDER] + [11]
+    perm = [0, 1, 2 + src.index("wave")] + [2 + src.index(x) for x in order] + [11]
     return (
         t.view(E, R // 16, 2, 2, 2, 2, 8, 2, 2, 2, 2, 16)
         .permute(*perm)
         .contiguous()
         .view(E, R, B)
     )
+
+
+def mfma_scale_view(t: torch.Tensor) -> torch.Tensor:
+    """View a TP slice as [expert, tile, wave, lane group, row, K iteration].
+
+    The existing stack before the all-to-all packs the four scale bytes
+    consumed by one lane into a single word. No extra scale table is kept.
+    """
+    e, rows, k = t.shape
+    assert rows % 16 == 0 and k == 128 and t.element_size() == 1
+    return t.view(e, rows // 16, 16, 8, 4, 4).permute(0, 1, 3, 5, 2, 4)
 
 
 def tp_expert_copies(
@@ -647,6 +657,8 @@ def tp_expert_copies(
     group,
     bf16: bool = False,
     bf16_fp8: bool = False,
+    *,
+    mfma_tiles: bool = False,
 ) -> list:
     """TP experts (``K3Build.tpx``, ATOM's TP-sharded MoE): for every kernel layer, this
     rank's slices of every expert -- the gate and up rows of its INTER / TP
@@ -662,7 +674,11 @@ def tp_expert_copies(
     import torch.distributed as dist
 
     RS, CS = INTER // npes, MOE_HIDDEN // npes
+    order = MFMA_TILE_ORDER if mfma_tiles else TILE_ORDER
     out = []
+
+    def scales(t):
+        return mfma_scale_view(t) if mfma_tiles else t
 
     def a2a(parts):
         inp = torch.stack(parts).contiguous()
@@ -714,11 +730,11 @@ def tp_expert_copies(
             if native:
                 out.append((w13, w2))
                 continue
-            s13 = a2a([rows13(L.s13, d) for d in range(npes)]).reshape(
+            s13 = a2a([scales(rows13(L.s13, d)) for d in range(npes)]).reshape(
                 EXPERTS, 2 * RS, -1
             )
-            s2 = a2a([L.s2[:, d * CS : (d + 1) * CS] for d in range(npes)]).reshape(
-                EXPERTS, CS, -1
-            )
-            out.append((tile_shuffle(w13), s13, tile_shuffle(w2), s2))
+            s2 = a2a(
+                [scales(L.s2[:, d * CS : (d + 1) * CS]) for d in range(npes)]
+            ).reshape(EXPERTS, CS, -1)
+            out.append((tile_shuffle(w13, order), s13, tile_shuffle(w2, order), s2))
     return out

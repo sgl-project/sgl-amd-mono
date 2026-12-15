@@ -148,8 +148,6 @@ def k3_context(
         "layer": layer,
         "fp8_unpool": key.fp8_unpool,
         "bnd64": bnd64,
-        "bases": ffn.k3_bases(s, npes, bnd64),
-        "ar_parts": ffn.ar_parts(s),
         "own_ffn": preg(sym, ffn_off, "ffn"),
         "own_unp": preg(sym, unp_off, unp_name),
         "own_bnd_st": preg(sym, bnd_st_off, "bnd_st"),
@@ -164,10 +162,13 @@ def k3_context(
         "ring": lds.ring.ptr,
         "start_of": lds.start_of.ptr,
     }
+    c["bases"] = ffn.k3_bases(s, npes, bnd64, compact=ffn.compact_tpx(c))
+    c["ar_parts"] = c["bases"]["ar_parts"]
     if key.tpx:
         c.update(ffn.tpx_dims(npes))
         for region in ("midx", "vx", "ssx"):
-            off = sym_layout[region][0]
+            plane = "vx_zs" if region == "vx" and ffn.compact_tpx(c) else region
+            off = sym_layout[plane][0]
             c["own_" + region] = preg(sym, off, region)
             c["peer_" + region] = [preg(base, off, region) for base in bases]
     else:

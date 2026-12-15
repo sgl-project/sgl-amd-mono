@@ -480,6 +480,7 @@ class MuseMonoRunner:
             group,
             bf16=BF16_K2 and not BF16_MONO,
             bf16_fp8=False,
+            mfma_tiles=True,
         )
         torch.cuda.synchronize(self.device)
         gb = sum(sum(t.numel() for t in w) for w in self.tpx_w if w is not None) / 2**30
