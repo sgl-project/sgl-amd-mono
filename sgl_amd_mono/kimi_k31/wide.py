@@ -212,7 +212,7 @@ UP_ROW_RANGES = (
     (257, 480, "128:128:2:4:8"),
 )
 SDOWN_ROW_RANGES = (
-    (129, 192, "96:128:2:4:1"),
+    (129, 192, "96:64:2:4:1"),
     (193, 256, "128:64:4:2:1"),
     (257, 320, "160:64:2:4:1"),
     (321, 384, "192:64:4:2:1"),
@@ -223,7 +223,7 @@ _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 # OPT_ROW_FIT (kimi_k31.opt): row tiles cut to the bucket where the tuned ones compute rows past it (a tile's MFMAs
 # run on its padding rows too). At 129 .. 192 rows o_proj takes two 128-row tiles a column tile: 256 rows of work
 # for 140. Two 96-row tiles are the same tasks, K pieces and sums on 3/4 of the MFMAs. Shared down uses fitted
-# 96/128/160/192/224/256 row tiles in SDOWN_ROW_RANGES (224 tasks via bn=64 across 193..448 rows, 112 tasks elsewhere).
+# 96/128/160/192/224/256 row tiles in SDOWN_ROW_RANGES (224 tasks via bn=64 across 129..448 rows, 112 tasks elsewhere).
 FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
 FIT_SDOWN = ()
 # OPT_FRONT_COLS (kimi_k31.opt): at 97 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256

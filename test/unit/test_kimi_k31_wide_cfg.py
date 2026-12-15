@@ -532,6 +532,20 @@ def test_pad_units_are_the_whole_16_row_units_past_a_one_tile_bucket() -> None:
         assert not pad_units(m, bm), (m, bm)
 
 
+@pytest.mark.parametrize("m", [132, 144, 168, 192])
+def test_shared_down_column_tiles_for_two_96_row_blocks(m: int) -> None:
+    """The KDA and DSA launches fill 224 CTAs without an extra tile round or K reduction."""
+    opt = wide._layer_opt()
+    cfgs = wide.cfg_rows(m, 6, opt)
+    assert cfgs[-1] == "96:64:2:4:1"
+    tasks = _tile_tasks(m, 6, cfgs)
+    assert tasks["kda", "sdown"] == tasks["dsa_post", "sdown"] == 224
+    assert not _over(m, 6, cfgs)
+    cfg = _cfg(cfgs)
+    assert lay.tail_groups(m, cfg, wide.NF, "aux16", opt) == 3
+    assert dp.tail_groups(m, cfg.front, cfg.sdown, wide.NF, "aux16", opt) == 3
+
+
 def test_wave11e_sdown_and_front_cu_fill_tiles() -> None:
     """Wave-11E CU-fill tiles: 224-CTA bn=64 SDOWN for M=193..448 (preserving tmode=3) and
     204-CTA 160:128:2:4:4 FRONT for M=449..480 (preserving tmode=1)."""
