@@ -35,6 +35,61 @@ K3 = SimpleNamespace(
 )
 
 
+def test_plain_decode_does_not_pack_k1_weights(monkeypatch):
+    from sglang.srt import runtime_context
+
+    from sgl_amd_mono.kimi_k3.gfx950 import k1
+
+    monkeypatch.setattr(
+        runtime_context, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
+    )
+    attn = SimpleNamespace(qkv_conv1d=object())
+    assert k1.build(SimpleNamespace(self_attn=attn), 1, 1) is None
+    assert not hasattr(attn, "_sgl_amd_mono_k1_tiled")
+
+
+@pytest.mark.parametrize(
+    "k1, state, mla, fold",
+    [
+        (None, None, None, False),
+        (1, None, None, False),
+        (1, {}, None, True),
+        (None, None, 1, True),
+    ],
+)
+def test_dense_prefix_only_folds_for_a_launch_that_needs_a_written_stream(
+    monkeypatch, k1, state, mla, fold
+):
+    import sys
+
+    import torch
+
+    # Exercise the hand-off without importing SGLang's server and vision stack.
+    owed = object()
+    batch = SimpleNamespace(pending=owed)
+    written = torch.tensor([7.0])
+
+    def finish(out, forward_batch):
+        assert out is owed and forward_batch.pending is owed
+        forward_batch.pending = None
+        return written
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.layer_boundary.residual.batch",
+        SimpleNamespace(fold=finish, set_written=None),
+    )
+    model = k3._Built.__new__(k3._Built)
+    model.backbone = SimpleNamespace(layers=[lambda **kw: owed])
+    model._positions = None
+    model._plan = SimpleNamespace(key=SimpleNamespace(rows=1))
+    model._by_width = {1: {1: SimpleNamespace(k1=k1, mla=mla)}}
+    model._k1_state = state
+    out = model._layer(0, None, batch, None)
+    assert out is (written if fold else owed)
+    assert batch.pending is (None if fold else owed)
+
+
 def test_the_forward_covers_every_moe_layer():
     # the dense layer 0 keeps the model's own forward; every other layer is a
     # MoE layer and takes the launch
@@ -960,7 +1015,7 @@ def test_exact_decode_graph_restoration_preserves_prefill_and_other_plugins(
             tokens_per_request=8,
             sizes=list(cfg.cuda_graph_config.decode.bs),
         )
-        assert new_bs == [1, 11, 12]
+        assert new_bs == [1, 12]
         shrunk = with_phase(
             cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
         )
@@ -1163,7 +1218,7 @@ def test_exact_decode_graph_restoration_preserves_dropped_sizes_when_adding(
             tokens_per_request=8,
             sizes=list(cfg.cuda_graph_config.decode.bs),
         )
-        assert new_bs == [1, 11, 12]
+        assert new_bs == [1, 12]
         declare_resolution(
             sa,
             "handle_monokernel",
@@ -1174,7 +1229,7 @@ def test_exact_decode_graph_restoration_preserves_dropped_sizes_when_adding(
 
     handle_monokernel_mixed.__name__ = "handle_monokernel"
     resolution_hooks.run_hook(handle_monokernel_mixed, mixed_sa)
-    assert resolving_view(mixed_sa).cuda_graph_config.decode.bs == [1, 3, 11, 12]
+    assert resolving_view(mixed_sa).cuda_graph_config.decode.bs == [1, 3, 12]
 
 
 def test_legacy_handle_amd_monokernel_hook_scopes_and_restores_exact_graphs(
@@ -1224,7 +1279,7 @@ def test_legacy_handle_amd_monokernel_hook_scopes_and_restores_exact_graphs(
             tokens_per_request=8,
             sizes=list(cfg.cuda_graph_config.decode.bs),
         )
-        assert new_bs == [1, 11, 12]
+        assert new_bs == [1, 12]
         declare_resolution(
             sa,
             "handle_amd_monokernel",
@@ -1259,7 +1314,7 @@ def test_wide_buckets_env_validation_and_live_spec_widths(monkeypatch):
     k3_spec, _, _ = _fresh_k3_specs()
     narrow_only = tuple(range(1, k3.MAX_ROWS + 1))
 
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "72")
+    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "264")
     assert k3._k3_widths() == (*narrow_only, *wide.wide_widths(use_env=False))
     bad_bucket_cfg = _plain_decode_cfg(
         speculative_algorithm="DSPARK", speculative_num_draft_tokens=6
@@ -1287,7 +1342,7 @@ def test_wide_buckets_env_validation_and_live_spec_widths(monkeypatch):
     monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "288")
     assert tuple(w for w in k3_spec.widths("gfx950") if w > k3.MAX_ROWS) == ()
     monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
-    assert tuple(w for w in k3_spec.widths("gfx950") if w > k3.MAX_ROWS) == (66, 72)
+    assert tuple(w for w in k3_spec.widths("gfx950") if w > k3.MAX_ROWS) == (72,)
 
 
 def test_host_only_replayssm_config_refusals(monkeypatch):
@@ -1605,3 +1660,15 @@ def test_runtime_graph_mul_base_falls_back_to_utils_common(monkeypatch):
         common, "get_cuda_graph_batch_size_alignment", lambda: 8, raising=False
     )
     assert k3._runtime_graph_mul_base() == 8
+
+
+def test_w2_scale_steps_0_and_1_share_a_dword():
+    # gfx950/stages/moe.w2_scales (OPT_DOWN_SC) loads one dword for the first
+    # two K steps' codes and one, 64 dwords on, for the third
+    from sgl_amd_mono.common.mx import scale_index
+
+    for row in range(0, 3 * 3584, 7):
+        for kb in range(4):
+            i0, i1, i2 = (scale_index(row, st * 4 + kb, 16) for st in range(3))
+            assert i0 // 4 == i1 // 4 and i1 % 4 == i0 % 4 + 2
+            assert i2 // 4 == i0 // 4 + 64 and i2 % 4 == i0 % 4

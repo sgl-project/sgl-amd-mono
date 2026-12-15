@@ -224,6 +224,8 @@ def _seam_row(
     first,
     bank_cm=0,
     ldo=0,
+    gcache=None,
+    nc=0,
 ):
     """The MLP AttnRes seam of one row (``attnres.attnres_row``) once its band's
     pieces are in; the normalized slice goes to every rank's gather region, then
@@ -266,6 +268,8 @@ def _seam_row(
         bank_cm,
         None,
         ldo,
+        gcache=gcache,
+        nc=nc,
     )
     if first:
         stamp(tl_on, tls, tid, 6)
