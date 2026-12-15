@@ -8,10 +8,11 @@
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
-from flydsl.expr.typing import T
+from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.mx import (
     FP4,
@@ -78,7 +79,6 @@ from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
 )
 from sgl_amd_mono.deepseek_v41.gfx950.stages.moe_shape import (
     EXPERTS,
-    MASK_WORDS,
     MoeBuild,
     route_shape,
 )
@@ -110,6 +110,10 @@ DSH_MAX_TOKENS = 24
 DOWN_R_MAX = 2
 # past this many picks a two-task CTA's down rounds are pipelined
 DOWN_PIPE_PICKS = 72
+
+# CTAs that warm the memory-side cache with the shared expert's weights while they wait
+# for the route (0: off)
+SHARED_PREFETCH_N = 48
 DOWN_PIPE_N = (2,)
 # a down slot's K steps on this many independent MFMA accumulators
 DOWN_CHAINS = 2
@@ -274,12 +278,41 @@ def put_mxfp8_group_vllm(c, words_mb, codes_mb, t, g, v, amax):
 ROUTER_EARLY_FROM = 0  # rows from which the router loads its gate rows early
 
 
-def router_weights(c, task):
-    """The router task's gate rows, loaded (``stage_router`` takes them early)."""
+def router_rows(c, task):
+    """Return (tile, K part, row-half base, live rows, lane's row offset) of router task ``task``.
+
+    The six-row build's first 176 tasks split the 22 low expert tiles over two CTAs of
+    eight rows each (the MFMA still runs 16 rows, the upper eight duplicates); its last
+    eight tasks take tiles 22 and 23 whole, on the CTAs that start before the slice.
+    """
+    if const_expr(c["rs"].router_split):
+        # rotate the 184 logical tasks so the two whole 16-row tiles land on tasks
+        # 28..35, i.e. CTAs 212..219 (the two-wo_b, no-wo_a CTAs) instead of
+        # 184..191 (wo_a plus wo_b); +156 keeps the modulo operand non-negative
+        task = (task + 156) % 184
+        unsplit = task < 8
+        u = task - 8
+        tile = unsplit.select(22 + task // 4, u // 8)
+        part = unsplit.select(task % 4, (u % 8) // 2)
+        hbase = unsplit.select(fx.Int32(0), (u % 2) * 8)
+        rows = unsplit.select(fx.Int32(16), fx.Int32(8))
+        lrow = unsplit.select(c["lane"] % 16, c["lane"] % 8)
+        return tile, part, hbase, rows, lrow
     per_group = c["rs"].experts // ROWS * ROUTER_PARTS
     tile, part = task % per_group // ROUTER_PARTS, task % ROUTER_PARTS
+    return tile, part, 0, ROWS, c["lane"] % 16
+
+
+def router_weights(c, task):
+    """The router task's gate rows, loaded (``stage_router`` takes them early)."""
+    tile, part, hbase, _, lrow = router_rows(c, task)
     return router_weight_loads(
-        c["args"]["gate_w"], tile, part, c["lane"], c["wave"], CM_NT
+        c["args"]["gate_w"],
+        tile * ROWS + hbase + lrow,
+        part,
+        c["lane"],
+        c["wave"],
+        CM_NT,
     )
 
 
@@ -290,9 +323,11 @@ def stage_router(c, task, wvs=None):
     a = c["args"]
     experts = c["rs"].experts
     groups, per = c["rs"].router_groups
-    per_group = experts // ROWS * ROUTER_PARTS
-    tile, part = task % per_group // ROUTER_PARTS, task % ROUTER_PARTS
-    g0 = 0 if groups == 1 else task // per_group * per
+    tile, part, hbase, rows, _ = router_rows(c, task)
+    g0 = 0
+    if const_expr(not c["rs"].router_split):
+        per_group = experts // ROWS * ROUTER_PARTS
+        g0 = 0 if groups == 1 else task // per_group * per
     # the group's token tiles: (first token, tokens), tokens traced past one group
     tiles = [
         (
@@ -312,12 +347,21 @@ def stage_router(c, task, wvs=None):
         if tid < ROWS * n:
             r = tid % ROWS
             tl = tid // ROWS
-            v = row_sum(red, r, tl)
-            c["put"](
-                c["logit"],
-                (plus(t0, tl) * experts + tile * ROWS + r) * ROUTER_PARTS + part,
-                v,
-            )
+            if const_expr(c["rs"].router_split):
+                if r < rows:
+                    c["put"](
+                        c["logit"],
+                        (plus(t0, tl) * experts + tile * ROWS + hbase + r)
+                        * ROUTER_PARTS
+                        + part,
+                        row_sum(red, r, tl),
+                    )
+            else:
+                c["put"](
+                    c["logit"],
+                    (plus(t0, tl) * experts + tile * ROWS + r) * ROUTER_PARTS + part,
+                    row_sum(red, r, tl),
+                )
         gpu.barrier()
 
 
@@ -416,24 +460,26 @@ def load_route(c, tab):
     rs = c["rs"]
     topk, max_u, experts = rs.topk, rs.max_u, rs.experts
     n = s * topk
-    assert s <= 32 * MASK_WORDS
-    # a thread's route words in one poll batch
-    idxs = [plus(pas, tid) for pas in range(0, 2 * n, THREADS)]
+    mw = rs.mask_words
+    assert s <= 32 * mw
+    # a thread a route word: one poll call each (a spec a thread made every thread
+    # poll every word, 43 sequential batches on the S6 table)
     copy_at = umod_m(c, c["bid"], ROUTE_COPIES) * (2 * n)
-    got = c["poll"]([(c["route"], copy_at + fx.min(idx, 2 * n - 1), 1) for idx in idxs])
-    for i in range_constexpr(len(idxs)):
-        if idxs[i] < 2 * n:
-            fx.ptr_store(got[i][0], tab + idxs[i])
-    for pas in range_constexpr(0, MASK_WORDS * experts, THREADS):
+    for pas in range_constexpr(0, 2 * n, THREADS):
         idx = plus(pas, tid)
-        if idx < MASK_WORDS * experts:
+        if idx < 2 * n:
+            (got,) = c["poll"]([(c["route"], copy_at + idx, 1)])
+            fx.ptr_store(got[0], tab + idx)
+    for pas in range_constexpr(0, mw * experts, THREADS):
+        idx = plus(pas, tid)
+        if idx < mw * experts:
             fx.ptr_store(fx.Int32(0), tab + (rs.mask0 + idx))
     gpu.barrier()
     if tid < n:
         t = udiv_m(c, tid, topk)
         eid = fx.ptr_load(tab + (t * 2 * topk + umod_m(c, tid, topk)))
         fx.llvm.atomic_or(
-            tab + (rs.mask0 + eid * MASK_WORDS + udiv_m(c, t, 32)),
+            tab + (rs.mask0 + eid * mw + udiv_m(c, t, 32)),
             fx.Int32(1) << umod_m(c, t, 32),
             syncscope="workgroup",
         )
@@ -445,8 +491,8 @@ def load_route(c, tab):
     sums = c["red"]
     e = lane + 64 * fx.min(wave, chunks - 1)
     count = fx.Int32(0)
-    for w in range_constexpr(MASK_WORDS):
-        word = fx.ptr_load(tab + (rs.mask0 + e * MASK_WORDS + w))
+    for w in range_constexpr(mw):
+        word = fx.ptr_load(tab + (rs.mask0 + e * mw + w))
         count = count + popcount(word)
     ball = ballot(count != 0)
     # this chunk's inclusive prefixes, lanes ascending: picks, and pick tiles
@@ -494,8 +540,8 @@ def load_route(c, tab):
         fx.ptr_store(slot, tab + (base + 1 + max_u + tid))
         # the tokens below t that picked this expert: the picks before tid in it
         rank = fx.Int32(0)
-        for w in range_constexpr(MASK_WORDS):
-            word = fx.ptr_load(tab + (rs.mask0 + eid * MASK_WORDS + w))
+        for w in range_constexpr(mw):
+            word = fx.ptr_load(tab + (rs.mask0 + eid * mw + w))
             lo = t - 32 * w
             keep = (lo >= 32).select(
                 fx.Int32(-1),
@@ -550,10 +596,11 @@ def stage_shared(c, task, gops, t0, n, uops=None):
         v = fx.Float32(_silu_mul(bf16_round(gate), bf16_round(up)).to(fx.BFloat16))
         c["put"](c["smid"], t * d.sh_inter + task * ROWS + r, v)
         fx.ptr_store(v, c["pair"] + tid)
-    gpu.barrier()
+    # an even task only publishes its rows; the odd task that quantizes this
+    # group polls them by tag, and the next stage's LDS table is another region
     if task % 2 == 1:
+        gpu.barrier()
         smid_quant(c, task, t0, n)
-    gpu.barrier()
 
 
 @flyc.jit
@@ -664,7 +711,7 @@ def fp4_pair_loads(c, w, ws, e, n_rows, k, rg0, scale_cols, sc0, st0, n, sc_step
         block + 32 * sc0 + lane * words,
         vec_width=words,
         dtype=T.i32,
-        cache_modifier=CM_NT,
+        cache_modifier=CM_DEV,
     )
     sv = fx.Vector(sv) if words > 1 else fx.Int32(sv)
     return sv, [fp4_tile_weights(c, w, e, n_rows, k, rg0 + t, st0, n) for t in range(2)]
@@ -682,7 +729,7 @@ def scale_block_loads(c, ws, first_row, scale_cols):
                 block + fx.min(256 * i + lane * 4, words - 4),
                 vec_width=4,
                 dtype=T.i32,
-                cache_modifier=CM_NT,
+                cache_modifier=CM_DEV,
             )
         )
         for i in range((words + 255) // 256)
@@ -855,6 +902,41 @@ def fp8_operand(halves):
     )
 
 
+def shared_weight_words(d, name):
+    """Words of the shared expert's ``name`` tensor (``sgu`` gate+up, ``sw2`` down, ``sw2_s`` its scales)."""
+    if name == "sw2_s":
+        return (HIDDEN // 32) * (d.sh_inter // 32) // 4
+    rows = 2 * d.sh_inter if name == "sgu" else d.sh_inter
+    return rows * HIDDEN // 4
+
+
+def prefetch_shared_issue(a, d, tid, idx, n):
+    """Issue CTA ``idx``'s 1/``n`` of the shared expert's weights as plain loads (timing only).
+
+    The bytes' only purpose is to cross the memory-side cache while HBM is idle, so
+    ``stage_shared`` and ``down_shared`` later read them at a lower latency; the words are
+    folded into an empty asm so the loads are not dropped.
+    """
+    acc = fx.Int32(0)
+    for name in ("sw2", "sw2_s"):
+        words = shared_weight_words(d, name)
+        per = -(-words // n)
+        lo = idx * per
+        for i in range_constexpr(0, -(-per // (THREADS * 4)), 1):
+            w = fx.min(lo + tid * 4 + THREADS * 4 * i, words - 4)
+            v = fx.Vector(
+                bo.buffer_load(rsrc(a[name].value), w, vec_width=4, dtype=T.i32)
+            )
+            for e in range_constexpr(4):
+                acc = acc | v[e]
+    return acc
+
+
+def prefetch_shared_sink(acc):
+    """Keep the prefetch's loads alive (an empty asm takes their fold)."""
+    llvm.inline_asm(None, [as_ir_value(acc)], "", "v", has_side_effects=True)
+
+
 def ld_vec(ptr, i, n, cm=0):
     """``n`` 32-bit elements of ``ptr`` from element ``i``."""
     v = bo.buffer_load(rsrc(ptr), i, vec_width=n, dtype=T.i32, cache_modifier=cm)
@@ -954,18 +1036,20 @@ def stage_ug_tile(c, task, total):
 
 
 @flyc.jit
-def stage_ug_queued(c, task, total):
+def stage_ug_queued(c, task, total, base=BLOCKS):
     """Run ug task ``task`` of ``total`` for one token tile, then the next queued task."""
     stage_ug(c, task)
-    return (total > BLOCKS).select(take_ug_task(c) + BLOCKS, total)
+    return (total > base).select(take_ug_task(c) + base, total)
 
 
 @flyc.jit
-def stage_ug_static(c, task):
-    """Run ug task ``task`` of a statically placed multi-token round."""
+def stage_ug_static(c, task, gather=True):
+    """Run ug task ``task`` of a statically placed multi-token round (``gather``:
+    load the pick tile's rows; a CTA that takes a tile's parts in turn keeps them)."""
     tid, lane = c["tid"], c["lane"]
     e, part0, first, count = ug_tile_task(c, task)
-    gather_x8r(c, first, count)
+    if gather:
+        gather_x8r(c, first, count)
     ug_pass(c, e, part0, first, count, fx.min(umod_u(c, lane, 16), count - 1))
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
@@ -1013,8 +1097,14 @@ def ug_pass(c, e, part0, first, count, col):
 def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live):
     """Wait on each token's X8RDY, then load its MXFP8 row into LDS."""
     tid = c["tid"]
-    if tid < TILE:
-        c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
+    if const_expr(isinstance(live, int)):
+        # one thread polls every row's flag: a thread a row on the same words floods
+        # the fabric the rows arrive through (a wide wait's re-polls)
+        if tid == 0:
+            c["poll"]([(c["x8rdy"], token_of(j), 1) for j in range(live)])
+    else:
+        if tid < TILE:
+            c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
     gpu.barrier()
     if const_expr(
         isinstance(live, int) and c["rs"].tp == 4 and c["rs"].experts == EXPERTS
@@ -1123,10 +1213,11 @@ def ug_epilogue(c, part0, idx, first, count):
 
 # ---------------------------------------------------------------- down
 @flyc.jit
-def stage_down(c, tasks, dsh_rank=None):
+def stage_down(c, tasks, dsh_rank=None, adjacent=False):
     """Run the CTA's down tasks: routed experts of U, the shared expert, their sum pushed to every rank.
 
     ``dsh_rank``: the shared rows were offloaded (``dsh_offload`` ran them; ``dsh_fill`` takes them).
+    ``adjacent``: the two tasks are an even/odd row-tile pair, which share one E8M0 block.
     """
     s, wave, tab, d = c["S"], c["wave"], c["tab"], c["d"]
     n = len(tasks)
@@ -1157,17 +1248,21 @@ def stage_down(c, tasks, dsh_rank=None):
                 # every weight)
                 flags = [(c["ugf"], f, 1) for f in down_ug_flags(c, [u])]
                 early = c["poll_issue"](flags)
-                svs, avs = down_slot_weights(c, tasks, c["rs"].union_expert(tab, s, u))
+                svs, avs = down_slot_weights(
+                    c, tasks, c["rs"].union_expert(tab, s, u), adjacent
+                )
                 c["poll_wait"](flags, early)
                 count = c["rs"].slot_first(tab, u + 1) - first
                 mids = mid_operands(c, first, count)
                 for j in range_constexpr(n):
-                    scale_block_store(c, svs[j], sl + (j * slots + i) * sw)
+                    slj = sl + ((0 if adjacent else j) * slots + i) * sw
+                    if const_expr(not adjacent or j == 0):
+                        scale_block_store(c, svs[0 if adjacent else j], slj)
                     down_mfma(
                         c,
                         j,
                         tasks[j],
-                        sl + (j * slots + i) * sw,
+                        slj,
                         mids,
                         first,
                         count,
@@ -1184,7 +1279,7 @@ def stage_down(c, tasks, dsh_rank=None):
                                     c,
                                     j,
                                     tasks[j],
-                                    sl + (j * slots + i) * sw,
+                                    sl + ((0 if adjacent else j) * slots + i) * sw,
                                     more,
                                     first + j0,
                                     count - j0,
@@ -1434,12 +1529,16 @@ def take_down_rank(c):
     return fx.ptr_load(c["tab"] + c["rs"].queue0)
 
 
-def down_slot_weights(c, tasks, e):
-    """Issue one slot's scale and weight loads: a task's tile of expert ``e``."""
+def down_slot_weights(c, tasks, e, adjacent=False):
+    """Issue one slot's scale and weight loads: a task's tile of expert ``e``.
+
+    ``adjacent``: the two even/odd tasks share one 32-row E8M0 block, loaded once.
+    """
     a, d = c["args"], c["d"]
+    scale_tasks = tasks[:1] if adjacent else tasks
     svs = [
         scale_block_loads(c, a["w2_s"], e * HIDDEN + task * 16, d.down_scale_cols)
-        for task in tasks
+        for task in scale_tasks
     ]
     avs = [
         fp4_tile_weights(
@@ -1759,8 +1858,9 @@ def reduce_pair(c, task, idx):
         t = idx // (RED_COLS // 2)
         col = task * RED_COLS + 2 * (idx % (RED_COLS // 2))
         own = preg(c["sym"], c["ffn_off"], "ffn")
+        # a masked re-poll: only the ranks still to land are read again
         acc0, acc1 = sum_partials(
-            c["poll"], own, lambda src: region_pair(src, t, s, col), tp
+            c["poll_masked"], own, lambda src: region_pair(src, t, s, col), tp
         )
         bo.buffer_store(acc0.to(fx.BFloat16), rsrc(a["out"]), t * HIDDEN + col)
         bo.buffer_store(acc1.to(fx.BFloat16), rsrc(a["out"]), t * HIDDEN + col + 1)
@@ -1876,13 +1976,16 @@ def run_moe(c, key, bid, before_ug=None):
     router_tasks = c["rs"].router_tasks
     route0, shared0 = c["rs"].route0, c["rs"].shared0
     shared_tasks = c["d"].shared_tasks
-    for t in range(first_task(bid, XQ0), s, BLOCKS):
-        await_x(c, [t])
-        stage_xq(c, t)
-        publish(c["put"], c["x8rdy"], t, 1, tid == 0)
+    if const_expr(not c.get("xq_fused", False)):
+        for t in range(first_task(bid, XQ0), s, BLOCKS):
+            await_x(c, [t])
+            stage_xq(c, t)
+            publish(c["put"], c["x8rdy"], t, 1, tid == 0)
     stamp(c, 19)
     multi = len(token_tiles(s)) > 1
-    for task in range(first_task(bid, c["rs"].router0), router_tasks, BLOCKS):
+    for task in range(
+        first_task(bid, c["rs"].router_place), c["rs"].router_work, BLOCKS
+    ):
         # wide, the gate rows go out before x's wait (narrower it is slower: ROCm/ATOM)
         wvs = router_weights(c, task) if const_expr(s >= ROUTER_EARLY_FROM) else None
         await_x(c, list(range(s)))
@@ -1896,24 +1999,20 @@ def run_moe(c, key, bid, before_ug=None):
     assert c["rs"].shared_units <= BLOCKS
     unit = first_task(bid, shared0)
     if unit < c["rs"].shared_units:
-        # the gate weights in flight before x's wait
+        # the gate and up rows' weights in flight before x's wait: at one tile too, where
+        # up's loads issued after the gate's barrier left its GEMV waiting on HBM
         a = c["args"]
         gops = gemv_fp8_loads(
             c, a["sgu"], a["sgu_s"], HIDDEN, unit % shared_tasks, row_major=True
         )
-        # past one tile, the up rows' weights too: their HBM latency overlaps
-        # the x wait (at one tile the gate rows alone keep the loads in flight;
-        # the TP4 target's six-row tile takes both too)
-        uops = None
-        if const_expr(multi or (c["rs"].tp == 4 and c["rs"].experts == EXPERTS)):
-            uops = gemv_fp8_loads(
-                c,
-                a["sgu"],
-                a["sgu_s"],
-                HIDDEN,
-                shared_tasks + unit % shared_tasks,
-                row_major=True,
-            )
+        uops = gemv_fp8_loads(
+            c,
+            a["sgu"],
+            a["sgu_s"],
+            HIDDEN,
+            shared_tasks + unit % shared_tasks,
+            row_major=True,
+        )
         if const_expr(not multi):
             load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: j, s)
             stage_shared(c, unit, gops, 0, s, uops)
@@ -1938,22 +2037,24 @@ def run_moe(c, key, bid, before_ug=None):
         # target S <= 24 (the 24-row tile) does not pay: most CTAs hold a
         # shared unit and the per + 1 tail is one of them; keep its queue
         if per >= 1 and (c["rs"].experts != EXPERTS or s > 24):
-            # one more early task when the remainder still fits the other 192
-            # CTAs under the same per + 1 tail
-            rem = ug_total - per * BLOCKS
-            q = fx.max(
-                per - (rem <= 128).select(fx.Int32(1), fx.Int32(0)),
-                fx.Int32(1),
-            )
-            if bid < 64:
-                base = bid * q
-                for i in range(0, q, 1):
-                    stage_ug_static(c, base + i)
-            else:
-                task = 64 * q + (bid - 64)
-                while task < ug_total:
-                    stage_ug_static(c, task)
-                    task = task + (BLOCKS - 64)
+            # a CTA's tasks are one contiguous run, so the parts of a pick tile
+            # (``ug_parts`` of them, each a task) gather its rows once instead of
+            # once a part: the gather is ~29-57% of the stage's reads.  CTAs 0..63
+            # keep one task fewer and take the two down tiles first.
+            na = fx.max(per - 1, 1)
+            rest = ug_total - 64 * na
+            pb = rest // (BLOCKS - 64)
+            rb = rest - pb * (BLOCKS - 64)
+            j = bid - 64
+            first_cta = bid < 64
+            base = first_cta.select(bid * na, 64 * na + j * pb + fx.min(j, rb))
+            n = first_cta.select(na, pb + (j < rb).select(fx.Int32(1), fx.Int32(0)))
+            for i in range(0, per + 2, 1):
+                if i < n:
+                    task = base + i
+                    stage_ug_static(
+                        c, task, (i == 0) | (umod_u(c, task, c["rs"].ug_parts) == 0)
+                    )
         else:
             task = first_task(bid, c["rs"].ug0)
             while task < ug_total:
@@ -1962,17 +2063,59 @@ def run_moe(c, key, bid, before_ug=None):
         # one token tile: every CTA runs the queue too. The shared units' CTAs
         # reach it late; taking work here (rather than being left out) keeps all
         # 256 CTAs' memory pipelines busy, and the queue gives them fewer tasks.
+        # the CTAs that wait here for x and the route have HBM to themselves: carry the
+        # shared expert's weights through the memory-side cache under that wait, so the
+        # shared stage (their peers) reads them at a lower latency
+        pf = fx.Int32(0)
+        if const_expr(SHARED_PREFETCH_N > 0):
+            if bid >= BLOCKS - SHARED_PREFETCH_N:
+                pf = prefetch_shared_issue(
+                    c["args"],
+                    c["d"],
+                    tid,
+                    bid - (BLOCKS - SHARED_PREFETCH_N),
+                    SHARED_PREFETCH_N,
+                )
         load_x8_rows(c, "x8r", "x8rs", c["x8rl"], c["x8rsl"], lambda j: j, s)
+        if const_expr(SHARED_PREFETCH_N > 0):
+            if bid >= BLOCKS - SHARED_PREFETCH_N:
+                prefetch_shared_sink(pf)
         load_route(c, c["tab"])
         total = c["rs"].n_union(c["tab"], s) * c["rs"].ug_parts
         task = first_task(bid, c["rs"].ug0)
-        while task < total:
-            task = stage_ug_queued(c, task, total)
+        # the shared units' CTAs reach ug ~13 us late (the shared expert's stream):
+        # their static first task would run to the tail after the queue drained, so
+        # the last tasks are claimable from the start instead (tasks 0 .. BLOCKS -
+        # shared_units - 1 stay static; every CTA claims the rest from the queue)
+        base_q = BLOCKS - c["rs"].shared_units
+        late = (unit < c["rs"].shared_units) & (total > base_q)
+        if late:
+            task = take_ug_task(c) + base_q
+            while task < total:
+                task = stage_ug_queued(c, task, total, base_q)
+        elif bid < DOWN_EXTRA:
+            # the CTAs that take a second down tile run one ug task and leave the
+            # queue to the rest: their w2 rounds stream under the ug tail instead
+            # of after it (the ug flags they need come from the other CTAs)
+            stage_ug(c, task)
+        else:
+            while task < total:
+                task = stage_ug_queued(c, task, total, base_q)
     stamp(c, 24)
     assert BLOCKS < DOWN_TASKS <= 2 * BLOCKS
     # every CTA its tile; the first DOWN_TASKS - BLOCKS CTAs to arrive take the extra tiles
     down_task = first_task(bid, DOWN0)
-    rank = take_down_rank(c)
+    if const_expr(multi):
+        rank = take_down_rank(c)
+    else:
+        # one token tile: the ug tasks are uniform, so the static split is as
+        # balanced as the arrival order and skips the 256 serialized atomics.
+        # A two-tile CTA takes rows 2r and 2r + 1 of one 32-row scale block.
+        rank = c["bid"]
+        if rank < DOWN_EXTRA:
+            down_task = 2 * rank
+        else:
+            down_task = rank + DOWN_EXTRA
     # the two-task CTAs' shared rows go to the next one-task CTAs to arrive:
     # only at the widths where the shared expert's down is worth the hand-off
     dsh = (
@@ -1983,7 +2126,10 @@ def run_moe(c, key, bid, before_ug=None):
     if const_expr(multi and DSH_FROM_TILE < key.tokens <= DSH_MAX_TOKENS):
         dsh_offload(c, down_task, rank)
     if rank < DOWN_EXTRA:
-        stage_down(c, [down_task, BLOCKS + rank], dsh)
+        if const_expr(multi):
+            stage_down(c, [down_task, BLOCKS + rank], dsh)
+        else:
+            stage_down(c, [down_task, down_task + 1], dsh, adjacent=True)
     else:
         stage_down(c, [down_task], dsh)
     stamp(c, 25)
@@ -1994,9 +2140,14 @@ def run_moe(c, key, bid, before_ug=None):
     stamp(c, 26)
 
 
+@flyc.jit
 def await_x(c, tokens):
-    """Wait for the FFN seam's normed rows of ``tokens``."""
-    c["poll"]([(c["xrdy"], t, 1) for t in tokens])
+    """Wait for the FFN seam's normed rows of ``tokens`` (one thread polls: a
+    CTA-wide wait's re-polls otherwise flood the fabric the rows arrive through)."""
+    tid = c["tid"]
+    if tid == 0:
+        c["poll"]([(c["xrdy"], t, 1) for t in tokens])
+    gpu.barrier()
 
 
 def moe_args(*values) -> dict:

@@ -31,7 +31,7 @@ from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import ld_f32, plus
 
 from .device import BLOCKS, CM_SYS, WAVES, ld_i32
 from .gemv import _step_load, _step_mfma
-from .plan import HIDDEN, Q_RANK, ROPE, ROWS
+from .plan import COPIES, HIDDEN, Q_RANK, ROPE, ROWS
 
 HEADS = 32
 DIM = 128
@@ -159,10 +159,11 @@ def stage_iw(c, x, w, out, scale, t0, n, ht, lds, ahead, push=None):
 # ---------------------------------------------------------------- iq
 
 
-def iq_weights(c, w, ws, task, chains):
+def iq_weights(c, w, ws, task, chains, scl=None):
     """This wave's chain's weight operands, a batch of IQ_BATCH steps at a time
     (waves past the chains read through a zero-size buffer), in the layout of K1's
-    other weights (``shuffled``)."""
+    other weights (``shuffled``). ``scl``: the task's ten E8M0 words staged in LDS
+    (``stage_scales``), the same bytes a step reads from ``ws`` otherwise."""
     wave = c["wave"]
     nb = (wave < len(chains)).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
     r_w, r_ws = rsrc(w, nb), rsrc(ws, nb)
@@ -176,7 +177,14 @@ def iq_weights(c, w, ws, task, chains):
     def batch(b0):
         return [
             _step_load(
-                c, r_w, r_ws, Q_RANK, task * ROWS, step(i), shuffled=c["shuffled"]
+                c,
+                r_w,
+                r_ws,
+                Q_RANK,
+                task * ROWS,
+                step(i),
+                shuffled=c["shuffled"],
+                scl=scl,
             )
             for i in range(b0, min(b0 + IQ_BATCH, len(chains[0])))
         ]
@@ -337,17 +345,47 @@ def run_iw(c, a, rows, iw0, lds, row0=0, push=None):
 
 @flyc.jit
 def run_iquant(c, a, s):
-    """Every (token, head), a wave each, once its head's 8 IQ tasks published."""
+    """Every (token, head) once its head's 8 IQ tasks published: a wave each, or (a step
+    whose units fit the grid) a CTA's first wave each, so no CTA carries a token's head
+    tail alone (its wake-up the last thing between the iq publish and the launch's end)."""
     lane, wave = c["lane"], c["wave"]
-    for k in range(first_task(c["bid"], 0), -(-s * HEADS // WAVES), BLOCKS):
-        u = k * WAVES + wave
-        if u < s * HEADS:
+    if const_expr(s * HEADS <= BLOCKS):
+        u = first_task(c["bid"], 0)
+        if (wave == 0) & (u < s * HEADS):
             t, h = u // HEADS, u % HEADS
             if lane < DIM // ROWS:
                 c["mb"].poll(
-                    [(c["iqrdy"], (t // 16) * IQ_TASKS + h * (DIM // ROWS) + lane, 1)]
+                    [
+                        (
+                            c["iqrdy"],
+                            (t % COPIES) * c["iqrdy_stride"]
+                            + (t // 16) * IQ_TASKS
+                            + h * (DIM // ROWS)
+                            + lane,
+                            1,
+                        )
+                    ]
                 )
             stage_iquant(c, a, c["iq"], t, h, a["num_pos"])
+    else:
+        for k in range(first_task(c["bid"], 0), -(-s * HEADS // WAVES), BLOCKS):
+            u = k * WAVES + wave
+            if u < s * HEADS:
+                t, h = u // HEADS, u % HEADS
+                if lane < DIM // ROWS:
+                    c["mb"].poll(
+                        [
+                            (
+                                c["iqrdy"],
+                                (t % COPIES) * c["iqrdy_stride"]
+                                + (t // 16) * IQ_TASKS
+                                + h * (DIM // ROWS)
+                                + lane,
+                                1,
+                            )
+                        ]
+                    )
+                stage_iquant(c, a, c["iq"], t, h, a["num_pos"])
 
 
 @flyc.jit

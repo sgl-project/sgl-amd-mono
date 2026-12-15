@@ -48,7 +48,9 @@ __all__ = [
 
 HC = 4
 # below this many rows an ug task takes one FP4 group (``route_at``)
-FINE_UG_ROWS = 7
+# S6 takes the coarse ug too: its 36 one-group tasks cost more task setup and queue
+# traffic than two groups a task (3.7 us a consumer call in the engine's graph replay)
+FINE_UG_ROWS = 6
 RECORD = DATA + 8  # a token's KV record: 576 B of data, then 8 B of scales
 _LOG2E = 1.4426950408889634
 # a wait's deadline until the framework sets one from its watchdog timeout
@@ -468,7 +470,7 @@ class DSV41MonoRunner:
         if ffn:
             kernels.append(self.ffn_kernel(tokens))
         if k2i:
-            kernels.append(self.k2i.kernel(tokens))
+            kernels += [self.k2i.kernel(tokens, reindex) for reindex in (False, True)]
         for launch in kernels:
             compile_only(launch)
 

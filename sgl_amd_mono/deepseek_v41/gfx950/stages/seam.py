@@ -35,7 +35,7 @@ from sgl_amd_mono.common.plan import (
     WAVES,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import preg
+from sgl_amd_mono.common.sync import POLL_MAX, preg
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -305,12 +305,14 @@ def stage_gate(c, t):
     if tid < groups * PART:
         g = tid // PART
         j = tid % PART
-        vals = c["poll"](
-            [
-                (c["pmix"], ((g * GATE_BLOCK + k) * s + t) * PART + j, 1)
-                for k in range(GATE_BLOCK)
-            ]
-        )
+        # the slices land from many CTAs: re-read only the ones still pending
+        specs = [
+            (c["pmix"], ((g * GATE_BLOCK + k) * s + t) * PART + j, 1)
+            for k in range(GATE_BLOCK)
+        ]
+        vals = []
+        for b in range_constexpr(0, len(specs), POLL_MAX):
+            vals += c["poll_masked"](specs[b : b + POLL_MAX])
         acc = vals[0][0].bitcast(fx.Float32)
         for k in range_constexpr(1, GATE_BLOCK):
             acc = acc + vals[k][0].bitcast(fx.Float32)
@@ -355,7 +357,9 @@ def stage_gate(c, t):
 # ---------------------------------------------------------------- norm
 @flyc.jit
 def stage_norm(c, t, store):
-    """Token t's RMSNorm: rstd = rsq(fma(sum, 1/H, eps)), bf16((x rstd) w), handed to ``store``."""
+    """Token t's RMSNorm: rstd = rsq(fma(sum, 1/H, eps)), bf16((x rstd) w), handed to ``store``.
+
+    Returns each chunk's (column, values, live), for a caller that also quantizes the row."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
     tt = fx.min(tid, 255)
@@ -372,7 +376,9 @@ def stage_norm(c, t, store):
         wts.append(
             [z for k in range_constexpr(4) for z in (bf_lo(wv[k]), bf_hi(wv[k]))]
         )
-    words = c["poll"](
+    # a masked re-poll: the slice's chunks land from many CTAs, a full-width
+    # re-poll of every word each spin floods the fabric they arrive through
+    words = c["poll_masked"](
         [
             (c["lin"], (t * HIDDEN + at[ch]) // 2 + 2 * h, 2)
             for ch in range(3)
@@ -412,10 +418,14 @@ def stage_norm(c, t, store):
     else:
         tot = butterfly(fx.ptr_load(red + lane % 4), (1, 2))
         r = hw_rsq(fma(tot, fx.Float32(1.0 / HIDDEN), fx.Float32(EPS)))
+    out = []
     for ch in range_constexpr(3):
         ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
-        store(t, at[ch], ys, mine & (cols[ch] < HIDDEN))
+        live = mine & (cols[ch] < HIDDEN)
+        store(t, at[ch], ys, live)
+        out.append((at[ch], ys, live))
     gpu.barrier()
+    return out
 
 
 # ---------------------------------------------------------------- reduce
@@ -437,8 +447,9 @@ def reduce_attn_pair(c, task, idx):
         t = idx // (COLS // 2)
         col = c0 + 2 * (idx % (COLS // 2))
         own = preg(c["sym"], 0, "attn")
+        # a masked re-poll: only the ranks still to land are read again
         acc0, acc1 = sum_partials(
-            c["poll"],
+            c["poll_masked"],
             own,
             lambda src: attn_region_pair(src, t, s, col),
             c["d"].tp,

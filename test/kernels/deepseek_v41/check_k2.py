@@ -330,7 +330,8 @@ def main():
         served = runner.k2(aw, mw, M, pos, swa_raw, SWA_BLOCK, comp_raw, COMP_BLOCK)
         torch.cuda.synchronize()
         checks["sentinel push"] = all(torch.equal(a, b) for a, b in zip(served, outs))
-        # an index source's K2 builds the table from K1's slots and top-k: same table and outputs
+        # an index source's K2 resolves each key from K1's slots and top-k in place: the same
+        # outputs over a table it must not read
         slot, keys = source_keys(M, lists, dev)
         runner.kt.fill_(-7)
         runner.klen.fill_(-7)
@@ -339,11 +340,7 @@ def main():
             slot=slot, keys=keys, index=True,
         )  # fmt: skip
         torch.cuda.synchronize()
-        checks["index source"] = (
-            all(torch.equal(a, b) for a, b in zip(got, outs))
-            and torch.equal(runner.kt[: M * (WINDOW + TOPK)], kt.reshape(-1))
-            and torch.equal(runner.klen[: 2 * M], klen)
-        )
+        checks["index source"] = all(torch.equal(a, b) for a, b in zip(got, outs))
         # a window-only K2 (no compressed cache) against the full K2 on a window-keys-only table
         kt0, klen0 = window_only(M, lists, dev)
         pair = []
@@ -415,7 +412,7 @@ def main():
             runner.post_a[:M].copy_(post)
             runner.comb_a[:M].copy_(comb)
             runner.pre_a[:M].copy_(pre)
-            if klen is None:  # an index source's K2: it builds the table
+            if klen is None:  # an index source's K2: it resolves its keys in place
                 slot, keys = kt
                 runner.k2(
                     aw, mw, M, pos, swa_raw, SWA_BLOCK, comp_raw, COMP_BLOCK,

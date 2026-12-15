@@ -326,7 +326,7 @@ def _walk(c, lead, trow, count, step_of, init, rows_n):
 
             def refill(i=i, k=k, pages_in=pages_in, bufs=bufs, pages=pages):
                 page = (k + DEPTH < count).select(pages_in[i], fx.Int32(0))
-                kv, kvs = _keys(c, page, rows_n > 1)
+                kv, kvs = _keys(c, page, False)
                 bufs.append(kv + [kvs])
                 pages.append(_page(c, trow, step_of(k + 2 * DEPTH)))
 
@@ -355,7 +355,7 @@ def stage_iscore4(c, lead, span, ch0, ch1, rows):
     pair's younger wave waits behind the older one's; a REINDEX token (``rows`` 1) issues before."""
     wave = c["wave"]
     s_lo = ch0 * (ip.CHUNK // ip.STEP)
-    nt = rows > 1
+    nt = False  # no key is read twice: cached loads beat the nontemporal hint on gfx950
 
     # SIMD pair w, w + WAVES / 2 splits its steps, the older taking more as issue goes to it first
     pair, older = wave % (WAVES // 2), wave < WAVES // 2
@@ -392,20 +392,25 @@ def stage_iscore4(c, lead, span, ch0, ch1, rows):
 
 
 @flyc.jit
-def run_scores4(c, s, bid):
-    """The FP4 score stage: this CTA's task, if any.
-
-    A FULL layer's is its ``iplan`` row (lead, span, ch0, ch1; span 0 for none); a REINDEX
-    layer's comes from the CTA index alone (``index_plan.reindex_split``) and stops at the
-    token's bound, read with the first keys."""
+def run_full4(c, s, bid):
+    """The FP4 score stage of a FULL layer: this CTA's task from its ``iplan`` row (lead,
+    span, ch0, ch1; span 0 for none). A separate build from ``run_reindex4``, so neither
+    carries the other's task math."""
     a = c["args"]
     _read_all(a.values())
-    if a["reindex"] != 0:
-        per = ip.reindex_split(s, BLOCKS, REINDEX_TASK_CHUNKS)
-        if bid < s * per:
-            ch0, ch1 = ip.reindex_chunks(bid % per, per)
-            stage_iscore4(c, bid // per, fx.Int32(1), ch0, ch1, 1)
-    else:
-        task = _sload4(a["iplan"] + fx.Int64(bid) * 16)
-        if task[1] > 0:
-            stage_iscore4(c, task[0], task[1], task[2], task[3], ip.WALK_ROWS)
+    task = _sload4(a["iplan"] + fx.Int64(bid) * 16)
+    if task[1] > 0:
+        stage_iscore4(c, task[0], task[1], task[2], task[3], ip.WALK_ROWS)
+
+
+@flyc.jit
+def run_reindex4(c, s, bid):
+    """The FP4 score stage of a REINDEX layer: this CTA's task from the CTA index alone
+    (``index_plan.reindex_split``), stopping at the token's bound, read with the first
+    keys."""
+    a = c["args"]
+    _read_all(a.values())
+    per = ip.reindex_split(s, BLOCKS, REINDEX_TASK_CHUNKS)
+    if bid < s * per:
+        ch0, ch1 = ip.reindex_chunks(bid % per, per)
+        stage_iscore4(c, bid // per, fx.Int32(1), ch0, ch1, 1)

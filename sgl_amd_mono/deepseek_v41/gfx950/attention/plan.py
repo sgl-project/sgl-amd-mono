@@ -150,7 +150,8 @@ def front_scratch(s: int, d: Dims) -> dict:
             ("qrdy", COPIES * flag_stride(s) * PAIR),
             # an index source's ``index_query``: bf16 IQ, a flag a (token tile, 16-column task)
             ("iq", s * 4096 * 2),
-            ("iqrdy", cdiv(s, 16) * 256 * PAIR),
+            # a flag a (token tile, task), in COPIES copies
+            ("iqrdy", COPIES * flag_stride(cdiv(s, 16) * 256) * PAIR),
         ]
     )
 

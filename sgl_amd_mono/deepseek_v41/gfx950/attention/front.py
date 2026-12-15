@@ -13,6 +13,8 @@ from sgl_amd_mono.common.epoch import gstore
 from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
     bf16_round,
+    bf_hi,
+    bf_lo,
     butterfly,
     fp8_pack4,
     fresh,
@@ -64,6 +66,7 @@ from .gemv import (
     gemv_mfmas,
     rows_loads,
     rows_store,
+    stage_scales,
 )
 from .plan import (
     COPIES,
@@ -84,6 +87,7 @@ from .plan import (
     WQKV_KPARTS,
     WQKV_TASKS,
     Dims,
+    cdiv,
     flag_copy,
     flag_stride,
     front_scratch,
@@ -147,7 +151,10 @@ def stage_kt(c, t):
     nswa = live.select(fx.min(ld_i32(a["swa_lens"], t), fx.Int32(sw)), fx.Int32(0))
     ntopk = live.select(fx.min(ld_i32(a["topk_lens"], t), fx.Int32(TOPK)), fx.Int32(0))
     kv_len = ntopk + nswa
-    for i in range_constexpr((KEYS + THREADS - 1) // THREADS):
+    # a draft's window (192) is wider than the static WINDOW and has no top-k: K2
+    # never reads a table slot past it
+    nkeys = sw if const_expr(sw > WINDOW) else KEYS
+    for i in range_constexpr((nkeys + THREADS - 1) // THREADS):
         k = fresh(tid) + THREADS * i
         sidx = fx.min(fx.max(k - ntopk, 0), sw - 1)
         s_slot = ld_i32(a["swa_idx"], t * sw + sidx)
@@ -155,7 +162,7 @@ def stage_kt(c, t):
         local = ld_i32(a["topk"], t * TOPK + fx.min(k, TOPK - 1))
         c_val = (local >= 0).select(local | fx.Int32(-2147483648), fx.Int32(-1))
         val = (k < ntopk).select(c_val, val)
-        if k < KEYS:
+        if k < nkeys:
             bo.buffer_store(val, rsrc(a["kt"]), t * KEYS + k, cache_modifier=cm)
     if tid == 0:
         bo.buffer_store(kv_len, rsrc(a["klen"]), t, cache_modifier=cm)
@@ -206,10 +213,22 @@ def stage_qkv(c, t):
     a = c["args"]
     tt = fx.min(tid, 255)
     mine = tid < 256
-    qc = [fx.min(tt * 8 + j, Q_RANK - 1) for j in range(8)]
-    # independent loads first: they overlap the partials' wait
-    qw = [c["ldbf"](a["qn_w"], qc[j]) for j in range(8)]
-    kw = [c["ldbf"](a["kvn_w"], tt * 2 + j) for j in range(2)]
+    # the q norm's eight bf16 weights in one 16 B load a live thread, the kv norm's
+    # two in one 4 B load; scalar 2 B loads had eight issue slots and worse coalescing
+    qt = fx.min(tt, Q_RANK // 8 - 1)
+    qv = fx.Vector(bo.buffer_load(rsrc(a["qn_w"]), qt * 4, vec_width=4, dtype=T.i32))
+    qw = [
+        bf_lo(qv[0]),
+        bf_hi(qv[0]),
+        bf_lo(qv[1]),
+        bf_hi(qv[1]),
+        bf_lo(qv[2]),
+        bf_hi(qv[2]),
+        bf_lo(qv[3]),
+        bf_hi(qv[3]),
+    ]
+    kv = fx.Int32(bo.buffer_load(rsrc(a["kvn_w"]), tt, vec_width=1, dtype=T.i32))
+    kw = [bf_lo(kv), bf_hi(kv)]
     # token parallel: t is this rank's row, tg the step's
     tok_par = c.get("tok_par", False)
     tg = plus(c["t0"], t) if const_expr(tok_par) else t
@@ -542,6 +561,7 @@ def front_lds(s: int, d: Dims):
         qxsl: fx.Array[fx.Int32, rows * lds_row(Q_RANK // 32), 16]
         xl: fx.Array[fx.Int32, rows * lds_row(X_WORDS), 16]
         xsl: fx.Array[fx.Int32, rows * lds_row(X_GROUPS), 16]
+        scl: fx.Array[fx.Int32, 80, 16]  # wqkv's E8M0 row, then wq_b's four tasks'
 
     return FrontLds
 
@@ -561,12 +581,14 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "xsl": lds.xsl.ptr,
         "qxl": lds.qxl.ptr,
         "qxsl": lds.qxsl.ptr,
+        "scl": lds.scl.ptr,
         "mb": Mailbox(tag),
         "d": d,
         "swa_width": key.swa_width,
         "shuffled": key.shuffled,
         "xrdy_stride": flag_stride(WQKV_KPARTS * s),
         "qrdy_stride": flag_stride(s),
+        "iqrdy_stride": flag_stride(cdiv(s, 16) * index_query.IQ_TASKS),
         "ldbf": lambda ptr, i: fx.Float32(
             fx.BFloat16(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.bf16))
         ),
@@ -575,6 +597,31 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
     for region, (off, _) in (layout or front_scratch(s, d)).items():
         c[region] = scratch + fx.Int64(off)
     return c
+
+
+@flyc.jit
+def stage_e8m0(c, wqkv_s, wqb_s, task, wqb_task, per, wqb_tasks, dst):
+    """The CTA's E8M0 words into LDS ``dst``, then a barrier: wqkv's row (HIDDEN / 128
+    words) at ``dst``, then each of its ``per`` wq_b tasks' (Q_RANK / 128) after it."""
+    tid = c["tid"]
+    nw, ks = HIDDEN // 128, Q_RANK // 128
+    if tid < nw + per * ks:
+        wk = tid < nw
+        i = (tid - nw) // ks
+        t = fx.min(wqb_task + BLOCKS * i, wqb_tasks - 1)
+        w0 = wk.select(
+            fx.Int32((task // 2) * nw + tid),
+            fx.Int32((t // 2) * ks + (tid - nw) % ks),
+        )
+        fx.ptr_store(
+            fx.Int32(
+                bo.buffer_load(
+                    rsrc(wk.select(wqkv_s, wqb_s)), w0, vec_width=1, dtype=T.i32
+                )
+            ),
+            dst + tid,
+        )
+    gpu.barrier()
 
 
 @flyc.jit
@@ -643,6 +690,7 @@ def run_front(
                 (wqb_task + BLOCKS * i) * ROWS,
                 pred=pred,
                 shuffled=c["shuffled"],
+                scl=c["scl"] + 40 + 10 * i,
             )
             for i in range(wqb_per_cta)
         ]
@@ -650,8 +698,22 @@ def run_front(
     if const_expr(before_wqkv is not None):
         before_wqkv()
     slots = chain_slots(c, HIDDEN // 128, waves, part * chains if split else 0, chains)
+    # the CTA's E8M0 words once (wqkv's row, then wq_b's four tasks'): a read a step of
+    # a 13 us weight stream otherwise, 240 B of a 640 B scale block
+    stage_e8m0(
+        c, a["wqkv_s"], a["wqb_s"], task, wqb_task, wqb_per_cta,
+        Dims(key.tp).wqb_tasks, c["scl"],
+    )  # fmt: skip
     kops = chain_loads(
-        c, a["wqkv"], a["wqkv_s"], HIDDEN, task * ROWS, slots, has_wqkv, c["shuffled"]
+        c,
+        a["wqkv"],
+        a["wqkv_s"],
+        HIDDEN,
+        task * ROWS,
+        slots,
+        has_wqkv,
+        c["shuffled"],
+        scl=c["scl"],
     )
     if const_expr(after_wqkv is not None):
         after_wqkv()
@@ -665,7 +727,20 @@ def run_front(
     # behind them land by then); a wqkv CTA's past its GEMV, as its barriers wait on every load
     early_wqb = len(wtiles) == 1
     if const_expr(early_wqb):
-        bops = wqb_weights(wqkv_unit >= units)
+        if const_expr(c.get("iq_chains") is not None):
+            # an index source's build keeps the masked early issue: removing it cost its
+            # K1 0.7 us a call in the engine while a consumer's gains 0.55, so only the
+            # consumer/c0 builds drop it
+            bops = wqb_weights(wqkv_unit >= units)
+        else:
+            # constant operands first: a CTA with a wqkv tile loads its wq_b rows after
+            # its own GEMV, so its early call is only there to define ``bops`` for the
+            # CTAs without a wqkv tile -- sixteen masked loads a thread, issued for
+            # nothing
+            z = fx.Vector.filled(4, 0, fx.Int32)
+            bops = [[(z, z, fx.Int32(0))] * 2 for _ in range(wqb_per_cta)]
+            if not has_wqkv:
+                bops = wqb_weights()
     if const_expr(key.kt):
         # K2's key table on CTAs past the wqkv units; K2 reads it a launch later
         kt_first = bid - kt_from
@@ -673,6 +748,14 @@ def run_front(
             stage_kt(c, t)
     stamp(c, 35)
     poss = [wqb_pos(c, t0, n) for t0, n in tiles]
+
+    # a split CTA runs half the wqkv chains: where they cover exactly its K half (eight
+    # chains of five steps; sixteen of three cross it), the other half's X8 rows are
+    # never read, and every CTA re-reading both was a quarter of the stage's bytes
+    own_half = (
+        split and chains * -(-(HIDDEN // 128) // waves) * WQKV_KPARTS == HIDDEN // 128
+    )
+    xparts = (part,) if own_half else tuple(range(WQKV_KPARTS))
 
     def x_loads(t0, n):
         return [
@@ -690,14 +773,14 @@ def run_front(
                 n,
                 pred=has_wqkv,
             )
-            for p in range(WQKV_KPARTS)
+            for p in xparts
         ]
 
     def x_store(regs, n):
-        for p in range_constexpr(WQKV_KPARTS):
+        for i, p in enumerate(xparts):
             rows_store(
                 c,
-                regs[p],
+                regs[i],
                 KWORDS,
                 KGROUPS,
                 c["xl"] + p * KWORDS,
@@ -713,7 +796,11 @@ def run_front(
         # tiles (norms, gates, qkv, key table) skip the GEMV entirely
         if has_wqkv:
             t0, n = wtiles[0]
-            await_flags(c, c["xrdy"], WQKV_KPARTS * own, lambda u: xcopy + u)
+            if own_half:
+                # its own K half's flags: the other half is another CTA's chains
+                await_flags(c, c["xrdy"], own, lambda u: xcopy + 2 * u + part)
+            else:
+                await_flags(c, c["xrdy"], WQKV_KPARTS * own, lambda u: xcopy + u)
             regs = x_loads(t0, n)
             x_store(regs, n)
             accs = stage_wqkv(c, kops, slots, n, halves)
@@ -758,6 +845,15 @@ def run_front(
             gather_q(c, t)
             publish(c, c["qrdy"], t, c["qrdy_stride"])
     stamp(c, 37)
+    # the index query's ten E8M0 words (LDS scl 0..9, free once the wqkv GEMV has read
+    # its own) stage ahead of the wait on q: the load and its barrier then overlap the
+    # wait instead of sitting on the post-wait path in front of the weight stream
+    chains = c.get("iq_chains")
+    if const_expr(chains is not None):
+        assert index_query.IQ_TASKS == BLOCKS
+        stage_scales(
+            c, a["iq_ws"], (bid // 2) * (Q_RANK // 128), Q_RANK // 128, c["scl"]
+        )
 
     # wq_b: every task's rows for one token tile at a time
     ropes = [wqb_rope(c, wqb_task, poss[ti], tiles[ti][1]) for ti in range(len(tiles))]
@@ -766,28 +862,34 @@ def run_front(
         if has_wqkv:
             before_wqb()
     # an index source's index query (``index_query``): a wq_b task a CTA, on wq_b's q rows
-    chains = c.get("iq_chains")
-    if const_expr(chains is not None):
-        assert index_query.IQ_TASKS == BLOCKS
-        iq_load = index_query.iq_weights(c, a["iq_w"], a["iq_ws"], bid, chains)
-        # every step's weights in flight through the wait on q (ROCm/ATOM's iq_ops)
-        iq_ops = [iq_load(b0) for b0 in range(0, len(chains[0]), index_query.IQ_BATCH)]
+    iq_ops = None
 
-        def iq_batch(b0):
-            return iq_ops[b0 // index_query.IQ_BATCH]
+    def iq_batch(b0):
+        return iq_ops[b0 // index_query.IQ_BATCH]
 
     def index_tile(ti, t0, n):
         if const_expr(chains is not None):
             index_query.stage_iq(
                 c, bid, chains, iq_batch, c["qxl"], c["qxsl"], c["iq"], t0, n
             )
-            publish(c, c["iqrdy"], ti * index_query.IQ_TASKS + bid)
+            publish(
+                c, c["iqrdy"], ti * index_query.IQ_TASKS + bid, c["iqrdy_stride"]
+            )  # fmt: skip
 
     qcopy = flag_copy(bid, c["qrdy_stride"])
     await_flags(c, c["qrdy"], s, lambda u: qcopy + u)
     stamp(c, 38)
     qx = (c["qx8"], c["qx8s"], QX_WORDS, 0, QX_WORDS, Q_RANK // 32, 0, Q_RANK // 32)
     regs = rows_loads(c, *qx, *tiles[0])
+    # the index query's weight stream issues after the wait on q: before it, it held the
+    # wait's own load behind 20 KB of weights a CTA (the index source's q hand-off cost
+    # 4.0 us against a consumer's 2.7); after it, it overlaps the wq_b stage, whose
+    # MFMAs wait on the q rows staged above.
+    if const_expr(chains is not None):
+        iq_load = index_query.iq_weights(
+            c, a["iq_w"], a["iq_ws"], bid, chains, c["scl"]
+        )
+        iq_ops = [iq_load(b0) for b0 in range(0, len(chains[0]), index_query.IQ_BATCH)]
     for ti in range_constexpr(len(tiles)):
         t0, n = tiles[ti]
         rows_store(c, regs, QX_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"], n)

@@ -22,7 +22,7 @@ from sgl_amd_mono.common.epoch import (
     gstore,
     kernel_symbol,
 )
-from sgl_amd_mono.common.mx import clamp_fp8
+from sgl_amd_mono.common.mx import FP8_MAX, clamp_fp8, code_ceil
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_SYS,
@@ -35,8 +35,6 @@ from sgl_amd_mono.common.ops import (
     butterfly,
     first_rounds,
     fp8_pack4,
-    fresh,
-    ld_i32,
     mfma_bf16,
     peer_bases,
     rsrc,
@@ -67,12 +65,8 @@ from .attention import front as mb_front
 from .attention import index_query
 from .attention.plan import (
     COPIES,
-    KEYS,
     Q_RANK,
     ROWS,
-)
-from .attention.plan import TOPK as KEY_TOPK
-from .attention.plan import (
     WINDOW,
     WQKV_TASKS,
     Dims,
@@ -174,7 +168,11 @@ def _front_key(key: MonoBuild):
 def _back_key(key: MonoBuild):
     # 0: the window only (compress ratio 0); 1: also top-k compressed rows
     return mb_back.BackBuild(
-        key.tokens, key.tp, 1 if key.compressed else 0, shuffled=key.shuffled
+        key.tokens,
+        key.tp,
+        1 if key.compressed else 0,
+        shuffled=key.shuffled,
+        window=key.swa_width,
     )
 
 
@@ -201,7 +199,6 @@ def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
     lo = min(o for o, _ in mr.values())
     place({n: (o - lo, n_) for n, (o, n_) in mr.items()})
     place({"normed": (0, s * HIDDEN * 2), "xrdy_moe": (s * HIDDEN * 2 + 256, s * 8)})
-    place({"krdy": (0, s * 8)})  # an index source's key table, a flag a token
     place(
         {"iwp": (0, -(-s // 16) * IWP_PAIRS * 8)}
     )  # an index source's late head weights
@@ -702,42 +699,6 @@ def norm_rows(c, t):
     return out
 
 
-@flyc.jit
-def stage_kt(c, t, lds):
-    """``front.stage_kt`` of token t (device scope), value for value, from one round of
-    loads: the window's slots go through ``lds`` (WINDOW words), so no load waits on the
-    lengths (there the window loads' index needed ntopk, a round trip later)."""
-    tid = c["tid"]
-    a = c["args"]
-    sw = WINDOW
-    live = ld_i32(a["slot"], a["slot_words"] * t) >= 0
-    swa_len = ld_i32(a["swa_lens"], t)
-    topk_len = ld_i32(a["topk_lens"], t)
-    if tid < sw:
-        fx.ptr_store(ld_i32(a["swa_idx"], t * sw + tid), lds + tid)
-    rounds = (KEYS + THREADS - 1) // THREADS
-    ks = [fresh(tid) + THREADS * i for i in range(rounds)]
-    locals_ = [ld_i32(a["topk"], t * KEY_TOPK + fx.min(k, KEY_TOPK - 1)) for k in ks]
-    gpu.barrier()
-    nswa = live.select(fx.min(swa_len, fx.Int32(sw)), fx.Int32(0))
-    ntopk = live.select(fx.min(topk_len, fx.Int32(KEY_TOPK)), fx.Int32(0))
-    kv_len = ntopk + nswa
-    for i in range_constexpr(rounds):
-        k = ks[i]
-        sidx = fx.min(fx.max(k - ntopk, 0), sw - 1)
-        s_slot = fx.ptr_load(lds + sidx)
-        val = ((k < kv_len) & (s_slot >= 0)).select(s_slot, fx.Int32(-1))
-        local = locals_[i]
-        c_val = (local >= 0).select(local | fx.Int32(-2147483648), fx.Int32(-1))
-        val = (k < ntopk).select(c_val, val)
-        if k < KEYS:
-            bo.buffer_store(val, rsrc(a["kt"]), t * KEYS + k, cache_modifier=CM_DEV)
-    if tid == 0:
-        bo.buffer_store(kv_len, rsrc(a["klen"]), t, cache_modifier=CM_DEV)
-        bo.buffer_store(ntopk, rsrc(a["klen"]), c["S"] + t, cache_modifier=CM_DEV)
-    gpu.barrier()
-
-
 def k1_plan(key: MonoBuild):
     """K1's CTAs: this rank's rows and the first task of the norms, the gates, the index
     head weights and the qkv, and whether the head weights run before the wqkv."""
@@ -963,6 +924,7 @@ def build_mono_k1(key: MonoBuild):
                 "put_bf": amb.put_bf,
                 "put_words": amb.put_words,
                 "poll": amb.poll,
+                "poll_masked": amb.poll_masked,
                 "args": {
                     "res_in": res_in,
                     "pend": pend,
@@ -1254,6 +1216,45 @@ def push_attn_pair(c, bases, own, s, t, col, vs):
 
 
 @flyc.jit
+def store_x8_pair(c, t, col, ys, live):
+    """The norm's 8 bf16 values at (t, col) as the MoE's two MXFP8 planes: the routed
+    experts' (X8R, ATOM's ceil code with a 1e-10 amax floor) and the shared expert's
+    (X8, vLLM's mxfp8_e4m3_quantize), the 32-value group's code from a four-thread
+    butterfly and its first thread: ``stage_xq`` of the same values, without the
+    round trip through the normed row it reads back."""
+    amax = abs(ys[0])
+    for y in ys[1:]:
+        amax = fx.max(amax, abs(y))
+    amax = butterfly(amax, (1, 2), fx.max)
+    code = code_ceil(fx.max(amax, fx.Float32(1e-10)) * fx.Float32(1.0 / FP8_MAX))
+    inv = ((254 - code) << 23).bitcast(fx.Float32)
+    vcode = moe.vllm_mx_code(amax)
+    vinv = ((254 - vcode) << 23).bitcast(fx.Float32)
+    r0 = fp8_pack4(*[clamp_fp8(ys[i] * inv) for i in range(4)])
+    r1 = fp8_pack4(*[clamp_fp8(ys[4 + i] * inv) for i in range(4)])
+    v0 = fp8_pack4(*[clamp_fp8(ys[i] * vinv) for i in range(4)])
+    v1 = fp8_pack4(*[clamp_fp8(ys[4 + i] * vinv) for i in range(4)])
+    if live:
+        at = t * X_WORDS + col // 4
+        bo.buffer_store(
+            fx.Vector.from_elements([r0, r1], fx.Int32),
+            rsrc(c["x8r"].value),
+            at,
+            cache_modifier=CM_DEV,
+        )
+        bo.buffer_store(
+            fx.Vector.from_elements([v0, v1], fx.Int32),
+            rsrc(c["x8"].value),
+            at,
+            cache_modifier=CM_DEV,
+        )
+        if c["tid"] % 4 == 0:
+            cat = t * X_GROUPS + col // 32
+            bo.buffer_store(code, rsrc(c["x8rs"].value), cat, cache_modifier=CM_DEV)
+            bo.buffer_store(vcode, rsrc(c["x8s"].value), cat, cache_modifier=CM_DEV)
+
+
+@flyc.jit
 def push_attn_sent(c, bases, off, own, s, t, col, vs):
     """Push this rank's wo_b partial pair of row t at ``col`` into every rank's sentinel
     ATTNS region at ``off`` (a word a pair: half a tagged pair's bytes over XGMI);
@@ -1376,6 +1377,7 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
         "put_bf": amb.put_bf,
         "put_words": amb.put_words,
         "poll": amb.poll,
+        "poll_masked": amb.poll_masked,
         "peer_addr": lambda p: bases[p],
         "rank": rank,
         "sym": own,
@@ -1396,6 +1398,10 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     normed = scratch + fx.Int64(layout["normed"][0])
     for region in ("lin", "pmix"):
         ca[region] = sreg(scratch, layout[region][0], region)
+    if const_expr(not key.tok_par):
+        # the norm also writes the MoE's MXFP8 rows (``store_x8_pair``): no xq stage
+        for region in ("x8", "x8s", "x8r", "x8rs"):
+            ca[region] = sreg(scratch, layout[region][0], region)
     mlayout = {n: layout[n] for n in moe.scratch_layout(mkey) if n not in COUNTERS}
     mlayout["xrdy"] = layout["xrdy_moe"]
     margs = moe.moe_args(
@@ -1416,6 +1422,8 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
         s, rs, lds.moe.peek(), amb, bases, mlayout, scratch, margs, rank, own
     )
     cb["tag"] = ep & 255
+    # the FFN norm wrote the MoE's MXFP8 rows (``store_x8_pair``): no xq stage
+    cb["xq_fused"] = not key.tok_par
     if const_expr(key.timeline):
         cb["tl"] = ca["tl"]
     for i, region in enumerate(COUNTERS):
@@ -1475,8 +1483,14 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
             for col, ys, live in rows:
                 push_bf_sent(ca, bases, xg, plus(t0, t), col, ys, live)
         else:
-            seam.stage_norm(ca, t, store)
+            chunks = seam.stage_norm(ca, t, store)
+            # the router reads the normed row: raise its flag before the MXFP8 copies
+            # (the shared and ug stages' rows) so they cost it nothing
             publish(cb["put"], cb["xrdy"], plus(t0, t), 1, tid == 0)
+            if const_expr(not key.tok_par):
+                for at_ch, ys, live in chunks:
+                    store_x8_pair(ca, plus(t0, t), at_ch, ys, live)
+                publish(cb["put"], cb["x8rdy"], plus(t0, t), 1, tid == 0)
     if const_expr(key.tok_par):
         for t in range(first_task(bid, GATHER0), s, BLOCKS):
             if t // own_n != rank:
@@ -1695,13 +1709,8 @@ def build_mono_k2(key: MonoBuild):
     assert SLICES + 2 * s <= BLOCKS
     SeamLds = seam_lds(s, True)
 
-    @fx.struct
-    class KtLds:
-        w: fx.Array[fx.Int32, WINDOW, 16]
-
     @fx.union
     class K2Lds:
-        kt: KtLds
         split: SplitLds  # type: ignore[valid-type]
         gemv: GemvLds  # type: ignore[valid-type]
         seam: SeamLds  # type: ignore[valid-type]
@@ -1807,6 +1816,14 @@ def build_mono_k2(key: MonoBuild):
                 "wob": wob,
                 "wob_s": wob_s,
                 "zrec": zrec,
+                # an index source resolves its keys from the step's own inputs: its
+                # top-k came after K1, so K2 no longer builds a key table first
+                "slot": slot,
+                "slot_words": slot_words,
+                "swa_idx": swa_idx,
+                "swa_lens": swa_lens,
+                "topk": topk,
+                "topk_lens": topk_lens,
             }
             blayout = {n: layout[n] for n in back_scratch(s, Dims(tp))}
             views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
@@ -1828,26 +1845,10 @@ def build_mono_k2(key: MonoBuild):
                 )
             epoch_begin({"bid": bid, "tid": fx.thread_idx.x}, epoch, ep)
             if const_expr(key.index):
-                # the indexer's top-k came after K1; each split task waits on its token's krdy
-                c["krdy"] = scratch + fx.Int64(layout["krdy"][0])
-                ckt = {
-                    "S": s,
-                    "tid": c["tid"],
-                    "dev": True,
-                    "args": {
-                        "slot": slot,
-                        "slot_words": slot_words,
-                        "swa_idx": swa_idx,
-                        "swa_lens": swa_lens,
-                        "topk": topk,
-                        "topk_lens": topk_lens,
-                        "kt": kt,
-                        "klen": klen,
-                    },
-                }
-                for t in range(first_task(bid, BLOCKS - s), s, BLOCKS):
-                    stage_kt(ckt, t, lds.kt.peek().w.ptr)
-                    mb_back.publish(c, c["krdy"], t)
+                # an index source: the split resolves each key from the step's top-k
+                # and window inputs (``back.raw_key``), so no table is built here and
+                # the K1 -> K2 gap pays no prologue
+                c["raw_keys"] = True
             mb_back.run_back(c, bkey, bid)
             gpu.barrier()
             a = dict(

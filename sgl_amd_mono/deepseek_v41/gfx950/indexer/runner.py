@@ -92,13 +92,14 @@ class K2iRunner:
         )
         self._kernels: dict = {}
 
-    def kernel(self, rows: int):
+    def kernel(self, rows: int, reindex: bool = False):
         from ..runner import no_capture
 
-        if rows not in self._kernels:
-            no_capture(f"K2i width {rows}")
-            self._kernels[rows] = build_k2i(rows)
-        return self._kernels[rows]
+        key = (rows, reindex)
+        if key not in self._kernels:
+            no_capture(f"K2i width {rows}{' reindex' if reindex else ''}")
+            self._kernels[key] = build_k2i(rows, reindex)
+        return self._kernels[key]
 
     def walk_plan(
         self, *, ratio: int, bounds: torch.Tensor, rows: int, per_req: int
@@ -237,7 +238,7 @@ class K2iRunner:
         q_fp4, q_scale, weights = query
         payload, scale = plane
         _run_compiled(
-            self.kernel(rows),
+            self.kernel(rows, bool(reindex)),
             q_fp4.data_ptr(), q_scale.data_ptr(), weights.data_ptr(), payload.data_ptr(), scale.data_ptr(),
             plan.data_ptr(), itab.data_ptr(), itab_stride, itab_len, ibatch.data_ptr(), ishift,
             ibound.data_ptr(), self.ilog.data_ptr(), lstride, reindex,
