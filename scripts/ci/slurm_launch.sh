@@ -10,12 +10,11 @@
 # itself; from here it takes only this directory, the base branch's CI scripts.
 #
 # Usage: slurm_launch.sh MODEL CHECKS   (CHECKS: the job's checks, comma-separated;
-#        see run_model.py --checks. Not needed with CI_STAGE_ONLY)
+#        see run_model.py --checks)
 #
 # Runner environment (its .env):
 #   SLURM_PARTITION, SLURM_ACCOUNT, SLURM_QOS
-#   CI_NODE_SCRATCH  node-local directory for the checkouts, model mirror and cache
-#   CI_MODEL_ROOT    the checkpoints' root on shared storage (models.py's paths)
+#   CI_NODE_SCRATCH  node-local directory for the checkouts and the cache (HF models among them)
 # Job environment (the workflow): CI_IMAGE, CI_PR, CI_PR_SHA, CI_BASE_SHA (the PR's
 #   merge-base), CI_RESULTS (where to unpack the results; default
 #   $GITHUB_WORKSPACE/results/MODEL), CI_MODE (pr, the default; nightly or weekly:
@@ -32,7 +31,7 @@ set -euo pipefail
 
 MODEL="${1:?usage: slurm_launch.sh MODEL CHECKS}"
 CHECKS="${2:-}"
-if [[ -z "$CHECKS" && -z "${CI_STAGE_ONLY:-}" ]]; then
+if [[ -z "$CHECKS" ]]; then
     echo "usage: slurm_launch.sh MODEL CHECKS" >&2
     exit 2
 fi
@@ -40,7 +39,6 @@ fi
 : "${SLURM_ACCOUNT:?set in the runner environment}"
 : "${SLURM_QOS:?set in the runner environment}"
 : "${CI_NODE_SCRATCH:?set in the runner environment}"
-: "${CI_MODEL_ROOT:?set in the runner environment}"
 : "${CI_IMAGE:?}" "${CI_PR_SHA:?}" "${CI_BASE_SHA:?}"
 CI_RESULTS="${CI_RESULTS:-${GITHUB_WORKSPACE:?}/results/$MODEL}"
 TIME_LIMIT="${TIME_LIMIT:-16:00:00}"

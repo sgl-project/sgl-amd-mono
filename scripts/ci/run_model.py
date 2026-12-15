@@ -469,9 +469,17 @@ class Run:
             return f"the launches cover {', '.join(self.m['gpus'])} only; CI nodes are {GPU}"
         if not self.m.get("paths") or not ("recipe" in self.m or "args" in self.m):
             return "no checkpoint or serving recipe on the CI nodes"
-        missing = [p for p in self.m["paths"].values() if not Path(p).exists()]
+        # Each checkpoint is a Hugging Face repo that slurm_job.sh downloaded into the
+        # node's model cache (read-only at /hf-models), at a path that does not change
+        # with the repo's revision.
+        missing = []
+        for k, repo in self.m["paths"].items():
+            if os.path.isdir(f"/hf-models/ready/{repo}"):
+                os.environ[k] = f"/hf-models/ready/{repo}"
+            else:
+                missing.append(repo)
         if missing:
-            return f"checkpoint not on the CI nodes: {', '.join(missing)}"
+            return f"checkpoint not on the CI node: {', '.join(missing)}"
         return None
 
     def serve(self, side, mono=True):
