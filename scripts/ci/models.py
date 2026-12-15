@@ -552,14 +552,16 @@ MODELS = {
     },
     "muse_spark": {
         "name": "Muse-Spark",
-        # the weekly run (Saturdays): its unit and kernel tests until it has a
-        # serving recipe
         "weekly": True,
         "packages": ["muse_spark"],
         "tp": 8,
-        # no checkpoint staged; the one recipe, the opt-in TLX implementation's
-        # (test/e2e/muse_spark_tlx_server.py), is run by hand
-        "paths": {},
+        "paths": {
+            "MUSE_SPARK_MODEL_PATH": f"{HF}/amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
+            "MUSE_SPARK_DRAFT_PATH": f"{HF}/RadixArk/Muse-Spark-Open-DFlash2",
+        },
+        # the opt-in TLX implementation's recipe (test/e2e/muse_spark_tlx_server.py)
+        # is run by hand
+        "recipe": ("muse_spark_server", "ARGS"),
         "kernel_tests": [
             "test/kernels/test_muse_spark_k1.py",
             "test/kernels/test_muse_spark_k2.py",
@@ -570,15 +572,21 @@ MODELS = {
             "test/kernels/test_muse_spark_dattn.py",
             "test/kernels/test_muse_spark_dhalf.py",
             "test/kernels/test_muse_spark_dmlp.py",
+            "test/kernels/test_muse_spark_dfc.py",
+            "test/kernels/test_muse_spark_wide_verify.py",
+            "test/kernels/test_muse_spark_wide_attention.py",
+            "test/kernels/test_muse_spark_wide_tp8.py",
             # the TLX decode layer launch: against SGLang's ops, graph replay, fail-stop
             "test/kernels/test_muse_spark_tlx_layer.py",
             "test/kernels/test_muse_spark_tlx_fault.py",
         ],
-        "e2e_tests": [],
+        "e2e_tests": ["test/e2e/test_muse_spark_server.py"],
         "microbench": [],
-        "evals": [],
-        "concurrency": [],
-        "gate_concurrency": [],
+        "evals": TEXT_EVALS,
+        # Both branches run the default plugin widths here. The serving
+        # test explicitly opts into the wide verify graphs.
+        "concurrency": [1, 2, 4],
+        "gate_concurrency": [1, 2],
     },
 }
 
