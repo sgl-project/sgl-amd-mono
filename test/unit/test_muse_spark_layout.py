@@ -50,7 +50,7 @@ def test_k1_tasks_fit_the_grid():
     assert L.K_PARTS * L.K_PER_WAVE * 8 == HIDDEN and L.PARTS == L.K_PARTS == 16
 
 
-@pytest.mark.parametrize("s", list(WIDTHS) + [1, 5, 24, 63])
+@pytest.mark.parametrize("s", [w for w in WIDTHS if w <= MAX_TOKENS] + [1, 5, 24, 63])
 def test_k1_lds_fits(s):
     assert L.k1_lds_bytes(s) <= LDS_BYTES
     assert L.token_tiles(s) * L.TILE >= s

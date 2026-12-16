@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Muse Spark Quark MXFP4 and DFlash2 on MI355X, TP8/EP8.
 
-The default plugin serves 8 and 16 rows. The wide test opts into the
-additional verify widths and captures one graph past the last one.
+The default plugin covers all 16 verify batches through 64 requests (512 rows).
+The test captures those graphs plus one batch past the last one (65).
 """
 
 import os

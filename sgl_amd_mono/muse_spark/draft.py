@@ -253,7 +253,16 @@ class DraftRunner:
     """One rank's D-MLP launches: the layers' weights, the scratch, the peer
     buffer, the step epoch, one launch a (layer, rows)."""
 
-    def __init__(self, layers, rank: int, npes: int, cpu_group, device, w_final=None):
+    def __init__(
+        self,
+        layers,
+        rank: int,
+        npes: int,
+        cpu_group,
+        device,
+        w_final=None,
+        fused_ar_widths=(),
+    ):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
 
@@ -298,10 +307,10 @@ class DraftRunner:
             self.fc_scratch = None
             self.fc_peers = None
         self.wide_trans = None
-        if not GFX1250 and FUSED_AR_WIDTHS and npes == TP:
+        if not GFX1250 and fused_ar_widths and npes == TP:
             from sgl_amd_mono.muse_spark.gfx950.wide_draft import DraftTransition
 
-            self.wide_trans = DraftTransition(rank, cpu_group, dev, FUSED_AR_WIDTHS)
+            self.wide_trans = DraftTransition(rank, cpu_group, dev, fused_ar_widths)
         self.layers = list(layers)
         if STAGE >= 2:
             DA = _k("draft_attn")
@@ -614,8 +623,6 @@ def _tokens_per_request(model) -> int:
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     reasons = []
-    if TILED_WIDTHS and getattr(hf_config, "hidden_act", "silu") != "silu":
-        reasons.append("the tiled draft MLP requires SiLU")
     for k, want in DRAFT_CONFIG.items():
         got = getattr(hf_config, k, None)
         if got != want:
@@ -631,6 +638,59 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             f"draft layer_types {types}: the kernels take sliding layers only"
         )
     return reasons
+
+
+def _wide_draft_widths(model, hf_config, cpu_group) -> tuple[int, ...]:
+    """Wide draft widths supported on every rank; incompatible builds fall back to stock."""
+    if GFX1250 or not WIDE_WIDTHS or not USE_KERNELS:
+        return ()
+    import torch.distributed as dist
+
+    sharded_bad: list[str] = []
+    tiled_bad: list[str] = []
+    if getattr(hf_config, "hidden_act", "silu") != "silu":
+        tiled_bad.append("the tiled draft MLP requires SiLU")
+    for i, layer in enumerate(model.layers):
+        if (
+            layer.post_feedforward_layernorm is not None
+            or layer.post_self_attn_layernorm is not None
+        ):
+            sharded_bad.append(f"draft layer {i}: unexpected extra norms in wide draft")
+        if not layer.attention_conv.fused or not layer.mlp_conv.fused:
+            sharded_bad.append(
+                f"draft layer {i}: wide draft needs fused grouped convolution"
+            )
+        for proj, shape in (
+            (layer.mlp.gate_up_proj, (112, 64, 64, 128)),
+            (layer.mlp.down_proj, (256, 14, 32, 256)),
+        ):
+            tiles = getattr(proj, "small_m_tiled_weight", None)
+            if (
+                not isinstance(tiles, torch.Tensor)
+                or tiles.shape != shape
+                or tiles.dtype != torch.bfloat16
+                or not tiles.is_contiguous()
+            ):
+                tiled_bad.append(f"draft layer {i}: expected loaded BF16 tiles {shape}")
+    every = [None] * dist.get_world_size(group=cpu_group)
+    dist.all_gather_object(every, (sharded_bad, tiled_bad), group=cpu_group)
+    any_sharded_bad = [r for s, _ in every for r in s]
+    any_tiled_bad = [r for _, t in every for r in t]
+    if any_sharded_bad:
+        logger.warning(
+            "Muse Spark wide draft (>16 rows) disabled, keeping narrow widths: %s",
+            any_sharded_bad[0],
+        )
+        return ()
+    allowed = list(SHARDED_WIDTHS)
+    if any_tiled_bad:
+        logger.warning(
+            "Muse Spark tiled wide draft (32/64 rows) disabled: %s",
+            any_tiled_bad[0],
+        )
+    else:
+        allowed += list(TILED_WIDTHS)
+    return tuple(sorted(set(allowed)))
 
 
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
@@ -664,36 +724,6 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         if layer.attention_conv is None or layer.mlp_conv is None:
             reasons.append(f"draft layer {i}: no grouped convolutions")
         a = layer.self_attn
-        if (
-            WIDE_WIDTHS
-            and USE_KERNELS
-            and layer.attention_conv is not None
-            and layer.mlp_conv is not None
-        ):
-            if (
-                layer.post_feedforward_layernorm is not None
-                or layer.post_self_attn_layernorm is not None
-            ):
-                reasons.append(f"draft layer {i}: unexpected extra norms in wide draft")
-            if not layer.attention_conv.fused or not layer.mlp_conv.fused:
-                reasons.append(
-                    f"draft layer {i}: wide draft needs fused grouped convolution"
-                )
-            if TILED_WIDTHS:
-                for proj, shape in (
-                    (layer.mlp.gate_up_proj, (112, 64, 64, 128)),
-                    (layer.mlp.down_proj, (256, 14, 32, 256)),
-                ):
-                    tiles = getattr(proj, "small_m_tiled_weight", None)
-                    if (
-                        not isinstance(tiles, torch.Tensor)
-                        or tiles.shape != shape
-                        or tiles.dtype != torch.bfloat16
-                        or not tiles.is_contiguous()
-                    ):
-                        reasons.append(
-                            f"draft layer {i}: expected loaded BF16 tiles {shape}"
-                        )
         if a.num_heads * TP != DRAFT_CONFIG["num_attention_heads"] or a.num_kv_heads * TP != DRAFT_CONFIG["num_key_value_heads"]:  # fmt: skip
             reasons.append(
                 f"draft layer {i}: heads {a.num_heads} / {a.num_kv_heads} a rank"
@@ -723,8 +753,9 @@ class _Draft:
     """One rank's draft: stage 0 runs the model's own forward; stage 1 runs each
     layer's attention half on SGLang's modules and its MLP half as the D-MLP launch."""
 
-    def __init__(self, model, original, runner=None):
+    def __init__(self, model, original, runner=None, wide_widths=()):
         self.model, self.original, self.runner = model, original, runner
+        self.wide_widths = frozenset(wide_widths)
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
 
     def forward(
@@ -755,11 +786,20 @@ class _Draft:
             raise ValueError("the Muse Spark DFlash2 draft forward needs input_embeds")
         rows = int(plan.key.rows)
         hidden, residual = input_embeds, None
-        if rows in WIDE_WIDTHS:
+        if rows in self.wide_widths:
             out = _k("wide_draft").forward(
                 m, hidden, positions, forward_batch, trans=self.runner.wide_trans
             )
             return LogitsProcessorOutput(next_token_logits=None, hidden_states=out)
+        if rows > 16:
+            return self.original(
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds=input_embeds,
+                *args,
+                **kwargs,
+            )
         if SKIP_LAYERS:
             return LogitsProcessorOutput(
                 next_token_logits=None, hidden_states=m.norm(hidden)
@@ -958,6 +998,8 @@ def _build(model, hf_config, ctx) -> _Draft:
     from sglang.srt.runtime_context import get_parallel
 
     p = get_parallel()
+    wide_widths = _wide_draft_widths(model, hf_config, p.tp_group.cpu_group)
+    fused_ar = tuple(w for w in FUSED_AR_WIDTHS if w in wide_widths)
     runner = DraftRunner(
         list(model.layers),
         p.tp_rank,
@@ -965,6 +1007,7 @@ def _build(model, hf_config, ctx) -> _Draft:
         p.tp_group.cpu_group,
         model.norm.weight.device,
         w_final=None if GFX1250 else model.norm.weight,
+        fused_ar_widths=fused_ar,
     )
     runner.set_deadline(ctx.deadline_s)
     widths = list(ctx.widths)
@@ -975,7 +1018,7 @@ def _build(model, hf_config, ctx) -> _Draft:
     if SHARD_FC and p.tp_size == TP and _shard_fc(model, runner):
         logger.info("monokernel: muse_spark DFlash2 draft: the context projection TP-sharded (%s rows a rank)", model.fc.weight.shape[0] // TP)  # fmt: skip
     logger.info("monokernel: muse_spark DFlash2 draft attached at stage %d (%s)", STAGE, "the MLP half as D-MLP launches" if STAGE < 2 else "D-pre, D-attn, D-post and D-MLP launches a layer")  # fmt: skip
-    return _Draft(model, original, runner)
+    return _Draft(model, original, runner, wide_widths=wide_widths)
 
 
 SPEC = MonoSpec(

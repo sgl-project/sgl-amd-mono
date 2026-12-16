@@ -255,7 +255,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.rocm_muse_spark.model import MuseSpark1xModel
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_amd_mono.muse_spark.weights import layer_reasons, wide_layer_reasons
+    from sgl_amd_mono.muse_spark.weights import layer_reasons
 
     lm = model.model.language_model
     if not isinstance(lm, MuseSpark1xModel):
@@ -277,18 +277,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         reasons.append(
             f"{len(lm.layers)} layers, built for {HF_CONFIG['num_hidden_layers']}"
         )
-    wide = False
-    if not GFX1250 and max(WIDTHS) > 16:
-        from sglang.srt.runtime_context import get_spec
-
-        from sgl_amd_mono.muse_spark.gfx950.runner import USE_KERNELS
-
-        wide = USE_KERNELS and get_spec().speculative_algorithm is not None
     for i, layer in enumerate(lm.layers):
-        invalid = layer_reasons(layer, i)
-        reasons += invalid
-        if wide and not invalid:
-            reasons += wide_layer_reasons(layer, i, p.tp_rank)
+        reasons += layer_reasons(layer, i)
     return reasons
 
 
@@ -816,9 +806,27 @@ def _build(model, hf_config, ctx) -> _Built:
             _gfx1250_kv5d(get_model().kv_cache_dtype, get_schedule().page_size)
         )
     else:
-        extra["wide_widths"] = tuple(
-            w for w in ctx.widths if w > 16 and q_len == DRAFT_TOKENS
-        )
+        wide_widths = tuple(w for w in ctx.widths if w > 16 and q_len == DRAFT_TOKENS)
+        if wide_widths:
+            import torch.distributed as dist
+
+            from sgl_amd_mono.muse_spark.weights import wide_layer_reasons
+
+            local_reasons = [
+                why
+                for i, layer in enumerate(layers)
+                for why in wide_layer_reasons(layer, i, p.tp_rank)
+            ]
+            every = [None] * p.tp_group.world_size
+            dist.all_gather_object(every, local_reasons, group=p.tp_group.cpu_group)
+            bad = [f"rank {k}: {why}" for k, rs in enumerate(every) for why in rs]
+            if bad:
+                logger.warning(
+                    "Muse Spark wide verify (>16 rows) disabled, keeping narrow widths: %s",
+                    bad[0],
+                )
+                wide_widths = ()
+        extra["wide_widths"] = wide_widths
     # the peer handshake is collective: every rank gets here (attach agreed first)
     runner = MuseMonoRunner(
         views=views,

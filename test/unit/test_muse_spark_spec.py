@@ -98,7 +98,7 @@ def test_the_plugin_registers_the_architecture():
     assert draft.SPEC.widths("gfx950") == tuple(
         width
         for width in muse.SPEC.widths("gfx950")
-        if width <= 16 or width in (32, 64, 128, 192, 256, 320, 384, 448, 512)
+        if width <= 16 or width in (32, 64, 192, 256, 320, 384, 448, 512)
     )
 
 
@@ -180,10 +180,10 @@ def test_each_unsupported_setting_is_one_reason(cfg, text):
 
 
 def test_the_recipe_routes_verify_batches_of_one_to_eight():
-    # The default covers one and two requests; the server recipe opts into wider graphs.
+    # The default covers all 16 verify widths through 64 requests (512 rows) on gfx950.
     from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
 
-    assert muse.SPEC.widths("gfx950") == WIDTHS and 8 in WIDTHS
+    assert muse.SPEC.widths("gfx950") == WIDTHS and 8 in WIDTHS and 512 in WIDTHS
     # 8 verify rows a request: with every width served, the 8-, 16-, 32- and 64-row
     # launches route batch sizes 1, 2, 4 and 8, captured besides the configured sizes
     assert covered_capture_sizes(

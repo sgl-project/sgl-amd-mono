@@ -39,10 +39,12 @@ LAYERS = 62
 LAYER_SLOTS = 128  # mailbox tags: step * LAYER_SLOTS + layer + 1
 MAX_TOKENS = 64  # C8 x 8 draft tokens
 # The verify widths the monokernels serve (rows = 8 draft tokens x running requests).
-# Keep the existing default. Opt into wide verify only on servers with
-# the preshuffled expert and FP8 projection layouts.
+# All 16 widths through 64 requests (512 rows) are enabled by default; builds that
+# lack the preshuffled wide layouts fall back to 8 and 16 rows at build time.
+DEFAULT_WIDTHS = "8,16,24,32,40,48,56,64,96,128,192,256,320,384,448,512"
 WIDTHS = tuple(
-    int(x) for x in os.environ.get("SGLANG_AMD_MONO_MUSE_WIDTHS", "8,16").split(",")
+    int(x)
+    for x in os.environ.get("SGLANG_AMD_MONO_MUSE_WIDTHS", DEFAULT_WIDTHS).split(",")
 )
 # (the gfx1250 build also serves plain decode steps, every width of 1 to 16 rows; this module is imported there
 # for the model constants)

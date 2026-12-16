@@ -1,6 +1,6 @@
 # Muse Spark: DFlash2 on MI355X
 
-The Quark MXFP4 model uses TP8 and EP8 on a single node. One DFlash2 request has eight verify rows. With `--enable-amd-monokernel`, the default remains 8 and 16 rows (one and two requests). For larger batches, include the additional widths in `SGLANG_AMD_MONO_MUSE_WIDTHS` before starting the server.
+The Quark MXFP4 model uses TP8 and EP8 on a single node. One DFlash2 request has eight verify rows. With `--enable-amd-monokernel`, all 16 verify widths through 64 requests (8 to 512 rows) are enabled by default; builds that lack the preshuffled wide layouts fall back to 8 and 16 rows automatically.
 
 ## Run
 
@@ -10,7 +10,6 @@ Use a ROCm SGLang image with the Muse Spark model, AITER, FlyDSL and the AMD plu
 export SGLANG_USE_AITER=1 SGLANG_USE_AITER_UNIFIED_ATTN=1 SGLANG_USE_AITER_AG=1
 export MUSE_MOE_BACKEND=flydsl SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV=0
 export HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0
-export SGLANG_AMD_MONO_MUSE_WIDTHS=8,16,24,32,40,48,56,64,96,128,192,256,320,384,448,512
 python3 -m sglang.launch_server \
   --model-path amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
   --tp-size 8 --ep-size 8 --enable-amd-monokernel \
