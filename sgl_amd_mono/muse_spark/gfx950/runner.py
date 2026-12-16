@@ -207,7 +207,7 @@ class MuseMonoRunner:
         _ensure_writable_flydsl_cache()
         assert len(views) == len(modules) == len(boundaries) <= LAYER_SLOTS
         self.views, self.modules, self.boundaries = (
-            list(views),
+            views,
             list(modules),
             list(boundaries),
         )
@@ -288,6 +288,8 @@ class MuseMonoRunner:
         self._k2: dict = {}
         self._k3: dict = {}
         self._layer: dict = {}
+        if self.tpx and self.use_kernels and self._can_drop_native_for_tpx(cpu_group):
+            self._build_tpx(drop_native=True)
         self.wide_runner = None
         if wide_widths and self.use_kernels:
             from sgl_amd_mono.muse_spark.gfx950.wide_runner import WideTargetRunner
@@ -482,11 +484,34 @@ class MuseMonoRunner:
             return ""
         return "sliding" if self.caches[i][2] else "full"
 
-    def _build_tpx(self) -> None:
-        """The TP-experts slices (``weights.tp_expert_copies``, ~0.8 GB a layer): taken
-        here, at the first bind (an eager forward every rank runs: the all-to-alls are
-        collective), from the memory SGLang leaves outside its static fraction once the
-        KV cache is sized -- the recipe's fraction has no room for them before."""
+    def _can_drop_native_for_tpx(self, cpu_group) -> bool:
+        """Whether every rank holds valid ``a4w4_weights`` on all MXFP4 layers so TPX
+        slices can replace the duplicate native MXFP4 weights in place before KV sizing."""
+        import torch.distributed as dist
+
+        from sgl_amd_mono.muse_spark.weights import _packed_expert_reasons
+
+        mxfp4_layers = [i for i, v in enumerate(self.views) if v.kind == "mxfp4"]
+        ok = bool(mxfp4_layers) and all(
+            isinstance(
+                getattr(self.modules[i].mlp.experts, "a4w4_weights", None), tuple
+            )
+            and len(self.modules[i].mlp.experts.a4w4_weights) == 4
+            and not _packed_expert_reasons(self.modules[i].mlp.experts.a4w4_weights, i)
+            for i in mxfp4_layers
+        )
+        every = [None] * dist.get_world_size(group=cpu_group)
+        dist.all_gather_object(every, ok, group=cpu_group)
+        return all(every)
+
+    def _build_tpx(self, *, drop_native: bool = False) -> None:
+        """The TP-experts slices (``weights.tp_expert_copies``, ~0.8 GB a layer).
+
+        When ``drop_native`` is True, runs at build time before KV-cache sizing and
+        releases each layer's duplicate unshuffled MXFP4 tensors as its TPX slice is
+        constructed, keeping only two expert copies in HBM (``a4w4_weights`` + TPX)
+        instead of three and leaving SGLang's static memory budget accurate.
+        """
         import time
 
         from sglang.srt.runtime_context import get_parallel
@@ -505,11 +530,14 @@ class MuseMonoRunner:
             bf16=BF16_K2 and not BF16_MONO,
             bf16_fp8=False,
             mfma_tiles=True,
+            drop_native=drop_native,
         )
+        if drop_native:
+            torch.cuda.empty_cache()
         torch.cuda.synchronize(self.device)
         gb = sum(sum(t.numel() for t in w) for w in self.tpx_w if w is not None) / 2**30
         free1 = torch.cuda.mem_get_info(self.device)[0]
-        print(f"[muse mono] rank {self.rank}: TP experts slices {gb:.1f} GiB in {time.time() - t0:.1f} s; device free {free0 / 2**30:.1f} -> {free1 / 2**30:.1f} GiB", flush=True)  # fmt: skip
+        print(f"[muse mono] rank {self.rank}: TP experts slices {gb:.1f} GiB in {time.time() - t0:.1f} s (drop_native={drop_native}); device free {free0 / 2**30:.1f} -> {free1 / 2**30:.1f} GiB", flush=True)  # fmt: skip
 
     def _pshard(self, rows: int) -> bool:
         """The sharded pooler at this width: S <= 16 only (with the boundary split, a 64-row

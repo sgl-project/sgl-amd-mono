@@ -555,3 +555,67 @@ def test_uncovered_verify_routes_to_a4w4_when_native_kept():
         assert moe.uses_a4w4(128, False) is False
         assert moe.uses_a4w4(256, False) is True
     assert calls == [(512, True), (128, False), (256, False)]
+
+
+def test_a4w4_unshuffle_inverts_aiter_preshuffle_bit_for_bit():
+    from sgl_amd_mono.muse_spark.weights import unshuffle_a4w4_experts
+
+    gen = torch.Generator().manual_seed(911)
+    E = 2
+    w13 = torch.randint(
+        256, (E, 2 * INTER, MOE_HIDDEN // 2), generator=gen, dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        256, (E, MOE_HIDDEN, INTER // 2), generator=gen, dtype=torch.uint8
+    )
+    s13 = torch.randint(
+        256, (E, 2 * INTER, MOE_HIDDEN // 32), generator=gen, dtype=torch.uint8
+    )
+    s2 = torch.randint(
+        256, (E, MOE_HIDDEN, INTER // 32), generator=gen, dtype=torch.uint8
+    )
+    # Reproduce AITER's exact forward permutations (shuffle_weight, shuffle_weight_a16w4,
+    # e8m0_shuffle, shuffle_scale_a16w4) on CPU so this test runs without AITER or a GPU.
+    w13_s = (
+        w13.view(E, (2 * INTER) // 16, 16, (MOE_HIDDEN // 2) // 16, 1, 16)
+        .permute(0, 1, 3, 4, 2, 5)
+        .contiguous()
+        .view_as(w13)
+    )
+    w2_s = (
+        w2.view(E, MOE_HIDDEN // 16, 16, (INTER // 2) // 64, 4, 16)
+        .permute(0, 1, 3, 4, 2, 5)
+        .contiguous()
+        .view_as(w2)
+    )
+    s13_s = (
+        s13.view(E * (2 * INTER) // 32, 2, 16, (MOE_HIDDEN // 32) // 8, 2, 4)
+        .permute(0, 3, 5, 2, 4, 1)
+        .contiguous()
+        .view(E * 2 * INTER, MOE_HIDDEN // 32)
+    )
+    s2_s = (
+        s2.view(E, MOE_HIDDEN // 32, 2, 16, (INTER // 32) // 8, 2, 4)
+        .permute(0, 1, 4, 6, 3, 5, 2)
+        .contiguous()
+        .view(E * MOE_HIDDEN, INTER // 32)
+    )
+    u_w13, u_s13, u_w2, u_s2 = unshuffle_a4w4_experts((w13_s, w2_s, s13_s, s2_s))
+    assert torch.equal(u_w13, w13)
+    assert torch.equal(u_s13, s13)
+    assert torch.equal(u_w2, w2)
+    assert torch.equal(u_s2, s2)
+
+
+def test_layer_reasons_accepts_dropped_native_mxfp4_with_a4w4_weights():
+    import os
+
+    layer = _wide_layer()
+    e = layer.mlp.experts
+    for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        setattr(e, name, torch.empty(0, dtype=torch.uint8, device="meta"))
+    e.native_dropped = True
+    assert layer_reasons(layer, 3) == []
+    with mock.patch.dict(os.environ, {"SGLANG_AMD_MONO_MUSE_TPX": "0"}):
+        reasons = layer_reasons(layer, 3)
+        assert len(reasons) == 1 and "TPX=0" in reasons[0]

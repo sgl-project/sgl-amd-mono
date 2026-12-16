@@ -371,6 +371,14 @@ def _experts_reasons(experts, i: int) -> list[str]:
         ) + _tensor_reasons(
             experts.w2_weight, torch.bfloat16, (E, MOE_HIDDEN, INTER), f"{what} w2"
         )
+    if getattr(experts, "native_dropped", False):
+        packed = getattr(experts, "a4w4_weights", None)
+        if isinstance(packed, tuple) and len(packed) == 4:
+            if os.environ.get("SGLANG_AMD_MONO_MUSE_TPX", "1") == "1":
+                return _packed_expert_reasons(packed, i)
+            return [
+                f"{what}: native MXFP4 weights dropped; SGLANG_AMD_MONO_MUSE_TPX=0 needs the unshuffled layout"
+            ]
     why = _tensor_reasons(
         experts.w13_weight, torch.uint8, (E, 2 * INTER, MOE_HIDDEN // 2), f"{what} w13"
     )
@@ -602,7 +610,13 @@ class LayerViews(msgspec.Struct, frozen=True):
             w13, s13, w2, s2 = _quantized_experts(experts, i, copies)
             kind = "mxfp4"
         elif kind == "mxfp4":
-            w13, s13, w2, s2 = experts.w13_weight.data, experts.w13_weight_scale.data, experts.w2_weight.data, experts.w2_weight_scale.data  # fmt: skip
+            if (
+                getattr(experts, "native_dropped", False)
+                or experts.w13_weight.numel() == 0
+            ):
+                w13 = s13 = w2 = s2 = None
+            else:
+                w13, s13, w2, s2 = experts.w13_weight.data, experts.w13_weight_scale.data, experts.w2_weight.data, experts.w2_weight_scale.data  # fmt: skip
         elif kind == "bf16":
             w13, w2 = experts.w13_weight.data, experts.w2_weight.data
             s13 = s2 = None
@@ -705,6 +719,47 @@ def mfma_scale_view(t: torch.Tensor) -> torch.Tensor:
     return t.view(e, rows // 16, 16, 8, 4, 4).permute(0, 1, 3, 5, 2, 4)
 
 
+def unshuffle_a4w4_experts(
+    packed: tuple,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Invert SGLang's ``prepare_a4w4_weights`` preshuffle back to Quark MXFP4 layout.
+
+    Returns ``(w13, s13, w2, s2)`` as contiguous uint8 tensors with shapes
+    ``[E, 2*INTER, MOE_HIDDEN//2]``, ``[E, 2*INTER, MOE_HIDDEN//32]``,
+    ``[E, MOE_HIDDEN, INTER//2]``, ``[E, MOE_HIDDEN, INTER//32]``.
+    Exact inverse of ``shuffle_weight(w13, (16, 16))``,
+    ``shuffle_weight_a16w4(w2, 16, False)``, ``e8m0_shuffle(s13)``, and
+    ``shuffle_scale_a16w4(s2, E, False)`` for Muse Spark's unpadded shapes.
+    """
+    w13_s, w2_s, s13_s, s2_s = packed
+    E = w13_s.shape[0]
+    w13 = (
+        w13_s.view(torch.uint8)
+        .view(E, (2 * INTER) // 16, (MOE_HIDDEN // 2) // 16, 16, 16)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(E, 2 * INTER, MOE_HIDDEN // 2)
+    )
+    w2 = (
+        w2_s.view(torch.uint8)
+        .view(E, MOE_HIDDEN // 16, (INTER // 2) // 64, 4, 16, 16)
+        .permute(0, 1, 4, 2, 3, 5)
+        .reshape(E, MOE_HIDDEN, INTER // 2)
+    )
+    s13 = (
+        s13_s.view(torch.uint8)
+        .view(E, (2 * INTER) // 32, (MOE_HIDDEN // MXFP4_GROUP) // 8, 4, 16, 2, 2)
+        .permute(0, 1, 6, 4, 2, 5, 3)
+        .reshape(E, 2 * INTER, MOE_HIDDEN // MXFP4_GROUP)
+    )
+    s2 = (
+        s2_s.view(torch.uint8)
+        .view(E, MOE_HIDDEN // 32, (INTER // MXFP4_GROUP) // 8, 4, 16, 2, 2)
+        .permute(0, 1, 6, 4, 2, 5, 3)
+        .reshape(E, MOE_HIDDEN, INTER // MXFP4_GROUP)
+    )
+    return w13, s13, w2, s2
+
+
 def tp_expert_copies(
     views,
     modules,
@@ -715,6 +770,7 @@ def tp_expert_copies(
     bf16_fp8: bool = False,
     *,
     mfma_tiles: bool = False,
+    drop_native: bool = False,
 ) -> list:
     """TP experts (``K3Build.tpx``, ATOM's TP-sharded MoE): for every kernel layer, this
     rank's slices of every expert -- the gate and up rows of its INTER / TP
@@ -747,15 +803,26 @@ def tp_expert_copies(
     with torch.no_grad():
         for i, L in enumerate(views):
             native = bf16 and L.kind == "bf16"
-            if not native and (L.kind != "mxfp4" or L.w13 is None):
+            experts = modules[i].mlp.experts
+            from_a4w4 = (
+                not native
+                and L.kind == "mxfp4"
+                and (L.w13 is None or L.w13.numel() == 0)
+                and isinstance(getattr(experts, "a4w4_weights", None), tuple)
+                and len(experts.a4w4_weights) == 4
+            )
+            if not native and (L.kind != "mxfp4" or (L.w13 is None and not from_a4w4)):
                 out.append(None)
                 continue
-            experts = modules[i].mlp.experts
-            src13, src2 = (
-                (experts.w13_weight.data, experts.w2_weight.data)
-                if native
-                else (L.w13, L.w2)
-            )
+            if native:
+                src13, src2 = experts.w13_weight.data, experts.w2_weight.data
+                src_s13 = src_s2 = None
+            elif from_a4w4:
+                src13, src_s13, src2, src_s2 = unshuffle_a4w4_experts(
+                    experts.a4w4_weights
+                )
+            else:
+                src13, src_s13, src2, src_s2 = L.w13, L.s13, L.w2, L.s2
             E = src13.shape[0]
             start = int(modules[i].mlp.local_expert_start)
             if E * npes != EXPERTS or start != rank * E:
@@ -786,11 +853,38 @@ def tp_expert_copies(
             if native:
                 out.append((w13, w2))
                 continue
-            s13 = a2a([scales(rows13(L.s13, d)) for d in range(npes)]).reshape(
+            s13 = a2a([scales(rows13(src_s13, d)) for d in range(npes)]).reshape(
                 EXPERTS, 2 * RS, -1
             )
             s2 = a2a(
-                [scales(L.s2[:, d * CS : (d + 1) * CS]) for d in range(npes)]
+                [scales(src_s2[:, d * CS : (d + 1) * CS]) for d in range(npes)]
             ).reshape(EXPERTS, CS, -1)
+            if from_a4w4:
+                del src13, src_s13, src2, src_s2
+            elif (
+                drop_native
+                and not getattr(experts, "native_dropped", False)
+                and isinstance(getattr(experts, "a4w4_weights", None), tuple)
+                and len(experts.a4w4_weights) == 4
+                and not _packed_expert_reasons(experts.a4w4_weights, i)
+            ):
+                del src13, src_s13, src2, src_s2
+                views[i] = type(L)(
+                    **{
+                        f: None if f in ("w13", "s13", "w2", "s2") else getattr(L, f)
+                        for f in L.__struct_fields__
+                    }
+                )
+                del L
+                for name in (
+                    "w13_weight",
+                    "w2_weight",
+                    "w13_weight_scale",
+                    "w2_weight_scale",
+                ):
+                    param = getattr(experts, name, None)
+                    if isinstance(param, torch.Tensor) and param.numel() > 0:
+                        param.data = param.data.new_empty(0)
+                experts.native_dropped = True
             out.append((tile_shuffle(w13, order), s13, tile_shuffle(w2, order), s2))
     return out

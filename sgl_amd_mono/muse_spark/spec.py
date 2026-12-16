@@ -838,6 +838,9 @@ def _build(model, hf_config, ctx) -> _Built:
         device=lm.norm.weight.device,
         **extra,
     )
+    del views
+    if not GFX1250 and runner.tpx_w is not None:
+        torch.cuda.empty_cache()
     runner.set_deadline(ctx.deadline_s)
     # every rank builds every width; FlyDSL's disk cache hands a rank the kernels
     # another rank built (a lock per kernel), so each rank starts at its own share
