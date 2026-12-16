@@ -144,6 +144,7 @@ def o_issue(c):
     s, tid, core_k = c["S"], c["tid"], c["core"]
     if s <= L.TILE_M:
         words = s * core_k // 8
+        cm = CM_DEV if c.get("swa_attn", False) else 0
         core = [
             fx.Vector(
                 bo.buffer_load(
@@ -151,6 +152,7 @@ def o_issue(c):
                     fx.min(tid + 512 * i, words - 1) * 4,
                     vec_width=4,
                     dtype=T.i32,
+                    cache_modifier=cm,
                 )
             )
             for i in range(-(-words // 512))

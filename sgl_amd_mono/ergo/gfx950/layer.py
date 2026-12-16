@@ -54,6 +54,7 @@ from sgl_amd_mono.ergo.gfx950.stages import front as F
 from sgl_amd_mono.ergo.gfx950.stages import gemv
 from sgl_amd_mono.ergo.gfx950.stages import route as R
 from sgl_amd_mono.ergo.gfx950.stages import shared as SH
+from sgl_amd_mono.ergo.gfx950.stages import swa_attn as SWA
 
 SOURCES = kernel_sources(__name__)
 H, S_MAX = L.HIDDEN, L.MAX_TOKENS
@@ -80,6 +81,8 @@ class LayerBuild(msgspec.Struct, frozen=True):
     stop: bool = True
     # tests: per-CTA stage stamps (`common.stamps`) in the scratch's TL region
     timeline: bool = False
+    # True: run fused SWA-512 BF16 attention at layer entry into `corebuf`
+    swa_attn: bool = False
 
 
 ABI = (
@@ -125,6 +128,14 @@ ABI = (
     "front",
     "rope",
     "kv",
+    "q_in",
+    "k_in",
+    "v_in",
+    "k_cache_in",
+    "v_cache_in",
+    "qo_indptr",
+    "kv_indptr",
+    "kv_indices",
 )
 
 
@@ -159,6 +170,8 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
             "rstd": picks,
             "fpart": s * qr * F.PARTS,
             "outf": NRED,
+            "af": SWA.stage_a_ctas(s, tp),
+            "cf": SWA.stage_b_ctas(s, tp),
         }.items()
     )
     for name, nbytes in (
@@ -169,6 +182,9 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
+        ("apart", SWA.apart_bytes(s, tp)),
+        ("apart_ml", SWA.apart_ml_bytes(s, tp)),
+        ("corebuf", SWA.corebuf_bytes(s, tp)),
         ("tl", BLOCKS * TL_POINTS * 8),
     ):
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
@@ -177,9 +193,20 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
 
 MAILBOXES = (
     "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
-    "ugf", "ssqe", "rstd", "fpart", "outf",
+    "ugf", "ssqe", "rstd", "fpart", "outf", "af", "cf",
 )  # fmt: skip
-BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+BUFFERS = (
+    "res1",
+    "xbuf",
+    "xq",
+    "xqs",
+    "hs",
+    "inter",
+    "inters",
+    "apart",
+    "apart_ml",
+    "corebuf",
+)
 
 
 def scratch_bytes(layout: dict) -> int:
@@ -260,11 +287,16 @@ def build_layer(key: LayerBuild):
     class YLds:
         y: fx.Array[fx.Int32, E.y_lds_words(local, sp), 16]
 
+    @fx.struct
+    class SwaLds:
+        swa: fx.Array[fx.Int32, SWA.swa_lds_words() if key.swa_attn else 1, 16]
+
     @fx.union
     class StageLds:
         o: OLds
         xq: XqLds
         y: YLds
+        swa: SwaLds
 
     @fx.struct
     class Smem:
@@ -281,8 +313,10 @@ def build_layer(key: LayerBuild):
 
     keyed = key_tuple(key, SOURCES)
     fault_site = key.fault_site or None
-    name = f"ergo_mono_layer_tp{tp}_s{s}" + (
-        "" if key.upto == "all" else f"_{key.upto}"
+    name = (
+        f"ergo_mono_layer_tp{tp}_s{s}"
+        + ("_swa" if key.swa_attn else "")
+        + ("" if key.upto == "all" else f"_{key.upto}")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -329,6 +363,14 @@ def build_layer(key: LayerBuild):
         front: Int32,
         rope: Int32,
         kv: Int32,
+        q_in: Int64,
+        k_in: Int64,
+        v_in: Int64,
+        k_cache_in: Int64,
+        v_cache_in: Int64,
+        qo_indptr: Int64,
+        kv_indptr: Int64,
+        kv_indices: Int64,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -375,6 +417,8 @@ def build_layer(key: LayerBuild):
                 "xl": st_lds.o.peek().xl.ptr,
                 "xq_lds": st_lds.xq.peek().xq.ptr,
                 "y_lds": st_lds.y.peek().y.ptr,
+                "swa_lds": st_lds.swa.peek().swa.ptr,
+                "swa_attn": key.swa_attn,
                 "ssq_lds": lds.ssq.ptr,
                 "rstd_lds": lds.rstd.ptr,
                 "stats": lds.stats.ptr,
@@ -423,6 +467,14 @@ def build_layer(key: LayerBuild):
                     "slot_mapping": slot_mapping,
                     "v_cache": v_cache,
                     "kv": kv,
+                    "q_in": q_in,
+                    "k_in": k_in,
+                    "v_in": v_in,
+                    "k_cache_in": k_cache_in,
+                    "v_cache_in": v_cache_in,
+                    "qo_indptr": qo_indptr,
+                    "kv_indptr": kv_indptr,
+                    "kv_indices": kv_indices,
                 },
             }
             for region in MAILBOXES:
@@ -432,6 +484,9 @@ def build_layer(key: LayerBuild):
             if const_expr(key.timeline):
                 c["tl"] = timeline_row(scratch, scr["tl"][0], bid)
             stamp(c, 0)
+            if const_expr(key.swa_attn):
+                SWA.run_swa_attn(c)
+                c["args"]["core"] = c["corebuf"]
             is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
             is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
             # ---- wo and its all-reduce push (the router's and the shared
@@ -555,6 +610,14 @@ def build_layer(key: LayerBuild):
         front: Int32,
         rope: Int32,
         kv: Int32,
+        q_in: Int64,
+        k_in: Int64,
+        v_in: Int64,
+        k_cache_in: Int64,
+        v_cache_in: Int64,
+        qo_indptr: Int64,
+        kv_indptr: Int64,
+        kv_indices: Int64,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -601,6 +664,14 @@ def build_layer(key: LayerBuild):
             front,
             rope,
             kv,
+            q_in,
+            k_in,
+            v_in,
+            k_cache_in,
+            v_cache_in,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     _BUILT[key] = launch
@@ -631,6 +702,22 @@ def run_layer(
         vals.update(dict.fromkeys(("w_qkv", "q_norm_w", "k_norm_w", "cos_sin"), 0))
     if not kv:
         vals.update(dict.fromkeys(("k_cache", "v_cache", "slot_mapping"), 0))
+    if not key.swa_attn:
+        vals.update(
+            dict.fromkeys(
+                (
+                    "q_in",
+                    "k_in",
+                    "v_in",
+                    "k_cache_in",
+                    "v_cache_in",
+                    "qo_indptr",
+                    "kv_indptr",
+                    "kv_indices",
+                ),
+                0,
+            )
+        )
     missing = set(ABI) - set(vals)
     L.need(not missing, f"missing launch arguments {sorted(missing)}")
     # A plain JitFunction invocation retraces before looking up the binary

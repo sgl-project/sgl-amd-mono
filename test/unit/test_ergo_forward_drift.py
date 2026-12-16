@@ -17,7 +17,7 @@ PINNED = {
     ("ErgoBlock", "forward"): "4af18ffef52d0242",
     ("ErgoAttention", "forward"): "138e5b285b491c87",
     ("ErgoAttention", "core"): "988f998de394e441",
-    ("ErgoMoEFeedForward", "forward"): "524b7417c5540ee5",
+    ("ErgoMoEFeedForward", "forward"): "fbf0be9732f55856",
     ("ErgoMoEFeedForward", "_shared_expert"): "3597611a66fe9c9e",
     ("ErgoMoEFeedForward", "_routed_experts"): "4667fbcb44f0c65f",
 }

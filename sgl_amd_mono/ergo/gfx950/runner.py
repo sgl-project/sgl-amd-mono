@@ -4,6 +4,9 @@
 # vllm/models/ergo/amd/mono/runtime.py
 """Build the persistent layer launches and bind SGLang's live Ergo tensors."""
 
+import logging
+import os
+
 import torch
 import torch.distributed as dist
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -15,6 +18,9 @@ from sgl_amd_mono.common.precompile import compile_only
 
 from . import layer as K
 from . import layout as L
+
+logger = logging.getLogger(__name__)
+_USE_SWA_ENV = os.environ.get("SGLANG_AMD_MONO_ERGO_SWA", "1") != "0"
 
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel",),
@@ -110,6 +116,8 @@ class ErgoRunner:
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
         fault = guard.fault_injection(self.rank) or (0, 0)
         self.keys = {}
+        self.keys_swa = {}
+        self._logged_swa = False
         self.scratch = {}
         self.outputs = {}
         for s in ctx.widths:
@@ -120,7 +128,16 @@ class ErgoRunner:
                 fault_site=fault[0],
                 fault_after=fault[1],
             )
+            key_swa = K.LayerBuild(
+                tokens=s,
+                tp=tp,
+                eps=m.norm.eps,
+                fault_site=fault[0],
+                fault_after=fault[1],
+                swa_attn=True,
+            )
             self.keys[s] = key
+            self.keys_swa[s] = key_swa
             self.scratch[s] = torch.zeros(
                 K.scratch_bytes(K.scratch_layout(s, tp)),
                 dtype=torch.uint8,
@@ -128,6 +145,7 @@ class ErgoRunner:
             )
             self.outputs[s] = [self._buffers(s, device) for _ in range(2)]
             compile_only(K.build_layer(key))
+            compile_only(K.build_layer(key_swa))
         self.weights = {}
         self.rope = {}
         table = next(
@@ -185,15 +203,69 @@ class ErgoRunner:
                 )
             else:
                 a = layer.attention
+                use_swa = False
+                swa_args = {}
+                if (
+                    _USE_SWA_ENV
+                    and qkv is not None
+                    and kv == 1
+                    and forward_batch.forward_mode.is_target_verify()
+                    and a.attn.sliding_window_size == K.SWA.WINDOW
+                    and not getattr(a.attn, "window_anchor_at_start", False)
+                    and hasattr(backend, "_window_rail")
+                    and getattr(backend, "forward_metadata", None) is not None
+                ):
+                    w_indptr, w_indices, _ = backend._window_rail(a.attn)
+                    qo_indptr = backend.forward_metadata.qo_indptr
+                    kc_cur = backend.kv_layers.read(a.attn.layer_id).key()
+                    vc_cur = backend.kv_layers.read(a.attn.layer_id).value()
+                    if (
+                        w_indptr is not None
+                        and w_indices is not None
+                        and qo_indptr is not None
+                        and w_indptr.dtype == torch.int32
+                        and w_indices.dtype == torch.int64
+                        and qo_indptr.dtype == torch.int64
+                        and kc_cur.dtype == torch.bfloat16
+                        and vc_cur.dtype == torch.bfloat16
+                        and kc_cur.is_contiguous()
+                        and vc_cur.is_contiguous()
+                        and qkv[0].is_contiguous()
+                        and qkv[1].is_contiguous()
+                        and qkv[2].is_contiguous()
+                    ):
+                        use_swa = True
+                        if not self._logged_swa and self.rank == 0:
+                            self._logged_swa = True
+                            logger.info(
+                                "ErgoRunner: fused SWA-512 attention active (s=%d, layer=%d)",
+                                s,
+                                i,
+                            )
+                        swa_args = dict(
+                            q_in=qkv[0],
+                            k_in=qkv[1],
+                            v_in=qkv[2],
+                            k_cache_in=kc_cur,
+                            v_cache_in=vc_cur,
+                            qo_indptr=qo_indptr,
+                            kv_indptr=w_indptr,
+                            kv_indices=w_indices,
+                        )
                 core = (
-                    a.core(hidden, positions, forward_batch)
-                    if qkv is None
-                    else a.attn(*qkv, forward_batch, save_kv_cache=not kv)
+                    qkv[0]
+                    if use_swa
+                    else (
+                        a.core(hidden, positions, forward_batch)
+                        if qkv is None
+                        else a.attn(*qkv, forward_batch, save_kv_cache=not kv)
+                    )
                 )
                 buf = self.outputs[s][i % 2]
                 args = dict(
                     self.weights[i],
                     **buf,
+                    **swa_args,
                     positions=positions,
                     core=core,
                     residual=residual,
@@ -216,7 +288,7 @@ class ErgoRunner:
                             kv = 1 if kc.dtype == torch.bfloat16 else 2
                             args.update(k_cache=kc, v_cache=vc, slot_mapping=loc)
                 K.run_layer(
-                    self.keys[s],
+                    self.keys_swa[s] if use_swa else self.keys[s],
                     args,
                     scratch=self.scratch[s],
                     peers=self.peer.addresses,
