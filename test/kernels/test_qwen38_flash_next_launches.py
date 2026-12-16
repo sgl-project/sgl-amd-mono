@@ -48,13 +48,18 @@ DEV = "cuda"
 RING = 8  # index-key ring slots a request: two groups, as SGLang's QSA pool keeps them
 KINDS = ["qsa" if i % 4 == 3 else "gdn" for i in range(12)]
 EOS, VOCAB = 248044, 248320
-L, MAX_R = 4, 8  # verify rows a request (3 draft steps + 1), requests
+MAX_R = 8  # requests
+# verify rows a request: NEXTN 3 steps / 4 draft tokens and 1 step / 2 draft tokens
+TOKENS = (4, 2)
+L_MAX = max(TOKENS)
 REQUESTS = (1, 8)  # 7 + 1 pad builds the launches of 8
 # request r's context: every context % 4, past one 8192-block index segment, and a
 # step crossing the first segment boundary
 CONTEXTS = (60, 1203, 9000, 70001, 32766, 2048, 140003, 60)
 # request r's KV slots start at BASES[r]
-BASES = [64 + sum((c + L + 127) // 64 * 64 for c in CONTEXTS[:r]) for r in range(MAX_R)]
+BASES = [
+    64 + sum((c + L_MAX + 127) // 64 * 64 for c in CONTEXTS[:r]) for r in range(MAX_R)
+]
 
 
 def gen(seed: int) -> torch.Generator:
@@ -185,17 +190,17 @@ class Pools:
     slots BASES[r] + position; the verify scratch rows (request r owns row r) and the
     deduplicated intermediate conv window SGLang allocates on ROCm."""
 
-    def __init__(self, kinds, seed: int = 0):
+    def __init__(self, kinds, L: int, seed: int = 0):
         g = gen(seed)
         R = MAX_R
         self.reqs = [2 * r + 3 for r in range(R)]
         n_req, n_slot, n_scr = max(self.reqs) + 2, 5 * R + 2, R + 1
-        off = BASES[-1] + (CONTEXTS[-1] + L + 127) // 64 * 64
-        stride = (max(CONTEXTS) + L + 64 + 255) // 256 * 256
+        off = BASES[-1] + (CONTEXTS[-1] + L_MAX + 127) // 64 * 64
+        stride = (max(CONTEXTS) + L_MAX + 64 + 255) // 256 * 256
         self.req_to_token = torch.zeros(n_req, stride, dtype=torch.int32, device=DEV)
         self.req_index_to_mamba_index_mapping = torch.zeros(n_req, dtype=torch.int32, device=DEV)  # fmt: skip
         for r, c in enumerate(CONTEXTS):
-            self.req_to_token[self.reqs[r], : c + L] = BASES[r] + torch.arange(c + L, device=DEV)  # fmt: skip
+            self.req_to_token[self.reqs[r], : c + L_MAX] = BASES[r] + torch.arange(c + L_MAX, device=DEV)  # fmt: skip
             self.req_index_to_mamba_index_mapping[self.reqs[r]] = 5 * R - 2 * r
 
         def rnd(*shape, scale=1.0):
@@ -288,7 +293,7 @@ class Pools:
         return out
 
 
-def step_batch(R: int, rows: int = L, seed: int = 1, pads: int = 0) -> SimpleNamespace:
+def step_batch(R: int, rows: int, seed: int = 1, pads: int = 0) -> SimpleNamespace:
     """SGLang's forward batch fields of a step of the first R requests, ``rows`` rows
     each at their next positions, and ``pads`` pad requests as SGLang pads a graph's
     batch (request slot 0, KV slot 0, position 0, a sequence of 1)."""
@@ -300,7 +305,9 @@ def step_batch(R: int, rows: int = L, seed: int = 1, pads: int = 0) -> SimpleNam
     reqs = [2 * r + 3 for r in range(R)] + [0] * pads
     pos = torch.tensor(pos + pad, device=DEV)
     # the MRoPE positions [3, S]: a view of SGLang's [3, max tokens] graph buffer
-    mrope = torch.zeros(3, MAX_R * L, dtype=torch.int64, device=DEV)[:, : pos.numel()]
+    mrope = torch.zeros(3, MAX_R * L_MAX, dtype=torch.int64, device=DEV)[
+        :, : pos.numel()
+    ]
     return SimpleNamespace(
         batch_size=R + pads,
         input_ids=ids,
@@ -318,9 +325,11 @@ def _router(small: dict, p: str = "") -> torch.Tensor:
     return torch.cat(gate).float()
 
 
-@pytest.fixture(scope="module")
-def target():
+@pytest.fixture(scope="module", params=TOKENS, ids=lambda L: f"L={L}")
+def target(request):
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import VerifyRunner
+
+    L = request.param
 
     g, layers, small = gen(0), {}, {}
     for i, kind in enumerate(KINDS):
@@ -338,18 +347,20 @@ def target():
                           embed_w=embedding(), cos_sin=cos_sin, ntok=L, max_reqs=MAX_R,
                           eos_token_id=EOS, device=DEV)  # fmt: skip
     runner.set_deadline(30.0)
-    t = SimpleNamespace(ngram=ngram, runner=runner, pools=Pools(KINDS))
+    t = SimpleNamespace(L=L, ngram=ngram, runner=runner, pools=Pools(KINDS, L))
     t.pools.install()
-    steps = [step_batch(R) for R in REQUESTS]
+    steps = [step_batch(R, L) for R in REQUESTS]
     precompile(k for b in steps for k in runner.prepare_step(b, b.mrope_positions)[1])
     t.snap = t.pools.snapshot()
     t.blocks = {i: (_router(small[i]), layers[i]["moe"]) for i in layers}
     return t
 
 
-@pytest.fixture(scope="module")
-def draft():
+@pytest.fixture(scope="module", params=TOKENS, ids=lambda L: f"L={L}")
+def draft(request):
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
+
+    L = request.param
 
     g = gen(1)
     lw = {f"layers.0.{k}": v for k, v in _small("qsa", False, g).items()}
@@ -358,10 +369,10 @@ def draft():
     runner = DraftRunner(views=views, embed_w=embedding(), cos_sin=cos_sin, layer_id=0,
                          ntok_extend=L, max_reqs=MAX_R, eos_token_id=EOS, device=DEV)  # fmt: skip
     runner.set_deadline(30.0)
-    d = SimpleNamespace(runner=runner, pools=Pools(["qsa"]))
+    d = SimpleNamespace(L=L, runner=runner, pools=Pools(["qsa"], L))
     d.pools.install()
     steps = [step_batch(R, rows) for R in REQUESTS for rows in (L, 1)]
-    hs = torch.zeros(MAX_R * L, HC_DIM, dtype=torch.bfloat16, device=DEV)
+    hs = torch.zeros(MAX_R * L_MAX, HC_DIM, dtype=torch.bfloat16, device=DEV)
     precompile(runner.prepare_step(b, hs[: b.input_ids.numel()])[1] for b in steps)
     d.snap = d.pools.snapshot()
     d.blocks = [(_router(lw, "layers.0."), views["layer"]["moe"])]
@@ -471,7 +482,7 @@ def _run_step(m, b, run, check, pads: int = 0) -> None:
 def _check_prelude(t, b) -> None:
     """The n-gram embedding and context as ``Qwen4ExpNGramEmbedding`` computes them,
     bitwise."""
-    R, S = b.batch_size, b.batch_size * L
+    R, S = b.batch_size, b.input_ids.numel()
     pools, ngram = t.pools, t.ngram
     slots = pools.req_index_to_mamba_index_mapping[b.req_pool_indices].long()
     seq = torch.cat([pools.ngram_pool.context[slots], b.input_ids.view(R, -1)], 1)
@@ -533,7 +544,7 @@ def _check_moe(runner, key, tag: int, blocks: list) -> None:
     "requests,pads", [(1, 0), (8, 0), (7, 1)], ids=["R=1", "R=8", "R=7+1 pad"]
 )
 def test_verify_step(target, requests, pads):
-    b = step_batch(requests, seed=requests, pads=pads)
+    b = step_batch(requests, target.L, seed=requests, pads=pads)
     plans = target.runner.plans
 
     def check(key, tag):
@@ -546,9 +557,10 @@ def test_verify_step(target, requests, pads):
     _run_step(target, b, run, check, pads)
 
 
-@pytest.mark.parametrize("rows", [L, 1], ids=["extend", "decode"])
+@pytest.mark.parametrize("extend", [True, False], ids=["extend", "decode"])
 @pytest.mark.parametrize("requests", REQUESTS, ids=["R=1", "R=8"])
-def test_draft_step(draft, requests, rows):
+def test_draft_step(draft, requests, extend):
+    rows = draft.L if extend else 1
     b = step_batch(requests, rows, seed=10 + requests)
     hs = torch.randn(requests * rows, HC_DIM, generator=gen(11), device=DEV).bfloat16()
 

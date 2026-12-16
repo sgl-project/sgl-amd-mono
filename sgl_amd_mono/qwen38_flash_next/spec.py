@@ -3,7 +3,7 @@
 forward (RFC #43949).
 
 SGLang's runtime switches the model's forward at attach: a routed NEXTN verify
-step (1 to 8 requests x 4 tokens, one draft chain) runs ``_Built.forward`` here,
+step (1 to 8 requests x 4 or 2 tokens, one draft chain) runs ``_Built.forward`` here,
 which takes and returns what ``Qwen4ExpForConditionalGeneration.forward`` does.
 The whole model runs in 13 launches (``gfx950/runner.py``): layer 0 behind the
 prelude (the token embedding and the PLE n-gram history), layers 1-3 behind layer
@@ -67,10 +67,30 @@ from sgl_amd_mono.qwen38_flash_next import (
 logger = logging.getLogger(__name__)
 
 MAX_R = 8  # requests a launch takes at most (``gfx950/config.MAX_R``)
-TOKENS = 4  # rows a request: NEXTN's 3 draft steps + 1
+# the verify rows a request the launches serve: NEXTN's 3 steps and 4 draft tokens,
+# or 1 step and 2 (the kernels take R requests x L rows); the served count is the
+# server's --speculative-num-draft-tokens
+TOKEN_CHOICES = (2, 4)
 TP = 1
-# the verify widths: whole requests of 4 rows, up to 8 (32 rows)
-WIDTHS = tuple(range(TOKENS, MAX_R * TOKENS + 1, TOKENS))
+
+
+def tokens() -> int:
+    """The verify rows a request of this server: its speculative draft tokens."""
+    from sglang.srt.runtime_context import get_spec
+
+    n = int(get_spec().speculative_num_draft_tokens)
+    if n not in TOKEN_CHOICES:
+        raise ValueError(
+            f"Qwen3.8-Flash-Next monokernel: {n} draft tokens a request, the "
+            f"launches serve {TOKEN_CHOICES}"
+        )
+    return n
+
+
+# the verify widths: whole requests of 4 rows up to 8 requests, and of 2 rows up to
+# 8 requests. At 2 tokens the binding also keys widths 20-32 as 10-16 requests;
+# takes() refuses those, so they run SGLang's forward
+WIDTHS = tuple(sorted({r * t for t in TOKEN_CHOICES for r in range(1, MAX_R + 1)}))
 # the kernel's GDN SSM state dtypes (``gfx950/config.MonoBuild.ssm_bf16``)
 SSM_DTYPES = (torch.float32, torch.bfloat16)
 
@@ -156,6 +176,7 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": (
         "get_parallel",
+        "get_spec",
         "process_model_config",
         '"tp_size"',
         '"pp_size"',
@@ -330,6 +351,16 @@ class _Built:
     def __init__(self, lm, runner):
         self.lm, self.runner = lm, runner
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.L = tokens()
+
+    def takes(self, key) -> bool:
+        """Whether the launches run a step of ``key``: a target verify of the
+        served draft tokens a request, up to ``MAX_R`` requests."""
+        return (
+            key.forward_mode == "target_verify"
+            and key.tokens_per_request == self.L
+            and key.batch_size <= MAX_R
+        )
 
     def forward(
         self,
@@ -344,11 +375,7 @@ class _Built:
     ):
         """``Qwen4ExpForConditionalGeneration.forward`` for a routed verify step."""
         lm, key = self.lm, plan.key
-        if (
-            key.forward_mode != "target_verify"
-            or key.tokens_per_request != TOKENS
-            or key.batch_size > MAX_R
-        ):
+        if not self.takes(key):
             # an eager step the launches do not take: SGLang's forward
             return type(lm).forward(
                 lm, input_ids, positions, forward_batch, get_embedding, pp_proxy_tensors
@@ -402,7 +429,7 @@ def _build(model, hf_config, ctx) -> _Built:
         embed_w=m.embed_tokens.weight,
         # SGLang's bf16 cast of its RoPE table, kept while the table is
         cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
-        ntok=TOKENS,
+        ntok=tokens(),
         max_reqs=MAX_R,
         eos_token_id=int(t.eos_token_id),
         device=m.embed_tokens.weight.device,
@@ -421,7 +448,7 @@ def _build(model, hf_config, ctx) -> _Built:
         "Qwen3.8-Flash-Next monokernel: %d launches a verify step; each batch size "
         "of %s compiles at its first forward (minutes on a cold FlyDSL cache)",
         len(runner.plans),
-        sorted(w // TOKENS for w in ctx.widths),
+        sorted(w // tokens() for w in ctx.widths),
     )
     return built
 
@@ -441,11 +468,12 @@ SPEC = MonoSpec(
         attention_backends=frozenset({"triton", "aiter"}),
         server_args={
             # NEXTN (SGLang resolves it to EAGLE): verify steps of one draft chain
-            # of 3 steps, 4 rows a request
+            # of 3 steps, 4 rows a request, or 1 step, 2 rows a request (SGLang
+            # sets the draft tokens to steps + 1 at topk 1)
             "speculative_algorithm": frozenset({"EAGLE"}),
             "speculative_eagle_topk": frozenset({1}),
-            "speculative_num_steps": frozenset({3}),
-            "speculative_num_draft_tokens": frozenset({4}),
+            "speculative_num_steps": frozenset({1, 3}),
+            "speculative_num_draft_tokens": frozenset({2, 4}),
             # the launches read the committed GDN state and write every draft
             # token's state to the verify scratch; ReplaySSM keeps neither
             "enable_linear_replayssm": frozenset({False}),
