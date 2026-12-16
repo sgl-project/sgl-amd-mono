@@ -50,11 +50,15 @@ class Window128:
         _, fns = hip.load(
             index,
             Path(__file__).with_name("sliding128.hip"),
-            ("muse_window128",),
+            ("muse_window128", "muse_window256"),
             flags=("-ffp-contract=off",),
         )
+        self.kernels = {
+            128: fns["muse_window128"],
+            256: fns["muse_window256"],
+        }
         self.kernel = fns["muse_window128"]
-        self.output = torch.empty((128, 1024), device=device, dtype=torch.bfloat16)
+        self.output = torch.empty((512, 1024), device=device, dtype=torch.bfloat16)
 
     def run(
         self,
@@ -72,7 +76,10 @@ class Window128:
         eps,
         qscale,
     ):
-        assert partials.shape == (8, 128, 2304) and partials.is_contiguous()
+        rows = int(partials.shape[1])
+        reqs = rows // 8
+        assert rows in self.kernels
+        assert partials.shape == (8, rows, 2304) and partials.is_contiguous()
         assert partials.dtype == ks.dtype == vs.dtype == torch.float32
         assert positions.dtype == torch.int64 and positions.is_contiguous()
         assert slots.dtype in (torch.int32, torch.int64) and slots.is_contiguous()
@@ -90,7 +97,10 @@ class Window128:
             and v.is_contiguous()
         )
         assert table.dtype == lengths.dtype == torch.int32 and lengths.is_contiguous()
-        assert lengths.numel() >= 16 and table.shape[0] >= 16 and table.stride(1) == 1
+        assert (
+            lengths.numel() >= reqs and table.shape[0] >= reqs and table.stride(1) == 1
+        )
+        out = self.output[:rows]
         args = _WindowArgs(
             *(
                 x.data_ptr() if x is not None else 0
@@ -106,7 +116,7 @@ class Window128:
                     table,
                     ks,
                     vs,
-                    self.output,
+                    out,
                 )
             ),
             table.stride(0),
@@ -115,13 +125,13 @@ class Window128:
             qscale,
         )
         hip.launch_struct(
-            self.kernel,
-            (128, 1, 1),
+            self.kernels[rows],
+            (rows, 1, 1),
             (1024, 1, 1),
             args,
             torch.cuda.current_stream(k.device).cuda_stream,
         )
-        return self.output
+        return out
 
 
 @triton.jit

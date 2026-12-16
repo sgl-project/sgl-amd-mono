@@ -134,21 +134,43 @@ class Front:
         self.scales = torch.empty(64, dtype=torch.float32, device=device)
         self.parts = torch.empty(4 * 64 * 4608, dtype=torch.float32, device=device)
         self.residual = torch.empty((2, 64, 8192), dtype=torch.float32, device=device)
-        if not self.epochs:
-            return
         self.next_epochs = {
             m: torch.zeros(256 + 32 * 64, dtype=torch.int32, device=device)
             for m in self.epochs
         }
         self.next_fns = {m: ops.fns[f"muse_wide_post{m}"] for m in self.epochs}
-        if 64 in self.epochs:
-            # Eight owned producers and 64 local producers have distinct
-            # reader indices, even though the output projection has 64 rows.
-            self.next_epochs[8] = torch.zeros_like(self.next_epochs[64])
-            self.next_fns[8] = ops.fns["muse_wide_post_shard64"]
-        self.next_partial = torch.empty(
-            8 * max(self.epochs) * 2304, dtype=torch.float32, device=device
+        self.next_fns_bf16 = {
+            m: ops.fns[f"muse_wide_post{m}_bf16"] for m in self.epochs
+        }
+        self.next_fns_bf16in = {
+            m: ops.fns[f"muse_wide_post{m}_bf16in"] for m in self.epochs if m == 32
+        }
+        self.shard_post_epochs = {}
+        self.shard_post_fns = {}
+        self.shard_post_fns_bf16 = {}
+        self.shard_post_fns_bf16in = {}
+        for m in (64,):
+            if m in widths:
+                h = m // 8
+                self.shard_post_epochs[h] = torch.zeros(
+                    256 + 32 * 64, dtype=torch.int32, device=device
+                )
+                if m == 64:
+                    self.shard_post_fns[h] = ops.fns["muse_wide_post_shard64"]
+                    self.shard_post_fns_bf16in[h] = ops.fns[
+                        "muse_wide_post_shard64_bf16in"
+                    ]
+                self.shard_post_fns_bf16[h] = ops.fns[f"muse_wide_post_shard{m}_bf16"]
+        max_next = max(
+            (*self.epochs, *(h * 8 for h in self.shard_post_epochs)), default=0
         )
+        self.next_partial = (
+            torch.empty(8 * max_next * 2304, dtype=torch.float32, device=device)
+            if max_next
+            else None
+        )
+        if not self.epochs:
+            return
         self.peer = PeerBuffer(6 * 8 * 64 * 2048 + 128, group, rank, 8, device)
         self.peer.bytes.fill_(255)
         self.peers = _Peers8()
@@ -161,27 +183,46 @@ class Front:
     def prepare(self, m, weight):
         return self, weight, self.next_partial[: 8 * m * 2304].view(8, m, 2304)
 
-    def project(self, boundary, weight, partial, group=None):
+    def project(
+        self, boundary, weight, partial, group=None, *, scaled=True, bf16_in=False
+    ):
         m = boundary.M
         assert (
             weight.shape == (2304, 8192)
             and weight.dtype == torch.bfloat16
             and weight.is_contiguous()
         )
-        inputs = (
-            boundary,
-            weight.data_ptr(),
-            partial.data_ptr(),
-            self.next_epochs[m].data_ptr(),
-        )
         if group is not None:
-            assert m == 8 and partial.shape[1] == 64
-            args = _ShardNext(*inputs, group)
+            assert m in self.shard_post_epochs and partial.shape[1] == m * 8
+            epoch = self.shard_post_epochs[m]
+            fn = (
+                self.shard_post_fns_bf16in[m]
+                if bf16_in
+                else (self.shard_post_fns[m] if scaled else self.shard_post_fns_bf16[m])
+            )
+            args = _ShardNext(
+                boundary, weight.data_ptr(), partial.data_ptr(), epoch.data_ptr(), group
+            )
         else:
             assert m == partial.shape[1]
-            args = _Next(*inputs, self.peers, self.rank, 0, self.limit)
+            epoch = self.next_epochs[m]
+            fn = (
+                self.next_fns_bf16in[m]
+                if bf16_in
+                else (self.next_fns[m] if scaled else self.next_fns_bf16[m])
+            )
+            args = _Next(
+                boundary,
+                weight.data_ptr(),
+                partial.data_ptr(),
+                epoch.data_ptr(),
+                self.peers,
+                self.rank,
+                0,
+                self.limit,
+            )
         launch_struct(
-            self.next_fns[m],
+            fn,
             (m + 192, 1, 1),
             (512, 1, 1),
             args,

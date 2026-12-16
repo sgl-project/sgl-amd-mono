@@ -28,11 +28,12 @@ struct Sliding {
 };
 static_assert(sizeof(Sliding)==112);
 
+template<int REQS>
 __device__ __forceinline__ float partial(const Sliding& a,int row,int head,int d) {
     const float *p=a.planes+row*2304+head*64+d;
     float x=p[0];
 #pragma unroll
-    for(int i=1;i<8;i++)x+=p[i*128*2304];
+    for(int i=1;i<8;i++)x+=p[i*(8*REQS)*2304];
     return float(__bf16(x));
 }
 template<bool Q>
@@ -62,15 +63,16 @@ __device__ __forceinline__ float norm(const Sliding& a,float v,int row,int d,flo
 // Each CTA consumes its own copy of this step's eight KV pairs. Only
 // the last query pair writes the cache. No other CTA may fetch a new
 // slot from global memory while that write is in flight.
+template<int REQS>
 __device__ __forceinline__ void fetch(const Sliding& a,int seq,int kv,int qt,float eps,
                                      float ks,float vs,__bf16 *qs,uint8_t* step,float &ga){
     const int w=threadIdx.x/64,l=threadIdx.x%64;
     int row=seq*8+2*qt+(w>>3);
     int head=kv*8+(w&7);
     int kvrow=seq*8+(w&7);
-    float x=partial(a,row,head,l);
-    ga=partial(a,row,20+head,l);
-    float z=partial(a,kvrow,16+kv+2*(w>>3),l);
+    float x=partial<REQS>(a,row,head,l);
+    ga=partial<REQS>(a,row,20+head,l);
+    float z=partial<REQS>(a,kvrow,16+kv+2*(w>>3),l);
     float q=norm<true>(a,x,row,l,eps);
     if(w<8)z=norm<false>(a,z,kvrow,l,eps);
     qs[w*64+l]=__bf16(q);
@@ -209,13 +211,13 @@ __device__ __forceinline__ void compute64(const CacheLine& cl,Frag& mem,int base
         }
     }
 }
-extern "C" __global__ __launch_bounds__(1024, 1)
-void muse_window128(Sliding a) {
+template<int REQS>
+__device__ __forceinline__ void muse_window_impl(Sliding a) {
     // Match the reference cache conversion for finite values outside
     // E4M3 range. FP16_OVFL is per wave and is also used by FP8 casts.
     asm volatile("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 23, 1), 1" ::: "memory");
     const int t=threadIdx.x,l=t%64,w=t/64,g=l/16,r=l%16;
-    const int seq=blockIdx.x%16, kv=blockIdx.x/64, qt=(blockIdx.x/16)%4;
+    const int seq=blockIdx.x%REQS, kv=blockIdx.x/(4*REQS), qt=(blockIdx.x/REQS)%4;
     const int context=a.lens[seq]-8;
     const int qpos=context+2*qt+(r>>3);
     const int lo=max(0,context-2046), hi=max(0,context+8);
@@ -226,7 +228,7 @@ void muse_window128(Sliding a) {
     __shared__ __align__(16) uint8_t fresh[1024];
     __shared__ __align__(16) __bf16 queries[16*64];
     float saved;
-    fetch(a,seq,kv,qt,a.eps,*a.ks,*a.vs,queries,fresh,saved);
+    fetch<REQS>(a,seq,kv,qt,a.eps,*a.ks,*a.vs,queries,fresh,saved);
     __syncthreads();
     const auto *qline=(bf8*)queries+r*8;
     bf8 q[2]={qline[g],qline[g+4]};
@@ -289,3 +291,8 @@ void muse_window128(Sliding a) {
 
     }
 }
+
+extern "C" __global__ __launch_bounds__(1024, 1)
+void muse_window128(Sliding a) { muse_window_impl<16>(a); }
+extern "C" __global__ __launch_bounds__(1024, 1)
+void muse_window256(Sliding a) { muse_window_impl<32>(a); }

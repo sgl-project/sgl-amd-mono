@@ -75,7 +75,8 @@ def _k(name: str):
 # rank owns complete eight-token blocks between the TP projections.
 SHARDED_WIDTHS = tuple(w for w in WIDTHS if w in range(192, 513, 64))
 TILED_WIDTHS = tuple(w for w in WIDTHS if not GFX1250 and w in (32, 64))
-WIDE_WIDTHS = TILED_WIDTHS + SHARDED_WIDTHS
+FUSED_AR_WIDTHS = tuple(w for w in WIDTHS if not GFX1250 and w in (32, 64))
+WIDE_WIDTHS = tuple(sorted(set(TILED_WIDTHS + FUSED_AR_WIDTHS + SHARDED_WIDTHS)))
 DRAFT_WIDTHS = tuple(w for w in WIDTHS if w <= 16 or w in WIDE_WIDTHS)
 
 logger = logging.getLogger(__name__)
@@ -296,6 +297,11 @@ class DraftRunner:
         else:
             self.fc_scratch = None
             self.fc_peers = None
+        self.wide_trans = None
+        if not GFX1250 and FUSED_AR_WIDTHS and npes == TP:
+            from sgl_amd_mono.muse_spark.gfx950.wide_draft import DraftTransition
+
+            self.wide_trans = DraftTransition(rank, cpu_group, dev, FUSED_AR_WIDTHS)
         self.layers = list(layers)
         if STAGE >= 2:
             DA = _k("draft_attn")
@@ -353,6 +359,8 @@ class DraftRunner:
         self.epoch[guard.GUARD_DEADLINE + 1] = hi_i32
         self.fc_epoch[guard.GUARD_DEADLINE] = lo_i32
         self.fc_epoch[guard.GUARD_DEADLINE + 1] = hi_i32
+        if self.wide_trans is not None:
+            self.wide_trans.deadline_ticks = ticks
 
     def kernel(self, rows: int):
         if rows not in self._launch:
@@ -748,7 +756,9 @@ class _Draft:
         rows = int(plan.key.rows)
         hidden, residual = input_embeds, None
         if rows in WIDE_WIDTHS:
-            out = _k("wide_draft").forward(m, hidden, positions, forward_batch)
+            out = _k("wide_draft").forward(
+                m, hidden, positions, forward_batch, trans=self.runner.wide_trans
+            )
             return LogitsProcessorOutput(next_token_logits=None, hidden_states=out)
         if SKIP_LAYERS:
             return LogitsProcessorOutput(

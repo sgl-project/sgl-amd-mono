@@ -207,7 +207,7 @@ __device__ __forceinline__ void sync_hidden(const ShardPeers& g) {
     }
 }
 
-template<bool PRE_NORM_BF16, bool BF16_IN, int MODE = 0>
+template<bool PRE_NORM_BF16, bool BF16_IN, int MODE = 0, bool SCALED = true>
 __device__ __forceinline__ void boundary(const BoundaryArgs& a, const ShardPeers* peers = nullptr) {
     const int row = blockIdx.x;
     if (row >= a.M) return;
@@ -222,18 +222,27 @@ __device__ __forceinline__ void boundary(const BoundaryArgs& a, const ShardPeers
     const size_t r_f4 = (size_t)row * 2048 + tid * 2;
     float u[8];
     if constexpr (BF16_IN) {
-        unpack_bf16x8(((const uint4*)a.p_unp)[(size_t)row * 1024 + tid], u);
+        u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(
+            make_rsrc(a.p_unp), ((uint32_t)row * 1024u + (uint32_t)tid) * 16u, 0, 16);
+        unpack_bf16x8(make_uint4(v[0], v[1], v[2], v[3]), u);
     } else {
         const size_t sk_f4 = (size_t)a.M * 2048;
         const float4* p0 = (const float4*)a.p_unp + r_f4;
         const float4* p1 = p0 + sk_f4;
-        const float xsc = a.xs[row];
-        float4 w0 = ((const float4*)a.ws)[tid * 2 + 0];
-        float4 w1 = ((const float4*)a.ws)[tid * 2 + 1];
-        u[0] = (p0[0].x + p1[0].x) * xsc * w0.x; u[1] = (p0[0].y + p1[0].y) * xsc * w0.y;
-        u[2] = (p0[0].z + p1[0].z) * xsc * w0.z; u[3] = (p0[0].w + p1[0].w) * xsc * w0.w;
-        u[4] = (p0[1].x + p1[1].x) * xsc * w1.x; u[5] = (p0[1].y + p1[1].y) * xsc * w1.y;
-        u[6] = (p0[1].z + p1[1].z) * xsc * w1.z; u[7] = (p0[1].w + p1[1].w) * xsc * w1.w;
+        if constexpr (SCALED) {
+            const float xsc = a.xs[row];
+            float4 w0 = ((const float4*)a.ws)[tid * 2 + 0];
+            float4 w1 = ((const float4*)a.ws)[tid * 2 + 1];
+            u[0] = (p0[0].x + p1[0].x) * xsc * w0.x; u[1] = (p0[0].y + p1[0].y) * xsc * w0.y;
+            u[2] = (p0[0].z + p1[0].z) * xsc * w0.z; u[3] = (p0[0].w + p1[0].w) * xsc * w0.w;
+            u[4] = (p0[1].x + p1[1].x) * xsc * w1.x; u[5] = (p0[1].y + p1[1].y) * xsc * w1.y;
+            u[6] = (p0[1].z + p1[1].z) * xsc * w1.z; u[7] = (p0[1].w + p1[1].w) * xsc * w1.w;
+        } else {
+            u[0] = p0[0].x + p1[0].x; u[1] = p0[0].y + p1[0].y;
+            u[2] = p0[0].z + p1[0].z; u[3] = p0[0].w + p1[0].w;
+            u[4] = p0[1].x + p1[1].x; u[5] = p0[1].y + p1[1].y;
+            u[6] = p0[1].z + p1[1].z; u[7] = p0[1].w + p1[1].w;
+        }
         round_bf16x8_inplace(u);
     }
 
@@ -305,25 +314,29 @@ __device__ __forceinline__ void boundary(const BoundaryArgs& a, const ShardPeers
 
 // The final norm sees a BF16 residual. Between layers only the output
 // rounds to BF16; the residual stream stays in FP32.
-#define BOUNDARY(NAME, LAST, BF16_IN) \
+#define BOUNDARY(NAME, LAST, BF16_IN, SCALED) \
     extern "C" __global__ __launch_bounds__(1024, 1) void NAME(BoundaryArgs a) { \
-        boundary<LAST, BF16_IN>(a); \
+        boundary<LAST, BF16_IN, 0, SCALED>(a); \
     }
-BOUNDARY(muse_wide_split, false, false)
-BOUNDARY(muse_wide_split_last, true, false)
-BOUNDARY(muse_wide_bf16, false, true)
-BOUNDARY(muse_wide_bf16_last, true, true)
+BOUNDARY(muse_wide_split, false, false, true)
+BOUNDARY(muse_wide_split_last, true, false, true)
+BOUNDARY(muse_wide_split_bf16, false, false, false)
+BOUNDARY(muse_wide_split_bf16_last, true, false, false)
+BOUNDARY(muse_wide_bf16, false, true, true)
+BOUNDARY(muse_wide_bf16_last, true, true, true)
 #undef BOUNDARY
 
 struct SendArgs { BoundaryArgs bnd; ShardPeers group; };
 static_assert(sizeof(SendArgs) == 176, "unexpected FFN exchange layout");
-#define SEND(NAME, BF16_IN, MODE) \
+#define SEND(NAME, BF16_IN, MODE, SCALED) \
   extern "C" __global__ __launch_bounds__(1024,1) void NAME(SendArgs args) { \
-    boundary<false, BF16_IN, MODE>(args.bnd, &args.group); \
+    boundary<false, BF16_IN, MODE, SCALED>(args.bnd, &args.group); \
   }
-SEND(muse_wide_send_split, false, 1)
-SEND(muse_wide_send_bf16, true, 2)
-SEND(muse_wide_send_bf16_512, true, 3)
+SEND(muse_wide_send_split, false, 1, true)
+SEND(muse_wide_send_split_bf16, false, 1, false)
+SEND(muse_wide_send_split_bf16_512, false, 3, false)
+SEND(muse_wide_send_bf16, true, 2, true)
+SEND(muse_wide_send_bf16_512, true, 3, true)
 #undef SEND
 
 // The BF16 output projection and its activation retain the reference
@@ -797,16 +810,17 @@ static_assert(sizeof(OwnedFront) == 200);
 
 template<int H>
 __device__ __forceinline__ void owned_front(const OwnedFront& a) {
-    static_assert(H == 8 || H == 16 || H == 32);
+    static_assert(H == 8 || H == 16 || H == 32 || H == 64);
     // Each pair of waves streams 16 pooler output columns. The first
     // wave keeps K0 packets per lane. The second gives it the remaining
-    // packets via LDS. The larger row tile needs more LDS for activations.
+    // packets via LDS. For H=64, process two 32-row chunks to keep LDS at 128 KiB.
     constexpr int PW = H == 16 ? 7 : 8;
-    constexpr int K0 = H == 32 ? 24 : 16;
+    constexpr int CHUNK = H == 64 ? 16 : H;
+    constexpr int K0 = H == 64 ? 18 : (CHUNK == 32 ? 24 : 16);
     constexpr int K1 = 32 - K0;
     constexpr int POOL = (256 + PW - 1) / PW;
     constexpr int PER_SPLIT = POOL + 16;
-    constexpr int ROW_TILES = (H + 15) / 16;
+    constexpr int ROW_TILES = (CHUNK + 15) / 16;
     static_assert(H + 4 * PER_SPLIT <= 256);
     const int b = blockIdx.x, t = threadIdx.x;
     if (b < H) {
@@ -820,7 +834,7 @@ __device__ __forceinline__ void owned_front(const OwnedFront& a) {
     const int tile = H == 8 ? id % PER_SPLIT : id / 4;
     const int wave = t / 64, lane = t % 64, r = lane % 16, q = lane / 16;
     const int col = (tile * PW + wave % PW) * 16 + r;
-    constexpr int X = H * 128;
+    constexpr int X = CHUNK * 128;
     static_assert(PW * 64 * K1 >= 4096);
     __shared__ __align__(16) u32x4 sm[X + PW * 64 * K1];
     __shared__ uint32_t epoch;
@@ -853,37 +867,40 @@ __device__ __forceinline__ void owned_front(const OwnedFront& a) {
             for (int j = 0; j < K1; ++j)
                 sm[X + ((wave - PW) * K1 + j) * 64 + lane] = weights[j];
         }
-        const auto base = make_rsrc(a.owner.norm.low);
+        const auto base_ptr = make_rsrc(a.owner.norm.low);
+        for (int m0 = 0; m0 < H; m0 += CHUNK) {
+            if (m0) __syncthreads();
 #pragma unroll
-        for (int j = 0; j < H / 8; ++j) {
-            const int row = 8 * j + t / 128, c = t % 128;
-            sm[row * 128 + (c ^ (row & 15))] = __builtin_amdgcn_raw_buffer_load_b128(
-                base, (row * 512 + seg * 128 + c) * 16, 0, 16);
-        }
-        __syncthreads();
-        if (wave >= PW || col >= 4096) return;
-        float_vec4 acc[ROW_TILES] = {};
-#pragma unroll
-        for (int k = 0; k < 16; ++k) {
-            const int index = X + (wave * K1 + 2 * k - K0) * 64 + lane;
-            const auto wt = k < K0 / 2 ? glue(weights[2 * k], weights[2 * k + 1])
-                                       : glue(sm[index], sm[index + 64]);
-#pragma unroll
-            for (int j = 0; j < ROW_TILES; ++j) {
-                // Eight owned rows use only the lower half of the MFMA.
-                const int row = (j * 16 + r) % H, c = k * 8 + q;
-                const auto x = glue(sm[row * 128 + (c ^ (row & 15))],
-                                    sm[row * 128 + ((c + 4) ^ (row & 15))]);
-                acc[j] = __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(
-                    x, wt, acc[j], 0, 0, 0, 127, 0, 127);
+            for (int j = 0; j < CHUNK / 8; ++j) {
+                const int row = 8 * j + t / 128, c = t % 128;
+                sm[row * 128 + (c ^ (row & 15))] = __builtin_amdgcn_raw_buffer_load_b128(
+                    base_ptr, ((m0 + row) * 512 + seg * 128 + c) * 16, 0, 16);
             }
-        }
-        if (q * 4 < H) {
+            __syncthreads();
+            if (wave < PW && col < 4096) {
+                float_vec4 acc[ROW_TILES] = {};
 #pragma unroll
-            for (int j = 0; j < ROW_TILES; ++j) {
+                for (int k = 0; k < 16; ++k) {
+                    const int index = X + (wave * K1 + 2 * k - K0) * 64 + lane;
+                    const auto wt = k < K0 / 2 ? glue(weights[2 * k], weights[2 * k + 1])
+                                               : glue(sm[index], sm[index + 64]);
 #pragma unroll
-                for (int d = 0; d < 4; ++d)
-                    a.partial[(seg * H + j * 16 + q * 4 + d) * 4608 + col] = acc[j][d];
+                    for (int j = 0; j < ROW_TILES; ++j) {
+                        const int row = (j * 16 + r) % CHUNK, c = k * 8 + q;
+                        const auto x = glue(sm[row * 128 + (c ^ (row & 15))],
+                                            sm[row * 128 + ((c + 4) ^ (row & 15))]);
+                        acc[j] = __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(
+                            x, wt, acc[j], 0, 0, 0, 127, 0, 127);
+                    }
+                }
+                if (q * 4 < CHUNK) {
+#pragma unroll
+                    for (int j = 0; j < ROW_TILES; ++j) {
+#pragma unroll
+                        for (int d = 0; d < 4; ++d)
+                            a.partial[(seg * H + m0 + j * 16 + q * 4 + d) * 4608 + col] = acc[j][d];
+                    }
+                }
             }
         }
         return;
@@ -891,41 +908,44 @@ __device__ __forceinline__ void owned_front(const OwnedFront& a) {
 
     // Both BF16 operands use the same 16-row swizzle. Form one
     // 32-column tile per router group, in increasing K order.
-    const auto base = make_rsrc(a.owner.norm.output);
-    float_vec4 acc = {};
+    const auto base_ptr = make_rsrc(a.owner.norm.output);
+    const int n = 4096 + (tile - POOL) * 32 + wave % 2 * 16 + r;
+    for (int m0 = 0; m0 < H; m0 += CHUNK) {
+        if (m0) __syncthreads();
+        float_vec4 acc = {};
 #pragma unroll
-    for (int block = 0; block < 2; ++block) {
-        if (block) __syncthreads();
+        for (int block = 0; block < 2; ++block) {
+            if (block) __syncthreads();
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int row = j * 8 + t / 128, c = t % 128;
-            sm[X + row * 128 + (c ^ (row & 15))] = weights[block * 4 + j];
-        }
+            for (int j = 0; j < 4; ++j) {
+                const int row = j * 8 + t / 128, c = t % 128;
+                sm[X + row * 128 + (c ^ (row & 15))] = weights[block * 4 + j];
+            }
 #pragma unroll
-        for (int j = 0; j < H / 8; ++j) {
-            const int row = j * 8 + t / 128, c = t % 128;
-            const int offset = row * 1024 + seg * 256 + block * 128 + c;
-            sm[row * 128 + (c ^ (row & 15))] =
-                __builtin_amdgcn_raw_buffer_load_b128(base, offset * 16, 0, 16);
-        }
-        __syncthreads();
-        if (wave < ROW_TILES * 2) {
+            for (int j = 0; j < CHUNK / 8; ++j) {
+                const int row = j * 8 + t / 128, c = t % 128;
+                const int offset = (m0 + row) * 1024 + seg * 256 + block * 128 + c;
+                sm[row * 128 + (c ^ (row & 15))] =
+                    __builtin_amdgcn_raw_buffer_load_b128(base_ptr, offset * 16, 0, 16);
+            }
+            __syncthreads();
+            if (wave < ROW_TILES * 2) {
 #pragma unroll
-            for (int k = 0; k < 32; ++k) {
-                const int n = wave % 2 * 16 + r, m = (wave / 2 * 16 + r) % H;
-                const int c = k * 4 + q;
-                const auto x = sm[m * 128 + (c ^ (m & 15))];
-                const auto v = sm[X + n * 128 + (c ^ r)];
-                acc = __builtin_amdgcn_mfma_f32_16x16x32_bf16(
-                    __builtin_bit_cast(b8, x), __builtin_bit_cast(b8, v), acc, 0, 0, 0);
+                for (int k = 0; k < 32; ++k) {
+                    const int nr = wave % 2 * 16 + r, m = (wave / 2 * 16 + r) % CHUNK;
+                    const int c = k * 4 + q;
+                    const auto x = sm[m * 128 + (c ^ (m & 15))];
+                    const auto v = sm[X + nr * 128 + (c ^ r)];
+                    acc = __builtin_amdgcn_mfma_f32_16x16x32_bf16(
+                        __builtin_bit_cast(b8, x), __builtin_bit_cast(b8, v), acc, 0, 0, 0);
+                }
             }
         }
-    }
-    if (wave < ROW_TILES * 2 && q * 4 < H) {
-        const int n = 4096 + (tile - POOL) * 32 + wave % 2 * 16 + r;
+        if (wave < ROW_TILES * 2 && q * 4 < CHUNK) {
 #pragma unroll
-        for (int d = 0; d < 4; ++d)
-            a.partial[(seg * H + wave / 2 * 16 + q * 4 + d) * 4608 + n] = acc[d];
+            for (int d = 0; d < 4; ++d)
+                a.partial[(seg * H + m0 + wave / 2 * 16 + q * 4 + d) * 4608 + n] = acc[d];
+        }
     }
 }
 
@@ -944,7 +964,7 @@ struct LocalGuard {
     uint32_t rank, pad;
     uint64_t deadline_ticks;
 };
-template<class Guard>
+template<class Guard, int H_SEND = 8>
 struct QNext {
     BoundaryArgs bnd;
     const u32x4* w;
@@ -954,18 +974,18 @@ struct QNext {
 
     __device__ float row_scale(int r) const { return bnd.xs[r]; }
     __device__ void await_unpool(int, uint32_t) const {}
-    __device__ void send(int col, uint4 v) const { write_hidden<1>(group, 8, col, v); }
+    __device__ void send(int col, uint4 v) const { write_hidden<H_SEND == 64 ? 3 : 1>(group, H_SEND, col, v); }
     __device__ void sync() const { sync_hidden(group); }
     __device__ void await_input(int r, uint32_t epoch) const {
         await_row<32>(group, seq, r, epoch);
     }
 };
 static_assert(sizeof(QNext<LocalGuard>) == 192 && sizeof(QNext<ShardPeers>) == 200);
-template<int M, int H = M, class Guard>
-__device__ __forceinline__ void post_project(const QNext<Guard>& a) {
+template<int M, int H = M, bool SCALED = true, bool BF16_IN = false, class Guard>
+__device__ __forceinline__ void post_project(const QNext<Guard, H>& a) {
     const int b = blockIdx.x;
     if (b < H) {
-        normalize_for_qkv<H>(a, b, 0);
+        normalize_for_qkv<H, QNext<Guard, H>, SCALED, (H != M), BF16_IN>(a, b, 0);
         publish_row<32>(a.seq);
         return;
     }
@@ -975,8 +995,17 @@ __device__ __forceinline__ void post_project(const QNext<Guard>& a) {
     project_qkv_tile<M, H>(a, id % 8 * 24 + id / 8, epoch);
 }
 
-extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post32(QNext<LocalGuard> a) { post_project<32>(a); }
-extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post64(QNext<LocalGuard> a) { post_project<64>(a); }
-extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post_shard64(QNext<ShardPeers> a) {
-    post_project<64, 8>(a);
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post32(QNext<LocalGuard, 32> a) { post_project<32, 32, true, false>(a); }
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post64(QNext<LocalGuard, 64> a) { post_project<64, 64, true, false>(a); }
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post_shard64(QNext<ShardPeers, 8> a) {
+    post_project<64, 8, true, false>(a);
+}
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post32_bf16(QNext<LocalGuard, 32> a) { post_project<32, 32, false, false>(a); }
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post64_bf16(QNext<LocalGuard, 64> a) { post_project<64, 64, false, false>(a); }
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post_shard64_bf16(QNext<ShardPeers, 8> a) {
+    post_project<64, 8, false, false>(a);
+}
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post32_bf16in(QNext<LocalGuard, 32> a) { post_project<32, 32, false, true>(a); }
+extern "C" __global__ __launch_bounds__(512,1) void muse_wide_post_shard64_bf16in(QNext<ShardPeers, 8> a) {
+    post_project<64, 8, false, true>(a);
 }

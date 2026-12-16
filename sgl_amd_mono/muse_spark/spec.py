@@ -150,6 +150,14 @@ SGLANG_READS = {
         "lm_head",
         "capture_aux_hidden_states",
         "nvfp4_checkpoint",
+        "uses_a4w4",
+        "uses_compact_a4",
+        "mxfp4_checkpoint",
+        "native_dropped",
+    ),
+    "srt/rocm_muse_spark/mxfp4_moe.py": (
+        "A4W4_ENABLED",
+        "A4W4_MIN_ROWS",
     ),
     "srt/configs/muse_spark.py": ("text_config", "layer_types", "mlp_layer_types"),
 }
@@ -742,6 +750,41 @@ def _log_kv_check(lid: int, live: torch.Tensor, got, ref) -> None:
     logger.info("monokernel kv check layer %d: %s", lid, "; ".join(stats))
 
 
+def _route_uncovered_verify_a4w4(layers) -> None:
+    """Keep uncovered wide target-verify steps (> COMPACT_A4_MAX_ROWS) on SGLang's
+    preshuffled a4w4 experts, matching stock mono-off behavior even when stored
+    MXFP4 tensors stay resident for the narrow monokernel."""
+    from sglang.srt.rocm_muse_spark.mxfp4_moe import A4W4_ENABLED, A4W4_MIN_ROWS
+
+    if not A4W4_ENABLED:
+        return
+    for layer in layers:
+        moe = getattr(layer, "mlp", None)
+        experts = getattr(moe, "experts", None)
+        if (
+            moe is None
+            or experts is None
+            or not getattr(moe, "mxfp4_checkpoint", False)
+            or getattr(experts, "a4w4_weights", None) is None
+            or getattr(experts, "native_dropped", True)
+            or getattr(moe, "_mono_a4w4_routed", False)
+        ):
+            continue
+        orig = moe.uses_a4w4
+
+        def _uses_a4w4(rows: int, target_verify: bool, _orig=orig, _moe=moe) -> bool:
+            if (
+                target_verify
+                and rows >= A4W4_MIN_ROWS
+                and not _moe.uses_compact_a4(rows, target_verify)
+            ):
+                return True
+            return _orig(rows, target_verify)
+
+        moe.uses_a4w4 = _uses_a4w4
+        moe._mono_a4w4_routed = True
+
+
 def _build(model, hf_config, ctx) -> _Built:
     from sglang.srt.runtime_context import get_parallel, get_spec
 
@@ -795,6 +838,8 @@ def _build(model, hf_config, ctx) -> _Built:
     for rows in widths[start:] + widths[:start]:
         runner.precompile(rows, q_len)
     # the class's forward, bound now: attach replaces the instance's afterwards
+    if not GFX1250:
+        _route_uncovered_verify_a4w4(layers)
     original = type(model).forward.__get__(model, type(model))
     return _Built(model, runner, original)
 

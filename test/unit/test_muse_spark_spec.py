@@ -98,7 +98,7 @@ def test_the_plugin_registers_the_architecture():
     assert draft.SPEC.widths("gfx950") == tuple(
         width
         for width in muse.SPEC.widths("gfx950")
-        if width <= 16 or width in (32, 64, 192, 256, 320, 384, 448, 512)
+        if width <= 16 or width in (32, 64, 128, 192, 256, 320, 384, 448, 512)
     )
 
 
@@ -522,3 +522,36 @@ def test_the_views_read_in_place_and_log_the_copies():
         and plain.s2 is None
         and not plain.quantized
     )
+
+
+def test_uncovered_verify_routes_to_a4w4_when_native_kept():
+    calls = []
+
+    class _MockMoE:
+        mxfp4_checkpoint = True
+        experts = SimpleNamespace(a4w4_weights=(1, 2, 3, 4), native_dropped=False)
+
+        def uses_compact_a4(self, rows, target_verify):
+            return target_verify and rows <= 512
+
+        def uses_a4w4(self, rows, target_verify):
+            calls.append((rows, target_verify))
+            return not target_verify and rows >= 256
+
+    moe = _MockMoE()
+    layer = SimpleNamespace(mlp=moe)
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "sglang.srt.rocm_muse_spark.mxfp4_moe": SimpleNamespace(
+                A4W4_ENABLED=True, A4W4_MIN_ROWS=256
+            )
+        },
+    ):
+        muse._route_uncovered_verify_a4w4([layer])
+        assert moe.uses_a4w4(520, True) is True
+        assert moe.uses_a4w4(576, True) is True
+        assert moe.uses_a4w4(512, True) is False
+        assert moe.uses_a4w4(128, False) is False
+        assert moe.uses_a4w4(256, False) is True
+    assert calls == [(512, True), (128, False), (256, False)]

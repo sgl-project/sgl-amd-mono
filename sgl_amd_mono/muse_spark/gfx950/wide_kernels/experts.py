@@ -34,23 +34,23 @@ def _tiles(rows):
 
 
 def _projections(m, bn, bk):
-    """(N tile, K tile, waves, pipeline stages) for gate/up, then down.
+    """(N tile, K tile, waves, pipeline stages, waves_per_eu) for gate/up, then down.
 
     The first projection streams two weight matrices and requantizes the
     activation; the second only streams one and writes BF16 slots. Sharing
     the route blocks doesn't require sharing the inner tiling.
     """
-    default = (bn, bk, 4, 2)
+    default = (bn, bk, 4, 2, 0)
     if m == 32:
-        return (32, 512, 2, 2), (32, 256, 2, 2)
+        return (32, 256, 2, 3, 4), (32, 256, 2, 2, 4)
     if m == 64:
-        return (32, 256, 2, 2), (64, 256, 2, 2)
+        return (32, 256, 2, 2, 0), (64, 256, 2, 2, 0)
     if m == 128:
-        return (32, 512, 2, 2), (64, 128, 2, 3)
+        return (32, 512, 2, 2, 0), (64, 128, 2, 3, 0)
     if m == 256:
-        return default, (64, 256, 2, 2)
+        return (32, 512, 2, 2, 0), (64, 128, 2, 3, 0)
     if m == 512:
-        return (64, 256, 2, 3), default
+        return (64, 256, 2, 3, 0), default
     return default, default
 
 
@@ -174,6 +174,37 @@ def _striped_expert(
 
 
 @triton.jit
+def _down_contiguous_body(
+    x, xs, w, ws, base_sid, expert, col, out, rows: tl.constexpr, bm: tl.constexpr
+):
+    slot = tl.load(base_sid + tl.arange(0, bm))
+    live = slot < rows
+    acc = tl.zeros((bm, 64), tl.float32)
+    groups = tl.arange(0, 2)
+    offset = groups[:, None] * 4096 + tl.arange(0, 256)[None, :]
+    wp = w + expert * (4096 * 2048)
+    sp = ws + (expert * 4096 + col) * 128
+    for i in range(16):
+        a = tl.load(
+            x + slot[:, None] * 2048 + i * 128 + tl.arange(0, 128)[None, :],
+            live[:, None],
+            0,
+        )
+        scale = tl.load(
+            xs + slot[:, None] * 128 + i * 8 + tl.arange(0, 8)[None, :],
+            live[:, None],
+            127,
+        )
+        weight = _load_w(wp, col, i * 128, 64, 128, True)
+        packed = tl.load(sp + i * 256 + offset, cache_modifier=".cg")
+        tiles = tl.reshape(packed, (2, 1, 4, 16, 2, 2))
+        scales = tl.reshape(tl.permute(tiles, (0, 5, 3, 1, 4, 2)), (64, 8))
+        acc = tl.dot_scaled(a, scale, "e2m1", weight, scales, "e2m1", acc)
+    n = col + tl.arange(0, 64)
+    tl.store(out + slot[:, None] * 4096 + n[None, :], acc, live[:, None])
+
+
+@triton.jit
 def _down_contiguous_scales(
     x,
     xs,
@@ -186,38 +217,18 @@ def _down_contiguous_scales(
     bm: tl.constexpr,
     pitch: tl.constexpr,
 ):
-    # A down tile covers 64 output channels by 256 K. The two 32-channel
-    # groups each have a contiguous run of 256 E8M0 bytes. Undo the loader's
-    # scale permutation in registers, keeping the same dot and K order.
     block, col = tl.program_id(1), tl.program_id(0) * 64
     expert = tl.load(eid + block)
     source = tl.load(eid + pitch + block) if pitch else block
     if expert >= 0:
-        slot = tl.load(sid + source * bm + tl.arange(0, bm))
-        live = slot < rows
-        acc = tl.zeros((bm, 64), tl.float32)
-        groups = tl.arange(0, 2)
-        offset = groups[:, None] * 4096 + tl.arange(0, 256)[None, :]
-        wp = w + expert * (4096 * 2048)
-        sp = ws + (expert * 4096 + col) * 128
-        for i in range(16):
-            a = tl.load(
-                x + slot[:, None] * 2048 + i * 128 + tl.arange(0, 128)[None, :],
-                live[:, None],
-                0,
+        if bm == 32 and tl.load(sid + source * bm + 16) >= rows:
+            _down_contiguous_body(
+                x, xs, w, ws, sid + source * bm, expert, col, out, rows, 16
             )
-            scale = tl.load(
-                xs + slot[:, None] * 128 + i * 8 + tl.arange(0, 8)[None, :],
-                live[:, None],
-                127,
+        else:
+            _down_contiguous_body(
+                x, xs, w, ws, sid + source * bm, expert, col, out, rows, bm
             )
-            weight = _load_w(wp, col, i * 128, 64, 128, True)
-            packed = tl.load(sp + i * 256 + offset, cache_modifier=".cg")
-            tiles = tl.reshape(packed, (2, 1, 4, 16, 2, 2))
-            scales = tl.reshape(tl.permute(tiles, (0, 5, 3, 1, 4, 2)), (64, 8))
-            acc = tl.dot_scaled(a, scale, "e2m1", weight, scales, "e2m1", acc)
-        n = col + tl.arange(0, 64)
-        tl.store(out + slot[:, None] * 4096 + n[None, :], acc, live[:, None])
 
 
 def allocate_routes(m, device):
@@ -302,7 +313,7 @@ def _block_product(
         # gfx950 can pack each pair of normalized values in one instruction.
         q, sc = _mxfp4_quant_op(value.to(tl.float32), bn, bm, 32, 0, True)
         record = (block * (4096 // pack) + col // pack) * pitch + rows
-        if m == 128:
+        if pitch == 32:
             # Each 32-column tile contributes one scale per row.
             sub = col // 32 % 4
             tl.store(
@@ -345,13 +356,7 @@ def _block_expert(
     block = tl.program_id(1)
     expert = tl.load(eid + block)
     if expert >= 0:
-        if up:
-            if tl.load(sid + block * pitch + 16) < m * 8:
-                _block_product(x, xs, w, ws, sid, expert, out, scales, True, m, pitch)
-            else:
-                _block_product(x, xs, w, ws, sid, expert, out, scales, True, m, 16)
-        else:
-            _block_product(x, xs, w, ws, sid, expert, out, scales, False, m, pitch)
+        _block_product(x, xs, w, ws, sid, expert, out, scales, up, m, pitch)
 
 
 def _block_experts(q, qs, w13, w2, s13, s2, sid, eid, out):
@@ -359,11 +364,13 @@ def _block_experts(q, qs, w13, w2, s13, s2, sid, eid, out):
     # the two projections instead of scattering the 32/64-channel tiles.
     m = q.shape[0]
     bm, bn, bk = _tiles(m)
-    (gn, _, gw, gs), (dn, dk, dw, ds) = _projections(m, bn, bk)
+    (gn, _, gw, gs, gwpe), (dn, dk, dw, ds, dwpe) = _projections(m, bn, bk)
     assert gn == bm and dk == 4 * gn and dn == 2 * gn
     blocks = eid.numel()
     packed = q.new_empty((blocks, 4096 // dk, bm, dk // 2))
     scales = qs.new_empty((blocks, 4096 // dk, bm, dk // 32))
+    g_extra = {"waves_per_eu": gwpe} if gwpe else {}
+    d_extra = {"waves_per_eu": dwpe} if dwpe else {}
     _block_expert[(4096 // gn, blocks)](
         q,
         qs,
@@ -379,6 +386,7 @@ def _block_experts(q, qs, w13, w2, s13, s2, sid, eid, out):
         num_warps=gw,
         num_stages=gs,
         matrix_instr_nonkdim=16,
+        **g_extra,
     )
     _block_expert[(4096 // dn, blocks)](
         packed,
@@ -395,8 +403,116 @@ def _block_experts(q, qs, w13, w2, s13, s2, sid, eid, out):
         num_warps=dw,
         num_stages=ds,
         matrix_instr_nonkdim=16,
+        **d_extra,
     )
     return out
+
+
+@triton.jit
+def _gate_native_body(
+    x,
+    xs,
+    w,
+    ws,
+    base_sid,
+    expert,
+    col,
+    out,
+    scales,
+    rows: tl.constexpr,
+    bn: tl.constexpr,
+    bk: tl.constexpr,
+    bm: tl.constexpr,
+):
+    slot = tl.load(base_sid + tl.arange(0, bm))
+    valid = slot < rows
+    row = slot // 8
+    wp = w + expert * (8192 * 2048)
+    sp = ws + expert * (8192 * 128)
+    n = col + tl.arange(0, bn)
+    acc = tl.zeros((bm, bn), tl.float32)
+    up = tl.zeros((bm, bn), tl.float32)
+    for k in range(4096 // bk):
+        sc = k * (bk // 32) + tl.arange(0, bk // 32)
+        a = tl.load(
+            x + row[:, None] * 2048 + k * (bk // 2) + tl.arange(0, bk // 2)[None, :],
+            valid[:, None],
+            0,
+        )
+        sa = tl.load(xs + row[:, None] * 128 + sc[None, :], valid[:, None], 127)
+        b = _load_w(wp, col, k * (bk // 2), bn, bk // 2, True)
+        sb = tl.load(sp + _s_offset(n, sc, True))
+        acc = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", acc)
+        b_up = _load_w(wp, 4096 + col, k * (bk // 2), bn, bk // 2, True)
+        sb_up = tl.load(sp + _s_offset(n + 4096, sc, True))
+        up = tl.dot_scaled(a, sa, "e2m1", b_up, sb_up, "e2m1", up)
+    val = (acc * tl.sigmoid(acc) * up).to(tl.bfloat16)
+    q, qsc = _mxfp4_quant_op(val.to(tl.float32), bn, bm, 32, 0, True)
+    tl.store(
+        out + slot[:, None] * 2048 + (col // 2) + tl.arange(0, bn // 2)[None, :],
+        q,
+        valid[:, None],
+    )
+    tl.store(
+        scales + slot[:, None] * 128 + (col // 32) + tl.arange(0, bn // 32)[None, :],
+        qsc,
+        valid[:, None],
+    )
+
+
+@triton.jit
+def _gate_native_inline(
+    x,
+    xs,
+    w,
+    ws,
+    sid,
+    eid,
+    out,
+    scales,
+    rows: tl.constexpr,
+    bn: tl.constexpr,
+    bk: tl.constexpr,
+    bm: tl.constexpr,
+    pitch: tl.constexpr,
+):
+    block = tl.program_id(1)
+    expert = tl.load(eid + block)
+    source = tl.load(eid + pitch + block) if pitch else block
+    if expert >= 0:
+        col = tl.program_id(0) * bn
+        if bm == 32 and tl.load(sid + source * bm + 16) >= rows:
+            _gate_native_body(
+                x,
+                xs,
+                w,
+                ws,
+                sid + source * bm,
+                expert,
+                col,
+                out,
+                scales,
+                rows,
+                bn,
+                bk,
+                16,
+            )
+        else:
+            _gate_native_body(
+                x,
+                xs,
+                w,
+                ws,
+                sid + source * bm,
+                expert,
+                col,
+                out,
+                scales,
+                rows,
+                bn,
+                bk,
+                bm,
+            )
 
 
 def wide_experts(q, qs, ids, weights, local_start, queue=None):
@@ -427,18 +543,57 @@ def wide_experts(q, qs, ids, weights, local_start, queue=None):
         )
     nb = queue.blocks if inline else eid.numel()
     out = torch.empty((rows, 4096), device=q.device, dtype=torch.bfloat16)
-    if m in (128, 512) and not inline:
+    if m in (128, 256, 512) and not inline:
         return _block_experts(q, qs, w13, w2, s13, s2, sid, eid, out)
     inter = torch.empty((rows, 2048), device=q.device, dtype=torch.uint8)
     scales = torch.empty((rows, 128), device=q.device, dtype=torch.uint8)
     gate, down = _projections(m, bn, bk)
-    gn, gk, gw, gs = gate
-    dn, dk, dw, ds = down
+    gn, gk, gw, gs, gwpe = gate
+    dn, dk, dw, ds, dwpe = down
+    g_extra = {"waves_per_eu": gwpe} if gwpe else {}
+    d_extra = {"waves_per_eu": dwpe} if dwpe else {}
     gate_kernel = _expert_by_count if inline or m in (32, 128, 512) else _expert_a4
     down_kernel = _expert_by_count if inline or m == 32 else _expert_a4
     if m in (64, 512):
         gate_kernel = _striped_expert
     extra = (queue.pitch,) if inline else ()
+    if m == 32:
+        _gate_native_inline[(4096 // gn, nb)](
+            q,
+            qs,
+            w13,
+            s13,
+            sid,
+            eid,
+            inter,
+            scales,
+            rows,
+            gn,
+            gk,
+            bm,
+            queue.pitch if inline else 0,
+            num_warps=gw,
+            num_stages=gs,
+            matrix_instr_nonkdim=16,
+            **g_extra,
+        )
+        _down_contiguous_scales[(64, nb)](
+            inter,
+            scales,
+            w2,
+            s2,
+            sid,
+            eid,
+            out,
+            rows,
+            bm,
+            queue.pitch if inline else 0,
+            num_warps=dw,
+            num_stages=ds,
+            matrix_instr_nonkdim=16,
+            **d_extra,
+        )
+        return out
     gate_kernel[(4096 // gn, nb)](
         q,
         qs,

@@ -293,13 +293,15 @@ def attention(
             and meta.verify_seqlen_k is not None
         ):
             if (
-                rows == 128
+                rows in (128, 256)
                 and window is not None
                 and norm._effective_weight is None
                 and meta.verify_seqlen_k_i32 is not None
             ):
                 result = window.run(
-                    partials(hidden, module.qkv_proj.weight),
+                    partials(hidden, module.qkv_proj.weight)
+                    if projected is None
+                    else projected,
                     positions,
                     target.cos_sin,
                     target.locations,

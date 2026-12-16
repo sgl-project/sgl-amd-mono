@@ -59,15 +59,24 @@ class WideOps:
                 "muse_wide_post32",
                 "muse_wide_post64",
                 "muse_wide_post_shard64",
+                "muse_wide_post32_bf16",
+                "muse_wide_post64_bf16",
+                "muse_wide_post_shard64_bf16",
+                "muse_wide_post32_bf16in",
+                "muse_wide_post_shard64_bf16in",
                 "muse_wide_owned_output",
                 "muse_wide_owned8",
                 "muse_wide_owned16",
                 "muse_wide_owned32",
                 "muse_wide_split",
+                "muse_wide_split_bf16",
                 "muse_wide_send_split",
+                "muse_wide_send_split_bf16",
+                "muse_wide_send_split_bf16_512",
                 "muse_wide_send_bf16",
                 "muse_wide_send_bf16_512",
                 "muse_wide_split_last",
+                "muse_wide_split_bf16_last",
                 "muse_wide_bf16",
                 "muse_wide_bf16_last",
             ),
@@ -113,13 +122,20 @@ class WideOps:
         """Finish a split projection or take BF16, update the owned rows, and normalize."""
         m = stream.shape[0]
         assert 0 < m <= MAX_M
-        name = "muse_wide_bf16" if xs is None else "muse_wide_split"
+        is_split = unpool.dtype == torch.float32
+        scaled = xs is not None
+        if not is_split:
+            name = "muse_wide_bf16"
+        elif scaled:
+            name = "muse_wide_split"
+        else:
+            name = "muse_wide_split_bf16"
         if final:
             name += "_last"
         out = self.hidden[:m]
         args = self.boundary_args(unpool, xs, ws, stream, layer, out, aux)
         if project is not None:
-            assert not final and xs is not None
+            assert not final
             front, weight, partial = project
             group = None
             if send is not None:
@@ -127,14 +143,16 @@ class WideOps:
                 group = send.groups[bank]
                 out = send.inputs[bank, : m * 8]
                 args.out_next = out.data_ptr()
-            front.project(args, weight, partial, group)
+            front.project(
+                args, weight, partial, group, scaled=scaled, bf16_in=not is_split
+            )
             return out
         if send is not None:
             assert not final
             bank = layer.layer_id & 1
             args = send.exchange_args(args, bank)
             name = name.replace("wide_", "wide_send_")
-            if xs is None and m == 64:
+            if (not scaled) and m == 64:
                 name += "_512"
             out = send.inputs[bank, : m * 8]
         hip.launch_struct(

@@ -30,8 +30,7 @@ from sgl_amd_mono.muse_spark.gfx950.wide_kernels.finalize_tp8_cols import (
     Tp8ColsFinalizeAR,
 )
 from sgl_amd_mono.muse_spark.gfx950.wide_kernels.fp8w_small_m_gemm import (
-    fp8_gemm,
-    fp8_gemm_partials,
+    bf16_unpool_partials,
 )
 from sgl_amd_mono.muse_spark.gfx950.wide_kernels.router_pooler_topk import (
     _joint_finish,
@@ -53,10 +52,8 @@ SGLANG_READS = {
         "self_attn",
         "forward(reduce)",
         "_fused_attn_boundary",
-        "small_m_fp8_weight",
         "a4w4_weights",
         "local_expert_start",
-        "post_expert_proj",
     ),
     "srt/rocm_muse_spark/fused_norm_residual.py": (
         "forward_fp8",
@@ -81,7 +78,6 @@ class _Layer:
         self.start = int(moe.local_expert_start)
         self.packed = moe.router_pooler_packed_weight
         self.pool = (moe.router_pooler_fp8_weight, moe.router_pooler_fp8_scale)
-        self.unpool = moe.post_expert_proj.small_m_fp8_weight
         self.experts = None
         if view.kind == "mxfp4":
             w13, w2, s13, s2 = moe.experts.a4w4_weights
@@ -103,7 +99,9 @@ class WideTargetRunner:
         self.layers = [_Layer(v, m) for v, m in zip(views, modules)]
         self.rank = rank
         self.ops = WideOps(device)
-        self.window = Window128(device) if 128 in widths else None
+        self.window = (
+            Window128(device) if any(w in (128, 256) for w in widths) else None
+        )
         self.queues = {
             m: InlineQueue(m, rank * LOCAL_EXPERTS, device)
             for m in widths
@@ -120,7 +118,7 @@ class WideTargetRunner:
         if any(VerifyShard.applies(m) for m in widths):
             self.fin_rs = Tp8ColsFinalizeAR(rank, npes, cpu_group, device, scatter=True)
             self.transfers = ShardTransfers(rank, cpu_group, device)
-        # The fused unpool writes two K halves of up to 64 owned rows.
+        # Two K halves of up to 64 owned rows (BF16 unpool split-K=2).
         self.partial = torch.empty(2 * 64 * HIDDEN, device=device, dtype=torch.float32)
 
     def set_deadline(self, ticks):
@@ -183,48 +181,71 @@ class WideTargetRunner:
         self, rows, layer, shard, y, scores, ids, *, stream, aux, final, project
     ):
         finalize = self.fin_rs if shard is not None else self.fin_ar
-        fused = None
-        if rows in finalize.unpool:
-            owned = shard.size if shard is not None else rows
-            parts = self.partial[: 2 * owned * HIDDEN].view(2, owned, HIDDEN)
-            fused = layer.unpool[0], parts
-        overlap = rows == 32 and project is not None
-        next_qkv = None
-        if overlap:
-            assert not final and shard is None
-            hidden = self.ops.hidden[:rows]
-            boundary = self.ops.boundary_args(
-                parts, finalize.scales, layer.unpool[1], stream, layer.view, hidden, aux
-            )
-            next_qkv = boundary, project[1], project[2]
-        q, scale = finalize.run(
-            y,
-            layer.view.pen_w,
-            scores,
-            ids,
-            local_start=layer.start,
-            unpool=fused,
-            project=next_qkv,
-        )
-        if overlap:
-            return hidden
-        if fused is not None:
-            unpool, xs, ws = parts, scale, layer.unpool[1]
-        elif rows <= 128:
-            unpool, ws, _ = fp8_gemm_partials(q, layer.unpool)
-            xs = scale
-        else:
-            # Scale the unsplit projection before the BF16 store.
-            unpool = (
-                shard.unpool(q, scale, layer.unpool)
+        owned = shard.size if shard is not None else rows
+        bank = layer.view.layer_id & 1
+        if (
+            project is not None
+            and not final
+            and ((rows == 32 and shard is None) or (rows == 64 and shard is not None))
+            and rows in self.fin_ar.col_qkv
+        ):
+            out = (
+                self.transfers.inputs[bank, :rows]
                 if shard is not None
-                else fp8_gemm(q, scale, layer.unpool)
+                else self.ops.hidden[:rows]
             )
-            xs = ws = None
+            boundary = self.ops.boundary_args(
+                self.fin_ar.col_bufs[bank][:owned],
+                None,
+                None,
+                stream,
+                layer.view,
+                out,
+                aux,
+            )
+            self.fin_ar.run_col_qkv_bf16(
+                y,
+                layer.view.pen_w,
+                scores,
+                ids,
+                layer.view.w_unpool,
+                boundary,
+                project[1],
+                project[2],
+                local_start=layer.start,
+                bank=bank,
+                shard_group=self.transfers.groups[bank] if shard is not None else None,
+            )
+            return out
+        if rows == 64 and rows in finalize.unpool_bf16:
+            parts = self.partial[: 2 * owned * HIDDEN].view(2, owned, HIDDEN)
+            finalize.run_bf16(
+                y,
+                layer.view.pen_w,
+                scores,
+                ids,
+                local_start=layer.start,
+                unpool=(layer.view.w_unpool, parts),
+            )
+            unpool = parts
+        else:
+            reduced = finalize.run_bf16(
+                y,
+                layer.view.pen_w,
+                scores,
+                ids,
+                local_start=layer.start,
+            )
+            out_parts = (
+                self.partial[: 2 * owned * HIDDEN].view(2, owned, HIDDEN)
+                if owned <= 64
+                else None
+            )
+            unpool = bf16_unpool_partials(reduced, layer.view.w_unpool, out_parts)
         return self.ops.boundary(
             unpool,
-            xs,
-            ws,
+            None,
+            None,
             stream,
             layer.view,
             final=final,
@@ -257,7 +278,9 @@ class WideTargetRunner:
             else None
         )
         full = shared_full_plan(rows)
-        prepare_next = self.front is not None and rows in self.front.epochs
+        prepare_next = self.front is not None and (
+            rows in self.front.epochs or rows // 8 in self.front.shard_post_epochs
+        )
         prepared = None
         if check is not None:
             check_stream = stream
@@ -310,12 +333,18 @@ class WideTargetRunner:
                 begin = slots[i] * HIDDEN
                 target = local_aux if part is not None else aux
                 captured = target[:, begin : begin + HIDDEN]
-            # At 64 rows the interior layers also publish their eight
-            # normalized rows to all peers during the next BF16 projection.
+            # At sharded widths (64/128/256/512) the interior layers publish their
+            # owned normalized rows to all peers during the next BF16 QKV projection.
             project = None
-            if prepare_next and i < last:
+            if (
+                prepare_next
+                and i < last
+                and (part is not None or rows in self.front.epochs)
+            ):
                 project = self.front.prepare(rows, self.layers[i + 1].view.w_qkvg)
                 prepared = project[2]
+            else:
+                prepared = None
             attn_input = self._finish_ffn(
                 rows,
                 layer,

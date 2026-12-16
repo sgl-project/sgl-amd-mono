@@ -65,7 +65,7 @@ class TestMuseSparkVerify(CustomTestCase):
         target = f"muse_spark_hip on gfx950 runs target_verify steps of batch size {list(BATCHES)} x 8 tokens"
         # Only the target reports captured routes. Check the draft's own
         # build line, which lists row counts rather than requests.
-        draft = "muse_spark_dflash2_draft_hip on gfx950: widths [8, 16, 32, 64, 192, 256, 320, 384, 448, 512] built"
+        draft = "muse_spark_dflash2_draft_hip on gfx950: widths [8, 16, 32, 64, 128, 192, 256, 320, 384, 448, 512] built"
         for rank in range(8):
             lines = [line for line in log.splitlines() if f" TP{rank} " in line]
             self.assertTrue(any(target in line for line in lines), f"target TP{rank}")

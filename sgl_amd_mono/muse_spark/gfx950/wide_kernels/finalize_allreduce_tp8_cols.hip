@@ -343,7 +343,7 @@ __device__ __forceinline__ void quantize_reduced(
     }
 }
 
-template<bool PUBLISH, bool PIPELINE = false>
+template<bool PUBLISH, bool PIPELINE = false, bool BF16_OUT = false>
 __device__ __forceinline__ void finalize_ar(const Tp8ColsArgs& a) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
@@ -393,14 +393,27 @@ __device__ __forceinline__ void finalize_ar(const Tp8ColsArgs& a) {
         bst_x4(mine, s1_off(a, prev, peer, r) + off, empty);
         bst_x4(mine, s2_off(a, prev, peer, r) + off, empty);
     }
-    quantize_reduced<PUBLISH, PIPELINE>(a, reduced, r, peer);
+    if constexpr (BF16_OUT) {
+        const int idx = r * PACKS_PER_ROW + peer * PACKS_PER_SLICE + lane;
+        if constexpr (PUBLISH) {
+            __builtin_amdgcn_raw_buffer_store_b128(
+                __builtin_bit_cast(u32x4, reduced), make_rsrc(a.out), idx * 16, 0, 16);
+        } else {
+            ((uint4*)a.out)[idx] = reduced;
+        }
+    } else {
+        quantize_reduced<PUBLISH, PIPELINE>(a, reduced, r, peer);
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(512) muse_tp8_2s_coop512(Tp8ColsArgs a) {
     finalize_ar<false>(a);
 }
+extern "C" __global__ void __launch_bounds__(512) muse_tp8_2s_coop512_bf16(Tp8ColsArgs a) {
+    finalize_ar<false, false, true>(a);
+}
 
-template<bool PUBLISH>
+template<bool PUBLISH, bool BF16_OUT = false>
 __device__ __forceinline__ void finalize_rs(const Tp8ColsArgs& a);
 
 // The first ROWS workgroups finish a row each. The rest each stream
@@ -534,7 +547,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_unpool64(Final
 // model. Every rank sends the first row to every owner, even for an empty
 // route. This bounds the skew between launches without relying on a later
 // collective: graph-capture warmup can substitute a local zero fill for AG.
-template<bool PUBLISH>
+template<bool PUBLISH, bool BF16_OUT>
 __device__ __forceinline__ void finalize_rs(const Tp8ColsArgs& a) {
     const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
     const int dest = b % 8, j = b / 8;
@@ -594,7 +607,17 @@ __device__ __forceinline__ void finalize_rs(const Tp8ColsArgs& a) {
             bst_x4(my, s1_off(a, slot, k, 8 * j) + off, sent);
 
     uint4 reduced = reduce_rank_order_8(vals);
-    quantize_reduced<PUBLISH>(a, reduced, j, wave);
+    if constexpr (BF16_OUT) {
+        const int idx = j * PACKS_PER_ROW + wave * PACKS_PER_SLICE + lane;
+        if constexpr (PUBLISH) {
+            __builtin_amdgcn_raw_buffer_store_b128(
+                __builtin_bit_cast(u32x4, reduced), make_rsrc(a.out), idx * 16, 0, 16);
+        } else {
+            ((uint4*)a.out)[idx] = reduced;
+        }
+    } else {
+        quantize_reduced<PUBLISH>(a, reduced, j, wave);
+    }
 }
 
 // At 512 rows, two workgroups per CU let senders progress while their
@@ -602,12 +625,176 @@ __device__ __forceinline__ void finalize_rs(const Tp8ColsArgs& a) {
 extern "C" __global__ __attribute__((amdgpu_waves_per_eu(4))) void __launch_bounds__(512) muse_tp8_rs512(Tp8ColsArgs a) {
     finalize_rs<false>(a);
 }
+extern "C" __global__ __attribute__((amdgpu_waves_per_eu(4))) void __launch_bounds__(512) muse_tp8_rs512_bf16(Tp8ColsArgs a) {
+    finalize_rs<false, true>(a);
+}
 
 extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_rs_unpool64(FinalizeUnpoolArgs a) {
     finalize_unpool<64, true>(a);
 }
 extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_rs_unpool128(FinalizeUnpoolArgs a) {
     finalize_unpool<128, true>(a);
+}
+
+// BF16 fused finalize + unpool: producer publishes reduced BF16 rows directly.
+// Consumer preloads PRELOAD/64 of the 2048-K BF16 weight tile into VGPRs during
+// the xGMI finalize wait (up to 78% of W_unpool hidden behind finalize_rs!).
+template<int ROWS, bool RS = false, bool PIPELINE = false, int PRELOAD = 32>
+__device__ __forceinline__ void finalize_unpool_bf16(const FinalizeUnpoolArgs& a) {
+    static_assert(ROWS == 32 || ROWS == 64 || ROWS == 128);
+    static_assert(!RS || ROWS >= 64);
+    static_assert(PRELOAD >= 32 && PRELOAD <= 64);
+    constexpr int M = RS ? ROWS / 8 : ROWS;
+    const int t = threadIdx.x, b = blockIdx.x;
+    if (b < ROWS) {
+        if constexpr (RS) {
+            finalize_rs<true, true>(a.fin);
+            if (b % 8 != a.fin.rank) return;
+        } else {
+            finalize_ar<true, PIPELINE, true>(a.fin);
+        }
+        const int row = RS ? b / 8 : b;
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __syncthreads();
+        if (t == 0) {
+            uint32_t epoch = __hip_atomic_load(a.phase + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(a.phase + row, epoch + 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        return;
+    }
+
+    const int lane = t & 63, wave = t / 64, q = lane >> 4, r = lane & 15;
+    constexpr int NW = M == 8 ? 6 : 8;
+    const int task = b - ROWS;
+    const int tile = M == 8 ? task / 2 : ((task % 8) * 16 + task / 8) % 64;
+    const int split = M == 8 ? task % 2 : (task % 8) / 4;
+    const int col = (tile * NW + wave) * 16 + r;
+    const bool compute = M != 8 || (wave < NW && col < 8192);
+    __shared__ __align__(16) u32x4 x[M][128];
+    __shared__ uint32_t target;
+    if (t == 0) target = ++a.phase[b];
+
+    const u32x4* w0 = ((const u32x4*)a.weight) + col * 512 + split * 256 + q;
+    u32x4 reg[PRELOAD];
+    if (compute) {
+#pragma unroll
+        for (int i = 0; i < PRELOAD; ++i)
+            reg[i] = __builtin_nontemporal_load(w0 + i * 4);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    __syncthreads();
+    const int waiter = t - (M == 8 ? 448 : 0);
+    if (uint32_t(waiter) < M) {
+        uint32_t polls = 0;
+        uint64_t start = 0;
+        const rsrc_t mine = make_rsrc(a.fin.peers.inbox[a.fin.rank]);
+        while (__hip_atomic_load(a.phase + waiter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != target)
+            check_wait(a.fin, mine, polls, start);
+    }
+    __syncthreads();
+
+    const rsrc_t xbuf = make_rsrc(a.fin.out);
+#pragma unroll
+    for (int i = 0; i < M / 4; ++i) {
+        int row = i * 4 + t / 128, k = t % 128;
+        int off = (row * 512 + split * 256 + k) * 16;
+        x[row][k ^ (row & 15)] = __builtin_amdgcn_raw_buffer_load_b128(xbuf, off, 0, 16);
+    }
+    __syncthreads();
+
+    constexpr int TILES = (M + 15) / 16;
+    constexpr int REM = 64 - PRELOAD;
+    f32x4 acc[TILES] = {};
+    if (compute) {
+        if constexpr (M == 16 && PRELOAD == 32) {
+            for (int g = 0; g < 4; ++g) {
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    const int k = g * 8 + kk;
+                    b8 wf = __builtin_bit_cast(b8, reg[k]);
+#pragma unroll
+                    for (int j = 0; j < TILES; ++j) {
+                        int row = j * 16 + (lane & 15);
+                        int pos = k * 4 + q;
+                        b8 xf = __builtin_bit_cast(b8, x[row][pos ^ (row & 15)]);
+                        acc[j] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(xf, wf, acc[j], 0, 0, 0);
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                for (int kk = 0; kk < 8; ++kk) {
+                    const int k = g * 8 + kk;
+                    reg[k] = __builtin_nontemporal_load(w0 + (32 + k) * 4);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 32; ++k) {
+                b8 wf = __builtin_bit_cast(b8, reg[k]);
+#pragma unroll
+                for (int j = 0; j < TILES; ++j) {
+                    int row = j * 16 + (lane & (M == 8 ? 7 : 15));
+                    int pos = k * 4 + q;
+                    b8 xf = __builtin_bit_cast(b8, x[row][pos ^ (row & 15)]);
+                    acc[j] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(xf, wf, acc[j], 0, 0, 0);
+                }
+                if (k < REM)
+                    reg[k] = __builtin_nontemporal_load(w0 + (PRELOAD + k) * 4);
+            }
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int i = 0; i < M / 4; ++i) {
+        int row = i * 4 + t / 128, k = t % 128;
+        int off = (row * 512 + split * 256 + 128 + k) * 16;
+        x[row][k ^ (row & 15)] = __builtin_amdgcn_raw_buffer_load_b128(xbuf, off, 0, 16);
+    }
+    __syncthreads();
+
+    if (!compute) return;
+#pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        const int idx = (32 + k < PRELOAD) ? (32 + k) : (32 + k - PRELOAD);
+        b8 wf = __builtin_bit_cast(b8, reg[idx]);
+#pragma unroll
+        for (int j = 0; j < TILES; ++j) {
+            int row = j * 16 + (lane & (M == 8 ? 7 : 15));
+            int pos = k * 4 + q;
+            b8 xf = __builtin_bit_cast(b8, x[row][pos ^ (row & 15)]);
+            acc[j] = __builtin_amdgcn_mfma_f32_16x16x32_bf16(xf, wf, acc[j], 0, 0, 0);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < TILES; ++j) {
+        const int row = j * 16 + q * 4;
+        if (row < M) {
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const int idx = (split * M + row + d) * 8192 + col;
+                if constexpr (PIPELINE)
+                    __builtin_amdgcn_raw_buffer_store_b32(
+                        __float_as_uint(acc[j][d]), make_rsrc(a.partials), idx * 4, 0, 16);
+                else
+                    a.partials[idx] = acc[j][d];
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_unpool32_bf16(FinalizeUnpoolArgs a) {
+    finalize_unpool_bf16<32, false, false, 32>(a);
+}
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_unpool64_bf16(FinalizeUnpoolArgs a) {
+    finalize_unpool_bf16<64, false, false, 32>(a);
+}
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_rs_unpool64_bf16(FinalizeUnpoolArgs a) {
+    finalize_unpool_bf16<64, true, false, 52>(a);
+}
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_rs_unpool128_bf16(FinalizeUnpoolArgs a) {
+    finalize_unpool_bf16<128, true, false, 32>(a);
 }
 
 struct FillArgs {
@@ -683,4 +870,527 @@ extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_qkv32(Finalize
     // tiles cover the rest of the QKV projection once their stores drain.
     const int id = b >= 160 ? b - 160 : b - 32 + 96;
     project_qkv_tile<32, 32>(a, id, epoch);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_qkv32_bf16(FinalizeQkvArgs a) {
+    const int b = blockIdx.x;
+    __shared__ uint32_t epoch;
+    if (threadIdx.x == 0) epoch = ++a.seq[b];
+    __syncthreads();
+    if (b < 160) {
+        finalize_unpool_bf16<32, false, true, 52>(a.unpool);
+        if (b < 32) {
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            __syncthreads();
+            normalize_for_qkv<32, FinalizeQkvArgs, false>(a, b, epoch);
+            a.publish(256 + 32 * 128 + b, 64, epoch);
+            return;
+        }
+        a.publish(256 + b - 32, 128, epoch);
+        if (b >= 128) return;
+    }
+    const int id = b >= 160 ? b - 160 : b - 32 + 96;
+    project_qkv_tile<32, 32>(a, id, epoch);
+}
+
+// Column-sharded BF16 unpool fused with finalize_ar: each rank reads only its
+// 1024 output columns of W_unpool (8.39 MiB, 8x less HBM than replicated BF16,
+// 4x less than FP8), preloaded 100% into 64 VGPRs during finalize_ar wait,
+// computes exact FP32 K=4096 dot products, and pushes BF16 slices directly
+// to peers' IPC buffer (128 KiB at M=64, 256 KiB at M=128, 448 KiB at M=32).
+static constexpr uint32_t COL_BANK_BYTES = 32u * 8192u * 2u;  // 512 KiB
+static constexpr uint32_t COL_READY_OFF = 2u * COL_BANK_BYTES;
+
+struct ColUnpoolArgs {
+    Tp8ColsArgs fin;
+    const u32x4* weight;     // [8192, 4096] BF16 (read [rank*1024 .. (rank+1)*1024))
+    Peers8 col_peers;        // 8 peers' [2 banks x 512 KiB | 2x8x16B ready | 16B fail]
+    uint32_t* phase;         // [ROWS + 64]
+    uint32_t* done;          // [2] per-bank CTA completion counters
+    uint32_t* col_epoch;     // [2] per-bank epoch counters
+    uint32_t bank;
+    uint32_t _pad;
+};
+static_assert(sizeof(ColUnpoolArgs) == 264);
+
+template<int ROWS, bool SCATTER_OWNERS>
+__device__ __forceinline__ void finalize_col_unpool_bf16(const ColUnpoolArgs& a) {
+    static_assert(ROWS == 32 || ROWS == 64 || ROWS == 128);
+    const int t = threadIdx.x, b = blockIdx.x;
+    if (b < ROWS) {
+        finalize_ar<true, false, true>(a.fin);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __syncthreads();
+        if (t == 0) {
+            uint32_t ep = __hip_atomic_load(a.phase + b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(a.phase + b, ep + 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        return;
+    }
+
+    const int tile = b - ROWS;  // 0..63 -> 16 output columns per CTA
+    const int wave = t >> 6, lane = t & 63, q = lane >> 4, r = lane & 15;
+    const int col0 = a.fin.rank * 1024 + tile * 16;
+    const int col = col0 + r;
+    __shared__ uint32_t target;
+    if (t == 0) target = ++a.phase[b];
+
+    // Preload 100% of this CTA's 16x4096 BF16 weight slice (16 uint4 = 64 VGPRs/lane).
+    const u32x4* wp = a.weight + (size_t)col * 512 + wave * 64 + q;
+    u32x4 reg[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) reg[k] = __builtin_nontemporal_load(wp + 4 * k);
+    __builtin_amdgcn_sched_barrier(0);
+    __syncthreads();
+
+    if (t < ROWS) {
+        uint32_t polls = 0;
+        uint64_t start = 0;
+        const rsrc_t mine = make_rsrc(a.fin.peers.inbox[a.fin.rank]);
+        while (__hip_atomic_load(a.phase + t, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != target)
+            check_wait(a.fin, mine, polls, start);
+    }
+    __syncthreads();
+
+    __shared__ union {
+        u32x4 x[16][512];
+        float red[8][16][16];
+    } sm;
+
+    const rsrc_t xbuf = make_rsrc(a.fin.out);
+    const int col_u4 = col0 >> 3;  // in 8-BF16 uint4 units (1024 per row)
+    for (int m0 = 0; m0 < ROWS; m0 += 16) {
+        if (m0) __syncthreads();
+#pragma unroll
+        for (int row = 0; row < 16; ++row) {
+            sm.x[row][t ^ row] = __builtin_amdgcn_raw_buffer_load_b128(
+                xbuf, ((m0 + row) * 512 + t) * 16, 0, 16);
+        }
+        __syncthreads();
+        f32x4 acc = {};
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            int pos = wave * 64 + k * 4 + q;
+            b8 xf = __builtin_bit_cast(b8, sm.x[r][pos ^ r]);
+            b8 wf = __builtin_bit_cast(b8, reg[k]);
+            acc = __builtin_amdgcn_mfma_f32_16x16x32_bf16(xf, wf, acc, 0, 0, 0);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int d = 0; d < 4; ++d) sm.red[wave][q * 4 + d][r] = acc[d];
+        __syncthreads();
+        if (t < 32) {
+            const int row = t >> 1, half = t & 1;
+            float vals[8];
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                float s = sm.red[0][row][half * 8 + c];
+#pragma unroll
+                for (int w = 1; w < 8; ++w) s += sm.red[w][row][half * 8 + c];
+                vals[c] = s;
+            }
+            const uint4 pkt = pack_bf16x8(vals);
+            const int grow = m0 + row;
+            if constexpr (SCATTER_OWNERS) {
+                constexpr int H = ROWS / 8;
+                const int dest = grow / H, lrow = grow % H;
+                const uint32_t off = a.bank * COL_BANK_BYTES + (uint32_t)(lrow * 1024 + col_u4 + half) * 16u;
+                bst_x4(make_rsrc(a.col_peers.inbox[dest]), off, pkt);
+            } else {
+                const uint32_t off = a.bank * COL_BANK_BYTES + (uint32_t)(grow * 1024 + col_u4 + half) * 16u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d = (a.fin.rank + tile + j) & 7;
+                    bst_x4(make_rsrc(a.col_peers.inbox[d]), off, pkt);
+                }
+            }
+        }
+    }
+
+    // Drain remote stores before signaling peers.
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (t == 0) {
+        uint32_t old = __hip_atomic_fetch_add(a.done + a.bank, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (old == 63u) {
+            a.done[a.bank] = 0u;
+            uint32_t ep = ++a.col_epoch[a.bank];
+            const uint4 sig = make_uint4(ep, ep, ep, ep);
+            const uint32_t roff = COL_READY_OFF + (a.bank * 8u + (uint32_t)a.fin.rank) * 16u;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) bst_x4(make_rsrc(a.col_peers.inbox[d]), roff, sig);
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_col_unpool32_bf16(ColUnpoolArgs a) {
+    finalize_col_unpool_bf16<32, false>(a);
+}
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_col_unpool64_bf16(ColUnpoolArgs a) {
+    finalize_col_unpool_bf16<64, true>(a);
+}
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_col_unpool128_bf16(ColUnpoolArgs a) {
+    finalize_col_unpool_bf16<128, true>(a);
+}
+
+// Wait for all 8 peers' column-sharded BF16 unpool pushes into bank before consuming.
+struct ColWaitArgs {
+    Peers8 col_peers;
+    uint32_t* wait_epoch;   // [2] per-bank expected epoch
+    uint32_t rank;
+    uint32_t bank;
+    uint64_t deadline_ticks;
+};
+static_assert(sizeof(ColWaitArgs) == 88);
+
+extern "C" __global__ void muse_tp8_col_wait(ColWaitArgs a) {
+    const int tid = threadIdx.x;
+    if (tid < 8) {
+        const uint32_t ep = __shfl(tid == 0 ? a.wait_epoch[a.bank] + 1u : 0u, 0);
+        if (tid == 0) a.wait_epoch[a.bank] = ep;
+        const rsrc_t mine = make_rsrc(a.col_peers.inbox[a.rank]);
+        const uint32_t roff = COL_READY_OFF + (a.bank * 8u + (uint32_t)tid) * 16u;
+        const uint32_t foff = COL_READY_OFF + 256u;
+        uint32_t polls = 0;
+        uint64_t start = 0;
+        while (int(bld_x4(mine, roff).x - ep) < 0) {
+            if ((++polls & 255u) == 0) {
+                const uint64_t now = __builtin_amdgcn_s_memrealtime();
+                if (!start) start = now;
+                if (bld_x4(mine, foff).x != 0u) __builtin_trap();
+                if (now - start > a.deadline_ticks) {
+                    for (int p = 0; p < 8; ++p)
+                        bst_x4(make_rsrc(a.col_peers.inbox[p]), foff, make_uint4(1, 1, 1, 1));
+                    __threadfence_system();
+                    __builtin_trap();
+                }
+            }
+        }
+    }
+}
+
+// Single-launch fused finalize_ar + column-sharded BF16 unpool (8.39 MiB/rank) +
+// boundary + next BF16 QKV for M=32 (H=32) and M=64 (H=8, sharded)!
+static constexpr uint32_t SHARD_STRIDE_CQ = 64 * (2048 + 128 + 8 * 64);
+static constexpr uint32_t SHARD_READY_CQ = 2 * SHARD_STRIDE_CQ;
+static constexpr uint32_t FFN_SLOT_CQ = 65;
+static constexpr uint32_t SHARD_FAIL_CQ = SHARD_READY_CQ + (FFN_SLOT_CQ + 64) * 128;
+static constexpr uint32_t FFN_START_CQ = SHARD_FAIL_CQ + 128;
+static constexpr uint32_t FFN_PLANE_CQ = 512 * 8192 * 2;
+
+struct ColShardPeers {
+    Peers8 peers;
+    uint32_t* phase;
+    uint32_t rank;
+    uint32_t bank;
+    uint64_t limit;
+};
+static_assert(sizeof(ColShardPeers) == 88);
+
+struct ColQkvArgs {
+    ColUnpoolArgs col;
+    BoundaryArgs bnd;
+    const u32x4* w;
+    float* p;
+    uint32_t* seq;          // [256 + 32 * 64]
+    uint32_t* wait_epoch;   // [2 * 32]
+    ColShardPeers shard;    // used only when SCATTER_OWNERS == true (M=64)
+
+    __device__ float row_scale(int) const { return 1.f; }
+    __device__ void await_unpool(int r, uint32_t) const {
+        const int tid = threadIdx.x;
+        if (tid < 8) {
+            const uint32_t slot = (col.fin.rows == 64 ? 16u : 0u) + col.bank * 8u;
+            const int idx = (int)col.bank * 32 + r;
+            const uint32_t ep = __shfl(tid == 0 ? wait_epoch[idx] + 1u : 0u, 0);
+            if (tid == 0) wait_epoch[idx] = ep;
+            const rsrc_t mine = make_rsrc(col.col_peers.inbox[col.fin.rank]);
+            const uint32_t roff = COL_READY_OFF + (slot + (uint32_t)tid) * 16u;
+            const uint32_t foff = COL_READY_OFF + 512u;
+            uint32_t polls = 0;
+            uint64_t start = 0;
+            while (int(bld_x4(mine, roff).x - ep) < 0) {
+                if ((++polls & 255u) == 0) {
+                    const uint64_t now = __builtin_amdgcn_s_memrealtime();
+                    if (!start) start = now;
+                    if (bld_x4(mine, foff).x != 0u) __builtin_trap();
+                    if (now - start > col.fin.deadline_ticks) {
+                        for (int q = 0; q < 8; ++q)
+                            bst_x4(make_rsrc(col.col_peers.inbox[q]), foff, make_uint4(1, 1, 1, 1));
+                        __threadfence_system();
+                        __builtin_trap();
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    __device__ void send(int c, uint4 v) const {
+        const int row = blockIdx.x;
+        const int start = FFN_START_CQ + (int)shard.bank * FFN_PLANE_CQ;
+        const int slot = ((int)shard.rank * 8 + row) * 1024 + c;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int peer = (j + (int)shard.rank + row) & 7;
+            reinterpret_cast<uint4*>(shard.peers.inbox[peer] + start)[slot] = v;
+        }
+    }
+    __device__ void sync() const {
+        const int tid = threadIdx.x;
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __syncthreads();
+        if (tid < 8) {
+            const int index = FFN_SLOT_CQ + blockIdx.x;
+            const uint32_t ep = __shfl(tid == 0 ? shard.phase[index] + 1u : 0u, 0);
+            if (tid == 0) shard.phase[index] = ep;
+            if (tid != (int)shard.rank) {
+                const uint32_t off = SHARD_READY_CQ + index * 128u;
+                const rsrc_t mine = make_rsrc(shard.peers.inbox[shard.rank]);
+                asm volatile("" ::: "memory");
+                bst_x4(make_rsrc(shard.peers.inbox[tid]), off + shard.rank * 16u, make_uint4(ep, ep, ep, ep));
+                uint32_t checks = 0;
+                uint64_t start = 0;
+                while (int(bld_x4(mine, off + (uint32_t)tid * 16u).x - ep) < 0) {
+                    if ((++checks & 255u) == 0) {
+                        const uint64_t now = __builtin_amdgcn_s_memrealtime();
+                        if (!start) start = now;
+                        auto* fail = (uint32_t*)(shard.peers.inbox[shard.rank] + SHARD_FAIL_CQ);
+                        if (__hip_atomic_load(fail, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)) __builtin_trap();
+                        if (now - start > shard.limit) {
+                            for (int d = 0; d < 8; ++d) {
+                                auto* dest = (uint32_t*)(shard.peers.inbox[d] + SHARD_FAIL_CQ);
+                                __hip_atomic_store(dest, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                            }
+                            __threadfence_system();
+                            __builtin_trap();
+                        }
+                    }
+                }
+                asm volatile("" ::: "memory");
+            }
+        }
+    }
+    __device__ void await_input(int r, uint32_t epoch) const {
+        uint32_t polls = 0;
+        uint64_t start = 0;
+        const rsrc_t mine = make_rsrc(col.fin.peers.inbox[col.fin.rank]);
+        const uint32_t* word = seq + 256 + (blockIdx.x & 31) * 64 + r;
+        while (__hip_atomic_load(word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != epoch)
+            check_wait(col.fin, mine, polls, start);
+    }
+    __device__ void publish_row32(int r, uint32_t epoch) const {
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __syncthreads();
+        if (threadIdx.x < 32)
+            __hip_atomic_store(seq + 256 + threadIdx.x * 64 + r, epoch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+};
+static_assert(sizeof(ColQkvArgs) == 472);
+
+template<int ROWS, int H, bool SCATTER_OWNERS>
+__device__ __forceinline__ void finalize_col_qkv_bf16(const ColQkvArgs& a) {
+    static_assert((ROWS == 32 && H == 32 && !SCATTER_OWNERS) || (ROWS == 64 && H == 8 && SCATTER_OWNERS));
+    const int b = blockIdx.x, t = threadIdx.x;
+    __shared__ uint32_t epoch;
+    if (t == 0) epoch = ++a.seq[b];
+    __syncthreads();
+
+    __shared__ union {
+        u32x4 x[16][512];
+        float red[8][16][16];
+        u32x4 qkv[(ROWS == 32 ? 32 : 64) * 128];
+    } sm;
+
+    if (b < ROWS) {
+        finalize_ar<true, false, true>(a.col.fin);
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        __syncthreads();
+        if (t == 0) {
+            uint32_t ep = __hip_atomic_load(a.col.phase + b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(a.col.phase + b, ep + 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        if (b < H) {
+            // Data-as-flag sentinel receive: each thread polls its own two uint4s
+            // in col_buf[bank], clears them back to SENT2, and runs exact boundary.
+            const auto& x = a.bnd;
+            __shared__ __align__(16) float sums[32];
+            uint4 pw[2], nw[2];
+            f8x st[2], al[2], be[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int p = t + j * 512;
+                pw[j] = x.post_w[p]; nw[j] = x.next_w[p];
+                st[j] = ((const f8x*)x.stream)[b * 1024 + p];
+                al[j] = ((const f8x*)x.alpha)[p]; be[j] = ((const f8x*)x.beta)[p];
+            }
+            const rsrc_t cbuf = make_rsrc(a.col.col_peers.inbox[a.col.fin.rank]);
+            const rsrc_t fmine = make_rsrc(a.col.fin.peers.inbox[a.col.fin.rank]);
+            const uint32_t bank_off = a.col.bank * COL_BANK_BYTES;
+            const uint4 empty = make_uint4(SENT2, SENT2, SENT2, SENT2);
+            float u[2][8], ns[2][8];
+            uint32_t polls = 0;
+            uint64_t start = 0;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t off = bank_off + (uint32_t)(b * 1024 + t + 512 * j) * 16u;
+                uint4 v = bld_x4(cbuf, off);
+                while (has_sentinel(v)) {
+                    check_wait(a.col.fin, fmine, polls, start);
+                    v = bld_x4(cbuf, off);
+                }
+                bst_x4(cbuf, off, empty);
+                unpack_bf16x8(v, u[j]);
+                float w[8];
+                unpack_bf16x8(pw[j], w);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) u[j][k] *= w[k];
+                round_bf16x8_inplace(u[j]);
+                float ss = 0.f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) ss += u[j][k] * u[j][k];
+                ss = dpp_warp_sum64(ss);
+                if ((t & 63) == 63) sums[j * 8 + (t >> 6)] = ss;
+            }
+            __syncthreads();
+            float r1 = 1.f / __builtin_amdgcn_sqrtf(total16(sums) * (1.f / 8192.f) + 1e-8f);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) u[j][k] *= r1;
+                round_bf16x8_inplace(u[j]);
+                float ss = 0.f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float v = al[j][k] * st[j][k] + be[j][k] * u[j][k];
+                    ns[j][k] = v;
+                    ss += v * v;
+                }
+                if (x.aux_out) x.aux_out[b * x.aux_stride_u4 + t + j * 512] = pack_bf16x8(ns[j]);
+                __builtin_memcpy(x.stream + (b * 1024 + t + j * 512) * 8, ns[j], 32);
+                ss = dpp_warp_sum64(ss);
+                if ((t & 63) == 63) sums[16 + j * 8 + (t >> 6)] = ss;
+            }
+            __syncthreads();
+            float r2 = 1.f / __builtin_amdgcn_sqrtf(total16(sums + 16) * (1.f / 8192.f) + 1e-5f);
+            const rsrc_t obuf = make_rsrc(x.out_next);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float w[8]; unpack_bf16x8(nw[j], w);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) ns[j][k] = ns[j][k] * r2 * w[k];
+                const uint4 pkt = pack_bf16x8(ns[j]);
+                if constexpr (SCATTER_OWNERS)
+                    a.send(t + 512 * j, pkt);
+                else
+                    __builtin_amdgcn_raw_buffer_store_b128(
+                        __builtin_bit_cast(u32x4, pkt), obuf,
+                        (b * 1024 + t + j * 512) * 16, 0, 16);
+            }
+            if constexpr (SCATTER_OWNERS) a.sync();
+            a.publish_row32(b, epoch);
+        }
+        return;
+    }
+
+    if (b < ROWS + 64) {
+        const int tile = b - ROWS;
+        const int wave = t >> 6, lane = t & 63, q = lane >> 4, r = lane & 15;
+        const int col0 = a.col.fin.rank * 1024 + tile * 16;
+        const int col = col0 + r;
+        __shared__ uint32_t target;
+        if (t == 0) target = ++a.col.phase[b];
+        const u32x4* wp = a.col.weight + (size_t)col * 512 + wave * 64 + q;
+        u32x4 reg[16];
+#pragma unroll
+        for (int k = 0; k < 16; ++k) reg[k] = __builtin_nontemporal_load(wp + 4 * k);
+        __builtin_amdgcn_sched_barrier(0);
+        __syncthreads();
+        if (t < ROWS) {
+            uint32_t polls = 0;
+            uint64_t start = 0;
+            const rsrc_t mine = make_rsrc(a.col.fin.peers.inbox[a.col.fin.rank]);
+            while (__hip_atomic_load(a.col.phase + t, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != target)
+                check_wait(a.col.fin, mine, polls, start);
+        }
+        __syncthreads();
+        const rsrc_t xbuf = make_rsrc(a.col.fin.out);
+        const int col_u4 = col0 >> 3;
+        for (int m0 = 0; m0 < ROWS; m0 += 16) {
+            if (m0) __syncthreads();
+#pragma unroll
+            for (int row = 0; row < 16; ++row) {
+                sm.x[row][t ^ row] = __builtin_amdgcn_raw_buffer_load_b128(
+                    xbuf, ((m0 + row) * 512 + t) * 16, 0, 16);
+            }
+            __syncthreads();
+            f32x4 acc = {};
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                int pos = wave * 64 + k * 4 + q;
+                b8 xf = __builtin_bit_cast(b8, sm.x[r][pos ^ r]);
+                b8 wf = __builtin_bit_cast(b8, reg[k]);
+                acc = __builtin_amdgcn_mfma_f32_16x16x32_bf16(xf, wf, acc, 0, 0, 0);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int d = 0; d < 4; ++d) sm.red[wave][q * 4 + d][r] = acc[d];
+            __syncthreads();
+            if constexpr (SCATTER_OWNERS) {
+                if (t < 32) {
+                    const int row = t >> 1, half = t & 1;
+                    float vals[8];
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float s = sm.red[0][row][half * 8 + c];
+#pragma unroll
+                        for (int w = 1; w < 8; ++w) s += sm.red[w][row][half * 8 + c];
+                        vals[c] = s;
+                    }
+                    const uint4 pkt = pack_acc(vals);
+                    const int grow = m0 + row;
+                    const int dest = grow / H, lrow = grow % H;
+                    const uint32_t off = a.col.bank * COL_BANK_BYTES + (uint32_t)(lrow * 1024 + col_u4 + half) * 16u;
+                    bst_x4(make_rsrc(a.col.col_peers.inbox[dest]), off, pkt);
+                }
+            } else {
+                // Coalesced sentinel push: 32 threads (16 rows x 2 halves) pack
+                // canonicalized BF16 (no -0.0) and push peer-by-peer!
+                if (t < 32) {
+                    const int row = t >> 1, half = t & 1;
+                    float vals[8];
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float s = sm.red[0][row][half * 8 + c];
+#pragma unroll
+                        for (int w = 1; w < 8; ++w) s += sm.red[w][row][half * 8 + c];
+                        vals[c] = s;
+                    }
+                    const uint4 pkt = pack_acc(vals);
+                    const int grow = m0 + row;
+                    const uint32_t off = a.col.bank * COL_BANK_BYTES + (uint32_t)(grow * 1024 + col_u4 + half) * 16u;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int d = (a.col.fin.rank + tile + j) & 7;
+                        bst_x4(make_rsrc(a.col.col_peers.inbox[d]), off, pkt);
+                    }
+                }
+            }
+        }
+        constexpr int EXTRA = 192 - (256 - ROWS - 64);
+        if (tile >= EXTRA) return;
+        const int id = (256 - ROWS - 64) + tile;
+        __syncthreads();
+        project_qkv_tile_sm<ROWS, H>(a, id % 8 * 24 + id / 8, epoch, sm.qkv);
+        return;
+    }
+
+    const int id = b - (ROWS + 64);
+    project_qkv_tile_sm<ROWS, H>(a, id % 8 * 24 + id / 8, epoch, sm.qkv);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_col_qkv32_bf16(ColQkvArgs a) {
+    finalize_col_qkv_bf16<32, 32, false>(a);
+}
+extern "C" __global__ __launch_bounds__(512, 1) void muse_tp8_fin_col_qkv64_bf16(ColQkvArgs a) {
+    finalize_col_qkv_bf16<64, 8, true>(a);
 }

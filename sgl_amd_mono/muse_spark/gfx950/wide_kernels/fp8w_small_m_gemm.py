@@ -18,8 +18,18 @@ def _fp8_rowmajor_partial(
     BN: tl.constexpr,
     BK: tl.constexpr,
     SK: tl.constexpr,
+    XCD: tl.constexpr = 0,
 ):
-    pn, pk = tl.program_id(0), tl.program_id(1)
+    pid0, pid1 = tl.program_id(0), tl.program_id(1)
+    G0: tl.constexpr = N // BN
+    if XCD == 1 and (G0 * SK) % 8 == 0:
+        hw = pid0 + G0 * pid1
+        per: tl.constexpr = G0 * SK // 8
+        lin = (hw % 8) * per + hw // 8
+        pn = lin % G0
+        pk = lin // G0
+    else:
+        pn, pk = pid0, pid1
     KT_PER: tl.constexpr = K // BK // SK
     m = tl.arange(0, BM)
     kk = tl.arange(0, BK)
@@ -127,3 +137,56 @@ def fp8_gemm_partials(xq, fp8_weight):
         matrix_instr_nonkdim=16,
     )
     return partials, ws, 2
+
+
+def bf16_unpool_partials(x, weight, out=None):
+    """Two FP32 K halves of BF16 unpool ``x @ weight.T`` ([M, 4096] @ [8192, 4096].T)."""
+    m, k = x.shape
+    n = weight.shape[0]
+    assert (n, k) == (8192, 4096) and x.dtype == weight.dtype == torch.bfloat16
+    bm = min(64, max(16, triton.next_power_of_2(m)))
+    bn = 64
+    bk = 256 if bm <= 32 else 128
+    warps = 4 if bm <= 32 else 8
+    partials = (
+        out
+        if out is not None
+        else torch.empty((2, m, n), device=x.device, dtype=torch.float32)
+    )
+    if m <= 64:
+        _fp8_rowmajor_partial[(n // bn, 2)](
+            x,
+            weight,
+            partials,
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            bk,
+            2,
+            1 if bm <= 32 else 0,
+            num_warps=warps,
+            num_stages=3,
+            matrix_instr_nonkdim=16,
+        )
+    else:
+        _fp8_rowmajor_3d[(n // bn, 2, triton.cdiv(m, bm))](
+            x,
+            weight,
+            partials,
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            bk,
+            2,
+            False,
+            x,
+            x,
+            num_warps=warps,
+            num_stages=3,
+            matrix_instr_nonkdim=16,
+        )
+    return partials
