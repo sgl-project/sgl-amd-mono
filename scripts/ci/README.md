@@ -289,7 +289,9 @@ warn. A dispatch with
   hold both GPU runners for most of a day. To run it on such a PR anyway, run the
   workflow by hand with `models`;
 - a model whose tests changed (`test/...`) but not its package code runs neither:
-  the served kernels are the base branch's;
+  the served kernels are the base branch's. A change to `test/e2e/monokernel_launch.py`
+  counts as a test change for each PR model whose serving tests import it on
+  the base branch;
 - every PR runs `common`, before any model.
 
 ### Sides
