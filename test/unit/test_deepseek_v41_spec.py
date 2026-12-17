@@ -5,6 +5,7 @@ and its model refusal reasons; SGLang checks its declared requirements, as for e
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 try:
@@ -131,6 +132,71 @@ def test_model_reasons(monkeypatch):
     layers[24] = _layer(24, indexer=no_gemv, freqs_cis=rope)
     reasons = dsv41.SPEC.model_disable_reasons(model, FLASH, seen)
     assert [r.split(":")[0] for r in reasons] == ["layer 20", "layer 24"], reasons
+
+
+def _wide_server(monkeypatch, *, tp=4, missing=None):
+    """SGLANG_AMD_MONO_ASM_WIDE=1 on a published TP ``tp`` decode server without speculation,
+    decode graphs at 8, 64 and 128 requests; ``missing``: the tools not found."""
+    import sglang.srt.runtime_context as rc
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    from sgl_amd_mono.deepseek_v41.asm.kernels import build
+
+    decode = SimpleNamespace(backend=Backend.FULL, bs=[8, 64, 128])
+    exec_ = SimpleNamespace(
+        graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+    )
+    spec = SimpleNamespace(
+        speculative_algorithm=None, speculative_num_draft_tokens=None
+    )
+    ctx = SimpleNamespace(is_config_namespace_published=lambda name: True)
+    monkeypatch.setattr(dsv41, "WIDE", True)
+    monkeypatch.setattr(rc, "get_context", lambda: ctx)
+    monkeypatch.setattr(rc, "get_exec", lambda: exec_)
+    monkeypatch.setattr(rc, "get_spec", lambda: spec)
+    monkeypatch.setattr(rc, "get_parallel", lambda: SimpleNamespace(tp_size=tp))
+    monkeypatch.setattr(build, "toolchain_missing", lambda: missing)
+
+
+def test_the_wide_path_takes_the_decode_graphs_above_48_rows(monkeypatch):
+    _wide_server(monkeypatch)
+    assert dsv41.SPEC.widths("gfx950") == (*range(1, 49), 64, 128)
+
+
+def test_the_wide_path_stays_off_where_it_cannot_run(monkeypatch, caplog):
+    # the monokernel keeps its widths; steps above 48 rows run SGLang's layers
+    for tp, missing, why in ((2, None, "need TP4"), (4, "clang", "needs clang")):
+        _wide_server(monkeypatch, tp=tp, missing=missing)
+        caplog.clear()
+        assert dsv41.SPEC.widths("gfx950") == tuple(range(1, 49))
+        assert why in caplog.text
+
+
+def test_the_wide_path_refuses_no_model(monkeypatch):
+    _wide_server(monkeypatch, tp=2, missing="clang and lld")
+    layers = [_layer(i, n_local_heads=32) for i in range(40)]
+    model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    seen = {
+        ("shared expert fp8", i, p, k): None
+        for i in range(40)
+        for p in dsv41._SHARED
+        for k in ("weight", "scale")
+    }
+    assert dsv41.SPEC.model_disable_reasons(model, FLASH, seen) == []
+
+
+def test_a_step_above_48_rows_needs_the_asm_layers():
+    rows = torch.empty(dsv41.MONO_MAX + 1, 1)
+    with pytest.raises(RuntimeError, match="no asm decode layers"):
+        dsv41._launch(
+            runner=None,
+            L=SimpleNamespace(i=3, swa=object()),
+            plan=None,
+            positions=None,
+            forward_batch=None,
+            pending_post=(None, rows, None, None),
+            prev_pre=None,
+        )
 
 
 def test_pd_runs_on_a_mori_decode_server_only():
