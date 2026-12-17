@@ -92,6 +92,15 @@ combine-gate partials.
 6. `stage_qsa_merge`: combine the chunk partials, sigmoid output gate.
 7. `stage_out_proj`: per-row FP8 quantization, W8A8 `o_proj`, HC combine.
 
+With 1 or 2 requests (`layout.qsa_hoist`, 1-8 rows) the index chain goes first: qsa_proj's round 0 holds the KV and
+index tiles, the chain (scores, select, merge-select) runs on the CTAs `[sbase, 256)` right after it, and the q / gate
+tiles of the later rounds run on the CTAs `[0, sbase)` after the chain. The index prep runs inside the scores there:
+every scores CTA normalizes and ropes the index q rows and compresses the groups completing in the batch itself, and
+the ring / RoPE-position / compressed-key stores move to `stage_qsa_prep(..., "writes")` after the attention, once
+every read of them is done. Every wait still targets an earlier stage of the layer's one stage order, so no wait
+can deadlock; every value is computed by the same code with the same reduction trees, only on other CTAs and in
+another order, so the outputs are bitwise those of the plain order.
+
 **MoE block:**
 
 1. `stage_mix` (MoE-side HC mixer), as above.
@@ -244,8 +253,9 @@ a warmup builds are the ones its graph capture finds.
   shuffles and that the layout constants match SGLang's AITER MoE weight sizes.
 - **Kernel test** (`test/kernels/test_qwen38_flash_next_launches.py`, one gfx950 GPU, no checkpoint: 12 layers and an
   MTP head of random weights in SGLang's post-load layouts): every launch kind (prelude, PLE, middle, final mixer, MTP
-  draft extend and decode) at 1 and 8 requests and 7 padded to 8, verify steps on MRoPE positions, each on an 8-slot
-  and on SGLang's 4-slot index-key ring. Each step leaves
+  draft extend and decode) at 1, 2 and 8 requests (1 and 2 also deep in a long context, where the hoisted index
+  chain's scores spill past its CTAs) and 7 padded to 8, verify steps on MRoPE positions, each on an 8-slot and on
+  SGLang's 4-slot index-key ring. Each step leaves
   the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
   and a padded one's layer 0-3 states but KV slot 0 (see Limitations); the prelude's n-gram embedding and context are
   bitwise a torch reference's; every MoE block matches an f32 router and an a16w4 torch MoE; every compressed index key

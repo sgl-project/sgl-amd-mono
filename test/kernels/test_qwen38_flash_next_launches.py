@@ -4,8 +4,9 @@ SGLang's post-load gfx950 layouts (no checkpoint): 12 layers (launches [0], [1-3
 with the PLE, [4-7], [8-11] with the final mixer) and the MTP head, on pools of
 SGLang's shapes with random state, with an 8-slot and SGLang's 4-slot index-key
 ring (``RINGS``). Verify steps (prelude, PLE, middle, final-mixer
-launches, MRoPE positions) of 1, 8 and 7 + 1 pad requests, MTP draft extend and
-decode steps of 1 and 8. Every step leaves the error words zero and its outputs
+launches, MRoPE positions) and MTP draft extend and decode steps of 1, 2 and 8
+requests (1 and 2 also deep in a long context), verify steps also of 7 + 1 pad
+requests. Every step leaves the error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's
 ring, its scratch rows), also from a CUDA graph, which replays an unpadded step
 bitwise and a padded one's layers 0-3 states but KV slot 0 (see the README's
@@ -54,7 +55,7 @@ RINGS = (8, 4)
 KINDS = ["qsa" if i % 4 == 3 else "gdn" for i in range(12)]
 EOS, VOCAB = 248044, 248320
 L, MAX_R = 4, 8  # verify rows a request (3 draft steps + 1), requests
-REQUESTS = (1, 8)  # 7 + 1 pad builds the launches of 8
+REQUESTS = (1, 2, 8)  # 7 + 1 pad builds the launches of 8
 # request r's context: every context % 4, past one 8192-block index segment, and a
 # step crossing the first segment boundary
 CONTEXTS = (60, 1203, 9000, 70001, 32766, 2048, 140003, 60)
@@ -294,20 +295,24 @@ class Pools:
         return out
 
 
-def step_batch(R: int, rows: int = L, seed: int = 1, pads: int = 0) -> SimpleNamespace:
-    """SGLang's forward batch fields of a step of the first R requests, ``rows`` rows
-    each at their next positions, and ``pads`` pad requests as SGLang pads a graph's
-    batch (request slot 0, KV slot 0, position 0, a sequence of 1)."""
-    ctx, pad = CONTEXTS[:R], [0] * pads * rows
+def step_batch(
+    R: int, rows: int = L, seed: int = 1, pads: int = 0, first: int = 0
+) -> SimpleNamespace:
+    """SGLang's forward batch fields of a step of the R requests from request ``first``
+    on, ``rows`` rows each at their next positions, and ``pads`` pad requests as SGLang
+    pads a graph's batch (request slot 0, KV slot 0, position 0, a sequence of 1)."""
+    own = range(first, first + R)
+    ctx, pad = [CONTEXTS[r] for r in own], [0] * pads * rows
     ids = torch.randint(0, 248000, ((R + pads) * rows,), generator=gen(seed), device=DEV)  # fmt: skip
     ids[1:2] = EOS  # an n-gram across an EOS
     pos = [c + j for c in ctx for j in range(rows)]
-    locs = [b + c + j for b, c in zip(BASES, ctx) for j in range(rows)]
-    reqs = [2 * r + 3 for r in range(R)] + [0] * pads
+    locs = [BASES[r] + CONTEXTS[r] + j for r in own for j in range(rows)]
+    reqs = [2 * r + 3 for r in own] + [0] * pads
     pos = torch.tensor(pos + pad, device=DEV)
     # the MRoPE positions [3, S]: a view of SGLang's [3, max tokens] graph buffer
     mrope = torch.zeros(3, MAX_R * L, dtype=torch.int64, device=DEV)[:, : pos.numel()]
     return SimpleNamespace(
+        first=first,
         batch_size=R + pads,
         input_ids=ids,
         positions=pos,
@@ -458,17 +463,18 @@ def _check_qsa(m, b, pads: int) -> None:
     Every RoPE row the step wrote holds its token's position."""
     pools, R = m.pools, b.batch_size - pads
     rows, ring, cs = b.input_ids.numel() // b.batch_size, pools.ring, cos_sin().float()
+    own = range(b.first, b.first + R)
     rp = pools.qsa_rope_position_buffer
-    for r, c in enumerate(CONTEXTS[:R]):
-        q = pools.reqs[r]
+    for r in own:
+        q, c = pools.reqs[r], CONTEXTS[r]
         for p in range(c, c + rows):
             assert (rp[q * ring + p % ring] == p).all().item(), (
                 f"request {r}: RoPE row of position {p} holds {rp[q * ring + p % ring].tolist()}"
             )
     for i, kv in pools.kv.items():
         w = 1 + m.iknorm[i].float()
-        for r, c in enumerate(CONTEXTS[:R]):
-            q = pools.reqs[r]
+        for r in own:
+            q, c = pools.reqs[r], CONTEXTS[r]
             for ps in range(c - 3 + (3 - c) % 4, c + rows - 3, 4):  # group starts
                 mem = [(m.snap[f"L{i}.ring"] if p < c else kv.ring)[q * ring + p % ring, 0]
                        for p in range(ps, ps + 4)]  # fmt: skip
@@ -583,10 +589,12 @@ def _check_moe(runner, key, tag: int, blocks: list) -> None:
 
 
 @pytest.mark.parametrize(
-    "requests,pads", [(1, 0), (8, 0), (7, 1)], ids=["R=1", "R=8", "R=7+1 pad"]
+    "requests,pads,first",
+    [(1, 0, 0), (2, 0, 0), (8, 0, 0), (7, 1, 0), (1, 0, 6), (2, 0, 3)],
+    ids=["R=1", "R=2", "R=8", "R=7+1 pad", "R=1 ctx 140003", "R=2 ctx 70001"],
 )
-def test_verify_step(target, requests, pads):
-    b = step_batch(requests, seed=requests, pads=pads)
+def test_verify_step(target, requests, pads, first):
+    b = step_batch(requests, seed=requests, pads=pads, first=first)
     plans = target.runner.plans
 
     def check(key, tag):
@@ -600,9 +608,14 @@ def test_verify_step(target, requests, pads):
 
 
 @pytest.mark.parametrize("rows", [L, 1], ids=["extend", "decode"])
-@pytest.mark.parametrize("requests", REQUESTS, ids=["R=1", "R=8"])
-def test_draft_step(draft, requests, rows):
-    b = step_batch(requests, rows, seed=10 + requests)
+@pytest.mark.parametrize(
+    "requests,first",
+    [(1, 0), (2, 0), (8, 0), (1, 1), (1, 6), (2, 3)],
+    # a decode at 1203 / 140003 completes an index-key group (the hoisted draft's inline compression)
+    ids=["R=1", "R=2", "R=8", "R=1 ctx 1203", "R=1 ctx 140003", "R=2 ctx 70001"],
+)
+def test_draft_step(draft, requests, first, rows):
+    b = step_batch(requests, rows, seed=10 + requests, first=first)
     hs = torch.randn(requests * rows, HC_DIM, generator=gen(11), device=DEV).bfloat16()
 
     def check(key, tag):
