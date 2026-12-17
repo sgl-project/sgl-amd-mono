@@ -166,18 +166,19 @@ class ErgoRunner:
                 fault_after=fault[1],
                 swa_attn=True,
             )
-            key_global = K.LayerBuild(
-                tokens=s,
-                tp=tp,
-                eps=m.norm.eps,
-                fault_site=fault[0],
-                fault_after=fault[1],
-                global_attn=True,
-                global_scale_log2e=g_scale_log2e,
-            )
             self.keys[s] = key
             self.keys_swa[s] = key_swa
-            self.keys_global[s] = key_global
+            if K.GA.supports(s):
+                key_global = K.LayerBuild(
+                    tokens=s,
+                    tp=tp,
+                    eps=m.norm.eps,
+                    fault_site=fault[0],
+                    fault_after=fault[1],
+                    global_attn=True,
+                    global_scale_log2e=g_scale_log2e,
+                )
+                self.keys_global[s] = key_global
             self.scratch[s] = torch.zeros(
                 K.scratch_bytes(K.scratch_layout(s, tp)),
                 dtype=torch.uint8,
@@ -186,7 +187,8 @@ class ErgoRunner:
             self.outputs[s] = [self._buffers(s, device) for _ in range(2)]
             compile_only(K.build_layer(key))
             compile_only(K.build_layer(key_swa))
-            compile_only(K.build_layer(key_global))
+            if s in self.keys_global:
+                compile_only(K.build_layer(self.keys_global[s]))
         self.weights = {}
         self.rope = {}
         table = next(
@@ -296,6 +298,7 @@ class ErgoRunner:
                         )
                 elif (
                     _USE_GLOBAL_ENV
+                    and s in self.keys_global
                     and qkv is not None
                     and kv == 2
                     and forward_batch.forward_mode.is_target_verify()

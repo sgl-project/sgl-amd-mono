@@ -4,19 +4,21 @@
 Muse K-attn style wave-parallel architecture for Ergo's 16 global layers
 (head_dim=128, GQA=8, FP8 E4M3 KV cache, BF16 Q/K_ext/V_ext):
 
-  - Stage A (CTAs 0 .. na - 1): N_PRE prefix splits (192 for s=7, 127 for s=14)
-    + 1 causal draft-draft split per (req, kvh).
+  - Stage A (CTAs 0 .. na - 1): `N_PRE = BLOCKS // n_pairs - 1` prefix splits
+    (255 for TP8 s=7, 127 for TP8 s=14 or TP4 s=7, 63 for TP4 s=14) + 1 causal
+    draft-draft split per `(req, kvh)`, so `na <= BLOCKS` for every supported
+    `(tp, s)` pair (`l_ext_max <= 8`).
     Inside each prefix CTA, all 8 waves split the prefix keys independently
-    (256 keys per chunk = 8 waves x 32 keys, ZERO `gpu.barrier()` in the loop).
+    (256 keys per chunk = 8 waves x 32 keys, zero `gpu.barrier()` in the loop).
     Each lane loads 32 contiguous FP8 bytes of K and V in two 16-byte `dwordx4`
     loads (128-byte coalesced cache lines per token), converts K directly in
     registers via hardware `cvt_scalef32_pk_bf16_fp8` (no K LDS), stages FP8 V
     into a wave-private 4 KB LDS slice, and runs 4 Q-tiles (all 8 Q heads x
-    l_ext <= 7) against the single HBM read. At loop exit, 8 waves merge in LDS
-    and write one partial `(m, l, O)` per split.
+    `l_ext <= 8`) against the single HBM read. At loop exit, 8 waves merge in
+    LDS and write one normalized BF16 partial `(m, l, O)` per split.
   - Stage B (S * H_Q CTAs): all 8 waves reduce the N_SPLITS partials in parallel
-    (24-25 splits/wave, 2 dims/lane), merge across 8 waves in LDS, and write
-    BF16 `corebuf[S, H_Q * 128]` at device scope.
+    with batched 8-split loads, merge across 8 waves in LDS, and write BF16
+    `corebuf[S, H_Q * 128]` at device scope.
 """
 
 import flydsl.expr as fx
@@ -61,18 +63,21 @@ def req_geom(s: int):
     return 1, s
 
 
+def supports(s: int) -> bool:
+    """True when every request fits in the 8-row per-head Q tile (`s=7, 14`, not `s=9`)."""
+    _, l_ext_max = req_geom(s)
+    return l_ext_max <= 8
+
+
 def n_pairs(s: int, tp: int) -> int:
     n_req, _ = req_geom(s)
     return n_req * L.kvh(tp)
 
 
 def prefix_splits(s: int, tp: int) -> int:
+    """Prefix splits per (req, kvh) so `n_pairs * (n_pre + 1) <= BLOCKS` always holds."""
     np_ = n_pairs(s, tp)
-    if np_ == 1:
-        return 255  # 256 Stage-A CTAs = 100% of all 256 CUs on MI355X!
-    if np_ == 2:
-        return 127  # 2 * 128 = 256 Stage-A CTAs
-    return 64
+    return max(1, BLOCKS // np_ - 1)
 
 
 def n_splits(s: int, tp: int) -> int:
@@ -80,7 +85,9 @@ def n_splits(s: int, tp: int) -> int:
 
 
 def stage_a_ctas(s: int, tp: int) -> int:
-    return n_pairs(s, tp) * n_splits(s, tp)
+    ctas = n_pairs(s, tp) * n_splits(s, tp)
+    L.need(ctas <= BLOCKS, f"global_attn stage_a_ctas {ctas} > BLOCKS ({BLOCKS})")
+    return ctas
 
 
 def stage_b_ctas(s: int, tp: int) -> int:
@@ -275,11 +282,7 @@ def _stage_a_prefix(
     scale = fx.Float32(c["global_scale_log2e"])
     neg_inf = fx.Float32(-1e30)
 
-    # Wave processes 4 Q-tiles (tiles 0..3) sequentially? No: process 2 Q-tiles at a time
-    # or all 4 Q-tiles in 2 passes? Wait: if we process 4 Q-tiles inside ONE K/V load,
-    # we only read HBM ONCE! And Q stays in LDS (0 Q VGPRs!).
-    # Wait: 4 tiles x 8 d_tiles x 4 floats = 128 O VGPRs -> fits in 256 VGPRs easily!
-    # Let's keep O for 2 tiles (64 VGPRs) or 4 tiles (128 VGPRs) — test 4 tiles in registers!
+    # Keep 4 Q-tiles x 8 d_tiles (128 FP32 VGPRs) in registers; Q stays in LDS.
     m_r0, l_r0 = neg_inf, fx.Float32(0.0)
     m_r1, l_r1 = neg_inf, fx.Float32(0.0)
     m_r2, l_r2 = neg_inf, fx.Float32(0.0)
@@ -373,9 +376,7 @@ def _stage_a_prefix(
             fp8_to_bf16x8(k1_b[2], k1_b[3]),
         ]
 
-        # Pre-load transposed FP8 V into registers? 8 d_tiles x 4 i32 = 32 VGPRs?
-        # Even cleaner: load V_lds inside d_tile loop (hits wave-private LDS, 0 bank conflicts!)
-        # For each of the 4 Q-tiles (2 Q heads x 8 rows = 16 rows):
+        # Process all 4 Q-tiles against the single HBM K/V load.
         m_runs = [m_r0, m_r1, m_r2, m_r3]
         l_runs = [l_r0, l_r1, l_r2, l_r3]
         p_vecs = []
@@ -732,6 +733,7 @@ def _stage_b(c, row_idx, s, tp):
 def run_global_attn(c):
     """Run fused global FP8-KV attention across all 256 CTAs into `c['corebuf']`."""
     s, tp, bid, tid = c["S"], c["tp"], c["bid"], c["tid"]
+    L.need(supports(s), f"global_attn requires l_ext_max <= 8, got s={s}")
     na = stage_a_ctas(s, tp)
     nb = stage_b_ctas(s, tp)
     if const_expr(na + nb <= BLOCKS):
