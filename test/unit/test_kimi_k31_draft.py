@@ -952,10 +952,11 @@ def test_build_votes_and_draft_forward_routing():
             )
         for _ in range(2):
             wrapped.forward(good_plan, None, pos7, None, input_embeds=x_ok.float())
-        assert adapter_calls == [
+        one_step = [
             (model.input_adapter, torch.bfloat16, False),
             (model.output_adapter, torch.bfloat16, False),
-        ] * 2
+        ]
+        assert adapter_calls == one_step * 2
         report.assert_called_once()
         assert report.call_args.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
     assert out.next_token_logits is None
