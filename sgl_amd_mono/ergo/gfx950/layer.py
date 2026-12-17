@@ -721,7 +721,7 @@ def run_layer(
     missing = set(ABI) - set(vals)
     L.need(not missing, f"missing launch arguments {sorted(missing)}")
     # A plain JitFunction invocation retraces before looking up the binary
-    # on FlyDSL 0.5.5. Keep a compiled callable per LayerBuild across layers.
+    # on FlyDSL 0.5.0+. Keep a compiled callable per LayerBuild across layers.
     _run_compiled(
         build_layer(key), *[vals[n] for n in ABI], torch.cuda.current_stream()
     )

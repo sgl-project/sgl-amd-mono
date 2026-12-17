@@ -2,8 +2,7 @@
 
 This plugin serves the native [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo)
 checkpoint with [Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark).
-It requires SGLang's gfx950 Ergo path, AITER, FlyDSL 0.5.5 and the
-[amd-kernels](https://github.com/Inferact/amd-kernels) ReLU² expert package.
+It requires upstream SGLang's gfx950 Ergo path, AITER, and FlyDSL 0.5.0+.
 Use [the recipe](../../test/e2e/ergo_server.py) with
 `--enable-amd-monokernel`. The flag is optional: with it off the normal
 SGLang model uses the same loaded weights.
@@ -13,7 +12,7 @@ SGLANG_USE_AITER=1 ROCM_QUICK_REDUCE_QUANTIZATION=NONE ROCM_QUICK_REDUCE_CAST_BF
 python -m sglang.launch_server \
   --model-path Amazon-FMR/Ergo --trust-remote-code \
   --tp-size 8 --ep-size 8 --shared-experts-tp-size 8 \
-  --attention-backend triton --enable-fp32-lm-head --kv-cache-dtype bf16 \
+  --attention-backend triton --enable-fp32-lm-head --kv-cache-dtype fp8_e4m3 \
   --speculative-algorithm DSPARK --speculative-dspark-block-size 6 \
   --speculative-draft-model-path Amazon-FMR/Ergo-dspark \
   --speculative-draft-kv-cache-dtype bf16 --enable-amd-monokernel \

@@ -22,7 +22,7 @@ ARGS = [
     "--attention-backend",
     "triton",
     "--kv-cache-dtype",
-    "bf16",
+    "fp8_e4m3",
     "--enable-fp32-lm-head",
     "--speculative-algorithm",
     "DSPARK",
