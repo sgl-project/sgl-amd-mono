@@ -9,7 +9,6 @@ against SGLang's forward. A stalled wait stops the server before any token of th
 failed step is sent.
 """
 
-import os
 import random
 import re
 import tempfile
@@ -19,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import requests
+from monokernel_launch import launch
 from qwen38_flash_next_server import ARGS, ENV, MODEL
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
@@ -27,12 +27,10 @@ from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
 # a cold FlyDSL cache compiles each batch size's launches at its first forward
-LAUNCH_TIMEOUT = 3600
 # 5-shot chat GSM8K, 200 questions, at 1 / 4 / 16 requests, two runs a path: 0.98
 # / 0.98 / 0.97 and 0.985 / 0.975 / 0.98 with the monokernel, 0.98 / 0.985 / 0.975
 # and 0.97 / 0.965 / 0.985 on the normal path; accept length 3.09 with the
@@ -50,15 +48,7 @@ PASSKEY_FILLER = (
 
 
 def _launch(extra_env=None, extra_args=(), log=None):
-    env = {**os.environ, **ENV, **(extra_env or {})}
-    return popen_launch_server(
-        MODEL,
-        DEFAULT_URL_FOR_TEST,
-        timeout=LAUNCH_TIMEOUT,
-        other_args=ARGS + ["--enable-amd-monokernel", *extra_args],
-        env=env,
-        return_stdout_stderr=log,
-    )
+    return launch(MODEL, ARGS, ENV, extra_env=extra_env, extra_args=extra_args, log=log)
 
 
 def _logs(files) -> str:

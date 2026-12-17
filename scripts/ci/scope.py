@@ -12,6 +12,7 @@ a JSON list of {model, checks}, the checks comma-separated), ``common_checks``,
 """
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -62,6 +63,19 @@ TESTS_ONLY = (
 SPEED_ONLY = "no server-accuracy"
 
 
+def uses_launch_helper(test: str) -> bool:
+    # Inspect the base checkout's wrappers without importing their GPU dependencies.
+    source = Path(__file__).resolve().parents[2] / test
+    for node in ast.walk(ast.parse(source.read_bytes(), filename=str(source))):
+        if isinstance(node, ast.ImportFrom) and node.module == "monokernel_launch":
+            return True
+        if isinstance(node, ast.Import) and any(
+            alias.name == "monokernel_launch" for alias in node.names
+        ):
+            return True
+    return False
+
+
 def models_for(files):
     """The models a file list runs: {model: (why, speed, accuracy)}, the last two
     as ``models.checks_for`` takes them. Every model job runs server-startup,
@@ -89,6 +103,11 @@ def models_for(files):
         for key, m in PR_MODELS.items()
         if set(m["packages"]) & tests
     }
+    if "test/e2e/monokernel_launch.py" in changed:
+        why = f"monokernel_launch.py changed; {TESTS_ONLY}"
+        for key, m in PR_MODELS.items():
+            if any(uses_launch_helper(test) for test in m["e2e_tests"]):
+                models.setdefault(key, (why, False, False))
     shared = sorted({f for f in changed if f.startswith(SHARED_PATHS)})
     if shared:
         why = f"shared code changed ({', '.join(shared[:3])})"

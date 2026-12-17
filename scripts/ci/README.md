@@ -288,8 +288,10 @@ warn. A dispatch with
   refactor or an API move across packages: `server-accuracy` on every model would
   hold both GPU runners for most of a day. To run it on such a PR anyway, run the
   workflow by hand with `models`;
-- a model whose tests changed (`test/...`) but not its package code runs neither:
-  the served kernels are the base branch's;
+- if only tests change, CI skips `server-speed` and `server-accuracy`. The
+  kernels are the same as on the base branch.
+- if only `test/e2e/monokernel_launch.py` changes, CI checks the imports on
+  the base branch. CI runs the tests for each PR model that uses this helper.
 - every PR runs `common`, before any model.
 
 ### Sides
