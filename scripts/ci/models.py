@@ -204,6 +204,7 @@ MODELS = {
         "kernel_tests": [
             "test/kernels/test_ergo_kernels.py",
             "test/kernels/test_ergo_swa_draft_kernels.py",
+            "test/kernels/test_ergo_global_attn_kernels.py",
         ],
         "e2e_tests": ["test/e2e/test_ergo_server.py"],
         "microbench": [
