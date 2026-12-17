@@ -144,7 +144,7 @@ def o_issue(c):
     s, tid, core_k = c["S"], c["tid"], c["core"]
     if s <= L.TILE_M:
         words = s * core_k // 8
-        cm = CM_DEV if c.get("swa_attn", False) else 0
+        cm = CM_DEV if (c.get("swa_attn", False) or c.get("global_attn", False)) else 0
         core = [
             fx.Vector(
                 bo.buffer_load(

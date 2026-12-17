@@ -52,6 +52,7 @@ from sgl_amd_mono.ergo.gfx950.stages import boundary as B
 from sgl_amd_mono.ergo.gfx950.stages import experts as E
 from sgl_amd_mono.ergo.gfx950.stages import front as F
 from sgl_amd_mono.ergo.gfx950.stages import gemv
+from sgl_amd_mono.ergo.gfx950.stages import global_attn as GA
 from sgl_amd_mono.ergo.gfx950.stages import route as R
 from sgl_amd_mono.ergo.gfx950.stages import shared as SH
 from sgl_amd_mono.ergo.gfx950.stages import swa_attn as SWA
@@ -83,6 +84,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     timeline: bool = False
     # True: run fused SWA-512 BF16 attention at layer entry into `corebuf`
     swa_attn: bool = False
+    # True: run fused global FP8-KV attention at layer entry into `corebuf`
+    global_attn: bool = False
+    global_scale_log2e: float = (128**-0.5) * GA.LOG2E
 
 
 ABI = (
@@ -170,8 +174,8 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
             "rstd": picks,
             "fpart": s * qr * F.PARTS,
             "outf": NRED,
-            "af": SWA.stage_a_ctas(s, tp),
-            "cf": SWA.stage_b_ctas(s, tp),
+            "af": max(SWA.stage_a_ctas(s, tp), GA.stage_a_ctas(s, tp)),
+            "cf": max(SWA.stage_b_ctas(s, tp), GA.stage_b_ctas(s, tp)),
         }.items()
     )
     for name, nbytes in (
@@ -182,9 +186,9 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
-        ("apart", SWA.apart_bytes(s, tp)),
-        ("apart_ml", SWA.apart_ml_bytes(s, tp)),
-        ("corebuf", SWA.corebuf_bytes(s, tp)),
+        ("apart", max(SWA.apart_bytes(s, tp), GA.apart_bytes(s, tp))),
+        ("apart_ml", max(SWA.apart_ml_bytes(s, tp), GA.apart_ml_bytes(s, tp))),
+        ("corebuf", max(SWA.corebuf_bytes(s, tp), GA.corebuf_bytes(s, tp))),
         ("tl", BLOCKS * TL_POINTS * 8),
     ):
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
@@ -291,12 +295,17 @@ def build_layer(key: LayerBuild):
     class SwaLds:
         swa: fx.Array[fx.Int32, SWA.swa_lds_words() if key.swa_attn else 1, 16]
 
+    @fx.struct
+    class GAttnLds:
+        gattn: fx.Array[fx.Int32, GA.global_lds_words() if key.global_attn else 1, 16]
+
     @fx.union
     class StageLds:
         o: OLds
         xq: XqLds
         y: YLds
         swa: SwaLds
+        gattn: GAttnLds
 
     @fx.struct
     class Smem:
@@ -315,7 +324,7 @@ def build_layer(key: LayerBuild):
     fault_site = key.fault_site or None
     name = (
         f"ergo_mono_layer_tp{tp}_s{s}"
-        + ("_swa" if key.swa_attn else "")
+        + ("_swa" if key.swa_attn else ("_global" if key.global_attn else ""))
         + ("" if key.upto == "all" else f"_{key.upto}")
     )
 
@@ -418,7 +427,10 @@ def build_layer(key: LayerBuild):
                 "xq_lds": st_lds.xq.peek().xq.ptr,
                 "y_lds": st_lds.y.peek().y.ptr,
                 "swa_lds": st_lds.swa.peek().swa.ptr,
+                "gattn_lds": st_lds.gattn.peek().gattn.ptr,
                 "swa_attn": key.swa_attn,
+                "global_attn": key.global_attn,
+                "global_scale_log2e": key.global_scale_log2e,
                 "ssq_lds": lds.ssq.ptr,
                 "rstd_lds": lds.rstd.ptr,
                 "stats": lds.stats.ptr,
@@ -486,6 +498,9 @@ def build_layer(key: LayerBuild):
             stamp(c, 0)
             if const_expr(key.swa_attn):
                 SWA.run_swa_attn(c)
+                c["args"]["core"] = c["corebuf"]
+            if const_expr(key.global_attn):
+                GA.run_global_attn(c)
                 c["args"]["core"] = c["corebuf"]
             is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
             is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
@@ -702,7 +717,7 @@ def run_layer(
         vals.update(dict.fromkeys(("w_qkv", "q_norm_w", "k_norm_w", "cos_sin"), 0))
     if not kv:
         vals.update(dict.fromkeys(("k_cache", "v_cache", "slot_mapping"), 0))
-    if not key.swa_attn:
+    if not (key.swa_attn or key.global_attn):
         vals.update(
             dict.fromkeys(
                 (

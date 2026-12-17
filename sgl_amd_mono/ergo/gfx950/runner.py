@@ -21,6 +21,7 @@ from . import layout as L
 
 logger = logging.getLogger(__name__)
 _USE_SWA_ENV = os.environ.get("SGLANG_AMD_MONO_ERGO_SWA", "1") != "0"
+_USE_GLOBAL_ENV = os.environ.get("SGLANG_AMD_MONO_ERGO_GLOBAL", "1") != "0"
 
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel",),
@@ -134,9 +135,21 @@ class ErgoRunner:
         fault = guard.fault_injection(self.rank) or (0, 0)
         self.keys = {}
         self.keys_swa = {}
+        self.keys_global = {}
         self._logged_swa = False
+        self._logged_global = False
         self.scratch = {}
         self.outputs = {}
+        # Global attention scale (all global layers share the same scaling)
+        g_scaling = next(
+            (
+                blk.attention.attn.scaling
+                for blk in m.layers
+                if blk.attention.attn.sliding_window_size == -1
+            ),
+            L.HEAD_DIM**-0.5,
+        )
+        g_scale_log2e = float(g_scaling) * K.GA.LOG2E
         for s in ctx.widths:
             key = K.LayerBuild(
                 tokens=s,
@@ -153,8 +166,18 @@ class ErgoRunner:
                 fault_after=fault[1],
                 swa_attn=True,
             )
+            key_global = K.LayerBuild(
+                tokens=s,
+                tp=tp,
+                eps=m.norm.eps,
+                fault_site=fault[0],
+                fault_after=fault[1],
+                global_attn=True,
+                global_scale_log2e=g_scale_log2e,
+            )
             self.keys[s] = key
             self.keys_swa[s] = key_swa
+            self.keys_global[s] = key_global
             self.scratch[s] = torch.zeros(
                 K.scratch_bytes(K.scratch_layout(s, tp)),
                 dtype=torch.uint8,
@@ -163,6 +186,7 @@ class ErgoRunner:
             self.outputs[s] = [self._buffers(s, device) for _ in range(2)]
             compile_only(K.build_layer(key))
             compile_only(K.build_layer(key_swa))
+            compile_only(K.build_layer(key_global))
         self.weights = {}
         self.rope = {}
         table = next(
@@ -221,6 +245,7 @@ class ErgoRunner:
             else:
                 a = layer.attention
                 use_swa = False
+                use_global = False
                 swa_args = {}
                 if (
                     _USE_SWA_ENV
@@ -269,9 +294,58 @@ class ErgoRunner:
                             kv_indptr=w_indptr,
                             kv_indices=w_indices,
                         )
+                elif (
+                    _USE_GLOBAL_ENV
+                    and qkv is not None
+                    and kv == 2
+                    and forward_batch.forward_mode.is_target_verify()
+                    and a.attn.sliding_window_size == -1
+                    and getattr(a.attn, "k_scale_float", None) in (None, 1.0)
+                    and getattr(a.attn, "v_scale_float", None) in (None, 1.0)
+                    and getattr(backend, "forward_metadata", None) is not None
+                ):
+                    fm = backend.forward_metadata
+                    g_indptr = fm.kv_indptr
+                    g_indices = fm.kv_indices
+                    qo_indptr = fm.qo_indptr
+                    kc_cur = backend.kv_layers.read(a.attn.layer_id).key()
+                    vc_cur = backend.kv_layers.read(a.attn.layer_id).value()
+                    if (
+                        g_indptr is not None
+                        and g_indices is not None
+                        and qo_indptr is not None
+                        and g_indptr.dtype == torch.int32
+                        and g_indices.dtype == torch.int64
+                        and qo_indptr.dtype == torch.int64
+                        and kc_cur.dtype == torch.float8_e4m3fn
+                        and vc_cur.dtype == torch.float8_e4m3fn
+                        and kc_cur.is_contiguous()
+                        and vc_cur.is_contiguous()
+                        and qkv[0].is_contiguous()
+                        and qkv[1].is_contiguous()
+                        and qkv[2].is_contiguous()
+                    ):
+                        use_global = True
+                        if not self._logged_global and self.rank == 0:
+                            self._logged_global = True
+                            logger.info(
+                                "ErgoRunner: fused global FP8 attention active (s=%d, layer=%d)",
+                                s,
+                                i,
+                            )
+                        swa_args = dict(
+                            q_in=qkv[0],
+                            k_in=qkv[1],
+                            v_in=qkv[2],
+                            k_cache_in=kc_cur,
+                            v_cache_in=vc_cur,
+                            qo_indptr=qo_indptr,
+                            kv_indptr=g_indptr,
+                            kv_indices=g_indices,
+                        )
                 core = (
                     qkv[0]
-                    if use_swa
+                    if (use_swa or use_global)
                     else (
                         _attn_core(a, hidden, positions, forward_batch)
                         if qkv is None
@@ -305,7 +379,9 @@ class ErgoRunner:
                             kv = 1 if kc.dtype == torch.bfloat16 else 2
                             args.update(k_cache=kc, v_cache=vc, slot_mapping=loc)
                 K.run_layer(
-                    self.keys_swa[s] if use_swa else self.keys[s],
+                    self.keys_swa[s]
+                    if use_swa
+                    else (self.keys_global[s] if use_global else self.keys[s]),
                     args,
                     scratch=self.scratch[s],
                     peers=self.peer.addresses,
