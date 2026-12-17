@@ -10,6 +10,35 @@ from sgl_amd_mono.muse_spark.gfx950.config import HIDDEN, MAX_TOKENS, QKVG_ROWS,
 LDS_BYTES = 160 * 1024
 
 
+def test_tpx_mfma_pairs_each_weight_block_with_its_scale():
+    """A strided rank slice must keep all 32 E2M1 codes paired with their scale."""
+    import torch
+
+    from sgl_amd_mono.muse_spark.weights import (
+        MFMA_TILE_ORDER,
+        mfma_scale_view,
+        tile_shuffle,
+    )
+
+    gen = torch.Generator().manual_seed(307)
+    weights = torch.randint(256, (2, 64, 2048), generator=gen, dtype=torch.uint8)
+    scales = torch.randint(256, (2, 64, 128), generator=gen, dtype=torch.uint8)
+    # Like the down-projection slices, the scale views are stacked before transport.
+    packed = torch.stack([mfma_scale_view(t) for t in scales.chunk(2, dim=1)])
+    lane = torch.arange(64)
+    for rank, w in enumerate(weights.chunk(2, dim=1)):
+        tiles = tile_shuffle(w, MFMA_TILE_ORDER).view(2, 2, 8, 4, 64, 16)
+        for wave in range(8):
+            for k in range(4):
+                group = wave * 16 + 4 * k + lane // 16
+                row = torch.arange(2)[:, None] * 16 + lane % 16
+                codes = w.view(2, 32, 128, 16)[:, row, group]
+                scale = scales[:, rank * 32 + row, group]
+                assert torch.equal(tiles[:, :, wave, k], codes)
+                got = packed[rank, :, :, wave, :, :, k].reshape(2, 2, 64)
+                assert torch.equal(got, scale)
+
+
 def test_k1_tasks_fit_the_grid():
     # 36 row groups of 64 rows x 8 K parts: a task a CTA, a second on 32 CTAs past the head / gate tasks
     assert (
@@ -21,7 +50,7 @@ def test_k1_tasks_fit_the_grid():
     assert L.K_PARTS * L.K_PER_WAVE * 8 == HIDDEN and L.PARTS == L.K_PARTS == 16
 
 
-@pytest.mark.parametrize("s", list(WIDTHS) + [1, 5, 24, 63])
+@pytest.mark.parametrize("s", [w for w in WIDTHS if w <= MAX_TOKENS] + [1, 5, 24, 63])
 def test_k1_lds_fits(s):
     assert L.k1_lds_bytes(s) <= LDS_BYTES
     assert L.token_tiles(s) * L.TILE >= s
@@ -73,6 +102,7 @@ def test_sym_layout_zs_regions_disjoint_and_sized(npes):
     # The stage modules build FlyDSL kernels with AITER's buffer ops: the CPU runner
     # has no AITER, the unit tests in the SGLang ROCm image run this.
     pytest.importorskip("aiter")
+    from sgl_amd_mono.muse_spark.gfx950.config import MOE_HIDDEN, TOP_K
     from sgl_amd_mono.muse_spark.gfx950.stages import ffn, post_attn
 
     lay = ffn.k3_sym_layout(npes)
@@ -86,6 +116,7 @@ def test_sym_layout_zs_regions_disjoint_and_sized(npes):
     max_attn_zs_word = post_attn.o_zs_word(npes - 1, 7, HIDDEN - 2)
     assert (max_attn_zs_word + 1) * 4 == lay["attn_zs"][1]
     assert MAX_TOKENS * (HIDDEN // 2) * 4 == lay["unp_zs"][1]
+    assert 8 * TOP_K * (MOE_HIDDEN // 2) * 4 == lay["vx_zs"][1]
     assert post_attn.o_rs_zs({"W": 8, "S": 8, "pshard": True})
     assert not post_attn.o_rs_zs({"W": 8, "S": 16, "pshard": True})
     assert not post_attn.o_rs_zs({"W": 8, "S": 32, "pshard": False})

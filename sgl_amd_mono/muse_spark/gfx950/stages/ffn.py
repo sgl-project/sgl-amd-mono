@@ -118,7 +118,6 @@ from sgl_amd_mono.muse_spark.gfx950.layout import (
     X_FLAG_COPIES,
 )
 from sgl_amd_mono.muse_spark.gfx950.stages.mxfp4 import (
-    FP4_LOAD_LAYOUT,
     FP4_LOAD_LAYOUTS,
     e2m1_code,
     fp4_load_offsets,
@@ -126,16 +125,16 @@ from sgl_amd_mono.muse_spark.gfx950.stages.mxfp4 import (
     lanes_before,
     mxfp4_scale,
 )
-from sgl_amd_mono.muse_spark.weights import TILE_ORDER
+from sgl_amd_mono.muse_spark.weights import MFMA_TILE_ORDER
 
 POOL_PARTS = 8  # the pooler's K parts (post_attn.P_PARTS)
-# the TP experts' tile-shuffled slices store a wave's slab in the load layout's order
+# The TP slices go straight from the vector loads to the MFMA operands.
 assert (
     tuple(
-        FP4_LOAD_LAYOUTS[FP4_LOAD_LAYOUT][0][p]
+        FP4_LOAD_LAYOUTS["mfma"][0][p]
         for p in ("j1", "j0", "q1", "q0", "l3", "l2", "l1", "l0")
     )
-    == TILE_ORDER
+    == MFMA_TILE_ORDER
 )
 
 # ---------------------------------------------------------------- the plan
@@ -243,12 +242,15 @@ def is_bnd_64(
     return BND_64 and npes == 8 and tokens <= 8 and not defer_k1 and not fp8_unpool
 
 
-def k3_bases(tokens: int, npes: int, bnd64: bool = False) -> dict:
+def k3_bases(
+    tokens: int, npes: int, bnd64: bool = False, *, compact: bool = False
+) -> dict:
     """K3's CTA map: the bnd tasks on CTAs 0 .. bnd_ctas, the fin tasks (``ar_parts`` a
     token) from ``fin0``, the unpool tasks from ``unp0`` with ``unp_stride`` CTAs
     taking ``ku`` tasks each (one at TP 8). Disjoint, so a fin CTA's polls wait
     behind no unpool weights and a bnd CTA carries nothing it waits on."""
-    parts = ar_parts(tokens)
+    # All eight waves can now consume the tagless value pairs.
+    parts = 4 if compact else ar_parts(tokens)
     bnd_ctas = tokens * npes if bnd64 else tokens
     fin0 = bnd_ctas
     unp0 = fin0 + tokens * parts
@@ -266,6 +268,7 @@ def k3_bases(tokens: int, npes: int, bnd64: bool = False) -> dict:
         "unp_passes": passes,
         "unp_jobs": tasks
         * passes,  # (row tile, token pass) pairs, spread over the unpool CTAs
+        "unp_tile_iters": cdiv(tasks, stride),
         "ku": cdiv(tasks * passes, stride),
     }
 
@@ -325,6 +328,9 @@ def k3_sym_layout(npes: int) -> dict:
             ("poolx", POOL_PARTS * MAX_TOKENS * MOE_HIDDEN // 2),
             # 64-CTA stage_bnd owner-side norm statistics (ssp, A, B, C) per (token, rank): 16 KB at TP8
             ("bnd_st", npes * MAX_TOKENS * 4),
+            # The static eight-token TPX launch uses untagged BF16 pairs.
+            # Other widths must never leave tagged data in these slots.
+            ("vx_zs", 8 * TOP_K * (MOE_HIDDEN // 4)),
         ],
         align=256,
     )
@@ -544,7 +550,7 @@ def fp4_tile_loads(c, r_w, r_s, row, chunks):
     lane group reads whole sectors) and brought to that layout at the MFMAs
     (``tile_mfmas_a4``); the wave's chunks' 16 scale bytes of the row are one load (byte
     4 kc + g4: chunk kc's, lane group g4's). TP experts' slices are tile-shuffled
-    (``weights.tile_shuffle``): each register's 16 B a lane in the same lane map, a
+    (``weights.tile_shuffle``): each register's 16 B a lane in MFMA order, a
     wave's register 1 KB contiguous."""
     lane, wave = c["lane"], c["wave"]
     assert chunks == 4
@@ -552,8 +558,7 @@ def fp4_tile_loads(c, r_w, r_s, row, chunks):
     lane_off, reg_off = fp4_load_offsets(lane, row_b)
     base = (row - lane % 16) * row_b + wave * (chunks * CHUNK // 2) + lane_off
     if c["tpx"]:
-        # the tile-shuffled slices (``weights.tile_shuffle``): the same registers, each
-        # a wave's 1 KB contiguous at register j x 1 KB of its 4 KB slab
+        # One contiguous 1 KiB load per register, in MFMA lane order.
         base = (
             (row // 16) * (16 * row_b) + wave * (16 * chunks * CHUNK // 2) + lane * 16
         )
@@ -571,6 +576,11 @@ def fp4_tile_loads(c, r_w, r_s, row, chunks):
                 )
             )
         )
+    if c["tpx"]:
+        # The TP scale slab holds one four-byte word for each lane.
+        word = (row // 16 * WAVES + wave) * 64 + lane
+        packed = fx.Int32(bo.buffer_load(r_s, word, vec_width=1, dtype=T.i32))
+        return wts, [packed]
     sc16 = fx.Vector(
         bo.buffer_load(
             r_s,
@@ -584,17 +594,19 @@ def fp4_tile_loads(c, r_w, r_s, row, chunks):
     return wts, [sc16]
 
 
-def tile_mfmas_a4(wts, scs, xb, lane=None):
+def tile_mfmas_a4(wts, scs, xb, lane, tpx):
     """A tile's fp32 accumulator over the wave's chunks: the scaled E2M1 x E2M1
     MFMA on the weight words against the staged column blocks ``xb[kc]`` =
     (words, scale)."""
-    ln = (fx.thread_idx.x % 64) if lane is None else lane
-    if len(scs) == 1:
+    if tpx:
+        scs = [(scs[0] >> (8 * kc)) & 0xFF for kc in range(len(wts))]
+    elif len(scs) == 1:
         # the raw scale words (``fp4_tile_loads``): lane group g4's byte of chunk kc
-        g4 = ln // 16
+        g4 = lane // 16
         sc16 = scs[0]
         scs = [(fx.Int32(sc16[kc]) >> (8 * g4)) & 0xFF for kc in range(len(wts))]
-    wts = fp4_unswizzle(wts, ln)
+    if not tpx:
+        wts = fp4_unswizzle(wts, lane)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for kc in range(len(wts)):
         acc = mfma_scaled(
@@ -610,7 +622,19 @@ def tile_mfmas_a4(wts, scs, xb, lane=None):
 
 
 def tile_store(c, slot, acc):
-    fx.ptr_store(acc, c["red"] + ((slot * WAVES + c["wave"]) * 64 + c["lane"]) * 4)
+    lane = c["lane"]
+    if compact_tpx(c):
+        # MFMA lanes store four consecutive rows. Spread the four groups
+        # and the two tiles of the pair over different LDS banks.
+        lane = lane ^ ((lane // 16 * 4) ^ (slot % 2 * 2))
+    fx.ptr_store(acc, c["red"] + ((slot * WAVES + c["wave"]) * 64 + lane) * 4)
+
+
+def tile_column(c, row, column):
+    """Inverse of the lane permutation for one row of a 32-row pair."""
+    if compact_tpx(c):
+        return column ^ (((row % 16) // 4 * 4) ^ ((row // 16) % 2 * 2))
+    return column
 
 
 def xq_loads(c, e, col0, n):
@@ -777,7 +801,14 @@ def ug_or_dn_pair_loads(c, q, pr, dq, n_tiles, use_dn):
     )
     w_addr = use_dn.select(a["w2"] + fx.Int64(e_d) * (R2 * W2_ROW_BYTES), a["w13"] + fx.Int64(e_u) * (R13 * W13_ROW_BYTES))  # fmt: skip
     s_addr = use_dn.select(a["s2"] + fx.Int64(e_d) * (R2 * W2_SCALE_COLS), a["s13"] + fx.Int64(e_u) * (R13 * W13_SCALE_COLS))  # fmt: skip
-    r_w, r_s = rsrc(w_addr), rsrc(s_addr)
+    if compact_tpx(c):
+        # The balanced plan clamps an empty down range to the end. Do not
+        # prefetch the last expert again for a CTA with no down work.
+        empty = use_dn & (dq >= n_tiles * DNT)
+        size = empty.select(fx.Int32(0), fx.Int32(0x7FFFFFFF))
+        r_w, r_s = rsrc(w_addr, size), rsrc(s_addr, size)
+    else:
+        r_w, r_s = rsrc(w_addr), rsrc(s_addr)
     return [
         [
             list(part)
@@ -1379,6 +1410,11 @@ def stage_mid_q(c, e, col0, n, more=()):
     lds_barrier()
 
 
+def compact_tpx(c):
+    """Only the static eight-row path has one consumer per untagged word."""
+    return c["tpx"] and c["W"] == 8 and c["S"] == 8 and not c["ug_dyn"]
+
+
 @flyc.jit
 def put_mid_block(c, blk, e, col0, n, mid_of):
     """Each column's 32 mids of block ``blk`` as one MXFP4 block to ``k3_mid``:
@@ -1401,7 +1437,18 @@ def put_mid_block(c, blk, e, col0, n, mid_of):
         )
     ) & fx.Int32(0xF)
     word = butterfly(code << (4 * (r % 8)), (1, 2, 4), bor)
-    if const_expr(c["tpx"]):
+    if const_expr(compact_tpx(c)):
+        # All lanes in the half-wave already have the same scale. Lane 1
+        # sends it alongside the four payload words, in one store per peer.
+        if (j < n) & (((r % 8) == 0) | (r == 1)):
+            base = (
+                pick_at(c, e, col0 + j) * UG_T + c["rank"] * c["ug_t"] + blk
+            ) * MID_W
+            data = (r == 1).select(byte, word)
+            pos = (r == 1).select(fx.Int32(4), r // 8)
+            for pe in range_constexpr(c["W"]):
+                put(c["peer_midx"][pe], base + pos, data)
+    elif const_expr(c["tpx"]):
         # the rank's block of the whole intermediate row, to every rank
         if (j < n) & ((r % 8) == 0):
             base = (
@@ -1576,17 +1623,22 @@ def stage_ug(c, n_tiles, xin_wait=None, first=None):
         pbase = par * (4 * RED_SLOT_FLOATS)
         for t in range_constexpr(2):
             tile_store(
-                c, 4 * par + t, tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"])
+                c,
+                4 * par + t,
+                tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"], c["tpx"]),
             )
         k1 = fx.min(k + 1, n_ug - 1)
         nxt = ug_or_dn_pair_loads(c, q_of(k1), 0, dq0, n_tiles, k + 1 >= n_ug)
         for t in range_constexpr(2):
             tile_store(
-                c, 4 * par + 2 + t, tile_mfmas_a4(up_w[t][0], up_w[t][1], xb, c["lane"])
+                c,
+                4 * par + 2 + t,
+                tile_mfmas_a4(up_w[t][0], up_w[t][1], xb, c["lane"], c["tpx"]),
             )
         lds_barrier()
 
         def mid_of(row, j):
+            j = tile_column(c, row, j)
             gate = row_sum(red + pbase + (row // 16) * RED_SLOT_FLOATS, row % 16, j)
             up = row_sum(red + pbase + (2 + row // 16) * RED_SLOT_FLOATS, row % 16, j)
             return gate * sigmoid(gate) * up
@@ -1658,7 +1710,9 @@ def stage_ug_dyn(c, n_tiles, xin_wait=None):
         pbase = par * (4 * RED_SLOT_FLOATS)
         for t in range_constexpr(2):
             tile_store(
-                c, 4 * par + t, tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"])
+                c,
+                4 * par + t,
+                tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"], c["tpx"]),
             )
         if tid == 0:
             fx.ptr_store(t2.bitcast(fx.Float32), misc + par)
@@ -1667,7 +1721,9 @@ def stage_ug_dyn(c, n_tiles, xin_wait=None):
         )  # the next item's gate pair, or dn's first
         for t in range_constexpr(2):
             tile_store(
-                c, 4 * par + 2 + t, tile_mfmas_a4(up[t][0], up[t][1], xb, c["lane"])
+                c,
+                4 * par + 2 + t,
+                tile_mfmas_a4(up[t][0], up[t][1], xb, c["lane"], c["tpx"]),
             )
         lds_barrier()
         q_after = fx.Int32(BLOCKS) + fx.ptr_load(misc + par).bitcast(fx.Int32)
@@ -1745,6 +1801,16 @@ def stage_dn(c, n_tiles, first=None):
             else:
                 put(c["ss"], pick_at(c, pe, pc0 + j16) * DN_T + qq % DN_T, tot)
 
+    # Let 16 neighbouring lanes push 64 contiguous bytes of BF16 pairs
+    # for one pick. Keep the original four
+    # pairs in each partial sum and the original order in publish_ss.
+    compact = compact_tpx(c)
+    if const_expr(compact):
+        pick = (tid // 16) % TILE_COLS
+        rp = (tid // (16 * TILE_COLS)) * 16 + tid % 16
+    else:
+        pick = j16
+
     g = fx.Int32(0)  # this item's place in its group
     gk = fx.Int32(1)  # the group's items
     gq = q0  # the group's first item
@@ -1786,7 +1852,7 @@ def stage_dn(c, n_tiles, first=None):
             tile_store(
                 c,
                 4 * gpar + 2 * g + t,
-                tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"]),
+                tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"], c["tpx"]),
             )
         if g == gk - 1:
             lds_barrier()
@@ -1795,13 +1861,14 @@ def stage_dn(c, n_tiles, first=None):
             )  # the previous group's
 
             def y_of(row, j):
+                j = tile_column(c, row, j)
                 return row_sum(red + pbase + (row // 16) * RED_SLOT_FLOATS, row % 16, j)
 
             rr = 2 * fx.min(
                 rp, 16 * gk - 1
             )  # (row pairs past the group: its last, no store)
-            ya, yb = y_of(rr, j16), y_of(rr + 1, j16)
-            live = (j16 < n) & (rp < 16 * gk)
+            ya, yb = y_of(rr, pick), y_of(rr + 1, pick)
+            live = (pick < n) & (rp < 16 * gk)
             if const_expr(not c["tpx"]):
                 if live:
                     c["put_bf"](
@@ -1820,15 +1887,30 @@ def stage_dn(c, n_tiles, first=None):
             if const_expr(c["tpx"]):
                 # the finalized values v = bf16(y pen_w) to every rank: each finalizes the whole row
                 if live:
-                    at = pick_at(c, e, col0 + j16) * (MOE_HIDDEN // 2) + c0 // 2
-                    for pr_ in range_constexpr(c["W"]):
-                        c["put_bf"](c["peer_vx"][pr_], 2 * at, [v0, v1])
+                    at = pick_at(c, e, col0 + pick) * (MOE_HIDDEN // 2) + c0 // 2
+                    if const_expr(compact):
+                        payload = zs_enc(bf16_pair(v0, v1).bitcast(fx.Int32))
+                        for pr_ in range_constexpr(c["W"]):
+                            zs_store(c["peer_vx"][pr_].value, at, [payload])
+                    else:
+                        for pr_ in range_constexpr(c["W"]):
+                            c["put_bf"](c["peer_vx"][pr_], 2 * at, [v0, v1])
             ss = live.select(v0 * v0 + v1 * v1, fx.Float32(0.0))
-            ss = butterfly(ss, (16, 32))  # the wave's four row pairs of column j16
-            if lane < TILE_COLS:
-                fx.ptr_store(
-                    ss, misc + (gpar * (WAVES * TILE_COLS) + wave * TILE_COLS + lane)
-                )
+            if const_expr(compact):
+                ss = butterfly(ss, (1, 2))
+                if lane % 4 == 0:
+                    fx.ptr_store(
+                        ss,
+                        misc
+                        + (gpar * (WAVES * TILE_COLS) + (rp // 4) * TILE_COLS + pick),
+                    )
+            else:
+                ss = butterfly(ss, (16, 32))
+                if lane < TILE_COLS:
+                    fx.ptr_store(
+                        ss,
+                        misc + (gpar * (WAVES * TILE_COLS) + wave * TILE_COLS + lane),
+                    )
             prev_q, prev_e, prev_c0, prev_n, prev_k = gq, e, col0, n, gk
             gpar = 1 - gpar
             g = fx.Int32(0)
@@ -1927,7 +2009,9 @@ def stage_dn_dyn(c, n_tiles, first=None):
         pbase = gpar * (4 * RED_SLOT_FLOATS)
         for t in range_constexpr(2):
             tile_store(
-                c, 4 * gpar + t, tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"])
+                c,
+                4 * gpar + t,
+                tile_mfmas_a4(cur[t][0], cur[t][1], xb, c["lane"], c["tpx"]),
             )
         nxt_next = dn_pair_loads(
             c, fx.min(2 * dpn, fx.max(TD - 1, fx.Int32(0))), n_tiles, null=dpn >= TP
@@ -1936,7 +2020,7 @@ def stage_dn_dyn(c, n_tiles, first=None):
             tile_store(
                 c,
                 4 * gpar + 2 + t,
-                tile_mfmas_a4(nxt1[t][0], nxt1[t][1], xb, c["lane"]),
+                tile_mfmas_a4(nxt1[t][0], nxt1[t][1], xb, c["lane"], c["tpx"]),
             )
         if tid == 0:
             fx.ptr_store(t2, nt + 2 + gpar)
@@ -3051,7 +3135,7 @@ def stage_fin_tpx(c, t, part):
     NV = 2 * PPT
     WA = AR_COLS // (NV * 64)
     assert WAVES == TOP_K and AR_COLS % (NV * 64) == 0  # wave w sums slot w's squares
-    if const_expr(WA < WAVES):
+    if const_expr(WA < WAVES or compact_tpx(c)):
         col = part * AR_COLS + NV * tid
         scs = [fx.Float32(0.0) for _ in range(TOP_K)]
         got_v = [[fx.Int32(0) for _ in range(PPT)] for _ in range(TOP_K)]
@@ -3069,13 +3153,29 @@ def stage_fin_tpx(c, t, part):
                 )  # fmt: skip
                 for sl in range(TOP_K)
             ]
-            got = poll(
-                [(vx, (t * TOP_K + sl) * (MOE_HIDDEN // 2) + col // 2, PPT) for sl in range(TOP_K)]
-                + [(ssx, (t * TOP_K + wave) * DN_T + 2 * lane, 2)]
-            )  # fmt: skip
+            if const_expr(compact_tpx(c)):
+                # A single consumer owns this (token, slot, column pair).
+                # Clear its word before publishing the fbuf flags. The
+                # sums of squares still use the original tagged channel.
+                offs = [
+                    (t * TOP_K + sl) * (MOE_HIDDEN // 2) + col // 2
+                    for sl in range(TOP_K)
+                ]
+                spec = [(ssx, (t * TOP_K + wave) * DN_T + 2 * lane, 2)]
+                first = c["poll_issue"](spec)
+                got_v = poll_zs(vx.value, offs, PPT)
+                for sl in range_constexpr(TOP_K):
+                    zs_store(vx.value, offs[sl], [fx.Int32(0)] * PPT)
+                got_ss = c["poll_wait"](spec, first)
+                ss_pair = [got_ss[0][0], got_ss[0][1]]
+            else:
+                got = poll(
+                    [(vx, (t * TOP_K + sl) * (MOE_HIDDEN // 2) + col // 2, PPT) for sl in range(TOP_K)]
+                    + [(ssx, (t * TOP_K + wave) * DN_T + 2 * lane, 2)]
+                )  # fmt: skip
+                got_v = [[got[sl][q] for q in range(PPT)] for sl in range(TOP_K)]
+                ss_pair = [got[TOP_K][0], got[TOP_K][1]]
             stamp(c, 13)  # the token's v and sums of squares arrived
-            got_v = [[got[sl][q] for q in range(PPT)] for sl in range(TOP_K)]
-            ss_pair = [got[TOP_K][0], got[TOP_K][1]]
         else:
             got_ss = poll([(ssx, (t * TOP_K + wave) * DN_T + 2 * lane, 2)])
             ss_pair = [got_ss[0][0], got_ss[0][1]]
@@ -3399,7 +3499,43 @@ def stage_unpool(c, first_w):
         if const_expr(late):
             c["k1_w"], c["k1_units"] = kw, ku
     else:
-        if live:
+        # Wide steps (unp_jobs > unp_stride, i.e. S >= 32 at TP8 or TP1): loop over row
+        # tiles outside and token passes inside so each row tile's weights load ONCE
+        # instead of once per 8-token pass (4x fewer weight loads at S=32, 8x at S=64).
+        if const_expr(b["unp_jobs"] > b["unp_stride"] and c.get("unp_job") is None):
+            tile0 = c["bid"] - b["unp0"]
+            live0 = (tile0 >= 0) & (tile0 < b["unp_tasks"])
+            if live0:
+                cur = first_w
+                TI = b["unp_tile_iters"]
+                NP_ = b["unp_passes"]
+                for ti in range_constexpr(TI):
+                    t_idx = tile0 + b["unp_stride"] * ti
+                    live_t = (t_idx >= 0) & (t_idx < b["unp_tasks"])
+                    gtask = live_t.select(
+                        c["rank"] * b["unp_tasks"] + t_idx, fx.Int32(UNP_TASKS)
+                    )
+                    for ps in range_constexpr(NP_):
+                        t0 = ps * XS_LDS_MAX
+                        unp_rows_dma(c, r_f, t0, nt)
+                        if const_expr(ti + 1 < TI and ps == NP_ - 1):
+                            nt_idx = tile0 + b["unp_stride"] * (ti + 1)
+                            nlive = (nt_idx >= 0) & (nt_idx < b["unp_tasks"])
+                            ngtask = nlive.select(
+                                c["rank"] * b["unp_tasks"] + nt_idx,
+                                fx.Int32(UNP_TASKS),
+                            )
+                            nxt = unp_w_loads_if(c, ngtask, nlive)
+                            rocdl.s_waitcnt(vmcnt=UNP_STEPS)
+                        else:
+                            rocdl.s_waitcnt(vmcnt=0)
+                        lds_barrier()
+                        if const_expr(ti == 0 and ps == 0):
+                            stamp(c, 9)  # the first job's rows landed in LDS
+                        unp_job(c, cur, gtask, t0, nt, live_t, (ti == 0) and (ps == 0))
+                    if const_expr(ti + 1 < TI):
+                        cur = nxt
+        elif live:
             cur = first_w
             for k in range_constexpr(KU):
                 task, gtask, job_ps = unp_gtask(c, k)
@@ -3709,8 +3845,10 @@ def run_k3(c, route_flag=None, xin_flag=None, x_flag=None, x_put=None, res_flag=
         fp_table = early_first and ug_balanced(c)
         if const_expr(fp_table):
             fp_tab, fp_ka = first_pair_table(c)
+        copies = c.get("broadcast", 1)
         if c["wave"] == POLL_WAVE:
-            got = c["poll"]([(route_flag, 2 * tl, 2)])
+            offset = (bid % copies) * S if const_expr(copies > 1) else 0
+            got = c["poll"]([(route_flag, 2 * (tl + offset), 2)])
             m = fx.Int32(0)
             for sl in range_constexpr(TOP_K):
                 e = (fx.Int32(got[0][sl // 4]) >> (8 * (sl % 4))) & 255
@@ -3796,8 +3934,15 @@ def run_k3(c, route_flag=None, xin_flag=None, x_flag=None, x_put=None, res_flag=
         c["unp_job"] = tk_  # (a ticket past the jobs is no unpool job: ``unp_gtask``)
         ft_ = tk_ - b["unp_jobs"]
         fin_task = ((ft_ >= 0) & (ft_ < S * AP)).select(ft_, fx.Int32(-1))
-    job0, gtask0, _ = unp_gtask(c, 0)
-    unp_live0 = (job0 >= 0) & (job0 < b["unp_jobs"])
+    if const_expr(b["unp_jobs"] > b["unp_stride"] and c.get("unp_job") is None):
+        tile0 = bid - b["unp0"]
+        unp_live0 = (tile0 >= 0) & (tile0 < b["unp_tasks"])
+        gtask0 = unp_live0.select(
+            c["rank"] * b["unp_tasks"] + tile0, fx.Int32(UNP_TASKS)
+        )
+    else:
+        job0, gtask0, _ = unp_gtask(c, 0)
+        unp_live0 = (job0 >= 0) & (job0 < b["unp_jobs"])
     first_w = unp_w_loads_if(c, gtask0, unp_live0)  # the first job's tile
     if const_expr(k1_early_map(c)):
         # the next layer's K1 GEMV weights of the CTAs K3 keeps longest go out now, so

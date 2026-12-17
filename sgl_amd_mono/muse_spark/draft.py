@@ -9,7 +9,11 @@ turns into the draft tokens. The draft is a dense Qwen3-style stack (5 sliding
 layers, hidden 8192, 64 / 8 heads of 128, intermediate 28672, a grouped two-tap
 convolution around each sublayer) with no head of its own.
 
-Stage 2 (the default): the five layers run as one launch, D-draft
+The gfx950 wide path uses the loaded tiled MLP weights for 32 or 64
+rows. At 192 to 512 rows in steps of 64 it shards whole eight-token
+blocks between TP projections. Other wide batches use SGLang's draft.
+
+At 8 and 16 rows, stage 2 (the default) runs the five layers in one launch, D-draft
 (``gfx950/draft_layer.py``), each layer's stages those of D-pre (the input norm's
 fused add, the attention convolution's coefficients and conv0, the qkv projection,
 the per-head q / k norm + table RoPE, q out and k / v into the fp8 cache), D-attn
@@ -67,9 +71,13 @@ def _k(name: str):
     return importlib.import_module(f"{_PKG}.{name}")
 
 
-# D-MLP's LDS (its staged weight round included, ``draft_mlp.dm_lds_bytes``) holds 16
-# rows at most: wider steps run the draft model's own forward
-DRAFT_WIDTHS = tuple(w for w in WIDTHS if w <= 16)
+# D-MLP's phased LDS union holds up to 16 rows. At large widths each
+# rank owns complete eight-token blocks between the TP projections.
+SHARDED_WIDTHS = tuple(w for w in WIDTHS if w in range(192, 513, 64))
+TILED_WIDTHS = tuple(w for w in WIDTHS if not GFX1250 and w in (32, 64))
+FUSED_AR_WIDTHS = tuple(w for w in WIDTHS if not GFX1250 and w in (32, 64))
+WIDE_WIDTHS = tuple(sorted(set(TILED_WIDTHS + FUSED_AR_WIDTHS + SHARDED_WIDTHS)))
+DRAFT_WIDTHS = tuple(w for w in WIDTHS if w <= 16 or w in WIDE_WIDTHS)
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +129,9 @@ SGLANG_READS = {
         "post_attention_layernorm",
         "attention_conv",
         "mlp_conv",
+        "post_self_attn_layernorm",
+        "post_feedforward_layernorm",
+        "fused",
         "self_attn",
         "mlp",
         "kernel_projection",
@@ -147,6 +158,7 @@ SGLANG_READS = {
         "req_pool_indices",
         "seq_lens",
     ),
+    "srt/layers/quantization/unquant.py": ("small_m_tiled_weight",),
 }
 
 # on by default; SGLANG_AMD_MONO_DRAFT_KERNELS=0 keeps the draft on SGLang's modules (stage 0)
@@ -241,7 +253,16 @@ class DraftRunner:
     """One rank's D-MLP launches: the layers' weights, the scratch, the peer
     buffer, the step epoch, one launch a (layer, rows)."""
 
-    def __init__(self, layers, rank: int, npes: int, cpu_group, device, w_final=None):
+    def __init__(
+        self,
+        layers,
+        rank: int,
+        npes: int,
+        cpu_group,
+        device,
+        w_final=None,
+        fused_ar_widths=(),
+    ):
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
 
@@ -285,6 +306,11 @@ class DraftRunner:
         else:
             self.fc_scratch = None
             self.fc_peers = None
+        self.wide_trans = None
+        if not GFX1250 and fused_ar_widths and npes == TP:
+            from sgl_amd_mono.muse_spark.gfx950.wide_draft import DraftTransition
+
+            self.wide_trans = DraftTransition(rank, cpu_group, dev, fused_ar_widths)
         self.layers = list(layers)
         if STAGE >= 2:
             DA = _k("draft_attn")
@@ -342,6 +368,8 @@ class DraftRunner:
         self.epoch[guard.GUARD_DEADLINE + 1] = hi_i32
         self.fc_epoch[guard.GUARD_DEADLINE] = lo_i32
         self.fc_epoch[guard.GUARD_DEADLINE + 1] = hi_i32
+        if self.wide_trans is not None:
+            self.wide_trans.deadline_ticks = ticks
 
     def kernel(self, rows: int):
         if rows not in self._launch:
@@ -612,6 +640,59 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     return reasons
 
 
+def _wide_draft_widths(model, hf_config, cpu_group) -> tuple[int, ...]:
+    """Wide draft widths supported on every rank; incompatible builds fall back to stock."""
+    if GFX1250 or not WIDE_WIDTHS or not USE_KERNELS:
+        return ()
+    import torch.distributed as dist
+
+    sharded_bad: list[str] = []
+    tiled_bad: list[str] = []
+    if getattr(hf_config, "hidden_act", "silu") != "silu":
+        tiled_bad.append("the tiled draft MLP requires SiLU")
+    for i, layer in enumerate(model.layers):
+        if (
+            layer.post_feedforward_layernorm is not None
+            or layer.post_self_attn_layernorm is not None
+        ):
+            sharded_bad.append(f"draft layer {i}: unexpected extra norms in wide draft")
+        if not layer.attention_conv.fused or not layer.mlp_conv.fused:
+            sharded_bad.append(
+                f"draft layer {i}: wide draft needs fused grouped convolution"
+            )
+        for proj, shape in (
+            (layer.mlp.gate_up_proj, (112, 64, 64, 128)),
+            (layer.mlp.down_proj, (256, 14, 32, 256)),
+        ):
+            tiles = getattr(proj, "small_m_tiled_weight", None)
+            if (
+                not isinstance(tiles, torch.Tensor)
+                or tiles.shape != shape
+                or tiles.dtype != torch.bfloat16
+                or not tiles.is_contiguous()
+            ):
+                tiled_bad.append(f"draft layer {i}: expected loaded BF16 tiles {shape}")
+    every = [None] * dist.get_world_size(group=cpu_group)
+    dist.all_gather_object(every, (sharded_bad, tiled_bad), group=cpu_group)
+    any_sharded_bad = [r for s, _ in every for r in s]
+    any_tiled_bad = [r for _, t in every for r in t]
+    if any_sharded_bad:
+        logger.warning(
+            "Muse Spark wide draft (>16 rows) disabled, keeping narrow widths: %s",
+            any_sharded_bad[0],
+        )
+        return ()
+    allowed = list(SHARDED_WIDTHS)
+    if any_tiled_bad:
+        logger.warning(
+            "Muse Spark tiled wide draft (32/64 rows) disabled: %s",
+            any_tiled_bad[0],
+        )
+    else:
+        allowed += list(TILED_WIDTHS)
+    return tuple(sorted(set(allowed)))
+
+
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.runtime_context import get_parallel
 
@@ -672,8 +753,9 @@ class _Draft:
     """One rank's draft: stage 0 runs the model's own forward; stage 1 runs each
     layer's attention half on SGLang's modules and its MLP half as the D-MLP launch."""
 
-    def __init__(self, model, original, runner=None):
+    def __init__(self, model, original, runner=None, wide_widths=()):
         self.model, self.original, self.runner = model, original, runner
+        self.wide_widths = frozenset(wide_widths)
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
 
     def forward(
@@ -704,6 +786,20 @@ class _Draft:
             raise ValueError("the Muse Spark DFlash2 draft forward needs input_embeds")
         rows = int(plan.key.rows)
         hidden, residual = input_embeds, None
+        if rows in self.wide_widths:
+            out = _k("wide_draft").forward(
+                m, hidden, positions, forward_batch, trans=self.runner.wide_trans
+            )
+            return LogitsProcessorOutput(next_token_logits=None, hidden_states=out)
+        if rows > 16:
+            return self.original(
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds=input_embeds,
+                *args,
+                **kwargs,
+            )
         if SKIP_LAYERS:
             return LogitsProcessorOutput(
                 next_token_logits=None, hidden_states=m.norm(hidden)
@@ -857,7 +953,7 @@ def _shard_fc(model, runner=None) -> bool:
         if (
             runner is not None
             and runner.fc_peers is not None
-            and 1 <= x.shape[0] <= 32
+            and 1 <= x.shape[0] <= 64
             and w.shape == (8192, 40960)
             and abs(float(norm.variance_epsilon) - 1e-5) <= 1e-12
             and ws.is_contiguous()
@@ -902,6 +998,8 @@ def _build(model, hf_config, ctx) -> _Draft:
     from sglang.srt.runtime_context import get_parallel
 
     p = get_parallel()
+    wide_widths = _wide_draft_widths(model, hf_config, p.tp_group.cpu_group)
+    fused_ar = tuple(w for w in FUSED_AR_WIDTHS if w in wide_widths)
     runner = DraftRunner(
         list(model.layers),
         p.tp_rank,
@@ -909,16 +1007,18 @@ def _build(model, hf_config, ctx) -> _Draft:
         p.tp_group.cpu_group,
         model.norm.weight.device,
         w_final=None if GFX1250 else model.norm.weight,
+        fused_ar_widths=fused_ar,
     )
     runner.set_deadline(ctx.deadline_s)
     widths = list(ctx.widths)
     start = len(widths) * p.tp_rank // max(p.tp_size, 1)
     for rows in widths[start:] + widths[:start]:
-        runner.precompile(rows)
+        if rows <= 16:
+            runner.precompile(rows)
     if SHARD_FC and p.tp_size == TP and _shard_fc(model, runner):
         logger.info("monokernel: muse_spark DFlash2 draft: the context projection TP-sharded (%s rows a rank)", model.fc.weight.shape[0] // TP)  # fmt: skip
     logger.info("monokernel: muse_spark DFlash2 draft attached at stage %d (%s)", STAGE, "the MLP half as D-MLP launches" if STAGE < 2 else "D-pre, D-attn, D-post and D-MLP launches a layer")  # fmt: skip
-    return _Draft(model, original, runner)
+    return _Draft(model, original, runner, wide_widths=wide_widths)
 
 
 SPEC = MonoSpec(
@@ -946,7 +1046,7 @@ SPEC = MonoSpec(
     # an SGLang without the flag builds the paged KV indices anyway
     unread_metadata=(
         frozenset({_PAGED_KV_INDICES})
-        if _PAGED_KV_INDICES is not None and STAGE >= 2
+        if _PAGED_KV_INDICES is not None and STAGE >= 2 and not WIDE_WIDTHS
         else frozenset()
     ),
 )
