@@ -57,7 +57,12 @@ weight serves the whole batch.
 
 **Attention-side HC mixer** (`stage_mix`, bf16 MFMA): RMS norm of the 4 branches, the low-rank (320) down projection
 with SiLU, the up projection and sigmoid gates, the gated mean of the branches -> block input `x[t]` (2560), plus the
-combine-gate partials.
+combine-gate partials. The down GEMV is split over 10 K slices of 1024; with 4, 8 or 16 rows (`MIX_BRANCH`, also in
+the MTP draft) over 4 slices, one per branch, so a down CTA reduces its own rows' rstd and applies it to the GEMV
+output instead of waiting for the residual stream's sum-of-squares partials (no stage publishes them at these widths).
+That rounds the normalized input as `bf16(h * (1 + w))` before the GEMV, so these widths are not bitwise the 10-slice
+split. Their down tasks are shifted to end where the previous 160-CTA stage starts (MoE combine, out_proj), so the up
+tasks run on its CTAs: mix-a, mix-m and the final mixer.
 
 **GDN layer** (linear attention):
 
@@ -91,6 +96,15 @@ combine-gate partials.
    request at earlier positions are read from the stage-2 output.
 6. `stage_qsa_merge`: combine the chunk partials, sigmoid output gate.
 7. `stage_out_proj`: per-row FP8 quantization, W8A8 `o_proj`, HC combine.
+
+With 1 or 2 requests (`layout.qsa_hoist`, 1-8 rows) the index chain goes first: qsa_proj's round 0 holds the KV and
+index tiles, the chain (scores, select, merge-select) runs on the CTAs `[sbase, 256)` right after it, and the q / gate
+tiles of the later rounds run on the CTAs `[0, sbase)` after the chain. The index prep runs inside the scores there:
+every scores CTA normalizes and ropes the index q rows and compresses the groups completing in the batch itself, and
+the ring / RoPE-position / compressed-key stores move to `stage_qsa_prep(..., "writes")` after the attention, once
+every read of them is done. Every wait still targets an earlier stage of the layer's one stage order, so no wait
+can deadlock; every value is computed by the same code with the same reduction trees, only on other CTAs and in
+another order, so the outputs are bitwise those of the plain order.
 
 **MoE block:**
 
@@ -224,7 +238,8 @@ a warmup builds are the ones its graph capture finds.
 - **Runner** (`gfx950/runner.py`): builds per-step pointer tables (one row per layer: weights, pools, verify
   scratch; one global row: positions, KV locations, `seq_lens`, `req_to_token`, RoPE table, mamba slot map, ...),
   cached by the addresses they hold so graph replays reuse them. `VerifyRunner.launch` issues the 13 launches with
-  the residual streams (and their sum-of-squares partials) ping-ponging between two buffers, then advances the epoch.
+  the residual streams (and, outside `MIX_BRANCH`, their sum-of-squares partials) ping-ponging between two buffers,
+  then advances the epoch.
 - **Build keys** (`gfx950/config.MonoBuild`): the cache strides (`req_to_token`, the verify scratch, the MRoPE
   position stride), the mamba slot map's width and the SSM state dtype (f32, or bf16 with
   `SGLANG_MAMBA_SSM_DTYPE=bfloat16`) are compile-time constants. The pools do not exist at build, so each batch
@@ -244,8 +259,9 @@ a warmup builds are the ones its graph capture finds.
   shuffles and that the layout constants match SGLang's AITER MoE weight sizes.
 - **Kernel test** (`test/kernels/test_qwen38_flash_next_launches.py`, one gfx950 GPU, no checkpoint: 12 layers and an
   MTP head of random weights in SGLang's post-load layouts): every launch kind (prelude, PLE, middle, final mixer, MTP
-  draft extend and decode) at 1 and 8 requests and 7 padded to 8, verify steps on MRoPE positions, each on an 8-slot
-  and on SGLang's 4-slot index-key ring. Each step leaves
+  draft extend and decode) at 1, 2, 4 and 8 requests (1 and 2 also deep in a long context, where the hoisted index
+  chain's scores spill past its CTAs) and 7 padded to 8, verify steps on MRoPE positions, each on an 8-slot and on
+  SGLang's 4-slot index-key ring. Each step leaves
   the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
   and a padded one's layer 0-3 states but KV slot 0 (see Limitations); the prelude's n-gram embedding and context are
   bitwise a torch reference's; every MoE block matches an f32 router and an a16w4 torch MoE; every compressed index key
