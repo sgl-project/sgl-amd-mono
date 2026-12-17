@@ -27,7 +27,6 @@ SGLANG_READS = {
     "srt/models/ergo.py": (
         "ErgoForCausalLM",
         "ErgoMoEFeedForward",
-        "core",
         "layers",
         "feed_forward",
         "gate_kernel",
@@ -47,14 +46,6 @@ SGLANG_READS = {
         "rotary_emb",
         "q_norm",
         "k_norm",
-    ),
-    "srt/layers/moe/ergo_hip.py": (
-        "ErgoHipExperts",
-        "packed",
-        "w13_weight",
-        "w13_weight_scale",
-        "w2_weight",
-        "w2_weight_scale",
     ),
 }
 
@@ -119,7 +110,10 @@ def _model(model, hf_config, copies):
             return [f"layer {i} needs a row-major BF16 router with FP32 bias"]
         ex = f.experts
         if not (
-            hasattr(ex, "packed")
+            hasattr(ex, "w13_weight")
+            and hasattr(ex, "w13_weight_scale")
+            and hasattr(ex, "w2_weight")
+            and hasattr(ex, "w2_weight_scale")
             and _dense(ex.w13_weight, torch.uint8, local, inter, h // 2)
             and _dense(ex.w13_weight_scale, torch.uint8, local, inter, h // 32)
             and _dense(ex.w2_weight, torch.uint8, local, h, inter // 2)

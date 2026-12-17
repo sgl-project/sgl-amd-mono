@@ -30,7 +30,6 @@ SGLANG_READS = {
     "srt/models/ergo.py": (
         "ErgoModel",
         "ErgoBlock",
-        "core",
         "post_attention_norm",
         "post_ffn_norm",
         "attention_norm",
@@ -63,6 +62,18 @@ SGLANG_READS = {
         "layers",
     ),
 }
+
+
+def _attn_core(a, hidden, positions, forward_batch):
+    qkv, _ = a.wqkv(hidden)
+    q_size = a.wqkv.q_proj_shard_size
+    kv_size = a.wqkv.kv_proj_shard_size
+    q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+    q = a.q_norm(q.view(-1, a.head_dim)).view_as(q)
+    k = a.k_norm(k.view(-1, a.head_dim)).view_as(k)
+    if a.rotary_emb is not None:
+        q, k = a.rotary_emb(positions, q, k)
+    return a.attn(q, k, v, forward_batch)
 
 
 def layer_tensors(block, following):
@@ -256,7 +267,7 @@ class ErgoRunner:
                     qkv[0]
                     if use_swa
                     else (
-                        a.core(hidden, positions, forward_batch)
+                        _attn_core(a, hidden, positions, forward_batch)
                         if qkv is None
                         else a.attn(*qkv, forward_batch, save_kv_cache=not kv)
                     )
