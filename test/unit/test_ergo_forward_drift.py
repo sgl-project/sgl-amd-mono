@@ -12,11 +12,11 @@ import pytest
 from sglang.srt.models import ergo
 
 PINNED = {
-    ("ErgoModel", "forward"): "70eec997a499a997",
+    ("ErgoModel", "forward"): "8b87ace4224ba430",
     ("ErgoForCausalLM", "forward"): "18636e16471078de",
-    ("ErgoBlock", "forward"): "5a6b0cf229367622",
-    ("ErgoAttention", "forward"): "ec6e2f352c13c5a0",
-    ("ErgoMoEFeedForward", "forward"): "8d1735857fa09ac0",
+    ("ErgoBlock", "forward"): "66a22a0269466d68",
+    ("ErgoAttention", "forward"): "f9d29437da67bd1b",
+    ("ErgoMoEFeedForward", "forward"): "868f7c1e58f6eb6c",
     ("ErgoMoEFeedForward", "_routed_experts"): "4667fbcb44f0c65f",
 }
 
