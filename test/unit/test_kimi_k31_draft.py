@@ -296,6 +296,8 @@ def _make_fake_model(device: torch.device):
     model.layers = torch.nn.ModuleList(layers)
     model.norm = mk_norm()
     model.embed_tokens = None
+    model.input_adapter = torch.nn.Identity()
+    model.output_adapter = torch.nn.Identity()
     return model
 
 
@@ -941,8 +943,19 @@ def test_build_votes_and_draft_forward_routing():
         wrapped.forward(None, None, pos7, None, input_embeds=x_ok)
         report.assert_not_called()
         model._embed_cast_dtype = torch.bfloat16
+        adapter_calls = []
+        for adapter in (model.input_adapter, model.output_adapter):
+            adapter.register_forward_hook(
+                lambda module, inputs, output: adapter_calls.append(
+                    (module, inputs[0].dtype, torch.is_grad_enabled())
+                )
+            )
         for _ in range(2):
             wrapped.forward(good_plan, None, pos7, None, input_embeds=x_ok.float())
+        assert adapter_calls == [
+            (model.input_adapter, torch.bfloat16, False),
+            (model.output_adapter, torch.bfloat16, False),
+        ] * 2
         report.assert_called_once()
         assert report.call_args.args[1:] == (draft.SPEC.name, "target_verify", 1, 7)
     assert out.next_token_logits is None

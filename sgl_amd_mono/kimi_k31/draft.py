@@ -221,8 +221,8 @@ REVIEWED_SOURCES: dict[tuple[str, str, str], str] = {
     ): "4d9ea2aabf7c7bf1",
     ("sglang.srt.models.dflash", "DFlashMLP", "forward"): "4c922b884dab5c2e",
     ("sglang.srt.models.dflash", "DFlashDecoderLayer", "forward"): "4a88c89a4f06e579",
-    ("sglang.srt.models.dflash", "DFlashDraftModel", "forward"): "4ac015579a24f155",
-    ("sglang.srt.models.dspark", "DSparkDraftModel", "forward"): "4ac015579a24f155",
+    ("sglang.srt.models.dflash", "DFlashDraftModel", "forward"): "53ea6a0b40322ef6",
+    ("sglang.srt.models.dspark", "DSparkDraftModel", "forward"): "53ea6a0b40322ef6",
 }
 
 
@@ -323,6 +323,8 @@ SGLANG_READS = {
         "forward(pp_proxy_tensors)",
         "embed_tokens",
         "_embed_cast_dtype",
+        "input_adapter",
+        "output_adapter",
         "layers",
         "norm",
         "input_layernorm",
@@ -1395,6 +1397,7 @@ class _Draft:
             cast_dtype = self.model._embed_cast_dtype
             if cast_dtype is not None and isinstance(input_embeds, torch.Tensor):
                 input_embeds = input_embeds.to(cast_dtype)
+            input_embeds = self.model.input_adapter(input_embeds)
             if (
                 not isinstance(input_embeds, torch.Tensor)
                 or input_embeds.layout != torch.strided
@@ -1425,6 +1428,7 @@ class _Draft:
                     layer.self_attn, positions, hidden, forward_batch
                 )
                 hidden = self.runner.launch_layer(i, rows, attn_out, res0, stream)
+            hidden = self.model.output_adapter(hidden)
             self._report_capture(plan_key)
         return LogitsProcessorOutput(
             next_token_logits=None,
