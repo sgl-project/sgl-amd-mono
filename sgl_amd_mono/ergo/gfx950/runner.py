@@ -25,7 +25,12 @@ _USE_SWA_ENV = os.environ.get("SGLANG_AMD_MONO_ERGO_SWA", "1") != "0"
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
-    "srt/layers/attention/triton_backend.py": ("get_fused_kv_write_buffers",),
+    "srt/layers/attention/triton_backend.py": (
+        "get_fused_kv_write_buffers",
+        "_window_rail",
+        "forward_metadata",
+        "kv_layers",
+    ),
     "srt/layers/radix_attention.py": ("RadixAttention.forward(save_kv_cache)",),
     "srt/models/ergo.py": (
         "ErgoModel",

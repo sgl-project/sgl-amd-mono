@@ -32,13 +32,18 @@ parallelism or ragged verify.
 | 6 | 7 | 1, 2 |
 | 8 | 9 | 1 |
 
-The graph key decides on every rank. The embedding, dense layer 0, attention
-itself, the output head, sampling, all draft work and all other batches run in
+The graph key decides on every rank. The embedding, dense layer 0, global
+attention layers, the output head, sampling and all uncovered batches run in
 SGLang. Each of layers 1–63 runs one persistent launch from the attention-core
 output through the two TP reductions, residuals, shared and routed experts,
-and the next layer's QKV projection when present. The next layer's sliding
-or global write locations come from the attention backend, including padded
-rows. For views with direct stores the launch scatters K and V separately
+and the next layer's QKV projection when present. On BF16 sliding-window
+(`window=511`) verification layers (`i >= 2`), `ergo_mono_layer` fuses the
+sliding-window attention into the same persistent launch (`SGLANG_AMD_MONO_ERGO_SWA`,
+default `1`, zero weight copies). The 5-layer Qwen3 DSpark draft model runs its
+own persistent TP8 monokernel (`ergo_dspark_draft_hip`, widths `[6, 8, 12, 16]`,
+`SGLANG_AMD_MONO_ERGO_DRAFT`, default `1`, zero weight copies). The next layer's
+sliding or global write locations come from the attention backend, including
+padded rows. For views with direct stores the launch scatters K and V separately
 using 64-bit byte addresses. Otherwise the attention backend owns the store.
 
 Router and shared weights are BF16. The kernel consumes SGLang's existing
