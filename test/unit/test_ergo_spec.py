@@ -94,6 +94,10 @@ def test_loaded_experts(tp):
     ff.gate_kernel = ff.gate_kernel.float()
     assert "router" in reasons()[0]
     ff.gate_kernel = ff.gate_kernel.bfloat16()
+    ff.experts.w2_weight_scale = ff.experts.w2_weight_scale.reshape(
+        L.local(tp) * L.HIDDEN, L.INTER // 32
+    )
+    assert reasons() == []
     ff.experts.w2_weight_scale = ff.experts.w2_weight_scale[1:]
     assert "MXFP4" in reasons()[0]
     block.feed_forward = _model(tp).model.layers[1].feed_forward

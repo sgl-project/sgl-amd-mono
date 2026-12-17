@@ -35,6 +35,7 @@ SGLANG_READS = {
     "srt/models/ergo.py": (
         "ErgoModel",
         "ErgoBlock",
+        "_norm_heads",
         "post_attention_norm",
         "post_ffn_norm",
         "attention_norm",
@@ -74,8 +75,8 @@ def _attn_core(a, hidden, positions, forward_batch):
     q_size = a.wqkv.q_proj_shard_size
     kv_size = a.wqkv.kv_proj_shard_size
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
-    q = a.q_norm(q.view(-1, a.head_dim)).view_as(q)
-    k = a.k_norm(k.view(-1, a.head_dim)).view_as(k)
+    q = a._norm_heads(q, a.q_norm)
+    k = a._norm_heads(k, a.k_norm)
     if a.rotary_emb is not None:
         q, k = a.rotary_emb(positions, q, k)
     return a.attn(q, k, v, forward_batch)

@@ -86,6 +86,14 @@ def _dense(tensor, dtype, *shape):
     )
 
 
+def _dense_scale(tensor, dtype, local, rows, cols):
+    return (
+        tensor.is_contiguous()
+        and tensor.dtype == dtype
+        and tuple(tensor.shape) in ((local, rows, cols), (local * rows, cols))
+    )
+
+
 def _model(model, hf_config, copies):
     import torch
 
@@ -115,9 +123,9 @@ def _model(model, hf_config, copies):
             and hasattr(ex, "w2_weight")
             and hasattr(ex, "w2_weight_scale")
             and _dense(ex.w13_weight, torch.uint8, local, inter, h // 2)
-            and _dense(ex.w13_weight_scale, torch.uint8, local, inter, h // 32)
+            and _dense_scale(ex.w13_weight_scale, torch.uint8, local, inter, h // 32)
             and _dense(ex.w2_weight, torch.uint8, local, h, inter // 2)
-            and _dense(ex.w2_weight_scale, torch.uint8, local, h, inter // 32)
+            and _dense_scale(ex.w2_weight_scale, torch.uint8, local, h, inter // 32)
         ):
             return [f"layer {i} needs the loaded MXFP4 gfx950 experts"]
         if not (

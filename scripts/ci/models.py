@@ -201,7 +201,10 @@ MODELS = {
             "ERGO_DRAFT_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo-dspark",
         },
         "recipe": ("ergo_server", "ARGS"),
-        "kernel_tests": ["test/kernels/test_ergo_kernels.py"],
+        "kernel_tests": [
+            "test/kernels/test_ergo_kernels.py",
+            "test/kernels/test_ergo_swa_draft_kernels.py",
+        ],
         "e2e_tests": ["test/e2e/test_ergo_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 8 test/kernels/ergo/check_layer.py --widths 7 14 --bench 32 --front --rope --kv 1"
