@@ -179,6 +179,7 @@ def test_ffn_boundary_replay(rows, split, final):
             layer.beta2,
             1e-8,
             1e-5,
+            0,  # split_stride: one branch
             h,
             block,
             True,

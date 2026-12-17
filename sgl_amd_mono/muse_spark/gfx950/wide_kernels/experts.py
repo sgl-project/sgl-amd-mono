@@ -18,6 +18,7 @@ SGLANG_READS = {
         "_load_w",
         "_s_offset",
         "_route_quant_a4",
+        "_route_quant_a4(LOAD)",
     ),
 }
 
@@ -534,6 +535,7 @@ def wide_experts(q, qs, ids, weights, local_start, queue=None):
             q,
             q,
             qs,
+            None,  # LOAD: no per-expert load counts
             m,
             local_start,
             32,

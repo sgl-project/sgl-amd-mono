@@ -246,6 +246,7 @@ def _check_attention_exchange(ops, rank, group, dev):
                 view.beta,
                 1e-8,
                 1e-5,
+                0,  # split_stride: one branch
                 8192,
                 8192,
                 False,

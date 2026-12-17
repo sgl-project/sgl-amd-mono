@@ -11,7 +11,10 @@ import triton.language as tl
 from sglang.kernels.ops.moe.mxfp4_compact_a4_moe import _route_quant_a4
 
 SGLANG_READS = {
-    "kernels/ops/moe/mxfp4_compact_a4_moe.py": ("_route_quant_a4",),
+    "kernels/ops/moe/mxfp4_compact_a4_moe.py": (
+        "_route_quant_a4",
+        "_route_quant_a4(LOAD)",
+    ),
 }
 
 MIN_ROWS = 8
@@ -172,6 +175,7 @@ def compact_bf16_experts(
         x,
         x,
         x,
+        None,  # LOAD: no per-expert load counts
         m,
         local_start,
         e_local,
