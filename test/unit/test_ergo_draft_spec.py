@@ -62,8 +62,22 @@ def _draft_model():
 def test_draft_admission_and_rejections():
     cfg = NS(tp_size=8, speculative_dspark_block_size=6)
     assert draft.SPEC.config_disable_reasons(cfg, None) == []
-    cfg_bad = NS(tp_size=4, speculative_dspark_block_size=5)
-    assert len(draft.SPEC.config_disable_reasons(cfg_bad, None)) == 2
+    assert (
+        len(
+            draft.SPEC.config_disable_reasons(
+                NS(tp_size=4, speculative_dspark_block_size=6), None
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            draft.SPEC.config_disable_reasons(
+                NS(tp_size=8, speculative_dspark_block_size=5), None
+            )
+        )
+        == 1
+    )
 
     m = _draft_model()
     assert draft.SPEC.model_disable_reasons(m, None, {}) == []
