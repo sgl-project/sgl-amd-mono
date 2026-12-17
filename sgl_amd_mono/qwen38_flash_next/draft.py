@@ -96,9 +96,13 @@ SGLANG_READS = {
     ),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/attention/base_attn_backend.py": ("decode_attention_backend_str",),
-    # resolve_qsa_sparse_backend is inlined below: ROCm CI images' SGLang often
-    # predates sglang.srt.layers.attention.qsa.glue.resolve_qsa_sparse_backend
-    "srt/layers/attention/qwen_sparse_attn_backend.py": ("_mtp_shared_sparse_indices",),
+    # _resolve_qsa_sparse_backend (below; sglang#55873 removed qsa.glue's copy) probes
+    # set_mtp_shared_sparse_indices and unwraps the hybrid wrapper's full_attn_backend
+    "srt/layers/attention/qwen_sparse_attn_backend.py": (
+        "_mtp_shared_sparse_indices",
+        "set_mtp_shared_sparse_indices",
+    ),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": ("full_attn_backend",),
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
     # when it sets up the draft's attention backends, after the draft's build
@@ -156,12 +160,9 @@ def _step_backend() -> Optional[str]:
 
 
 def _resolve_qsa_sparse_backend(attn_backend):
-    """Backend that owns QSA MTP sparse-selection hooks.
-
-    Matches ``sglang.srt.layers.attention.qsa.glue.resolve_qsa_sparse_backend``
-    when that helper exists; older ROCm CI SGLang trees omit it, so the draft
-    keeps the same unwrap here instead of importing a missing name at startup.
-    """
+    """Backend that owns QSA MTP sparse-selection hooks: the step's backend, or a
+    hybrid wrapper's ``full_attn_backend`` (sglang#55873 removed SGLang's copy in
+    ``qsa.glue``)."""
     if hasattr(attn_backend, "set_mtp_shared_sparse_indices"):
         return attn_backend
     full_attn_backend = getattr(attn_backend, "full_attn_backend", None)
