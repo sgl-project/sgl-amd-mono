@@ -22,11 +22,11 @@ stream with `CM_NT`.
 
 from __future__ import annotations
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import llvm
-from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import math as fmath
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
@@ -41,7 +41,7 @@ LOG2E = 1.4426950408889634
 def traced(fn):
     """FlyDSL's AST rewriting on a helper, so its `while` / `if` over
     traced values lower to scf ops (kernels rewrite only their own body)."""
-    return ASTRewriter.transform(fn)
+    return flyc.jit(fn).func
 
 
 # --------------------------------------------------------------------------
