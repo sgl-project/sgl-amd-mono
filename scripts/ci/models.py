@@ -522,7 +522,10 @@ MODELS = {
             "QWEN38_FLASH_NEXT_MODEL_PATH": f"{HF}/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8"
         },
         "recipe": ("qwen38_flash_next_server", "ARGS"),
-        "kernel_tests": ["test/kernels/test_qwen38_flash_next_launches.py"],
+        "kernel_tests": [
+            "test/kernels/test_qwen38_flash_next_launches.py",
+            "test/kernels/test_qwen38_flash_next_draft_head.py",
+        ],
         "e2e_tests": ["test/e2e/test_qwen38_flash_next_server.py"],
         # about 1.7x a healthy run of the whole file in the CI, each server compiling
         # its launches cold
