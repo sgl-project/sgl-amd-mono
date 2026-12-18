@@ -131,3 +131,23 @@ def test_pack_bf16_tiles_16_rows_by_64_k():
     assert torch.equal(tile[0, 1, 3], w.view(torch.int16)[3, 8:16])
     with pytest.raises(ValueError):
         packing.pack_bf16(torch.zeros(24, 64, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("block_fp8", [False, True], ids=["mxfp4", "block-fp8"])
+@pytest.mark.parametrize("R", range(1, 9))
+def test_gdn_core_tasks_fit_the_grid(block_fp8, R):
+    # the request-parallel GDN core runs one CTA per (request, value head, split);
+    # every other batch keeps one CTA per (value head, split) for all its requests
+    from sgl_amd_mono.common.plan import BLOCKS
+    from sgl_amd_mono.qwen38_flash_next.gfx950.config import GDN_DV, GDN_HV
+
+    rpar = LY.core_request_parallel(block_fp8, R)
+    assert rpar == (block_fp8 and 2 <= R <= LY.CORE_RPAR_MAX_R)
+    split = LY.core_split(4 * R, R if rpar else 1)
+    rows, tasks, rpt, kpt, _ = LY.core_geom(split)
+    assert split <= LY.MAX_CORE_SPLIT and rows * split == GDN_DV
+    assert rpt * rows == 512 and rpt * kpt == GDN_DV
+    assert tasks == GDN_HV * split
+    assert tasks * (R if rpar else 1) <= BLOCKS
+    if not rpar:
+        assert split == 4

@@ -16,9 +16,11 @@ interface is the one of RFC sgl-project/sglang#43949.
 
 GPU: gfx950 (MI355X), TP 1 only. The stages below describe the Quark checkpoint
 `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` (up to 8 requests).
-`Qwen/Qwen3.8-Flash-Next-FP8` uses the same schedule at up to 2 requests:
-GDN/QSA linears are BF16 (`stage_in_proj` also computes GDN b/a), and the MoE
-quantizes activations in groups of 128 and sums scaled f32 partials. Both
+`Qwen/Qwen3.8-Flash-Next-FP8` uses the same schedule at up to 4 requests:
+GDN/QSA linears are BF16 (`stage_in_proj` also computes GDN b/a), the MoE
+quantizes activations in groups of 128 and sums scaled f32 partials, the out
+projections stage their BF16 input in K parts above 8 rows, and batches of 2-4
+requests run the request-parallel GDN core (below). Both
 formats use BF16 KV, the FP8 PLE table and AITER shared-expert fusion.
 
 | file | contents |
@@ -71,6 +73,9 @@ combine-gate partials.
    token on the request's state held in registers. After every token it writes the state and the conv window into
    SGLang's verify scratch (`intermediate_ssm`, `intermediate_conv_window`, row r, step j), which SGLang's accept
    step commits from. Output `og = o * w * sigmoid(z)` with its sum-of-squares and max-|og| partials.
+   With block FP8, a batch of 2-4 requests runs `stage_core_rpar` instead: one task per (request, value head,
+   V-row split), 2 splits at 2 requests and 1 at 3-4, so each CTA runs one request's chain of L tokens and the
+   requests' chains run side by side on different CTAs (at most 192 CTAs) rather than one after another.
 3. `stage_out_proj`: gated RMS norm, per-row FP8 quantization (scale from the max-|og| partials), W8A8 `out_proj`,
    then the HC combine into the 4 residual branches.
 
@@ -252,7 +257,7 @@ a warmup builds are the ones its graph capture finds.
   shuffles and that the layout constants match SGLang's AITER MoE weight sizes.
 - **Kernel test** (`test/kernels/test_qwen38_flash_next_launches.py`, one gfx950 GPU, no checkpoint: 12 layers and an
   MTP head of random weights in SGLang's post-load layouts): every launch kind (prelude, PLE, middle, final mixer, MTP
-  draft extend and decode) at 1–8 requests for MXFP4 (1 and 8 in quick CI) and 1–2 for FP8, with a padded verify
+  draft extend and decode) at 1–8 requests for MXFP4 (1 and 8 in quick CI) and 1–4 for FP8, with a padded verify
   case per format and MRoPE verify positions, each on an 8-slot and on SGLang's 4-slot index-key ring. Each step leaves
   the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
   and a padded one's layer 0-3 states but KV slot 0 (see Limitations); the prelude's n-gram embedding and context are
@@ -274,13 +279,13 @@ a warmup builds are the ones its graph capture finds.
 
 ## 9. Batch size
 
-The kernel builds for at most 8 requests on MXFP4 and 2 on FP8. As the batch grows,
+The kernel builds for at most 8 requests on MXFP4 and 4 on FP8. As the batch grows,
 the union of routed experts covers more of the 512 experts (up to 321 slots at 32 rows), so the MoE weight stream
-of a step grows with it. Stock is faster above 2 native FP8 requests and keeps its wider graph buckets.
+of a step grows with it. Above 4 native FP8 requests SGLang's own forward runs and keeps its wider graph buckets.
 
 ## 10. Limitations
 
-- monokernel concurrency: up to 8 for MXFP4 and 2 for block FP8
+- monokernel concurrency: up to 8 for MXFP4 and 4 for block FP8
 - NEXTN with topk = 1, 3 draft steps, 4 draft tokens
 - TP = 1
 - bf16 KV cache; `triton` or `aiter` attention backend

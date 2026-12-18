@@ -38,10 +38,22 @@ IP_RG_MAIN = GDN_QKVZ // 16  # 1024 = 4 per CTA; b/a use separate weights
 MAX_CORE_SPLIT = 8  # the scratch's bound on core_split
 
 
-def core_split(T):
-    """V-row splits per value head of the GDN core: 4 for every T (8 would need 384
-    CTAs)."""
-    return 4
+# block-FP8 verify batches up to this many requests run the request-parallel GDN core
+CORE_RPAR_MAX_R = 5
+
+
+def core_request_parallel(block_fp8: bool, R: int) -> bool:
+    """Whether the GDN core runs one task per (request, value head, split): block-FP8
+    batches of 2 to CORE_RPAR_MAX_R requests, whose 48 x split x R tasks fit the grid."""
+    return block_fp8 and 2 <= R <= CORE_RPAR_MAX_R
+
+
+def core_split(T, rpar_reqs: int = 1):
+    """V-row splits per value head of the GDN core: 4 (8 would need 384 CTAs); the
+    request-parallel core of ``rpar_reqs`` requests: 2 for 2 requests, 1 for more."""
+    if rpar_reqs <= 1:
+        return 4
+    return 2 if rpar_reqs == 2 else 1
 
 
 def core_geom(split):

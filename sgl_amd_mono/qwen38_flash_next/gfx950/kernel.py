@@ -229,8 +229,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     # OP_KS: out_proj K parts staged one after the other (og [S][6144 / OP_KS]; S = 32:
     # three parts keep the weights in registers); OG_BATCH: og polls per round
     if block_fp8:
-        OP_KS = 1
-        S_OG = act_stride(GDN_VAL_DIM)
+        # the bf16 og rows of S > 8 do not fit the LDS whole: staged in K parts
+        OP_KS = 1 if NT <= 8 else (2 if NT <= 16 else 4)
+        S_OG = act_stride(GDN_VAL_DIM // OP_KS)
         OG_BATCH = 8
     elif QB:
         OP_KS = 1 if NT <= 8 else 2
@@ -252,8 +253,12 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     NPAIR = LY.MOE_PAIR  # (row, expert) pairs per row
     CN = LY.cnew_slots(L)
     IC_STEP, IC_DIM, IC_WIN, IC_ROW = iconv_strides
-    CSPLIT = LY.core_split(NT)
+    # block-FP8 batches of 2+ requests run the request-parallel GDN core
+    RPAR = LY.core_request_parallel(block_fp8, R)
+    CSPLIT = LY.core_split(NT, R if RPAR else 1)
     C_ROWS, C_TASKS, C_RPT, C_KPT, C_RED = LY.core_geom(CSPLIT)
+    C_HS = C_TASKS  # (value head, split) tasks of one request
+    CR_TASKS = C_HS * R  # request-parallel tasks
     RED_SLOT = WAVES * 64 * 4  # words of one (tile, column tile) accumulator slot
     KPG = LY.gu_kphases(NT)  # K phases (CTA halves) of the MoE gate/up
     S_GU = act_stride(HIDDEN // KPG)  # [S][2560 / KPG] gate/up activation rows
@@ -315,6 +320,14 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     C_SC = C_OG + NT * 16  # [S][4] beta, decay, k.q
     C_BA = C_SC + 4 * NT  # [2][2560] bf16 b/a projection rows of the head
     assert C_BA + HIDDEN <= TAIL_OFF
+    # request-parallel GDN core: one request's L rows
+    RC_QS = 256 + C_ROWS  # [L][256 + C_ROWS] f32 conv outputs (q 128, k 128, v C_ROWS)
+    RC_Q = W0
+    RC_Z = RC_Q + L * RC_QS  # [L][C_ROWS]
+    RC_O = RC_Z + L * C_ROWS  # [L][C_ROWS]
+    RC_SC = RC_O + L * C_ROWS  # [L][4] beta, decay, k.q
+    RC_JUNK = RC_SC + 4 * L  # [THREADS] the o stores of lanes c != 0
+    assert RC_JUNK + THREADS <= TAIL_OFF
     # MoE down: staged mid of a slot group
     MID = 512
     assert MID + NT * S_MID <= MOE_SCALE and 16 * NT <= MID
@@ -2161,30 +2174,338 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                 )
                     gpu.barrier()
 
+            def stage_core_rpar(layer):
+                """Request-parallel GDN core (block-FP8, R >= 2): task (request r, value head h, V-row split s). The
+                same math as ``stage_core`` for one request, so each CTA runs one request's chain of L tokens and the R
+                chains run on different CTAs instead of one after another; the splits are coarser (C_ROWS V rows a
+                task) so that the R x 48 x CSPLIT tasks fit the grid."""
+                is_core = bid < CR_TASKS
+                ip = mb(layer, "ip")
+                bq = fx.min(bid, CR_TASKS - 1)
+                rq = bq // C_HS
+                bc = bq % C_HS
+                h = bc // CSPLIT
+                s = bc % CSPLIT
+                kh = h // (GDN_HV // (GDN_KEY_DIM // GDN_DK))
+                RPT, KPT, ROWS = C_RPT, C_KPT, C_ROWS
+                j = tid // RPT
+                c = tid % RPT
+                srow = (h * GDN_DK + s * ROWS + j) * GDN_DK + c * KPT
+                msl = _uniform(lds_ld(xi, RQ_MS + rq))
+                # bytes per mamba slot
+                SSB = LY.SSM_SLOT_BYTES // 2 if ssm_bf16 else LY.SSM_SLOT_BYTES
+                r_ssm = rsrc_if(
+                    ptr(layer, LY.P_SSM_STATE) + fx.Int64(msl) * SSB, is_core, SSB
+                )
+                if const_expr(ssm_bf16):
+                    sts = [
+                        fx.Vector(
+                            bo.buffer_load(
+                                r_ssm, (srow + 4 * q) // 2, vec_width=2, dtype=T.i32
+                            )
+                        )
+                        .bitcast(fx.BFloat16)
+                        .to(fx.Float32)
+                        for q in range(KPT // 4)
+                    ]
+                else:
+                    sts = [
+                        fx.Vector(
+                            bo.buffer_load(
+                                r_ssm, srow + 4 * q, vec_width=4, dtype=T.f32
+                            )
+                        )
+                        for q in range(KPT // 4)
+                    ]
+                r_cw = _rsrc(ptr(layer, LY.P_CONV_W))
+                NCH = (
+                    256 + ROWS
+                )  # conv channels of this task: q, k of head kh + its v rows
+                tc = fx.min(tid, NCH - 1)
+                ch = (tc < 128).select(
+                    kh * GDN_DK + tc,
+                    (tc < 256).select(
+                        GDN_KEY_DIM + kh * GDN_DK + (tc - 128),
+                        2 * GDN_KEY_DIM + h * GDN_DK + s * ROWS + (tc - 256),
+                    ),
+                )
+                cw = (
+                    fx.Vector(bo.buffer_load(r_cw, ch * 2, vec_width=2, dtype=T.i32))
+                    .bitcast(fx.BFloat16)
+                    .to(fx.Float32)
+                )
+                r_cs = _rsrc(
+                    ptr(layer, LY.P_CONV_STATE) + fx.Int64(msl) * LY.CONV_SLOT_BYTES
+                )
+                cst = [
+                    fx.Float32(
+                        fx.BFloat16(
+                            bo.buffer_load(r_cs, ch * 3 + k_, vec_width=1, dtype=T.bf16)
+                        )
+                    )
+                    for k_ in range(3)
+                ]
+                # q/k channels are shared by the tasks of a k head: (h % 3 == 0, s == 0) writes their windows
+                own = (tid >= 256) | ((h % 3 == 0) & (s == 0))
+                r_ic = rsrc_if(
+                    ptr(layer, LY.P_ICONV), is_core & (tid < NCH) & own, 0x7FFFFFFF
+                )
+                r_is = rsrc_if(
+                    ptr(layer, LY.P_ISSM),
+                    is_core,
+                    R * issm_row * (2 if ssm_bf16 else 4),
+                )
+                t0r = rq * L  # the request's first row
+                if is_core:
+                    if tid < NCH:
+                        xw = poll(
+                            [
+                                (ip, (t0r + j_) * (LY.IP_ROWS // 2) + ch // 2, 1)
+                                for j_ in range(L)
+                            ]
+                        )
+                        win = list(cst)
+                        for j_ in range_constexpr(L):
+                            xlo, xhi = bf2_f32(xw[j_][0])
+                            win.append((ch % 2 == 0).select(xlo, xhi))
+                        for j_ in range_constexpr(L):
+                            acc = (
+                                cw[0] * win[j_]
+                                + cw[1] * win[j_ + 1]
+                                + cw[2] * win[j_ + 2]
+                                + cw[3] * win[j_ + 3]
+                            )
+                            lds_st(
+                                xs,
+                                RC_Q + j_ * RC_QS + tid,
+                                bf_round(acc * sigmoid(acc)),
+                            )
+                            for k_ in range_constexpr(3):
+                                bo.buffer_store(
+                                    fx.Float32(win[j_ + 1 + k_]).to(fx.BFloat16),
+                                    r_ic,
+                                    rq * IC_ROW
+                                    + j_ * IC_STEP
+                                    + ch * IC_DIM
+                                    + k_ * IC_WIN,
+                                )
+                    if (tid >= NCH) & (tid < NCH + ROWS):
+                        zr = (
+                            GDN_KEY_DIM * 2
+                            + GDN_VAL_DIM
+                            + h * GDN_DK
+                            + s * ROWS
+                            + (tid - NCH)
+                        )
+                        zw = poll(
+                            [
+                                (ip, (t0r + j_) * (LY.IP_ROWS // 2) + zr // 2, 1)
+                                for j_ in range(L)
+                            ]
+                        )
+                        for j_ in range_constexpr(L):
+                            zlo, zhi = bf2_f32(zw[j_][0])
+                            lds_st(
+                                xs,
+                                RC_Z + j_ * ROWS + (tid - NCH),
+                                (zr % 2 == 0).select(zlo, zhi),
+                            )
+                    gpu.barrier()
+                    # wave u (per token of the request): b/a, q/k l2 norms and k.q -> LDS scalars
+                    dtb = fx.Float32(
+                        bo.buffer_load(
+                            _rsrc(ptr(layer, LY.P_DT_BIAS)), h, vec_width=1, dtype=T.f32
+                        )
+                    )
+                    nega = fx.Float32(
+                        bo.buffer_load(
+                            _rsrc(ptr(layer, LY.P_NEG_A)), h, vec_width=1, dtype=T.f32
+                        )
+                    )
+                    if wave < L:
+                        u = wave
+                        t = t0r + u
+                        bp = t * (LY.IP_ROWS // 2) + (GDN_QKVZ + h) // 2
+                        b_, a_ = poll([(ip, bp, 1), (ip, bp + GDN_HV // 2, 1)])
+                        blo, bhi = bf2_f32(b_[0])
+                        a_lo, a_hi = bf2_f32(a_[0])
+                        pb = (h % 2 == 0).select(blo, bhi)
+                        pa = (h % 2 == 0).select(a_lo, a_hi)
+                        qv = [
+                            lds_ld(xs, RC_Q + u * RC_QS + lane + 64 * i)
+                            for i in range(2)
+                        ]
+                        kv = [
+                            lds_ld(xs, RC_Q + u * RC_QS + 128 + lane + 64 * i)
+                            for i in range(2)
+                        ]
+                        sqq = qv[0] * qv[0] + qv[1] * qv[1]
+                        sqk = kv[0] * kv[0] + kv[1] * kv[1]
+                        dqk = qv[0] * kv[0] + qv[1] * kv[1]
+                        sqq, sqk, dqk = (wave_sum(v_) for v_ in (sqq, sqk, dqk))
+                        rq_ = _rsq(sqq + 1e-6) * (GDN_DK**-0.5)
+                        rk = _rsq(sqk + 1e-6)
+                        for i in range_constexpr(2):
+                            lds_st(xs, RC_Q + u * RC_QS + lane + 64 * i, qv[i] * rq_)
+                            lds_st(
+                                xs, RC_Q + u * RC_QS + 128 + lane + 64 * i, kv[i] * rk
+                            )
+                        if lane == 0:
+                            xa = bf_round(pa) + dtb
+                            sp = (xa > 20.0).select(
+                                xa,
+                                _log2(fx.Float32(1.0) + _exp(xa)) * 0.6931471805599453,
+                            )
+                            lds_st(xs, RC_SC + u * 4, sigmoid(bf_round(pb)))
+                            lds_st(xs, RC_SC + u * 4 + 1, _exp(nega * sp))
+                            lds_st(xs, RC_SC + u * 4 + 2, dqk * rq_ * rk)
+                    gpu.barrier()
+                    NQ4 = KPT // 4
+
+                    def rowsum2(a_, b_):
+                        for off in C_RED:
+                            a_ = _xred(a_, off, lambda x_, y_: x_ + y_)
+                            b_ = _xred(b_, off, lambda x_, y_: x_ + y_)
+                        return a_, b_
+
+                    # gated delta rule, token by token, on this request's state
+                    sv = [sts[q][e] for q in range(NQ4) for e in range(4)]
+                    own_o = c == 0
+                    o_junk = RC_JUNK + tid
+                    for j_ in range_constexpr(L):
+                        qq = [
+                            fx.Vector(
+                                fx.ptr_load(
+                                    xs + (RC_Q + j_ * RC_QS + c * KPT + 4 * q),
+                                    result_type=v4f,
+                                )
+                            )
+                            for q in range(NQ4)
+                        ]
+                        kk = [
+                            fx.Vector(
+                                fx.ptr_load(
+                                    xs + (RC_Q + j_ * RC_QS + 128 + c * KPT + 4 * q),
+                                    result_type=v4f,
+                                )
+                            )
+                            for q in range(NQ4)
+                        ]
+                        vj = lds_ld(xs, RC_Q + j_ * RC_QS + 256 + j)
+                        beta = lds_ld(xs, RC_SC + j_ * 4)
+                        decay = lds_ld(xs, RC_SC + j_ * 4 + 1)
+                        kq = lds_ld(xs, RC_SC + j_ * 4 + 2)
+                        kf = [kk[q][e] for q in range(NQ4) for e in range(4)]
+                        qf = [qq[q][e] for q in range(NQ4) for e in range(4)]
+                        sk = sv[0] * kf[0]
+                        sq_ = sv[0] * qf[0]
+                        for e in range_constexpr(1, KPT):
+                            sk = sk + sv[e] * kf[e]
+                            sq_ = sq_ + sv[e] * qf[e]
+                        sk, sq_ = rowsum2(sk, sq_)
+                        vnew = (vj - decay * sk) * beta
+                        o = decay * sq_ + vnew * kq
+                        sv = [sv[e] * decay + kf[e] * vnew for e in range(KPT)]
+                        for q in range_constexpr(NQ4):
+                            st4 = fx.Vector.from_elements(
+                                sv[4 * q : 4 * q + 4], fx.Float32
+                            )
+                            off = rq * issm_row + j_ * LY.SSM_STEP_WORDS + srow + 4 * q
+                            if const_expr(ssm_bf16):
+                                bo.buffer_store(
+                                    st4.to(fx.BFloat16).bitcast(fx.Int32),
+                                    r_is,
+                                    off // 2,
+                                )
+                            else:
+                                bo.buffer_store(st4, r_is, off)
+                        lds_st(xs, own_o.select(RC_O + j_ * ROWS + j, o_junk), o)
+                    gpu.barrier()
+                    # outputs, as ``stage_core``: per-(row, task) sum of squares of o, then the gated RMS-normalized
+                    # og = bf16(o rstd w sigmoid(z)) with the head's CSPLIT partials; ROWS / 64 V rows a lane
+                    NHF = ROWS // 64
+                    if wave < L:
+                        u = wave
+                        t = t0r + u
+                        ss = fx.Float32(0.0)
+                        for hf in range_constexpr(NHF):
+                            ov = lds_ld(xs, RC_O + u * ROWS + lane + 64 * hf)
+                            ss = ss + ov * ov
+                        ss = wave_sum(ss)
+                        if lane == 0:
+                            put(mb(layer, "ssq"), t * C_HS + bc, ss)
+                    if wave < L:
+                        u = wave
+                        t = t0r + u
+                        sq = poll(
+                            [
+                                (mb(layer, "ssq"), t * C_HS + h * CSPLIT + p, 1)
+                                for p in range(CSPLIT)
+                            ]
+                        )
+                        tot = sq[0][0].bitcast(fx.Float32)
+                        for p in range_constexpr(1, CSPLIT):
+                            tot = tot + sq[p][0].bitcast(fx.Float32)
+                        rs = _rsq(tot * (1.0 / GDN_DK) + EPS)
+                        for hf in range_constexpr(NHF):
+                            jl = lane + 64 * hf
+                            nwl = fx.Float32(
+                                bo.buffer_load(
+                                    _rsrc(ptr(layer, LY.P_NORM_W)),
+                                    s * ROWS + jl,
+                                    vec_width=1,
+                                    dtype=T.f32,
+                                )
+                            )
+                            on = lds_ld(xs, RC_O + u * ROWS + jl) * rs * nwl
+                            og = bf_round(
+                                on * sigmoid(lds_ld(xs, RC_Z + u * ROWS + jl))
+                            )
+                            nb_ = _xshfl(og, 1)
+                            if lane % 2 == 0:
+                                put_bf(
+                                    mb(layer, "og"),
+                                    t * (GDN_VAL_DIM // 2)
+                                    + (h * GDN_DK + s * ROWS + jl) // 2,
+                                    og,
+                                    nb_,
+                                )
+                    gpu.barrier()
+
             # ---- norm + out_proj + combine
             def out_proj_bf16(layer, src):
                 """The native FP8 checkpoint's row-major BF16 out projection."""
                 if bid < LY.OUT_RG:
                     rw = _rsrc(ptr(layer, LY.P_OUT))
-                    CPW = GDN_VAL_DIM // 64 // WAVES
+                    KP = GDN_VAL_DIM // OP_KS  # K elements of one staged part
+                    CPW = KP // 64 // WAVES
                     acc = zero_acc()
-                    stage_bf16_mb(
-                        mb(layer, "og"), GDN_VAL_DIM, ACT, S_OG, batch=OG_BATCH
-                    )
-                    for j0 in range_constexpr(0, CPW, 3):
-                        units = [
-                            unit_bf16(
-                                rw,
-                                bid,
-                                wave * CPW + j,
-                                GDN_VAL_DIM // 64,
-                                bcol(ACT, S_OG, (wave * CPW + j) * 32),
-                                row_major=True,
-                            )
-                            for j in range(j0, min(j0 + 3, CPW))
-                        ]
-                        acc = mma_units(acc, units)
-                        _pin(acc, mem=True)
+                    for hh in range_constexpr(OP_KS):
+                        if const_expr(hh > 0):
+                            gpu.barrier()  # every wave is done with the previous part
+                        stage_bf16_mb(
+                            mb(layer, "og"),
+                            KP,
+                            ACT,
+                            S_OG,
+                            batch=OG_BATCH,
+                            row_elems=GDN_VAL_DIM,
+                            elem0=hh * KP,
+                        )
+                        for j0 in range_constexpr(0, CPW, 3):
+                            units = [
+                                unit_bf16(
+                                    rw,
+                                    bid,
+                                    hh * (KP // 64) + wave * CPW + j,
+                                    GDN_VAL_DIM // 64,
+                                    bcol(ACT, S_OG, (wave * CPW + j) * 32),
+                                    row_major=True,
+                                )
+                                for j in range(j0, min(j0 + 3, CPW))
+                            ]
+                            acc = mma_units(acc, units)
+                            _pin(acc, mem=True)
                     store_acc(acc)
                     gpu.barrier()
                     combine_rows(
@@ -4929,7 +5250,10 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                     tid = fresh(tid0)
                     lane = tid % 64
                     wave = tid // 64
-                    stage_core(li)
+                    if const_expr(RPAR):
+                        stage_core_rpar(li)
+                    else:
+                        stage_core(li)
                     tid = fresh(tid0)
                     lane = tid % 64
                     wave = tid // 64
