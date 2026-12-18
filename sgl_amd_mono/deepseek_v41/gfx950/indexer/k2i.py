@@ -17,7 +17,7 @@ from flydsl.expr.typing import Int32, Int64
 from sgl_amd_mono.common.epoch import kernel_symbol
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources
 
-from .score_fp4 import ROWS_LDS_WORDS, run_scores4
+from .score_fp4 import ROWS_LDS_WORDS, run_full4, run_reindex4
 
 SOURCES = kernel_sources(__name__)
 
@@ -25,11 +25,11 @@ _STREAM = fx.Stream(None)
 MAX_ROWS = 48  # a step's rows at most (8 DSpark requests of 6)
 
 
-def build_k2i(tokens: int):
+def build_k2i(tokens: int, reindex: bool = False):
     """K2i for a step of ``tokens`` rows."""
     assert 0 < tokens <= MAX_ROWS, tokens
-    name = kernel_symbol("dsv41_mono_k2i", s=tokens)
-    keyed = (("tokens", tokens), ("sources", SOURCES))
+    name = kernel_symbol("dsv41_mono_k2i", s=tokens, r=int(reindex))
+    keyed = (("tokens", tokens), ("reindex", reindex), ("sources", SOURCES))
 
     @fx.struct
     class RowsLds:
@@ -38,6 +38,8 @@ def build_k2i(tokens: int):
     @fx.union
     class K2iLds:
         scorer: RowsLds
+
+    run_scores = run_reindex4 if reindex else run_full4
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2i(
@@ -57,7 +59,7 @@ def build_k2i(tokens: int):
             "tid": tid, "lane": tid % 64, "wave": tid // 64, "args": args,
             "rows_lds": lds.rows.ptr,
         }  # fmt: skip
-        run_scores4(c, tokens, fx.block_idx.x)
+        run_scores(c, tokens, fx.block_idx.x)
 
     @flyc.jit
     def launch(

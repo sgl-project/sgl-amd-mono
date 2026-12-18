@@ -35,7 +35,7 @@ from sgl_amd_mono.common.plan import (
     WAVES,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import preg
+from sgl_amd_mono.common.sync import POLL_MAX, preg
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -67,6 +67,31 @@ def scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
         "pmix": SLICES * tokens * PART,
     }
     return pair_layout(pairs.items())
+
+
+def k1_lds(tokens: int):
+    """K1's seam LDS: the reductions, a slice's rows and its projections."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+
+    return SeamLds
+
+
+def ffn_lds(tokens: int):
+    """The FFN seam's LDS: K1's and the owed post-mix rows a slice folds in (``pend_lds``)."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+        pl: fx.Array[fx.Float32, tokens * COLS, 16]
+
+    return SeamLds
 
 
 def attn_peer_bytes(tokens: int, tp: int) -> int:
@@ -280,12 +305,14 @@ def stage_gate(c, t):
     if tid < groups * PART:
         g = tid // PART
         j = tid % PART
-        vals = c["poll"](
-            [
-                (c["pmix"], ((g * GATE_BLOCK + k) * s + t) * PART + j, 1)
-                for k in range(GATE_BLOCK)
-            ]
-        )
+        # the slices land from many CTAs: re-read only the ones still pending
+        specs = [
+            (c["pmix"], ((g * GATE_BLOCK + k) * s + t) * PART + j, 1)
+            for k in range(GATE_BLOCK)
+        ]
+        vals = []
+        for b in range_constexpr(0, len(specs), POLL_MAX):
+            vals += c["poll_masked"](specs[b : b + POLL_MAX])
         acc = vals[0][0].bitcast(fx.Float32)
         for k in range_constexpr(1, GATE_BLOCK):
             acc = acc + vals[k][0].bitcast(fx.Float32)
@@ -330,27 +357,40 @@ def stage_gate(c, t):
 # ---------------------------------------------------------------- norm
 @flyc.jit
 def stage_norm(c, t, store):
-    """Token t's RMSNorm: rstd = rsq(fma(sum, 1/H, eps)), bf16((x rstd) w), handed to ``store``."""
+    """Token t's RMSNorm: rstd = rsq(fma(sum, 1/H, eps)), bf16((x rstd) w), handed to ``store``.
+
+    Returns each chunk's (column, values, live), for a caller that also quantizes the row."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     a = c["args"]
     tt = fx.min(tid, 255)
     mine = tid < 256
     cols = [tt * 8 + 2048 * ch for ch in range(3)]
     at = [fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
-    # the norm weights first: they do not wait on the LIN rows
-    wts = [[ld_bf(a["norm_w"], at[ch] + j) for j in range(8)] for ch in range(3)]
-    words = c["poll"](
+    # the norm weights first (8 bf16 in one 16 B load), then the LIN row (4 pairs,
+    # 8 bf16, in one load a chunk): scalar 2 B loads had the norm's latency bound
+    wts = []
+    for ch in range_constexpr(3):
+        wv = fx.Vector(
+            bo.buffer_load(rsrc(a["norm_w"]), at[ch] // 2, vec_width=4, dtype=T.i32)
+        )
+        wts.append(
+            [z for k in range_constexpr(4) for z in (bf_lo(wv[k]), bf_hi(wv[k]))]
+        )
+    # a masked re-poll: the slice's chunks land from many CTAs, a full-width
+    # re-poll of every word each spin floods the fabric they arrive through
+    words = c["poll_masked"](
         [
-            (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1)
+            (c["lin"], (t * HIDDEN + at[ch]) // 2 + 2 * h, 2)
             for ch in range(3)
-            for k in range(4)
+            for h in range(2)
         ]
     )
     xs = []
     for ch in range_constexpr(3):
         v = []
-        for k in range_constexpr(4):
-            v += [bf_lo(words[4 * ch + k][0]), bf_hi(words[4 * ch + k][0])]
+        for h in range_constexpr(2):
+            for k in range_constexpr(2):
+                v += [bf_lo(words[2 * ch + h][k]), bf_hi(words[2 * ch + h][k])]
         xs.append([(cols[ch] < HIDDEN).select(x, fx.Float32(0.0)) for x in v])
     sgl = c.get("sgl", False)
     if const_expr(sgl):
@@ -378,10 +418,14 @@ def stage_norm(c, t, store):
     else:
         tot = butterfly(fx.ptr_load(red + lane % 4), (1, 2))
         r = hw_rsq(fma(tot, fx.Float32(1.0 / HIDDEN), fx.Float32(EPS)))
+    out = []
     for ch in range_constexpr(3):
         ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
-        store(t, at[ch], ys, mine & (cols[ch] < HIDDEN))
+        live = mine & (cols[ch] < HIDDEN)
+        store(t, at[ch], ys, live)
+        out.append((at[ch], ys, live))
     gpu.barrier()
+    return out
 
 
 # ---------------------------------------------------------------- reduce
@@ -403,8 +447,9 @@ def reduce_attn_pair(c, task, idx):
         t = idx // (COLS // 2)
         col = c0 + 2 * (idx % (COLS // 2))
         own = preg(c["sym"], 0, "attn")
+        # a masked re-poll: only the ranks still to land are read again
         acc0, acc1 = sum_partials(
-            c["poll"],
+            c["poll_masked"],
             own,
             lambda src: attn_region_pair(src, t, s, col),
             c["d"].tp,
@@ -418,14 +463,15 @@ def reduce_attn_pair(c, task, idx):
 def stage_push(c, task, part):
     """Push this rank's attention partial at this slice's 32 columns to every rank's ATTN region."""
     s, tid, tp = c["S"], c["tid"], c["d"].tp
-    for pas in range_constexpr(0, s * COLS // 2, THREADS):
+    # four columns a thread: one 16 B store a rank, not two 8 B ones
+    for pas in range_constexpr(0, s * COLS // 4, THREADS):
         idx = plus(pas, tid)
-        if idx < s * COLS // 2:
-            t = idx // (COLS // 2)
-            col = task * COLS + 2 * (idx % (COLS // 2))
+        if idx < s * COLS // 4:
+            t = idx // (COLS // 4)
+            col = task * COLS + 4 * (idx % (COLS // 4))
             w = bo.buffer_load(
-                rsrc(part), (t * HIDDEN + col) // 2, vec_width=1, dtype=T.i32
+                rsrc(part), (t * HIDDEN + col) // 2, vec_width=2, dtype=T.i32
             )
             pair = attn_region_pair(c["rank"], t, s, col)
             for p in range_constexpr(tp):
-                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])
+                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w[0], w[1]])

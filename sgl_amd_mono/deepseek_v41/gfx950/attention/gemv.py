@@ -42,8 +42,11 @@ def w_offset(row, k, col, shuffled):
     return row * k + col
 
 
-def _step_load(c, r_w, r_ws, k, row0, st, pred=None, shuffled=False):
-    """Load step ``st``'s weight operand of rows row0 .. +16 and its E8M0 byte (masked when not ``pred``)."""
+def _step_load(c, r_w, r_ws, k, row0, st, pred=None, shuffled=False, scl=None):
+    """Load step ``st``'s weight operand of rows row0 .. +16 and its E8M0 byte (masked when not ``pred``).
+
+    ``scl``: the task's E8M0 words staged in LDS (``stage_scales``), a step's word a
+    lane group apart -- the scale is 256 B a CTA, read 40 times a step from memory else."""
     lane = c["lane"]
     j = lane // 16
     row = row0 + lane % 16
@@ -56,10 +59,44 @@ def _step_load(c, r_w, r_ws, k, row0, st, pred=None, shuffled=False):
     hi = fx.Vector(
         bo.buffer_load(r_w, hi_at // 4, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
     )
+    if const_expr(scl is not None):
+        word = fx.ptr_load(scl + st)
+        return lo, hi, (word >> (j * 8)) & 0xFF
     kg = k // 32
     wsi = (row0 // 32) * kg + st * 4 + j
     word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
     return lo, hi, (word >> (wsi % 4 * 8)) & 0xFF
+
+
+@flyc.jit
+def stage_scales(c, ws, word0, n, dst):
+    """``n`` E8M0 words at ``word0`` -> LDS ``dst`` (a word a step), then a barrier:
+    the GEMV's scale reads are local."""
+    tid = c["tid"]
+    if tid < n:
+        fx.ptr_store(
+            fx.Int32(bo.buffer_load(rsrc(ws), word0 + tid, vec_width=1, dtype=T.i32)),
+            dst + tid,
+        )
+    gpu.barrier()
+
+
+@flyc.jit
+def stage_scales3(c, wa, wb, w0, w1, w2, na, nb, dst):
+    """A wo_a task's ``na`` E8M0 words at ``w0`` and two wo_b tasks' ``nb`` words at
+    ``w1`` / ``w2`` -> LDS ``dst`` in one round (a thread a word, one barrier)."""
+    tid = c["tid"]
+    if tid < na + 2 * nb:
+        a = tid < na
+        u = tid - na
+        b0 = u < nb
+        src = a.select(wa, wb)
+        word = a.select(w0 + tid, b0.select(w1 + u, w2 + u - nb))
+        fx.ptr_store(
+            fx.Int32(bo.buffer_load(rsrc(src), word, vec_width=1, dtype=T.i32)),
+            dst + tid,
+        )
+    gpu.barrier()
 
 
 def gemv_loads(
@@ -74,31 +111,42 @@ def gemv_loads(
     nsteps=None,
     pred=None,
     shuffled=False,
+    scl=None,
 ):
     """Issue this wave's weight loads for steps kbeg .. kbeg + nsteps (``shuffled``:
-    the weight is in aiter's (16, 16) preshuffle)."""
+    the weight is in aiter's (16, 16) preshuffle; ``scl``: its E8M0 words in LDS)."""
     nsteps = k // 128 if nsteps is None else nsteps
-    if const_expr(pred is None):
-        r_w, r_ws = rsrc(w), rsrc(ws)
-    else:
-        # a masked-off CTA reads through a zero-size buffer: zeros, no traffic
-        nb = pred.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
-        r_w, r_ws = rsrc(w, nb), rsrc(ws, nb)
     if const_expr(tiled):
         row0 = row0 + 16 * (c["wave"] // split)
-    return [
-        _step_load(
-            c,
-            r_w,
-            r_ws,
-            k,
-            row0,
-            kbeg + (st if live is None else fx.min(st, nsteps - 1)),
-            pred,
-            shuffled,
+    out = []
+    for st, live in _steps(c, nsteps, split, tiled):
+        if const_expr(live is None):
+            m = pred
+        elif const_expr(pred is None):
+            m = live
+        else:
+            m = pred & live
+        # a masked-off (or past-the-end) step reads through a zero-size buffer:
+        # zeros, no traffic (its MFMA still adds zero)
+        if const_expr(m is None):
+            r_w, r_ws = rsrc(w), rsrc(ws)
+        else:
+            nb = m.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+            r_w, r_ws = rsrc(w, nb), rsrc(ws, nb)
+        out.append(
+            _step_load(
+                c,
+                r_w,
+                r_ws,
+                k,
+                row0,
+                kbeg + (st if live is None else fx.min(st, nsteps - 1)),
+                pred,
+                shuffled,
+                scl=scl,
+            )
         )
-        for st, live in _steps(c, nsteps, split, tiled)
-    ]
+    return out
 
 
 def _step_mfma(c, nsteps, xl, xsl, st, ops, acc, live, rows, halves=False):
@@ -172,7 +220,7 @@ def chain_slots(c, nsteps, waves, first=0, count=None):
     return out
 
 
-def chain_loads(c, w, ws, k, row0, slots, pred, shuffled=False):
+def chain_loads(c, w, ws, k, row0, slots, pred, shuffled=False, scl=None):
     """Issue the weight loads of every step of ``slots`` (a dead step reads a zero-size buffer)."""
     out = []
     for _, steps in slots:
@@ -188,6 +236,7 @@ def chain_loads(c, w, ws, k, row0, slots, pred, shuffled=False):
                     row0,
                     fx.min(st, k // 128 - 1),
                     shuffled=shuffled,
+                    scl=scl,
                 )
             )
         out.append(ops)
