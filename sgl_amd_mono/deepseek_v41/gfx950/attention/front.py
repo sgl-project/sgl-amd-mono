@@ -28,7 +28,6 @@ from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_f32,
     lds_row,
     plus,
-    poll_copy,
     tile_rows,
     token_tiles,
 )
@@ -43,6 +42,7 @@ from . import index_query
 from .device import (
     BLOCKS,
     CM_DEV,
+    CM_SYS,
     THREADS,
     WAVES,
     Mailbox,
@@ -66,6 +66,7 @@ from .gemv import (
     rows_store,
 )
 from .plan import (
+    COPIES,
     DATA,
     EPS,
     HALF,
@@ -83,6 +84,8 @@ from .plan import (
     WQKV_KPARTS,
     WQKV_TASKS,
     Dims,
+    flag_copy,
+    flag_stride,
     front_scratch,
     wqkv_order,
     wqkv_split,
@@ -106,11 +109,15 @@ class FrontBuild(msgspec.Struct, frozen=True):
 
 
 @flyc.jit
-def publish(c, region, i):
-    """This CTA's stores visible device-wide, then the flag pair (region, i)."""
+def publish(c, region, i, stride=None):
+    """This CTA's stores visible device-wide, then the flag pair (region, i); with
+    ``stride``: each of its copies, a thread each (``plan.COPIES``)."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] == 0:
+    if const_expr(stride is not None):
+        if c["tid"] < COPIES:
+            c["mb"].put(region, c["tid"] * stride + i, fx.Int32(1))
+    elif c["tid"] == 0:
         c["mb"].put(region, i, fx.Int32(1))
 
 
@@ -213,10 +220,13 @@ def stage_qkv(c, t):
     jj = fx.max(jr, 0)
     cs = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + jj), fx.Float32(1.0))
     sn = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + HALF + jj), fx.Float32(0.0))
-    specs = [(c["qkvp"], t * QKV_ROWS + qc[j], 1) for j in range(8)]
-    specs += [(c["qkvp"], t * QKV_ROWS + Q_RANK + tt * 2 + j, 1) for j in range(2)]
-    got = c["mb"].poll(specs)
-    vals = [bf16_round(got[j][0].bitcast(fx.Float32)) for j in range(10)]
+    # the q pair loads stay inside the row: threads past the q columns (their
+    # values masked) would otherwise read the part a non-split wqkv never writes
+    qat = fx.min(tt * 8, Q_RANK - 8)
+    specs = [(c["qkvp"], t * QKV_ROWS + qat + 2 * m, 2) for m in range(4)]
+    specs += [(c["qkvp"], t * QKV_ROWS + Q_RANK + tt * 2, 2)]
+    got = [w for pair in c["mb"].poll(specs) for w in pair]
+    vals = [bf16_round(w.bitcast(fx.Float32)) for w in got]
     xq = [((tt * 8 + j) < Q_RANK).select(vals[j], fx.Float32(0.0)) for j in range(8)]
     xk = vals[8:10]
     ssq = xq[0] * xq[0]
@@ -254,12 +264,12 @@ def stage_qkv(c, t):
         w0 = fp8_pack4(*[clamp_fp8(ys[i] * mul) for i in range(4)])
         w1 = fp8_pack4(*[clamp_fp8(ys[4 + i] * mul) for i in range(4)])
         if const_expr(tok_par):
-            # to every rank's QG / QGS, at the step's row: wq_b reads every row's
-            for p in range_constexpr(c["d"].tp):
-                words_dst, codes_dst = c["q_dsts"][p]
-                c["mb"].put_words(words_dst, tg * QX_WORDS + 2 * tt, [w0, w1])
-                if tt % 4 == 0:
-                    c["mb"].put(codes_dst, tg * QX_GROUPS + tt // 4, code)
+            # this rank's own rows into its QG / QGS: every rank reads a row from its
+            # owner's region (``gather_q``), so a peer write need not be delivered
+            # before the reader can start
+            c["mb"].put_words(c["qg"], tg * QX_WORDS + 2 * tt, [w0, w1], cm=CM_SYS)
+            if tt % 4 == 0:
+                c["mb"].put(c["qgs"], tg * QX_GROUPS + tt // 4, code, cm=CM_SYS)
         else:
             bo.buffer_store(
                 fx.Vector.from_elements([w0, w1], fx.Int32),
@@ -277,7 +287,7 @@ def stage_qkv(c, t):
     if const_expr(not tok_par):
         # QRDY once QX8 landed: the qr and KV record stores after it are read only past
         # this launch, and the publish's vmcnt(0) would wait on them too
-        publish(c, c["qrdy"], t)
+        publish(c, c["qrdy"], t, c["qrdy_stride"])
     if const_expr(c.get("index", False)):  # noqa: SIM102
         # the bf16 qr, SGLang's indexer's input (an index source's K1)
         if mine & (tt * 8 < Q_RANK):
@@ -301,6 +311,7 @@ def stage_qkv(c, t):
                                 c["qr_dsts"][p],
                                 tg * (Q_RANK // 2) + half_pair(Q_RANK // 2, tt, h),
                                 words[2 * h : 2 * h + 2],
+                                cm=CM_SYS,
                             )
     # kv: this thread's pair (2 tt, 2 tt + 1), fp32 rounding as SGLang's V4 K store
     kn = [(xk[j] * rk) * kw[j] for j in range(2)]
@@ -350,12 +361,15 @@ def stage_qkv(c, t):
             for p in range_constexpr(c["d"].tp):
                 if c["rank"] != p:
                     if (tt % 2 == 0) | (tt >= NOPE // 2):
-                        c["mb"].put_words(c["kv_dsts"][p], tg * KG_WORDS + at, [w])
+                        c["mb"].put_words(
+                            c["kv_dsts"][p], tg * KG_WORDS + at, [w], cm=CM_SYS
+                        )
                     if tt == 0:
                         c["mb"].put_words(
                             c["kv_dsts"][p],
                             tg * KG_WORDS + DATA // 4,
                             record_scales(red),
+                            cm=CM_SYS,
                         )
         gpu.barrier()
 
@@ -375,7 +389,7 @@ def record_from(c, kg, t):
     tid = c["tid"]
     a = c["args"]
     if tid < KG_WORDS:
-        (w,) = c["mb"].poll([(kg, t * KG_WORDS + tid, 1)])
+        (w,) = c["mb"].poll([(kg, t * KG_WORDS + tid, 1)], cm=CM_SYS)
         slot = ld_i32(a["slot"], a["slot_words"] * t)
         if slot >= 0:
             blk = a["swa_block"]
@@ -395,9 +409,48 @@ def qr_from(c, qrg, t):
     for k in range_constexpr(-(-(Q_RANK // 2) // THREADS)):
         q = tid + THREADS * k
         if q < Q_RANK // 2:
-            (w,) = c["mb"].poll([(qrg, t * (Q_RANK // 2) + q, 1)])
+            (w,) = c["mb"].poll([(qrg, t * (Q_RANK // 2) + q, 1)], cm=CM_SYS)
             pair = chunk_pairs(Q_RANK // 2, q // 2) + q % 2
             bo.buffer_store(w[0], rsrc(c["args"]["qr_out"]), t * (Q_RANK // 2) + pair)
+
+
+GATHER_THREADS = 64  # one wave polls a row: QX_WORDS = 5 rounds of it
+
+
+@flyc.jit
+def gather_q(c, t):
+    """Row t's quantized q latent from its owner rank's QG / QGS -> local QX8 /
+    QX8S, once it landed (``token_par``). One wave polls the owner's row in
+    five-pair batches; a pushed write had to cross the fabric before any reader
+    could start, a remote read only its owner's local store."""
+    tid = c["tid"]
+    o = t // c["own"]
+    qg = c["qg_own"][0].value
+    qgs = c["qgs_own"][0].value
+    for p in range_constexpr(1, c["d"].tp):
+        sel = o == p
+        qg = sel.select(c["qg_own"][p].value, qg)
+        qgs = sel.select(c["qgs_own"][p].value, qgs)
+    if tid < GATHER_THREADS:
+        got = c["mb"].poll(
+            [
+                (qg, t * QX_WORDS + tid + GATHER_THREADS * i, 1)
+                for i in range(QX_WORDS // GATHER_THREADS)
+            ],
+            cm=CM_SYS,
+        )
+        for i, w in enumerate(got):
+            bo.buffer_store(
+                w[0],
+                rsrc(c["qx8"]),
+                t * QX_WORDS + tid + GATHER_THREADS * i,
+                cache_modifier=CM_DEV,
+            )
+        if tid < QX_GROUPS:
+            (w,) = c["mb"].poll([(qgs, t * QX_GROUPS + tid, 1)], cm=CM_SYS)
+            bo.buffer_store(
+                w[0], rsrc(c["qx8s"]), t * QX_GROUPS + tid, cache_modifier=CM_DEV
+            )
 
 
 def token_par_context(c, own, t0, rank, bases, sym, pl):
@@ -415,6 +468,8 @@ def token_par_context(c, own, t0, rank, bases, sym, pl):
         "qr_dsts": [preg(b, pl["qrg"], "qrg") for b in bases],
         "qg": preg(sym, pl["qg"], "qg"),
         "qgs": preg(sym, pl["qgs"], "qgs"),
+        "qg_own": [preg(b, pl["qg"], "qg") for b in bases],
+        "qgs_own": [preg(b, pl["qgs"], "qgs") for b in bases],
     }
 
 
@@ -510,6 +565,8 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "d": d,
         "swa_width": key.swa_width,
         "shuffled": key.shuffled,
+        "xrdy_stride": flag_stride(WQKV_KPARTS * s),
+        "qrdy_stride": flag_stride(s),
         "ldbf": lambda ptr, i: fx.Float32(
             fx.BFloat16(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.bf16))
         ),
@@ -598,6 +655,12 @@ def run_front(
     )
     if const_expr(after_wqkv is not None):
         after_wqkv()
+    # the CTAs past the wqkv row tiles (the FFN gate's) do their no-q work here,
+    # before their wq_b weight loads: a q-latent-free CTA that loads first spends
+    # the load's latency in the gate anyway
+    if const_expr(before_wqb is not None):  # noqa: SIM102
+        if not has_wqkv:
+            before_wqb()
     # one token tile: the wq_b weights here on a CTA without a wqkv tile (the qkv stage's polls
     # behind them land by then); a wqkv CTA's past its GEMV, as its barriers wait on every load
     early_wqb = len(wtiles) == 1
@@ -644,17 +707,19 @@ def run_front(
                 lds_row(X_GROUPS),
             )
 
+    xcopy = flag_copy(bid, c["xrdy_stride"])
     if const_expr(len(wtiles) == 1):
-        # wqkv_a: one row tile a CTA, all of K in LDS
-        t0, n = wtiles[0]
-        await_flags(c, c["xrdy"], WQKV_KPARTS * own, lambda u: u)
-        regs = x_loads(t0, n)
-        x_store(regs, n)
-        accs = stage_wqkv(c, kops, slots, n, halves)
-        wqkv_publish(
-            c, task, accs, slots, order, t0, n, has_wqkv, part if split else None, s
-        )
+        # wqkv_a: one row tile a CTA, all of K in LDS; the CTAs past the row
+        # tiles (norms, gates, qkv, key table) skip the GEMV entirely
         if has_wqkv:
+            t0, n = wtiles[0]
+            await_flags(c, c["xrdy"], WQKV_KPARTS * own, lambda u: xcopy + u)
+            regs = x_loads(t0, n)
+            x_store(regs, n)
+            accs = stage_wqkv(c, kops, slots, n, halves)
+            wqkv_publish(
+                c, task, accs, slots, order, t0, n, True, part if split else None, s
+            )
             bops = wqb_weights()
     else:
         # wqkv_a: this CTA's tiles of its row tile, each on its own tokens' flags
@@ -662,7 +727,10 @@ def run_front(
             t0, n = wtiles[ti]
             if has_wqkv & (fx.Int32(ti) % ctas == group):
                 await_flags(
-                    c, c["xrdy"], WQKV_KPARTS * n, lambda u: WQKV_KPARTS * t0 + u
+                    c,
+                    c["xrdy"],
+                    WQKV_KPARTS * n,
+                    lambda u: xcopy + WQKV_KPARTS * t0 + u,
                 )
                 x_store(x_loads(t0, n), n)
                 # nothing assigned in a traced branch: FlyDSL yields no None
@@ -682,13 +750,21 @@ def run_front(
     stamp(c, 36)
     for t in range(first_task(bid, QKV0), own, BLOCKS):
         stage_qkv(c, t)
+    if const_expr(c.get("tok_par", False)):
+        # every rank's q latent (``gather_q``), once into local QX8: wq_b reads every
+        # row on every CTA, and a tagged peer pair a word each CTA would cost the
+        # group more than the local array it fills
+        for t in range(first_task(bid, 0), s, BLOCKS):
+            gather_q(c, t)
+            publish(c, c["qrdy"], t, c["qrdy_stride"])
     stamp(c, 37)
 
     # wq_b: every task's rows for one token tile at a time
     ropes = [wqb_rope(c, wqb_task, poss[ti], tiles[ti][1]) for ti in range(len(tiles))]
     if const_expr(before_wqb is not None):
         # work that does not wait on q: it runs while the qkv stage finishes
-        before_wqb()
+        if has_wqkv:
+            before_wqb()
     # an index source's index query (``index_query``): a wq_b task a CTA, on wq_b's q rows
     chains = c.get("iq_chains")
     if const_expr(chains is not None):
@@ -707,48 +783,18 @@ def run_front(
             )
             publish(c, c["iqrdy"], ti * index_query.IQ_TASKS + bid)
 
-    if const_expr(c.get("tok_par", False)):
-        # every row's q latent from QG / QGS, where its owner's qkv put it
-        for ti in range_constexpr(len(tiles)):
-            t0, n = tiles[ti]
-            poll_copy(
-                c,
-                c["tid"],
-                THREADS,
-                [
-                    (
-                        c["qg"],
-                        lambda u: plus(t0 * QX_WORDS, u),
-                        n * QX_WORDS,
-                        c["qxl"],
-                        QX_WORDS,
-                    ),
-                    (
-                        c["qgs"],
-                        lambda u: plus(t0 * QX_GROUPS, u),
-                        n * QX_GROUPS,
-                        c["qxsl"],
-                        QX_GROUPS,
-                    ),
-                ],
-            )
-            gpu.barrier()
-            if const_expr(ti == 0):
-                stamp(c, 38)
-            stage_wqb(c, wqb_task, bops, t0, n, ropes[ti])
-            index_tile(ti, t0, n)
-    else:
-        await_flags(c, c["qrdy"], s, lambda u: u)
-        stamp(c, 38)
-        qx = (c["qx8"], c["qx8s"], QX_WORDS, 0, QX_WORDS, Q_RANK // 32, 0, Q_RANK // 32)
-        regs = rows_loads(c, *qx, *tiles[0])
-        for ti in range_constexpr(len(tiles)):
-            t0, n = tiles[ti]
-            rows_store(c, regs, QX_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"], n)
-            if const_expr(ti + 1 < len(tiles)):
-                regs = rows_loads(c, *qx, *tiles[ti + 1])
-            stage_wqb(c, wqb_task, bops, t0, n, ropes[ti])
-            index_tile(ti, t0, n)
+    qcopy = flag_copy(bid, c["qrdy_stride"])
+    await_flags(c, c["qrdy"], s, lambda u: qcopy + u)
+    stamp(c, 38)
+    qx = (c["qx8"], c["qx8s"], QX_WORDS, 0, QX_WORDS, Q_RANK // 32, 0, Q_RANK // 32)
+    regs = rows_loads(c, *qx, *tiles[0])
+    for ti in range_constexpr(len(tiles)):
+        t0, n = tiles[ti]
+        rows_store(c, regs, QX_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"], n)
+        if const_expr(ti + 1 < len(tiles)):
+            regs = rows_loads(c, *qx, *tiles[ti + 1])
+        stage_wqb(c, wqb_task, bops, t0, n, ropes[ti])
+        index_tile(ti, t0, n)
     if const_expr(chains is not None):
         index_query.run_iquant(c, a, s)
     stamp(c, 39)
