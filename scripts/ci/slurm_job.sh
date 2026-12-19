@@ -120,6 +120,9 @@ if ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
         echo "pull failed; retrying in ${wait}s"; sleep "$wait"
     done
 fi
+# FlyDSL's compiled kernels stay on the node across jobs, one directory per image
+# (by ID: a re-pushed tag is another image), so a new FlyDSL or compiler starts empty.
+FLYDSL_CACHE="/cache/flydsl/$(docker image inspect --format '{{.Id}}' "$CI_IMAGE" | cut -d: -f2 | cut -c1-16)"
 
 docker run -d --name "$NAME" \
     --network host --ipc host \
@@ -128,10 +131,23 @@ docker run -d --name "$NAME" \
     --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 \
     -v "$WS:/ci" -v "$CACHE:/cache" -v "$MONOKERNEL_OFF_REF_SHARED:/cache/monokernel_off_ref:$MONOKERNEL_OFF_REF_MOUNT" \
     -v "$MIRROR$CI_MODEL_ROOT:$CI_MODEL_ROOT:ro" \
-    -e HF_HOME=/cache/hf -e PIP_CACHE_DIR=/cache/pip \
+    -e HF_HOME=/cache/hf -e PIP_CACHE_DIR=/cache/pip -e FLYDSL_RUNTIME_CACHE_DIR="$FLYDSL_CACHE" \
     -e CI_MODEL_ROOT="$CI_MODEL_ROOT" -e CI_IMAGE="$CI_IMAGE" -e CI_PR_SHA="$CI_PR_SHA" -e CI_BASE_SHA="$CI_BASE_SHA" \
     -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA \
     -w /ci "$CI_IMAGE" sleep infinity
+
+# Inside the container, which writes the cache as root. AITER points FlyDSL at the
+# prebuilt kernels it ships only when FLYDSL_RUNTIME_CACHE_DIR is unset, so a new
+# directory starts as a copy of them. A directory no job has used for 7 days goes.
+docker exec "$NAME" bash -c '
+    set -e
+    d=$FLYDSL_RUNTIME_CACHE_DIR
+    mkdir -p "$d" && touch "$d"
+    find /cache/flydsl -mindepth 1 -maxdepth 1 -type d -mtime +6 -exec rm -rf {} +
+    [[ -e "$d/.seeded" ]] && exit 0
+    aiter="$(python3 -c "import importlib.util as u; print(u.find_spec(\"aiter\").submodule_search_locations[0])")"
+    if [[ -d "$aiter/jit/flydsl_cache" ]]; then cp -r "$aiter/jit/flydsl_cache/." "$d/"; fi
+    touch "$d/.seeded"' || echo "[mono-ci-job] could not set up the FlyDSL cache $FLYDSL_CACHE"
 
 if [[ -s "$HF_TOKEN_FILE" ]]; then
     echo "[mono-ci-job] filling the gated dataset cache"
