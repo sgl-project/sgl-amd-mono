@@ -62,7 +62,7 @@ CHECKPOINTS = [
 # The CI nodes' GPU.
 GPU = "mi355x"
 
-# Tests every PR runs, on any change.
+# Tests every PR runs, on any change. test_guard_multi_rank.py runs at TP4.
 COMMON_KERNEL_TESTS = [
     "test/kernels/test_guard_hip.py",
     "test/kernels/test_guard_multi_rank.py",
@@ -109,6 +109,18 @@ def checks_for(
     if speed or run == "weekly":
         checks.append("server-speed")
     return checks
+
+
+def job_gpus(model: str) -> int:
+    """The GPUs a job of ``model`` asks the cluster for: the entry's ``job_gpus``
+    if set (a kernel test runs at a larger TP than the server), else its ``tp``;
+    4 for ``common`` (test_guard_multi_rank.py), 8 for anything else. A kernel test
+    that needs more GPUs than the job has skips itself, so raise ``job_gpus`` with
+    such a test."""
+    if model == "common":
+        return 4
+    m = MODELS.get(model)
+    return m.get("job_gpus", m["tp"]) if m else 8
 
 
 # Paths whose change runs every model.
@@ -365,6 +377,8 @@ MODELS = {
         "baseline": {},
         "packages": ["glm53_flash"],
         "tp": 4,
+        # test_glm53_flash_kernels.py checks the layer at TP2, TP4 and TP8
+        "job_gpus": 8,
         "paths": {"GLM_53_FLASH_MODEL_PATH": f"{HF}/amd/GLM-5.3-Flash-Quark-MXFP4"},
         "recipe": ("glm53_flash_server", "ARGS"),
         "kernel_tests": [
@@ -495,6 +509,8 @@ MODELS = {
         "baseline": {},
         "packages": ["qwen35_a17b"],
         "tp": 4,
+        # its server tests pin their servers to GPUs 4-7
+        "job_gpus": 8,
         "paths": {"QWEN35_FP8_MODEL_PATH": f"{HF}/Qwen/Qwen3.5-397B-A17B-FP8"},
         # InferenceX MI355X FP8: EAGLE, 3 steps, top-1, 4 draft tokens; ARGS_CI
         # lifts its 9236-token context so the accuracy benchmarks fit
@@ -614,6 +630,9 @@ if __name__ == "__main__":
     # `python3 models.py paths MODEL`: the checkpoints a job mirrors, one a line
     if len(sys.argv) == 3 and sys.argv[1] == "paths":
         print("\n".join(MODELS.get(sys.argv[2], {}).get("paths", {}).values()))
+    # `python3 models.py gpus MODEL`: the GPUs its job asks for
+    elif len(sys.argv) == 3 and sys.argv[1] == "gpus":
+        print(job_gpus(sys.argv[2]))
     # `python3 models.py checkpoints`: every supported checkpoint, one a line
     elif sys.argv[1:] == ["checkpoints"]:
         print("\n".join(CHECKPOINTS))
@@ -646,6 +665,6 @@ if __name__ == "__main__":
         print(json.dumps(matrix))
     else:
         sys.exit(
-            "usage: models.py paths MODEL | checkpoints"
+            "usage: models.py paths MODEL | gpus MODEL | checkpoints"
             " | nightly|weekly [--models a,b] [--speed]"
         )

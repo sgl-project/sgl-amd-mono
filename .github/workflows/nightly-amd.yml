@@ -40,7 +40,7 @@ permissions:
 # reference). Another dispatch from a branch (a CI change, or a fix the CI bot re-runs) has
 # a group of its own: a group keeps one pending run, and a newer one cancels it, so in the
 # shared group that dispatch would cancel a scheduled nightly waiting there, or be cancelled
-# by the next one. Its jobs wait for the two runners instead.
+# by the next one. Its jobs wait for the GPU runners instead.
 concurrency:
   group: ${{ (github.ref == 'refs/heads/main' || inputs.weekly) && 'nightly-amd' || format('nightly-amd-{0}', github.ref) }}
   cancel-in-progress: false
