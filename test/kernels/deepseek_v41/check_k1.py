@@ -160,6 +160,10 @@ def main():
     )
     # K1 reads wqkv and wq_b in aiter's (16, 16) preshuffle; the references keep row-major
     ap.add_argument("--shuffled", action="store_true")
+    # the generic builds where the tuned ones apply (the runner's ``generic``), and each
+    # case's outputs saved for the bitwise generic-against-tuned comparison
+    ap.add_argument("--generic", action="store_true")
+    ap.add_argument("--dump", default="", help="directory for each rank's outputs")
     args = ap.parse_args()
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(rank)
@@ -197,7 +201,7 @@ def main():
     del w
     if args.timeline:  # the runner builds its launches with stage marks
         os.environ["SGLANG_AMD_MONO_TIMELINE"] = "1"
-    r = DSV41MonoRunner(tp, rank, cpu, dev)
+    r = DSV41MonoRunner(tp, rank, cpu, dev, generic=args.generic)
     heads = r.q.shape[1]
     g = torch.Generator(device=dev).manual_seed(11)
     a = attn_weights(heads, dev, g)
@@ -255,7 +259,7 @@ def main():
         slot = torch.cat([edges, perm[~torch.isin(perm, edges)]])[:M].int()
         return res, x, post, comb, pre, pos, slot
 
-    fails = []
+    fails, dump = [], {}
     widths = [int(v) for v in args.widths.split(",")]
     variants_at = {int(v) for v in args.variants_at.split(",")}
     runs = [
@@ -274,19 +278,18 @@ def main():
         route = r.route_at(M)
         tl = r.timeline_on
         iq = index and iq_fused(M, tok_par)
-        k1 = build_mono_k1(
-            MonoBuild(
-                M, tp, fold=fold, index=index, timeline=tl, tok_par=tok_par, iq=iq,
-                shuffled=args.shuffled,
-                **route,
-            )
+        key = MonoBuild(
+            M, tp, fold=fold, index=index, timeline=tl, tok_par=tok_par, iq=iq,
+            shuffled=args.shuffled, generic=args.generic,
+            **route,
         )  # fmt: skip
+        k1 = build_mono_k1(key)
         # the seam's rows this rank computes: its own, token parallel
         n = M // tp if tok_par else M
         own = slice(rank * n, (rank + 1) * n) if tok_par else slice(0, M)
         vname += ":tp" if tok_par else ""
-        lay = scratch_layout(M, tp, tl, **route)
-        sc = r.scratch(M)
+        lay = scratch_layout(M, tp, tl, key.tuned, **route)
+        sc = r.scratch(M, key.tuned)
         static = [t.clone() for t in inputs(M)]
         swa = torch.full((PAGES, stride), 255, dtype=torch.uint8, device=dev)
         res, x, post, comb, pre, pos, slot = static
@@ -372,6 +375,14 @@ def main():
             replayed = [
                 t[:M] for t in (r.q, r.res_mid, r.post_a, r.comb_a, r.pre_a)
             ] + [records(swa, slot.long())]
+            if args.dump and f"M{M}:{vname}:q" not in dump:
+                for name, t in zip(("q", "res", "post", "comb", "pre", "swa"), eager):
+                    dump[f"M{M}:{vname}:{name}"] = t.cpu()
+                dump[f"M{M}:{vname}:x8"] = x8.cpu()
+                dump[f"M{M}:{vname}:x8s"] = x8s.cpu()
+                if index:  # the index source's normed input and qr
+                    dump[f"M{M}:{vname}:normed"] = r.normed[:M].cpu()
+                    dump[f"M{M}:{vname}:qr"] = r.qr[:M].cpu()
             diff["replay"] += sum(
                 int((u[rows].view(torch.uint8) != v[rows].view(torch.uint8)).sum())
                 for u, v, rows in zip(
@@ -494,6 +505,9 @@ def main():
                   f"{diff} | pre/post/comb max|d| {mix:.2e} (bound {MIX_TOL:.0e}) | q cos {q_cos:.7f} "
                   f"rel {q_rel:.2e}", flush=True)  # fmt: skip
         fails += [f"M={M} {vname} {b}" for b in bad]
+    if args.dump:
+        os.makedirs(args.dump, exist_ok=True)
+        torch.save(dump, os.path.join(args.dump, f"k1_rank{rank}.pt"))
     finish(fails, dev)
 
 
