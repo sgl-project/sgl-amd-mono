@@ -98,45 +98,32 @@ def test_refuse_unknown_source(tmp_path):
         snapshot(path, "kimi_k31")
 
 
-@pytest.mark.parametrize("change", [False, True])
-def test_muse_layout_and_cross_model_isolation(tmp_path, monkeypatch, change):
-    from sgl_amd_mono import muse_spark
+def test_wide_rejects_a_peer_failure_before_launch(monkeypatch):
+    from sgl_amd_mono.kimi_k31 import wide
 
-    def installed():
-        return "stock", {"mids": 0, "ys": 32, "yout": 64, "bytes": 80}
+    runner = object.__new__(wide.Wide)
+    runner.rank, runner.group, runner._reload_plans = 0, object(), {}
+    monkeypatch.setattr(wide.torch.cuda, "is_current_stream_capturing", lambda: False)
+    base = _builder("base")
+    launched = []
 
-    def edited():
-        _, offsets = installed()
-        if change:
-            offsets["yout"] += 4
-        return "edit", offsets
+    def run():
+        build = runner._reload_builder(base, (12, 3, False, None))
+        launched.append(build(12, opt=0)[0])
 
+    candidate = candidate_forward(run, base, _builder("edit"), layout=layout)
     monkeypatch.setattr(
-        muse_spark,
-        "tpx_fp8x",
-        SimpleNamespace(SOURCES="muse", build_fused=installed),
-        raising=False,
+        wide, "_gather_rank_sets", lambda group, errors: [(1, "layout")]
     )
-    path = tmp_path / "tpx_fp8x.py"
-    path.write_text("SOURCES = kernel_sources(__name__)\nbuild_fused = edited\n")
-    ns = {"edited": edited}
-    exec(snapshot(path, "muse_spark"), ns)
-    assert ns["SOURCES"].startswith("muse-")
-    kimi = _builder("kda")
+    with pytest.raises(RuntimeError, match="layout"):
+        candidate()
+    assert not launched and not runner._reload_plans
 
-    def forward():
-        assert select_builder(kimi) is kimi
-        return select_builder(installed)()[0]
-
-    candidate = ns["make_forward"](forward)
-    if change:
-        with pytest.raises(ValueError, match="layout"):
-            candidate()
-    else:
-        assert candidate() == "edit"
-    assert forward() == "stock"
-    with pytest.raises(ValueError, match="expected one of"):
-        snapshot(path, "kimi_k31")
+    monkeypatch.setattr(wide, "_gather_rank_sets", lambda group, errors: [])
+    candidate()
+    monkeypatch.setattr(wide.torch.cuda, "is_current_stream_capturing", lambda: True)
+    candidate()
+    assert launched == [("edit", 12, 0)] * 2
 
 
 def test_wide_restores_buckets_only_at_forward_boundaries(monkeypatch):

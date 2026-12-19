@@ -976,6 +976,32 @@ class Wide:
 
     _reload_revision = None
 
+    def _reload_builder(self, installed, key):
+        builder = select_builder(installed)
+        if builder is installed:
+            return installed
+
+        def build(*args, **kwargs):
+            if key not in self._reload_plans:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("warm up this reload variant before capture")
+                # The same layer can have different front_rows on each rank.
+                # Vote by layer, not by the rank-local compiler cache key.
+                failures = set()
+                try:
+                    plan = builder(*args, **kwargs)
+                except Exception as exc:
+                    failures.add((self.rank, str(exc)))
+                rejected = _gather_rank_sets(self.group, failures)
+                if rejected:
+                    raise RuntimeError(
+                        f"wide reload rejected before launch: {rejected}"
+                    )
+                self._reload_plans[key] = plan
+            return self._reload_plans[key]
+
+        return build
+
     def _reset_for_reload(self, revision):
         """Restore resting values once, in eager warmup before graph recapture."""
         from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
@@ -985,6 +1011,7 @@ class Wide:
         # The installed cfg and layouts stay fixed. Keep the addresses, including
         # those of private debug buckets, on both candidate entry and restore.
         self._reload_revision = revision
+        self._reload_plans = {}
         self.tabs.clear()
         for b, bufs in self.bufs.items():
             for key in (
@@ -1225,7 +1252,12 @@ class Wide:
     def _build_launch(self, pk, b, L, v, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
-        return select_builder(lay.kda_layer)(
+        builder = lay.kda_layer
+        if self._reload_revision is not None:
+            builder = self._reload_builder(
+                builder, (b, pk.i, v["capture"], gram_cached)
+            )
+        return builder(
             b,
             cfg,
             L,
@@ -1328,7 +1360,10 @@ class Wide:
     def _build_dsa_launch(self, pk, b, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 
-        return select_builder(dp.dsa_post)(
+        builder = dp.dsa_post
+        if self._reload_revision is not None:
+            builder = self._reload_builder(builder, (b, pk.i, gram_cached))
+        return builder(
             b,
             cfg.oproj,
             cfg.front,
