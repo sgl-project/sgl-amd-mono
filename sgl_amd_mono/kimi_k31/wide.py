@@ -29,6 +29,9 @@ import os
 
 import torch
 
+from sgl_amd_mono.common.hot_reload import forward_revision, select_builder
+from sgl_amd_mono.common.precompile import compile_only
+
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_spec",),
@@ -972,9 +975,71 @@ class Wide:
             restart=pk.write,
         )
 
+    _reload_revision = None
+
+    def _reload_builder(self, installed, key):
+        builder = select_builder(installed)
+        if builder is installed:
+            return installed
+
+        def build(*args, **kwargs):
+            if key not in self._reload_plans:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("warm up this reload variant before capture")
+                # The same layer can have different front_rows on each rank.
+                # Vote by layer, not by the rank-local compiler cache key.
+                failures = set()
+                try:
+                    plan = builder(*args, **kwargs)
+                    # FlyDSL traces the edited kernel lazily. Compile before any
+                    # peer can enter the first collective in the launch.
+                    compile_only(plan[0])
+                except Exception as exc:
+                    failures.add((self.rank, str(exc)))
+                rejected = _gather_rank_sets(self.group, failures)
+                if rejected:
+                    raise RuntimeError(
+                        f"wide reload rejected before launch: {rejected}"
+                    )
+                self._reload_plans[key] = plan
+            return self._reload_plans[key]
+
+        return build
+
+    def _reset_for_reload(self, revision):
+        """Restore resting values once, in eager warmup before graph recapture."""
+        from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
+
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("warm up the wide launch before capturing a new forward")
+        # The installed cfg and layouts stay fixed. Keep the addresses, including
+        # those of private debug buckets, on both candidate entry and restore.
+        self._reload_revision = revision
+        self._reload_plans = {}
+        self.tabs.clear()
+        for b, bufs in self.bufs.items():
+            for key in (
+                "ip_buf",
+                "acc_u",
+                "acc_o",
+                "scratch",
+                "scratch_dsa",
+                "scratch_dsa_pre",
+                "cnt",
+                "cnt_dsa",
+                "cnt_dsa_pre",
+            ):
+                if bufs.get(key) is not None:
+                    bufs[key].zero_()
+            if bufs["sortv"] is not None:
+                mf.sort_init(bufs["sort"], b, bufs["sortv"]["kind"])
+
     def _ensure(self, *, b, L):
         """Peer buffer and activation buffers of bucket b (collective on first use:
         every rank reaches it on the same step)."""
+        revision = forward_revision()
+        if revision is not self._reload_revision:
+            self._reset_for_reload(revision)
         if b in self.bufs:
             return self.bufs[b]
         from sgl_amd_mono.common.peer import PeerBuffer
@@ -1191,7 +1256,12 @@ class Wide:
     def _build_launch(self, pk, b, L, v, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
-        return lay.kda_layer(
+        builder = lay.kda_layer
+        if self._reload_revision is not None:
+            builder = self._reload_builder(
+                builder, (b, pk.i, v["capture"], gram_cached)
+            )
+        return builder(
             b,
             cfg,
             L,
@@ -1294,7 +1364,10 @@ class Wide:
     def _build_dsa_launch(self, pk, b, cfg, gram_cached=None):
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 
-        return dp.dsa_post(
+        builder = dp.dsa_post
+        if self._reload_revision is not None:
+            builder = self._reload_builder(builder, (b, pk.i, gram_cached))
+        return builder(
             b,
             cfg.oproj,
             cfg.front,
