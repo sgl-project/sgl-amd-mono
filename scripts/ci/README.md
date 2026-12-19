@@ -433,25 +433,19 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   and runs `run_model.py` in it. The CI scripts come from the base branch; only
   the package and its tests come from the PR.
 - Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, unless the run pins one.
-- Checkpoints: under `$CI_MODEL_ROOT` on shared storage (`paths` in `models.py`).
-  Shared storage reads too slowly to load servers from, so a job first mirrors its
-  model's checkpoints to the node's local disk (once; again when the source's
-  config or index changes) and the container sees the mirror at the same paths.
-  `CI_STAGE_ONLY=1` makes a job only fill the mirror; for the model `all`
-  (`CI_STAGE_ONLY=1 slurm_launch.sh all ...`) it fills
-  it with every checkpoint the library supports (`CHECKPOINTS` in `models.py`). A
-  checkpoint kept elsewhere on the cluster is listed in the runner account's
-  `~/.sgl_amd_mono_ci/checkpoint_sources`, one `<path in models.py> <where it is>`
-  a line. A checkpoint on no shared storage has to be downloaded by hand straight
-  into each node's mirror (`$CI_NODE_SCRATCH/models/<path in models.py>`); the job
-  then uses it as it is (it has no source to re-check it against).
+- Checkpoints: Hugging Face repos (`paths` in `models.py`: env var -> repo ID).
+  A job that starts a server first downloads them into the node's model cache
+  (`$CI_NODE_SCRATCH/hf-models`, local disk; files already there are not fetched
+  again), before any PR code runs, and links `ready/<repo ID>` to the snapshot once
+  it is complete. The test container mounts the cache read-only and serves that
+  path. A model whose repo cannot be downloaded runs its kernel tests only.
 - GPQA is a gated dataset: the job fills its cache with the token in
   `~/.sgl_amd_mono_ci/hf_token` on the runner account, before any PR code runs.
 
 ## Adding a model
 
 Add an entry to `MODELS` in `models.py`: its packages, the server (a recipe module
-under `test/e2e` and its argument list), the checkpoint paths on the CI nodes, its
+under `test/e2e` and its argument list), its checkpoints' Hugging Face repo IDs, its
 kernel and server tests, timing scripts, accuracy benchmarks and concurrencies
 (`gate_concurrency`: the ones its launches cover). The top of `models.py` says
 which check each field feeds.

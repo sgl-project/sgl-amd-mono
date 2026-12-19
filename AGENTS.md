@@ -256,7 +256,7 @@ the base branch at a covered concurrency.
 - **Serving tests** launch the model's recipe with and without
   `--enable-amd-monokernel` and check that the covered steps are routed, the
   logprobs against prefill, and task accuracy.
-- A setup the CI nodes cannot serve (MI350X, a checkpoint not staged) keeps its
+- A setup the CI nodes cannot serve (MI350X, a checkpoint not on the Hugging Face Hub) keeps its
   tests in the tree. Run them by hand on the hardware they name and attach the
   results to the PR.
 
