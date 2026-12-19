@@ -52,6 +52,7 @@ SPECS = {
     ("Qwen4ExpForConditionalGeneration", None): "sgl_amd_mono.qwen4_exp.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
+    ("Qwen3_5ForConditionalGeneration", None): "sgl_amd_mono.qwen3_8_dense.spec:SPEC",
 }
 
 # The other implementations of a model's monokernels (another kernel language, e.g.
