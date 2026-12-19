@@ -238,8 +238,8 @@ run when, which models a PR runs (`scripts/ci/models.py`), the nightly and weekl
 runs, and the gate. In short, with `run-ci` the PR test runs `unit-tests` and the shared
 `kernel-tests` (the `common` job), then, for each model the PR touches: `server-startup`, `server-tests`, `kernel-tests` and `kernel-speed`,
 then `server-accuracy` (GSM8K with the monokernels on and off) when the model's own
-code changed, and `server-speed` against the base branch when the model's or the
-shared code changed. It stops at the first
+code changed in at most 3 model packages, and `server-speed` against the base
+branch when the model's or the shared code changed. It stops at the first
 check that fails. It fails on a failing test, a server that logs no routing, a significant
 GSM8K loss with the monokernels on, or a median TPOT more than 5% worse than
 the base branch at a covered concurrency.
