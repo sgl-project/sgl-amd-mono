@@ -30,6 +30,7 @@ import os
 import torch
 
 from sgl_amd_mono.common.hot_reload import forward_revision, select_builder
+from sgl_amd_mono.common.precompile import compile_only
 
 # The SGLang names this module reads (test/unit/test_contract.py).
 SGLANG_READS = {
@@ -990,6 +991,9 @@ class Wide:
                 failures = set()
                 try:
                     plan = builder(*args, **kwargs)
+                    # FlyDSL traces the edited kernel lazily. Compile before any
+                    # peer can enter the first collective in the launch.
+                    compile_only(plan[0])
                 except Exception as exc:
                     failures.add((self.rank, str(exc)))
                 rejected = _gather_rank_sets(self.group, failures)

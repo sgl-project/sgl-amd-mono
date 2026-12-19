@@ -98,7 +98,7 @@ def test_refuse_unknown_source(tmp_path):
         snapshot(path, "kimi_k31")
 
 
-def test_wide_rejects_a_peer_failure_before_launch(monkeypatch):
+def test_wide_votes_after_compile_before_launch(monkeypatch):
     from sgl_amd_mono.kimi_k31 import wide
 
     runner = object.__new__(wide.Wide)
@@ -112,10 +112,12 @@ def test_wide_rejects_a_peer_failure_before_launch(monkeypatch):
         launched.append(build(12, opt=0)[0])
 
     candidate = candidate_forward(run, base, _builder("edit"), layout=layout)
+    compiled = []
+    monkeypatch.setattr(wide, "compile_only", compiled.append)
     monkeypatch.setattr(
-        wide, "_gather_rank_sets", lambda group, errors: [(1, "layout")]
+        wide, "_gather_rank_sets", lambda group, errors: [(1, "compile")]
     )
-    with pytest.raises(RuntimeError, match="layout"):
+    with pytest.raises(RuntimeError, match="compile"):
         candidate()
     assert not launched and not runner._reload_plans
 
@@ -124,6 +126,7 @@ def test_wide_rejects_a_peer_failure_before_launch(monkeypatch):
     monkeypatch.setattr(wide.torch.cuda, "is_current_stream_capturing", lambda: True)
     candidate()
     assert launched == [("edit", 12, 0)] * 2
+    assert compiled == launched  # Retry after rejection, reuse on capture.
 
 
 def test_wide_restores_buckets_only_at_forward_boundaries(monkeypatch):
