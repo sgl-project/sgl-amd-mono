@@ -769,8 +769,9 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return reasons
 
 
-def _build_narrow(model, hf_config, ctx, narrow_widths):
-    """Pack every covered layer and compile the narrow (<= MAX_ROWS) widths."""
+def _build_narrow(model, hf_config, ctx, narrow_widths, prebuild=False):
+    """Pack every covered layer and compile the narrow (<= MAX_ROWS) widths
+    (``prebuild``: in the worker processes of ``common.prebuild``)."""
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.kimi_k3.gfx950 import k1 as k1_mod
@@ -787,6 +788,9 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         for i in _covered_layers(hf_config):
             packed = _weights(backbone.layers[i], i, rows, runner)
             layers.setdefault(rows, {})[i] = packed
+    if prebuild:
+        _prebuild_narrow(layers, p.tp_size, p.tp_group.cpu_group)
+    for rows in narrow_widths:
         # FlyDSL compiles a launcher on its first call, and the first real call
         # is inside a CUDA graph capture, where compiling aborts the process.
         # A compile-only call cannot stand in: with zero arguments the buffer
@@ -812,12 +816,81 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
     return _Built(model, runner, layers, batches)
 
 
-def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
-    """Pack every covered layer and compile the narrow and (when reached) wide widths."""
+def _prebuild_narrow(layers: dict, tp_size: int, group) -> None:
+    """Compile every narrow launch (K1, the MLA front, K2 at each width) in the worker
+    processes of ``common.prebuild`` and hand each launcher its object, so that
+    ``_warmup`` only loads and launches. A build that fails compiles at its launch."""
+    import time
+
+    from sgl_amd_mono.common import prebuild as pb
+
+    pool = pb.shared_pool(tp_size, tag="narrow")
+    # every rank prebuilds, or none does: the attach step is a collective
+    if not pb.agree_all(group, pool is not None):
+        pb.close_shared_pool()
+        return
+    entries, seen = [], set()
+    for packed_layers in layers.values():
+        for packed in packed_layers.values():
+            keys = [("sgl_amd_mono.kimi_k3.gfx950.layer:build", packed.key)]
+            if packed.k1 is not None:
+                keys.append(
+                    ("sgl_amd_mono.kimi_k3.gfx950.attention.kda:build", packed.k1.key)
+                )
+            if packed.mla is not None:
+                keys.append(
+                    (
+                        "sgl_amd_mono.kimi_k3.gfx950.attention.mla_pre:build",
+                        packed.mla[0],
+                    )
+                )
+            for builder, key in keys:
+                if (builder, key) not in seen:
+                    seen.add((builder, key))
+                    entries.append((builder, {"key": key}))
+    t0 = time.time()
+    st = pb.build_and_attach(pool, entries, group)
+    pb._say(
+        f"narrow: {st['builds']} builds, {st['attached']} loaded, {st['warmed']} in "
+        f"FlyDSL's cache, {st['failed']} compiled here; waited {st['waited_s']:.0f} s, attached in "
+        f"{time.time() - t0 - st['waited_s']:.0f} s"
+    )
+
+
+def _build(
+    model,
+    hf_config,
+    ctx,
+    *,
+    use_wide: bool | None = None,
+    prebuild: bool = False,
+):
+    """Pack every covered layer and compile the narrow and (when reached) wide widths.
+    ``prebuild``: compile them in worker processes (``common.prebuild``), the spec's
+    default; ``SGLANG_AMD_MONO_PREBUILD`` overrides it either way."""
+    from sgl_amd_mono.common import prebuild as pb
+
+    try:
+        return _build_kernels(
+            model, hf_config, ctx, use_wide=use_wide, prebuild=pb.enabled(prebuild)
+        )
+    finally:
+        # the workers exit and a temporary object directory goes, whatever happened
+        pb.close_shared_pool()
+
+
+def _build_kernels(model, hf_config, ctx, *, use_wide, prebuild):
+    import time
+
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_amd_mono.common import prebuild as pb
+
+    pb._say("monokernel build: start")
+    t0 = time.time()
     narrow_widths = tuple(w for w in ctx.widths if w <= MAX_ROWS)
-    narrow = _build_narrow(model, hf_config, ctx, narrow_widths)
+    narrow = _build_narrow(model, hf_config, ctx, narrow_widths, prebuild=prebuild)
+    pb._say(f"monokernel build: narrow widths built in {time.time() - t0:.0f} s")
     wide_on = WIDE if use_wide is None else use_wide
     if not (wide_on and any(w > MAX_ROWS for w in ctx.widths)):
         return narrow
@@ -861,6 +934,7 @@ def _build(model, hf_config, ctx, *, use_wide: bool | None = None):
         L=L,
         max_rows=max(served),
     )
+    w.prebuild = prebuild
     m1 = mem()
     w.warmup()
     m2 = mem()

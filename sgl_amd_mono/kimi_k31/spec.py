@@ -103,11 +103,27 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
                 own.append(f"layer {i}: {e}")
             if own and i > covered[0]:
                 break
+    if reasons or own:
+        # refused: the workers started at the load (kimi_k31.prebuild) have nothing
+        # to build for
+        from sgl_amd_mono.common import prebuild as pb
+
+        pb.close_shared_pool()
     return reasons + own
 
 
 def _build(model, hf_config, ctx):
-    return k3._build(model, hf_config, ctx, use_wide=True)
+    # Kimi-K3.1's builds compile in worker processes while the weights load
+    # (kimi_k31.prebuild); SGLANG_AMD_MONO_PREBUILD=0 compiles them in place
+    return k3._build(model, hf_config, ctx, use_wide=True, prebuild=True)
+
+
+def _load_tensor(copies, model, name, tensor):
+    # the first checkpoint tensor starts compiling the predicted wide builds in
+    # worker processes while the rest of the weights load (kimi_k31.prebuild)
+    from sgl_amd_mono.kimi_k31 import prebuild
+
+    prebuild.on_load_tensor(copies, model, name, tensor)
 
 
 SPEC = msgspec.structs.replace(
@@ -138,4 +154,5 @@ SPEC = msgspec.structs.replace(
     model_disable_reasons=_model_disable_reasons,
     build=_build,
     config_disable_reasons=_config_disable_reasons,
+    load_tensor=_load_tensor,
 )
