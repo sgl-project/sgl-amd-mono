@@ -18,6 +18,7 @@ from flydsl.expr.math import fma
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import (
+    CM_DEV,
     batched_rounds,
     bf16_round,
     bf_hi,
@@ -78,6 +79,23 @@ def attn_region_pair(src, t, s, col):
     return (src * s + t) * (HIDDEN // 2) + col // 2
 
 
+def ld_f32_dev(ptr, i):
+    """``ld_f32`` at device scope: a value another CTA of the same launch stored at
+    device scope (a merged K2 + K1 launch's gate outputs, ``merge``)."""
+    return fx.Float32(
+        bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.f32, cache_modifier=CM_DEV)
+    )
+
+
+def store_plain(v, r, i):
+    bo.buffer_store(v, r, i)
+
+
+def store_dev(v, r, i):
+    """A gate output read by another CTA of the same launch (``merge``)."""
+    bo.buffer_store(v, r, i, cache_modifier=CM_DEV)
+
+
 def sigmoid(z):
     """Triton's ``tl.sigmoid``: 1 / (1 + exp2(-z log2(e)))."""
     return fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(z * fx.Float32(-LOG2E)))
@@ -99,6 +117,8 @@ def slice_input(c, task, idx):
     a = c["args"]
     # read before the dynamic branch: a method call on c inside one carries c
     aux_on = c.get("aux_on")
+    # the incoming pre mix's loads (``ld_in``: device scope in a merged launch)
+    ldp = c.get("ld_in", ld_f32)
     c0 = task * COLS
     if idx < s * COLS // 2:
         t = idx // (COLS // 2)
@@ -109,7 +129,7 @@ def slice_input(c, task, idx):
             total = fx.Float32(0.0)
             for h in range_constexpr(HC):
                 rb = fx.ptr_load(rl + (t * KT + h * COLS + cc + d))
-                acc = acc + ld_f32(a["pre_in"], t * HC + h) * rb
+                acc = acc + ldp(a["pre_in"], t * HC + h) * rb
                 # torch's mean over the streams: summed in order, then times 1/HC
                 total = rb if h == 0 else total + rb
             outs.append(acc)
@@ -136,9 +156,10 @@ def slice_loads(c, c0, e):
     t, o, col = slice_at(c0, e)
     if const_expr(not c.get("fold", True)):
         return (ld_bf(a["res_in"], (t * HC + o) * HIDDEN + col),)
+    ldm = c.get("ld_in", ld_f32)
     r = [ld_bf(a["res_in"], (t * HC + h) * HIDDEN + col) for h in range(HC)]
-    cm = [ld_f32(a["comb_in"], (t * HC + h) * HC + o) for h in range(HC)]
-    return r, cm, ld_f32(a["post_in"], t * HC + o)
+    cm = [ldm(a["comb_in"], (t * HC + h) * HC + o) for h in range(HC)]
+    return r, cm, ldm(a["post_in"], t * HC + o)
 
 
 def slice_row(c, c0, e, got):
@@ -276,6 +297,8 @@ def stage_gate(c, t):
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     red = c["red"]
     a = c["args"]
+    # the outputs' stores (``gate_store``: device scope in a merged launch's K2)
+    gst = c.get("gate_store", store_plain)
     groups = SLICES // GATE_BLOCK
     if tid < groups * PART:
         g = tid // PART
@@ -307,12 +330,10 @@ def stage_gate(c, t):
         v = mix * hw_rsq(fma(sq, fx.Float32(1.0 / K_MIX), fx.Float32(EPS)))
         if lane < HC:
             pre = sigmoid(fma(v, sc[0], base))
-            bo.buffer_store(pre + fx.Float32(HC_EPS), rsrc(a["pre_out"]), t * HC + lane)
+            gst(pre + fx.Float32(HC_EPS), rsrc(a["pre_out"]), t * HC + lane)
         if (lane >= HC) & (lane < 2 * HC):
             post = sigmoid(fma(v, sc[1], base))
-            bo.buffer_store(
-                post * fx.Float32(POST_MULT), rsrc(a["post_out"]), t * HC + lane - HC
-            )
+            gst(post * fx.Float32(POST_MULT), rsrc(a["post_out"]), t * HC + lane - HC)
         cv = fma(v, sc[2], base)
         # Triton's exp: exp2 of (x - max) log2(e)
         cv = hw_exp2((cv - _row_max(cv)) * fx.Float32(LOG2E))
@@ -323,7 +344,7 @@ def stage_gate(c, t):
             cv = cv * hw_rcp(_row_sum(cv) + fx.Float32(HC_EPS))
             cv = cv * hw_rcp(_col_sum(cv) + fx.Float32(HC_EPS))
         if (lane >= COMB0) & (lane < COMB0 + HC * HC):
-            bo.buffer_store(cv, rsrc(a["comb_out"]), t * HC * HC + lane - COMB0)
+            gst(cv, rsrc(a["comb_out"]), t * HC * HC + lane - COMB0)
     gpu.barrier()
 
 

@@ -728,7 +728,11 @@ def _launch(
     post, comb) and pre in; K2's (x, residual, post, comb, pre) out, this layer's
     post pending. With no post owed (x None) the residual arrives settled: the
     first layer's broadcast embedding (no pre: copy 0), an Engram layer's
-    residual, or a draft stage's input."""
+    residual, or a draft stage's input.
+
+    K2 launches with ``defer=True``: where it merges with the next layer's K1 it waits for
+    that K1 (or for the caller's ``runner.flush()``), so K2's outputs are not written on
+    return."""
     from sglang.srt.model_executor.forward_context import (
         get_attn_backend,
         get_token_to_kv_pool,
@@ -775,7 +779,7 @@ def _launch(
     # K2 reads K1's outputs from the runner's buffers
     return runner.k2(
         L.k2, L.ffn, M, pos, L.swa, L.swa_block, L.comp, L.comp_block,
-        slot=slot, keys=keys, index=L.index, tok_par=tok_par,
+        slot=slot, keys=keys, index=L.index, tok_par=tok_par, defer=True,
     )  # fmt: skip
 
 
@@ -976,6 +980,9 @@ class _Built:
         from sglang.kernels.ops.layernorm.mhc import hc_broadcast, mhc_combine
 
         m = self.model
+        # every step ends with a flush, so a K2 still deferred here is a bug, not state
+        # to carry over: fail loudly rather than launch it into this step
+        assert not self.runner.deferred, "an earlier step left a K2 deferred"
         self._warm_normal_moe()
         x = (
             input_embeds
@@ -1000,6 +1007,8 @@ class _Built:
         for i in range(m.start_layer, m.end_layer):
             engram = m.layers[i].engram
             if engram is not None:
+                # the gate reads the previous layer's outputs: its K2 launches first
+                self.runner.flush()
                 # image rows bypass Engram on every step, as in SGLang (its gate keeps
                 # them): a graph cannot branch on mm inputs
                 pending = (None, self._engram(i, engram, pending, hash_ids, engram_rows,
@@ -1015,6 +1024,8 @@ class _Built:
                 self._layers[i], plan, positions, forward_batch, pending, pre, defer
             )
             pending = post if defer else (None, hidden, None, None)
+        # the last layer's K2, deferred for a next K1 that does not come (``runner.k2``)
+        self.runner.flush()
         last = m.layers[m.end_layer - 1]
         if pending[0] is None:
             residual = pending[1]
@@ -1145,6 +1156,9 @@ class _Built:
             capture=lambda L, M: self._capture(plan, L, M),
             tok_par=plan.state["tok_par"],
         )  # fmt: skip
+        if not defer_post:
+            # hc_post reads K2's outputs here, not the next K1 (``runner.k2``'s deferral)
+            self.runner.flush()
         return _boundary_out(L.module, defer_post, *out)
 
     def _gather_rows(self, tensors: list) -> list:
