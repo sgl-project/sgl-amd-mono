@@ -15,6 +15,7 @@ Two complementary kernels sharing SGLang's contiguous 18,432 B row-major NVFP4 K
      dequantizing each shared speculative page ONCE across 4 consecutive draft tokens.
 """
 import functools
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -935,6 +936,438 @@ def compile_sglang_fp8_sparse_quad(quant: bool = True):
 
 
 @functools.cache
+@launcher
+def compile_sglang_fp8_sparse_group(
+    tok_per_wg: int = 2,
+    splits: int = 1,
+    quant: bool = True,
+    xcds: int = 8,
+):
+    """V27 multi-query (tok_per_wg in {2,4}) + split-K (splits in {1,2}) FP8-MFMA sparse decode on SGLang slab."""
+    assert tok_per_wg in (2, 4) and splits in (1, 2) and xcds in (0, 8)
+    TPW = tok_per_wg
+    SPLITS = splits
+    SLOTS_PER_SPLIT = TOPK_QUAD // SPLITS  # 16 for s1, 8 for s2
+    ACTIVE_LANES = TPW * SLOTS_PER_SPLIT  # 32 for dual_s1/quad_s2, 16 for dual_s2, 64 for quad_s1
+    ROUNDS = 1 if TPW == 2 else 2
+    DT_PER_ROUND = NDT // ROUNDS  # 8 for dual (1-round!), 4 for quad (2-round)
+    TPR = 2
+    XCD_SWIZ = xcds == 8
+    REQ_WGS = 8 // TPW  # 4 for dual, 2 for quad (keep 8-token gamma=7 request on same XCD)
+    name = (
+        f"sglang_v27_fp8_sparse_t{TPW}_s{SPLITS}"
+        + (f"_xcd{xcds}" if XCD_SWIZ else "")
+        + ("_mxfp8" if quant else "_bf16")
+    )
+
+    @fx.struct
+    class Shared:
+        lut: fx.Array[fx.Int64, 256, 32]
+        o: fx.Array[fx.Int32, NW * TPR * NDT * 64 * 4, 16]
+        ml: fx.Array[fx.Float32, NW * TPW * 2 * 64, 16]
+        ticket: fx.Array[fx.Int32, NW, 16]
+
+    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    def kernel(
+        i32_rows: fx.Int32,
+        i32_max_topk: fx.Int32,
+        i32_max_kv_len: fx.Int32,
+        i32_max_slots: fx.Int32,
+        i32_page_size: fx.Int32,
+        i32_stride_r2t_b: fx.Int32,
+        i32_stride_ti_h: fx.Int32,
+        i32_stride_ti_b: fx.Int32,
+        i32_stride_qb: fx.Int32,
+        i32_stride_qh: fx.Int32,
+        i32_stride_ob: fx.Int32,
+        i32_stride_oh: fx.Int32,
+        i32_tile: fx.Int32,
+        f32_c: fx.Float32,
+        f32_v_scale: fx.Float32,
+        arg_q: fx.Int64,
+        arg_k_pay: fx.Int64,
+        arg_r2t: fx.Int64,
+        arg_topk: fx.Int64,
+        arg_seq: fx.Int64,
+        arg_slot_ids: fx.Int64,
+        arg_lut: fx.Int64,
+        arg_out: fx.Int64,
+        arg_part: fx.Int64,
+        arg_cnt: fx.Int64,
+        arg_qc: fx.Int64,
+        arg_qs: fx.Int64,
+        i64_part_bytes: fx.Int64,
+        i32_n_wg: fx.Int32,
+        i32_per_xcd: fx.Int32,
+    ):
+        smem = fx.SharedAllocator().allocate(Shared).peek()
+        tx = fx.thread_idx.x
+        raw_bx = fx.block_idx.x
+        zsp = fx.block_idx.z if const_expr(SPLITS > 1) else fx.Int32(0)
+        if const_expr(XCD_SWIZ):
+            bidx = (raw_bx % fx.Int32(8)) * i32_per_xcd + (raw_bx // fx.Int32(8))
+        else:
+            bidx = raw_bx
+
+        if bidx < i32_n_wg:
+            kvh = fx.Int32(0)
+            lane = tx % 64
+            w = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
+            n, g = lane % 16, lane // 16
+
+            lp = _global_i32_ptr(arg_lut)
+            lut_w = Vec.from_elements([fx.Int32(lp[tx * 2]), fx.Int32(lp[tx * 2 + 1])], fx.Int32)
+            smem.lut.ptr[tx] = lut_w.bitcast(fx.Int64)[0]
+
+            seq_p = _global_i32_ptr(arg_seq)
+            sid_p = _global_i32_ptr(arg_slot_ids)
+            topk_p = _global_i32_ptr(arg_topk)
+            ms64 = fx.Int64(i32_max_slots)
+            neg_inf = fx.Float32(float("-inf"))
+
+            lds = fx.logical_divide(
+                fx.make_view(fx.recast_iter(fx.Int32, smem.o.ptr), fx.make_layout(NW * TPR * NDT * 64 * 4, 1)),
+                fx.make_layout(4, 1),
+            )
+            lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
+            qr = buffer_ops.create_buffer_resource_from_addr(
+                arg_q, num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_stride_qb) * 2
+            )
+            qp = fx.recast_iter(fx.Int64, smem.o.ptr)
+
+            diag, lim = [], []
+            for t in range_constexpr(TPW):
+                tok_g = bidx * TPW + t
+                ok_t = tok_g < i32_rows
+                tc = ok_t.select(tok_g, fx.Int32(0))
+                raw_seq = fx.Int32(seq_p[tc])
+                sl = (raw_seq < i32_max_kv_len).select(raw_seq, i32_max_kv_len)
+                sl = ok_t.select(sl, fx.Int32(0))
+                has_tok = sl > fx.Int32(0)
+                pos = has_tok.select(sl - fx.Int32(1), fx.Int32(0))
+                raw_sid = fx.Int64(fx.Int32(sid_p[tc]))
+                sid_t = ((raw_sid + ms64) % ms64).to(fx.Int32)
+                r2t_diag = fx.Int64(sid_t) * fx.Int64(i32_stride_r2t_b) + fx.Int64((pos // BLK) * BLK)
+                raw_db = _global_i64_i32_load(arg_r2t, r2t_diag)
+                d_pg = (((fx.Int64(raw_db) + ms64) % ms64).to(fx.Int32)) // i32_page_size
+                diag.append(fx.Int32(fx.rocdl.readfirstlane(T.i32, has_tok.select(d_pg, fx.Int32(-2)))))
+                lim.append(fx.Int32(fx.rocdl.readfirstlane(T.i32, has_tok.select(pos % BLK - w * KPW, fx.Int32(-1)))))
+
+            if w < fx.Int32(TPW):
+                tok_q = bidx * TPW + w
+                tc_q = (tok_q < i32_rows).select(tok_q, fx.Int32(0))
+                q_row = (tc_q * i32_stride_qb + (kvh * HG + n) * i32_stride_qh) // 2 + g * 16
+                for ks in range_constexpr(NKS):
+                    vals = Vec(buffer_ops.buffer_load(qr, q_row + ks * 4, vec_width=4, dtype=fx.Int32)).bitcast(fx.BFloat16).to(fx.Float32)
+                    packed = _pack_fp8_i64(
+                        [vals[j].maximumf(fx.Float32(-448.0)).minimumf(fx.Float32(448.0)) for j in (0, 2, 4, 6, 1, 3, 5, 7)]
+                    )
+                    qp[(w * NKS + ks) * 64 + lane] = packed
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
+
+            k_row0 = w * KPW + 8 * (n // 4) + (n % 4)
+            k_base_v = k_row0 * 16 + g * 4
+            ksc_base_v = (_K_SC_OFF // 4) + k_row0 * 2 + (g // 2)
+            k_sel = (g % 2) * 0x02020202 + 0x05040100
+
+            v_base_v = (_V_PAY_OFF // 4) + (w * KPW + 8 * g) * 16 + n
+            q_id = n % 4
+            vs_tok0 = w * KPW + 8 * g + 2 * q_id
+            vsc_base_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + (n // 8)
+            v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
+
+            def load_page_g(pg):
+                pr = buffer_ops.create_buffer_resource_from_addr(
+                    arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
+                    num_records_bytes=fx.Int64(_SLAB_BYTES),
+                )
+                kd0 = fx.Vector(_buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=0))
+                kd1 = fx.Vector(_buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=4 * 64))
+                raw = [kd0[i] for i in range_constexpr(4)] + [kd1[i] for i in range_constexpr(4)]
+                raw.append(fx.Int32(_buf_load_off(pr, ksc_base_v, vec_width=1, soffset_bytes=0)))
+                raw.append(fx.Int32(_buf_load_off(pr, ksc_base_v, vec_width=1, soffset_bytes=4 * 8)))
+                for k in range_constexpr(8):
+                    raw.append(fx.Int32(_buf_load_off(pr, v_base_v, vec_width=1, soffset_bytes=k * 64)))
+                raw.append(fx.Int32(_buf_load_off(pr, vsc_base_v, vec_width=1, soffset_bytes=0)))
+                raw.append(fx.Int32(_buf_load_off(pr, vsc_base_v, vec_width=1, soffset_bytes=8)))
+                return raw
+
+            lane_in = lane < fx.Int32(ACTIVE_LANES)
+            lane_c = lane_in.select(lane, fx.Int32(0))
+            lane_tok = bidx * TPW + lane_c // SLOTS_PER_SPLIT
+            lane_slot = zsp * SLOTS_PER_SPLIT + (lane_c % SLOTS_PER_SPLIT)
+            lane_tok_ok = lane_in & (lane_tok < i32_rows)
+            lane_tc = lane_tok_ok.select(lane_tok, fx.Int32(0))
+            l_raw_seq = fx.Int32(seq_p[lane_tc])
+            l_seq = (l_raw_seq < i32_max_kv_len).select(l_raw_seq, i32_max_kv_len)
+            l_raw_sid = fx.Int64(fx.Int32(sid_p[lane_tc]))
+            l_sid = ((l_raw_sid + ms64) % ms64).to(fx.Int32)
+            blk = fx.Int32(
+                topk_p[kvh * i32_stride_ti_h + lane_tc * i32_stride_ti_b + (lane_slot < i32_max_topk).select(lane_slot, fx.Int32(0))]
+            )
+            c_tok = blk * BLK
+            lane_blk_ok = lane_tok_ok & (lane_slot < i32_max_topk) & (blk >= 0) & (c_tok < l_seq)
+            r2t_l = fx.Int64(l_sid) * fx.Int64(i32_stride_r2t_b) + fx.Int64(lane_blk_ok.select(c_tok, fx.Int32(0)))
+            raw_lb = _global_i64_i32_load(arg_r2t, r2t_l)
+            l_pg = (((fx.Int64(raw_lb) + ms64) % ms64).to(fx.Int32)) // i32_page_size
+            lane_page = lane_blk_ok.select(l_pg, fx.Int32(-1))
+
+            valid = fx.Int64(fx.rocdl.ballot(T.i64, lane_page >= 0))
+            first = (valid != fx.Int64(0)).select(fx.Int32(fx.math.cttz(valid).to(fx.Int32)), fx.Int32(0))
+
+            def page_at_g(mask):
+                idx = (mask != fx.Int64(0)).select(fx.Int32(fx.math.cttz(mask).to(fx.Int32)), first)
+                pg = fx.Int32(fx.rocdl.readlane(T.i32, lane_page, idx))
+                return (pg >= 0).select(pg, fx.Int32(0))
+
+            page0 = page_at_g(valid)
+            raw0 = load_page_g(page0)
+            fx.rocdl.sched_barrier(0)
+
+            def tab_g(sc):
+                val = fx.Int64(smem.lut.ptr[sc])
+                lp_g = Vec.from_elements([val], fx.Int64).bitcast(fx.Int32)
+                return [lp_g[0], lp_g[1]]
+
+            def dq8_g(c, t_tab):
+                even = _perm(t_tab[1], t_tab[0], c & fx.Int32(0x07070707)) ^ ((c << 4) & fx.Int32(-2139062144))
+                odd = _perm(t_tab[1], t_tab[0], c.shrui(fx.Int32(4)) & fx.Int32(0x07070707)) ^ (c & fx.Int32(-2139062144))
+                return Vec.from_elements([even, odd], fx.Int32).bitcast(fx.Int64)[0]
+
+            def dequant_g(raw):
+                ks_packed = _perm(raw[9], raw[8], k_sel)
+                kt = [tab_g(ks_packed.shrui(fx.Int32(8 * i)) & fx.Int32(0xFF)) for i in range_constexpr(4)]
+                kf = [[dq8_g(raw[st * 4 + ks], kt[st * 2 + ks // 2]) for ks in range_constexpr(NKS)] for st in range_constexpr(2)]
+                both = _perm(raw[19], raw[18], v_sel)
+                shift = fx.Int32(16 * ((n % 4) // 2))
+                vt = []
+                for j in range_constexpr(4):
+                    sp = _quad_lane(both, j).shrui(shift)
+                    vt.append(tab_g(sp & fx.Int32(0xFF)))
+                    vt.append(tab_g(sp.shrui(fx.Int32(8)) & fx.Int32(0xFF)))
+                z = []
+                for k in range_constexpr(8):
+                    c = raw[10 + k]
+                    tk = vt[k]
+                    ev = _perm(tk[1], tk[0], c & fx.Int32(0x07070707)) ^ ((c << 4) & fx.Int32(-2139062144))
+                    od = _perm(tk[1], tk[0], c.shrui(fx.Int32(4)) & fx.Int32(0x07070707)) ^ (c & fx.Int32(-2139062144))
+                    z.append([ev, od])
+                words = [[fx.Int32(0), fx.Int32(0)] for _ in range_constexpr(8)]
+                for par in range_constexpr(2):
+                    for half in range_constexpr(2):
+                        a, b, c, d = [z[4 * half + k][par] for k in range_constexpr(4)]
+                        u0 = _perm(b, a, fx.Int32(0x05010400))
+                        u1 = _perm(b, a, fx.Int32(0x07030602))
+                        v0 = _perm(d, c, fx.Int32(0x05010400))
+                        v1 = _perm(d, c, fx.Int32(0x07030602))
+                        vals = [
+                            _perm(v0, u0, fx.Int32(0x05040100)),
+                            _perm(v0, u0, fx.Int32(0x07060302)),
+                            _perm(v1, u1, fx.Int32(0x05040100)),
+                            _perm(v1, u1, fx.Int32(0x07060302)),
+                        ]
+                        for i in range_constexpr(4):
+                            words[par + 2 * i][half] = vals[i]
+                vf = [Vec.from_elements(wd, fx.Int32).bitcast(fx.Int64)[0] for wd in words]
+                return kf, vf
+
+            zero4 = Vec.filled(4, 0.0, fx.Float32)
+            key_off = [8 * g + 4 * st + e for st in range_constexpr(2) for e in range_constexpr(4)]
+            q_all = [
+                [fx.Int64(qp[(t * NKS + ks) * 64 + lane]) for ks in range_constexpr(NKS)]
+                for t in range_constexpr(TPW)
+            ]
+
+            hit_mask = fx.Int64((1 << SLOTS_PER_SPLIT) - 1)
+            init = [valid, page0]
+            init += [neg_inf for _ in range_constexpr(TPW)]
+            init += [fx.Float32(0.0) for _ in range_constexpr(TPW)]
+            init += [zero4 for _ in range_constexpr(TPW * NDT)]
+            init += raw0
+            init += [neg_inf for _ in range_constexpr(TPW)]
+            n_st = 2 + 2 * TPW + TPW * NDT
+            results = init
+            rem_test = valid
+            while rem_test != fx.Int64(0):
+                st_ = results
+                rem = fx.Int64(st_[0])
+                page = fx.Int32(st_[1])
+                m = [fx.Float32(st_[2 + t]) for t in range_constexpr(TPW)]
+                l_run = [fx.Float32(st_[2 + TPW + t]) for t in range_constexpr(TPW)]
+                o = [[Vec(st_[2 + 2 * TPW + t * NDT + dt]) for dt in range_constexpr(NDT)] for t in range_constexpr(TPW)]
+                raw = [fx.Int32(st_[n_st + i]) for i in range_constexpr(RAW)]
+                r_run = [fx.Float32(st_[n_st + RAW + t]) for t in range_constexpr(TPW)]
+
+                duplicates = fx.Int64(fx.rocdl.ballot(T.i64, lane_page == page))
+                rem = rem & ~duplicates
+                page_next = page_at_g(rem)
+                raw_next = load_page_g(page_next)
+                kf, vf = dequant_g(raw)
+                hits = duplicates
+                for t in range_constexpr(TPW):
+                    m_t, r_t, l_t, o_t = m[t], r_run[t], l_run[t], o[t]
+                    if (hits.shrui(fx.Int64(SLOTS_PER_SPLIT * t)) & hit_mask) != fx.Int64(0):
+                        qf = q_all[t]
+                        a = []
+                        for st in range_constexpr(2):
+                            acc_k = _mfma128(_join4(kf[st]), _join4(qf), zero4)
+                            a += [acc_k[e] for e in range_constexpr(4)]
+                        if page == diag[t]:
+                            a = [(key_off[i] <= lim[t]).select(a[i], neg_inf) for i in range_constexpr(8)]
+                        mx = a[0]
+                        for i in range_constexpr(1, 8):
+                            mx = _maxf_nn(mx, a[i])
+                        mc = _xlane4(mx, _maxf_nn) * f32_c
+                        r_t = _maxf_nn(r_t, mc)
+                        m_new = (mc == neg_inf).select(m_t, _maxf_nn(mc, r_t - fx.Float32(REF_SPAN)))
+                        m_use = (m_new == neg_inf).select(fx.Float32(0.0), m_new)
+                        alpha = _exp2(m_t - m_use)
+                        p = [_exp2(fx.math.fma(x, f32_c, -m_use)) for x in a]
+                        ps = p[0]
+                        for i in range_constexpr(1, 8):
+                            ps = ps + p[i]
+                        l_t = l_t * alpha + ps
+                        pf = _pack_fp8_i64([x * fx.Float32(P_SCALE) for x in p])
+                        av = Vec.filled(4, alpha, fx.Float32)
+                        o_t = [_mfma_fp8(vf[dt], pf, o_t[dt] * av) for dt in range_constexpr(NDT)]
+                        m_t = m_new
+                    m[t], r_run[t], l_run[t], o[t] = m_t, r_t, l_t, o_t
+                results = [rem, page_next] + m + l_run + [x for tok_o in o for x in tok_o] + raw_next + r_run
+                rem_test = rem
+
+            ml = smem.ml.ptr
+            for t in range_constexpr(TPW):
+                ml[((w * TPW + t) * 2) * 64 + lane] = fx.Float32(results[2 + t])
+                ml[((w * TPW + t) * 2 + 1) * 64 + lane] = fx.Float32(results[2 + TPW + t])
+            fx.gpu.barrier()
+
+            acc = [zero4 for _ in range_constexpr(NDT)]
+            t_owner = (w < fx.Int32(TPW)).select(w, fx.Int32(0))
+            ms = [fx.Float32(ml[((ww * TPW + t_owner) * 2) * 64 + lane]) for ww in range_constexpr(NW)]
+            big_raw = ms[0]
+            for ww in range_constexpr(1, NW):
+                big_raw = _maxf_nn(big_raw, ms[ww])
+            big = (big_raw == neg_inf).select(fx.Float32(0.0), big_raw)
+            wt = [fx.Float32(fx.math.exp2(ms[ww] - big)) for ww in range_constexpr(NW)]
+            l_tot = fx.Float32(0.0)
+            for ww in range_constexpr(NW):
+                l_tot = l_tot + fx.Float32(ml[((ww * TPW + t_owner) * 2 + 1) * 64 + lane]) * wt[ww]
+            l_tot = _xlane4(l_tot, lambda a, b: a + b)
+
+            for rnd in range_constexpr(ROUNDS):
+                for tt in range_constexpr(TPW):
+                    for dd in range_constexpr(DT_PER_ROUND):
+                        dt = rnd * DT_PER_ROUND + dd
+                        r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                        ri = 2 + 2 * TPW + tt * NDT + dt
+                        r.store(Vec(results[ri]).bitcast(fx.Int32))
+                        fx.copy(lds_atom, r, fx.slice(lds, (None, ((w * TPW + tt) * DT_PER_ROUND + dd) * 64 + lane)))
+                fx.gpu.barrier()
+                if w < fx.Int32(TPW):
+                    for ww in range_constexpr(NW):
+                        wv = Vec.filled(4, wt[ww], fx.Float32)
+                        for dd in range_constexpr(DT_PER_ROUND):
+                            dt = rnd * DT_PER_ROUND + dd
+                            r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                            o_tile = ((ww * TPW + t_owner) * DT_PER_ROUND + dd) * 64 + lane
+                            fx.copy(lds_atom, fx.slice(lds, (None, o_tile)), r)
+                            acc[dt] = acc[dt] + Vec(r.load()).bitcast(fx.Float32) * wv
+                if const_expr(ROUNDS > 1) and const_expr(rnd == 0):
+                    fx.gpu.barrier()
+
+            if w < fx.Int32(TPW):
+                tok = bidx * TPW + w
+                if tok < i32_rows:
+                    if const_expr(SPLITS == 1):
+                        inv = (l_tot > fx.Float32(0.0)).select(
+                            f32_v_scale / (l_tot * fx.Float32(P_SCALE)), fx.Float32(0.0)
+                        )
+                        if const_expr(quant):
+                            _store_q_sglang(arg_qc, arg_qs, i32_rows, i32_tile, tok, kvh, lane, acc, inv)
+                        else:
+                            _store_out_sglang(arg_out, i32_rows, i32_stride_ob, i32_stride_oh, tok, kvh, lane, acc, inv)
+                    else:
+                        part_r = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
+                        row_f = (tok * SPLITS + zsp) * 64 + lane
+                        for dt in range_constexpr(NDT):
+                            buffer_ops.buffer_store(
+                                acc[dt].bitcast(fx.Int32), part_r, row_f * PART_F + dt * 4, cache_modifier=AGENT_SCOPE
+                            )
+                        buffer_ops.buffer_store(
+                            Vec.from_elements([_bits(big_raw), _bits(l_tot)], fx.Int32),
+                            part_r,
+                            row_f * PART_F + NDT * 4,
+                            cache_modifier=AGENT_SCOPE,
+                        )
+                        fx.rocdl.s_waitcnt(vmcnt=0)
+                        if lane == 0:
+                            smem.ticket.ptr[w] = _global_atomic_add(arg_cnt + fx.Int64(tok) * 4, 1)
+                        fx.rocdl.s_waitcnt(lgkmcnt=0)
+                        if fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(smem.ticket.ptr[w]))) == SPLITS - 1:
+                            other_sp = fx.Int32(1) - zsp
+                            other_rf = (tok * SPLITS + other_sp) * 64 + lane
+                            oml = Vec(
+                                buffer_ops.buffer_load(
+                                    part_r, other_rf * PART_F + NDT * 4, vec_width=2, dtype=fx.Int32, cache_modifier=AGENT_SCOPE
+                                )
+                            )
+                            obig = _as_f32(oml[0])
+                            ol = _as_f32(oml[1])
+                            top = _maxf_nn(big_raw, obig)
+                            top = (top == neg_inf).select(fx.Float32(0.0), top)
+                            w_me = fx.Float32(fx.math.exp2(big_raw - top))
+                            w_ot = fx.Float32(fx.math.exp2(obig - top))
+                            l_all = l_tot * w_me + ol * w_ot
+                            inv_all = (l_all > fx.Float32(0.0)).select(
+                                f32_v_scale / (l_all * fx.Float32(P_SCALE)), fx.Float32(0.0)
+                            )
+                            wv_me = Vec.filled(4, w_me, fx.Float32)
+                            wv_ot = Vec.filled(4, w_ot, fx.Float32)
+                            acc_all = []
+                            for dt in range_constexpr(NDT):
+                                ovec = Vec(
+                                    buffer_ops.buffer_load(
+                                        part_r, other_rf * PART_F + dt * 4, vec_width=4, dtype=fx.Int32, cache_modifier=AGENT_SCOPE
+                                    )
+                                ).bitcast(fx.Float32)
+                                acc_all.append(acc[dt] * wv_me + ovec * wv_ot)
+                            if const_expr(quant):
+                                _store_q_sglang(arg_qc, arg_qs, i32_rows, i32_tile, tok, kvh, lane, acc_all, inv_all)
+                            else:
+                                _store_out_sglang(arg_out, i32_rows, i32_stride_ob, i32_stride_oh, tok, kvh, lane, acc_all, inv_all)
+                            if lane == 0:
+                                cnt_p = _global_i32_ptr(arg_cnt + fx.Int64(tok) * 4)
+                                cnt_p[0] = fx.Int32(0)
+
+    @flyc.jit
+    def launch(
+        i32_rows: fx.Int32, i32_max_topk: fx.Int32, i32_max_kv_len: fx.Int32,
+        i32_max_slots: fx.Int32, i32_page_size: fx.Int32, i32_stride_r2t_b: fx.Int32,
+        i32_stride_ti_h: fx.Int32, i32_stride_ti_b: fx.Int32, i32_stride_qb: fx.Int32,
+        i32_stride_qh: fx.Int32, i32_stride_ob: fx.Int32, i32_stride_oh: fx.Int32,
+        i32_tile: fx.Int32, f32_c: fx.Float32, f32_v_scale: fx.Float32,
+        arg_q: fx.Int64, arg_k_pay: fx.Int64, arg_r2t: fx.Int64, arg_topk: fx.Int64,
+        arg_seq: fx.Int64, arg_slot_ids: fx.Int64, arg_lut: fx.Int64,
+        arg_out: fx.Int64, arg_part: fx.Int64, arg_cnt: fx.Int64,
+        arg_qc: fx.Int64, arg_qs: fx.Int64, i64_part_bytes: fx.Int64,
+        i32_gx: fx.Int32, i32_n_wg: fx.Int32, i32_per_xcd: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(
+            i32_rows, i32_max_topk, i32_max_kv_len, i32_max_slots, i32_page_size,
+            i32_stride_r2t_b, i32_stride_ti_h, i32_stride_ti_b, i32_stride_qb,
+            i32_stride_qh, i32_stride_ob, i32_stride_oh, i32_tile, f32_c, f32_v_scale,
+            arg_q, arg_k_pay, arg_r2t, arg_topk, arg_seq, arg_slot_ids, arg_lut,
+            arg_out, arg_part, arg_cnt, arg_qc, arg_qs, i64_part_bytes,
+            i32_n_wg, i32_per_xcd,
+        ).launch(grid=(i32_gx, 1, SPLITS), block=(64 * NW, 1, 1), stream=stream)
+
+    launch.kernel_name = name
+    launch.compile_hints = PRELOAD_HINTS
+    return launch
+
+
+@functools.cache
 def _split_buffers(device: torch.device):
     part = torch.empty(MAX_SPLIT_ROWS * MAX_SPLITS * 64 * PART_F, dtype=torch.float32, device=device)
     cnt = torch.zeros(MAX_SPLIT_ROWS, dtype=torch.int32, device=device)
@@ -1001,6 +1434,46 @@ def flash_decode_nvfp4_fp8(
     max_kv_len = req_to_token.shape[1]
     max_slots = k_cache.payload.shape[0] * k_cache.page_size
 
+    xcds = initialize_xcd_topology() if xcds_override is None else xcds_override
+    cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+
+    use_dual_auto = (
+        mode == "auto"
+        and os.getenv("M31_V27_SPARSE_DUAL", "1") != "0"
+        and xcds == 8
+        and splits_override is None
+        and max_topk <= TOPK_QUAD
+        and batch_size >= 449
+        and ((batch_size + 1) // 2 <= cus or batch_size >= 705)
+    )
+    if use_dual_auto or mode in ("dual", "dual_x0", "dual_s2", "dual_s2_x0", "quad_x8", "quad_s2", "quad_s2_x0"):
+        eff_mode = "dual" if use_dual_auto else mode
+        tpw = 2 if eff_mode.startswith("dual") else 4
+        sp = 2 if "_s2" in eff_mode else 1
+        xc = 0 if eff_mode.endswith("_x0") else 8
+        n_wg = (batch_size + tpw - 1) // tpw
+        if xc == 8:
+            req_wgs = 8 // tpw
+            per_xcd = (((n_wg + 7) // 8 + req_wgs - 1) // req_wgs) * req_wgs
+            gx = 8 * per_xcd
+        else:
+            per_xcd = n_wg
+            gx = n_wg
+        part, cnt = _split_buffers(q.device)
+        exe = compile_sglang_fp8_sparse_group(tok_per_wg=tpw, splits=sp, quant=quant, xcds=xc)
+        _run_compiled(
+            exe,
+            batch_size, max_topk, max_kv_len, max_slots, k_cache.page_size,
+            req_to_token.stride(0), topk_idx.stride(0), topk_idx.stride(1),
+            q.stride(0), q.stride(1), out.stride(0), out.stride(1), tile_flag,
+            float(sm_scale * _LOG2E), float(v_scale),
+            q.data_ptr(), k_cache.payload.data_ptr(), req_to_token.data_ptr(),
+            topk_idx.data_ptr(), seq_lens.data_ptr(), slot_ids.data_ptr(), lut.data_ptr(),
+            out.data_ptr(), part.data_ptr(), cnt.data_ptr(), codes.data_ptr(), scales.data_ptr(),
+            part.numel() * 4, gx, n_wg, per_xcd, stream,
+        )
+        return (codes, scales, batch_size) if quant else out
+
     use_quad = (mode == "quad") or (mode == "auto" and batch_size >= 705 and max_topk <= TOPK_QUAD)
     if use_quad:
         gx = (batch_size + TOK_PER_WG - 1) // TOK_PER_WG
@@ -1017,8 +1490,6 @@ def flash_decode_nvfp4_fp8(
         )
         return (codes, scales, batch_size) if quant else out
 
-    xcds = initialize_xcd_topology() if xcds_override is None else xcds_override
-    cus = torch.cuda.get_device_properties(q.device).multi_processor_count
     part, cnt = _split_buffers(q.device)
 
     use_tail = False
