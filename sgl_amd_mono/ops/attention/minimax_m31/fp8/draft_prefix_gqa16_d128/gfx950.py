@@ -15,7 +15,7 @@ from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -171,11 +171,11 @@ def _tree_reduce(vals, op):
 
 
 @functools.cache
-def compile_stage1(waves_per_eu: int, sliding_window_size: int):
+def compile_stage1(waves_per_eu: int, sliding_window_size: int, balanced: bool = False):
     """4-wave row-parallel FlyDSL Stage 1 with double-buffered 16 KiB K/V LDS."""
     NW = 4
     RPW = 2  # 4 waves * 2 rows = 8 rows (covers L_EXT <= 8)
-    name = f"neon_dspark_s1_w{sliding_window_size}_wpe{waves_per_eu}"
+    name = f"neon_dspark_s1_w{sliding_window_size}_bal{int(balanced)}_wpe{waves_per_eu}"
 
     @fx.struct
     class Shared:
@@ -224,21 +224,30 @@ def compile_stage1(waves_per_eu: int, sliding_window_size: int):
         kv_end = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(kv_p[cur_batch + 1])))
         seq_len = kv_end - kv_start
 
-        # Exact stock _active_splits(seq_len, num_splits, 32)
-        s_div = seq_len // 32
-        act = (s_div < i32_num_splits).select(s_div, i32_num_splits)
-        active = (act > 1).select(act, fx.Int32(1))
+        if const_expr(balanced):
+            s_div = (seq_len + 31) // 32
+            act = (s_div < i32_num_splits).select(s_div, i32_num_splits)
+            active = (seq_len > 0).select((act > 1).select(act, fx.Int32(1)), fx.Int32(0))
+        else:
+            # Exact stock _active_splits(seq_len, num_splits, 32)
+            s_div = seq_len // 32
+            act = (s_div < i32_num_splits).select(s_div, i32_num_splits)
+            active = (act > 1).select(act, fx.Int32(1))
 
         cur_q_start = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(qo_p[cur_batch])))
         cur_q_end = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(qo_p[cur_batch + 1])))
         l_ext = cur_q_end - cur_q_start
 
         if (split_kv_id < active) & (l_ext > 0):
-            kv_len_per_split = seq_len // active
-            split_start = kv_len_per_split * split_kv_id
-            split_end = (split_kv_id == active - 1).select(
-                seq_len, split_start + kv_len_per_split
-            )
+            if const_expr(balanced):
+                split_start = (seq_len * split_kv_id) // active
+                split_end = (seq_len * (split_kv_id + 1)) // active
+            else:
+                kv_len_per_split = seq_len // active
+                split_start = kv_len_per_split * split_kv_id
+                split_end = (split_kv_id == active - 1).select(
+                    seq_len, split_start + kv_len_per_split
+                )
             n_chunks = (split_end - split_start + 31) // 32
 
             # Cooperative load geometry: 256 threads -> 32 tokens x 8 (16-byte chunks)
