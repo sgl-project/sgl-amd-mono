@@ -62,9 +62,38 @@ _SLAB_BYTES = 18432
 _K_SC_OFF = 8192
 _V_PAY_OFF = 9216
 _V_SC_OFF = 17408
-_PART_STRIDE_DW = 20     # 16 BF16-pair dwords + 1 lse dword + 3 pad = 80 B/lane (16B aligned)
+_PART_STRIDE_DW = 20     # 16 BF16-pair dwords + 2 (big, l_sum) dwords + 2 pad = 80 B/lane (16B aligned)
 _CNT_STRIDE_DW = 32      # 128 B cache-line-isolated per-row counter (zero cross-XCD false sharing)
 _SC0_SC1 = 0x11          # gfx950 aux: bit0=sc0 (bypass vL1D) | bit4=sc1 (cross-XCD MALL/LLC coherent)
+_SC0_L2 = 0x01           # gfx950 aux: bit0=sc0 (bypass vL1D, hit shared XCD-L2 when splits share XCD)
+
+
+def _atomic_l2_add(addr_i64, value):
+    """XCD-L2 coherent atomicrmw add (same-XCD splits when ROWS_PER_XCD=1)."""
+    return fx.Int32(
+        _llvm.AtomicRMWOp(
+            _llvm.AtomicBinOp.add,
+            _global_i32_ptr(addr_i64).llvm_ptr,
+            fx.Int32(value).ir_value(),
+            _llvm.AtomicOrdering.monotonic,
+            syncscope="agent",
+            alignment=4,
+        ).result
+    )
+
+
+def _atomic_l2_xchg(addr_i64, value):
+    """XCD-L2 coherent atomicrmw xchg (same-XCD splits when ROWS_PER_XCD=1)."""
+    return fx.Int32(
+        _llvm.AtomicRMWOp(
+            _llvm.AtomicBinOp.xchg,
+            _global_i32_ptr(addr_i64).llvm_ptr,
+            fx.Int32(value).ir_value(),
+            _llvm.AtomicOrdering.monotonic,
+            syncscope="agent",
+            alignment=4,
+        ).result
+    )
 
 
 def _quad_lane(src, j):
@@ -199,16 +228,21 @@ def _get_owned_scratch(rows: int, splits: int, device, stream):
 
 @functools.cache
 @launcher
-def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, quant: bool = True, select16: bool = False):
+def compile_neon_fused_hardened(
+    *, splits: int = 2, single_slab: bool = True, quant: bool = True, select16: bool = False,
+    fast_merge: bool = False,
+):
     assert splits in (1, 2, 4, 8)
     XCDS = 8
-    ROWS_PER_XCD = 4 if splits == 8 else 8
+    ROWS_PER_XCD = 1 if (fast_merge and splits in (4, 8)) else (4 if splits == 8 else 8)
+    PART_CM = _SC0_L2 if (fast_merge and splits > 1) else _SC0_SC1
     RAW = 20
     name = (
         f"neon_fused_hard_s{splits}"
         + ("_slab" if single_slab else "_4buf")
         + ("_mxfp8" if quant else "_bf16")
         + ("_sel16" if select16 else "")
+        + ("_fm1" if fast_merge else "")
     )
 
     if select16:
@@ -588,23 +622,45 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
                     m_t, l_t, o_t = res[0], res[1], res[2]
                     state = [rem_n, m_t, l_t] + o_t + raw_n
                 else:
-                    raw_b = load_block(pb0, pb1)
-                    fx.rocdl.sched_barrier(0)
-                    kf_a = dequant_k(raw_a)
-                    rem_n = rem_b & (rem_b - fx.Int64(1))
-                    pn0, pn1, _ = offs_of(slot_at(rem_n))
-                    fx.rocdl.sched_barrier(0)
-                    raw_n = load_block(pn0, pn1)
-                    fx.rocdl.sched_barrier(0)
-                    vf_a = dequant_v(raw_a, nv_a)
-                    res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
-                    m_t, l_t, o_t = res[0], res[1], res[2]
-                    live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
-                    kf_b = dequant_k(raw_b)
-                    vf_b = dequant_v(raw_b, nv_b)
-                    res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
-                    m_t, l_t, o_t = res[0], res[1], res[2]
-                    state = [rem_n, m_t, l_t] + o_t + raw_n
+                    if const_expr(fast_merge):
+                        raw_b = [fx.Int32(0) for _ in range_constexpr(RAW)]
+                        if rem_b != fx.Int64(0):
+                            raw_b = load_block(pb0, pb1)
+                        fx.rocdl.sched_barrier(0)
+                        kf_a = dequant_k(raw_a)
+                        rem_n = rem_b & (rem_b - fx.Int64(1))
+                        pn0, pn1, _ = offs_of(slot_at(rem_n))
+                        raw_n = [fx.Int32(0) for _ in range_constexpr(RAW)]
+                        if rem_n != fx.Int64(0):
+                            raw_n = load_block(pn0, pn1)
+                        fx.rocdl.sched_barrier(0)
+                        vf_a = dequant_v(raw_a, nv_a)
+                        res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
+                        m_t, l_t, o_t = res[0], res[1], res[2]
+                        live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
+                        kf_b = dequant_k(raw_b)
+                        vf_b = dequant_v(raw_b, nv_b)
+                        res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
+                        m_t, l_t, o_t = res[0], res[1], res[2]
+                        state = [rem_n, m_t, l_t] + o_t + raw_n
+                    else:
+                        raw_b = load_block(pb0, pb1)
+                        fx.rocdl.sched_barrier(0)
+                        kf_a = dequant_k(raw_a)
+                        rem_n = rem_b & (rem_b - fx.Int64(1))
+                        pn0, pn1, _ = offs_of(slot_at(rem_n))
+                        fx.rocdl.sched_barrier(0)
+                        raw_n = load_block(pn0, pn1)
+                        fx.rocdl.sched_barrier(0)
+                        vf_a = dequant_v(raw_a, nv_a)
+                        res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
+                        m_t, l_t, o_t = res[0], res[1], res[2]
+                        live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
+                        kf_b = dequant_k(raw_b)
+                        vf_b = dequant_v(raw_b, nv_b)
+                        res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
+                        m_t, l_t, o_t = res[0], res[1], res[2]
+                        state = [rem_n, m_t, l_t] + o_t + raw_n
                 results = yield [fx.as_ir_value(x) for x in state]
 
             ml = smem.ml.ptr
@@ -644,60 +700,101 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
                     else:
                         store_words_bf16(arg_out, i32_rows, i32_stride_ob, i32_stride_oh, row, kvh, lane, words)
                 else:
-                    lse = has.select((big + _log2(has.select(l_sum, fx.Float32(1.0)))) * fx.Float32(_LN2), neg_inf)
                     pr_buf = buffer_ops.create_buffer_resource_from_addr(arg_part, num_records_bytes=i64_part_bytes)
                     p_lane = ((row * splits + cid) * 64 + lane) * _PART_STRIDE_DW
-                    # 1. Agent-scope coherent partial stores (sc0 | sc1 -> bypass vL1D & XCD L2 to MALL/LLC!)
+                    # 1. Partial stores (XCD-L2 sc0 when fast_merge pins all splits of row to 1 XCD, else MALL sc0|sc1)
                     for e in range_constexpr(4):
                         val = Vec.from_elements(words[4 * e : 4 * e + 4], fx.Int32)
-                        buffer_ops.buffer_store(val, pr_buf, p_lane + e * 4, cache_modifier=_SC0_SC1)
-                    buffer_ops.buffer_store(lse.bitcast(fx.Int32), pr_buf, p_lane + 16, cache_modifier=_SC0_SC1)
-                    # 2. Drain all sc0|sc1 partial stores to MALL/LLC + release fence BEFORE ticket atomic!
+                        buffer_ops.buffer_store(val, pr_buf, p_lane + e * 4, cache_modifier=PART_CM)
+                    if const_expr(fast_merge):
+                        big_s = has.select(big, neg_inf)
+                        l_s = has.select(l_sum, fx.Float32(0.0))
+                        buffer_ops.buffer_store(
+                            Vec.from_elements([big_s.bitcast(fx.Int32), l_s.bitcast(fx.Int32)], fx.Int32),
+                            pr_buf, p_lane + 16, cache_modifier=PART_CM,
+                        )
+                    else:
+                        lse = has.select((big + _log2(has.select(l_sum, fx.Float32(1.0)))) * fx.Float32(_LN2), neg_inf)
+                        buffer_ops.buffer_store(lse.bitcast(fx.Int32), pr_buf, p_lane + 16, cache_modifier=PART_CM)
+                    # 2. Drain partial stores + release fence BEFORE ticket atomic!
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="workgroup")
                     fx.rocdl.sched_barrier(0)
                     cnt_addr = arg_cnt + fx.Int64(row) * fx.Int64(_CNT_STRIDE_DW * 4)
                     if lane == 0:
-                        smem.ticket.ptr[0] = _atomic_sys_add(cnt_addr, 1)
+                        if const_expr(fast_merge):
+                            smem.ticket.ptr[0] = _atomic_l2_add(cnt_addr, 1)
+                        else:
+                            smem.ticket.ptr[0] = _atomic_sys_add(cnt_addr, 1)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.rocdl.s_waitcnt(lgkmcnt=0)
                     if fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(smem.ticket.ptr[0]))) == splits - 1:
-                        # 3. Acquire fence + winner reads ALL partials with sc0 | sc1 (bypass vL1D & XCD L2!)
+                        # 3. Acquire fence + winner reads ALL partials
                         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
                         fx.rocdl.sched_barrier(0)
-                        lses = [
-                            fx.Int32(
-                                buffer_ops.buffer_load(
-                                    pr_buf, ((row * splits + sp) * 64 + lane) * _PART_STRIDE_DW + 16,
-                                    vec_width=1, dtype=fx.Int32, cache_modifier=_SC0_SC1,
+                        if const_expr(fast_merge):
+                            mls = [
+                                fx.Vector(
+                                    buffer_ops.buffer_load(
+                                        pr_buf, ((row * splits + sp) * 64 + lane) * _PART_STRIDE_DW + 16,
+                                        vec_width=2, dtype=fx.Int32, cache_modifier=PART_CM,
+                                    )
                                 )
-                            ).bitcast(fx.Float32)
-                            for sp in range_constexpr(splits)
-                        ]
-                        if const_expr(splits == 2):
-                            lmax = _maxf_nn(lses[0], lses[1])
-                            ew = [_exp2((lses[sp] - lmax) * fx.Float32(_LOG2E)) for sp in range_constexpr(2)]
-                            wsum = ew[0] + ew[1]
-                        elif const_expr(splits == 4):
-                            lmax = _maxf_nn(_maxf_nn(lses[0], lses[2]), _maxf_nn(lses[1], lses[3]))
-                            ew = [_exp2((lses[sp] - lmax) * fx.Float32(_LOG2E)) for sp in range_constexpr(4)]
-                            wsum = (ew[0] + ew[2]) + (ew[1] + ew[3])
+                                for sp in range_constexpr(splits)
+                            ]
+                            bigs = [fx.Int32(mls[sp][0]).bitcast(fx.Float32) for sp in range_constexpr(splits)]
+                            ls_sp = [fx.Int32(mls[sp][1]).bitcast(fx.Float32) for sp in range_constexpr(splits)]
+                            if const_expr(splits == 2):
+                                top = _maxf_nn(bigs[0], bigs[1])
+                                ew = [ls_sp[sp] * _exp2(bigs[sp] - top) for sp in range_constexpr(2)]
+                                wsum = ew[0] + ew[1]
+                            elif const_expr(splits == 4):
+                                top = _maxf_nn(_maxf_nn(bigs[0], bigs[2]), _maxf_nn(bigs[1], bigs[3]))
+                                ew = [ls_sp[sp] * _exp2(bigs[sp] - top) for sp in range_constexpr(4)]
+                                wsum = (ew[0] + ew[2]) + (ew[1] + ew[3])
+                            else:
+                                top = _maxf_nn(
+                                    _maxf_nn(_maxf_nn(bigs[0], bigs[4]), _maxf_nn(bigs[2], bigs[6])),
+                                    _maxf_nn(_maxf_nn(bigs[1], bigs[5]), _maxf_nn(bigs[3], bigs[7])),
+                                )
+                                ew = [ls_sp[sp] * _exp2(bigs[sp] - top) for sp in range_constexpr(8)]
+                                wsum = ((ew[0] + ew[4]) + (ew[2] + ew[6])) + ((ew[1] + ew[5]) + (ew[3] + ew[7]))
+                            inv_wsum = (wsum > fx.Float32(0.0)).select(fx.Float32(1.0) / wsum, fx.Float32(0.0))
+                            ws = [ew[sp] * inv_wsum for sp in range_constexpr(splits)]
                         else:
-                            # splits == 8: exact Gluon _merge_lse_layout lane reduction (xor 4, xor 2, xor 1)
-                            lmax = _maxf_nn(
-                                _maxf_nn(_maxf_nn(lses[0], lses[4]), _maxf_nn(lses[2], lses[6])),
-                                _maxf_nn(_maxf_nn(lses[1], lses[5]), _maxf_nn(lses[3], lses[7])),
-                            )
-                            ew = [_exp2((lses[sp] - lmax) * fx.Float32(_LOG2E)) for sp in range_constexpr(8)]
-                            wsum = ((ew[0] + ew[4]) + (ew[2] + ew[6])) + ((ew[1] + ew[5]) + (ew[3] + ew[7]))
-                        ws = [ew[sp] / wsum for sp in range_constexpr(splits)]
+                            lses = [
+                                fx.Int32(
+                                    buffer_ops.buffer_load(
+                                        pr_buf, ((row * splits + sp) * 64 + lane) * _PART_STRIDE_DW + 16,
+                                        vec_width=1, dtype=fx.Int32, cache_modifier=PART_CM,
+                                    )
+                                ).bitcast(fx.Float32)
+                                for sp in range_constexpr(splits)
+                            ]
+                            if const_expr(splits == 2):
+                                lmax = _maxf_nn(lses[0], lses[1])
+                                ew = [_exp2((lses[sp] - lmax) * fx.Float32(_LOG2E)) for sp in range_constexpr(2)]
+                                wsum = ew[0] + ew[1]
+                            elif const_expr(splits == 4):
+                                lmax = _maxf_nn(_maxf_nn(lses[0], lses[2]), _maxf_nn(lses[1], lses[3]))
+                                ew = [_exp2((lses[sp] - lmax) * fx.Float32(_LOG2E)) for sp in range_constexpr(4)]
+                                wsum = (ew[0] + ew[2]) + (ew[1] + ew[3])
+                            else:
+                                # splits == 8: exact Gluon _merge_lse_layout lane reduction (xor 4, xor 2, xor 1)
+                                lmax = _maxf_nn(
+                                    _maxf_nn(_maxf_nn(lses[0], lses[4]), _maxf_nn(lses[2], lses[6])),
+                                    _maxf_nn(_maxf_nn(lses[1], lses[5]), _maxf_nn(lses[3], lses[7])),
+                                )
+                                ew = [_exp2((lses[sp] - lmax) * fx.Float32(_LOG2E)) for sp in range_constexpr(8)]
+                                wsum = ((ew[0] + ew[4]) + (ew[2] + ew[6])) + ((ew[1] + ew[5]) + (ew[3] + ew[7]))
+                            ws = [ew[sp] / wsum for sp in range_constexpr(splits)]
                         m_words = []
                         for e in range_constexpr(4):
                             chunks_e = [
                                 fx.Vector(
                                     buffer_ops.buffer_load(
                                         pr_buf, ((row * splits + sp) * 64 + lane) * _PART_STRIDE_DW + e * 4,
-                                        vec_width=4, dtype=fx.Int32, cache_modifier=_SC0_SC1,
+                                        vec_width=4, dtype=fx.Int32, cache_modifier=PART_CM,
                                     )
                                 )
                                 for sp in range_constexpr(splits)
@@ -727,11 +824,14 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
                             store_words_q(arg_qc, arg_qs, i32_rows, fx.Int32(HG), i32_tile, row, kvh, lane, m_words)
                         else:
                             store_words_bf16(arg_out, i32_rows, i32_stride_ob, i32_stride_oh, row, kvh, lane, m_words)
-                        # 4. Cross-XCD coherent atomic counter reset (sc1) + drain BEFORE kernel exit!
+                        # 4. Coherent atomic counter reset + drain BEFORE kernel exit!
                         _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="workgroup")
                         fx.rocdl.sched_barrier(0)
                         if lane == 0:
-                            _atomic_sys_xchg(cnt_addr, 0)
+                            if const_expr(fast_merge):
+                                _atomic_l2_xchg(cnt_addr, 0)
+                            else:
+                                _atomic_sys_xchg(cnt_addr, 0)
                         fx.rocdl.s_waitcnt(vmcnt=0)
 
     @flyc.jit
@@ -771,7 +871,7 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
 def flash_decode_nvfp4_fused(
     q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size,
     topk_idx, sm_scale, v_scale, out_quant="", *, out_bufs=None, scratch_bufs=None, splits=None,
-    index_score=None, final_seq_lens=None, index_max_seq_len=None,
+    index_score=None, final_seq_lens=None, index_max_seq_len=None, fast_merge=None,
 ):
     batch_size = q.shape[0]
     max_topk = topk_idx.shape[2]
@@ -813,10 +913,14 @@ def flash_decode_nvfp4_fused(
 
     pay_page, pay_head, _ = k_cache.payload_strides()
     sc_page, sc_head, _ = k_cache.scale_strides()
-    tile_r = 32 if splits == 8 else 64
+    _fm = (os.getenv("M31_V23_SPARSE_FAST_MERGE", "1") != "0") if fast_merge is None else bool(fast_merge)
+    _rpx = 1 if (_fm and splits in (4, 8)) else (4 if splits == 8 else 8)
+    tile_r = 8 * _rpx
     gx = ((batch_size + tile_r - 1) // tile_r) * tile_r * splits
     single_slab = is_contiguous_slab(k_cache, v_cache)
-    exe = compile_neon_fused_hardened(splits=splits, single_slab=single_slab, quant=quant, select16=select16)
+    exe = compile_neon_fused_hardened(
+        splits=splits, single_slab=single_slab, quant=quant, select16=select16, fast_merge=_fm
+    )
     _run_compiled(
         exe,
         batch_size, max_topk, req_to_token.shape[1],
