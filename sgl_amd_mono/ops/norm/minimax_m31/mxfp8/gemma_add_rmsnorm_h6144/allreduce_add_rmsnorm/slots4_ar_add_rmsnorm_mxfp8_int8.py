@@ -29,9 +29,9 @@ from .int8_b32 import int8_b32_store, int8_b32_fetch_wave, sum4_int8_to_f32
 
 def compile_slots4_ar_add_rmsnorm_mxfp8_int8(rpw=1, wave_handoffs=True, use_e8m0=False, owned_res=True):
     R = rpw
-    direct_push = os.getenv("M31_V18_AR_REG_DP", "0") != "0"
-    hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "0") != "0"
-    pack_e8m0 = os.getenv("M31_V18_AR_PACK_E8M0", "0") != "0"
+    direct_push = os.getenv("M31_V18_AR_REG_DP", "1") != "0"
+    hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "1") != "0"
+    pack_e8m0 = os.getenv("M31_V18_AR_PACK_E8M0", "1") != "0"
     MAX_Q_SLOT = MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"

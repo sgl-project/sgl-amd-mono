@@ -60,7 +60,7 @@ def sel4(p, a0, a1, a2, a3):
 
 
 _M31_V18_AR_LOAD_SPIN = os.getenv("M31_V18_AR_LOAD_SPIN", "0") != "0"
-_M31_V18_AR_SLEEP_SPIN = os.getenv("M31_V18_AR_SLEEP_SPIN", "0") != "0"
+_M31_V18_AR_SLEEP_SPIN = os.getenv("M31_V18_AR_SLEEP_SPIN", "1") != "0"
 
 
 def _flag_read(addr):

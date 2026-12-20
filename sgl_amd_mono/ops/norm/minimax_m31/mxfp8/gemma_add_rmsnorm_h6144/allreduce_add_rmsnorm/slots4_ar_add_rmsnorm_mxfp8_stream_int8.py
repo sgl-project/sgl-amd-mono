@@ -48,9 +48,9 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
     assert R % S == 0, (R, S)
     N_SUB = R // S
     wave_mode = (os.getenv("M31_V17_STREAM_WAVE", "1") != "0") and (S <= 4)
-    direct_push = os.getenv("M31_V18_AR_DIRECT_PUSH", "0") != "0"
-    hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "0") != "0"
-    pack_e8m0 = os.getenv("M31_V18_AR_PACK_E8M0", "0") != "0"
+    direct_push = os.getenv("M31_V18_AR_DIRECT_PUSH", "1") != "0"
+    hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "1") != "0"
+    pack_e8m0 = os.getenv("M31_V18_AR_PACK_E8M0", "1") != "0"
     red_off, stg_off = RED_OFF, STG_OFF
     MAX_Q_SLOT = MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"

@@ -95,7 +95,26 @@ def compile_ar_add_rmsnorm_oneshot_pull_ack():
             _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), e * 2)
             _spin(mine + wflag + fx.Int64(pl * 4), e * 2)
         owner = rw // i32_q
-        ordered = [load(sel4((owner + t) % WORLD, *xs) + rowoff, SYS) for t in range_constexpr(WORLD)]
+        d = (owner - me + WORLD) % WORLD
+        my_v = load(sel4(me, *xs) + rowoff, 0)
+        peers = [load(sel4((me + 1 + t) % WORLD, *xs) + rowoff, SYS) for t in range_constexpr(WORLD - 1)]
+        byk = [my_v] + peers
+        ordered = [
+            Vec.from_elements(
+                [
+                    sel4(
+                        d,
+                        fx.Int32(byk[i % WORLD][n]),
+                        fx.Int32(byk[(1 + i) % WORLD][n]),
+                        fx.Int32(byk[(2 + i) % WORLD][n]),
+                        fx.Int32(byk[(3 + i) % WORLD][n]),
+                    )
+                    for n in range_constexpr(4)
+                ],
+                fx.Int32,
+            )
+            for i in range_constexpr(WORLD)
+        ]
         ordered, mode = _enter_fp32_ftz(ordered)
         reduced, rv = _restore_fp32_denorm_mode([_sum4_hardware_ftz(ordered), rv], mode)
         # the rank sum consumed every source pack: acknowledge the reads now, their delivery overlaps the norm

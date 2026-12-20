@@ -14,7 +14,7 @@ from .common import SYS
 
 ROWB = H * 2            # 12288 B existing IPC slot stride (zero reallocation)
 Q_DW = H // 4           # 1536 dwords = 6144 B plane Q
-_SCALE_STRIDE = int(os.getenv("M31_V18_AR_SCALE_STRIDE", "8"))  # 32 = 128B cache-line per wave
+_SCALE_STRIDE = int(os.getenv("M31_V18_AR_SCALE_STRIDE", "32"))  # 32 = 128B cache-line per wave
 MAGIC_RNE = 12582912.0  # 1.5 * 2^23: single-op RNE + two's complement int8 low byte
 BIAS_I8 = 8388736.0     # 2^23 + 128.0: exact unsigned-shift-safe int8 -> fp32
 SIGN_XOR = -2139062144  # 0x80808080

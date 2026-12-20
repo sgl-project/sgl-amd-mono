@@ -84,6 +84,7 @@ OPS: dict[str, str] = {
     "sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_host": "sgl_amd_mono.ops.sampling.minimax_m31.bf16.gumbel_partials_bias_v200064.host",
     "sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_ref": "sgl_amd_mono.ops.sampling.minimax_m31.bf16.gumbel_partials_bias_v200064.reference",
     "sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256_host": "sgl_amd_mono.ops.sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256.host",
+    "sampling.minimax_m31.bf16.markov_w2_gumbel_argmax": "sgl_amd_mono.ops.sampling.minimax_m31.bf16.markov_w2_gumbel_argmax",
 }
 
 

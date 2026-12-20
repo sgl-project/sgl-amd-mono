@@ -28,7 +28,7 @@ from .int8_b32 import (
 
 
 def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, owned_res=True):
-    direct_push = os.getenv("M31_V18_AR_REG_DP", "0") != "0"
+    direct_push = os.getenv("M31_V18_AR_REG_DP", "1") != "0"
     MAX_Q_SLOT = MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"

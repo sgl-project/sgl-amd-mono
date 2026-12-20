@@ -42,8 +42,8 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
     assert R % S == 0, (R, S)
     N_SUB = R // S
     wave_mode = (os.getenv("M31_V17_STREAM_WAVE", "1") != "0") and (S <= 4)
-    direct_push = os.getenv("M31_V18_AR_DIRECT_PUSH", "0") != "0"
-    hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "0") != "0"
+    direct_push = os.getenv("M31_V18_AR_DIRECT_PUSH", "1") != "0"
+    hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "1") != "0"
     BUF_MAX_ROWS = REG_MAX_ROWS if wave_mode else STM_MAX_ROWS
     BUF_RED_OFF = REG_RED_OFF if wave_mode else STM_RED_OFF
     BUF_STG_OFF = REG_STG_OFF if wave_mode else STM_STG_OFF
