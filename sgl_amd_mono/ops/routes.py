@@ -45,6 +45,7 @@ OPS: dict[str, str] = {
     "attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128",
     "attention.minimax_m31.nvfp4.live_qkv_insert": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128.m31_live_kernel",
     "attention.minimax_m31.nvfp4.wr3_qkv_insert": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128.m31_wr3_kernel",
+    "attention.minimax_m31.fp8.draft_prefix_gqa16_d128": "sgl_amd_mono.ops.attention.minimax_m31.fp8.draft_prefix_gqa16_d128",
     "attention.minimax_m31.fp8.norm_rope_insert_d128_rot64": "sgl_amd_mono.ops.attention.minimax_m31.fp8.norm_rope_insert_d128_rot64",
     # Sparse Indexer
     "indexer.minimax_m31.nvfp4.d128_p128_top16": "sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16",

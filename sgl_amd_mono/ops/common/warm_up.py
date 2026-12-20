@@ -68,7 +68,7 @@ class Entry:
 
 REGISTRY: dict[str, Entry] = {}
 
-_PACKAGE = os.path.dirname(os.path.abspath(__file__)) + os.sep
+_PACKAGE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
 _THIS = os.path.abspath(__file__)
 _auto = True
 _warmed: set = set()
