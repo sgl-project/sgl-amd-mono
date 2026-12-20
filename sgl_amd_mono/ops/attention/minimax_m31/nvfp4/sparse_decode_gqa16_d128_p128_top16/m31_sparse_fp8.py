@@ -1447,7 +1447,7 @@ def flash_decode_nvfp4_fp8(
         and xcds == 8
         and splits_override is None
         and max_topk <= TOPK_QUAD
-        and batch_size >= 449
+        and batch_size >= 433
         and ((batch_size + 1) // 2 <= cus or batch_size >= 705)
     )
     if use_dual_auto or mode in ("dual", "dual_x0", "dual_s2", "dual_s2_x0", "quad_x8", "quad_s2", "quad_s2_x0"):

@@ -110,7 +110,7 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
             return a4w4_experts_fused_kw(
                 xq, xs, w13, w2, scales, ids2, wt, eids, nv, q8, s8, sw,
                 rows=rows, q=q, s=s, out=out, hq=hq, hs=hs, sh_out=sh_out, stream=stream,
-                kw1=1, tn2=256, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=(n >= 641), pf2_g2=True,
+                kw1=1, tn2=256, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=(n >= 480), pf2_g2=True,
             )
         from .m31_moe_fused_bm32 import a4w4_experts_fused
         return a4w4_experts_fused(
