@@ -45,9 +45,13 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.ops.attention.minimax_m31.nvfp4.sparse_decode_gqa16_d128_p128_top16.kernel import (
-    BLK, D, HG, KPW, NDT, NKS, NW, PRELOAD_HINTS,
+    AGENT_SCOPE, BLK, D, HG, KPW, NDT, NKS, NW, PRELOAD_HINTS,
     _exp2, _f16x2_e4m3, _global_i32_ptr, _maxf_nn, _mfma,
     _mxfp8_group, _perm, _pk_bf16, _xlane4, dequant_f16, pack_f16,
+)
+from sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16.topk.prefill_kernel import SEL_DWORDS
+from sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16.topk.top16_indices_p128_plain_wave4 import (
+    CAND_DWORDS, row_top16_prologue_ids,
 )
 from sgl_amd_mono.ops.gemm.common import gemm as mx_gemm
 from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4.common.launch import _run_compiled
@@ -195,7 +199,7 @@ def _get_owned_scratch(rows: int, splits: int, device, stream):
 
 @functools.cache
 @launcher
-def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, quant: bool = True):
+def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, quant: bool = True, select16: bool = False):
     assert splits in (1, 2, 4, 8)
     XCDS = 8
     ROWS_PER_XCD = 4 if splits == 8 else 8
@@ -204,13 +208,24 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
         f"neon_fused_hard_s{splits}"
         + ("_slab" if single_slab else "_4buf")
         + ("_mxfp8" if quant else "_bf16")
+        + ("_sel16" if select16 else "")
     )
 
-    @fx.struct
-    class Shared:
-        o: fx.Array[fx.Int32, NW * NDT * 64 * 4, 16]
-        ml: fx.Array[fx.Float32, NW * 2 * 64, 16]
-        ticket: fx.Array[fx.Int32, 4, 16]
+    if select16:
+        @fx.struct
+        class Shared:
+            o: fx.Array[fx.Int32, NW * NDT * 64 * 4, 16]
+            ml: fx.Array[fx.Float32, NW * 2 * 64, 16]
+            ticket: fx.Array[fx.Int32, 4, 16]
+            cand: fx.Array[fx.Int32, CAND_DWORDS, 16]
+            sel: fx.Array[fx.Int32, SEL_DWORDS, 16]
+            tmp: fx.Array[fx.Int32, 260, 16]
+    else:
+        @fx.struct
+        class Shared:
+            o: fx.Array[fx.Int32, NW * NDT * 64 * 4, 16]
+            ml: fx.Array[fx.Float32, NW * 2 * 64, 16]
+            ticket: fx.Array[fx.Int32, 4, 16]
 
     def store_words_bf16(arg_out, i32_rows, i32_stride_ob, i32_stride_oh, row, kvh, lane, words):
         n, g = lane % 16, lane // 16
@@ -272,6 +287,7 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
         arg_seq: fx.Int64, arg_slot_ids: fx.Int64, arg_out: fx.Int64,
         arg_qc: fx.Int64, arg_qs: fx.Int64, arg_part: fx.Int64, arg_cnt: fx.Int64,
         i64_pay_bytes: fx.Int64, i64_sc_bytes: fx.Int64, i64_part_bytes: fx.Int64,
+        arg_score: fx.Int64, arg_final_seq: fx.Int64, i64_s_row: fx.Int64, i32_width: fx.Int32,
     ):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx = fx.thread_idx.x
@@ -306,9 +322,29 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
             sid = fx.Int32(fx.rocdl.readfirstlane(T.i32, sid64.to(fx.Int32)))
 
             slot_ok = lane < i32_max_topk
-            blk = fx.Int32(
-                topk_p[kvh * i32_stride_ti_h + row * i32_stride_ti_b + slot_ok.select(lane, fx.Int32(0))]
-            )
+            if const_expr(select16):
+                id_row = arg_topk + (kvh * i32_stride_ti_h + row * i32_stride_ti_b).to(fx.Int64) * 4
+                fast = row_top16_prologue_ids(
+                    tx, arg_score + row.to(fx.Int64) * i64_s_row * 4, i32_width, arg_final_seq,
+                    row, fx.Int32(8), smem.cand.ptr, smem.sel.ptr, smem.tmp.ptr, id_row,
+                )
+                blk_lds = fx.Int32(smem.tmp.ptr[lane % 16])
+                blk_mem = fx.Int32(-1)
+                if fast == 0:
+                    fx.rocdl.s_waitcnt(vmcnt=0)
+                    fx.gpu.barrier()
+                    blk_mem = fx.Int32(
+                        buffer_ops.buffer_load(
+                            buffer_ops.create_buffer_resource_from_addr(id_row, num_records_bytes=64),
+                            slot_ok.select(lane, fx.Int32(0)),
+                            vec_width=1, dtype=fx.Int32, cache_modifier=AGENT_SCOPE,
+                        )
+                    )
+                blk = (fast != 0).select(blk_lds, blk_mem)
+            else:
+                blk = fx.Int32(
+                    topk_p[kvh * i32_stride_ti_h + row * i32_stride_ti_b + slot_ok.select(lane, fx.Int32(0))]
+                )
             nonneg_mask = fx.Int64(fx.rocdl.ballot(T.i64, slot_ok & (blk >= 0)))
             real_topk = fx.Int32(fx.math.ctpop(nonneg_mask).to(fx.Int32))
             if const_expr(splits == 1):
@@ -712,6 +748,7 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
         arg_seq: fx.Int64, arg_slot_ids: fx.Int64, arg_out: fx.Int64,
         arg_qc: fx.Int64, arg_qs: fx.Int64, arg_part: fx.Int64, arg_cnt: fx.Int64,
         i64_pay_bytes: fx.Int64, i64_sc_bytes: fx.Int64, i64_part_bytes: fx.Int64,
+        arg_score: fx.Int64, arg_final_seq: fx.Int64, i64_s_row: fx.Int64, i32_width: fx.Int32,
         i32_gx: fx.Int32, stream: fx.Stream,
     ):
         kernel(
@@ -722,6 +759,7 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
             arg_q, arg_k_pay, arg_k_sc, arg_v_pay, arg_v_sc, arg_r2t, arg_topk,
             arg_seq, arg_slot_ids, arg_out, arg_qc, arg_qs, arg_part, arg_cnt,
             i64_pay_bytes, i64_sc_bytes, i64_part_bytes,
+            arg_score, arg_final_seq, i64_s_row, i32_width,
         ).launch(grid=(i32_gx, 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name
@@ -733,12 +771,22 @@ def compile_neon_fused_hardened(*, splits: int = 2, single_slab: bool = True, qu
 def flash_decode_nvfp4_fused(
     q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size,
     topk_idx, sm_scale, v_scale, out_quant="", *, out_bufs=None, scratch_bufs=None, splits=None,
+    index_score=None, final_seq_lens=None, index_max_seq_len=None,
 ):
     batch_size = q.shape[0]
     max_topk = topk_idx.shape[2]
     quant = out_quant == "mxfp8_o"
     splits = stock_chunks_for(batch_size, max_topk) if splits is None else splits
     assert splits in (1, 2, 4, 8), f"Unsupported splits={splits} for batch_size={batch_size}"
+    select16 = index_score is not None and max_topk == 16 and final_seq_lens is not None
+    if select16:
+        from sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16.reference import score_width
+        s_row = int(index_score.stride(1))
+        width = score_width(int(index_max_seq_len)) if index_max_seq_len is not None else int(index_score.shape[-1])
+        s_ptr = int(index_score.data_ptr())
+        fs_ptr = int(final_seq_lens.data_ptr())
+    else:
+        s_row, width, s_ptr, fs_ptr = 0, 0, 0, 0
 
     stream = torch.cuda.current_stream(q.device)
     if quant:
@@ -768,7 +816,7 @@ def flash_decode_nvfp4_fused(
     tile_r = 32 if splits == 8 else 64
     gx = ((batch_size + tile_r - 1) // tile_r) * tile_r * splits
     single_slab = is_contiguous_slab(k_cache, v_cache)
-    exe = compile_neon_fused_hardened(splits=splits, single_slab=single_slab, quant=quant)
+    exe = compile_neon_fused_hardened(splits=splits, single_slab=single_slab, quant=quant, select16=select16)
     _run_compiled(
         exe,
         batch_size, max_topk, req_to_token.shape[1],
@@ -783,6 +831,7 @@ def flash_decode_nvfp4_fused(
         slot_ids.data_ptr(), out.data_ptr(), codes.data_ptr(), scales.data_ptr(),
         part.data_ptr(), cnt.data_ptr(),
         k_cache.payload.shape[0] * pay_page, k_cache.scales.shape[0] * sc_page,
-        part.numel() * 4 if splits > 1 else 4, gx, stream,
+        part.numel() * 4 if splits > 1 else 4,
+        s_ptr, fs_ptr, s_row, width, gx, stream,
     )
     return (codes, scales, batch_size) if quant else out

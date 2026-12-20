@@ -17,8 +17,26 @@ def available() -> bool:
     return True
 
 
-from .host import rows_grid, top_p_blocker, top_p_mask, warmup_top_p_mask
+from .host import (
+    fused_temp_top_p_softmax,
+    rows_grid,
+    top_p_blocker,
+    top_p_mask,
+    warmup_fused_temp_top_p_softmax,
+    warmup_top_p_mask,
+)
 from .reference import SPLIT_MAX_BATCH, V, splits_for, top_p_mask_reference
 
-__all__ = ["SPLIT_MAX_BATCH", "V", "available", "rows_grid", "splits_for", "top_p_blocker", "top_p_mask",
-           "top_p_mask_reference", "warmup_top_p_mask"]
+__all__ = [
+    "SPLIT_MAX_BATCH",
+    "V",
+    "available",
+    "fused_temp_top_p_softmax",
+    "rows_grid",
+    "splits_for",
+    "top_p_blocker",
+    "top_p_mask",
+    "top_p_mask_reference",
+    "warmup_fused_temp_top_p_softmax",
+    "warmup_top_p_mask",
+]

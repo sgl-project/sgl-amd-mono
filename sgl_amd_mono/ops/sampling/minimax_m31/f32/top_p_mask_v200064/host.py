@@ -8,6 +8,7 @@ import torch
 
 from sgl_amd_mono.ops.common.warm_up import entry
 
+from . import fused_temp_top_p_softmax as _fused_top_p
 from . import kernel as _kernel
 from . import kernel_rows as _kernel_rows
 from .reference import SPLIT_MAX_BATCH, V, splits_for
@@ -140,3 +141,63 @@ def warmup_top_p_mask(device: torch.device) -> None:
     device = torch.device(device)
     index = torch.cuda.current_device() if device.index is None else device.index
     _ROWS_WORKSPACE.pop(torch.device("cuda", index), None)
+
+
+@functools.cache
+def _fused_exe(slices: int, in_bf16: bool):
+    return _fused_top_p.compile_fused_temp_top_p_softmax(slices, in_bf16=in_bf16)
+
+
+@functools.cache
+def _fused_workspace(device: torch.device) -> torch.Tensor:
+    words = _fused_top_p.MAX_ROWS * (_fused_top_p.ROW_WORDS + _fused_top_p.CNT_WORDS)
+    return torch.zeros(words, dtype=torch.int32, device=device)
+
+
+def fused_temp_top_p_softmax(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ps: torch.Tensor,
+    stride: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-launch fused temp scale + top-p nucleus filter + softmax normalization (V=200064, n<=128).
+    Supports fp32 or bf16 logits [n, 200064], fp32 temperatures [bs], fp32 top_ps [bs]. Returns fp32 probs [n, 200064]."""
+    n = logits.shape[0]
+    assert logits.dim() == 2 and logits.shape[1] == V and logits.stride(1) == 1
+    assert 1 <= n <= _fused_top_p.MAX_ROWS, n
+    in_bf16 = logits.dtype == torch.bfloat16
+    assert in_bf16 or logits.dtype == torch.float32, logits.dtype
+    assert temperatures.dtype == torch.float32 and temperatures.is_contiguous()
+    assert top_ps.dtype == torch.float32 and top_ps.is_contiguous()
+    if out is None:
+        out = torch.empty((n, V), dtype=torch.float32, device=logits.device)
+    else:
+        assert out.dtype == torch.float32 and out.shape == (n, V) and out.is_contiguous()
+    s = 32 if n <= 8 else 16
+    grid = 8 * s * ((n + 7) // 8)
+    _run_compiled(
+        _fused_exe(s, in_bf16),
+        logits.data_ptr(),
+        logits.stride(0),
+        out.data_ptr(),
+        temperatures.data_ptr(),
+        top_ps.data_ptr(),
+        _fused_workspace(logits.device).data_ptr(),
+        n,
+        int(stride),
+        grid,
+        torch.cuda.current_stream(),
+    )
+    return out
+
+
+def warmup_fused_temp_top_p_softmax(device: torch.device) -> None:
+    """Compile all 4 fused variants (S in {16, 32} x dtype in {fp32, bf16}) and allocate workspace before graph capture."""
+    t = torch.ones((16,), dtype=torch.float32, device=device)
+    p = torch.full((16,), 0.95, dtype=torch.float32, device=device)
+    for dt in (torch.float32, torch.bfloat16):
+        for n in (8, 16):
+            x = torch.zeros((n, V), dtype=dt, device=device)
+            fused_temp_top_p_softmax(x, t[: n // 8], p[: n // 8], 8)
+    torch.cuda.synchronize(device)
