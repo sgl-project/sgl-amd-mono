@@ -6,10 +6,12 @@ import torch
 
 from .prepared_input import MoeInput, MoeInputCompact, prepare_mxfp4_moe, gather_mxfp4_moe
 from .shared_expert import SharedWeights, set_dbo_query
+from .shared_dense import SharedFullWeights, shared_dense_full, warm_up_shared_dense_full
 from .chain import MoeWeights, mxfp4_moe, warm_up_mxfp4_moe
 
 # the public entry; private names (DISPATCH, mxfp4_moe_experts, ...) stay in .chain
-__all__ = ["MoeWeights", "SharedWeights", "mxfp4_moe", "warm_up_mxfp4_moe", "MoeInput", "MoeInputCompact",
+__all__ = ["MoeWeights", "SharedWeights", "SharedFullWeights", "shared_dense_full", "warm_up_shared_dense_full",
+           "mxfp4_moe", "warm_up_mxfp4_moe", "MoeInput", "MoeInputCompact",
            "prepare_mxfp4_moe", "gather_mxfp4_moe", "set_dbo_query", "unsupported_reason"]
 
 H, I, E, TOPK = 6144, 768, 128, 4  # noqa: E741

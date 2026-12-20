@@ -107,12 +107,14 @@ def _shard_compute(kind, x, scales=None, o_weight=None, o_scale=None, residual=N
     from sgl_amd_mono.ops.norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.add_rmsnorm.host import gemma_add_rmsnorm
 
     y, r = gemma_add_rmsnorm(h, residual, norm_weight, eps)
+    if kind == "moe_local_shared":
+        return prepare_mxfp4_moe(y, moe_weights), r
     return prepare_mxfp4_moe(y, moe_weights).compact(), r
 
 
 def _shard_mode(kind, *args, moe_weights=None, **kwargs):
     """What a call fixes about its kernels besides the row count (``sgl_amd_mono.ops.common.warm_up``)."""
-    if kind != "moe":
+    if kind not in ("moe", "moe_local_shared"):
         return (kind,)
     return kind, moe_weights.shared_weights is not None, moe_weights.router_weight_lines is not None
 
@@ -281,6 +283,8 @@ class SeqParallelHandoffs:
             compact, _ = shard_compute("moe", codes, sc, o_weight, o_scale, x, w, 1e-6, moe_weights=moe_weights)
             # the consumer of the gathered payload: its compact partials mode
             mxfp4_moe(compact, moe_weights, return_partials=True)
+            if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
+                shard_compute("moe_local_shared", codes, sc, o_weight, o_scale, x, w, 1e-6, moe_weights=moe_weights)
         torch.accelerator.synchronize()
 
     def _gathered(self, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:

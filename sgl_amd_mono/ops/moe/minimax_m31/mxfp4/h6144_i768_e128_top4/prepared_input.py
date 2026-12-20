@@ -57,12 +57,17 @@ class MoeInput:
             raise ValueError("routed_codes must be row-major [M,3072]")
         n = self.routed_codes.shape[0]
         variant_for(n)
-        fields = ((self.routed_codes, (n, H // 2), torch.uint8),
-                  (self.routed_scales, (n, H // 32), torch.uint8),
-                  (self.topk_weights, (n, TOPK), torch.float32),
-                  (self.topk_ids, (n, TOPK), torch.int32),
-                  (self.shared_codes, (n, H), torch.uint8),
-                  (self.shared_scales, (n, H // 32), torch.uint8))
+        fields = [
+            (self.routed_codes, (n, H // 2), torch.uint8),
+            (self.routed_scales, (n, H // 32), torch.uint8),
+            (self.topk_weights, (n, TOPK), torch.float32),
+            (self.topk_ids, (n, TOPK), torch.int32),
+        ]
+        if self.shared_codes is not None or self.shared_scales is not None:
+            fields.extend([
+                (self.shared_codes, (n, H), torch.uint8),
+                (self.shared_scales, (n, H // 32), torch.uint8),
+            ])
         device = w.router_weight.device
         for tensor, shape, dtype in fields:
             if (not isinstance(tensor, torch.Tensor) or tensor.shape != shape or tensor.dtype != dtype
@@ -161,6 +166,11 @@ def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
     from .chain import mxfp4_moe_experts, variant_for
     x.validate(w)
     q4 = (x.routed_codes, x.routed_scales)
+    if x.shared_codes is None:
+        parts = mxfp4_moe_experts(q4, x.topk_weights, x.topk_ids, w, between=between)
+        if return_partials:
+            return parts, None
+        raise ValueError("routed-only MoeInput requires return_partials=True")
     from .shared_expert import shared_expert, shared_expert_parallel, shared_parallel_for
     n = x.routed_codes.shape[0]
     sw = w.shared_weights

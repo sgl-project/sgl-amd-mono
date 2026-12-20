@@ -129,3 +129,86 @@ def shared_dense(q,s,w,*,config=((4,4),(4,4)), scales_tiled=False, stream=None):
     _run_compiled(g1,i8(q),i8(w.w13),i8(hq),hs.view(-1),ss.view(-1),w.s13.view(-1),m,1536,0,n1,stream)
     _run_compiled(g2,i8(hq),i8(w.w2),out.view(-1),hs.view(-1),w.s2.view(-1),m,6144,0,n2,stream)
     return out
+
+
+# ---- V33: Replicated TP1 full shared expert (I=3072, H=6144) for local SP prefill ----
+
+_I_FULL = 3072
+
+
+class SharedFullWeights:
+    """Replicated full TP1 shared expert weights (w13 [6144, 6144], w2 [6144, 3072]) in 4-wave layout."""
+
+    __slots__ = ("w13", "s13", "w2", "s2")
+
+    def __init__(self, w13, s13, w2, s2):
+        self.w13, self.s13, self.w2, self.s2 = w13, s13, w2, s2
+
+    @classmethod
+    def from_row_major(cls, w13, s13, w2, s2):
+        """From full row-major e4m3 w13 [6144, 6144] (3072 gate then 3072 up) and w2 [6144, 3072]."""
+        assert w13.shape == (2 * _I_FULL, 6144) and w2.shape == (6144, _I_FULL), (w13.shape, w2.shape)
+        assert s13.shape == (2 * _I_FULL, 192) and s2.shape == (6144, _I_FULL // 32), (s13.shape, s2.shape)
+        v13 = w13.view(torch.uint8).reshape(384, 16, 96, 4, 16).permute(0, 2, 3, 1, 4).contiguous()
+        b13 = s13.view(torch.uint8).reshape(192, 2, 16, 24, 2, 4).permute(0, 3, 5, 2, 4, 1).contiguous()
+        v2 = w2.view(torch.uint8).reshape(384, 16, 48, 4, 16).permute(0, 2, 3, 1, 4).contiguous()
+        b2 = s2.view(torch.uint8).reshape(192, 2, 16, 12, 2, 4).permute(0, 3, 5, 2, 4, 1).contiguous()
+        return cls(v13, b13, v2, b2)
+
+
+@functools.cache
+def _gemm1_full(tiles=(4, 2)):
+    t_tag = f"{tiles[0]}x{tiles[1]}"
+    return compile_mxfp8_gemm_4w_gateup(
+        K=6144, alpha=1.702, beta=1.0, limit=7.0,
+        epilogue_type=StoreSharedFp32,
+        kernel_prefix=f"shared_full_fp32_swiglu_mxfp8_h6144_i3072_{t_tag}_",
+        tiles=tiles,
+    )
+
+
+@functools.cache
+def _gemm2_full(tiles=(4, 4), *, nt=True):
+    return compile_mxfp8_gemm_4w(K=_I_FULL, tiles=tiles, store_nt=nt)
+
+
+def shared_dense_full(q, s, w_full, *, scales_tiled=False, stream=None):
+    """Run replicated TP1 shared expert locally on [m, 6144] MXFP8 codes/scales -> [m, 6144] bf16."""
+    m = q.shape[0]
+    if stream is None:
+        stream = torch.cuda.current_stream(q.device)
+    if scales_tiled:
+        ss = s
+    else:
+        ss = torch.empty(((m + 31) // 32 * 32, 192), device=q.device, dtype=torch.uint8)
+        _run_compiled(_shuffle_scales(6144), s.view(-1), ss.view(-1), m, stream)
+    hq = torch.empty((m, _I_FULL), device=q.device, dtype=torch.uint8)
+    hs = torch.empty(((m + 31) // 32 * 32, _I_FULL // 32), device=q.device, dtype=torch.uint8)
+    out = torch.empty((m, 6144), device=q.device, dtype=torch.bfloat16)
+    i8 = lambda t: t.view(torch.int8).view(-1)
+    g1 = _gemm1_full((4, 2))
+    g2 = _gemm2_full((4, 2) if m <= 1024 else (4, 4), nt=True)
+    p1 = ((m + 255) // 256) * (_I_FULL // 128)
+    p2 = ((m + 255) // 256) * (6144 // 256)
+    n1 = ((p1 + 7) // 8 * 8 if g1.sub_split > 1 else p1) * g1.sub_split
+    n2 = ((p2 + 7) // 8 * 8 if g2.sub_split > 1 else p2) * g2.sub_split
+    _run_compiled(g1, i8(q), i8(w_full.w13), i8(hq), hs.view(-1), ss.view(-1), w_full.s13.view(-1), m, 2 * _I_FULL, 0, n1, stream)
+    _run_compiled(g2, i8(hq), i8(w_full.w2), out.view(-1), hs.view(-1), w_full.s2.view(-1), m, 6144, 0, n2, stream)
+    return out
+
+
+def warm_up_shared_dense_full(device):
+    """Compile the V33 replicated TP1 shared-expert kernels once before serving."""
+    dev = torch.device(device)
+    stream = torch.cuda.current_stream(dev)
+    w_dummy = SharedFullWeights(
+        torch.zeros((384, 96, 4, 16, 16), dtype=torch.uint8, device=dev),
+        torch.full((192, 24, 4, 16, 2, 2), 127, dtype=torch.uint8, device=dev),
+        torch.zeros((384, 48, 4, 16, 16), dtype=torch.uint8, device=dev),
+        torch.full((192, 12, 4, 16, 2, 2), 127, dtype=torch.uint8, device=dev),
+    )
+    for m in (1024, 2048):
+        q = torch.zeros((m, 6144), dtype=torch.uint8, device=dev)
+        s = torch.full((m, 192), 127, dtype=torch.uint8, device=dev)
+        shared_dense_full(q, s, w_dummy, stream=stream)
+    torch.cuda.synchronize(dev)

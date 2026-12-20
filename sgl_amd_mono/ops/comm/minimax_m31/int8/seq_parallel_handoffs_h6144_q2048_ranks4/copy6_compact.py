@@ -95,3 +95,63 @@ def compile_copy6_compact():
 
     launch_copy6_compact.kernel_name = "m31_copy6_compact_v164"
     return launch_copy6_compact
+
+
+@functools.cache
+def compile_copy4_routed():
+    """V33: 1-pass 256-thread vectorized 16B copy of the 4 routed-only MoeInput fields (3296 B/row):
+      f0: 3072 B (192 x 16B) routed MXFP4 codes
+      f1:  192 B ( 12 x 16B) routed MXFP4 scales
+      f2:   16 B (  1 x 16B) top-4 weights
+      f3:   16 B (  1 x 16B) top-4 ids
+    Total 206 x 16B <= 256 threads -> single load + single store per thread!
+    """
+    @flyc.kernel(name="m31_copy4_routed_v33", known_block_size=[NT, 1, 1])
+    def kernel(
+        i32_rows: fx.Int32,
+        arg_s0: fx.Int64, arg_d0: fx.Int64,
+        arg_s1: fx.Int64, arg_d1: fx.Int64,
+        arg_s2: fx.Int64, arg_d2: fx.Int64,
+        arg_s3: fx.Int64, arg_d3: fx.Int64,
+    ):
+        r = fx.block_idx.x
+        tid = fx.thread_idx.x
+        r64 = fx.Int64(r)
+        if tid < 192:
+            s0r = buffer_ops.create_buffer_resource_from_addr(arg_s0 + r64 * 3072, num_records_bytes=3072)
+            d0r = buffer_ops.create_buffer_resource_from_addr(arg_d0 + r64 * 3072, num_records_bytes=3072)
+            v0 = Vec(buffer_ops.buffer_load(s0r, tid * 4, vec_width=4, dtype=fx.Int32))
+            buffer_ops.buffer_store(v0, d0r, tid * 4)
+        if (tid >= 192) & (tid < 204):
+            idx = (tid - 192) * 4
+            s1r = buffer_ops.create_buffer_resource_from_addr(arg_s1 + r64 * 192, num_records_bytes=192)
+            d1r = buffer_ops.create_buffer_resource_from_addr(arg_d1 + r64 * 192, num_records_bytes=192)
+            v1 = Vec(buffer_ops.buffer_load(s1r, idx, vec_width=4, dtype=fx.Int32))
+            buffer_ops.buffer_store(v1, d1r, idx)
+        if tid == 204:
+            s2r = buffer_ops.create_buffer_resource_from_addr(arg_s2 + r64 * 16, num_records_bytes=16)
+            d2r = buffer_ops.create_buffer_resource_from_addr(arg_d2 + r64 * 16, num_records_bytes=16)
+            v2 = Vec(buffer_ops.buffer_load(s2r, 0, vec_width=4, dtype=fx.Int32))
+            buffer_ops.buffer_store(v2, d2r, 0)
+        if tid == 205:
+            s3r = buffer_ops.create_buffer_resource_from_addr(arg_s3 + r64 * 16, num_records_bytes=16)
+            d3r = buffer_ops.create_buffer_resource_from_addr(arg_d3 + r64 * 16, num_records_bytes=16)
+            v3 = Vec(buffer_ops.buffer_load(s3r, 0, vec_width=4, dtype=fx.Int32))
+            buffer_ops.buffer_store(v3, d3r, 0)
+
+    @flyc.jit
+    def launch_copy4_routed(
+        i32_rows: fx.Int32,
+        arg_s0: fx.Int64, arg_d0: fx.Int64,
+        arg_s1: fx.Int64, arg_d1: fx.Int64,
+        arg_s2: fx.Int64, arg_d2: fx.Int64,
+        arg_s3: fx.Int64, arg_d3: fx.Int64,
+        stream: fx.Stream,
+    ):
+        kernel(
+            i32_rows,
+            arg_s0, arg_d0, arg_s1, arg_d1, arg_s2, arg_d2, arg_s3, arg_d3,
+        ).launch(grid=(fx.Int64(i32_rows), 1, 1), block=(NT, 1, 1), stream=stream)
+
+    launch_copy4_routed.kernel_name = "m31_copy4_routed_v33"
+    return launch_copy4_routed

@@ -58,6 +58,22 @@ def _compact_offsets(rows: int) -> list[int]:
     return offs + [off]
 
 
+_ROUTED = (
+    (H // 2, torch.uint8),   # routed MXFP4 codes (3072 B)
+    (H // 32, torch.uint8),  # routed MXFP4 scales (192 B)
+    (4, torch.float32),      # top-4 weights (16 B)
+    (4, torch.int32),        # top-4 ids (16 B)
+)
+
+
+def _routed_offsets(rows: int) -> list[int]:
+    offs, off = [], 0
+    for cols, dtype in _ROUTED:
+        offs.append(off)
+        off = _round_up(off + WORLD * rows * _field_bytes(cols, dtype), 256)
+    return offs + [off]
+
+
 def _codes_offsets(rows: int) -> tuple[int, int]:
     """(scales offset, total) of the codes region at ``rows``: codes [4 rows, H] e4m3, scales [4 rows, H / 32]."""
     s = _round_up(WORLD * rows * H, 256)
@@ -100,6 +116,29 @@ def _copy6_compact_kernel():
     from .copy6_compact import compile_copy6_compact
 
     return compile_copy6_compact()
+
+
+@functools.cache
+def _copy4_routed_kernel():
+    from .copy6_compact import compile_copy4_routed
+
+    return compile_copy4_routed()
+
+
+@functools.cache
+def _stage_rows_only_int8_kernel():
+    from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.slots4_stage_rows_int8 import (
+        compile_slots4_only_stage_rows_int8,
+    )
+    return compile_slots4_only_stage_rows_int8()
+
+
+@functools.cache
+def _sum_norm_ptrs_int8_shared_kernel():
+    from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.sum4_add_rmsnorm_mxfp8 import (
+        compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8,
+    )
+    return compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8()
 
 
 class SdmaSeqParallelHandoffs:
@@ -166,6 +205,12 @@ class SdmaSeqParallelHandoffs:
                 [stage_i8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
                 res, w, 1e-6, q, s,
             )
+            if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
+                stage_o8 = self._stage_only_int8(slots)
+                self._sum_norm_ptrs_int8_shared(
+                    [stage_o8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
+                    res, res, w, 1e-6, q, s,
+                )
         out = self._sum4([stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)], rows)
         gemma_add_rmsnorm_mxfp8_row_major(out, res, w, 1e-6)
         if os.getenv("M31_V16_COPY6_COMPACT", "1") != "0":
@@ -176,6 +221,14 @@ class SdmaSeqParallelHandoffs:
             for s_t, d_t in zip(dsrcs, ddsts):
                 args12.extend((s_t.data_ptr(), d_t.data_ptr()))
             _run_compiled(_copy6_compact_kernel(), rows, *args12, torch.cuda.current_stream(dev))
+        if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
+            from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
+            rsrcs = [torch.zeros((rows, cols), dtype=dt, device=dev) for cols, dt in _ROUTED]
+            rdsts = [torch.empty((rows, cols), dtype=dt, device=dev) for cols, dt in _ROUTED]
+            args8 = []
+            for s_t, d_t in zip(rsrcs, rdsts):
+                args8.extend((s_t.data_ptr(), d_t.data_ptr()))
+            _run_compiled(_copy4_routed_kernel(), rows, *args8, torch.cuda.current_stream(dev))
 
     def _unpack(self, srcs: list[int], rows: int):
         """Codes ``[rows, 4 Q]`` + scales in o_proj_full's layout from the four ranks' packed blocks at ``srcs``."""
@@ -253,6 +306,33 @@ class SdmaSeqParallelHandoffs:
         _run_compiled(_sum_norm_ptrs_int8_kernel(), *srcs, residual.data_ptr(), weight.data_ptr(), q.data_ptr(),
                       scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(), rows, H, H,
                       struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(self.device))  # fmt: skip
+        return res_out
+
+    def _stage_only_int8(self, slots) -> torch.Tensor:
+        """V33: 4-slot routed sum (no shared) + block-32 BF16-scale INT8 -> ``[4 rows, 6528]`` uint8."""
+        from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
+
+        total = slots.shape[0]
+        assert slots.shape == (total, 4, H) and total % WORLD == 0
+        assert slots.dtype == torch.bfloat16 and slots.is_contiguous() and slots.device == self.device
+        stage = torch.empty((total, _INT8_RS_ROWB), dtype=torch.uint8, device=self.device)
+        _run_compiled(_stage_rows_only_int8_kernel(), slots.data_ptr(), stage.data_ptr(),
+                      total, torch.cuda.current_stream(self.device))  # fmt: skip
+        return stage
+
+    def _sum_norm_ptrs_int8_shared(self, srcs: list[int], shared_local, residual, weight, eps, q, scale):
+        """V33: ``sum4_ptrs_int8_add_shared_rmsnorm_mxfp8`` on 4 INT8 routed slabs + local BF16 shared output."""
+        from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
+
+        rows = residual.shape[0]
+        assert residual.shape == (rows, H) and residual.dtype == torch.bfloat16 and residual.is_contiguous()
+        assert shared_local.shape == (rows, H) and shared_local.dtype == torch.bfloat16 and shared_local.is_contiguous()
+        assert weight.shape == (H,) and weight.dtype == torch.bfloat16
+        res_out = torch.empty_like(residual)
+        _run_compiled(_sum_norm_ptrs_int8_shared_kernel(), *srcs, shared_local.data_ptr(), residual.data_ptr(),
+                      weight.data_ptr(), q.data_ptr(), scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(),
+                      rows, H, H, struct.unpack("<i", struct.pack("<f", eps))[0],
+                      torch.cuda.current_stream(self.device))  # fmt: skip
         return res_out
 
     def _sum4(self, srcs: list[int], rows: int) -> torch.Tensor:
@@ -338,11 +418,42 @@ class SdmaSeqParallelHandoffs:
         srcs = [send.data_ptr() + p * block if p == self.rank else region + p * block for p in range(WORLD)]
         return self._unpack(srcs, rows)
 
-    def attention_moe(self, attn_output, o_weight, o_scale, residual, norm_weight, eps, moe_weights, between=_noop):
-        from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4 import MoeInputCompact
+    def attention_moe(self, attn_output, o_weight, o_scale, residual, norm_weight, eps, moe_weights, between=_noop, shared_full=None):
+        from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4 import MoeInput, MoeInputCompact
+        from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
 
         rows = residual.shape[0]
         xq, xs = self._unpacked(attn_output, rows, between)
+        if shared_full is not None:
+            from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4.shared_dense import shared_dense_full
+
+            local, r = shard_compute(
+                "moe_local_shared", xq, xs, o_weight, o_scale, residual, norm_weight, eps, moe_weights=moe_weights
+            )
+            rfields = (local.routed_codes, local.routed_scales, local.topk_weights, local.topk_ids)
+            offs = _routed_offsets(rows)
+            outs, items, args8 = [], [], []
+            reg_base = self.t.region(COMPACT).data_ptr()
+            for (cols, dtype), off, x in zip(_ROUTED, offs, rfields):
+                assert x.shape == (rows, cols) and x.dtype == dtype and x.is_contiguous(), (x.shape, x.dtype)
+                out = self._region_view(COMPACT, off, (WORLD * rows, cols), dtype)
+                fb = _field_bytes(cols, dtype)
+                args8.extend((x.data_ptr(), reg_base + off + self.rank * rows * fb))
+                outs.append(out)
+                items.append((x.data_ptr(), off, fb))
+            _run_compiled(_copy4_routed_kernel(), rows, *args8, torch.cuda.current_stream(self.device))
+            # Arm routed-only COMPACT SDMA push (-55% bytes) BEFORE local TP1 shared_dense_full so SDMA hides behind it!
+            push_items = [
+                (p, src, off + self.rank * rows * n, rows * n)
+                for p in self._peers()
+                for src, off, n in items
+            ]
+            seq = self.t.push(COMPACT, push_items, keep=rfields)
+            shared_local = shared_dense_full(local.shared_codes, local.shared_scales, shared_full)
+            between()
+            self.t.wait(COMPACT, seq)
+            return MoeInput(*outs, shared_codes=None, shared_scales=None), r, shared_local
+
         local, r = shard_compute("moe", xq, xs, o_weight, o_scale, residual, norm_weight, eps, moe_weights=moe_weights)
         fields = list(local.tensors())
         offs = _compact_offsets(rows)
@@ -362,7 +473,6 @@ class SdmaSeqParallelHandoffs:
             outs.append(out)
             items.append((x.data_ptr(), off, fb))
         if use_c6:
-            from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
             _run_compiled(_copy6_compact_kernel(), rows, *args12, torch.cuda.current_stream(self.device))
         self._gather_push(COMPACT, items, rows, between, keep=tuple(fields))
         return MoeInputCompact(*outs), r
@@ -392,11 +502,15 @@ class SdmaSeqParallelHandoffs:
         returns the region's four slabs' addresses with this rank's own block read from ``full``."""
         return self._reduce_scatter_push_bytes(full, rows, H * 2, between)
 
-    def ffn_norm_gather(self, ffn_out, residual, norm_weight, eps, between=_noop):
+    def ffn_norm_gather(self, ffn_out, residual, norm_weight, eps, between=_noop, shared_local=None):
         rows = residual.shape[0]
         q, s = self._codes_slot(rows)
         if isinstance(ffn_out, tuple):
-            if os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
+            if shared_local is not None:
+                stage = self._stage_only_int8(ffn_out[0])
+                srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
+                r = self._sum_norm_ptrs_int8_shared(srcs, shared_local, residual, norm_weight, eps, q, s)
+            elif os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
                 stage = self._stage_int8(*ffn_out)
                 srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
                 r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)
@@ -449,12 +563,16 @@ class SdmaSeqParallelHandoffs:
         q, s = shard_compute("input", x)
         return self._qkv_a2a(rows, q, s, w_full, ws_full, between)
 
-    def ffn_norm_qkv_a2a(self, ffn_out, residual, norm_weight, eps, w_full, ws_full, between=_noop):
+    def ffn_norm_qkv_a2a(self, ffn_out, residual, norm_weight, eps, w_full, ws_full, between=_noop, shared_local=None):
         rows = residual.shape[0]
         q = torch.empty((rows, H), dtype=_FP8, device=self.device)
         s = torch.empty((_round_up(rows, 32), H // 32), dtype=torch.uint8, device=self.device)
         if isinstance(ffn_out, tuple):
-            if os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
+            if shared_local is not None:
+                stage = self._stage_only_int8(ffn_out[0])
+                srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
+                r = self._sum_norm_ptrs_int8_shared(srcs, shared_local, residual, norm_weight, eps, q, s)
+            elif os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
                 stage = self._stage_int8(*ffn_out)
                 srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
                 r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)

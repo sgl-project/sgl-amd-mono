@@ -359,19 +359,19 @@ def compile_fused_bm32_kw(
             ]
             bb_cur = [_load8_cm(wr, wd[j], 0, 256, sh_cm) for j in range_constexpr(ni2)]
             wait_ready_from(sh_addr, nt1, nt2, got0)
-            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0, cache_modifier=SC1)) for mi in range_constexpr(2)]
-            sa_v2 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=2, dtype=fx.Int32, soffset_bytes=16, cache_modifier=SC1)) for mi in range_constexpr(2)]
+            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0)) for mi in range_constexpr(2)]
+            sa_v2 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=2, dtype=fx.Int32, soffset_bytes=16)) for mi in range_constexpr(2)]
             sa_words = [[sa_v4[mi][0], sa_v4[mi][1], sa_v4[mi][2], sa_v4[mi][3], sa_v2[mi][0], sa_v2[mi][1]] for mi in range_constexpr(2)]
             acc = [[None] * ni2 for _ in range(2)]
-            aa_next0 = _load8_cm(ar, ad[0], 0, 16, SC1)
+            aa_next0 = _load8_cm(ar, ad[0], 0, 16, 0)
             for k in range_constexpr(6):
                 sb_cur = sb_all[k // 2]
                 aa_cur = aa_next0
                 for mi in range_constexpr(2):
                     if const_expr(mi == 0):
-                        aa_step = _load8_cm(ar, ad[1], k * 128, 16, SC1)
+                        aa_step = _load8_cm(ar, ad[1], k * 128, 16, 0)
                     elif const_expr(k + 1 < 6):
-                        aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, SC1)
+                        aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, 0)
                     sa_m = _ubfe8(sa_words[mi][k], q16_8)
                     for j in range_constexpr(ni2):
                         acc[mi][j] = _mfma_fp8_nat(aa_cur, bb_cur[j], acc[mi][j], sa_m, sb_cur[j // 2], (k % 2) * 2 + j % 2, False)
