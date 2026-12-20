@@ -63,7 +63,7 @@ NW = 4  # slots (waves) per workgroup
 
 
 @launcher
-def compile_reduce_insert(tp: int, sk: int):
+def compile_reduce_insert(tp: int, sk: int, sglang_layout: bool = False):
     """``tp``: token pairs per norm / RoPE wave (1 for decode; prefill keeps more
     loads in flight). ``sk``: the GEMM's split-K (1 = the out_slab fp32 store of
     a no-split row). V runs in workgroups of its own, 8 tokens each: every V wave sums and quantizes its token
@@ -92,6 +92,8 @@ def compile_reduce_insert(tp: int, sk: int):
     name += "_heads20"
     if sk == 3:
         name += "_vhalo_cta"
+    if sglang_layout:
+        name += "_sgl"
 
     @fx.struct
     class Shared:
@@ -380,127 +382,149 @@ def compile_reduce_insert(tp: int, sk: int):
                         arg_idx + fx.Int64(slot >> 7) * i64_idx_st,
                     )
                     d_off = is_k.select(h * (BLK * 64), fx.Int32(0)) + tp_ * 64 + hl * 2
-                    s_off = is_k.select(
-                        nkv * BLK * 64 + h * (BLK * 8) + _k_scale_off(tp_, grp),
-                        BLK * 64 + tp_ * 8 + grp,
-                    )
+                    if const_expr(sglang_layout):
+                        s_off = is_k.select(
+                            nkv * BLK * 64 + h * (BLK * 8) + tp_ * 8 + grp,
+                            BLK * 64 + tp_ * 8 + grp,
+                        )
+                        min_slot = is_k.select(fx.Int32(1), fx.Int32(0))
+                    else:
+                        s_off = is_k.select(
+                            nkv * BLK * 64 + h * (BLK * 8) + _k_scale_off(tp_, grp),
+                            BLK * 64 + tp_ * 8 + grp,
+                        )
+                        min_slot = fx.Int32(0)
                     d_ptr = _gptr(page + fx.Int64(d_off), T.i16, 2)
                     s_ptr = _gptr(page + fx.Int64(s_off), T.i8, 1)
                     packed = quants[t][0].to(fx.Int16)
                     sf8 = quants[t][1].to(fx.Int8)
-                    if lives[t] & (slot >= 0):
+                    if lives[t] & (slot >= min_slot):
                         d_ptr[0] = packed
                         if hl % 4 == 0:
                             s_ptr[0] = sf8
         else:
-            # Only V workgroups exchange rows through LDS; norm workgroups need no CTA join.
-            if const_expr(USE_TABLE):
-                if tx == 0:
-                    smem.vcnt.ptr[0] = fx.Int32(0)
-            vbase = fx.Int32(bx) * 8
-            tok = vbase + wave * 2 + lane // 32
-            live = tok < i32_n
-            vcol = (nq + nkv) * D  # the V head (TP4: one)
-            vs = fx.Float32(_gptr(arg_vs, T.f32, 4)[0])
-            inv_vs = fx.Float32(1.0) / vs
-            fr_own = load4(tok, vcol, live)
-            if const_expr(sk == 2):
-                fr_halo = load4(tok + 8, vcol, tok + 8 < i32_n)
-            near_t = tok - 7 + hl
-            has_near = (hl < 16) & (near_t >= 0) & (near_t < i32_n)
-            near = has_near.select(
-                fx.Int32(buffer_ops.buffer_load(sl_r, near_t * 2, vec_width=1, dtype=fx.Int32, mask=has_near)),
-                fx.Int32(-1),
-            )
-            if const_expr(sk == 3):
-                # Every wave's neighbour vector includes the same two owner-boundary slots. Different octets
-                # prove that no owned contiguous run reaches the halo. Keep owned slab prefetch unconditional.
-                boundary_lane = fx.Int32(14) - wave * 2
-                boundary0 = fx.Int32(fx.rocdl.readlane(T.i32, near, boundary_lane))
-                boundary1 = fx.Int32(fx.rocdl.readlane(T.i32, near, boundary_lane + 1))
-                use_halo = (boundary0 >= 0) & (boundary1 >= 0) & ((boundary0 >> 3) == (boundary1 >> 3))
-                fr_halo = [Vec.filled(4, 0.0, Float32) for _ in range_constexpr(sk)]
-                if use_halo:
-                    fr_halo = load4(tok + 8, vcol, tok + 8 < i32_n)
-            slot = fx.Int32(buffer_ops.buffer_load(sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live))
-            has_prev = live & (tok > 0)
-            prev = has_prev.select(
-                fx.Int32(buffer_ops.buffer_load(sl_r, tok * 2 - 2, vec_width=1, dtype=fx.Int32, mask=has_prev)),
-                fx.Int32(-1),
-            )
-            base = slot - slot % 8
-            in_oct = (near >= base) & (near < base + 8)
-            votes = fx.Int64(fx.rocdl.ballot(T.i64, in_oct))
-            mine = (votes >> fx.Int64((lane // 32) * 32)).to(fx.Int32) & 0xFFFF
-            n_run = fx.Int32(fx.math.ctpop(mine))
-            run_first = (prev < 0) | ((prev >> 3) != (slot >> 3))
-            go = live & (slot >= 0) & run_first
-            # a lane that writes nothing reads page 0 (only V workgroups write these dwords)
-            wslot = go.select(slot, fx.Int32(0))
-            tp_ = wslot & (BLK - 1)
-            v_side = arg_kv + fx.Int64(wslot >> 7) * i64_kv_st + SIDE
-            v_data = v_side + fx.Int64((tp_ // 8) * (D * 4))
-            v_sf = v_side + fx.Int64(nkv * BLK * 64 + tp_ - tp_ % 8)
-            dp = _gptr(v_data + fx.Int64(dim0 * 4), T.i32, 4)
-            sp = _gptr(v_sf + fx.Int64((hl // 4) * BLK), T.i32, 4)
-            vold = [fx.Int32(dp[i]) for i in range_constexpr(4)]
-            vold_sc = [fx.Int32(sp[i]) for i in range_constexpr(2)]
-            vrow = fx.Int32(fx.ptrtoint(smem.vrow.ptr))
-            vcnt = fx.Int32(fx.ptrtoint(smem.vcnt.ptr))
-            if const_expr(USE_TABLE):
-                # Stage the exact scale reciprocals while slab and kept-page loads are in flight. This
-                # V-only join also publishes the zeroed row counter; SK3 quantizes with ``_quant4`` instead.
-                sv = _e4m3_value(tx)
-                rec = (sv != 0.0).select(fx.Float32(1.0) / (vs * sv), fx.Float32(0.0))
-                smem.reciprocal.ptr[tx] = rec.bitcast(fx.Int32)
-                if tx == 0:
-                    smem.reciprocal.ptr[256] = inv_vs.bitcast(fx.Int32)
-                fx.gpu.barrier()
-            for p in range_constexpr(2):
-                tk = tok + p * 8
-                fr = fr_own if p == 0 else fr_halo
-                if const_expr(sk == 2):
-                    need = True
-                else:
-                    need = (p == 0) or use_halo
-                if need:
-                    if const_expr(USE_TABLE):
-                        nib_o, sf_o = _quant4_table(sum4(fr), smem.reciprocal.ptr)
-                    else:
-                        nib_o, sf_o = _quant4(sum4(fr), vs, inv_vs)
-                    _llvm.StoreOp(fx.as_ir_value(Vec.from_elements([fx.Int32(nib_o), fx.Int32(sf_o)], fx.Int32)),
-                                  _lds_ptr(vrow + ((tk - vbase) * 32 + hl) * 8), alignment=8)
-            if const_expr(sk == 3):
-                # All four waves of a V workgroup participate, so a CTA join publishes every owned/halo row.
-                fx.gpu.barrier()
-            else:
-                if lane == 0:
-                    _lds_rmw(vcnt, 1, _llvm.AtomicOrdering.release)
-                _lds_wait(vcnt, NW)
-            for run_rows, take in ((4, go & (n_run <= 4)), (8, go & (n_run > 4))):
-                if take:
-                    nibbles = []
-                    scales = fx.Uint64(0)
-                    for r in range_constexpr(run_rows):
-                        got = Vec(_llvm.load(T.vec(2, T.i32), _lds_ptr(vrow + ((tok + r - vbase) * 32 + hl) * 8),
-                                             alignment=8))
-                        ok = (tok + r < i32_n) & (r < n_run)
-                        nib = ok.select(got[0], fx.Int32(0))
-                        sf = ok.select(got[1], fx.Int32(0))
-                        nibbles.append(nib)
-                        scales = scales | (sf.to(fx.Uint64) << (8 * r))
-                    words = _v_words(nibbles)
-                    p0 = tp_ % 8
-                    mask = (fx.Uint32(0xFFFFFFFF) >> ((8 - n_run) * 4)) << (p0 * 4)
-                    for i in range_constexpr(4):
-                        dp[i] = (words[i] << (p0 * 4)) | (vold[i] & ~mask.to(fx.Int32))
-                    smask = (fx.Uint64(0xFFFFFFFFFFFFFFFF) >> ((8 - n_run) * 8)) << (p0 * 8)
-                    scales = scales << (p0 * 8)
-                    sc0 = scales.to(fx.Int32) | (vold_sc[0] & ~smask.to(fx.Int32))
-                    sc1 = (scales >> 32).to(fx.Int32) | (vold_sc[1] & ~(smask >> 32).to(fx.Int32))
+            if const_expr(sglang_layout):
+                vbase = fx.Int32(bx) * 8
+                tok = vbase + wave * 2 + lane // 32
+                live = tok < i32_n
+                vcol = (nq + nkv) * D
+                vs = fx.Float32(_gptr(arg_vs, T.f32, 4)[0])
+                inv_vs = fx.Float32(1.0) / vs
+                fr_own = load4(tok, vcol, live)
+                slot = fx.Int32(buffer_ops.buffer_load(sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live))
+                nib_o, sf_o = _quant4(sum4(fr_own), vs, inv_vs)
+                tp_ = slot & (BLK - 1)
+                grp = hl // 4
+                v_side = arg_kv + fx.Int64(slot >> 7) * i64_kv_st + fx.Int64(SIDE)
+                d_ptr = _gptr(v_side + fx.Int64(tp_ * 64 + hl * 2), T.i16, 2)
+                s_ptr = _gptr(v_side + fx.Int64(nkv * BLK * 64 + tp_ * 8 + grp), T.i8, 1)
+                if live & (slot > 0):
+                    d_ptr[0] = nib_o.to(fx.Int16)
                     if hl % 4 == 0:
-                        sp[0] = sc0
-                        sp[1] = sc1
+                        s_ptr[0] = sf_o.to(fx.Int8)
+            else:
+                # Only V workgroups exchange rows through LDS; norm workgroups need no CTA join.
+                if const_expr(USE_TABLE):
+                    if tx == 0:
+                        smem.vcnt.ptr[0] = fx.Int32(0)
+                vbase = fx.Int32(bx) * 8
+                tok = vbase + wave * 2 + lane // 32
+                live = tok < i32_n
+                vcol = (nq + nkv) * D  # the V head (TP4: one)
+                vs = fx.Float32(_gptr(arg_vs, T.f32, 4)[0])
+                inv_vs = fx.Float32(1.0) / vs
+                fr_own = load4(tok, vcol, live)
+                if const_expr(sk == 2):
+                    fr_halo = load4(tok + 8, vcol, tok + 8 < i32_n)
+                near_t = tok - 7 + hl
+                has_near = (hl < 16) & (near_t >= 0) & (near_t < i32_n)
+                near = has_near.select(
+                    fx.Int32(buffer_ops.buffer_load(sl_r, near_t * 2, vec_width=1, dtype=fx.Int32, mask=has_near)),
+                    fx.Int32(-1),
+                )
+                if const_expr(sk == 3):
+                    boundary_lane = fx.Int32(14) - wave * 2
+                    boundary0 = fx.Int32(fx.rocdl.readlane(T.i32, near, boundary_lane))
+                    boundary1 = fx.Int32(fx.rocdl.readlane(T.i32, near, boundary_lane + 1))
+                    use_halo = (boundary0 >= 0) & (boundary1 >= 0) & ((boundary0 >> 3) == (boundary1 >> 3))
+                    fr_halo = [Vec.filled(4, 0.0, Float32) for _ in range_constexpr(sk)]
+                    if use_halo:
+                        fr_halo = load4(tok + 8, vcol, tok + 8 < i32_n)
+                slot = fx.Int32(buffer_ops.buffer_load(sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live))
+                has_prev = live & (tok > 0)
+                prev = has_prev.select(
+                    fx.Int32(buffer_ops.buffer_load(sl_r, tok * 2 - 2, vec_width=1, dtype=fx.Int32, mask=has_prev)),
+                    fx.Int32(-1),
+                )
+                base = slot - slot % 8
+                in_oct = (near >= base) & (near < base + 8)
+                votes = fx.Int64(fx.rocdl.ballot(T.i64, in_oct))
+                mine = (votes >> fx.Int64((lane // 32) * 32)).to(fx.Int32) & 0xFFFF
+                n_run = fx.Int32(fx.math.ctpop(mine))
+                run_first = (prev < 0) | ((prev >> 3) != (slot >> 3))
+                go = live & (slot >= 0) & run_first
+                wslot = go.select(slot, fx.Int32(0))
+                tp_ = wslot & (BLK - 1)
+                v_side = arg_kv + fx.Int64(wslot >> 7) * i64_kv_st + SIDE
+                v_data = v_side + fx.Int64((tp_ // 8) * (D * 4))
+                v_sf = v_side + fx.Int64(nkv * BLK * 64 + tp_ - tp_ % 8)
+                dp = _gptr(v_data + fx.Int64(dim0 * 4), T.i32, 4)
+                sp = _gptr(v_sf + fx.Int64((hl // 4) * BLK), T.i32, 4)
+                vold = [fx.Int32(dp[i]) for i in range_constexpr(4)]
+                vold_sc = [fx.Int32(sp[i]) for i in range_constexpr(2)]
+                vrow = fx.Int32(fx.ptrtoint(smem.vrow.ptr))
+                vcnt = fx.Int32(fx.ptrtoint(smem.vcnt.ptr))
+                if const_expr(USE_TABLE):
+                    sv = _e4m3_value(tx)
+                    rec = (sv != 0.0).select(fx.Float32(1.0) / (vs * sv), fx.Float32(0.0))
+                    smem.reciprocal.ptr[tx] = rec.bitcast(fx.Int32)
+                    if tx == 0:
+                        smem.reciprocal.ptr[256] = inv_vs.bitcast(fx.Int32)
+                    fx.gpu.barrier()
+                for p in range_constexpr(2):
+                    tk = tok + p * 8
+                    fr = fr_own if p == 0 else fr_halo
+                    if const_expr(sk == 2):
+                        need = True
+                    else:
+                        need = (p == 0) or use_halo
+                    if need:
+                        if const_expr(USE_TABLE):
+                            nib_o, sf_o = _quant4_table(sum4(fr), smem.reciprocal.ptr)
+                        else:
+                            nib_o, sf_o = _quant4(sum4(fr), vs, inv_vs)
+                        _llvm.StoreOp(fx.as_ir_value(Vec.from_elements([fx.Int32(nib_o), fx.Int32(sf_o)], fx.Int32)),
+                                      _lds_ptr(vrow + ((tk - vbase) * 32 + hl) * 8), alignment=8)
+                if const_expr(sk == 3):
+                    fx.gpu.barrier()
+                else:
+                    if lane == 0:
+                        _lds_rmw(vcnt, 1, _llvm.AtomicOrdering.release)
+                    _lds_wait(vcnt, NW)
+                for run_rows, take in ((4, go & (n_run <= 4)), (8, go & (n_run > 4))):
+                    if take:
+                        nibbles = []
+                        scales = fx.Uint64(0)
+                        for r in range_constexpr(run_rows):
+                            got = Vec(_llvm.load(T.vec(2, T.i32), _lds_ptr(vrow + ((tok + r - vbase) * 32 + hl) * 8),
+                                                 alignment=8))
+                            ok = (tok + r < i32_n) & (r < n_run)
+                            nib = ok.select(got[0], fx.Int32(0))
+                            sf = ok.select(got[1], fx.Int32(0))
+                            nibbles.append(nib)
+                            scales = scales | (sf.to(fx.Uint64) << (8 * r))
+                        words = _v_words(nibbles)
+                        p0 = tp_ % 8
+                        mask = (fx.Uint32(0xFFFFFFFF) >> ((8 - n_run) * 4)) << (p0 * 4)
+                        for i in range_constexpr(4):
+                            dp[i] = (words[i] << (p0 * 4)) | (vold[i] & ~mask.to(fx.Int32))
+                        smask = (fx.Uint64(0xFFFFFFFFFFFFFFFF) >> ((8 - n_run) * 8)) << (p0 * 8)
+                        scales = scales << (p0 * 8)
+                        sc0 = scales.to(fx.Int32) | (vold_sc[0] & ~smask.to(fx.Int32))
+                        sc1 = (scales >> 32).to(fx.Int32) | (vold_sc[1] & ~(smask >> 32).to(fx.Int32))
+                        if hl % 4 == 0:
+                            sp[0] = sc0
+                            sp[1] = sc1
 
     @flyc.jit
     def launch_qkv_reduce_insert(

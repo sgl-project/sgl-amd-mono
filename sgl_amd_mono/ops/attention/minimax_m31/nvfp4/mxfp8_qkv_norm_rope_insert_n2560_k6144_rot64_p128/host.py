@@ -34,18 +34,18 @@ MAX_ROWS = 1536  # the shuffled-code producer's range (``prequant_code_tile_rows
 
 
 @functools.cache
-def _fused_launcher(pairs: int):
-    return _kernel.compile_qkv_insert(pairs)
+def _fused_launcher(pairs: int, sglang_layout: bool = False):
+    return _kernel.compile_qkv_insert(pairs, sglang_layout=sglang_layout)
 
 
 @functools.cache
-def _cooperative_launcher(rows: int):
-    return _cooperative.compile_qkv_cooperative(rows)
+def _cooperative_launcher(rows: int, sglang_layout: bool = False):
+    return _cooperative.compile_qkv_cooperative(rows, sglang_layout=sglang_layout)
 
 
 @functools.cache
-def _k_wave_launcher(rows: int):
-    return _k_waves.compile_qkv_k_waves(rows)
+def _k_wave_launcher(rows: int, sglang_layout: bool = False):
+    return _k_waves.compile_qkv_k_waves(rows, sglang_layout=sglang_layout)
 
 
 _COUNTER_SETS = 512  # eager streams and retained graph captures per device; each graph shares its set serially
@@ -117,12 +117,12 @@ def _counters(device: torch.device) -> torch.Tensor:
 
 def _fused(activation, activation_scale, weight, weight_scale, m, q_norm_weight, k_norm_weight,
            index_q_norm_weight, index_k_norm_weight, cos_sin_cache, positions, slot_mapping, index_slot_mapping,
-           kv_cache, index_cache, k_scale, v_scale, q_out, index_q_out, eps):
+           kv_cache, index_cache, k_scale, v_scale, q_out, index_q_out, eps, *, sglang_layout: bool = False):
     slab = torch.empty((2 if m >= 129 else _kernel.KS, m, N), dtype=torch.float32, device=activation.device)
     _run_compiled(
-        (_fused_launcher(4 if m <= 8 else 8) if m <= 16 else
-         _cooperative_launcher((m + 15) // 16 * 16) if m <= 64 else
-         _k_wave_launcher(144 if m <= 144 else 192)),
+        (_fused_launcher(4 if m <= 8 else 8, sglang_layout) if m <= 16 else
+         _cooperative_launcher((m + 15) // 16 * 16, sglang_layout) if m <= 64 else
+         _k_wave_launcher(144 if m <= 144 else 192, sglang_layout)),
         activation.data_ptr(),
         weight.data_ptr(),
         activation_scale.data_ptr(),
@@ -156,11 +156,11 @@ def _fused(activation, activation_scale, weight, weight_scale, m, q_norm_weight,
 
 
 @functools.cache
-def _reduce_launcher(tp: int, sk: int):
-    return _reduce_insert.compile_reduce_insert(tp, sk)
+def _reduce_launcher(tp: int, sk: int, sglang_layout: bool = False):
+    return _reduce_insert.compile_reduce_insert(tp, sk, sglang_layout=sglang_layout)
 
 
-def _reduce(qkv, ins, eps):
+def _reduce(qkv, ins, eps, *, sglang_layout: bool = False):
     slab, sk = qkv.tmp, qkv.split_k
     (qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs, q, iq) = ins
     m = slab.shape[1]
@@ -168,12 +168,50 @@ def _reduce(qkv, ins, eps):
     # Split-2 retains one pair above 176, two at 129-176.
     tp = 1 if sk == 3 or m > 176 else 2
     _run_compiled(
-        _reduce_launcher(tp, sk),
+        _reduce_launcher(tp, sk, sglang_layout),
         slab.data_ptr(), q.data_ptr(), iq.data_ptr(), qw.data_ptr(), kw.data_ptr(), iqw.data_ptr(), ikw.data_ptr(),
         cs.data_ptr(), pos.data_ptr(), slot.data_ptr(), islot.data_ptr(), kv.data_ptr(), idx.data_ptr(), ks.data_ptr(),
         vs.data_ptr(), m, iq.stride(0), kv.stride(0), idx.stride(0), cs.shape[0],
         struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(),
     )
+
+
+def warmup_sglang(device: torch.device) -> None:
+    """Eagerly initialize counter pool and compile all SGLang row-major fused/reduce launchers."""
+    _counters(device)
+    for pairs in (4, 8):
+        _fused_launcher(pairs, True)
+    for rows in (32, 48, 64):
+        _cooperative_launcher(rows, True)
+    for rows in (144, 192):
+        _k_wave_launcher(rows, True)
+    for tp, sk in ((1, 3), (2, 2), (1, 2)):
+        _reduce_launcher(tp, sk, True)
+
+
+def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
+    activation: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    m: int,
+    ins: tuple,
+    eps: float,
+) -> bool:
+    """SGLang row-major NVFP4 KV layout 1-launch fused QKV+insert (1..64, 129..192) and defer+reduce (65..128, 193..288).
+    Returns True if handled, False if caller should fall back to unfused GEMM + writer."""
+    if not (1 <= m <= 288):
+        return False
+    if not _gemm.prequant_code_tile_rows(m, N, K, torch.bfloat16):
+        return False
+    if m <= FUSED_MAX_ROWS or 129 <= m <= 192:
+        _fused(activation, activation_scale, weight, weight_scale, m, *ins, eps, sglang_layout=True)
+        return True
+    qkv = _gemm.mxfp8_gemm_shuffled(activation, activation_scale, weight, weight_scale, torch.bfloat16, m, defer_reduce=True)
+    if isinstance(qkv, _gemm.SkPartials):
+        _reduce(qkv, ins, eps, sglang_layout=True)
+        return True
+    return False
 
 def mxfp8_qkv_norm_rope_nvfp4_insert(
     activation: torch.Tensor,  # e4m3 codes in the (16, 16) layout, prequant_code_tile_rows(m, 2560, 6144) rows
