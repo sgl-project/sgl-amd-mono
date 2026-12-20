@@ -9,7 +9,7 @@ import functools
 
 import os
 import torch
-_WIRE_CODEC = os.getenv("AKR_AR_WIRE_CODEC", "none").strip().lower()
+_WIRE_CODEC = os.getenv("AKR_AR_WIRE_CODEC", "int8_bf16s").strip().lower()
 _TWO_PHASE_MIN = int(os.getenv("AKR_AR_TWO_PHASE_MIN_ROWS", "128"))
 _AR_STREAM_OPT = os.getenv("M31_V24_AR_STREAM_OPT", "1") != "0"
 _AR_STREAM_MIN = int(os.getenv("M31_V16_AR_STREAM_MIN", "225" if _AR_STREAM_OPT else "385"))

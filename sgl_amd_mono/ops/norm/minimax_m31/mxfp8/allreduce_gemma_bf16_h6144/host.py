@@ -34,7 +34,7 @@ def _oneshot_kernel(tiled, quantized):
 
 
 def _use_int8_p1(rows: int) -> bool:
-    if os.environ.get('AKR_AR_WIRE_CODEC', '').lower() != 'int8_bf16s':
+    if os.environ.get('AKR_AR_WIRE_CODEC', 'int8_bf16s').lower() != 'int8_bf16s':
         return False
     min_rows = int(os.environ.get('M31_V16_DRAFT_AR_INT8_MIN', '128'))
     return rows >= min_rows
