@@ -83,7 +83,11 @@ from flydsl.expr.typing import Vector as Vec
 
 GRID_SMALL, GRID = 512, 1024
 GRID_SMALL_REQS = 32
-GRID_BY_QL = {4: ((40, 512), (128, 768)), 8: ((64, 768),)}
+GRID_BY_QL = (
+    {4: ((16, 256), (40, 512), (128, 768)), 8: ((16, 256), (32, 512), (52, 768), (128, 256))}
+    if os.getenv("M31_V23_SCORE_GRID_OPT", "1") != "0"
+    else {4: ((40, 512), (128, 768)), 8: ((64, 768),)}
+)
 
 NW = 4
 QD = CP_CH // NW

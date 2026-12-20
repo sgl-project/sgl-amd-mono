@@ -77,10 +77,17 @@ from ..score_prefill.kernel import (
     _xlane_max4_pair,
 )
 
-# grid by rows per request and request count (graphs fix both): benchmark_rank_owned.py sweeps, 4 GPUs
+import os as _os
+
+# grid by rows per request and request count (graphs fix both): TP4 gfx950 sweeps (L=16K..336K)
+# BS<=16: g=256 (1 WG/CU, 1-pass SC_DONE, -134..-191 us/step); BS=56..128: g=256 (-81..-270 us/step).
 GRID_SMALL, GRID = 512, 1024
 GRID_SMALL_REQS = 32
-GRID_BY_QL = {4: ((40, 512), (128, 768)), 8: ((32, 512), (64, 768))}
+GRID_BY_QL = (
+    {4: ((16, 256), (40, 512), (128, 768)), 8: ((16, 256), (32, 512), (52, 768), (128, 256))}
+    if _os.getenv("M31_V23_SCORE_GRID_OPT", "1") != "0"
+    else {4: ((40, 512), (128, 768)), 8: ((32, 512), (64, 768))}
+)
 
 
 def grid_for(num_reqs: int, ql: int) -> int:
