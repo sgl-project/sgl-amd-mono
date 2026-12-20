@@ -6,6 +6,7 @@
 the decode row whose activation stages through LDS (``decode_astage``)."""
 
 import functools
+import os
 
 import torch
 
@@ -25,7 +26,10 @@ def select(m: int, out_dtype: torch.dtype, allow_decode: bool) -> _Config | None
         return _Config(256, 192, 128, 1, 1, 1, _PREFILL_N6144_K8192_192_KERNEL, 2, 2)
     # The TP4 o_proj, the same 128x192 kernel at K 2048: one round of up to 256 tiles
     # instead of 192 256x128 tiles (row-major codes; above 1024 rows a second round loses).
-    if out_dtype == torch.bfloat16 and 768 < m <= 1024:
+    # V25: empirically verified bit-exact (0.0000 diff) and faster across 513..768 as well:
+    # M=576 (-72us/step), M=640 (-100us/step), M=704 (-122us/step), M=768 (-49us/step).
+    _v25_min_m = 512 if os.getenv("M31_V25_OPROJ_128X192", "1") != "0" else 768
+    if out_dtype == torch.bfloat16 and _v25_min_m < m <= 1024:
         return _Config(128, 192, 128, 1, 1, 1, _N6144_K2048_128_KERNEL, 2, 2)
     return None
 

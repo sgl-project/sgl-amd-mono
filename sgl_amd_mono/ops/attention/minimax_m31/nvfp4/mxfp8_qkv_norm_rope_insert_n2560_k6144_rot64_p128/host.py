@@ -10,6 +10,7 @@ stream and graph capture.
 
 import ctypes
 import functools
+import os
 import struct
 import threading
 
@@ -24,6 +25,7 @@ from sgl_amd_mono.ops.common.warm_up import entry
 
 from . import kernel as _kernel
 from . import kernel_cooperative as _cooperative
+from . import kernel_fused_large as _fused_large
 from . import kernel_k_waves as _k_waves
 from . import reduce_insert as _reduce_insert
 
@@ -176,6 +178,60 @@ def _reduce(qkv, ins, eps, *, sglang_layout: bool = False):
     )
 
 
+@functools.cache
+def _fused_large_launcher(rt: int, kw: int, sb: bool):
+    return _fused_large.compile_qkv_fused_kw(
+        rt=rt, kw=kw, wcm=0, head_major=False, q_nt=False, owner_lds=True, sched_bar=sb,
+    )
+
+
+def _fused_large_cfg(m: int):
+    """V25 empirically optimal 1-launch KW-wave fused QKV+insert config for M=385..1152 (SGLang layout)."""
+    if 385 <= m <= 576:
+        return (3, 3, True)
+    if 577 <= m <= 768:
+        return (4, 4, True)
+    if 769 <= m <= 960:
+        return (5, 4, False)
+    if 961 <= m <= 1152:
+        return (6, 4, False)
+    return None
+
+
+def _fused_large_run(activation, activation_scale, weight, weight_scale, m, ins, eps, cfg):
+    (qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs, q, iq) = ins
+    rt, kw_n, sb = cfg
+    _run_compiled(
+        _fused_large_launcher(rt, kw_n, sb),
+        activation.data_ptr(),
+        weight.data_ptr(),
+        activation_scale.data_ptr(),
+        weight_scale.data_ptr(),
+        q.data_ptr(),
+        iq.data_ptr(),
+        qw.data_ptr(),
+        kw.data_ptr(),
+        iqw.data_ptr(),
+        ikw.data_ptr(),
+        cs.data_ptr(),
+        pos.data_ptr(),
+        slot.data_ptr(),
+        islot.data_ptr(),
+        kv.data_ptr(),
+        idx.data_ptr(),
+        ks.data_ptr(),
+        vs.data_ptr(),
+        m,
+        activation_scale.numel() * activation_scale.element_size(),
+        iq.stride(0),
+        kv.stride(0),
+        idx.stride(0),
+        cs.shape[0],
+        struct.unpack("<i", struct.pack("<f", eps))[0],
+        torch.cuda.current_stream(),
+    )
+
+
 def warmup_sglang(device: torch.device) -> None:
     """Eagerly initialize counter pool and compile all SGLang row-major fused/reduce launchers."""
     _counters(device)
@@ -187,6 +243,9 @@ def warmup_sglang(device: torch.device) -> None:
         _k_wave_launcher(rows, True)
     for tp, sk in ((1, 3), (2, 2), (1, 2)):
         _reduce_launcher(tp, sk, True)
+    if os.getenv("M31_V25_FUSED_QKV_LARGE", "1") != "0":
+        for cfg in ((3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
+            _fused_large_launcher(*cfg)
 
 
 def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
@@ -198,19 +257,26 @@ def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
     ins: tuple,
     eps: float,
 ) -> bool:
-    """SGLang row-major NVFP4 KV layout 1-launch fused QKV+insert (1..64, 129..192) and defer+reduce (65..128, 193..288).
+    """SGLang row-major NVFP4 KV layout 1-launch fused QKV+insert (1..64, 129..192, 385..1152) and defer+reduce (65..128, 193..288).
     Returns True if handled, False if caller should fall back to unfused GEMM + writer."""
-    if not (1 <= m <= 288):
+    if not (1 <= m <= 1152):
         return False
     if not _gemm.prequant_code_tile_rows(m, N, K, torch.bfloat16):
         return False
     if m <= FUSED_MAX_ROWS or 129 <= m <= 192:
         _fused(activation, activation_scale, weight, weight_scale, m, *ins, eps, sglang_layout=True)
         return True
-    qkv = _gemm.mxfp8_gemm_shuffled(activation, activation_scale, weight, weight_scale, torch.bfloat16, m, defer_reduce=True)
-    if isinstance(qkv, _gemm.SkPartials):
-        _reduce(qkv, ins, eps, sglang_layout=True)
-        return True
+    if m <= 288:
+        qkv = _gemm.mxfp8_gemm_shuffled(activation, activation_scale, weight, weight_scale, torch.bfloat16, m, defer_reduce=True)
+        if isinstance(qkv, _gemm.SkPartials):
+            _reduce(qkv, ins, eps, sglang_layout=True)
+            return True
+        return False
+    if os.getenv("M31_V25_FUSED_QKV_LARGE", "1") != "0":
+        cfg = _fused_large_cfg(m)
+        if cfg is not None:
+            _fused_large_run(activation, activation_scale, weight, weight_scale, m, ins, eps, cfg)
+            return True
     return False
 
 def mxfp8_qkv_norm_rope_nvfp4_insert(
