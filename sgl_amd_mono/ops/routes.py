@@ -81,6 +81,7 @@ OPS: dict[str, str] = {
     "embedding.minimax_m31.bf16.vocab_gather_h6144": "sgl_amd_mono.ops.embedding.minimax_m31.bf16.vocab_gather_h6144",
     # Sampling
     "sampling.minimax_m31.f32.top_p_mask_v200064": "sgl_amd_mono.ops.sampling.minimax_m31.f32.top_p_mask_v200064",
+    "sampling.minimax_m31.f32.multinomial_indexed_v200064": "sgl_amd_mono.ops.sampling.minimax_m31.f32.multinomial_indexed_v200064",
     "sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_host": "sgl_amd_mono.ops.sampling.minimax_m31.bf16.gumbel_partials_bias_v200064.host",
     "sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_ref": "sgl_amd_mono.ops.sampling.minimax_m31.bf16.gumbel_partials_bias_v200064.reference",
     "sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256_host": "sgl_amd_mono.ops.sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256.host",

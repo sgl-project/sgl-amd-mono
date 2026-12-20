@@ -141,13 +141,16 @@ def _ld16(rsrc, off):
     return fx.Int16(v).to(fx.Int32)
 
 
-def compile_qkv_norm_rope_insert(nq: int, nkv: int, block_size: int, insert: bool):
+def compile_qkv_norm_rope_insert(
+    nq: int, nkv: int, block_size: int, insert: bool, in_place_qk: bool = False
+):
     """``nq`` / ``nkv``: query / KV heads of a qkv row ([q | k | v] heads of 128).
-    ``insert``: write K / V into the cache pages (``block_size`` tokens a page)."""
+    ``insert``: write K / V into the cache pages (``block_size`` tokens a page).
+    ``in_place_qk``: when ``insert=False``, write normed+RoPE'd Q and K in-place into ``qkv``."""
     S = nq + (2 * nkv if insert else nkv)  # waves per token
     BS = block_size
     name = f"qkv_norm_rope_fp8_insert_d128_rot64_q{nq}_kv{nkv}_p{BS}" + (
-        "" if insert else "_noinsert"
+        "" if insert else ("_inplace_qk" if in_place_qk else "_noinsert")
     )
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
@@ -229,13 +232,18 @@ def compile_qkv_norm_rope_insert(nq: int, nkv: int, block_size: int, insert: boo
                 ps = part * sin
                 roped = fx.math.fma(yf, cos, (lane < 32).select(-ps, ps))
                 r0 = _rn_bf16(roped)
-                if is_q:
-                    q_r = buffer_ops.create_buffer_resource_from_addr(
-                        arg_q, num_records_bytes=fx.Int64(i32_n) * (nq * D * 2)
-                    )
-                    qo = tok * (nq * D) + s * D + lane
-                    buffer_ops.buffer_store(r0.to(fx.Int16), q_r, qo)
-                    buffer_ops.buffer_store(y1.to(fx.Int16), q_r, qo + 64)
+                if const_expr(in_place_qk):
+                    qkv_o = row0 + s * D + lane
+                    buffer_ops.buffer_store(r0.to(fx.Int16), qkv, qkv_o)
+                    buffer_ops.buffer_store(y1.to(fx.Int16), qkv, qkv_o + 64)
+                else:
+                    if is_q:
+                        q_r = buffer_ops.create_buffer_resource_from_addr(
+                            arg_q, num_records_bytes=fx.Int64(i32_n) * (nq * D * 2)
+                        )
+                        qo = tok * (nq * D) + s * D + lane
+                        buffer_ops.buffer_store(r0.to(fx.Int16), q_r, qo)
+                        buffer_ops.buffer_store(y1.to(fx.Int16), q_r, qo + 64)
                 if const_expr(insert):  # noqa: SIM102 (compile-time, then runtime)
                     if s >= nq:
                         sl_r = buffer_ops.create_buffer_resource_from_addr(
