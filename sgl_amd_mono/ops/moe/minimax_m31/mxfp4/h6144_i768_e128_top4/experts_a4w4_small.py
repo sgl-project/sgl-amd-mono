@@ -79,13 +79,13 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
 
     if inline and _ENABLE_V16_FUSED_MOE and os.getenv("M31_V28_MOE_INLINE_FUSED", "1") != "0" and tn == 256 and sh_tn == 256:
         from .m31_moe_inline_fused import a4w4_experts_inline_fused
-        _kw = 2 if n <= 8 else 4
+        _kw = 1
         _tn2 = 512 if n <= 8 else 256
-        _pf1 = 2 if n <= 8 else 3
+        _pf1 = 3
         return a4w4_experts_inline_fused(
             xq, xs, w13, w2, scales, topk_ids, wt, q8, s8, sw,
             rows=rows, q=q, s=s, out=out, hq=hq, hs=hs, sh_out=sh_out,
-            stream=stream, kw=_kw, tn2=_tn2, pf1=_pf1, pf2=2, w_cm=0, ws_cm=0, sh_cm=0,
+            stream=stream, kw=_kw, tn2=_tn2, pf1=_pf1, pf2=2, w_cm=2, ws_cm=0, sh_cm=0,
         )
 
     if _ENABLE_V8_ID_CHAIN and id_rows and not inline and n in (32, 64) and (bm, tn, kw, pf) == (16, 256, 4, 3) and sh_tn == 256:
@@ -105,12 +105,12 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
 
     _fused_min = 129 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 257
     if _ENABLE_V16_FUSED_MOE and not inline and not id_rows and kw == 4 and tn == 256 and sh_tn == 256 and _fused_min <= n <= _V24_SMALL_MAX and bm == 32:
-        if os.getenv("M31_V23_MOE_KW1", "1") != "0" and 449 <= n <= _V24_SMALL_MAX and _use_compact_pm:
+        if os.getenv("M31_V23_MOE_KW1", "1") != "0" and 289 <= n <= _V24_SMALL_MAX and _use_compact_pm:
             from .m31_moe_fused_bm32_kw1 import a4w4_experts_fused_kw
             return a4w4_experts_fused_kw(
                 xq, xs, w13, w2, scales, ids2, wt, eids, nv, q8, s8, sw,
                 rows=rows, q=q, s=s, out=out, hq=hq, hs=hs, sh_out=sh_out, stream=stream,
-                kw1=1, tn2=256, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=(n >= 480), pf2_g2=True,
+                kw1=1, tn2=256, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=(n >= 416), pf2_g2=True,
             )
         from .m31_moe_fused_bm32 import a4w4_experts_fused
         return a4w4_experts_fused(
