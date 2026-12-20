@@ -14,11 +14,11 @@ from ..add_rmsnorm.common import (
     PRELOAD_HINTS, H, bf16x8, pk_bf16, rsqrt_rn, seq_sum_sq, wave_sum_lane63, xcd_grid, xcd_row,
 )
 from .ar_add_rmsnorm_register import (
-    MAX_ROWS as REG_MAX_ROWS, RED_OFF as REG_RED_OFF, STG_OFF as REG_STG_OFF,
+    MAX_ROWS as REG_MAX_ROWS, RED_OFF as REG_RED_OFF, RED2_OFF as REG_RED2_OFF, STG_OFF as REG_STG_OFF,
     register_arrive, register_publish, register_wait_pullers, register_wait_reduced,
 )
 from .ar_add_rmsnorm_stream import (
-    MAX_ROWS as STM_MAX_ROWS, NT, RED_OFF as STM_RED_OFF, ROWB, STG_OFF as STM_STG_OFF,
+    MAX_ROWS as STM_MAX_ROWS, NT, RED_OFF as STM_RED_OFF, RED2_OFF as STM_RED2_OFF, ROWB, STG_OFF as STM_STG_OFF,
     publish_stream, sub_rows, wait_reduced_stream,
 )
 from .common import SYS, WORLD, arrive, sel4, wait_pullers
@@ -27,13 +27,22 @@ from .int8_b32 import (
     int8_b32_fetch_wave,
     int8_b32_finish_wave,
     int8_b32_store,
+    int8_b32_store_3peers,
     sum4_int8_to_f32,
 )
 
 
-def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res: bool = True):
+def compile_ar_add_rmsnorm_stream_int8(
+    rpw: int = 2,
+    use_e8m0: bool = False,
+    owned_res: bool = True,
+    sub_s: int | None = None,
+    p2_push: bool | None = None,
+):
     R = rpw
-    if R == 3:
+    if sub_s is not None:
+        S = int(sub_s)
+    elif R == 3:
         S = int(os.getenv("M31_V16_STREAM_S3", "3"))
     elif R == 2:
         S = int(os.getenv("M31_V18_STREAM_S2", "2"))
@@ -43,16 +52,18 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
     N_SUB = R // S
     wave_mode = (os.getenv("M31_V17_STREAM_WAVE", "1") != "0") and (S <= 4)
     direct_push = os.getenv("M31_V18_AR_DIRECT_PUSH", "1") != "0"
+    p2_push = (os.getenv("M31_V24_AR_P2_PUSH", "0") != "0") if p2_push is None else bool(p2_push)
     hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "1") != "0"
     BUF_MAX_ROWS = REG_MAX_ROWS if wave_mode else STM_MAX_ROWS
     BUF_RED_OFF = REG_RED_OFF if wave_mode else STM_RED_OFF
+    BUF_RED2_OFF = REG_RED2_OFF if wave_mode else STM_RED2_OFF
     BUF_STG_OFF = REG_STG_OFF if wave_mode else STM_STG_OFF
     MAX_Q_SLOT = BUF_MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
     wtag = "wv17" if wave_mode else "v161"
-    v18tag = ("_dp" if direct_push else "") + ("_hl" if hoist_local else "")
-    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v189"
+    v18tag = ("_dp" if direct_push else "") + ("_p2p" if p2_push else "") + ("_hl" if hoist_local else "")
+    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v24"
 
     @fx.struct
     class Shared:
@@ -154,7 +165,12 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                                 ri = j * S + r
                                 rw = rw0 + ri
                                 ok = (j0 + ri < q) & (rw < i32_rows)
-                                fetches.append(int8_b32_fetch_wave(sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB, tx, ok))
+                                fetches.append(int8_b32_fetch_wave(
+                                    mine + BUF_RED2_OFF + fx.Int64(c * MAX_Q_SLOT + j0 + ri) * ROWB
+                                    if const_expr(p2_push)
+                                    else sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB,
+                                    tx, ok,
+                                ))
                             for r in range_constexpr(S):
                                 ri = j * S + r
                                 rw = rw0 + ri
@@ -169,7 +185,12 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                                 rw = rw0 + ri
                                 ok = (j0 + ri < q) & (rw < i32_rows)
                                 y_pul = int8_b32_finish_wave(
-                                    int8_b32_fetch_wave(sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB, tx, ok),
+                                    int8_b32_fetch_wave(
+                                        mine + BUF_RED2_OFF + fx.Int64(c * MAX_Q_SLOT + j0 + ri) * ROWB
+                                        if const_expr(p2_push)
+                                        else sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB,
+                                        tx, ok,
+                                    ),
                                     tx, use_e8m0,
                                 )
                                 ypk = Vec.from_elements([pk_bf16(y_pul[2 * n], y_pul[2 * n + 1]) for n in range_constexpr(4)], fx.Int32)
@@ -269,7 +290,14 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            red_qs.append(int8_b32_store(ypks[r], mine + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB, tx, ok, use_e8m0))
+                            if const_expr(p2_push):
+                                red_qs.append(int8_b32_store_3peers(
+                                    ypks[r], *bs, me,
+                                    fx.Int64(BUF_RED2_OFF) + fx.Int64(me * MAX_Q_SLOT + j0 + ri) * ROWB,
+                                    tx, rot, ok, use_e8m0,
+                                ))
+                            else:
+                                red_qs.append(int8_b32_store(ypks[r], mine + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB, tx, ok, use_e8m0))
                         fx.rocdl.s_waitcnt(vmcnt=0)
                         if const_expr(wave_mode):
                             register_publish(*bs, me, rw0 + j * S, wave, ej, sok)

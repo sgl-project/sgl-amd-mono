@@ -11,7 +11,8 @@ import os
 import torch
 _WIRE_CODEC = os.getenv("AKR_AR_WIRE_CODEC", "none").strip().lower()
 _TWO_PHASE_MIN = int(os.getenv("AKR_AR_TWO_PHASE_MIN_ROWS", "128"))
-_AR_STREAM_MIN = int(os.getenv("M31_V16_AR_STREAM_MIN", "385"))
+_AR_STREAM_OPT = os.getenv("M31_V24_AR_STREAM_OPT", "1") != "0"
+_AR_STREAM_MIN = int(os.getenv("M31_V16_AR_STREAM_MIN", "225" if _AR_STREAM_OPT else "385"))
 
 def _int8_stream_rpw(rows: int) -> int:
     if os.getenv("M31_V16_INT8_RPW2", "1") == "0":
@@ -21,6 +22,25 @@ def _int8_stream_rpw(rows: int) -> int:
     if rows <= 768:
         return int(os.getenv("M31_V16_STREAM_RPW_768", "3"))
     return 4
+
+
+def _int8_ar_cfg(rows: int) -> tuple[int, int | None, bool]:
+    """V24 measured optimal (rpw, sub_s, p2_push) for rows 225..1024 (grid <= 256 << 304 CUs)."""
+    if not _AR_STREAM_OPT:
+        if os.getenv("M31_V16_INT8_RPW2", "1") == "0":
+            return (4 if rows <= 640 else 8), None, False
+        if rows <= 512:
+            return 2, None, False
+        if rows <= 768:
+            return int(os.getenv("M31_V16_STREAM_RPW_768", "3")), None, False
+        return 4, None, False
+    if rows <= 352:
+        return 2, 1, False
+    if rows <= 640:
+        return 4, 2, False
+    if rows <= 832:
+        return 8, 4, False
+    return 4, 2, True
 import torch.distributed as dist
 from sgl_amd_mono.ops.common.warm_up import launcher
 
@@ -209,9 +229,11 @@ def _reg_int8_kernel(wave_handoffs: bool, use_e8m0: bool, owned_res: bool = True
 
 
 @functools.lru_cache(maxsize=None)
-def _stream_int8_kernel(rpw: int, use_e8m0: bool, owned_res: bool = True):
+def _stream_int8_kernel(rpw: int, use_e8m0: bool, owned_res: bool = True, sub_s: int | None = None, p2_push: bool = False):
     from .ar_add_rmsnorm_stream_int8 import compile_ar_add_rmsnorm_stream_int8
-    return compile_ar_add_rmsnorm_stream_int8(rpw=rpw, use_e8m0=use_e8m0, owned_res=owned_res)
+    return compile_ar_add_rmsnorm_stream_int8(
+        rpw=rpw, use_e8m0=use_e8m0, owned_res=owned_res, sub_s=sub_s, p2_push=p2_push
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -474,7 +496,7 @@ class StagedArNormComm:
             qo1k = torch.empty((1024, H), dtype=torch.float8_e4m3fn, device=self.device)
             so1k = torch.empty((1024, H // 32), dtype=torch.uint8, device=self.device)
             for _ow in (False, True):
-                for _r in (256, 384, 512, 640, 768, 1024):
+                for _r in (192, 256, 320, 384, 512, 640, 768, 1024):
                     self.ar_add_rmsnorm(x1k[:_r], x1k[:_r], weight, eps, out=yo1k[:_r], res_out=ro1k[:_r], owned_residual=_ow)
                     self.ar_add_rmsnorm_mxfp8(x1k[:_r], x1k[:_r], weight, eps, _ct, q_out=qo1k[:_r], scale_out=so1k[:_r], res_out=ro1k[:_r], owned_residual=_ow)
             torch.cuda.synchronize(self.device)
@@ -523,12 +545,12 @@ class StagedArNormComm:
             use_e8m0 = (_WIRE_CODEC == "int8_e8m0")
             _own = bool(owned_residual) and os.getenv("M31_V16_OWNED_RES", "1") != "0"
             if _AR_STREAM_MIN <= rows <= 1024:
-                srpw = _int8_stream_rpw(rows)
+                srpw, sub_s, p2p = _int8_ar_cfg(rows)
                 _use_reg_buf = os.getenv("M31_V17_STREAM_WAVE", "1") != "0"
                 _sbufs = self.register_bufs if _use_reg_buf else self.stream_bufs
                 _scnts = self.register_counts if _use_reg_buf else self.stream_counts
                 _run_compiled(
-                    _stream_int8_kernel(srpw, use_e8m0, _own),
+                    _stream_int8_kernel(srpw, use_e8m0, _own, sub_s, p2p),
                     rows, (rows + WORLD - 1) // WORLD, self.rank, x.stride(0), residual.stride(0),
                     x.data_ptr(), *_sbufs, residual.data_ptr(), weight.data_ptr(),
                     out.data_ptr(), res_out.data_ptr(), _scnts.data_ptr(),

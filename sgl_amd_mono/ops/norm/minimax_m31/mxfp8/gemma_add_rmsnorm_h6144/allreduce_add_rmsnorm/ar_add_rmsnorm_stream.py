@@ -21,7 +21,8 @@ MAX_ROWS = 8192  # rows < MAX_ROWS (the buffer layout the kernels address; the c
 RED = MAX_ROWS * LINE  # flag word RED + b * LINE: row b's sub-batch is published
 RED_OFF = 2 * MAX_ROWS * LINE * 4  # [MAX_ROWS / 4, H] bf16 reduced rows (chunk me)
 STG_OFF = RED_OFF + (MAX_ROWS // WORLD) * ROWB  # [MAX_ROWS, H] bf16 staged partials
-STREAM_BUF_BYTES = STG_OFF + MAX_ROWS * ROWB
+RED2_OFF = STG_OFF + MAX_ROWS * ROWB  # [MAX_ROWS, H] Phase-2 direct-pushed reduced rows
+STREAM_BUF_BYTES = RED2_OFF + MAX_ROWS * ROWB
 
 
 def sub_rows(rpw):

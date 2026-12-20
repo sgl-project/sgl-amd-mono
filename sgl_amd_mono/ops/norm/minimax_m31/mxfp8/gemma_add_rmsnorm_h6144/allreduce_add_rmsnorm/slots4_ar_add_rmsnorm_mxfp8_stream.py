@@ -70,7 +70,9 @@ def stream_layout(max_rows):
 
 
 MAX_ROWS = 4096  # rows < MAX_ROWS
-RED, RED_OFF, STG_OFF, STREAM_BUF_BYTES = stream_layout(MAX_ROWS)
+RED, RED_OFF, STG_OFF, _STREAM_BASE_BYTES = stream_layout(MAX_ROWS)
+RED2_OFF = _STREAM_BASE_BYTES
+STREAM_BUF_BYTES = RED2_OFF + MAX_ROWS * ROWB
 
 
 def sub_rows(rpw):

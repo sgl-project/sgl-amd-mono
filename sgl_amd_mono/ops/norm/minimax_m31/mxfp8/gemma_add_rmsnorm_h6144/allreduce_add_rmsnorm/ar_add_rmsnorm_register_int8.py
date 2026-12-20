@@ -15,7 +15,7 @@ from ..add_rmsnorm.add_rmsnorm import _block_sum
 from ..add_rmsnorm.common import PRELOAD_HINTS, H, bf16x8, pk_bf16, rsqrt_rn, seq_sum_sq, wave_sum_lane63
 from .common import SYS, WORLD, sel4
 from .ar_add_rmsnorm_register import (
-    MAX_ROWS, NW, NT, RED_OFF, STG_OFF, ROWB,
+    MAX_ROWS, NW, NT, RED_OFF, RED2_OFF, STG_OFF, ROWB,
     register_arrive, register_publish, register_wait_pullers, register_wait_reduced,
 )
 from .int8_b32 import (
@@ -23,17 +23,19 @@ from .int8_b32 import (
     int8_b32_fetch_wave,
     int8_b32_finish_wave,
     int8_b32_store,
+    int8_b32_store_3peers,
     sum4_int8_to_f32,
 )
 
 
 def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, owned_res=True):
     direct_push = os.getenv("M31_V18_AR_REG_DP", "1") != "0"
+    p2_push = os.getenv("M31_V24_AR_P2_PUSH", "0") != "0"
     MAX_Q_SLOT = MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    v18tag = "_dp" if direct_push else ""
-    name = f"ar_reg_int8_{codec}_{mode}_" + ("wave" if wave_handoffs else "block") + f"_v161{v18tag}_h6144_ranks4_v189"
+    v18tag = ("_dp" if direct_push else "") + ("_p2p" if p2_push else "")
+    name = f"ar_reg_int8_{codec}_{mode}_" + ("wave" if wave_handoffs else "block") + f"_v161{v18tag}_h6144_ranks4_v24"
 
     @fx.struct
     class Shared:
@@ -101,7 +103,12 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
                     else:
                         register_wait_reduced(mine, rw, fx.Int32(0), e)
                         fx.gpu.barrier()
-                    pulled = int8_b32_fetch_wave(sel4(c, *bs) + RED_OFF + fx.Int64(j) * ROWB, tx, always)
+                    pulled = int8_b32_fetch_wave(
+                        mine + RED2_OFF + fx.Int64(c * MAX_Q_SLOT + j) * ROWB
+                        if const_expr(p2_push)
+                        else sel4(c, *bs) + RED_OFF + fx.Int64(j) * ROWB,
+                        tx, always,
+                    )
                     y_pul = int8_b32_finish_wave(pulled, tx, use_e8m0)
                     ypk = Vec.from_elements([pk_bf16(y_pul[2 * i], y_pul[2 * i + 1]) for i in range_constexpr(4)], fx.Int32)
                     outr = buffer_ops.create_buffer_resource_from_addr(arg_out + rowoff, num_records_bytes=ROWB)
@@ -150,7 +157,14 @@ def compile_ar_add_rmsnorm_register_int8(wave_handoffs=True, use_e8m0=False, own
                 res_pk = Vec.from_elements([pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(4)], fx.Int32)
                 if const_expr(owned_res):
                     ypk = _norm_only(part, s, wv)
-                    q0, q1, sc = int8_b32_store(ypk, mine + RED_OFF + fx.Int64(j) * ROWB, tx, always, use_e8m0)
+                    if const_expr(p2_push):
+                        q0, q1, sc = int8_b32_store_3peers(
+                            ypk, *bs, me,
+                            fx.Int64(RED2_OFF) + fx.Int64(me * MAX_Q_SLOT + j) * ROWB,
+                            tx, rot, always, use_e8m0,
+                        )
+                    else:
+                        q0, q1, sc = int8_b32_store(ypk, mine + RED_OFF + fx.Int64(j) * ROWB, tx, always, use_e8m0)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     if const_expr(wave_handoffs):
                         register_publish(*bs, me, rw, wave, e, always)

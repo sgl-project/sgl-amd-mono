@@ -19,7 +19,7 @@ from .common import LINE, SYS, WORLD, _flag_store, _spin, arrive, sel4, wait_pul
 from .int8_b32 import int8_b32_fetch_wave, int8_b32_store, sum4_int8_to_f32
 from .slots4_ar_add_rmsnorm_mxfp8 import arrive_wave, local_sum, wait_pullers_wave
 from .slots4_ar_add_rmsnorm_mxfp8_stream import (
-    MAX_ROWS, NT, NW, RED, RED_OFF, ROWB, SLOTS, STG_OFF, publish_stream, sub_rows, wait_reduced_stream,
+    MAX_ROWS, NT, NW, RED, RED_OFF, RED2_OFF, ROWB, SLOTS, STG_OFF, publish_stream, sub_rows, wait_reduced_stream,
 )
 
 
@@ -37,9 +37,17 @@ def wait_reduced_wave_stream(mine, b, v, e):
         _spin(mine + fx.Int64((RED + b * LINE + v) * 4), e)
 
 
-def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res: bool = True):
+def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
+    rpw: int = 2,
+    use_e8m0: bool = False,
+    owned_res: bool = True,
+    sub_s: int | None = None,
+    p2_push: bool | None = None,
+):
     R = rpw
-    if R == 3:
+    if sub_s is not None:
+        S = int(sub_s)
+    elif R == 3:
         S = int(os.getenv("M31_V16_STREAM_S3", "3"))
     elif R == 2:
         S = int(os.getenv("M31_V18_STREAM_S2", "2"))
@@ -49,15 +57,16 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
     N_SUB = R // S
     wave_mode = (os.getenv("M31_V17_STREAM_WAVE", "1") != "0") and (S <= 4)
     direct_push = os.getenv("M31_V18_AR_DIRECT_PUSH", "1") != "0"
+    p2_push = (os.getenv("M31_V24_AR_P2_PUSH", "0") != "0") if p2_push is None else bool(p2_push)
     hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "1") != "0"
     pack_e8m0 = os.getenv("M31_V18_AR_PACK_E8M0", "1") != "0"
-    red_off, stg_off = RED_OFF, STG_OFF
+    red_off, red2_off, stg_off = RED_OFF, RED2_OFF, STG_OFF
     MAX_Q_SLOT = MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
     wtag = "wv17" if wave_mode else "v161"
-    v18tag = ("_dp" if direct_push else "") + ("_hl" if hoist_local else "") + ("_pe" if pack_e8m0 else "")
-    name = f"slots4_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v189"
+    v18tag = ("_dp" if direct_push else "") + ("_p2p" if p2_push else "") + ("_hl" if hoist_local else "") + ("_pe" if pack_e8m0 else "")
+    name = f"slots4_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4_v24"
 
     @fx.struct
     class Shared:
@@ -201,7 +210,12 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                                 ri = j * S + r
                                 rw = rw0 + ri
                                 ok = (j0 + ri < q) & (rw < i32_rows)
-                                src_rs = buffer_ops.create_buffer_resource_from_addr(sel4(c, *bs) + red_off + fx.Int64(j0 + ri) * ROWB, num_records_bytes=ROWB)
+                                src_base = (
+                                    mine + red2_off + fx.Int64(c * MAX_Q_SLOT + j0 + ri) * ROWB
+                                    if const_expr(p2_push)
+                                    else sel4(c, *bs) + red_off + fx.Int64(j0 + ri) * ROWB
+                                )
+                                src_rs = buffer_ops.create_buffer_resource_from_addr(src_base, num_records_bytes=ROWB)
                                 p_pieces.append(Vec(buffer_ops.buffer_load(src_rs, p * 4, vec_width=4, dtype=fx.Int32, mask=m_q & ok, cache_modifier=SYS)))
                                 if const_expr(pack_e8m0):
                                     m_pack = ok & ((lane < 4) | ((lane < 8) & has1))
@@ -225,7 +239,12 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                                 ri = j * S + r
                                 rw = rw0 + ri
                                 ok = (j0 + ri < q) & (rw < i32_rows)
-                                src_rs = buffer_ops.create_buffer_resource_from_addr(sel4(c, *bs) + red_off + fx.Int64(j0 + ri) * ROWB, num_records_bytes=ROWB)
+                                src_base = (
+                                    mine + red2_off + fx.Int64(c * MAX_Q_SLOT + j0 + ri) * ROWB
+                                    if const_expr(p2_push)
+                                    else sel4(c, *bs) + red_off + fx.Int64(j0 + ri) * ROWB
+                                )
+                                src_rs = buffer_ops.create_buffer_resource_from_addr(src_base, num_records_bytes=ROWB)
                                 piece = Vec(buffer_ops.buffer_load(src_rs, p * 4, vec_width=4, dtype=fx.Int32, mask=m_q & ok, cache_modifier=SYS))
                                 sc = buffer_ops.buffer_load(src_rs, fx.Int32(6144) + g_col, vec_width=1, dtype=fx.Uint8, mask=m_s & ok, cache_modifier=SYS)
                                 buffer_ops.buffer_store(piece, qr, _code_off(rw, p) // 4, mask=m_q & ok, cache_modifier=CODE_NT)
@@ -337,8 +356,6 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            dst_rs = buffer_ops.create_buffer_resource_from_addr(mine + red_off + fx.Int64(j0 + ri) * ROWB, num_records_bytes=ROWB)
-                            buffer_ops.buffer_store(pieces[r], dst_rs, p * 4, mask=m_q & ok, cache_modifier=SYS)
                             if const_expr(pack_e8m0):
                                 sc32 = scs[r].to(fx.Int32) & 0xFF
                                 l4 = lane & 3
@@ -349,9 +366,23 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool
                                 b3 = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l4 * 16 + 12 + q_sel) * 4, sc32))
                                 sdw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
                                 m_pack = ok & ((lane < 4) | ((lane < 8) & has1))
-                                buffer_ops.buffer_store(sdw, dst_rs, fx.Int32(1536) + wave * 32 + lane, mask=m_pack, cache_modifier=SYS)
+                            if const_expr(p2_push):
+                                slot_off = fx.Int64(red2_off) + fx.Int64(me * MAX_Q_SLOT + j0 + ri) * ROWB
+                                for t in range_constexpr(WORLD - 1):
+                                    pr = (me + 1 + (t + rot) % (WORLD - 1)) % WORLD
+                                    dst_rs = buffer_ops.create_buffer_resource_from_addr(sel4(pr, *bs) + slot_off, num_records_bytes=ROWB)
+                                    buffer_ops.buffer_store(pieces[r], dst_rs, p * 4, mask=m_q & ok, cache_modifier=SYS)
+                                    if const_expr(pack_e8m0):
+                                        buffer_ops.buffer_store(sdw, dst_rs, fx.Int32(1536) + wave * 32 + lane, mask=m_pack, cache_modifier=SYS)
+                                    else:
+                                        buffer_ops.buffer_store(scs[r], dst_rs, fx.Int32(6144) + g_col, mask=m_s & ok, cache_modifier=SYS)
                             else:
-                                buffer_ops.buffer_store(scs[r], dst_rs, fx.Int32(6144) + g_col, mask=m_s & ok, cache_modifier=SYS)
+                                dst_rs = buffer_ops.create_buffer_resource_from_addr(mine + red_off + fx.Int64(j0 + ri) * ROWB, num_records_bytes=ROWB)
+                                buffer_ops.buffer_store(pieces[r], dst_rs, p * 4, mask=m_q & ok, cache_modifier=SYS)
+                                if const_expr(pack_e8m0):
+                                    buffer_ops.buffer_store(sdw, dst_rs, fx.Int32(1536) + wave * 32 + lane, mask=m_pack, cache_modifier=SYS)
+                                else:
+                                    buffer_ops.buffer_store(scs[r], dst_rs, fx.Int32(6144) + g_col, mask=m_s & ok, cache_modifier=SYS)
                         fx.rocdl.s_waitcnt(vmcnt=0)
                         if const_expr(wave_mode):
                             publish_wave_stream(*bs, me, rw0 + j * S, wave, ej, sok)

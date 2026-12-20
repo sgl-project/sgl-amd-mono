@@ -10,7 +10,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T, Vector as Vec
 from sgl_amd_mono.ops.common import buffer_ops
 from ..add_rmsnorm.common import H, bf16x8, max_dpp, maxnum, minnum, pk_bf16
-from .common import SYS
+from .common import SYS, sel4
 
 ROWB = H * 2            # 12288 B existing IPC slot stride (zero reallocation)
 Q_DW = H // 4           # 1536 dwords = 6144 B plane Q
@@ -89,6 +89,26 @@ def int8_b32_store(bf16_pack, base, tid, mask, use_e8m0: bool = False):
     s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8 + 4) * 4, s16))
     s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
     buffer_ops.buffer_store(s_dw, rs, Q_DW + vwave * _SCALE_STRIDE + lane, mask=mask & (lane < 8), cache_modifier=SYS)
+    return q0, q1, scale
+
+
+@flyc.jit
+def int8_b32_store_3peers(bf16_pack, b0, b1, b2, b3, me, slot_off_bytes, tid, rot, mask, use_e8m0: bool = False):
+    """Encode ONCE and push 1 virtual wave directly to all 3 peers' local RED2 slots (rotated xGMI)."""
+    lane, vwave = tid % 64, tid // 64
+    q0, q1, s16, scale = int8_b32_encode(bf16_pack, use_e8m0)
+    qv = Vec.from_elements([q0, q1], fx.Int32)
+    l8 = lane & 7
+    s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8) * 4, s16))
+    s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8 + 4) * 4, s16))
+    s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
+    smask = mask & (lane < 8)
+    soff = Q_DW + vwave * _SCALE_STRIDE + lane
+    for t in range_constexpr(3):
+        p = (me + 1 + (t + rot) % 3) % 4
+        rs = buffer_ops.create_buffer_resource_from_addr(sel4(p, b0, b1, b2, b3) + slot_off_bytes, num_records_bytes=ROWB)
+        buffer_ops.buffer_store(qv, rs, tid * 2, mask=mask, cache_modifier=SYS)
+        buffer_ops.buffer_store(s_dw, rs, soff, mask=smask, cache_modifier=SYS)
     return q0, q1, scale
 
 
