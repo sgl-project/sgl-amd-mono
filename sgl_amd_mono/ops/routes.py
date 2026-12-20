@@ -33,6 +33,8 @@ OPS: dict[str, str] = {
     "gemm.minimax_m31.mxfp8.n2560_k6144": "sgl_amd_mono.ops.gemm.minimax_m31.mxfp8.n2560_k6144",
     "gemm.minimax_m31.mxfp8.n6144_k2048": "sgl_amd_mono.ops.gemm.minimax_m31.mxfp8.n6144_k2048",
     "gemm.minimax_m31.mxfp8.n6144_k8192": "sgl_amd_mono.ops.gemm.minimax_m31.mxfp8.n6144_k8192",
+    "gemm.minimax_m31.mxfp8.n50016_k6144": "sgl_amd_mono.ops.gemm.minimax_m31.mxfp8.n50016_k6144",
+    "gemm.minimax_m31.mxfp8.n50016_k6144.host": "sgl_amd_mono.ops.gemm.minimax_m31.mxfp8.n50016_k6144.host",
     "gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144": "sgl_amd_mono.ops.gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144.gfx950",
     # Activation
     "activation.minimax_m31.mxfp8.swiglu_oai_i3072": "sgl_amd_mono.ops.activation.minimax_m31.mxfp8.swiglu_oai_i3072",
