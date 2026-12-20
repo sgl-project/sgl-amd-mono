@@ -42,6 +42,7 @@ OPS: dict[str, str] = {
     "attention.minimax_m31.nvfp4.sparse_decode_gqa16_d128_p128_top16": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.sparse_decode_gqa16_d128_p128_top16",
     "attention.minimax_m31.nvfp4.sparse_decode_frozen": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.sparse_decode_gqa16_d128_p128_top16.m31_sparse_frozen",
     "attention.minimax_m31.nvfp4.sparse_decode_fused": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.sparse_decode_gqa16_d128_p128_top16.m31_sparse_fused",
+    "attention.minimax_m31.nvfp4.sparse_decode_fp8": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.sparse_decode_gqa16_d128_p128_top16.m31_sparse_fp8",
     "attention.minimax_m31.nvfp4.sparse_prefill_gqa16_d128_p128_top16": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.sparse_prefill_gqa16_d128_p128_top16.host",
     "attention.minimax_m31.nvfp4.norm_rope_insert_d128_rot64_p128": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.norm_rope_insert_d128_rot64_p128",
     "attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128": "sgl_amd_mono.ops.attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128",
