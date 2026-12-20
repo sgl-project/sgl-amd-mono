@@ -18,7 +18,11 @@ from .slots4_stage_pull_unroll4 import FLAG_BYTES, compile_slots4_stage_pull_unr
 from .slots4_stage_rows import compile_slots4_stage_rows
 from .bf16_stage import compile_bf16_stage
 from .sum4_add_rmsnorm_mxfp8 import compile_sum4_add_rmsnorm_mxfp8, compile_sum4_ptrs_int8_add_rmsnorm_mxfp8
-from .m31_slots4_stage_pull_int8_v20 import INT8_ROWB, compile_slots4_stage_pull_int8
+from .m31_slots4_stage_pull_int8_v20 import (
+    INT8_ROWB,
+    compile_slots4_stage_pull_int8,
+    compile_slots4_stage_pull_int8_v23,
+)
 
 H = 6144
 MAX_ROWS = 32768
@@ -56,6 +60,8 @@ class SlotsReduceScatterComm:
         self._use_int8_sp = os.getenv("M31_V20_SP_SLOTS4_INT8", "1") != "0"
         self._int8_pullers = int(os.getenv("M31_V20_SP_SLOTS4_PULLERS", "64"))
         self.stage_pull_int8 = _stage_pull_int8(self._int8_pullers) if self._use_int8_sp else None
+        self._use_int8_sp_large = self._use_int8_sp and os.getenv("M31_V23_SP_SLOTS4_LARGE", "1") != "0"
+        self.stage_pull_int8_large = _stage_pull_int8_v23() if self._use_int8_sp_large else None
 
     def _check_inputs(self, slots, shared):
         """Validate the slot layout and collective row range."""
@@ -135,8 +141,13 @@ class SlotsReduceScatterComm:
             tot_rows = rows * WORLD
             p = self.pools
             staging = torch.empty(tot_rows * INT8_ROWB, dtype=torch.uint8, device=self.device)
+            stage_exe = (
+                self.stage_pull_int8_large
+                if (self._use_int8_sp_large and tot_rows >= 12288)
+                else self.stage_pull_int8
+            )
             _run_compiled(
-                self.stage_pull_int8, slots.data_ptr(), shared.data_ptr(), staging.data_ptr(),
+                stage_exe, slots.data_ptr(), shared.data_ptr(), staging.data_ptr(),
                 *p.pool_ptrs, *self.chunk_flags, self.counter, p.slot_bytes, tot_rows, p.rank,
                 stream,
             )
@@ -168,6 +179,14 @@ class SlotsReduceScatterComm:
         # The 32-workgroup dense pull is reachable only when the pool supports 4096 rows.
         if self.max_rows >= 4096:
             self.reduce_scatter(torch.zeros((4096, H), dtype=torch.bfloat16, device=self.device))
+        if self._use_int8_sp_large and self.max_rows >= 12288:
+            p = self.pools
+            stg = torch.empty(4 * INT8_ROWB, dtype=torch.uint8, device=self.device)
+            _run_compiled(
+                self.stage_pull_int8_large, s.data_ptr(), s[:, 0].contiguous().data_ptr(), stg.data_ptr(),
+                *p.pool_ptrs, *self.chunk_flags, self.counter, p.slot_bytes, 4, p.rank,
+                torch.cuda.current_stream(self.device),
+            )
         torch.cuda.synchronize(self.device)
 
 
@@ -190,6 +209,11 @@ def _stage_rows():
 @functools.cache
 def _stage_pull_int8(pullers: int):
     return compile_slots4_stage_pull_int8(pullers=pullers, stagers=min(192, 224 - pullers))
+
+
+@functools.cache
+def _stage_pull_int8_v23():
+    return compile_slots4_stage_pull_int8_v23(pullers=24, stagers=200, parts=8)
 
 
 @functools.cache
