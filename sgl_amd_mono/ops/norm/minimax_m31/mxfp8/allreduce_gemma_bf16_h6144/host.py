@@ -12,6 +12,7 @@ from sgl_amd_mono.ops.common import hip_runtime as ops
 from .ipc import GraphInputs, _DevicePointer, _f32_bits, _run_compiled, exchange
 from . import common as C
 from .kernel import compile_allreduce_gemma_bf16_mxfp8
+from .oneshot import compile_allreduce_gemma_bf16_oneshot_pull_ack
 
 
 def _release(ptr, peer):
@@ -25,6 +26,11 @@ def _release(ptr, peer):
 @functools.cache
 def _kernel(rpw, tiled, quantized, owner, use_int8_p1=False):
     return compile_allreduce_gemma_bf16_mxfp8(rpw, tiled, quantized, owner, use_int8_p1)
+
+
+@functools.cache
+def _oneshot_kernel(tiled, quantized):
+    return compile_allreduce_gemma_bf16_oneshot_pull_ack(tiled, quantized)
 
 
 def _use_int8_p1(rows: int) -> bool:
@@ -79,7 +85,9 @@ class Bf16ArNormComm(GraphInputs):
         peers = exchange(handle, rank, group)
         self.bufs = [ptr if r == rank else ops.open_mem_handle(peers[r]) for r in range(4)]
         torch.as_tensor(_DevicePointer(ptr, C.FLAG_BYTES), device=device).zero_()
+        torch.as_tensor(_DevicePointer(ptr + C.ONESHOT_WFLAG_OFF, C.ONESHOT_WFLAG_BYTES), device=device).zero_()
         self.counts = torch.zeros(C.MAX_ROWS, dtype=torch.int32, device=device)
+        self.oneshot_counts = torch.zeros(C.ONESHOT_ROWS, dtype=torch.int32, device=device)
         self.table = torch.zeros((1 << 15, 4), dtype=torch.int64, device=device)
         self._inputs, self._filled, self._opened, self.capturing = [], 0, {}, False
         sptr, shandle = ops.allocate_shared_buffer_and_handle(2 * C.MAX_ROWS * C.H * 2)
@@ -121,6 +129,18 @@ class Bf16ArNormComm(GraphInputs):
         scales = torch.empty(((padded + 31) // 32 * 32, C.H // 32), dtype=torch.uint8, device=self.device) if quantized else None
         res = torch.empty_like(x)
         owner = owner and m >= OWNER_MIN_ROWS
+        if (
+            os.environ.get("M31_V23_BF16_AR_ONESHOT", "1") != "0"
+            and m <= C.ONESHOT_ROWS
+            and not owner
+        ):
+            _run_compiled(
+                _oneshot_kernel(tile > 0, quantized),
+                m, self.rank, xs, *self.bufs, self.oneshot_counts.data_ptr(), residual.stride(0),
+                residual.data_ptr(), weight.data_ptr(), out.data_ptr(), scales.data_ptr() if quantized else 0, res.data_ptr(),
+                out.numel() * out.element_size(), scales.numel() if quantized else 0, _f32_bits(eps), torch.cuda.current_stream(),
+            )
+            return (out, scales, res) if quantized else (out, res)
         _run_compiled(_kernel(rows_per_group(m), tile > 0, quantized, owner, _use_int8_p1(m)),
                       m, self.rank, xs, *self.bufs, self.counts.data_ptr(), residual.stride(0),
                       residual.data_ptr(), weight.data_ptr(), out.data_ptr(), scales.data_ptr() if quantized else 0, res.data_ptr(),
