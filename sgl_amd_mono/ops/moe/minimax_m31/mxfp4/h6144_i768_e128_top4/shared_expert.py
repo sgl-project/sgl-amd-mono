@@ -10,7 +10,8 @@ from .shared_quant import shared_quant
 # the one-launch MXFP4 + MXFP8 input quant wins at these rows only in the reduced (summed) mode
 SHARED_QUANT_REDUCED_ONLY = (4032, 4096)
 # first row of the combined routed / shared launch (below it the small-tile host folds the shared tiles in)
-SHARED_PERSISTENT_FROM = int(_v11_os.getenv("M31_V11_PERSISTENT_FROM", "513"))
+_V24_SMALL_MAX = int(_v11_os.getenv("M31_V24_MOE_SMALL_MAX", "768"))
+SHARED_PERSISTENT_FROM = int(_v11_os.getenv("M31_V11_PERSISTENT_FROM", str(_V24_SMALL_MAX + 1)))
 
 # One side stream per device (``shared_parallel_for``), shared by every layer's SharedWeights: torch's caching
 # allocator keeps one block pool per stream, and per-layer streams hold ~20 GiB of shared-expert outputs per rank
@@ -104,9 +105,8 @@ def shared_expert_parallel(x, w, current, **kwargs):
 
 
 def shared_folded_for(n):
-    """Whether the shared tiles lead both routed 16 / 32-row GEMM launches (through 448 rows; from ~480 rows the
-    folded tiles' repeated weight reads cost as much as the second stream)."""
-    return n <= 512
+    """Whether the shared tiles lead both routed 16 / 32-row GEMM launches (through _V24_SMALL_MAX rows)."""
+    return n <= _V24_SMALL_MAX
 
 
 # second stream vs serial: -2.1..-6.6% at 16385-28672 rows, -0.5..-1.5% to 30720, noise at 31744 / 32768

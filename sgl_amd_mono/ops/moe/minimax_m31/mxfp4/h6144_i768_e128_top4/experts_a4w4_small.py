@@ -11,6 +11,7 @@ ID_ROWS_FROM, ID_ROWS_MAX = 16, 96
 _ENABLE_V1_MOE = os.getenv("M31_V1_MOE", "1") != "0"
 _ENABLE_V8_ID_CHAIN = os.getenv("M31_V8_ID_CHAIN", "1") != "0"
 _ENABLE_V16_FUSED_MOE = os.getenv("M31_V16_FUSED_MOE", "1") != "0"
+_V24_SMALL_MAX = int(os.getenv("M31_V24_MOE_SMALL_MAX", "768"))
 
 
 def id_rows_for(n):
@@ -56,7 +57,7 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
         _use_compact_pm = (
             _ENABLE_V16_FUSED_MOE
             and kw == 4 and tn == 256 and _sh_tn_s == 256
-            and _fused_min_s <= n <= 512 and bm == 32
+            and _fused_min_s <= n <= _V24_SMALL_MAX and bm == 32
             and os.getenv("M31_V18_MOE_PAIR", "1") != "0"
             and os.getenv("M31_V18_MOE_COMPACT_PAIR", "1") != "0"
             and os.getenv("M31_V18_MOE_WCM", "2") != "cond"
@@ -92,8 +93,8 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
         return out, sh_out
 
     _fused_min = 129 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 257
-    if _ENABLE_V16_FUSED_MOE and not inline and not id_rows and kw == 4 and tn == 256 and sh_tn == 256 and _fused_min <= n <= 512 and bm == 32:
-        if os.getenv("M31_V23_MOE_KW1", "1") != "0" and 384 <= n <= 512 and _use_compact_pm:
+    if _ENABLE_V16_FUSED_MOE and not inline and not id_rows and kw == 4 and tn == 256 and sh_tn == 256 and _fused_min <= n <= _V24_SMALL_MAX and bm == 32:
+        if os.getenv("M31_V23_MOE_KW1", "1") != "0" and 641 <= n <= _V24_SMALL_MAX and _use_compact_pm:
             from .m31_moe_fused_bm32_kw1 import a4w4_experts_fused_kw
             return a4w4_experts_fused_kw(
                 xq, xs, w13, w2, scales, ids2, wt, eids, nv, q8, s8, sw,
