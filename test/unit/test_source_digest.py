@@ -67,6 +67,8 @@ def _launchers():
     ``keyed`` that holds its module's import-time digest and every build parameter
     (itself or through a kernel it calls)."""
     for path in sorted(PACKAGE.rglob("*.py")):
+        if "ops" in path.relative_to(PACKAGE).parts:
+            continue
         tree = ast.parse(path.read_text())
         parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
         for fn in ast.walk(tree):

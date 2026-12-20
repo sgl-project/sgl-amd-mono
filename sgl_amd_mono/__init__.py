@@ -106,6 +106,10 @@ SGLANG_READS = {
     ),
     # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46625).
     "srt/arg_groups/resolution_hooks.py": ("register_resolution_hook",),
+    "kernels/plugin_kernels/amd/ops.py": (
+        "OP_API_VERSION",
+        "register_op",
+    ),
 }
 
 _RESOLVING_CFG: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -290,6 +294,7 @@ def register_specs() -> None:
                 model_type=model_type,
             )
     _install_monokernel_resolution_hook()
+    _register_ops()
 
     # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this
     # package's kernels with that LLVM instead of FlyDSL's bundled one (common/rocm_codegen.py)
@@ -298,3 +303,20 @@ def register_specs() -> None:
         from sgl_amd_mono.common import rocm_codegen
 
         rocm_codegen.install(llvm_dir)
+
+
+def _register_ops() -> None:
+    """Register standalone gfx950 FlyDSL op kernels into SGLang's op plugin registry."""
+    try:
+        from sglang.kernels.plugin_kernels.amd.ops import OP_API_VERSION, register_op
+    except ModuleNotFoundError:  # SGLang without the op plugin contract
+        return
+    from sgl_amd_mono.ops.routes import OPS, SUPPORTED_ISAS
+
+    for name, path in OPS.items():
+        register_op(
+            name=name,
+            path=path,
+            devices=SUPPORTED_ISAS,
+            api_version=OP_API_VERSION,
+        )
