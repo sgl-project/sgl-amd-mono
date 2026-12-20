@@ -167,13 +167,28 @@ def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
     q8 = (x.shared_codes, x.shared_scales)
     # to 512 rows the shared tiles lead the routed small-tile launches (the row-major scales of the folded tier)
     folded = variant_for(n) == "a4w4_small"
-    parallel = shared_parallel_for(n) and not folded and between is None
+    shared_persistent = (
+        os.getenv("M31_V23_PREPARED_FUSED_SHARED", "1") != "0"
+        and not folded
+        and between is None
+        and 513 <= n <= 4096
+    )
+    parallel = shared_parallel_for(n) and not folded and not shared_persistent and between is None
     current = torch.cuda.current_stream(x.routed_codes.device)
     if folded:
         from .experts_a4w4_small import a4w4_experts
         parts, shared = a4w4_experts(q4, w.w13, w.w2, w.a4w4_scales, x.topk_weights, x.topk_ids, shared=(*q8, sw))
         if between is not None:
             between()
+    elif shared_persistent:
+        from .common.launch import _run_compiled
+        from .experts_a4w4_bm128 import a4w4_experts
+        from .shared_dense import _shuffle_scales
+        ss = torch.empty(((n + 31) // 32 * 32, 192), device=x.shared_scales.device, dtype=torch.uint8)
+        _run_compiled(_shuffle_scales(6144), x.shared_scales.view(-1), ss.view(-1), n, current)
+        parts, shared = a4w4_experts(
+            q4, w.w13, w.w2, w.a4w4_scales, x.topk_weights, x.topk_ids, shared=(x.shared_codes, ss, sw)
+        )
     elif between is not None:
         if os.getenv("M31_V18_SP_DBO6_MODE", "split") == "gemm12":
             parts = mxfp4_moe_experts(q4, x.topk_weights, x.topk_ids, w)

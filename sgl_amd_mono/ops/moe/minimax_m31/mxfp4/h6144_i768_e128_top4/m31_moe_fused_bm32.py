@@ -1159,7 +1159,7 @@ def a4w4_experts_fused(xq, xs, w13, w2, scales, ids, wt, eids, nv, q8, s8, sw, *
         _w_cm, _wcm_mode = 2, "cond"
     else:
         _w_cm, _wcm_mode = int(_wcm_env), "fixed"
-    _ws_cm = int(os.getenv("M31_V18_MOE_WSCM", "2"))
+    _ws_cm = int(os.getenv("M31_V18_MOE_WSCM", "0"))
     _sh_cm = int(os.getenv("M31_V18_MOE_SHCM", "0"))
     _inc_bb = os.getenv("M31_V18_MOE_INC_BB", "1") != "0"
     _pair_mb = os.getenv("M31_V18_MOE_PAIR", "1") != "0"
