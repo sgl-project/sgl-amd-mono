@@ -19,7 +19,7 @@ _lock = threading.Lock()
 _warn: Callable[[str], None] | None = None
 _count = 0
 _real = None
-_PACKAGE = os.path.dirname(os.path.abspath(__file__)) + os.sep
+_PACKAGE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
 _THIS = os.path.abspath(__file__)
 
 

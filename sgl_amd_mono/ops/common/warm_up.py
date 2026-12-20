@@ -424,7 +424,8 @@ def _run_workers(items, workers, on_progress, failed) -> list:
     other = "CUDA_VISIBLE_DEVICES" if var == "HIP_VISIBLE_DEVICES" else "HIP_VISIBLE_DEVICES"
     if var and os.environ.get(other) == os.environ[var]:
         env[other] = sel
-    root = os.path.dirname(os.path.dirname(_THIS))  # the directory that holds amd_kernels
+    # Directory containing the sgl_amd_mono package (sgl_amd_mono/ops/common/warm_up.py -> 4 levels up).
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_THIS))))
     env["PYTHONPATH"] = os.pathsep.join([root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     cmd = [sys.executable, "-c", "from sgl_amd_mono.ops.common.warm_up import _worker_main; _worker_main()"]
     errors, done = [], set()
