@@ -130,14 +130,17 @@ def compile_sglang_fp8_sparse_decode(
     quant: bool = True,
     tail: bool = False,
     prefetch: bool = False,
+    xcd_group: int = 8,
 ):
     """Per-row FP8-MFMA NVFP4 sparse decode directly on SGLang's 18,432 B single-slab KV layout."""
-    assert splits >= 1 and (not tail or xcds > 0)
+    assert splits >= 1 and (not tail or xcds > 0) and xcd_group in (1, 8)
     SPLITS, XCDS, TAIL, PREFETCH = splits, xcds, tail, prefetch
+    XCD_GROUP = xcd_group
     PART_SCOPE = 0 if XCDS else AGENT_SCOPE
     name = (
         f"sglang_v26_fp8_sparse_decode_s{SPLITS}"
         + (f"_xcd{XCDS}" if XCDS else "")
+        + (f"_xg{XCD_GROUP}" if (XCDS and XCD_GROUP != 8) else "")
         + ("_mxfp8" if quant else "_bf16")
         + ("_tail" if tail else "")
         + ("_pre" if prefetch else "")
@@ -206,7 +209,7 @@ def compile_sglang_fp8_sparse_decode(
             heavy_i = fx.Int32(fx.rocdl.readfirstlane(T.i32, heavy.select(fx.Int32(1), fx.Int32(0))))
             row = fx.Int32(fx.rocdl.readfirstlane(T.i32, pair_id))
         else:
-            if const_expr(XCDS > 0):
+            if const_expr(XCDS > 0 and XCD_GROUP == 8):
                 xcd = bx % XCDS
                 slot_x = bx // XCDS
                 row = ((slot_x // 8) * XCDS + xcd) * 8 + (slot_x % 8)
@@ -1409,6 +1412,7 @@ def flash_decode_nvfp4_fp8(
     mode: str = "auto",
     splits_override: int | None = None,
     xcds_override: int | None = None,
+    xcd_group: int | None = None,
     out_bufs=None,
 ):
     """V26 FP8-MFMA drop-in sparse decode on SGLang's 18,432 B single-slab KV layout."""
@@ -1494,9 +1498,16 @@ def flash_decode_nvfp4_fp8(
 
     use_tail = False
     heavy, tpx = 0, 0
+    if xcd_group is None:
+        eff_xg = 1 if (mode == "auto" and xcds == 8 and batch_size <= 32 and os.getenv("M31_V28_SPARSE_LOWBS", "1") != "0") else 8
+    else:
+        eff_xg = xcd_group
     if splits_override is not None:
         splits = splits_override
-        gx = ((batch_size + 63) // 64) * 64 if xcds == 8 else batch_size
+        if xcds == 8:
+            gx = ((batch_size + 7) // 8) * 8 if eff_xg == 1 else ((batch_size + 63) // 64) * 64
+        else:
+            gx = batch_size
     elif mode == "tail" or (mode == "auto" and xcds == 8 and batch_size > cus and batch_size <= MAX_SPLIT_ROWS):
         heavy, tpx, splits, gx = _tail_schedule(batch_size, max_topk, cus, xcds)
         use_tail = splits > 1 and tpx > 0 and xcds * tpx <= MAX_SPLIT_ROWS
@@ -1504,7 +1515,9 @@ def flash_decode_nvfp4_fp8(
             splits = 1
             gx = ((batch_size + 63) // 64) * 64
     else:
-        if batch_size <= 64:
+        if batch_size <= 32 and eff_xg == 1:
+            splits = 8
+        elif batch_size <= 64:
             splits = 4
         elif batch_size <= 128:
             splits = 2
@@ -1514,11 +1527,15 @@ def flash_decode_nvfp4_fp8(
             splits = 1
         if batch_size > MAX_SPLIT_ROWS:
             splits = 1
-        gx = ((batch_size + 63) // 64) * 64 if xcds == 8 else batch_size
+        if xcds == 8:
+            gx = ((batch_size + 7) // 8) * 8 if eff_xg == 1 else ((batch_size + 63) // 64) * 64
+        else:
+            gx = batch_size
 
     prefetch = (not use_tail) and (gx * splits <= cus)
     exe = compile_sglang_fp8_sparse_decode(
         splits=splits, xcds=xcds, quant=quant, tail=use_tail, prefetch=prefetch,
+        xcd_group=eff_xg,
     )
     _run_compiled(
         exe,

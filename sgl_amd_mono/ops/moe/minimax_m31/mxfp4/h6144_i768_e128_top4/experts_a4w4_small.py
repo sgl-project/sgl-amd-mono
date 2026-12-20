@@ -77,6 +77,17 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
     sh_tn = shared_g2_columns_for(n)
     sh_out = torch.empty((n, 6144), device=xq.device, dtype=torch.bfloat16)
 
+    if inline and _ENABLE_V16_FUSED_MOE and os.getenv("M31_V28_MOE_INLINE_FUSED", "1") != "0" and tn == 256 and sh_tn == 256:
+        from .m31_moe_inline_fused import a4w4_experts_inline_fused
+        _kw = 2 if n <= 8 else 4
+        _tn2 = 512 if n <= 8 else 256
+        _pf1 = 2 if n <= 8 else 3
+        return a4w4_experts_inline_fused(
+            xq, xs, w13, w2, scales, topk_ids, wt, q8, s8, sw,
+            rows=rows, q=q, s=s, out=out, hq=hq, hs=hs, sh_out=sh_out,
+            stream=stream, kw=_kw, tn2=_tn2, pf1=_pf1, pf2=2, w_cm=0, ws_cm=0, sh_cm=0,
+        )
+
     if _ENABLE_V8_ID_CHAIN and id_rows and not inline and n in (32, 64) and (bm, tn, kw, pf) == (16, 256, 4, 3) and sh_tn == 256:
         from .m31_id_chain import compile_id_gate_final, compile_id_down_final
         _sh_bm = n // 2
