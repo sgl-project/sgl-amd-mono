@@ -1447,8 +1447,7 @@ def flash_decode_nvfp4_fp8(
         and xcds == 8
         and splits_override is None
         and max_topk <= TOPK_QUAD
-        and batch_size >= 433
-        and ((batch_size + 1) // 2 <= cus or batch_size >= 705)
+        and batch_size >= 705
     )
     if use_dual_auto or mode in ("dual", "dual_x0", "dual_s2", "dual_s2_x0", "quad_x8", "quad_s2", "quad_s2_x0"):
         eff_mode = "dual" if use_dual_auto else mode
@@ -1508,7 +1507,7 @@ def flash_decode_nvfp4_fp8(
             gx = ((batch_size + 7) // 8) * 8 if eff_xg == 1 else ((batch_size + 63) // 64) * 64
         else:
             gx = batch_size
-    elif mode == "tail" or (mode == "auto" and xcds == 8 and batch_size > cus and batch_size <= MAX_SPLIT_ROWS):
+    elif mode == "tail" or (mode == "auto" and xcds == 8 and batch_size > cus and batch_size <= 408):
         heavy, tpx, splits, gx = _tail_schedule(batch_size, max_topk, cus, xcds)
         use_tail = splits > 1 and tpx > 0 and xcds * tpx <= MAX_SPLIT_ROWS
         if not use_tail:

@@ -77,7 +77,7 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
     sh_tn = shared_g2_columns_for(n)
     sh_out = torch.empty((n, 6144), device=xq.device, dtype=torch.bfloat16)
 
-    if inline and _ENABLE_V16_FUSED_MOE and os.getenv("M31_V28_MOE_INLINE_FUSED", "1") != "0" and tn == 256 and sh_tn == 256:
+    if inline and _ENABLE_V16_FUSED_MOE and os.getenv("M31_V28_MOE_INLINE_FUSED", "1") != "0" and tn == 256:
         from .m31_moe_inline_fused import a4w4_experts_inline_fused
         _kw = 1
         _tn2 = 512 if n <= 8 else 256
@@ -107,10 +107,11 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
     if _ENABLE_V16_FUSED_MOE and not inline and not id_rows and kw == 4 and tn == 256 and sh_tn == 256 and _fused_min <= n <= _V24_SMALL_MAX and bm == 32:
         if os.getenv("M31_V23_MOE_KW1", "1") != "0" and 289 <= n <= _V24_SMALL_MAX and _use_compact_pm:
             from .m31_moe_fused_bm32_kw1 import a4w4_experts_fused_kw
+            _tn2 = 512 if (n >= 384 and os.getenv("M31_V32_MOE_H512", "1") != "0") else 256
             return a4w4_experts_fused_kw(
                 xq, xs, w13, w2, scales, ids2, wt, eids, nv, q8, s8, sw,
                 rows=rows, q=q, s=s, out=out, hq=hq, hs=hs, sh_out=sh_out, stream=stream,
-                kw1=1, tn2=256, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=(n >= 416), pf2_g2=True,
+                kw1=1, tn2=_tn2, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=(n >= 384), pf2_g2=True,
             )
         from .m31_moe_fused_bm32 import a4w4_experts_fused
         return a4w4_experts_fused(
