@@ -19,6 +19,7 @@ without GPUs builds the same objects for a later start.
 from __future__ import annotations
 
 import functools
+import time
 
 import msgspec
 
@@ -89,6 +90,7 @@ def run(runner, widths: dict, group, start: int, spec: str) -> dict | None:
     try:
         if not pool.temporary and runner.rank == 0:
             prebuild_plan.write(pool.dir, spec, runner.tp, entries)
+        t0 = time.time()
         mine = [
             e
             for m in order[start:] + order[:start]
@@ -101,10 +103,12 @@ def run(runner, widths: dict, group, start: int, spec: str) -> dict | None:
         st = pb.load_agreed(
             group, [(b, kw, n) for (b, kw), n in zip(entries, names)], res
         )
+        kept = sum(1 for n in set(names) if (res.get(n) or {}).get("cached"))
         pb._say(
             f"{spec}: {st['attached']} of {len(entries)} launchers loaded, "
-            f"{st['failed']} compile here, {st['warmed']} in FlyDSL's cache "
-            f"({pool.stats()})"
+            f"{st['failed']} compile here, {st['warmed']} in FlyDSL's cache; "
+            f"{kept} of {len(set(names))} builds were in {pool.dir} already; "
+            f"{time.time() - t0:.0f} s ({pool.stats()})"
         )
         return st
     finally:
