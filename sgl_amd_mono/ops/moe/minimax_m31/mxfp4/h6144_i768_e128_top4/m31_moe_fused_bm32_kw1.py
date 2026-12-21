@@ -100,7 +100,7 @@ def compile_fused_bm32_kw(
     lds_bytes = 32768  # 32 KiB: 1-pass mr=4 for tn2=256, 2-pass mr=3..4 for tn2=512 (<= 160 KiB for 5 WGs/CU)
     name = (
         f"m31_moe_fused_bm32_kw{kw1}_tn{tn2}"
-        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v32"
+        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v39"
     )
 
     @fx.struct
@@ -446,6 +446,11 @@ def compile_fused_bm32_kw(
                 sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd0, vec_width=4, dtype=fx.Int32, soffset_bytes=mi * 384)) for mi in range_constexpr(active_mr)]
                 sa_v2 = [Vec(buffer_ops.buffer_load(sr, sd0, vec_width=2, dtype=fx.Int32, soffset_bytes=mi * 384 + 16)) for mi in range_constexpr(active_mr)]
 
+                nb_sub1 = nb * 2 + 1
+                wd_h1 = ((nb_sub1 * 16 + wave * ni_sub) * 6 * 1024 + q16 * 256 + l16 * 16) // 4
+                swd_h1 = ((expert * (H // 32) + nb_sub1 * 8 + wave * 2) * 3) * 64 + q16 * 16 + l16
+                sb_next = None
+                bb_next = None
                 for half in range_constexpr(2):
                     nb_sub = nb * 2 + half
                     if const_expr(half == 0):
@@ -454,17 +459,13 @@ def compile_fused_bm32_kw(
                         bb_cur = bb_h0
                     else:
                         fx.gpu.barrier()
-                        wd_h = ((nb_sub * 16 + wave * ni_sub) * 6 * 1024 + q16 * 256 + l16 * 16) // 4
-                        swd_h = ((expert * (H // 32) + nb_sub * 8 + wave * 2) * 3) * 64 + q16 * 16 + l16
-                        sb_all = [
-                            [buffer_ops.buffer_load(sw, swd_h, vec_width=1, dtype=fx.Int32, soffset_bytes=jp * 768 + c2 * 256, cache_modifier=ws_cm)
-                             for jp in range_constexpr(2)]
-                            for c2 in range_constexpr(3)
-                        ]
-                        bb_cur = [
-                            buffer_ops.buffer_load(wr, wd_h, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=w_cm)
-                            for j in range_constexpr(ni_sub)
-                        ]
+                        wd_h = wd_h1
+                        sb_all = sb_next
+                        bb_cur = bb_next
+                    bb_nxt = [
+                        buffer_ops.buffer_load(wr, wd_h, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144 + 1024, cache_modifier=w_cm)
+                        for j in range_constexpr(ni_sub)
+                    ] if const_expr(pf2_g2) else None
                     aa_next0 = buffer_ops.buffer_load(ar, ad0, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
                     acc = [[None] * ni_sub for _ in range(active_mr)]
                     for k in range_constexpr(6):
@@ -478,13 +479,31 @@ def compile_fused_bm32_kw(
                             sa = _ubfe8(sa_v4[mi][k] if const_expr(k < 4) else sa_v2[mi][k - 4], q16_8)
                             for j in range_constexpr(ni_sub):
                                 acc[mi][j] = _mfma_fp4_nat(aa_cur, bb_cur[j], acc[mi][j], sa, sb_u[j // 2], (k % 2) * 2 + j % 2, False)
-                                if const_expr(mi == active_mr - 1 and k + 1 < 6):
+                                if const_expr(pf2_g2 and mi == active_mr - 1 and k + 2 < 6):
+                                    bb_cur[j] = buffer_ops.buffer_load(
+                                        wr, wd_h, vec_width=4, dtype=fx.Int32,
+                                        soffset_bytes=j * 6144 + (k + 2) * 1024, cache_modifier=w_cm,
+                                    )
+                                elif const_expr((not pf2_g2) and mi == active_mr - 1 and k + 1 < 6):
                                     bb_cur[j] = buffer_ops.buffer_load(
                                         wr, wd_h, vec_width=4, dtype=fx.Int32,
                                         soffset_bytes=j * 6144 + (k + 1) * 1024, cache_modifier=w_cm,
                                     )
                             if const_expr(mi + 1 < active_mr):
                                 aa_cur = aa_step
+                        if const_expr(pf2_g2 and k + 1 < 6):
+                            bb_cur, bb_nxt = bb_nxt, bb_cur
+                    if const_expr(half == 0):
+                        # V39: Overlap half=1 cold W2[0]+S2 HBM loads under half=0 LDS pack + barrier + OUT stores
+                        sb_next = [
+                            [buffer_ops.buffer_load(sw, swd_h1, vec_width=1, dtype=fx.Int32, soffset_bytes=jp * 768 + c2 * 256, cache_modifier=ws_cm)
+                             for jp in range_constexpr(2)]
+                            for c2 in range_constexpr(3)
+                        ]
+                        bb_next = [
+                            buffer_ops.buffer_load(wr, wd_h1, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=w_cm)
+                            for j in range_constexpr(ni_sub)
+                        ]
                     for mi in range_constexpr(active_mr):
                         for j in range_constexpr(ni_sub):
                             _d4_pack_store_bm(base, acc[mi][j], w_rows_pref[mi], mi * 16, tn_sub, wave, j, l16, q16, True)
