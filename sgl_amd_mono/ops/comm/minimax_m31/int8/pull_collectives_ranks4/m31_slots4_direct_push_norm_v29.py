@@ -211,7 +211,7 @@ def compile_slots4_direct_push_norm_v29(nwg: int = 224):
             row = dest * br + lrow
             peer_pool = _sel4(dest, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off
             dst_addr = peer_pool + fx.Int64(i32_me) * block + fx.Int64(lrow) * INT8_ROWB
-            _quant_push_row(arg_slots, hr, dst_addr, row, tx, lane, wave, 0)
+            _quant_push_row(arg_slots, hr, dst_addr, row, tx, lane, wave, SYS)
             idx = idx + nwg
 
         # Flush all xGMI SYS writes from this WG, then publish sequence to all 3 peers once all WGs finish.
