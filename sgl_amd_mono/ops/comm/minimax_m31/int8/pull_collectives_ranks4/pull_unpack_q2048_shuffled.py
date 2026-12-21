@@ -23,10 +23,22 @@ import torch
 from sgl_amd_mono.ops.common import buffer_ops
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import Vector as Vec
+from flydsl.expr.typing import T, Vector as Vec
 
 from .host import WORLD, Collectives, _run_compiled
-from .kernel import FENCE_WGS, NT, PER_PEER, SYS, UNROLL, _flag_add, _flag_read, _sel4
+from .kernel import FENCE_WGS, NT, PER_PEER, SYS, UNROLL, _flag_add, _global_i32_ptr, _sel4
+
+
+def _flag_load_sys(addr_i64):
+    return fx.Int32(
+        _llvm.LoadOp(
+            T.i32,
+            _global_i32_ptr(addr_i64).llvm_ptr,
+            alignment=4,
+            ordering=_llvm.AtomicOrdering.monotonic,
+            syncscope="",
+        ).result
+    )
 
 D = 2048  # code bytes per packed row
 ROW_UNITS = (D + D // 32) // 16  # 16-byte units per packed row: 128 codes + 4 scales
@@ -78,15 +90,17 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
             if const_expr(fence):
                 if tx == 0:
                     fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
-                    f = _flag_read(fa)
+                    f = _flag_load_sys(fa)
                     while f < i32_seq:
-                        f = _flag_read(fa)
+                        fx.rocdl.s_sleep(1)
+                        f = _flag_load_sys(fa)
             else:
                 if (tx == 0) & (p != i32_me):
                     fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
-                    f = _flag_read(fa)
+                    f = _flag_load_sys(fa)
                     while f < i32_seq:
-                        f = _flag_read(fa)
+                        fx.rocdl.s_sleep(1)
+                        f = _flag_load_sys(fa)
             fx.gpu.barrier()
             _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
             n_units = i32_rows * ROW_UNITS

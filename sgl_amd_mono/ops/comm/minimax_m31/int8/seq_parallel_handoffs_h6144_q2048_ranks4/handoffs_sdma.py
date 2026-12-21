@@ -42,7 +42,7 @@ from .mxfp8_pack_q2048 import ROW_BYTES
 
 _FP8 = torch.float8_e4m3fn
 A2A, COMPACT, RS, CODES, GATHER0, GATHER1 = range(6)
-_UNPACK_WGS = 32
+_UNPACK_WGS = 64
 _READY = 0x7FFFFFFF  # the unpack's flag words: always at or past any sequence number
 
 
@@ -230,15 +230,19 @@ class SdmaSeqParallelHandoffs:
                 args8.extend((s_t.data_ptr(), d_t.data_ptr()))
             _run_compiled(_copy4_routed_kernel(), rows, *args8, torch.cuda.current_stream(dev))
 
-    def _unpack(self, srcs: list[int], rows: int):
+    def _unpack(self, srcs: list[int], rows: int, flags: list[int] | None = None, seq: int = 1):
         """Codes ``[rows, 4 Q]`` + scales in o_proj_full's layout from the four ranks' packed blocks at ``srcs``."""
         from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
 
         unpack = self._kernels()[0]
         codes = torch.empty((rows, WORLD * Q), dtype=torch.uint8, device=self.device)
         scales = torch.empty((_round_up(rows, 32), WORLD * Q // 32), dtype=torch.uint8, device=self.device)
-        f = self.ready.data_ptr()
-        _run_compiled(unpack, codes.data_ptr(), scales.data_ptr(), *srcs, f, f, f, f, 0, 1, self.rank, rows,
+        if flags is None:
+            f = self.ready.data_ptr()
+            f0 = f1 = f2 = f3 = f
+        else:
+            f0, f1, f2, f3 = flags
+        _run_compiled(unpack, codes.data_ptr(), scales.data_ptr(), *srcs, f0, f1, f2, f3, 0, seq, self.rank, rows,
                       torch.cuda.current_stream(self.device))  # fmt: skip
         return codes.view(_FP8), scales
 
@@ -413,9 +417,16 @@ class SdmaSeqParallelHandoffs:
         items = [(p, send.data_ptr() + p * block, self.rank * block, block) for p in self._peers()]
         seq = self.t.push(A2A, items, keep=(send,))
         between()
-        self.t.wait(A2A, seq)
         region = self.t.region(A2A).data_ptr()
         srcs = [send.data_ptr() + p * block if p == self.rank else region + p * block for p in range(WORLD)]
+        if seq < (1 << 30):
+            rflags = self.t._recv_flag[A2A]
+            fready = self.ready.data_ptr()
+            flags = [fready if p == self.rank else rflags[p] for p in range(WORLD)]
+            out = self._unpack(srcs, rows, flags=flags, seq=seq)
+            self.t.release_held()
+            return out
+        self.t.wait(A2A, seq)
         return self._unpack(srcs, rows)
 
     def attention_moe(self, attn_output, o_weight, o_scale, residual, norm_weight, eps, moe_weights, between=_noop, shared_full=None):

@@ -35,9 +35,10 @@ import logging
 import torch
 
 from sgl_amd_mono.ops.common import hip_runtime as ops
-from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _alloc_pool, _exchange, _open_pool
+from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _alloc_pool, _exchange, _open_pool, _run_compiled
 
 from . import hsa_runtime as rt
+from .wait_kernel import compile_wait3_u64_gte
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,12 @@ class SdmaPush:
         self._async_copy = self._hsa.hsa_amd_memory_async_copy_on_engine
         self._sig_store = self._hsa.hsa_signal_store_relaxed
         self._sig_wait = self._hsa.hsa_signal_wait_scacquire
+        self._wait3_fn = compile_wait3_u64_gte()
+        # Warm compile with already-satisfied local dummy flags (0 >= 0)
+        z = torch.zeros(3, dtype=torch.int64, device=device)
+        p0 = z.data_ptr()
+        _run_compiled(self._wait3_fn, p0, p0 + 8, p0 + 16, 0, torch.cuda.current_stream(device))
+        torch.cuda.synchronize(device)
         logger.info("sdma_push_ranks4: rank %d, %d regions, %.0f MB, engines %s", rank, nreg,
                     off / 2**20, self.engines)  # fmt: skip
 
@@ -202,16 +209,23 @@ class SdmaPush:
     def wait(self, k: int, seq: int, peers=None, stream=None, release: bool = True) -> None:
         """The stream waits for every peer's push ``seq`` into this rank's region k (or those of ``peers``)."""
         stream = torch.cuda.current_stream(self.device) if stream is None else stream
-        s = ctypes.c_void_p(stream.cuda_stream)
         recv_flag = self._recv_flag[k]
-        stream_wait = self._stream_wait64
-        for p in self._other_peers if peers is None else peers:
-            if p == self.rank:
-                continue
-            rc = stream_wait(s, recv_flag[p], seq, rt.HIP_STREAM_WAIT_VALUE_GTE, 0xFFFFFFFFFFFFFFFF)
-            assert rc == 0, f"hipStreamWaitValue64 failed: {rc}"
+        if peers is None:
+            p0, p1, p2 = self._other_peers
+            _run_compiled(self._wait3_fn, recv_flag[p0], recv_flag[p1], recv_flag[p2], seq, stream)
+        else:
+            s = ctypes.c_void_p(stream.cuda_stream)
+            stream_wait = self._stream_wait64
+            for p in peers:
+                if p == self.rank:
+                    continue
+                rc = stream_wait(s, recv_flag[p], seq, rt.HIP_STREAM_WAIT_VALUE_GTE, 0xFFFFFFFFFFFFFFFF)
+                assert rc == 0, f"hipStreamWaitValue64 failed: {rc}"
         if release:
             del self._held[:-1]
+
+    def release_held(self) -> None:
+        del self._held[:-1]
 
     def drain(self) -> None:
         """Host: wait until every push's copies are done, and drop the held sources."""
