@@ -198,7 +198,9 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
     monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
     assert flash.SPEC.config_disable_reasons(_cfg(), FLASH) == []
     # HIP's raw FP8 MLA cache (this PR); Quark MXFP4 may resolve auto to it on gfx950
-    assert flash.SPEC.config_disable_reasons(_cfg(kv_cache_dtype="fp8_e4m3"), FLASH) == []
+    assert (
+        flash.SPEC.config_disable_reasons(_cfg(kv_cache_dtype="fp8_e4m3"), FLASH) == []
+    )
     # --mamba-ssm-dtype bfloat16
     monkeypatch.setattr(
         mamba_utils, "mamba2_state_dtype", _dtypes(temporal=torch.bfloat16)
