@@ -239,6 +239,7 @@ class _Draft:
 def _build(model, hf_config, ctx) -> _Draft:
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_amd_mono.deepseek_v41 import prebuild
     from sgl_amd_mono.deepseek_v41.gfx950.runner import DSV41MonoRunner
 
     first = len(target.ROPE_TABLES)
@@ -261,11 +262,16 @@ def _build(model, hf_config, ctx) -> _Draft:
         shuffled=bool(target.shuffled_layout(s.self_attn for s in model.stages)),
     )
     runner.set_deadline(ctx.deadline_s)
-    widths = list(ctx.widths)
+    # K1 with and without an owed post; K2 on the window: no index source, no top-k
+    widths = {
+        m: dict(k1={(False, False), (True, False)}, k2={(False, False)})
+        for m in ctx.widths
+    }
     start = len(widths) * p.tp_rank // p.tp_size
-    for m in widths[start:] + widths[:start]:
-        # K1 with and without an owed post; K2 on the window: no index source, no top-k
-        runner.precompile(m, k1={(False, False), (True, False)}, k2={(False, False)})
+    prebuild.run(runner, widths, p.tp_group.cpu_group, start, "deepseek_v41_draft")
+    order = list(widths)
+    for m in order[start:] + order[:start]:
+        runner.precompile(m, **widths[m])
     draft_sampler.install(model, ctx.deadline_s)
     return _Draft(model, runner, stages, ctx.isa)
 
