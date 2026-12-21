@@ -14,7 +14,10 @@ from .score_decode import nvfp4_index_score_rows, nvfp4_index_score_top16
 # the four-GPU route from this many requests (by rows per request): the decode block (index top-16 + attention,
 # benchmark_index_decode_ranks4.py) at an agentic workload's decode-time contexts, us: 8 rows x 4 / 5 requests one GPU
 # 24.30 / 27.92 vs four 25.46 / 26.64; 4 rows x 7 / 8 23.45 / 28.36 vs 24.59 / 24.75
-SPLIT_MIN_REQS = {8: 5, 4: 8}
+# V45: measured on 4-GPU MI350X at ISL=32K..440K (job 2003881, exact=True):
+# BS=3: split4 saves 3.2..7.6 us/layer (0.19..0.46 ms/60L) at 262K..440K;
+# BS=4: split4 saves 6.4..13.4 us/layer (0.38..0.81 ms/60L) at 262K..440K.
+SPLIT_MIN_REQS = {8: 3, 4: 8}
 WARM_CONTEXT = 65536  # context of the four-GPU route's warm-up calls
 
 

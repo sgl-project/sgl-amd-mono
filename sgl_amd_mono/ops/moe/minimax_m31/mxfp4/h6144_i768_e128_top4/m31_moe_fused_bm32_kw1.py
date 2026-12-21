@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FlyDSL Kernel #7: BS=16..64 1-Launch 4-Class Fused MoE with kw1 in {1, 2} & tn2 in {256, 512} (gfx950).
+"""V45 Pure-FlyDSL 1-Launch 4-Class Fused MoE across BS=2..96 (n=16..768, gfx950).
 
-Key algorithmic improvements over ``m31_moe_fused_bm32.py`` (kw=4, tn2=256):
-- ``kw1 = 1`` (tn1=128, 6 n-tiles/pair instead of 24):
-  * 4x fewer GEMM1 WGs (960 vs 3,840 at M=512), 4x fewer A/AS/IDS loads, 4x fewer ready atomics (need=6).
-  * 0 LDS traffic and 0 cross-wave reduction barrier in GEMM1; all 4 waves run SwiGLU + quant in parallel.
-  * 4-wave L1D reuse of A[mb] on every CU.
-- ``tn2 = 512`` (12 n-tiles/pair instead of 24):
-  * 2x fewer GEMM2 WGs, 2x fewer Q/S/IDS/WT loads, 2x fewer ready-counter polls.
-- 32 KiB unified LDS (1-pass D4 epilogue for tn2=256 mr=1..4; 2-pass for tn2=512 mr=3..4).
+Extends V32/V42 ``m31_moe_fused_bm32_kw1.py`` with:
+- ``kw1 in {1, 2, 4}`` for routed GEMM1 (kw1=4/2 lowers critical-path K-loop latency at low BS).
+- ``sh_kw in {1, 2, 4}`` and ``sh_bm in {16, 32}`` for shared GEMM1/GEMM2 (independent of routed kw1).
+- Linear XCD-balanced shared dispatch when ``n_sh_mb < 8`` (eliminates the XCD-0 shared straggler pileup
+  and empty no-op WGs for n <= 256).
+- ``tn2 in {256, 512}`` (1-pass D4 epilogue for mr=1..2 at tn2=512, 2-half N-split for mr=3..4).
 """
 
 import functools
@@ -89,63 +87,78 @@ def compile_fused_bm32_kw(
     pf2_g1: bool = True,
     pf2_g2: bool = True,
     w4_cm: int = 0,
+    sh_kw: int | None = None,
+    sh_bm: int = 32,
+    sh_tn2: int | None = None,
+    sh_spread: bool = False,
 ):
-    assert kw1 in (1, 2) and tn2 in (256, 512)
+    if sh_kw is None:
+        sh_kw = kw1
+    if sh_tn2 is None:
+        sh_tn2 = tn2
+    assert kw1 in (1, 2, 4) and tn2 in (256, 512)
+    assert sh_kw in (1, 2, 4) and sh_bm in (16, 32) and sh_tn2 in (256, 512)
     bm = 32
     nw1 = 4 // kw1
-    tn1 = nw1 * 32  # 128 for kw1=1, 64 for kw1=2
-    kt1 = 48 // kw1  # 48 for kw1=1, 24 for kw1=2
-    nt1 = I // tn1  # 6 for kw1=1, 12 for kw1=2
-    ni2 = tn2 // 64  # 4 for tn2=256, 8 for tn2=512
-    nt2 = H // tn2  # 24 for tn2=256, 12 for tn2=512
-    lds_bytes = 32768  # 32 KiB: 1-pass mr=4 for tn2=256, 2-pass mr=3..4 for tn2=512 (<= 160 KiB for 5 WGs/CU)
+    tn1 = nw1 * 32  # 128 / 64 / 32
+    kt1 = 48 // kw1  # 48 / 24 / 12
+    nt1 = I // tn1  # 6 / 12 / 24
+    ni2 = tn2 // 64  # 4 / 8
+    nt2 = H // tn2  # 24 / 12
+
+    sh_nw1 = 4 // sh_kw
+    sh_tn1 = sh_nw1 * 32
+    sh_kt1 = 48 // sh_kw
+    sh_nt1 = I // sh_tn1
+    sh_mr = sh_bm // 16
+    sh_ni2 = sh_tn2 // 64
+    sh_nt2 = H // sh_tn2
+
+    # 32 KiB fits: D4 (32*512*2=32KiB), kw1=2 mr=4 (4*2*4*64*16=32KiB), kw1=4 mr<=2 (2*3*4*64*16=24KiB);
+    # for kw1=4 mr=3..4 we do 2-pass LDS reduction (2*3*4*64*16=24KiB <= 32KiB!).
+    lds_bytes = 32768
     name = (
-        f"m31_moe_fused_bm32_kw{kw1}_tn{tn2}"
-        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_w4{w4_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v42"
+        f"m31_moe_fused_bm32_kw{kw1}_tn{tn2}_sk{sh_kw}_sb{sh_bm}_st{sh_tn2}_sp{int(sh_spread)}"
+        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_w4{w4_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v45"
     )
 
     @fx.struct
     class Shared:
         raw: fx.Array[fx.Uint8, lds_bytes, 16]
 
-    # ---------- Class 0: Shared GEMM1 (sh_bm in {32, 64}, kw1=1, XCD-pinned nb-major L2 reuse, SC1) ----------
+    # ---------- Class 0: Shared GEMM1 (sh_bm in {16, 32}, sh_kw in {1, 2, 4}, SC1) ----------
     @flyc.jit
     def run_sh_g1(base, sb_idx, A8, AS8, W13_8, WS13_8, Q8, S8, ready_base, m, n_sh_mb):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
-        nk, kk = wave % nw1, wave // nw1
-        # Keep all sh_mb of the same nb on the SAME XCD (xcd = sb_idx % 8) for 16x L2 weight reuse!
-        # Wait: nt1=6 (<8), so assign nb = sb_idx % nt1 -> NO, 6 and 8 share gcd=2!
-        # Map xcd = sb_idx % 8: give XCDs 0..5 one nb each (each XCD runs all n_sh_mb tiles of its nb!)
-        # Even better: when n_sh_mb >= 8, split sh_mb across 8 XCDs? No, 18 MiB W13_8 / 6 = 3 MiB/nb -> fits in 4 MiB XCD L2!
-        # Map (sh_mb, nb) so all sh_mb of nb land on XCD (nb % 8): sb_idx = sh_mb * 8 + xcd when nb < 6 -> 6/8 XCDs active,
-        # OR interleave 2 sh_mb per XCD: xcd = sb_idx % 8; pos = sb_idx // 8; nb = pos // n_sh_mb ... wait, 6 tiles total!
-        # Simplest & 100% XCD-balanced: each XCD handles 1/8 of sh_mb? No, 16 sh_mb * 6 nb = 96 WGs = 12 WGs/XCD!
-        # With xcd = sb_idx % 8, pos = sb_idx // 8 (0..11): nb = pos // 2 (0..5), sh_mb = xcd * 2 + (pos % 2) -> 2x L2 reuse + 8/8 XCDs!
-        # General: sh_per_xcd = (n_sh_mb + 7) // 8; nb = pos // sh_per_xcd; sh_mb = xcd * sh_per_xcd + (pos % sh_per_xcd)
-        xcd = sb_idx % 8
-        pos = sb_idx // 8
-        sh_per_xcd = (n_sh_mb + 7) // 8
-        nb = pos // sh_per_xcd
-        sh_mb = xcd * sh_per_xcd + (pos % sh_per_xcd)
-        if (nb < nt1) & (sh_mb < n_sh_mb):
-            col = nb * tn1 + nk * 32
+        nk, kk = wave % sh_nw1, wave // sh_nw1
+        if const_expr(sh_spread):
+            sh_mb = sb_idx // sh_nt1
+            nb = sb_idx % sh_nt1
+        else:
+            xcd = sb_idx % 8
+            pos = sb_idx // 8
+            sh_per_xcd = (n_sh_mb + 7) // 8
+            nb = pos // sh_per_xcd
+            sh_mb = xcd * sh_per_xcd + (pos % sh_per_xcd)
+        if (nb < sh_nt1) & (sh_mb < n_sh_mb):
+            col = nb * sh_tn1 + nk * 32
             ar = buffer_ops.create_buffer_resource(A8, max_size=False, num_records_bytes=m * H)
             sr = buffer_ops.create_buffer_resource(AS8, max_size=False, num_records_bytes=m * (H // 32))
             wr = buffer_ops.create_buffer_resource(W13_8, max_size=False, num_records_bytes=2 * I * H)
             ws = buffer_ops.create_buffer_resource(WS13_8, max_size=False, num_records_bytes=I * (H // 16))
             qr = buffer_ops.create_buffer_resource(Q8, max_size=False, num_records_bytes=m * I)
             ss = buffer_ops.create_buffer_resource(S8, max_size=False, num_records_bytes=m * (I // 32))
-            tok = [sh_mb * 32 + mi * 16 + l16 for mi in range_constexpr(2)]
-            ad = [(tok[mi] * H + kk * (kt1 * 128) + q16 * 16) // 4 for mi in range_constexpr(2)]
-            sd = [tok[mi] * 48 + kk * kt1 for mi in range_constexpr(2)]
+            tok = [sh_mb * sh_bm + mi * 16 + l16 for mi in range_constexpr(sh_mr)]
+            ad = [(tok[mi] * H + kk * (sh_kt1 * 128) + q16 * 16) // 4 for mi in range_constexpr(sh_mr)]
+            sd = [tok[mi] * 48 + kk * sh_kt1 for mi in range_constexpr(sh_mr)]
             wd = [
-                [((col // 16 + ni + gu * 48) * 48 * 2048 + q16 * 256 + l16 * 16) // 4 + kk * kt1 * 512
+                [((col // 16 + ni + gu * 48) * 48 * 2048 + q16 * 256 + l16 * 16) // 4 + kk * sh_kt1 * 512
                  for gu in range_constexpr(2)]
                 for ni in range_constexpr(2)
             ]
-            swd = [((col // 32 + gu * 24) * 24) * 64 + q16 * 16 + l16 + kk * (kt1 // 2) * 64 for gu in range_constexpr(2)]
+            swd = [((col // 32 + gu * 24) * 24) * 64 + q16 * 16 + l16 + kk * (sh_kt1 // 2) * 64 for gu in range_constexpr(2)]
             q16_8 = q16 * 8
 
             def load_bb(k_idx):
@@ -160,57 +173,78 @@ def compile_fused_bm32_kw(
                     for gu in range_constexpr(2)
                 ]
 
-            acc = [[[None] * 2 for _ in range(2)] for _ in range(2)]
+            acc = [[[None] * 2 for _ in range(2)] for _ in range(sh_mr)]
             bb_cur = load_bb(0)
             aa_next0 = _load8_cm(ar, ad[0], 0, 16, cm=0)
             sb_cur, sb_nxt = load_sb(0), load_sb(1)
-            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0)) for mi in range_constexpr(2)]
-            for k in range_constexpr(kt1):
+            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0)) for mi in range_constexpr(sh_mr)]
+            for k in range_constexpr(sh_kt1):
                 if const_expr(k > 0 and k % 2 == 0):
                     sb_cur = sb_nxt
-                    if const_expr((k // 2) + 1 < kt1 // 2):
+                    if const_expr((k // 2) + 1 < sh_kt1 // 2):
                         sb_nxt = load_sb((k // 2) + 1)
                 aa_cur = aa_next0
-                for mi in range_constexpr(2):
-                    if const_expr(mi == 0):
-                        aa_step = _load8_cm(ar, ad[1], k * 128, 16, cm=0)
-                    elif const_expr(k + 1 < kt1):
+                for mi in range_constexpr(sh_mr):
+                    if const_expr(mi + 1 < sh_mr):
+                        aa_step = _load8_cm(ar, ad[mi + 1], k * 128, 16, cm=0)
+                    elif const_expr(k + 1 < sh_kt1):
                         aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, cm=0)
                     sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
-                    if const_expr(k % 4 == 3 and k + 1 < kt1):
+                    if const_expr(k % 4 == 3 and k + 1 < sh_kt1):
                         sa_v4[mi] = Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=((k + 1) // 4) * 16))
                     for ni in range_constexpr(2):
                         for gu in range_constexpr(2):
                             acc[mi][ni][gu] = _mfma_fp8_nat(aa_cur, bb_cur[ni][gu], acc[mi][ni][gu], sa, sb_cur[gu], (k % 2) * 2 + ni, True)
-                            if const_expr(mi == 1 and k + 1 < kt1):
+                            if const_expr(mi == sh_mr - 1 and k + 1 < sh_kt1):
                                 bb_cur[ni][gu] = _load8_cm(wr, wd[ni][gu], (k + 1) * 2048, 256, cm=sh_cm)
-                    if const_expr(mi == 0):
+                    if const_expr(mi + 1 < sh_mr):
                         aa_cur = aa_step
 
-            if const_expr(kw1 == 1):
-                for mi in range_constexpr(2):
+            if const_expr(sh_kw == 1):
+                for mi in range_constexpr(sh_mr):
                     flat = [acc[mi][ni][gu] for ni in range(2) for gu in range(2)]
-                    _swiglu_quant_store_shared_sc1(flat, sh_mb * 32 + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
-            else:
-                flat = [acc[mi][ni][gu] for mi in range(2) for ni in range(2) for gu in range(2)]
+                    _swiglu_quant_store_shared_sc1(flat, sh_mb * sh_bm + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
+            elif const_expr(sh_kw == 2):
                 if kk != 0:
-                    for j in range_constexpr(8):
-                        llvm.StoreOp(_raw(flat[j]), _lds_ptr(base, ((nk * 8 + j) * 64 + lane) * 16), alignment=16)
+                    for mi in range_constexpr(sh_mr):
+                        flat = [acc[mi][ni][gu] for ni in range(2) for gu in range(2)]
+                        for j in range_constexpr(4):
+                            llvm.StoreOp(_raw(flat[j]), _lds_ptr(base, (((nk * sh_mr + mi) * 4 + j) * 64 + lane) * 16), alignment=16)
                 fx.rocdl.s_waitcnt(lgkmcnt=0)
                 fx.gpu.barrier()
                 if kk == 0:
-                    for mi in range_constexpr(2):
+                    for mi in range_constexpr(sh_mr):
+                        flat = [acc[mi][ni][gu] for ni in range(2) for gu in range(2)]
                         vals = [
-                            Vec(flat[mi * 4 + j]) + Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((nk * 8 + mi * 4 + j) * 64 + lane) * 16), alignment=16))
+                            Vec(flat[j]) + Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, (((nk * sh_mr + mi) * 4 + j) * 64 + lane) * 16), alignment=16))
                             for j in range_constexpr(4)
                         ]
-                        _swiglu_quant_store_shared_sc1(vals, sh_mb * 32 + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
+                        _swiglu_quant_store_shared_sc1(vals, sh_mb * sh_bm + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
+            else:
+                # sh_kw == 4: 4 waves reduce per mi (fits 3*4*64*16 = 12 KiB per mi, 24 KiB for sh_mr=2!)
+                if kk != 0:
+                    for mi in range_constexpr(sh_mr):
+                        flat = [acc[mi][ni][gu] for ni in range(2) for gu in range(2)]
+                        slot_w = (kk - 1) * sh_mr + mi
+                        for j in range_constexpr(4):
+                            llvm.StoreOp(_raw(flat[j]), _lds_ptr(base, ((slot_w * 4 + j) * 64 + lane) * 16), alignment=16)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                if kk == 0:
+                    for mi in range_constexpr(sh_mr):
+                        vals = [Vec(acc[mi][ni][gu]) for ni in range(2) for gu in range(2)]
+                        for k_w in range_constexpr(1, 4):
+                            slot_r = (k_w - 1) * sh_mr + mi
+                            for j in range_constexpr(4):
+                                other = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((slot_r * 4 + j) * 64 + lane) * 16), alignment=16))
+                                vals[j] = vals[j] + other
+                        _swiglu_quant_store_shared_sc1(vals, sh_mb * sh_bm + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             if tx == 0:
                 global_atomic_add_agent(ready_base + fx.Int64(1024 + sh_mb) * READY_STRIDE, 1)
 
-    # ---------- Class 1: Routed GEMM1 (active_mr in {1,2,3,4}, kw1 in {1,2}, compact_pair, SC1) ----------
+    # ---------- Class 1: Routed GEMM1 (active_mr in {1,2,3,4}, kw1 in {1,2,4}, compact_pair, SC1) ----------
     def _make_routed_g1(active_mr: int):
         eff_w_cm = w4_cm if active_mr == 4 else w_cm
         @flyc.jit
@@ -254,7 +288,6 @@ def compile_fused_bm32_kw(
                     for ni in range_constexpr(2)
                 ]
 
-            # Overlap W13[0..1] + S13[0..1] with IDS lookup
             bb_cur = load_w(0)
             bb_nxt = load_w(1) if const_expr(pf2_g1) else None
             sb_cur, sb_nxt = load_sb(0), load_sb(1)
@@ -301,8 +334,7 @@ def compile_fused_bm32_kw(
                 for mi in range_constexpr(active_mr):
                     flat = [acc[mi][ni][gu] for ni in range(2) for gu in range(2)]
                     _swiglu_quant_store_routed_sc1(flat, mb * bm + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
-            else:
-                # 2-wave reduction via 32 KiB LDS (all active_mr fit at once: <= 4*2*4*64*16 = 32 KiB!)
+            elif const_expr(kw1 == 2):
                 if kk != 0:
                     for mi in range_constexpr(active_mr):
                         flat = [acc[mi][ni][gu] for ni in range(2) for gu in range(2)]
@@ -318,6 +350,33 @@ def compile_fused_bm32_kw(
                             for j in range_constexpr(4)
                         ]
                         _swiglu_quant_store_routed_sc1(vals, mb * bm + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
+            else:
+                # kw1 == 4: 4-wave K-reduction in chunks of <=2 mi (24 KiB <= 32 KiB LDS)
+                n_chunks = 1 if active_mr <= 2 else 2
+                for ch in range_constexpr(n_chunks):
+                    if const_expr(ch > 0):
+                        fx.gpu.barrier()
+                    mi0 = ch * 2
+                    c_mr = active_mr - mi0 if ch == n_chunks - 1 else 2
+                    if kk != 0:
+                        for loc in range_constexpr(c_mr):
+                            mi = mi0 + loc
+                            flat = [acc[mi][ni][gu] for ni in range(2) for gu in range(2)]
+                            slot_w = (kk - 1) * c_mr + loc
+                            for j in range_constexpr(4):
+                                llvm.StoreOp(_raw(flat[j]), _lds_ptr(base, ((slot_w * 4 + j) * 64 + lane) * 16), alignment=16)
+                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                    fx.gpu.barrier()
+                    if kk == 0:
+                        for loc in range_constexpr(c_mr):
+                            mi = mi0 + loc
+                            vals = [Vec(acc[mi][ni][gu]) for ni in range(2) for gu in range(2)]
+                            for k_w in range_constexpr(1, 4):
+                                slot_r = (k_w - 1) * c_mr + loc
+                                for j in range_constexpr(4):
+                                    other = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((slot_r * 4 + j) * 64 + lane) * 16), alignment=16))
+                                    vals[j] = vals[j] + other
+                            _swiglu_quant_store_routed_sc1(vals, mb * bm + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             if tx == 0:
@@ -330,18 +389,22 @@ def compile_fused_bm32_kw(
     run_rg1_r3 = _make_routed_g1(3)
     run_rg1_r4 = _make_routed_g1(4)
 
-    # ---------- Class 2: Shared GEMM2 (sh_bm=32, tn2 in {256, 512}, XCD-pinned nb-major L2, pre-wait W2) ----------
+    # ---------- Class 2: Shared GEMM2 (sh_bm in {16, 32}, sh_tn2 in {256, 512}, pre-wait W2) ----------
     @flyc.jit
     def run_sh_g2(base, sb_idx, Q8, S8, W2_8, WS2_8, OUT8, ready_base, m, n_sh_mb):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
-        xcd = sb_idx % 8
-        pos = sb_idx // 8
-        sh_per_xcd = (n_sh_mb + 7) // 8
-        nb = pos // sh_per_xcd
-        sh_mb = xcd * sh_per_xcd + (pos % sh_per_xcd)
-        if (nb < nt2) & (sh_mb < n_sh_mb):
+        if const_expr(sh_spread):
+            sh_mb = sb_idx // sh_nt2
+            nb = sb_idx % sh_nt2
+        else:
+            xcd = sb_idx % 8
+            pos = sb_idx // 8
+            sh_per_xcd = (n_sh_mb + 7) // 8
+            nb = pos // sh_per_xcd
+            sh_mb = xcd * sh_per_xcd + (pos % sh_per_xcd)
+        if (nb < sh_nt2) & (sh_mb < n_sh_mb):
             sh_addr = ready_base + fx.Int64(1024 + sh_mb) * READY_STRIDE
             got0 = poll_ready(sh_addr)
             ar = buffer_ops.create_buffer_resource(Q8, max_size=False, num_records_bytes=m * I)
@@ -349,56 +412,56 @@ def compile_fused_bm32_kw(
             wr = buffer_ops.create_buffer_resource(W2_8, max_size=False, num_records_bytes=H * I)
             sw = buffer_ops.create_buffer_resource(WS2_8, max_size=False, num_records_bytes=H * (I // 32))
             out = buffer_ops.create_buffer_resource(OUT8, max_size=False, num_records_bytes=m * H * 2)
-            ad = [((sh_mb * 32 + mi * 16 + l16) * I + q16 * 16) // 4 for mi in range_constexpr(2)]
-            sd = [(sh_mb * 32 + mi * 16 + l16) * 6 for mi in range_constexpr(2)]
-            wd = [((nb * (tn2 // 16) + wave * ni2 + j) * 6 * 2048 + q16 * 256 + l16 * 16) // 4 for j in range_constexpr(ni2)]
-            swd_u = [((nb * (tn2 // 32) + wave * (ni2 // 2) + jp) * 3) * 64 + q16 * 16 + l16 for jp in range_constexpr(ni2 // 2)]
+            ad = [((sh_mb * sh_bm + mi * 16 + l16) * I + q16 * 16) // 4 for mi in range_constexpr(sh_mr)]
+            sd = [(sh_mb * sh_bm + mi * 16 + l16) * 6 for mi in range_constexpr(sh_mr)]
+            wd = [((nb * (sh_tn2 // 16) + wave * sh_ni2 + j) * 6 * 2048 + q16 * 256 + l16 * 16) // 4 for j in range_constexpr(sh_ni2)]
+            swd_u = [((nb * (sh_tn2 // 32) + wave * (sh_ni2 // 2) + jp) * 3) * 64 + q16 * 16 + l16 for jp in range_constexpr(sh_ni2 // 2)]
             q16_8 = q16 * 8
             sb_all = [
                 [buffer_ops.buffer_load(sw, swd_u[jp], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256)
-                 for jp in range_constexpr(ni2 // 2)]
+                 for jp in range_constexpr(sh_ni2 // 2)]
                 for c2 in range_constexpr(3)
             ]
-            bb_cur = [_load8_cm(wr, wd[j], 0, 256, sh_cm) for j in range_constexpr(ni2)]
-            wait_ready_from(sh_addr, nt1, nt2, got0)
-            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0)) for mi in range_constexpr(2)]
-            sa_v2 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=2, dtype=fx.Int32, soffset_bytes=16)) for mi in range_constexpr(2)]
-            sa_words = [[sa_v4[mi][0], sa_v4[mi][1], sa_v4[mi][2], sa_v4[mi][3], sa_v2[mi][0], sa_v2[mi][1]] for mi in range_constexpr(2)]
-            acc = [[None] * ni2 for _ in range(2)]
+            bb_cur = [_load8_cm(wr, wd[j], 0, 256, sh_cm) for j in range_constexpr(sh_ni2)]
+            wait_ready_from(sh_addr, sh_nt1, sh_nt2, got0)
+            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0)) for mi in range_constexpr(sh_mr)]
+            sa_v2 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=2, dtype=fx.Int32, soffset_bytes=16)) for mi in range_constexpr(sh_mr)]
+            sa_words = [[sa_v4[mi][0], sa_v4[mi][1], sa_v4[mi][2], sa_v4[mi][3], sa_v2[mi][0], sa_v2[mi][1]] for mi in range_constexpr(sh_mr)]
+            acc = [[None] * sh_ni2 for _ in range(sh_mr)]
             aa_next0 = _load8_cm(ar, ad[0], 0, 16, 0)
             for k in range_constexpr(6):
                 sb_cur = sb_all[k // 2]
                 aa_cur = aa_next0
-                for mi in range_constexpr(2):
-                    if const_expr(mi == 0):
-                        aa_step = _load8_cm(ar, ad[1], k * 128, 16, 0)
+                for mi in range_constexpr(sh_mr):
+                    if const_expr(mi + 1 < sh_mr):
+                        aa_step = _load8_cm(ar, ad[mi + 1], k * 128, 16, 0)
                     elif const_expr(k + 1 < 6):
                         aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, 0)
                     sa_m = _ubfe8(sa_words[mi][k], q16_8)
-                    for j in range_constexpr(ni2):
+                    for j in range_constexpr(sh_ni2):
                         acc[mi][j] = _mfma_fp8_nat(aa_cur, bb_cur[j], acc[mi][j], sa_m, sb_cur[j // 2], (k % 2) * 2 + j % 2, False)
-                        if const_expr(mi == 1 and k + 1 < 6):
+                        if const_expr(mi == sh_mr - 1 and k + 1 < 6):
                             bb_cur[j] = _load8_cm(wr, wd[j], (k + 1) * 2048, 256, sh_cm)
-                    if const_expr(mi == 0):
+                    if const_expr(mi + 1 < sh_mr):
                         aa_cur = aa_step
-            for mi in range_constexpr(2):
-                for j in range_constexpr(ni2):
-                    _d4_pack_store_bm(base, acc[mi][j], None, mi * 16, tn2, wave, j, l16, q16, False)
+            for mi in range_constexpr(sh_mr):
+                for j in range_constexpr(sh_ni2):
+                    _d4_pack_store_bm(base, acc[mi][j], None, mi * 16, sh_tn2, wave, j, l16, q16, False)
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
             row, t16 = tx // 16, tx % 16
             swz_r = ((row >> 1) & 3) * 8
-            row_dw = tn2 // 2
-            chunks = tn2 // 128
-            for mi in range_constexpr(2):
-                token = sh_mb * 32 + mi * 16 + row
+            row_dw = sh_tn2 // 2
+            chunks = sh_tn2 // 128
+            for mi in range_constexpr(sh_mr):
+                token = sh_mb * sh_bm + mi * 16 + row
                 for c in range_constexpr(chunks):
                     col_dw = t16 * 4 + c * 64
                     col_sw = col_dw ^ swz_r
                     pk4 = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, ((mi * 16 + row) * row_dw + col_sw) * 4), alignment=16))
-                    buffer_ops.buffer_store(pk4, out, (token * H + nb * tn2 + t16 * 8 + c * 128) // 2, mask=token < m, cache_modifier=out_cm)
+                    buffer_ops.buffer_store(pk4, out, (token * H + nb * sh_tn2 + t16 * 8 + c * 128) // 2, mask=token < m, cache_modifier=out_cm)
 
-    # ---------- Class 3: Routed GEMM2 (tn2=512 1-pass for mr=1..2; 2x256 N-split for mr=3..4; 64 AGPRs, 0 spills) ----------
+    # ---------- Class 3: Routed GEMM2 ----------
     def _make_routed_g2(active_mr: int):
         eff_w_cm = w4_cm if active_mr == 4 else w_cm
         if tn2 == 512 and active_mr >= 3:
@@ -497,7 +560,6 @@ def compile_fused_bm32_kw(
                         if const_expr(pf2_g2 and k + 1 < 6):
                             bb_cur, bb_nxt = bb_nxt, bb_cur
                     if const_expr(half == 0):
-                        # V39: Overlap half=1 cold W2[0]+S2 HBM loads under half=0 LDS pack + barrier + OUT stores
                         sb_next = [
                             [buffer_ops.buffer_load(sw, swd_h1, vec_width=1, dtype=fx.Int32, soffset_bytes=jp * 768 + c2 * 256, cache_modifier=ws_cm)
                              for jp in range_constexpr(2)]
@@ -602,7 +664,6 @@ def compile_fused_bm32_kw(
             row_dw = tn2 // 2
             chunks = tn2 // 128
 
-            # 1-pass if all active_mr fit in 32 KiB LDS (tn2=256 always fits; tn2=512 fits mr<=2)
             if const_expr(tn2 == 256 or active_mr <= 2):
                 for mi in range_constexpr(active_mr):
                     for j in range_constexpr(ni2):
@@ -668,10 +729,14 @@ def compile_fused_bm32_kw(
         smem = fx.SharedAllocator().allocate(Shared).peek()
         base = fx.Int32(fx.ptrtoint(smem.raw.ptr))
         bid = fx.Int32(fx.block_idx.x)
-        sh_per_xcd = (n_sh_mb + 7) // 8
-        nsh1_pad = 8 * nt1 * sh_per_xcd
+        if const_expr(sh_spread):
+            nsh1_pad = n_sh_mb * sh_nt1
+            nsh2_pad = n_sh_mb * sh_nt2
+        else:
+            sh_per_xcd = (n_sh_mb + 7) // 8
+            nsh1_pad = 8 * sh_nt1 * sh_per_xcd
+            nsh2_pad = 8 * sh_nt2 * sh_per_xcd
         nr1 = b_pad * nt1
-        nsh2_pad = 8 * nt2 * sh_per_xcd
         c0_end = nsh1_pad
         c1_end = c0_end + nr1
         c2_end = c1_end + nsh2_pad
@@ -733,9 +798,13 @@ def compile_fused_bm32_kw(
         ready_base: fx.Int64, m: fx.Int32, rows: fx.Int32, n_sh_mb: fx.Int32, b_pad: fx.Int32,
         stream: fx.Stream,
     ):
-        sh_per_xcd = (n_sh_mb + 7) // 8
-        nsh1_pad = 8 * nt1 * sh_per_xcd
-        nsh2_pad = 8 * nt2 * sh_per_xcd
+        if const_expr(sh_spread):
+            nsh1_pad = n_sh_mb * sh_nt1
+            nsh2_pad = n_sh_mb * sh_nt2
+        else:
+            sh_per_xcd = (n_sh_mb + 7) // 8
+            nsh1_pad = 8 * sh_nt1 * sh_per_xcd
+            nsh2_pad = 8 * sh_nt2 * sh_per_xcd
         grid_x = nsh1_pad + b_pad * nt1 + nsh2_pad + b_pad * nt2
         kernel(
             A, AS, W13, WS13, Q, S, W2, WS2, OUT, IDS, WT, EIDS, NV,
@@ -753,9 +822,10 @@ def a4w4_experts_fused_kw(
     rows: int, q, s, out, hq, hs, sh_out, stream,
     kw1: int = 1, tn2: int = 256, w_cm: int = 2, ws_cm: int = 2, sh_cm: int = 0,
     pf2_g1: bool = True, pf2_g2: bool = True, w4_cm: int = 0,
+    sh_kw: int | None = None, sh_bm: int = 32, sh_tn2: int | None = None, sh_spread: bool = False,
 ):
     n = xq.shape[0]
-    n_sh_mb = (n + 31) // 32
+    n_sh_mb = (n + sh_bm - 1) // sh_bm
     ready_ptr = _fused_ready_counters(xq.device).data_ptr()
     out_cm = 2 if n >= 384 else 1
     _act = min(E, n * 4)
@@ -764,6 +834,7 @@ def a4w4_experts_fused_kw(
     fn = compile_fused_bm32_kw(
         kw1=kw1, tn2=tn2, w_cm=w_cm, ws_cm=ws_cm, sh_cm=sh_cm, out_cm=out_cm,
         pf2_g1=pf2_g1, pf2_g2=pf2_g2, w4_cm=w4_cm,
+        sh_kw=sh_kw, sh_bm=sh_bm, sh_tn2=sh_tn2, sh_spread=sh_spread,
     )
     _run_compiled(
         fn,

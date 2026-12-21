@@ -205,7 +205,7 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
 # quant tasks at 33-57; 64: the router with appended quant tasks at 58-64;
 # the id-rows GEMMs of the BF16 entry with shared weights at 16-96: 16 / 17 / 33 their 64 / 128 /
 # 256 pair slots, 65 their 512 slots; 16 and 17 the two shared down-tile widths).
-WARM_UP_TOKENS = (2, 8, 9, 12, 15, 16, 17, 33, 64, 65, 128, 129, 192, 193, 256, 257, 384, 385, 512,
+WARM_UP_TOKENS = (2, 8, 9, 12, 15, 16, 17, 32, 33, 64, 65, 128, 129, 192, 193, 256, 257, 384, 385, 512,
                   513, 640, 641, 768, 769, 1408, 1536, 1537, 2048, 2049, 3584, 3841, 4096, 4097, 5377, 7681, 8192, 8193, 10881, 16384, 16385,
                   32768)
 

@@ -7,7 +7,7 @@ from .sort_a16w4 import moe_sort_a16w4
 from .common.launch import _run_compiled
 
 INLINE_SORT_MAX = 16
-ID_ROWS_FROM, ID_ROWS_MAX = 16, 96
+ID_ROWS_FROM, ID_ROWS_MAX = 17, 64
 _ENABLE_V1_MOE = os.getenv("M31_V1_MOE", "1") != "0"
 _ENABLE_V8_ID_CHAIN = os.getenv("M31_V8_ID_CHAIN", "1") != "0"
 _ENABLE_V16_FUSED_MOE = os.getenv("M31_V16_FUSED_MOE", "1") != "0"
@@ -15,7 +15,7 @@ _V24_SMALL_MAX = int(os.getenv("M31_V24_MOE_SMALL_MAX", "768"))
 
 
 def id_rows_for(n):
-    return ID_ROWS_FROM <= n <= ID_ROWS_MAX
+    return _ENABLE_V8_ID_CHAIN and n in (32, 64)
 
 
 def id_pairs_for(n):
@@ -26,7 +26,7 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
                  inline=None, id_rows=False):
     xq, xs = x_quant
     n = xq.shape[0]
-    selected_kw, selected_bm = small_config_for(n)
+    selected_kw, selected_bm = small_config_for(n, id_rows=id_rows)
     if kw is None:
         kw = selected_kw
     if bm is None:
@@ -52,7 +52,7 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
     else:
         from .gemm1_a4w4_small import compile_gemm1_shared_first
         from .gemm2_a4w4_small import compile_gemm2_shared_first as get_gemm2_sf
-        _fused_min_s = 129 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 257
+        _fused_min_s = 17 if os.getenv("M31_V45_MOE_FUSED_LOWBS", "1") != "0" else (129 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 257)
         _sh_tn_s = shared_g2_columns_for(n)
         _use_compact_pm = (
             _ENABLE_V16_FUSED_MOE
@@ -103,15 +103,16 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
                       sh_out.view(-1), n, rows, _nsh_down, stream)
         return out, sh_out
 
-    _fused_min = 129 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 257
+    _fused_min = 17 if os.getenv("M31_V45_MOE_FUSED_LOWBS", "1") != "0" else (129 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 257)
     if _ENABLE_V16_FUSED_MOE and not inline and not id_rows and kw == 4 and tn == 256 and sh_tn == 256 and _fused_min <= n <= _V24_SMALL_MAX and bm == 32:
-        if os.getenv("M31_V23_MOE_KW1", "1") != "0" and 289 <= n <= _V24_SMALL_MAX and _use_compact_pm:
+        if os.getenv("M31_V23_MOE_KW1", "1") != "0" and _use_compact_pm:
             from .m31_moe_fused_bm32_kw1 import a4w4_experts_fused_kw
-            _tn2 = 512 if (n >= 384 and os.getenv("M31_V32_MOE_H512", "1") != "0") else 256
+            _sh_kw = 4 if n <= 128 else 2
             return a4w4_experts_fused_kw(
                 xq, xs, w13, w2, scales, ids2, wt, eids, nv, q8, s8, sw,
                 rows=rows, q=q, s=s, out=out, hq=hq, hs=hs, sh_out=sh_out, stream=stream,
-                kw1=1, tn2=_tn2, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=(n >= 384), pf2_g2=True,
+                kw1=1, tn2=512, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=False, pf2_g2=True,
+                sh_kw=_sh_kw, sh_bm=32, sh_tn2=512, sh_spread=True,
             )
         from .m31_moe_fused_bm32 import a4w4_experts_fused
         return a4w4_experts_fused(
@@ -204,6 +205,12 @@ def shared_fold_down_rows_for(sh_bm, bm):
     return min(sh_bm, bm)
 
 
-def small_config_for(n):
+def small_config_for(n, *, id_rows=None):
+    if id_rows is None:
+        id_rows = id_rows_for(n)
+    if n <= INLINE_SORT_MAX or id_rows:
+        return 4, 16
+    if os.getenv("M31_V45_MOE_FUSED_LOWBS", "1") != "0" and _ENABLE_V16_FUSED_MOE:
+        return 4, 32
     _bm16_max = 128 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 256
     return 4, (16 if n <= _bm16_max else 32)
