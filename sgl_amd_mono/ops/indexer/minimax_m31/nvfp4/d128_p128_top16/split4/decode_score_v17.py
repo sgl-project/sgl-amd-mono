@@ -156,7 +156,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
     NR_LOG = NR.bit_length() - 1
     NG = (HEADS * QL + 15) // 16
     tk_tag = "_tkpp" if topk else ""
-    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v25b{tk_tag}_cm{_CODE_CM}_h{HALF_MAX}"
+    name = f"nvfp4_fp8mfma_index_score_rank_owned_push_d128_p128_r{HEADS * QL}h4_v41{tk_tag}_cm{_CODE_CM}_h{HALF_MAX}"
     if small:
         name += "_n32"
 

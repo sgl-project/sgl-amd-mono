@@ -39,7 +39,8 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
     if bm == 128:
         from .gemm1_a4w4_bm128_half_rows import compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1
         from .gemm2_a4w4_bm128 import compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2
-        k1 = _compile_g1(E=E, BLOCK_M=128, signal=True)
+        _w13_nt = (n_tokens <= 1536)
+        k1 = _compile_g1(E=E, BLOCK_M=128, signal=True, w13_nt=_w13_nt)
         g2_kw = dict(n_tokens=n_tokens, n_split=n_split)
         if adaptive:
             from .gemm2_a4w4_bm128_adaptive import compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2
@@ -62,7 +63,9 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
     N_CTAS = k1.n_ctas
     t1, s1 = k1.lds_bytes
     t2, s2, stg, n_sids = k2.lds_bytes
-    name = f"kernel_gemm12_mxfp4_h6144_i768_bm{bm}" + k2.kernel_name[len(stem):] + f"_ns{n_split}_g1_half_rows"
+    name = f"kernel_gemm12_mxfp4_h6144_i768_bm{bm}_v41" + k2.kernel_name[len(stem):] + (
+        "_w13nt" if (bm == 128 and n_tokens <= 1536) else ""
+    ) + f"_ns{n_split}_g1_half_rows"
 
     if bm == 256:
         _mtag = "_mall" if (os.getenv("M31_V18_PREFILL_W13_MALL", "0") != "0") else ""

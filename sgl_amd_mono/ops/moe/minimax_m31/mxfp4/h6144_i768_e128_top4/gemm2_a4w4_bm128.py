@@ -476,12 +476,16 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                 _a0n = [None] * NA
                 _b0n = [None] * NB
                 _b1n = [None] * NB
-                # A and B of step kc + 2 (B of tile nt + 1 from kc = K_ITERS - 2 on)
+                # A and B of step kc + 2 (B of tile nt + 1 from kc = K_ITERS - 2 on); clamp past-end prefetches OOB
                 ka = (kc + 2) % K_ITERS
                 kb = (kc + B_STAGES) % K_ITERS
                 nt_b = nt + fx.Int32((kc + B_STAGES) // K_ITERS)
-                a_off = fx.Int32(ka * A_K_STEP)
-                b_off = _n_glob(nt_b) * fx.Int32(B_TILE_BYTES) + fx.Int32(kb * B_K_STEP)
+                in_b = nt_b < fx.Int32(NT)
+                a_off = in_b.select(fx.Int32(ka * A_K_STEP), a_oob)
+                b_off = in_b.select(
+                    _n_glob(nt_b) * fx.Int32(B_TILE_BYTES) + fx.Int32(kb * B_K_STEP),
+                    fx.Int32(W2_BYTES),
+                )
 
                 _scn = [None, None, None, None]
                 _rd_scn = _read_scale_thunks(nt, kc + 1, _scn)
@@ -715,7 +719,7 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
             # the redundant loads of the tile after the last one must land before the LDS is handed on
             wait_barrier(0)
 
-    @flyc.kernel(name="kernel_gemm2_mxfp4_h6144_i768_bm128" + probe_suffix)
+    @flyc.kernel(name="kernel_gemm2_mxfp4_h6144_i768_bm128_v41" + probe_suffix)
     def kernel_gemm2_mxfp4_h6144_i768_bm128(
         A: fx.Tensor,
         W2: fx.Tensor,

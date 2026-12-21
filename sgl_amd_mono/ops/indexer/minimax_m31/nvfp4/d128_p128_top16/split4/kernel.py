@@ -38,15 +38,14 @@ def _gptr(addr):
 
 
 def _flag_read(addr):
-    """An atomic add of 0 at system scope (never hoisted out of a spin loop)."""
+    """A monotonic system-scope load (never hoisted out of a spin loop; zero L2 atomic RMW contention)."""
     return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
+        _llvm.LoadOp(
+            T.i32,
             _gptr(addr).llvm_ptr,
-            fx.Int32(0).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="",
             alignment=4,
+            ordering=_llvm.AtomicOrdering.monotonic,
+            syncscope="",
         ).result
     )
 

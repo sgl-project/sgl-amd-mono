@@ -36,6 +36,20 @@ def _global_atomic_agent(op, addr_i64, value):
     )
 
 
+def _global_load_agent(addr_i64):
+    """Read-only monotonic device-scope load on global i32 (no L2 atomic RMW contention during spin)."""
+    ptr = _global_i32_ptr(addr_i64)
+    return fx.Int32(
+        llvm.LoadOp(
+            T.i32,
+            ptr.llvm_ptr,
+            alignment=4,
+            ordering=llvm.AtomicOrdering.monotonic,
+            syncscope="agent",
+        ).result
+    )
+
+
 def global_atomic_add_agent(addr_i64, value):
     """``old = *addr; *addr += value`` on a global i32, device (agent) scope, relaxed."""
     return _global_atomic_agent(llvm.AtomicBinOp.add, addr_i64, value)
@@ -50,10 +64,10 @@ def wait_ready(addr, need, consumers):
     launch touched their lines before the wait; an agent acquire (``buffer_inv sc1``) per tile cost +13 us at 8 tokens
     and +76 us at 32 (it invalidates the XCD's L2 each time)."""
     if fx.thread_idx.x == 0:
-        got = global_atomic_add_agent(addr, 0)
+        got = _global_load_agent(addr)
         while got < need:
             rocdl.s_sleep(2)
-            got = global_atomic_add_agent(addr, 0)
+            got = _global_load_agent(addr)
         old = global_atomic_add_agent(addr + fx.Int64(4), 1)
         if old == consumers - 1:
             _global_atomic_agent(llvm.AtomicBinOp.xchg, addr, 0)
@@ -67,13 +81,7 @@ def poll_ready(addr, cpol=SC1):
     rsrc = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=8)
     off = (fx.thread_idx.x == 0).select(fx.Int32(0), fx.Int32(0x7FFFFFF0))
     return fx.Int32(
-        llvm.call_intrinsic(
-            T.i32,
-            "llvm.amdgcn.raw.ptr.buffer.atomic.add.i32",
-            [_raw(fx.Int32(0)), _raw(rsrc), _raw(off), _raw(fx.Int32(0)), _raw(fx.Int32(cpol))],
-            [],
-            [],
-        )
+        buffer_ops.buffer_load(rsrc, off, vec_width=1, dtype=fx.Int32, cache_modifier=cpol)
     )
 
 
@@ -83,7 +91,7 @@ def wait_ready_from(addr, need, consumers, got):
     if fx.thread_idx.x == 0:
         while got < need:
             rocdl.s_sleep(2)
-            got = global_atomic_add_agent(addr, 0)
+            got = _global_load_agent(addr)
         old = global_atomic_add_agent(addr + fx.Int64(4), 1)
         if old == consumers - 1:
             _global_atomic_agent(llvm.AtomicBinOp.xchg, addr, 0)

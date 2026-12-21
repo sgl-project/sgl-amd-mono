@@ -138,7 +138,7 @@ def compile_sglang_fp8_sparse_decode(
     XCD_GROUP = xcd_group
     PART_SCOPE = 0 if XCDS else AGENT_SCOPE
     name = (
-        f"sglang_v26_fp8_sparse_decode_s{SPLITS}"
+        f"sglang_v41_fp8_sparse_decode_s{SPLITS}"
         + (f"_xcd{XCDS}" if XCDS else "")
         + (f"_xg{XCD_GROUP}" if (XCDS and XCD_GROUP != 8) else "")
         + ("_mxfp8" if quant else "_bf16")
@@ -292,10 +292,10 @@ def compile_sglang_fp8_sparse_decode(
             vsc_base_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + (n // 8)
             v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
 
-            def load_block(pg):
+            def load_block(pg, live_flag):
                 pg_r = buffer_ops.create_buffer_resource_from_addr(
                     arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
-                    num_records_bytes=fx.Int64(_SLAB_BYTES),
+                    num_records_bytes=live_flag.select(fx.Int64(_SLAB_BYTES), fx.Int64(0)),
                 )
                 kd0 = fx.Vector(_buf_load_off(pg_r, k_base_v, vec_width=4, soffset_bytes=0))
                 kd1 = fx.Vector(_buf_load_off(pg_r, k_base_v, vec_width=4, soffset_bytes=4 * 64))
@@ -414,7 +414,7 @@ def compile_sglang_fp8_sparse_decode(
 
             init = [vmask, neg_inf, fx.Float32(0.0)]
             init += [zero4 for _ in range_constexpr(NDT)]
-            init += load_block(page_of(slot_at(vmask)))
+            init += load_block(page_of(slot_at(vmask)), vmask != fx.Int64(0))
             if const_expr(PREFETCH):
                 fx.gpu.barrier()
             init.append(neg_inf)
@@ -434,13 +434,13 @@ def compile_sglang_fp8_sparse_decode(
                 r_t = fx.Float32(st_[n_st + RAW])
                 nv_a = fx.Int32(fx.rocdl.readlane(T.i32, nvalid_reg, slot_at(rem)))
                 rem_b = rem & (rem - fx.Int64(1))
-                raw_b = load_block(page_of(slot_at(rem_b)))
+                raw_b = load_block(page_of(slot_at(rem_b)), rem_b != fx.Int64(0))
                 fx.rocdl.sched_barrier(0)
                 kf_a = dequant_k(raw_a)
                 vf_a = dequant_v(raw_a)
                 rem_n = rem_b & (rem_b - fx.Int64(1))
                 fx.rocdl.sched_barrier(0)
-                raw_n = load_block(page_of(slot_at(rem_n)))
+                raw_n = load_block(page_of(slot_at(rem_n)), rem_n != fx.Int64(0))
                 fx.rocdl.sched_barrier(0)
                 m_t, r_t, l_t, o_t = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, r_t, l_t, o_t)
                 nv_b = fx.Int32(fx.rocdl.readlane(T.i32, nvalid_reg, slot_at(rem_b)))
@@ -603,7 +603,7 @@ def compile_sglang_fp8_sparse_decode(
 def compile_sglang_fp8_sparse_quad(quant: bool = True):
     """4-rows-per-WG page-union FP8-MFMA NVFP4 sparse decode on SGLang's 18,432 B single-slab KV layout."""
     tpr = 2
-    name = "sglang_v26_fp8_sparse_quad" + ("_mxfp8" if quant else "_bf16")
+    name = "sglang_v41_fp8_sparse_quad" + ("_mxfp8" if quant else "_bf16")
 
     @fx.struct
     class Shared:
@@ -709,10 +709,10 @@ def compile_sglang_fp8_sparse_quad(quant: bool = True):
         vsc_base_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + (n // 8)
         v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
 
-        def load_page(pg):
+        def load_page(pg, live_flag):
             pr = buffer_ops.create_buffer_resource_from_addr(
                 arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
-                num_records_bytes=fx.Int64(_SLAB_BYTES),
+                num_records_bytes=live_flag.select(fx.Int64(_SLAB_BYTES), fx.Int64(0)),
             )
             kd0 = fx.Vector(_buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=0))
             kd1 = fx.Vector(_buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=4 * 64))
@@ -752,7 +752,7 @@ def compile_sglang_fp8_sparse_quad(quant: bool = True):
             return (pg >= 0).select(pg, fx.Int32(0))
 
         page0 = page_at(valid)
-        raw0 = load_page(page0)
+        raw0 = load_page(page0, valid != fx.Int64(0))
         fx.rocdl.sched_barrier(0)
 
         def tab(sc):
@@ -831,7 +831,7 @@ def compile_sglang_fp8_sparse_quad(quant: bool = True):
             duplicates = fx.Int64(fx.rocdl.ballot(T.i64, lane_page == page))
             rem = rem & ~duplicates
             page_next = page_at(rem)
-            raw_next = load_page(page_next)
+            raw_next = load_page(page_next, rem != fx.Int64(0))
             kf, vf = dequant(raw)
             hits = duplicates
             for t in range_constexpr(TOK_PER_WG):
@@ -954,11 +954,11 @@ def compile_sglang_fp8_sparse_group(
     ACTIVE_LANES = TPW * SLOTS_PER_SPLIT  # 32 for dual_s1/quad_s2, 16 for dual_s2, 64 for quad_s1
     ROUNDS = 1 if TPW == 2 else 2
     DT_PER_ROUND = NDT // ROUNDS  # 8 for dual (1-round!), 4 for quad (2-round)
-    TPR = 2
+    O_SLOTS = NW * TPW * DT_PER_ROUND * 64
     XCD_SWIZ = xcds == 8
     REQ_WGS = 8 // TPW  # 4 for dual, 2 for quad (keep 8-token gamma=7 request on same XCD)
     name = (
-        f"sglang_v27_fp8_sparse_t{TPW}_s{SPLITS}"
+        f"sglang_v41_fp8_sparse_t{TPW}_s{SPLITS}"
         + (f"_xcd{xcds}" if XCD_SWIZ else "")
         + ("_mxfp8" if quant else "_bf16")
     )
@@ -966,7 +966,7 @@ def compile_sglang_fp8_sparse_group(
     @fx.struct
     class Shared:
         lut: fx.Array[fx.Int64, 256, 32]
-        o: fx.Array[fx.Int32, NW * TPR * NDT * 64 * 4, 16]
+        o: fx.Array[fx.Int32, O_SLOTS * 4, 16]
         ml: fx.Array[fx.Float32, NW * TPW * 2 * 64, 16]
         ticket: fx.Array[fx.Int32, NW, 16]
 
@@ -1029,7 +1029,7 @@ def compile_sglang_fp8_sparse_group(
             neg_inf = fx.Float32(float("-inf"))
 
             lds = fx.logical_divide(
-                fx.make_view(fx.recast_iter(fx.Int32, smem.o.ptr), fx.make_layout(NW * TPR * NDT * 64 * 4, 1)),
+                fx.make_view(fx.recast_iter(fx.Int32, smem.o.ptr), fx.make_layout(O_SLOTS * 4, 1)),
                 fx.make_layout(4, 1),
             )
             lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
@@ -1080,10 +1080,10 @@ def compile_sglang_fp8_sparse_group(
             vsc_base_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + (n // 8)
             v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
 
-            def load_page_g(pg):
+            def load_page_g(pg, live_flag):
                 pr = buffer_ops.create_buffer_resource_from_addr(
                     arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
-                    num_records_bytes=fx.Int64(_SLAB_BYTES),
+                    num_records_bytes=live_flag.select(fx.Int64(_SLAB_BYTES), fx.Int64(0)),
                 )
                 kd0 = fx.Vector(_buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=0))
                 kd1 = fx.Vector(_buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=4 * 64))
@@ -1125,7 +1125,7 @@ def compile_sglang_fp8_sparse_group(
                 return (pg >= 0).select(pg, fx.Int32(0))
 
             page0 = page_at_g(valid)
-            raw0 = load_page_g(page0)
+            raw0 = load_page_g(page0, valid != fx.Int64(0))
             fx.rocdl.sched_barrier(0)
 
             def tab_g(sc):
@@ -1205,7 +1205,7 @@ def compile_sglang_fp8_sparse_group(
                 duplicates = fx.Int64(fx.rocdl.ballot(T.i64, lane_page == page))
                 rem = rem & ~duplicates
                 page_next = page_at_g(rem)
-                raw_next = load_page_g(page_next)
+                raw_next = load_page_g(page_next, rem != fx.Int64(0))
                 kf, vf = dequant_g(raw)
                 hits = duplicates
                 for t in range_constexpr(TPW):

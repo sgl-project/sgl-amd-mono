@@ -32,7 +32,8 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*,n_tokens,adaptive,shared_
     else:
         from .gemm2_a4w4_bm128 import compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2
         g2_kw=dict(n_tokens=n_tokens,n_split=6)
-    k1=_compile_g1(E=128,BLOCK_M=128,signal=True)
+    _w13_nt = (n_tokens <= 1536)
+    k1=_compile_g1(E=128,BLOCK_M=128,signal=True,w13_nt=_w13_nt)
     stem="kernel_gemm2_mxfp4_h6144_i768_bm128"
     n_ready = getattr(k1, "ready_per_block", k1.n_tiles_n * 4)
     k2 = _compile_g2(E=E, topk=topk, wait_for=n_ready, **g2_kw)
@@ -47,7 +48,8 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*,n_tokens,adaptive,shared_
     sh1=compile_shared_gemm1_a8w8_write_through(tiles=shared_tiles)
     sh2=_gemm2((4,4),nt=shared_nt)
     SHARED_SUB_SPLIT=sh1.sub_split
-    name=(f"kernel_gemm12_a4w4_shared_a8w8_h6144_i768"+k2.kernel_name[len(stem):]
+    name=(f"kernel_gemm12_a4w4_shared_a8w8_h6144_i768_v41"+k2.kernel_name[len(stem):]
+          +("_w13nt" if _w13_nt else "")
           +f"_st{shared_tiles[0]}x{shared_tiles[1]}"+("_nt" if shared_nt else ""))
 
     # GEMM1 = tiles + scale slots + claim words, GEMM2 = tiles + scale slots + staging + ids. If both side by side
