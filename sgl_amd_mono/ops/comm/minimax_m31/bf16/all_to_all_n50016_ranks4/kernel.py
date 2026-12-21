@@ -64,7 +64,7 @@ def compile_pull(pull_wgs=32, out_fp32=False):
             while (val - seq) < 0:
                 val = _flag_read(flag)
         fx.gpu.barrier()
-        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
         lo = fx.Int32(0)
         for r in range_constexpr(WORLD):
             lo = lo + (i32_rank > r).select(fx.Int32(counts[r]), fx.Int32(0))

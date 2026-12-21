@@ -105,10 +105,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                         fx.rocdl.s_sleep(1)
                         f = _flag_load_sys(fa)
             fx.gpu.barrier()
-            if const_expr(fence):
-                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
-            else:
-                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
+            _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
             n_units = i32_rows * ROW_UNITS
             groups = (i32_rows + 31) // 32
             src_a = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off

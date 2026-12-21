@@ -44,7 +44,7 @@ def compile_device_pull2(pull_wgs: int = 64):
             while f < i32_seq:
                 f = _flag_read(fa)
         fx.gpu.barrier()
-        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
         src_base = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + slot_off
         ds = (arg_d0, arg_d1)
         offs = (arg_off0, arg_off1)
@@ -123,7 +123,7 @@ def compile_device_pull6(pull_wgs: int = 64):
             while f < i32_seq:
                 f = _flag_read(fa)
         fx.gpu.barrier()
-        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
         src_base = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + slot_off
         ds = (arg_d0, arg_d1, arg_d2, arg_d3, arg_d4, arg_d5)
         offs = (arg_off0, arg_off1, arg_off2, arg_off3, arg_off4, arg_off5)

@@ -228,7 +228,7 @@ def compile_slots4_direct_push_norm_v29(nwg: int = 224):
                 while rf < i32_seq:
                     rf = _flag_read_agent(my_c + DP_READY_OFF)
         fx.gpu.barrier()
-        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
 
         # ---- Phase 2: Fused Sum4-INT8 + Residual + Gemma RMSNorm + MXFP8 Quant ----
         smem = fx.SharedAllocator().allocate(Shared).peek()
