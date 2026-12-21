@@ -175,16 +175,23 @@ def _gemm2_full(tiles=(4, 4), *, nt=True):
 def shared_dense_full(q, s, w_full, *, scales_tiled=False, stream=None):
     """Run replicated TP1 shared expert locally on [m, 6144] MXFP8 codes/scales -> [m, 6144] bf16."""
     m = q.shape[0]
+    cur = torch.cuda.current_stream(q.device)
+    side = stream is not None and stream != cur
     if stream is None:
-        stream = torch.cuda.current_stream(q.device)
+        stream = cur
     if scales_tiled:
         ss = s
     else:
         ss = torch.empty(((m + 31) // 32 * 32, 192), device=q.device, dtype=torch.uint8)
+        if side:
+            ss.record_stream(stream)
         _run_compiled(_shuffle_scales(6144), s.view(-1), ss.view(-1), m, stream)
     hq = torch.empty((m, _I_FULL), device=q.device, dtype=torch.uint8)
     hs = torch.empty(((m + 31) // 32 * 32, _I_FULL // 32), device=q.device, dtype=torch.uint8)
     out = torch.empty((m, 6144), device=q.device, dtype=torch.bfloat16)
+    if side:
+        for t in (q, s, hq, hs, out):
+            t.record_stream(stream)
     i8 = lambda t: t.view(torch.int8).view(-1)
     g1 = _gemm1_full((4, 2))
     g2 = _gemm2_full((4, 2) if m <= 1024 else (4, 4), nt=True)

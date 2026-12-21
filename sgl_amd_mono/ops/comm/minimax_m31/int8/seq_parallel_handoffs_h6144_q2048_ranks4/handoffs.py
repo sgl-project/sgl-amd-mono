@@ -55,6 +55,14 @@ MIN_TOKENS = 2048
 MIN_ROWS = MIN_TOKENS // WORLD
 _FP8 = torch.float8_e4m3fn
 
+# V43 local-shared routed-only gather payload: 3296 B/row (-55% vs _COMPACT's 7328 B/row)
+_ROUTED = (
+    (H // 2, torch.uint8),   # routed MXFP4 codes
+    (H // 32, torch.uint8),  # routed MXFP4 scales
+    (4, torch.float32),      # top-4 weights
+    (4, torch.int32),        # top-4 ids
+)
+
 # MoeInputCompact's fields in gather order: (columns, dtype)
 _COMPACT = (
     (H // 32, torch.uint8),  # routed (MXFP4) scales
@@ -207,6 +215,9 @@ class SeqParallelHandoffs:
         self._qkv_seq = 0
         self._qkv_pools = None
         self._qkv_pull_k = None
+        self._ev_shared_start = torch.cuda.Event()
+        self._ev_shared_done = torch.cuda.Event()
+        self._shared_pending = False
         if os.getenv("M31_V21_QKV_A2A", "1") != "0":
             from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.m31_a2a_qkv_v21 import (
                 compile_fence_pull_a2a_3peers,
@@ -249,10 +260,18 @@ class SeqParallelHandoffs:
         q, s = shard_compute("input", x)
         return self._qkv_gemm_and_a2a(rows, q, s, w_full, ws_full)
 
-    def ffn_norm_qkv_a2a(self, ffn_out, residual, norm_weight, eps, w_full, ws_full):
+    def ffn_norm_qkv_a2a(self, ffn_out, residual, norm_weight, eps, w_full, ws_full, shared_local=None):
         rows = residual.shape[0]
         if isinstance(ffn_out, tuple):
-            q, s, r = self.rs.slots4_reduce_scatter_add_rmsnorm_mxfp8(*ffn_out, residual, norm_weight, eps)
+            if shared_local is not None:
+                if self._shared_pending:
+                    torch.cuda.current_stream(self.device).wait_event(self._ev_shared_done)
+                    self._shared_pending = False
+                q, s, r = self.rs.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
+                    ffn_out[0], shared_local, residual, norm_weight, eps
+                )
+            else:
+                q, s, r = self.rs.slots4_reduce_scatter_add_rmsnorm_mxfp8(*ffn_out, residual, norm_weight, eps)
         else:
             from sgl_amd_mono.ops.norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.add_rmsnorm import gemma_add_rmsnorm_mxfp8_row_major
             q, s, r = gemma_add_rmsnorm_mxfp8_row_major(
@@ -284,7 +303,20 @@ class SeqParallelHandoffs:
             # the consumer of the gathered payload: its compact partials mode
             mxfp4_moe(compact, moe_weights, return_partials=True)
             if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
-                shard_compute("moe_local_shared", codes, sc, o_weight, o_scale, x, w, 1e-6, moe_weights=moe_weights)
+                from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4 import MoeInput
+                local_m, _ = shard_compute("moe_local_shared", codes, sc, o_weight, o_scale, x, w, 1e-6, moe_weights=moe_weights)
+                # Warm up routed-only MoeInput path (shared_codes=None) at gathered size (WORLD * MIN_ROWS = 2048 >= 513)
+                mxfp4_moe(
+                    MoeInput(
+                        local_m.routed_codes.repeat(WORLD, 1),
+                        local_m.routed_scales.repeat(WORLD, 1),
+                        local_m.topk_weights.repeat(WORLD, 1),
+                        local_m.topk_ids.repeat(WORLD, 1),
+                        None,
+                        None,
+                    ),
+                    moe_weights, return_partials=True,
+                )
         torch.accelerator.synchronize()
 
     def _gathered(self, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
@@ -315,14 +347,41 @@ class SeqParallelHandoffs:
         send[t:].zero_()
         return self.a2a.all_to_all_unpack_shuffled(coll, send)
 
-    def attention_moe(self, attn_output, o_weight, o_scale, residual, norm_weight, eps, moe_weights):
+    def attention_moe(self, attn_output, o_weight, o_scale, residual, norm_weight, eps, moe_weights, shared_full=None):
         """The o_proj, the post-attention norm and the MoE input preparation of this rank's rows (``residual`` its
-        ``[rows, H]`` residual shard) -> (``MoeInputCompact`` of every token, the new residual shard)."""
-        from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4 import MoeInputCompact
+        ``[rows, H]`` residual shard) -> (``MoeInputCompact`` or routed-only ``MoeInput`` + ``shared_local``, new residual)."""
+        from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4 import MoeInput, MoeInputCompact
 
         rows = residual.shape[0]
-        outs = [self._gathered(rows, cols, dtype) for cols, dtype in _COMPACT]
         xq, xs = self._unpacked(attn_output, rows)
+        if shared_full is not None:
+            from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4.shared_dense import shared_dense_full
+            from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4.shared_expert import side_stream
+
+            local, r = shard_compute(
+                "moe_local_shared", xq, xs, o_weight, o_scale, residual, norm_weight, eps, moe_weights=moe_weights
+            )
+            rfields = [local.routed_codes, local.routed_scales, local.topk_weights, local.topk_ids]
+            outs = [self._gathered(rows, cols, dtype) for cols, dtype in _ROUTED]
+            sh_box = [None]
+            _use_side = os.getenv("M31_V43_SHARED_SIDE_STREAM", "1") != "0"
+
+            def _run_shared():
+                if _use_side:
+                    cur = torch.cuda.current_stream(self.device)
+                    ss = side_stream(self.device)
+                    self._ev_shared_start.record(cur)
+                    ss.wait_event(self._ev_shared_start)
+                    sh_box[0] = shared_dense_full(local.shared_codes, local.shared_scales, shared_full, stream=ss)
+                    self._ev_shared_done.record(ss)
+                    self._shared_pending = True
+                else:
+                    sh_box[0] = shared_dense_full(local.shared_codes, local.shared_scales, shared_full)
+
+            self.ag.all_gather(outs, rfields, between=_run_shared)
+            return MoeInput(*outs, shared_codes=None, shared_scales=None), r, sh_box[0]
+
+        outs = [self._gathered(rows, cols, dtype) for cols, dtype in _COMPACT]
         local, r = shard_compute("moe", xq, xs, o_weight, o_scale, residual, norm_weight, eps, moe_weights=moe_weights)
         self.ag.all_gather(outs, list(local.tensors()))
         return MoeInputCompact(*outs), r
@@ -337,14 +396,22 @@ class SeqParallelHandoffs:
         _, _, r = self.norm_gather.norm_all_gather(h, residual, norm_weight, eps, q_out=codes, scale_out=scales)
         return codes, scales, r
 
-    def ffn_norm_gather(self, ffn_out, residual, norm_weight, eps):
+    def ffn_norm_gather(self, ffn_out, residual, norm_weight, eps, shared_local=None):
         """The FFN output of every token (MoE: ``(slots [4 rows, 4, H], shared [4 rows, H])``; dense: the bf16 partial
         ``[4 rows, H]``) -> reduce-scatter, the next layer's input norm + MXFP8 quant on this rank's rows, gathered:
         (codes ``[4 rows, H]``, scales, the new residual shard)."""
         rows = residual.shape[0]
         codes, scales = self._gathered(rows, H, _FP8), self._gathered(rows, H // 32, torch.uint8)
         if isinstance(ffn_out, tuple):
-            q, s, r = self.rs.slots4_reduce_scatter_add_rmsnorm_mxfp8(*ffn_out, residual, norm_weight, eps)
+            if shared_local is not None:
+                if self._shared_pending:
+                    torch.cuda.current_stream(self.device).wait_event(self._ev_shared_done)
+                    self._shared_pending = False
+                q, s, r = self.rs.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
+                    ffn_out[0], shared_local, residual, norm_weight, eps
+                )
+            else:
+                q, s, r = self.rs.slots4_reduce_scatter_add_rmsnorm_mxfp8(*ffn_out, residual, norm_weight, eps)
             self.ag.all_gather([codes, scales], [q, s])
         else:
             _, _, r = self.norm_gather.norm_all_gather(
