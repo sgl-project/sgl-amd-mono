@@ -2,7 +2,6 @@
 """Fused INT8-block32 wire codec for TP4 AR+Norm inside existing ROWB=12288B IPC slots.
 V16.3: Uses fast hardware `_rocdl.rcp` for BF16-scale reciprocal (eliminates IEEE fdiv).
 Bit-exact across all 4 TP ranks."""
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import rocdl as _rocdl
@@ -14,7 +13,7 @@ from .common import SYS, sel4
 
 ROWB = H * 2            # 12288 B existing IPC slot stride (zero reallocation)
 Q_DW = H // 4           # 1536 dwords = 6144 B plane Q
-_SCALE_STRIDE = int(os.getenv("M31_V18_AR_SCALE_STRIDE", "8"))  # 8 = 32B/vwave -> 384B (3 contiguous 128B lines)
+_SCALE_STRIDE = 8  # 8 = 32B/vwave -> 384B (3 contiguous 128B lines)
 MAGIC_RNE = 12582912.0  # 1.5 * 2^23: single-op RNE + two's complement int8 low byte
 BIAS_I8 = 8388736.0     # 2^23 + 128.0: exact unsigned-shift-safe int8 -> fp32
 SIGN_XOR = -2139062144  # 0x80808080

@@ -9,7 +9,7 @@ import torch
 from sgl_amd_mono.ops.common.warm_up import entry
 
 H, I, E, TOPK = 6144, 768, 128, 4
-_V24_SMALL_MAX = int(os.getenv("M31_V24_MOE_SMALL_MAX", "768"))
+_V24_SMALL_MAX = 768
 # upper token bound -> expert GEMM variant; one Quark-even MXFP4 activation quant at every M
 DISPATCH = (
     (_V24_SMALL_MAX, "a4w4_small"),

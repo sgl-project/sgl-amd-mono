@@ -27,7 +27,6 @@ selectors collects the done words and bumps the call count. Index-q flags and pe
 count (graph-safe).
 """
 
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
@@ -77,17 +76,11 @@ from ..score_prefill.kernel import (
     _xlane_max4_pair,
 )
 
-import os as _os
-
 # grid by rows per request and request count (graphs fix both): TP4 gfx950 sweeps (L=16K..336K)
 # BS<=16: g=256 (1 WG/CU, 1-pass SC_DONE, -134..-191 us/step); BS=56..128: g=256 (-81..-270 us/step).
 GRID_SMALL, GRID = 512, 1024
 GRID_SMALL_REQS = 32
-GRID_BY_QL = (
-    {4: ((16, 256), (40, 512), (128, 768)), 8: ((16, 256), (32, 512), (128, 768))}
-    if _os.getenv("M31_V23_SCORE_GRID_OPT", "1") != "0"
-    else {4: ((40, 512), (128, 768)), 8: ((32, 512), (64, 768))}
-)
+GRID_BY_QL = {4: ((16, 256), (40, 512), (128, 768)), 8: ((16, 256), (32, 512), (128, 768))}
 
 
 def grid_for(num_reqs: int, ql: int) -> int:
@@ -114,8 +107,8 @@ UNIT_MAX = 208
 HALF_MAX = 400
 # the fused top-k (one waiting workgroup per row, the standalone four-wave selector's body) up to this many rows: the
 # waiting workgroups slow the call as their count grows (128K M 40-128 -0.7..-1.0 us vs two launches)
-TK_MAX_ROWS = int(os.getenv("M31_V16_TK_MAX_ROWS", "0"))
-TK_MAX_WGS = int(os.getenv("M31_V16_TK_MAX_WGS", "255"))
+TK_MAX_ROWS = 0
+TK_MAX_WGS = 255
 # the fused tail's empty score word: a signaling-NaN payload, which no scorer arithmetic writes (MFMA, max and select
 # give quiet NaNs at most)
 MARKER = 0x7FA5A5A5

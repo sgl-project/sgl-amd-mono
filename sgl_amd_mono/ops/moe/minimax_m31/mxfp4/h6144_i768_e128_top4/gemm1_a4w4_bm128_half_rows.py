@@ -11,7 +11,6 @@ ready units.
 """
 
 import functools
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -73,10 +72,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(*, E: int, BLOCK_M: int = 128, signal: bo
             its m-block's ready counter at the next tile's tail wait (the last tile after the loop's final wait).
     """
     H, I = 6144, 768  # noqa: E741
-    if w13_nt is None:
-        _w13_nt = (os.getenv("M31_V18_PREFILL_W13_MALL", "1") == "0")
-    else:
-        _w13_nt = bool(w13_nt)
+    _w13_nt = False if w13_nt is None else bool(w13_nt)
     _w13_cm = " nt" if _w13_nt else ""
     assert BLOCK_M == 128
     N_CTAS = _cu_count()

@@ -29,10 +29,7 @@ Memory-Model & Ownership Hardening (CDNA4 / gfx950 MI350X):
      (zero cross-stream aliasing).
 """
 import functools
-import os
 import torch
-
-_V17_PIPE2 = os.getenv("M31_V17_SPARSE_PIPE2", "0") != "0"
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -600,21 +597,21 @@ def compile_neon_fused_hardened(
                 _, _, nv_a = offs_of(slot_at(rem))
                 rem_b = rem & (rem - fx.Int64(1))
                 pb0, pb1, nv_b = offs_of(slot_at(rem_b))
-                if const_expr(_V17_PIPE2):
+                if const_expr(fast_merge):
                     raw_b = [fx.Int32(0) for _ in range_constexpr(RAW)]
                     if rem_b != fx.Int64(0):
                         raw_b = load_block(pb0, pb1)
                     fx.rocdl.sched_barrier(0)
                     kf_a = dequant_k(raw_a)
-                    vf_a = dequant_v(raw_a, nv_a)
-                    res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
-                    m_t, l_t, o_t = res[0], res[1], res[2]
                     rem_n = rem_b & (rem_b - fx.Int64(1))
                     pn0, pn1, _ = offs_of(slot_at(rem_n))
                     raw_n = [fx.Int32(0) for _ in range_constexpr(RAW)]
                     if rem_n != fx.Int64(0):
                         raw_n = load_block(pn0, pn1)
                     fx.rocdl.sched_barrier(0)
+                    vf_a = dequant_v(raw_a, nv_a)
+                    res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
+                    m_t, l_t, o_t = res[0], res[1], res[2]
                     live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
                     kf_b = dequant_k(raw_b)
                     vf_b = dequant_v(raw_b, nv_b)
@@ -622,45 +619,23 @@ def compile_neon_fused_hardened(
                     m_t, l_t, o_t = res[0], res[1], res[2]
                     state = [rem_n, m_t, l_t] + o_t + raw_n
                 else:
-                    if const_expr(fast_merge):
-                        raw_b = [fx.Int32(0) for _ in range_constexpr(RAW)]
-                        if rem_b != fx.Int64(0):
-                            raw_b = load_block(pb0, pb1)
-                        fx.rocdl.sched_barrier(0)
-                        kf_a = dequant_k(raw_a)
-                        rem_n = rem_b & (rem_b - fx.Int64(1))
-                        pn0, pn1, _ = offs_of(slot_at(rem_n))
-                        raw_n = [fx.Int32(0) for _ in range_constexpr(RAW)]
-                        if rem_n != fx.Int64(0):
-                            raw_n = load_block(pn0, pn1)
-                        fx.rocdl.sched_barrier(0)
-                        vf_a = dequant_v(raw_a, nv_a)
-                        res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
-                        m_t, l_t, o_t = res[0], res[1], res[2]
-                        live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
-                        kf_b = dequant_k(raw_b)
-                        vf_b = dequant_v(raw_b, nv_b)
-                        res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
-                        m_t, l_t, o_t = res[0], res[1], res[2]
-                        state = [rem_n, m_t, l_t] + o_t + raw_n
-                    else:
-                        raw_b = load_block(pb0, pb1)
-                        fx.rocdl.sched_barrier(0)
-                        kf_a = dequant_k(raw_a)
-                        rem_n = rem_b & (rem_b - fx.Int64(1))
-                        pn0, pn1, _ = offs_of(slot_at(rem_n))
-                        fx.rocdl.sched_barrier(0)
-                        raw_n = load_block(pn0, pn1)
-                        fx.rocdl.sched_barrier(0)
-                        vf_a = dequant_v(raw_a, nv_a)
-                        res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
-                        m_t, l_t, o_t = res[0], res[1], res[2]
-                        live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
-                        kf_b = dequant_k(raw_b)
-                        vf_b = dequant_v(raw_b, nv_b)
-                        res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
-                        m_t, l_t, o_t = res[0], res[1], res[2]
-                        state = [rem_n, m_t, l_t] + o_t + raw_n
+                    raw_b = load_block(pb0, pb1)
+                    fx.rocdl.sched_barrier(0)
+                    kf_a = dequant_k(raw_a)
+                    rem_n = rem_b & (rem_b - fx.Int64(1))
+                    pn0, pn1, _ = offs_of(slot_at(rem_n))
+                    fx.rocdl.sched_barrier(0)
+                    raw_n = load_block(pn0, pn1)
+                    fx.rocdl.sched_barrier(0)
+                    vf_a = dequant_v(raw_a, nv_a)
+                    res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
+                    m_t, l_t, o_t = res[0], res[1], res[2]
+                    live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
+                    kf_b = dequant_k(raw_b)
+                    vf_b = dequant_v(raw_b, nv_b)
+                    res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
+                    m_t, l_t, o_t = res[0], res[1], res[2]
+                    state = [rem_n, m_t, l_t] + o_t + raw_n
                 results = yield [fx.as_ir_value(x) for x in state]
 
             ml = smem.ml.ptr
@@ -913,7 +888,7 @@ def flash_decode_nvfp4_fused(
 
     pay_page, pay_head, _ = k_cache.payload_strides()
     sc_page, sc_head, _ = k_cache.scale_strides()
-    _fm = (os.getenv("M31_V23_SPARSE_FAST_MERGE", "1") != "0") if fast_merge is None else bool(fast_merge)
+    _fm = True if fast_merge is None else bool(fast_merge)
     _rpx = 1 if (_fm and splits in (4, 8)) else (4 if splits == 8 else 8)
     tile_r = 8 * _rpx
     gx = ((batch_size + tile_r - 1) // tile_r) * tile_r * splits

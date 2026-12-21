@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP4 Dense FFN INT8-b32 AR + owned_residual + Phase-2 EXACT MXFP8 All-Gather (rows 128..1024).
 Replaces uncompressed BF16 AR on Layers 0, 1, 2 AND preserves the owned_residual invariant!"""
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
@@ -236,7 +235,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, use_e8m0: bool = False, owned_res: b
 
 def compile_ar_mxfp8_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res: bool = True):
     R = rpw
-    S = int(os.getenv("M31_V16_STREAM_S3", "3")) if R == 3 else sub_rows(R)
+    S = 3 if R == 3 else sub_rows(R)
     assert R % S == 0, (R, S)
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"

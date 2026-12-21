@@ -10,7 +10,6 @@ stream and graph capture.
 
 import ctypes
 import functools
-import os
 import struct
 import threading
 
@@ -243,9 +242,8 @@ def warmup_sglang(device: torch.device) -> None:
         _k_wave_launcher(rows, True)
     for tp, sk in ((1, 3), (2, 2), (1, 2)):
         _reduce_launcher(tp, sk, True)
-    if os.getenv("M31_V25_FUSED_QKV_LARGE", "1") != "0":
-        for cfg in ((3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
-            _fused_large_launcher(*cfg)
+    for cfg in ((3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
+        _fused_large_launcher(*cfg)
 
 
 def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
@@ -272,11 +270,10 @@ def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
             _reduce(qkv, ins, eps, sglang_layout=True)
             return True
         return False
-    if os.getenv("M31_V25_FUSED_QKV_LARGE", "1") != "0":
-        cfg = _fused_large_cfg(m)
-        if cfg is not None:
-            _fused_large_run(activation, activation_scale, weight, weight_scale, m, ins, eps, cfg)
-            return True
+    cfg = _fused_large_cfg(m)
+    if cfg is not None:
+        _fused_large_run(activation, activation_scale, weight, weight_scale, m, ins, eps, cfg)
+        return True
     return False
 
 def mxfp8_qkv_norm_rope_nvfp4_insert(

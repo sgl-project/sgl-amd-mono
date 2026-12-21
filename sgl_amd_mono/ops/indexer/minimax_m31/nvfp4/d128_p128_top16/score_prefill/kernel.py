@@ -20,7 +20,6 @@ The DMA is the intrinsic (``_dma``), page ids a constant-space ``s_load`` (``pag
 more and ran 3-8% slower.
 """
 
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
@@ -194,10 +193,7 @@ def compile_score_prefill(heads: int, staged: bool):
     group as it completes); all sizes are runtime arguments."""
     assert heads in (1, 2, 4), heads
     H = heads
-    xcd_swizzle = os.getenv("M31_V18_SCORE_PREFILL_XCD", "1") != "0"
-    use_max3 = os.getenv("M31_V18_SCORE_PREFILL_MAX3", "1") != "0"
-    v18tag = ("_xcd" if xcd_swizzle else "") + ("_m3" if use_max3 else "")
-    name = f"nvfp4_fp8mfma_index_score_prefill_d128_p128_tq{TILE_Q}_h{H}" + ("" if staged else "_g4") + v18tag
+    name = f"nvfp4_fp8mfma_index_score_prefill_d128_p128_tq{TILE_Q}_h{H}" + ("" if staged else "_g4") + "_xcd_m3"
 
     @fx.struct
     class Shared:
@@ -233,12 +229,9 @@ def compile_score_prefill(heads: int, staged: bool):
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         l16, q16 = lane % 16, lane // 16
         n_wg = i32_qt * i32_nseg * i32_nb
-        if const_expr(xcd_swizzle):
-            # Bijective XCD-grouped swizzle: all qt tiles of a (b, seg) execute on the same XCD
-            per_xcd = (n_wg + fx.Int32(7)) // fx.Int32(8)
-            wid = (pid % fx.Int32(8)) * per_xcd + (pid // fx.Int32(8))
-        else:
-            wid = pid
+        # Bijective XCD-grouped swizzle: all qt tiles of a (b, seg) execute on the same XCD
+        per_xcd = (n_wg + fx.Int32(7)) // fx.Int32(8)
+        wid = (pid % fx.Int32(8)) * per_xcd + (pid // fx.Int32(8))
         q_tile = wid % i32_qt
         seg = (wid // i32_qt) % i32_nseg
         b = wid // (i32_qt * i32_nseg)
@@ -463,19 +456,12 @@ def compile_score_prefill(heads: int, staged: bool):
                         acc = accs[mt % 2]
                         for ni in range_constexpr(NI):
                             v = acc[ni]
-                            if const_expr(use_max3):
-                                xs = [
-                                    (vis[ni] >= mt * 16 + i).select(v[i], neg_inf) if const_expr(masked) else v[i]
-                                    for i in range_constexpr(4)
-                                ]
-                                m01 = _fmax3(run[ni], xs[0], xs[1])
-                                run[ni] = _fmax3(m01, xs[2], xs[3])
-                            else:
-                                for i in range_constexpr(4):
-                                    x = v[i]
-                                    if const_expr(masked):
-                                        x = (vis[ni] >= mt * 16 + i).select(x, neg_inf)
-                                    run[ni] = _maxf_nn(run[ni], x)
+                            xs = [
+                                (vis[ni] >= mt * 16 + i).select(v[i], neg_inf) if const_expr(masked) else v[i]
+                                for i in range_constexpr(4)
+                            ]
+                            m01 = _fmax3(run[ni], xs[0], xs[1])
+                            run[ni] = _fmax3(m01, xs[2], xs[3])
 
                     pend = []
                     a_next = read_a(0)

@@ -8,7 +8,6 @@ partials combine through two 64 KiB LDS exchanges, d-tiles 0-3 then 4-7, and all
 (no idle waves); every dimension keeps the wave 0..3 sum order. Q^T uses the same LDS during the page loop.
 """
 
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
@@ -19,9 +18,6 @@ from flydsl.expr.typing import Vector as Vec
 from .flydsl_utils import (
     LAZY_LOG2,
     _dequant_f16,
-    _dequant_k_f16,
-    _dequant_v_dt_f16,
-    _dequant_v_scales_f16,
     _exp2,
     _global_i32_ptr,
     _load_page,
@@ -84,12 +80,7 @@ def compile_nvfp4_f16mfma_gqa16_d128_p128_top16_tq4_dsplit(
         name += "_pack"
     if quant:
         name += "_quant"
-    split_kv = os.getenv("M31_V18_SPARSE_PREFILL_SPLIT_KV", "0") != "0"
-    xcd_swizzle = os.getenv("M31_V18_SPARSE_PREFILL_XCD", "1") != "0"
-    if split_kv:
-        name += "_skv"
-    if xcd_swizzle:
-        name += "_xcd"
+    name += "_xcd"
 
     @fx.struct
     class Shared:
@@ -121,12 +112,9 @@ def compile_nvfp4_f16mfma_gqa16_d128_p128_top16_tq4_dsplit(
         smem = fx.SharedAllocator().allocate(Shared).peek()
         tx = fx.thread_idx.x
         raw_bidx, kvh = fx.block_idx.x, fx.block_idx.y
-        if const_expr(xcd_swizzle):
-            n_wg = (i32_T + fx.Int32(TOK_PER_WG__4 - 1)) // fx.Int32(TOK_PER_WG__4)
-            per_xcd = (n_wg + fx.Int32(7)) // fx.Int32(8)
-            bidx = (raw_bidx % fx.Int32(8)) * per_xcd + (raw_bidx // fx.Int32(8))
-        else:
-            bidx = raw_bidx
+        n_wg = (i32_T + fx.Int32(TOK_PER_WG__4 - 1)) // fx.Int32(TOK_PER_WG__4)
+        per_xcd = (n_wg + fx.Int32(7)) // fx.Int32(8)
+        bidx = (raw_bidx % fx.Int32(8)) * per_xcd + (raw_bidx // fx.Int32(8))
         lane = tx % 64
         w = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         n, g = lane % 16, lane // 16
@@ -280,158 +268,75 @@ def compile_nvfp4_f16mfma_gqa16_d128_p128_top16_tq4_dsplit(
             rem = rem & ~hits
             page_next = page_at(rem)
             raw_next = load_page(page_next)
-            if const_expr(split_kv):
-                # Pass 1: K-only hw-scaled dequant + QK + softmax (frees 32+28 ArchVGPRs vs joint K+V)
-                kf = _dequant_k_f16(raw)
-                zero4_i32 = Vec.filled(4, 0, fx.Int32)
-                pfs = [zero4_i32 for _ in range_constexpr(TOK_PER_WG__4)]
-                t_hits = [
-                    (hits.shrui(fx.Int64(TOPK__16 * t)) & fx.Int64(0xFFFF)) != fx.Int64(0)
-                    for t in range_constexpr(TOK_PER_WG__4)
-                ]
-                for t in range_constexpr(TOK_PER_WG__4):
-                    m_t, l_t, o_t = m[t], l_run[t], o[t]
-                    pf_t = pfs[t]
-                    if t_hits[t]:
-                        qf = q_lds(t)
-                        a = []
-                        for st in range_constexpr(2):
-                            acc = zero4
-                            for ks in range_constexpr(NKS):
-                                acc = _mfma_f16(kf[st][ks], qf[ks], acc)
-                            a += [acc[e] for e in range_constexpr(4)]
-                        if page == diag[t]:
-                            a = [
-                                (key_off[i] <= lim[t]).select(a[i], neg_inf)
-                                for i in range_constexpr(8)
-                            ]
-                        mx = a[0]
-                        for i in range_constexpr(1, 8):
-                            mx = _maxf_nn(mx, a[i])
-                        if const_expr(lazy):
-                            m_new = m_t
-                            if fx.Int64(fx.rocdl.ballot(T.i64, mx * c > m_t + fx.Float32(LAZY_LOG2))) != fx.Int64(0):
-                                mc = _xlane4(mx, _maxf_nn) * c
-                                m_new = (mc > m_t + fx.Float32(LAZY_LOG2)).select(mc, m_t)
-                                alpha = _exp2(m_t - m_new)
-                                av = Vec.filled(4, alpha, fx.Float32)
-                                o_t = [x * av for x in o_t]
-                                l_t = l_t * alpha
-                            p = [_exp2(fx.math.fma(x, c, -m_new)) for x in a]
-                            ps = p[0]
-                            for i in range_constexpr(1, 8):
-                                ps = ps + p[i]
-                            l_t = l_t + ps
-                        else:
-                            m_new = _maxf_nn(m_t, _xlane4(mx, _maxf_nn) * c)
-                            if const_expr(p_f16):
-                                m_use = m_new
-                            else:
-                                m_use = (m_new == neg_inf).select(fx.Float32(0.0), m_new)
-                            alpha = _exp2(m_t - m_use)
-                            p = [_exp2(fx.math.fma(x, c, -m_use)) for x in a]
-                            ps = p[0]
-                            for i in range_constexpr(1, 8):
-                                ps = ps + p[i]
-                            l_t = l_t * alpha + ps
-                        if const_expr(p_f16):
-                            pf_t = Vec.from_elements(
-                                [_pk_f16(p[2 * j], p[2 * j + 1]) for j in range_constexpr(4)],
-                                fx.Int32,
-                            )
-                        else:
-                            pf_t = Vec.from_elements(
-                                [
-                                    _p_f16x_usub(_pk_bf16(p[2 * j], p[2 * j + 1]))
-                                    for j in range_constexpr(4)
-                                ],
-                                fx.Int32,
-                            )
-                        if const_expr(not lazy):
-                            if fx.Int64(fx.rocdl.ballot(T.i64, m_new != m_t)) != fx.Int64(0):
-                                av = Vec.filled(4, alpha, fx.Float32)
-                                o_t = [x * av for x in o_t]
-                        m_t = m_new
-                    m[t], l_run[t], o[t], pfs[t] = m_t, l_t, o_t, pf_t
-                # Pass 2: kf is now dead; stream V 1 d-tile (4 VGPRs) at a time across active tokens
-                vs = _dequant_v_scales_f16(raw)
-                for dt in range_constexpr(NDT):
-                    vf_dt = _dequant_v_dt_f16(raw, vs, dt)
-                    for t in range_constexpr(TOK_PER_WG__4):
-                        ot_d = o[t][dt]
-                        if t_hits[t]:
-                            ot_d = _mfma_f16(vf_dt, pfs[t], ot_d)
-                        o[t][dt] = ot_d
-            else:
-                kf, vf = _dequant_f16(raw)
-                for t in range_constexpr(TOK_PER_WG__4):
-                    m_t, l_t, o_t = m[t], l_run[t], o[t]
-                    if (hits.shrui(fx.Int64(TOPK__16 * t)) & fx.Int64(0xFFFF)) != fx.Int64(
-                        0
-                    ):
-                        qf = q_lds(t)
-                        a = []
-                        for st in range_constexpr(2):
-                            acc = zero4
-                            for ks in range_constexpr(NKS):
-                                acc = _mfma_f16(kf[st][ks], qf[ks], acc)
-                            a += [acc[e] for e in range_constexpr(4)]
-                        if page == diag[t]:
-                            a = [
-                                (key_off[i] <= lim[t]).select(a[i], neg_inf)
-                                for i in range_constexpr(8)
-                            ]
-                        mx = a[0]
-                        for i in range_constexpr(1, 8):
-                            mx = _maxf_nn(mx, a[i])
-                        if const_expr(lazy):
-                            m_new = m_t
-                            if fx.Int64(fx.rocdl.ballot(T.i64, mx * c > m_t + fx.Float32(LAZY_LOG2))) != fx.Int64(0):
-                                mc = _xlane4(mx, _maxf_nn) * c
-                                m_new = (mc > m_t + fx.Float32(LAZY_LOG2)).select(mc, m_t)
-                                alpha = _exp2(m_t - m_new)
-                                av = Vec.filled(4, alpha, fx.Float32)
-                                o_t = [x * av for x in o_t]
-                                l_t = l_t * alpha
-                            p = [_exp2(fx.math.fma(x, c, -m_new)) for x in a]
-                            ps = p[0]
-                            for i in range_constexpr(1, 8):
-                                ps = ps + p[i]
-                            l_t = l_t + ps
-                        else:
-                            m_new = _maxf_nn(m_t, _xlane4(mx, _maxf_nn) * c)
-                            if const_expr(p_f16):
-                                m_use = m_new
-                            else:
-                                m_use = (m_new == neg_inf).select(fx.Float32(0.0), m_new)
-                            alpha = _exp2(m_t - m_use)
-                            p = [_exp2(fx.math.fma(x, c, -m_use)) for x in a]
-                            ps = p[0]
-                            for i in range_constexpr(1, 8):
-                                ps = ps + p[i]
-                            l_t = l_t * alpha + ps
-                        if const_expr(p_f16):
-                            pf = Vec.from_elements(
-                                [_pk_f16(p[2 * j], p[2 * j + 1]) for j in range_constexpr(4)],
-                                fx.Int32,
-                            )
-                        else:
-                            pf = Vec.from_elements(
-                                [
-                                    _p_f16x_usub(_pk_bf16(p[2 * j], p[2 * j + 1]))
-                                    for j in range_constexpr(4)
-                                ],
-                                fx.Int32,
-                            )
-                        if const_expr(not lazy):
-                            if fx.Int64(fx.rocdl.ballot(T.i64, m_new != m_t)) != fx.Int64(0):
-                                av = Vec.filled(4, alpha, fx.Float32)
-                                o_t = [x * av for x in o_t]
-                        o_t = [
-                            _mfma_f16(vf[dt], pf, o_t[dt]) for dt in range_constexpr(NDT)
+            kf, vf = _dequant_f16(raw)
+            for t in range_constexpr(TOK_PER_WG__4):
+                m_t, l_t, o_t = m[t], l_run[t], o[t]
+                if (hits.shrui(fx.Int64(TOPK__16 * t)) & fx.Int64(0xFFFF)) != fx.Int64(
+                    0
+                ):
+                    qf = q_lds(t)
+                    a = []
+                    for st in range_constexpr(2):
+                        acc = zero4
+                        for ks in range_constexpr(NKS):
+                            acc = _mfma_f16(kf[st][ks], qf[ks], acc)
+                        a += [acc[e] for e in range_constexpr(4)]
+                    if page == diag[t]:
+                        a = [
+                            (key_off[i] <= lim[t]).select(a[i], neg_inf)
+                            for i in range_constexpr(8)
                         ]
-                        m_t = m_new
-                    m[t], l_run[t], o[t] = m_t, l_t, o_t
+                    mx = a[0]
+                    for i in range_constexpr(1, 8):
+                        mx = _maxf_nn(mx, a[i])
+                    if const_expr(lazy):
+                        m_new = m_t
+                        if fx.Int64(fx.rocdl.ballot(T.i64, mx * c > m_t + fx.Float32(LAZY_LOG2))) != fx.Int64(0):
+                            mc = _xlane4(mx, _maxf_nn) * c
+                            m_new = (mc > m_t + fx.Float32(LAZY_LOG2)).select(mc, m_t)
+                            alpha = _exp2(m_t - m_new)
+                            av = Vec.filled(4, alpha, fx.Float32)
+                            o_t = [x * av for x in o_t]
+                            l_t = l_t * alpha
+                        p = [_exp2(fx.math.fma(x, c, -m_new)) for x in a]
+                        ps = p[0]
+                        for i in range_constexpr(1, 8):
+                            ps = ps + p[i]
+                        l_t = l_t + ps
+                    else:
+                        m_new = _maxf_nn(m_t, _xlane4(mx, _maxf_nn) * c)
+                        if const_expr(p_f16):
+                            m_use = m_new
+                        else:
+                            m_use = (m_new == neg_inf).select(fx.Float32(0.0), m_new)
+                        alpha = _exp2(m_t - m_use)
+                        p = [_exp2(fx.math.fma(x, c, -m_use)) for x in a]
+                        ps = p[0]
+                        for i in range_constexpr(1, 8):
+                            ps = ps + p[i]
+                        l_t = l_t * alpha + ps
+                    if const_expr(p_f16):
+                        pf = Vec.from_elements(
+                            [_pk_f16(p[2 * j], p[2 * j + 1]) for j in range_constexpr(4)],
+                            fx.Int32,
+                        )
+                    else:
+                        pf = Vec.from_elements(
+                            [
+                                _p_f16x_usub(_pk_bf16(p[2 * j], p[2 * j + 1]))
+                                for j in range_constexpr(4)
+                            ],
+                            fx.Int32,
+                        )
+                    if const_expr(not lazy):
+                        if fx.Int64(fx.rocdl.ballot(T.i64, m_new != m_t)) != fx.Int64(0):
+                            av = Vec.filled(4, alpha, fx.Float32)
+                            o_t = [x * av for x in o_t]
+                    o_t = [
+                        _mfma_f16(vf[dt], pf, o_t[dt]) for dt in range_constexpr(NDT)
+                    ]
+                    m_t = m_new
+                m[t], l_run[t], o[t] = m_t, l_t, o_t
             state = [rem, page_next] + m + l_run + [x for ot in o for x in ot] + raw_next
             results = [fx.as_ir_value(x) for x in state]
             rem_test = rem
@@ -552,9 +457,7 @@ def compile_nvfp4_f16mfma_gqa16_d128_p128_top16_tq4_dsplit(
             },
         ).launch(
             grid=(
-                (((i32_T + TOK_PER_WG__4 - 1) // TOK_PER_WG__4 + 7) // 8) * 8
-                if const_expr(xcd_swizzle)
-                else (i32_T + TOK_PER_WG__4 - 1) // TOK_PER_WG__4,
+                (((i32_T + TOK_PER_WG__4 - 1) // TOK_PER_WG__4 + 7) // 8) * 8,
                 i32_hkv,
                 1,
             ),

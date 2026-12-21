@@ -15,7 +15,6 @@ Two complementary kernels sharing SGLang's contiguous 18,432 B row-major NVFP4 K
      dequantizing each shared speculative page ONCE across 4 consecutive draft tokens.
 """
 import functools
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -1443,7 +1442,6 @@ def flash_decode_nvfp4_fp8(
 
     use_dual_auto = (
         mode == "auto"
-        and os.getenv("M31_V27_SPARSE_DUAL", "1") != "0"
         and xcds == 8
         and splits_override is None
         and max_topk <= TOPK_QUAD
@@ -1498,7 +1496,7 @@ def flash_decode_nvfp4_fp8(
     use_tail = False
     heavy, tpx = 0, 0
     if xcd_group is None:
-        eff_xg = 1 if (mode == "auto" and xcds == 8 and batch_size <= 32 and os.getenv("M31_V28_SPARSE_LOWBS", "1") != "0") else 8
+        eff_xg = 1 if (mode == "auto" and xcds == 8 and batch_size <= 32) else 8
     else:
         eff_xg = xcd_group
     if splits_override is not None:

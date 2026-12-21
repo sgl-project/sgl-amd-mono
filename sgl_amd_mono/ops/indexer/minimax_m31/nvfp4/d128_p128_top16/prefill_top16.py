@@ -75,10 +75,9 @@ def index_prefill_top16(
         score = torch.empty((heads, rows, score_width(max_seq_len)), dtype=torch.float32, device=iq.device)
     if stream is None:
         stream = current_stream()
-    import os as _v11_os
     nvfp4_index_score_prefill(
         iq, index_cache, score, block_table, cu_seqlens_q, seq_lens, init_blocks, local_blocks,
-        max_query_len, max_seq_len, stream=stream, causal_grid=(_v11_os.getenv("M31_V11_CAUSAL_INDEX", "0") != "0"),
+        max_query_len, max_seq_len, stream=stream, causal_grid=False,
     )  # fmt: skip
     index_topk_prefill_indices(
         score, topk_idx, max_seq_len=max_seq_len, block_size=BLK, num_valid_pages=num_valid_pages, stream=stream

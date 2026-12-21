@@ -11,7 +11,6 @@ flag stores), then its reduced rows (chunk ``me``). A flag holds the row's call 
 every rank), so the handshake replays in graphs: ARR (b, s) on the reducer = row b's puller on rank s has started (its
 previous read of the slot is done and rank s's input is complete), RED (b) on a puller = row b is published."""
 
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
@@ -59,30 +58,15 @@ def sel4(p, a0, a1, a2, a3):
     return (p == 0).select(a0, (p == 1).select(a1, (p == 2).select(a2, a3)))
 
 
-_M31_V18_AR_LOAD_SPIN = os.getenv("M31_V18_AR_LOAD_SPIN", "1") != "0"
-_M31_V18_AR_SLEEP_SPIN = os.getenv("M31_V18_AR_SLEEP_SPIN", "1") != "0"
-
-
 def _flag_read(addr):
-    """System-scope atomic flag load (non-RMW monotonic load when enabled, else add 0)."""
-    if _M31_V18_AR_LOAD_SPIN:
-        return fx.Int32(
-            _llvm.LoadOp(
-                T.i32,
-                _gptr(addr).llvm_ptr,
-                alignment=4,
-                ordering=_llvm.AtomicOrdering.monotonic,
-                syncscope="",
-            ).result
-        )
+    """System-scope atomic flag load (non-RMW monotonic load)."""
     return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
+        _llvm.LoadOp(
+            T.i32,
             _gptr(addr).llvm_ptr,
-            fx.Int32(0).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="",
             alignment=4,
+            ordering=_llvm.AtomicOrdering.monotonic,
+            syncscope="",
         ).result
     )
 
@@ -91,8 +75,7 @@ def _flag_read(addr):
 def _spin(a, e):
     f = _flag_read(a)
     while (f - e) < 0:  # signed difference: the counts may wrap
-        if _M31_V18_AR_SLEEP_SPIN:
-            fx.rocdl.s_sleep(1)
+        fx.rocdl.s_sleep(1)
         f = _flag_read(a)
 
 

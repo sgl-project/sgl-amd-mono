@@ -32,7 +32,6 @@ same order.
 """
 
 import functools
-import os
 import struct
 
 import torch
@@ -199,38 +198,33 @@ class SdmaSeqParallelHandoffs:
         s = torch.empty((rows, H // 32), dtype=torch.uint8, device=dev)
         self._sum_norm(stage.data_ptr(), res, w, 1e-6, q, s)
         self._sum_norm_ptrs([stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)], res, w, 1e-6, q, s)
-        if os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
-            stage_i8 = self._stage_int8(slots, slots[:, 0].contiguous())
-            self._sum_norm_ptrs_int8(
-                [stage_i8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
-                res, w, 1e-6, q, s,
-            )
-            if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
-                stage_o8 = self._stage_only_int8(slots)
-                f = self.ready.data_ptr()
-                self._sum_norm_ptrs_int8_shared(
-                    [stage_o8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
-                    res, res, w, 1e-6, q, s,
-                    wait_flags=(f, f, f), wait_seq=1,
-                )
+        stage_i8 = self._stage_int8(slots, slots[:, 0].contiguous())
+        self._sum_norm_ptrs_int8(
+            [stage_i8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
+            res, w, 1e-6, q, s,
+        )
+        stage_o8 = self._stage_only_int8(slots)
+        f = self.ready.data_ptr()
+        self._sum_norm_ptrs_int8_shared(
+            [stage_o8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
+            res, res, w, 1e-6, q, s,
+            wait_flags=(f, f, f), wait_seq=1,
+        )
         out = self._sum4([stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)], rows)
         gemma_add_rmsnorm_mxfp8_row_major(out, res, w, 1e-6)
-        if os.getenv("M31_V16_COPY6_COMPACT", "1") != "0":
-            from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
-            dsrcs = [torch.zeros((rows, cols), dtype=dt, device=dev) for cols, dt in _COMPACT]
-            ddsts = [torch.empty((rows, cols), dtype=dt, device=dev) for cols, dt in _COMPACT]
-            args12 = []
-            for s_t, d_t in zip(dsrcs, ddsts):
-                args12.extend((s_t.data_ptr(), d_t.data_ptr()))
-            _run_compiled(_copy6_compact_kernel(), rows, *args12, torch.cuda.current_stream(dev))
-        if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
-            from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
-            rsrcs = [torch.zeros((rows, cols), dtype=dt, device=dev) for cols, dt in _ROUTED]
-            rdsts = [torch.empty((rows, cols), dtype=dt, device=dev) for cols, dt in _ROUTED]
-            args8 = []
-            for s_t, d_t in zip(rsrcs, rdsts):
-                args8.extend((s_t.data_ptr(), d_t.data_ptr()))
-            _run_compiled(_copy4_routed_kernel(), rows, *args8, torch.cuda.current_stream(dev))
+        from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
+        dsrcs = [torch.zeros((rows, cols), dtype=dt, device=dev) for cols, dt in _COMPACT]
+        ddsts = [torch.empty((rows, cols), dtype=dt, device=dev) for cols, dt in _COMPACT]
+        args12 = []
+        for s_t, d_t in zip(dsrcs, ddsts):
+            args12.extend((s_t.data_ptr(), d_t.data_ptr()))
+        _run_compiled(_copy6_compact_kernel(), rows, *args12, torch.cuda.current_stream(dev))
+        rsrcs = [torch.zeros((rows, cols), dtype=dt, device=dev) for cols, dt in _ROUTED]
+        rdsts = [torch.empty((rows, cols), dtype=dt, device=dev) for cols, dt in _ROUTED]
+        args8 = []
+        for s_t, d_t in zip(rsrcs, rdsts):
+            args8.extend((s_t.data_ptr(), d_t.data_ptr()))
+        _run_compiled(_copy4_routed_kernel(), rows, *args8, torch.cuda.current_stream(dev))
 
     def _unpack(self, srcs: list[int], rows: int, flags: list[int] | None = None, seq: int = 1):
         """Codes ``[rows, 4 Q]`` + scales in o_proj_full's layout from the four ranks' packed blocks at ``srcs``."""
@@ -489,7 +483,7 @@ class SdmaSeqParallelHandoffs:
         offs = _compact_offsets(rows)
         outs, items = [], []
         me = slice(self.rank * rows, (self.rank + 1) * rows)
-        use_c6 = os.getenv("M31_V16_COPY6_COMPACT", "1") != "0" and len(fields) == 6
+        use_c6 = len(fields) == 6
         args12 = []
         reg_base = self.t.region(COMPACT).data_ptr()
         for (cols, dtype), off, x in zip(_COMPACT, offs, fields):
@@ -549,22 +543,10 @@ class SdmaSeqParallelHandoffs:
                     wait_flags=(rflags[p0], rflags[p1], rflags[p2]), wait_seq=seq,
                 )
                 self.t.release_held()
-            elif os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
+            else:
                 stage = self._stage_int8(*ffn_out)
                 srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
                 r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)
-            elif os.getenv("M31_V13_SDMA_NO_RS_COPY", "1") != "0":
-                stage = self._stage(*ffn_out)
-                srcs = self._reduce_scatter_push(stage, rows, between)
-                r = self._sum_norm_ptrs(srcs, residual, norm_weight, eps, q, s)
-            else:
-                stage = self._stage(*ffn_out)
-                self._reduce_scatter_push(stage, rows, between)
-                # sum4_add_rmsnorm_mxfp8 reads the four slabs contiguously: this rank's block joins the region
-                block = rows * H * 2
-                region = self.t.region(RS)
-                region[self.rank * block : (self.rank + 1) * block].copy_(stage.view(-1).view(torch.uint8)[self.rank * block : (self.rank + 1) * block])
-                r = self._sum_norm(region.data_ptr(), residual, norm_weight, eps, q, s)
         else:
             from sgl_amd_mono.ops.norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.add_rmsnorm import gemma_add_rmsnorm_mxfp8_row_major
 
@@ -590,8 +572,7 @@ class SdmaSeqParallelHandoffs:
             src_ptr = send.data_ptr() + idx * block
             c_ptrs[p] = src_ptr
             items.append((p, src_ptr, self.rank * block, block))
-        plain_grid = os.getenv("M31_V21_PLAIN_GRID", "0") != "0"
-        mxfp8_qkv_full_peer_slab(q, s, w_full, ws_full, c_ptrs, store_nt=True, plain_grid=plain_grid)
+        mxfp8_qkv_full_peer_slab(q, s, w_full, ws_full, c_ptrs, store_nt=True, plain_grid=False)
         seq = self.t.push(CODES, items, keep=(send,))
         between()
         self.t.wait(CODES, seq)
@@ -617,14 +598,10 @@ class SdmaSeqParallelHandoffs:
                     wait_flags=(rflags[p0], rflags[p1], rflags[p2]), wait_seq=seq,
                 )
                 self.t.release_held()
-            elif os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
+            else:
                 stage = self._stage_int8(*ffn_out)
                 srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
                 r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)
-            else:
-                stage = self._stage(*ffn_out)
-                srcs = self._reduce_scatter_push(stage, rows, between)
-                r = self._sum_norm_ptrs(srcs, residual, norm_weight, eps, q, s)
         else:
             from sgl_amd_mono.ops.norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.add_rmsnorm import gemma_add_rmsnorm_mxfp8_row_major
 

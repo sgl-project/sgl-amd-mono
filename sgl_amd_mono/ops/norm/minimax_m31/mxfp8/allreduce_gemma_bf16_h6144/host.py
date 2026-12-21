@@ -3,7 +3,6 @@
 """TP4 graph registration and eager staging for the bf16-row norm rule."""
 import ctypes
 import functools
-import os
 
 import torch
 import torch.distributed as dist
@@ -34,10 +33,7 @@ def _oneshot_kernel(tiled, quantized):
 
 
 def _use_int8_p1(rows: int) -> bool:
-    if os.environ.get('AKR_AR_WIRE_CODEC', 'int8_bf16s').lower() != 'int8_bf16s':
-        return False
-    min_rows = int(os.environ.get('M31_V16_DRAFT_AR_INT8_MIN', '128'))
-    return rows >= min_rows
+    return rows >= 128
 
 
 # Below this row count the owner form is slower (7 rows: 8.13 vs 7.63 us): the
@@ -129,11 +125,7 @@ class Bf16ArNormComm(GraphInputs):
         scales = torch.empty(((padded + 31) // 32 * 32, C.H // 32), dtype=torch.uint8, device=self.device) if quantized else None
         res = torch.empty_like(x)
         owner = owner and m >= OWNER_MIN_ROWS
-        if (
-            os.environ.get("M31_V23_BF16_AR_ONESHOT", "1") != "0"
-            and m <= C.ONESHOT_ROWS
-            and not owner
-        ):
+        if m <= C.ONESHOT_ROWS and not owner:
             _run_compiled(
                 _oneshot_kernel(tile > 0, quantized),
                 m, self.rank, xs, *self.bufs, self.oneshot_counts.data_ptr(), residual.stride(0),

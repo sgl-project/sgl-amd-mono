@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Graph-safe, lossless gather of row-major tensor fields on four ranks."""
 import functools
-import os
 
 import torch
 
@@ -42,11 +41,10 @@ class AllGatherComm:
         self.stage, self.publish, self.pull = _gather_kernels()
         self.stage_six = _stage_six()
         self.stage_four = _stage_four()
-        self._pull_wgs = int(os.getenv("M31_V20_PULL_WGS", "64"))
-        self._use_multi_pull = os.getenv("M31_V20_MULTI_PULL", "1") != "0"
-        self.pull2 = _pull2(self._pull_wgs) if self._use_multi_pull else None
-        self.pull4 = _pull4(self._pull_wgs) if self._use_multi_pull else None
-        self.pull6 = _pull6(self._pull_wgs) if self._use_multi_pull else None
+        self._pull_wgs = 64
+        self.pull2 = _pull2(self._pull_wgs)
+        self.pull4 = _pull4(self._pull_wgs)
+        self.pull6 = _pull6(self._pull_wgs)
 
     def all_gather(self, outs, ins, between=None):
         """Stage inputs, publish once, run optional ``between()`` overlap, and pull each field in rank order."""
@@ -92,7 +90,7 @@ class AllGatherComm:
             _run_compiled(self.publish, p.flag_ptrs[p.rank], self.counter, stream)
         if between is not None:
             between()
-        if self._use_multi_pull and len(outs) == 6:
+        if len(outs) == 6:
             _run_compiled(
                 self.pull6,
                 *(o.data_ptr() for o in outs),
@@ -100,7 +98,7 @@ class AllGatherComm:
                 *(n for _, n in offsets),
                 *p.pool_ptrs, *p.flag_ptrs, self.counter, p.slot_bytes, p.rank, stream,
             )
-        elif self._use_multi_pull and len(outs) == 4:
+        elif len(outs) == 4:
             _run_compiled(
                 self.pull4,
                 *(o.data_ptr() for o in outs),
@@ -108,7 +106,7 @@ class AllGatherComm:
                 *(n for _, n in offsets),
                 *p.pool_ptrs, *p.flag_ptrs, self.counter, p.slot_bytes, p.rank, stream,
             )
-        elif self._use_multi_pull and len(outs) == 2:
+        elif len(outs) == 2:
             _run_compiled(
                 self.pull2,
                 *(o.data_ptr() for o in outs),

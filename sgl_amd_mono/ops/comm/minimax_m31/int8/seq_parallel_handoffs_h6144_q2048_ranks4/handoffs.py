@@ -36,7 +36,6 @@ its rows range first (``ROWS``; ``sgl_amd_mono.ops.common.warm_up``). The comput
 never waits for another.
 """
 
-import os
 import torch
 
 from sgl_amd_mono.ops.common.warm_up import entry
@@ -218,15 +217,14 @@ class SeqParallelHandoffs:
         self._ev_shared_start = torch.cuda.Event()
         self._ev_shared_done = torch.cuda.Event()
         self._shared_pending = False
-        if os.getenv("M31_V21_QKV_A2A", "1") != "0":
-            from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.m31_a2a_qkv_v21 import (
-                compile_fence_pull_a2a_3peers,
-            )
-            self._qkv_pools = Pools(rank, WORLD, cpu_group, device, _round_up(self.rows * WORLD * 2560 * 2, 256), sets=1)
-            self._qkv_pull_k = compile_fence_pull_a2a_3peers()
-            # Collective warm-up of V21 3-peer A2A pull
-            dummy = torch.zeros((WORLD, 16), dtype=torch.uint8, device=device)
-            self._qkv_a2a_pull(dummy.data_ptr(), 16)
+        from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.m31_a2a_qkv_v21 import (
+            compile_fence_pull_a2a_3peers,
+        )
+        self._qkv_pools = Pools(rank, WORLD, cpu_group, device, _round_up(self.rows * WORLD * 2560 * 2, 256), sets=1)
+        self._qkv_pull_k = compile_fence_pull_a2a_3peers()
+        # Collective warm-up of V21 3-peer A2A pull
+        dummy = torch.zeros((WORLD, 16), dtype=torch.uint8, device=device)
+        self._qkv_a2a_pull(dummy.data_ptr(), 16)
         torch.accelerator.synchronize()
 
     def _qkv_a2a_pull(self, dst_ptr: int, block_bytes: int):
@@ -302,21 +300,20 @@ class SeqParallelHandoffs:
             compact, _ = shard_compute("moe", codes, sc, o_weight, o_scale, x, w, 1e-6, moe_weights=moe_weights)
             # the consumer of the gathered payload: its compact partials mode
             mxfp4_moe(compact, moe_weights, return_partials=True)
-            if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
-                from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4 import MoeInput
-                local_m, _ = shard_compute("moe_local_shared", codes, sc, o_weight, o_scale, x, w, 1e-6, moe_weights=moe_weights)
-                # Warm up routed-only MoeInput path (shared_codes=None) at gathered size (WORLD * MIN_ROWS = 2048 >= 513)
-                mxfp4_moe(
-                    MoeInput(
-                        local_m.routed_codes.repeat(WORLD, 1),
-                        local_m.routed_scales.repeat(WORLD, 1),
-                        local_m.topk_weights.repeat(WORLD, 1),
-                        local_m.topk_ids.repeat(WORLD, 1),
-                        None,
-                        None,
-                    ),
-                    moe_weights, return_partials=True,
-                )
+            from sgl_amd_mono.ops.moe.minimax_m31.mxfp4.h6144_i768_e128_top4 import MoeInput
+            local_m, _ = shard_compute("moe_local_shared", codes, sc, o_weight, o_scale, x, w, 1e-6, moe_weights=moe_weights)
+            # Warm up routed-only MoeInput path (shared_codes=None) at gathered size (WORLD * MIN_ROWS = 2048 >= 513)
+            mxfp4_moe(
+                MoeInput(
+                    local_m.routed_codes.repeat(WORLD, 1),
+                    local_m.routed_scales.repeat(WORLD, 1),
+                    local_m.topk_weights.repeat(WORLD, 1),
+                    local_m.topk_ids.repeat(WORLD, 1),
+                    None,
+                    None,
+                ),
+                moe_weights, return_partials=True,
+            )
         torch.accelerator.synchronize()
 
     def _gathered(self, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
@@ -364,19 +361,15 @@ class SeqParallelHandoffs:
             rfields = [local.routed_codes, local.routed_scales, local.topk_weights, local.topk_ids]
             outs = [self._gathered(rows, cols, dtype) for cols, dtype in _ROUTED]
             sh_box = [None]
-            _use_side = os.getenv("M31_V43_SHARED_SIDE_STREAM", "1") != "0"
 
             def _run_shared():
-                if _use_side:
-                    cur = torch.cuda.current_stream(self.device)
-                    ss = side_stream(self.device)
-                    self._ev_shared_start.record(cur)
-                    ss.wait_event(self._ev_shared_start)
-                    sh_box[0] = shared_dense_full(local.shared_codes, local.shared_scales, shared_full, stream=ss)
-                    self._ev_shared_done.record(ss)
-                    self._shared_pending = True
-                else:
-                    sh_box[0] = shared_dense_full(local.shared_codes, local.shared_scales, shared_full)
+                cur = torch.cuda.current_stream(self.device)
+                ss = side_stream(self.device)
+                self._ev_shared_start.record(cur)
+                ss.wait_event(self._ev_shared_start)
+                sh_box[0] = shared_dense_full(local.shared_codes, local.shared_scales, shared_full, stream=ss)
+                self._ev_shared_done.record(ss)
+                self._shared_pending = True
 
             self.ag.all_gather(outs, rfields, between=_run_shared)
             return MoeInput(*outs, shared_codes=None, shared_scales=None), r, sh_box[0]

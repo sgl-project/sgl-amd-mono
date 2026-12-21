@@ -7,7 +7,6 @@ valid rows are bit for bit the full body's, and ``signal`` counts the same ready
 """
 
 import functools
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -69,7 +68,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(*, E: int, BLOCK_M: int = 256, signal: bo
             its m-block's ready counter at the next tile's tail wait (the last tile after the loop's final wait).
     """
     H, I = 6144, 768  # noqa: E741
-    _w13_cm = "" if (os.getenv("M31_V18_PREFILL_W13_MALL", "1") != "0") else " nt"
+    _w13_cm = ""
     assert BLOCK_M == 256
     N_CTAS = _cu_count()
     assert N_CTAS % N_XCDS == 0, N_CTAS

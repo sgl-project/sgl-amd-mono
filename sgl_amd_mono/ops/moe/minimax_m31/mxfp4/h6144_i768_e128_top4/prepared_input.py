@@ -5,7 +5,6 @@ concatenates the row-major payloads of every rank in rank order (padding rows in
 type from them. Both formats quantize straight from the bf16 input; the compact one carries the FP4 scales and an exact
 correction mask instead of the FP4 codes.
 """
-import os
 from dataclasses import dataclass
 
 import torch
@@ -178,8 +177,7 @@ def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
     # to 512 rows the shared tiles lead the routed small-tile launches (the row-major scales of the folded tier)
     folded = variant_for(n) == "a4w4_small"
     shared_persistent = (
-        os.getenv("M31_V23_PREPARED_FUSED_SHARED", "1") != "0"
-        and not folded
+        not folded
         and between is None
         and 513 <= n <= 4096
     )
@@ -200,19 +198,14 @@ def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
             q4, w.w13, w.w2, w.a4w4_scales, x.topk_weights, x.topk_ids, shared=(x.shared_codes, ss, sw)
         )
     elif between is not None:
-        if os.getenv("M31_V18_SP_DBO6_MODE", "split") == "gemm12":
-            parts = mxfp4_moe_experts(q4, x.topk_weights, x.topk_ids, w)
+        _shared_box = [None]
+
+        def _mid():
             between()
-            shared = shared_expert(x.shared_codes, sw, x_quant=q8)
-        else:
-            _shared_box = [None]
+            _shared_box[0] = shared_expert(x.shared_codes, sw, x_quant=q8)
 
-            def _mid():
-                between()
-                _shared_box[0] = shared_expert(x.shared_codes, sw, x_quant=q8)
-
-            parts = mxfp4_moe_experts(q4, x.topk_weights, x.topk_ids, w, between=_mid)
-            shared = _shared_box[0]
+        parts = mxfp4_moe_experts(q4, x.topk_weights, x.topk_ids, w, between=_mid)
+        shared = _shared_box[0]
     else:
         if parallel:
             shared = shared_expert_parallel(x.shared_codes, sw, current, x_quant=q8)

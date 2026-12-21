@@ -4,7 +4,6 @@
 groups that is all padding; every MFMA, load and CTA barrier stays unconditional.
 """
 
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
@@ -70,16 +69,11 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
     group_skip = True
     # skip row half 1's epilogue when all its rows are padding: a gain at 1537-2048 tokens, noise at 3072 with GEMM1
     pad_skip = 1537 <= n_tokens <= 2048 and sort_block_m == 128
-    w2_nt = os.getenv("M31_V18_G2_W2_NT", "1") != "0"
-    b_cm = " nt" if w2_nt else ""
-    g2_half = os.getenv("M31_V18_G2_HALF", "1") != "0"
-    pre_w2 = os.getenv("M31_V18_G2_PRE_W2", "1") != "0"
+    b_cm = " nt"
     probe_suffix = (
         ("_wave_probes" if wave_probes else "")
         + ("_pad_skip" if pad_skip else "")
-        + ("_wnt" if w2_nt else "")
-        + ("_hf" if g2_half else "")
-        + ("_pw2" if pre_w2 else "")
+        + "_wnt_hf_pw2"
     )
     H, I = 6144, 768  # noqa: E741
     BM = 128
@@ -419,12 +413,11 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                 )
 
             b_soff0 = _n_glob(fx.Int32(0)) * fx.Int32(B_TILE_BYTES)
-            if const_expr(pre_w2 and wait_for > 0):
+            if const_expr(wait_for > 0):
                 # Pre-issue B(0) (constant W2) before wait_ready_from; B(1), g0, a0/a1 stay after
                 # wait_ready_from so every prologue & mainloop wait_barrier vmcnt stays 100% exact!
                 b0_g2s.load(b_st[0][0], b_soff0 + fx.Int32(0 * B_K_STEP))
                 b1_g2s.load(b_st[0][1], b_soff0 + fx.Int32(0 * B_K_STEP))
-            if const_expr(wait_for > 0):
                 # until GEMM1 has stored all the m-tile's intermediate rows
                 wait_ready_from(ready_addr, wait_for, n_split, got0)
 
@@ -432,7 +425,7 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
             # g0 B(0) a0(0) a1(0) g1 B(1) a0(1) g2 a1(1); scale block b is read at step b - 1
             _set_scale_tile(fx.Int32(0))
             scale_gather.gather(0, _slot(0, 0))
-            if const_expr(not (pre_w2 and wait_for > 0)):
+            if const_expr(wait_for <= 0):
                 b0_g2s.load(b_st[0][0], b_soff0 + fx.Int32(0 * B_K_STEP))
                 b1_g2s.load(b_st[0][1], b_soff0 + fx.Int32(0 * B_K_STEP))
             a0_g2s.load(a_cur0, fx.Int32(0 * A_K_STEP))
@@ -761,33 +754,16 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
 
             # m_active is workgroup-uniform; both loops issue every load, MFMA and wait, the short one omits only row
             # half 1's staging and its out-of-bounds stores
-            if const_expr(g2_half):
-                if m_active > fx.Int32(LDS_BLOCK_M):
-                    for pair_idx, state in range(  # type: ignore[call-overload]
-                        0, NT // 2, 1, init=init_state
-                    ):
-                        state = yield _iteration(pair_idx, state, 2, False)
-                else:
-                    for pair_idx, state in range(  # type: ignore[call-overload]
-                        0, NT // 2, 1, init=init_state
-                    ):
-                        state = yield _iteration(pair_idx, state, 1, True)
-            elif const_expr(pad_skip):
-                if m_active > fx.Int32(LDS_BLOCK_M):
-                    for pair_idx, state in range(  # type: ignore[call-overload]
-                        0, NT // 2, 1, init=init_state
-                    ):
-                        state = yield _iteration(pair_idx, state, 2, False)
-                else:
-                    for pair_idx, state in range(  # type: ignore[call-overload]
-                        0, NT // 2, 1, init=init_state
-                    ):
-                        state = yield _iteration(pair_idx, state, 1, False)
-            else:
+            if m_active > fx.Int32(LDS_BLOCK_M):
                 for pair_idx, state in range(  # type: ignore[call-overload]
                     0, NT // 2, 1, init=init_state
                 ):
                     state = yield _iteration(pair_idx, state, 2, False)
+            else:
+                for pair_idx, state in range(  # type: ignore[call-overload]
+                    0, NT // 2, 1, init=init_state
+                ):
+                    state = yield _iteration(pair_idx, state, 1, True)
             # the redundant loads of the tile after the last one must land before the LDS is handed on
             wait_barrier(0)
 

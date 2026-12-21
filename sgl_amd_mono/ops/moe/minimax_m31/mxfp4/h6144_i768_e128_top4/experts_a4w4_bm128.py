@@ -6,7 +6,6 @@ GEMM1 + GEMM2 run in one launch (``gemm12_a4w4``; with the shared expert ``gemm1
 """
 
 import functools
-import os
 
 import torch
 
@@ -34,7 +33,7 @@ def gemm12_for(n_tokens: int) -> bool:
 
 
 def gemm12_adaptive(n_tokens: int) -> bool:
-    if os.getenv("M31_V16_GEMM12_EPILOGUE_512", "1") != "0" and 256 <= n_tokens <= GEMM12_ADAPTIVE_MAX:
+    if 256 <= n_tokens <= GEMM12_ADAPTIVE_MAX:
         return False
     return n_tokens <= GEMM12_ADAPTIVE_MAX or n_tokens >= GEMM12_ADAPTIVE_FROM
 

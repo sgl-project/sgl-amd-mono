@@ -24,7 +24,6 @@ Key optimizations over stock (185 VGPRs, occ=2 WGs/CU):
      `SC_FLAGS`, `CNT_SC`, and exact 64 B contiguous `SYS` peer score stores.
 """
 import functools
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -84,11 +83,7 @@ from flydsl.expr.typing import Vector as Vec
 
 GRID_SMALL, GRID = 512, 1024
 GRID_SMALL_REQS = 32
-GRID_BY_QL = (
-    {4: ((16, 256), (40, 512), (128, 768)), 8: ((16, 256), (32, 512), (128, 768))}
-    if os.getenv("M31_V23_SCORE_GRID_OPT", "1") != "0"
-    else {4: ((40, 512), (128, 768)), 8: ((64, 768),)}
-)
+GRID_BY_QL = {4: ((16, 256), (40, 512), (128, 768)), 8: ((16, 256), (32, 512), (128, 768))}
 
 NW = 4
 QD = CP_CH // NW
@@ -99,8 +94,8 @@ HEADS = 4
 CHUNK = WORLD * CP_CH
 SC1 = 0x10
 UNIT_MAX = 256
-HALF_MAX = int(os.getenv("M31_V17_SCORE_HALF_MAX", "512"))
-_CODE_CM = 0 if os.getenv("M31_V17_SCORE_NO_NT", "1") != "0" else NT
+HALF_MAX = 512
+_CODE_CM = 0
 TK_MAX_ROWS = 128
 MARKER = 0x7FA5A5A5
 

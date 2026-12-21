@@ -13,7 +13,6 @@ GEMM1's claim order, earliest first. Deadlock-free: every GEMM1 workgroup has a 
 waits, and each XCD dispatches its workgroups in id order.
 """
 
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr
@@ -68,9 +67,8 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
     ) + f"_ns{n_split}_g1_half_rows"
 
     if bm == 256:
-        _mtag = "_mall" if (os.getenv("M31_V18_PREFILL_W13_MALL", "0") != "0") else ""
         name = (f"kernel_gemm12_mxfp4_h6144_i768_bm256_v42_half_rows"
-                + ("_epilogue_groups" if epilogue_groups else "") + f"_ns{n_split}{_mtag}")
+                + ("_epilogue_groups" if epilogue_groups else "") + f"_ns{n_split}")
 
     # GEMM1 = tiles + scale slots + claim words, GEMM2 = tiles + scale slots + staging + ids. If both side by side
     # exceed the CU's 160 KB (BM256: 161 KB), GEMM1's scale slots share GEMM2's staging bytes, not GEMM2's scale slots.

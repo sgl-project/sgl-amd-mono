@@ -102,14 +102,11 @@ class IndexSplit4:
 @functools.cache
 @launcher
 def _score_push_rank_owned_kernel(query_len: int, topk: bool, small: bool):
-    import os
-    from . import decode_score, decode_score_v17, wide14_score
+    from . import decode_score, decode_score_v17
 
     if topk and query_len in (4, 8):
-        if os.getenv("M31_V18_FUSED_V17_TOPK", "1") != "0":
-            return decode_score_v17.compile_score_push(query_len, True, small)
-        return wide14_score.compile_score_push(query_len, topk, small)
-    if not topk and os.getenv("M31_V17_DECODE_SCORE_FAST", "1") != "0":
+        return decode_score_v17.compile_score_push(query_len, True, small)
+    if not topk:
         return decode_score_v17.compile_score_push(query_len, False, small)
     return decode_score.compile_score_push(query_len, topk, small)
 
@@ -170,12 +167,7 @@ def nvfp4_index_score_decode_rank_owned_push(
             assert 0 < max_seq_len and tk_width <= row_stride
         # the selecting workgroups (one per row, the last ones; one more collects) spin until their rows are
         # complete: few enough to stay resident beside the rest (and a DBO set on the other stream)
-        import os
-        _max_tk_rows = (
-            1024
-            if (query_len in (4, 8) and os.getenv("M31_V18_FUSED_V17_TOPK", "1") != "0")
-            else ds.TK_MAX_ROWS
-        )
+        _max_tk_rows = 1024 if query_len in (4, 8) else ds.TK_MAX_ROWS
         assert grid >= 2 and rows <= _max_tk_rows, rows
         tk_ptr, tk_row = topk_idx.data_ptr(), int(topk_idx.stride(1))
     _run_compiled(
@@ -222,26 +214,14 @@ class IndexSplit4RankOwned(IndexSplit4):
         max_width: int,
         query_len: int,
     ):
-        from . import decode_score
-
-        import os
         super().__init__(rank, group, device, max_rows, max_width)
         self.query_len = query_len  # 1 + the draft length
         self.ping_slot_bytes = max_rows * max_width * 4
-        if os.getenv("M31_V18_FUSED_V17_TOPK", "1") != "0":
-            nbytes = self.ping_slot_bytes * 2  # 2-slot ping-pong, zero MARKER, race-free SC_FLAGS
-            ptr, handle = hip_ipc.allocate_shared_buffer_and_handle(nbytes)
-            peers = _exchange(handle, rank, group)
-            self.ping_ptrs = [ptr if r == rank else hip_ipc.open_mem_handle(peers[r]) for r in range(WORLD)]
-            self.mark_ptrs = self.ping_ptrs
-        else:
-            nbytes = max(256, min(max_rows, decode_score.TK_MAX_ROWS) * max_width * 4)
-            ptr, handle = hip_ipc.allocate_shared_buffer_and_handle(nbytes)
-            peers = _exchange(handle, rank, group)
-            self.mark_ptrs = [ptr if r == rank else hip_ipc.open_mem_handle(peers[r]) for r in range(WORLD)]
-            self.ping_ptrs = self.mark_ptrs
-            mark = torch.as_tensor(_DevicePointer(ptr, nbytes), device=device).view(torch.int32)
-            mark.fill_(decode_score.MARKER)
+        nbytes = self.ping_slot_bytes * 2  # 2-slot ping-pong, zero MARKER, race-free SC_FLAGS
+        ptr, handle = hip_ipc.allocate_shared_buffer_and_handle(nbytes)
+        peers = _exchange(handle, rank, group)
+        self.ping_ptrs = [ptr if r == rank else hip_ipc.open_mem_handle(peers[r]) for r in range(WORLD)]
+        self.mark_ptrs = self.ping_ptrs
         torch.accelerator.synchronize(device)
         dist.barrier(group=group)
 
@@ -307,8 +287,7 @@ class IndexSplit4RankOwned(IndexSplit4):
         rows = iq.shape[0]
         assert rows <= self.max_rows and width <= self.max_width
         assert width % 64 == 0 and rows == seq_lens.numel() * self.query_len
-        import os
-        _fused_v17 = self.query_len in (4, 8) and os.getenv("M31_V18_FUSED_V17_TOPK", "1") != "0"
+        _fused_v17 = self.query_len in (4, 8)
         _max_tk = 1024 if _fused_v17 else ds.TK_MAX_ROWS
         if rows > _max_tk:
             from ..topk import index_topk_decode_indices

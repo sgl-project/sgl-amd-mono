@@ -13,23 +13,13 @@ import contextlib
 import ctypes
 import functools
 
-import os
 import torch
-_WIRE_CODEC = os.getenv("AKR_AR_WIRE_CODEC", "int8_bf16s").strip().lower()
-_S4_STREAM_OPT = os.getenv("M31_V24_AR_STREAM_OPT", "1") != "0"
-_S4_STREAM_MIN = int(os.getenv("M31_V24_S4_STREAM_MIN", "161" if _S4_STREAM_OPT else "385"))
+_WIRE_CODEC = "int8_bf16s"
+_S4_STREAM_MIN = 161
 
 
 def _int8_s4_cfg(rows: int) -> tuple[int, int | None, bool]:
     """V24 measured optimal (rpw, sub_s, p2_push) for Slots4 rows 161..1024 (grid <= 224 << 304 CUs)."""
-    if not _S4_STREAM_OPT:
-        if os.getenv("M31_V16_INT8_RPW2", "1") == "0":
-            return (4 if rows <= 640 else 8), None, False
-        if rows <= 512:
-            return 2, None, False
-        if rows <= 768:
-            return int(os.getenv("M31_V16_STREAM_RPW_768", "3")), None, False
-        return 4, None, False
     if rows <= 448:
         return 2, 1, False
     if rows <= 832:
@@ -126,7 +116,7 @@ LOSSLESS_STREAM_RANGES = ((769, _slots4_stream.MAX_ROWS - 1),)
 LOSSLESS_RPW_MAX_ROWS = ((8, 1536), (16, 3072))  # else the streamed R (32)
 # the reduce-scatter coded too, at the smallest R >= 4 with <= 256 workgroups: wins only in these ranges (at the
 # gather tier's own R it lost)
-LOSSLESS_SCATTER_STREAM_RANGES = ((385, 1024), (1537, 2048), (3073, 4095)) if os.getenv("AKR_AR_LOSSLESS_MID", "0") != "0" else ((769, 1024), (1537, 2048), (3073, 4095))
+LOSSLESS_SCATTER_STREAM_RANGES = ((769, 1024), (1537, 2048), (3073, 4095))
 LOSSLESS_SCATTER_MAX_GRID = 256
 
 
@@ -385,7 +375,7 @@ class SlotsArNormComm:
                 self.slots4_ar_add_rmsnorm_mxfp8(
                     slots, row, row, weight, eps, tile, owned_residual=False
                 )
-                if tile and 128 <= rows <= 1024 and _WIRE_CODEC in ("int8_bf16s", "int8_e8m0"):
+                if tile and 128 <= rows <= 1024:
                     self.slots4_ar_add_rmsnorm_mxfp8(
                         slots, row, row, weight, eps, tile, owned_residual=True
                     )
@@ -438,26 +428,22 @@ class SlotsArNormComm:
             rpw = max(8, rpw)  # the streaming kernel also writes row-major codes
         streamed = rpw >= 4  # R 4 from 385 rows, and every row-major call
         bufs = [b + _slots4_1x.ONESHOT_BUF_BYTES for b in self.bufs] if streamed else self.bufs
-        if _WIRE_CODEC in ("int8_bf16s", "int8_e8m0") and code_tile_rows > 0 and _S4_STREAM_MIN <= rows <= 1024:
-            use_e8m0 = (_WIRE_CODEC == "int8_e8m0")
+        if code_tile_rows > 0 and _S4_STREAM_MIN <= rows <= 1024:
             srpw, sub_s, p2p = _int8_s4_cfg(rows)
-            _own = bool(owned_residual) and os.getenv("M31_V16_OWNED_RES", "1") != "0"
+            _own = bool(owned_residual)
             sbufs = [b + _slots4_1x.ONESHOT_BUF_BYTES for b in self.bufs]
             _run_compiled(
-                _slots4_stream_int8_kernel(srpw, use_e8m0, _own, sub_s, p2p),
+                _slots4_stream_int8_kernel(srpw, False, _own, sub_s, p2p),
                 rows, (rows + WORLD - 1) // WORLD, self.rank, residual.stride(0),
                 slots.data_ptr(), shared.data_ptr(), *sbufs,
                 residual.data_ptr(), weight.data_ptr(), res_out.data_ptr(), q.data_ptr(), scale.data_ptr(),
                 q.numel(), scale.numel(), self.counts.data_ptr(), _f32_bits(eps), torch.cuda.current_stream(),
             )
             return q, scale, res_out
-        if _WIRE_CODEC in ("int8_bf16s", "int8_e8m0") and code_tile_rows > 0 and int(os.getenv("AKR_AR_INT8_MIN_ROWS", "128")) <= rows < _S4_STREAM_MIN:
-            use_e8m0 = (_WIRE_CODEC == "int8_e8m0")
-            _irpw1_max = 384 if os.getenv("M31_V17_SLOTS4_IRPW1_384", "0") != "0" else 256
-            irpw = 1 if rows <= _irpw1_max else 2
-            _own = bool(owned_residual) and os.getenv("M31_V16_OWNED_RES", "1") != "0"
+        if code_tile_rows > 0 and 128 <= rows < _S4_STREAM_MIN:
+            _own = bool(owned_residual)
             _run_compiled(
-                _slots4_int8_kernel(irpw, self.wave_handoffs(rows), use_e8m0, _own),
+                _slots4_int8_kernel(1, self.wave_handoffs(rows), False, _own),
                 rows, (rows + WORLD - 1) // WORLD, self.rank, residual.stride(0),
                 slots.data_ptr(), shared.data_ptr(), *self.bufs,
                 residual.data_ptr(), weight.data_ptr(), res_out.data_ptr(), q.data_ptr(), scale.data_ptr(),

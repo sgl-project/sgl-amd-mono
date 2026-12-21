@@ -8,7 +8,6 @@ Row layout (INT8_ROWB = 6528 B = 1632 dwords, exact multiple of 128 B):
 
 Matches `int8_b32.py`'s certified decode wire codec (`int8_bf16s`, fast hardware `_rocdl.rcp`).
 """
-import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
@@ -30,9 +29,9 @@ TINY_F32 = 1.17549435e-38
 
 def compile_slots4_stage_rows_int8(wgs: int | None = None, load_cm: int | None = None):
     if wgs is None:
-        wgs = int(os.getenv("M31_V18_RS_STAGE_WGS", "512"))
+        wgs = 512
     if load_cm is None:
-        load_cm = int(os.getenv("M31_V18_RS_STAGE_CM", "2"))
+        load_cm = 2
     WGS = wgs
     LCM = load_cm
     name = f"slots4_shared_stage_rows_int8_w{WGS}_cm{LCM}_h6144_ranks4"
@@ -130,9 +129,9 @@ def compile_slots4_stage_rows_int8(wgs: int | None = None, load_cm: int | None =
 def compile_slots4_only_stage_rows_int8(wgs: int | None = None, load_cm: int | None = None):
     """V33: 4-slot MoE combine (no shared expert read) + block-32 BF16-scale INT8 staging."""
     if wgs is None:
-        wgs = int(os.getenv("M31_V18_RS_STAGE_WGS", "512"))
+        wgs = 512
     if load_cm is None:
-        load_cm = int(os.getenv("M31_V18_RS_STAGE_CM", "2"))
+        load_cm = 2
     WGS = wgs
     LCM = load_cm
     name = f"slots4_only_stage_rows_int8_w{WGS}_cm{LCM}_h6144_ranks4"

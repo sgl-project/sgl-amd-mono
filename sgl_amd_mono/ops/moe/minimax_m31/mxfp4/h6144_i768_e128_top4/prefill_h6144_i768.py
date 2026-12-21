@@ -4,7 +4,6 @@
 host reads (the weights are the bytes of ``layout``, one copy per layer), and GEMM2's column chunks and grid.
 """
 
-import os
 from dataclasses import dataclass
 
 import torch
@@ -14,7 +13,7 @@ from .common.epilogue import _NUM_XCDS
 H, I = 6144, 768  # noqa: E741
 
 # GEMM2's column chunks per m-tile at every row count: 4 n-tiles of 256 columns each
-GEMM2_N_SPLIT = int(os.getenv("M31_V18_PREFILL_G2_NSPLIT", "6"))
+GEMM2_N_SPLIT = 6
 
 
 def gemm2_grid(num_m_blocks: int, n_split: int) -> int:
