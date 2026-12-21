@@ -196,11 +196,14 @@ def _score_plan(heads, batch, max_query_len, max_seq_len, device, exact=False,
     shared = exact or (small if PIN_SHARED is None else PIN_SHARED)
     mq = PIN_MQ or (1 if small else 2)
     _long_twg = int(os.getenv("M31_V18_SCORE_PREFILL_TWG", "512"))
-    _default_twg = (
-        _long_twg
-        if (not shared and target_workgroups is None and _long_twg > 0 and (max_seq_len - max_query_len) >= 32768)
-        else (target_workgroups or TARGET_WORKGROUPS)
-    )
+    _mid_twg = int(os.getenv("M31_V34_SCORE_PREFILL_MID_TWG", "1024"))
+    _prefix_len = max_seq_len - max_query_len
+    if not shared and target_workgroups is None and _long_twg > 0 and _prefix_len >= 32768:
+        _default_twg = _long_twg
+    elif not shared and target_workgroups is None and _mid_twg > 0 and max_seq_len >= 16384:
+        _default_twg = _mid_twg
+    else:
+        _default_twg = target_workgroups or TARGET_WORKGROUPS
     target = PIN_TARGET or (
         SMALL_TARGET
         if shared and work < MID_WORK

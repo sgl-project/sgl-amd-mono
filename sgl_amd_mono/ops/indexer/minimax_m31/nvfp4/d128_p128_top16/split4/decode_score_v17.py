@@ -29,6 +29,7 @@ import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
+from sgl_amd_mono.ops.norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.add_rmsnorm.common import PRELOAD_HINTS
 from sgl_amd_mono.ops.indexer.minimax_m31.nvfp4.d128_p128_top16.score_decode.kernel_split4 import (
     BLK,
     CP_CH,
@@ -947,6 +948,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
         ).launch(grid=(fx.Int64(i32_nwg), 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name
+    launch.compile_hints = PRELOAD_HINTS
     return launch
 
 
