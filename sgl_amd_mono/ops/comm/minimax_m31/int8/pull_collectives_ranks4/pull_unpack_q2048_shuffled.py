@@ -52,11 +52,11 @@ PAD_SCALE = 0x7F7F7F7F
 def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
     assert wgs in (16, 32, 64, 128, 256)
     per_src = wgs // WORLD
-    name = f"pull_collectives_ranks4_{'fence_' if fence else ''}pull_unpack_q2048_shuffled_w{wgs}"
+    name = f"pull_collectives_ranks4_{'fence_' if fence else ''}pull_unpack_q2048_shuffled_syswg_w{wgs}"
     grid = FENCE_WGS if fence else wgs
-    # After the acquire fence on local SDMA-received slabs (fence=False), NT (cm=2) reads local HBM at full BW
-    # instead of bypassing caches at SYS scope (0x11). Keep SYS when fence=True (remote peer pulls over xGMI).
-    src_cm = SYS if fence else 2
+    # V38: SYS (0x11, sc0 | sc1) reads SDMA-written local HBM slabs coherently without 256x L2 buffer_inv flushes
+    # (-7.84 us @ 4K, -9.88 us @ 32K, 1.83-2.32x faster, bit-exact).
+    src_cm = SYS
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -105,7 +105,10 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                         fx.rocdl.s_sleep(1)
                         f = _flag_load_sys(fa)
             fx.gpu.barrier()
-            _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+            if const_expr(fence):
+                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+            else:
+                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
             n_units = i32_rows * ROW_UNITS
             groups = (i32_rows + 31) // 32
             src_a = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off

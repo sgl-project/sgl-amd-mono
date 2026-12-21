@@ -529,7 +529,7 @@ def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack, qua
             for h in range_constexpr(2):
                 val = Vec.from_elements(dws[4 * h : 4 * h + 4], fx.Int32)
                 buffer_ops.buffer_store(
-                    val, packr, p_row + h * 4, mask=tok < i32_T
+                    val, packr, p_row + h * 4, mask=tok < i32_T, cache_modifier=2
                 )
             # the head's four scale bytes: one dword after the codes
             sdw = _xlane4_or(sb.to(fx.Int32) << (g * 8))
@@ -538,6 +538,7 @@ def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack, qua
                 packr,
                 tok * row_dw + i32_H * (D // 4) + kvh * HG + n,
                 mask=(tok < i32_T) & (g == 0),
+                cache_modifier=2,
             )
     else:
         outr = buffer_ops.create_buffer_resource_from_addr(

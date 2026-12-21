@@ -207,9 +207,11 @@ class SdmaSeqParallelHandoffs:
             )
             if os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0":
                 stage_o8 = self._stage_only_int8(slots)
+                f = self.ready.data_ptr()
                 self._sum_norm_ptrs_int8_shared(
                     [stage_o8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
                     res, res, w, 1e-6, q, s,
+                    wait_flags=(f, f, f), wait_seq=1,
                 )
         out = self._sum4([stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)], rows)
         gemma_add_rmsnorm_mxfp8_row_major(out, res, w, 1e-6)
@@ -324,8 +326,11 @@ class SdmaSeqParallelHandoffs:
                       total, torch.cuda.current_stream(self.device))  # fmt: skip
         return stage
 
-    def _sum_norm_ptrs_int8_shared(self, srcs: list[int], shared_local, residual, weight, eps, q, scale):
-        """V33: ``sum4_ptrs_int8_add_shared_rmsnorm_mxfp8`` on 4 INT8 routed slabs + local BF16 shared output."""
+    def _sum_norm_ptrs_int8_shared(
+        self, srcs: list[int], shared_local, residual, weight, eps, q, scale,
+        wait_flags: tuple[int, int, int] | None = None, wait_seq: int = 0,
+    ):
+        """V38: persistent 6-wave ``sum4_ptrs_int8_add_shared_rmsnorm_mxfp8`` with optional fused 3-peer SDMA RS wait."""
         from sgl_amd_mono.ops.comm.minimax_m31.int8.pull_collectives_ranks4.host import _run_compiled
 
         rows = residual.shape[0]
@@ -333,9 +338,16 @@ class SdmaSeqParallelHandoffs:
         assert shared_local.shape == (rows, H) and shared_local.dtype == torch.bfloat16 and shared_local.is_contiguous()
         assert weight.shape == (H,) and weight.dtype == torch.bfloat16
         res_out = torch.empty_like(residual)
+        if wait_flags is None:
+            f0 = f1 = f2 = self.ready.data_ptr()
+            wseq = 0
+        else:
+            f0, f1, f2 = wait_flags
+            wseq = int(wait_seq)
         _run_compiled(_sum_norm_ptrs_int8_shared_kernel(), *srcs, shared_local.data_ptr(), residual.data_ptr(),
                       weight.data_ptr(), q.data_ptr(), scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(),
                       rows, H, H, struct.unpack("<i", struct.pack("<f", eps))[0],
+                      f0, f1, f2, wseq,
                       torch.cuda.current_stream(self.device))  # fmt: skip
         return res_out
 
@@ -506,14 +518,17 @@ class SdmaSeqParallelHandoffs:
         codes, scales = self._codes_gather_slot(rows, between)
         return codes, scales, r
 
-    def _reduce_scatter_push_bytes(self, full: torch.Tensor, rows: int, row_bytes: int, between):
+    def _reduce_scatter_push_bytes(self, full: torch.Tensor, rows: int, row_bytes: int, between, wait: bool = True):
         block = rows * row_bytes
         items = [(p, full.data_ptr() + p * block, self.rank * block, block) for p in self._peers()]
         seq = self.t.push(RS, items, keep=(full,))
         between()
-        self.t.wait(RS, seq)
         region = self.t.region(RS).data_ptr()
-        return [full.data_ptr() + p * block if p == self.rank else region + p * block for p in range(WORLD)]
+        srcs = [full.data_ptr() + p * block if p == self.rank else region + p * block for p in range(WORLD)]
+        if wait:
+            self.t.wait(RS, seq)
+            return srcs
+        return srcs, seq
 
     def _reduce_scatter_push(self, full: torch.Tensor, rows, between):
         """Block p of this rank's bf16 ``[4 rows, H]`` ``full`` -> slot ``rank`` of peer p's reduce-scatter region;
@@ -526,8 +541,14 @@ class SdmaSeqParallelHandoffs:
         if isinstance(ffn_out, tuple):
             if shared_local is not None:
                 stage = self._stage_only_int8(ffn_out[0])
-                srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
-                r = self._sum_norm_ptrs_int8_shared(srcs, shared_local, residual, norm_weight, eps, q, s)
+                srcs, seq = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between, wait=False)
+                rflags = self.t._recv_flag[RS]
+                p0, p1, p2 = self.t._other_peers
+                r = self._sum_norm_ptrs_int8_shared(
+                    srcs, shared_local, residual, norm_weight, eps, q, s,
+                    wait_flags=(rflags[p0], rflags[p1], rflags[p2]), wait_seq=seq,
+                )
+                self.t.release_held()
             elif os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
                 stage = self._stage_int8(*ffn_out)
                 srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
@@ -588,8 +609,14 @@ class SdmaSeqParallelHandoffs:
         if isinstance(ffn_out, tuple):
             if shared_local is not None:
                 stage = self._stage_only_int8(ffn_out[0])
-                srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
-                r = self._sum_norm_ptrs_int8_shared(srcs, shared_local, residual, norm_weight, eps, q, s)
+                srcs, seq = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between, wait=False)
+                rflags = self.t._recv_flag[RS]
+                p0, p1, p2 = self.t._other_peers
+                r = self._sum_norm_ptrs_int8_shared(
+                    srcs, shared_local, residual, norm_weight, eps, q, s,
+                    wait_flags=(rflags[p0], rflags[p1], rflags[p2]), wait_seq=seq,
+                )
+                self.t.release_held()
             elif os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
                 stage = self._stage_int8(*ffn_out)
                 srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)

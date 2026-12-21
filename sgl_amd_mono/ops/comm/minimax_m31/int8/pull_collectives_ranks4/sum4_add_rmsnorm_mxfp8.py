@@ -12,6 +12,7 @@ the same wave tree and a cross-warp fold equal to ``_block_sum`` with commuted o
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from sgl_amd_mono.ops.common import buffer_ops
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
@@ -547,23 +548,98 @@ def compile_sum4_ptrs_int8_add_rmsnorm_mxfp8(slab_cm: int | None = None):
     return launch_sum4_ptrs_int8_add_rmsnorm_mxfp8
 
 
-def _pre_rowq_ptrs_int8_shared(tx, lane, wave, row, arg_srcs, shr, rr, wr, resr, slab_cm: int = 0):
-    has = tx < 384
+_NW6 = 6
 
-    def ld(rs, v):
-        return bf16x8(
-            Vec(
-                buffer_ops.buffer_load(
-                    rs, tx * 8 + v * 4, vec_width=4, dtype=fx.Int32, mask=has
-                )
-            )
+
+def _block_sum6(w):
+    """Bit-exact with _block_sum when w[6] = w[7] = 0.0."""
+    return ((w[0] + w[4]) + w[2]) + ((w[1] + w[5]) + w[3])
+
+
+def _gptr64(addr):
+    return fx.inttoptr(
+        fx.PointerType.get(T.i64, address_space=fx.AddressSpace.Global, alignment=8),
+        fx.Int64(addr),
+    )
+
+
+def _load_u64_sys(addr):
+    return fx.Int64(
+        _llvm.LoadOp(
+            T.i64,
+            _gptr64(addr).llvm_ptr,
+            alignment=8,
+            ordering=_llvm.AtomicOrdering.monotonic,
+            syncscope="",
+        ).result
+    )
+
+
+def _slab_acc_ptrs_int8_w6(tx, lane, wave, row, arg_srcs, slab_cm: int = 0):
+    """Four INT8-b32 rank slabs (6528 B/row) at independent pointers -> FP32 sum in rank order (6 waves, 384T)."""
+    qvs, sdws = [], []
+    row_off = fx.Int64(row) * _INT8_ROWB
+    m_sc = lane < 16
+    sc_off = fx.Int32(_INT8_Q_DW) + wave * 16 + lane
+    for rank in range_constexpr(4):
+        xr = buffer_ops.create_buffer_resource_from_addr(
+            arg_srcs[rank] + row_off, num_records_bytes=_INT8_ROWB
         )
+        qvs.append(Vec(buffer_ops.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=slab_cm)))
+        sdws.append(
+            fx.Int32(buffer_ops.buffer_load(xr, sc_off, vec_width=1, dtype=fx.Int32, mask=m_sc, cache_modifier=slab_cm))
+        )
+    acc = [fx.Float32(0.0)] * 16
+    bperm_addr = (lane // 4) * 4
+    even_grp = ((lane // 2) & 1) == 0
+    for rank in range_constexpr(4):
+        w_sc = fx.Int32(fx.rocdl.ds_bpermute(T.i32, bperm_addr, sdws[rank]))
+        s16 = even_grp.select(w_sc & 0xFFFF, (w_sc >> 16) & 0xFFFF)
+        scale = (s16 << 16).bitcast(fx.Float32)
+        qv = qvs[rank]
+        for d in range_constexpr(4):
+            u = fx.Int32(qv[d]) ^ fx.Int32(_INT8_SIGN_XOR)
+            for i in range_constexpr(4):
+                b = (u >> (8 * i)) & 0xFF
+                kf = (fx.Int32(0x4B000000) | b).bitcast(fx.Float32) - fx.Float32(_INT8_BIAS)
+                acc[d * 4 + i] = fx.Float32(fx.math.fma(kf, scale, acc[d * 4 + i]))
+    return acc
 
-    rv = ld(rr, 0) + ld(rr, 1)
-    shv = ld(shr, 0) + ld(shr, 1)
-    wv = ld(wr, 0) + ld(wr, 1)
-    acc = _slab_acc_ptrs_int8(tx, lane, wave, row, arg_srcs, has, slab_cm)
-    packed = [pk_bf16(acc[2 * i] + shv[2 * i], acc[2 * i + 1] + shv[2 * i + 1]) for i in range_constexpr(8)]
+
+def _tail_rowq_w6(tx, row, s, wv1, rstd, qr, sr):
+    """Row-major codes (one 16-byte piece per thread, all 384 threads active) + AITER scale bytes."""
+    y = [(s[i] * rstd) * wv1[i] for i in range_constexpr(16)]
+    sb, rescale = _e8m0_rowq(y)
+    codes = _codes16(y, rescale)
+    buffer_ops.buffer_store(
+        Vec.from_elements(codes, fx.Int32),
+        qr,
+        row * (H // 4) + tx * 4,
+    )
+    sbi = fx.Int32(sb.to(fx.Int32))
+    buffer_ops.buffer_store(
+        sbi.to(fx.Int8),
+        sr,
+        _scale_off(row, tx // 2),
+        mask=(tx & 1) == 0,
+        offset_is_bytes=True,
+    )
+
+
+def _ld_bf16_w6(rs, tx, v):
+    return bf16x8(Vec(buffer_ops.buffer_load(rs, tx * 8 + v * 4, vec_width=4, dtype=fx.Int32)))
+
+
+def _pre_row_int8_shared_w6(tx, lane, wave, row, rv, shv, arg_srcs, arg_res, i32_so, scm: int):
+    nb = H * 2
+    resr = buffer_ops.create_buffer_resource_from_addr(
+        arg_res + fx.Int64(row) * fx.Int64(i32_so * 2), num_records_bytes=nb
+    )
+    acc = _slab_acc_ptrs_int8_w6(tx, lane, wave, row, arg_srcs, scm)
+    packed = [
+        pk_bf16(acc[2 * i] + shv[2 * i], acc[2 * i + 1] + shv[2 * i + 1])
+        for i in range_constexpr(8)
+    ]
     xv = bf16x8(packed[:4]) + bf16x8(packed[4:])
     s = [xv[i] + rv[i] for i in range_constexpr(16)]
     res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(8)]
@@ -572,32 +648,33 @@ def _pre_rowq_ptrs_int8_shared(tx, lane, wave, row, arg_srcs, shr, rr, wr, resr,
             Vec.from_elements(res[v * 4 : v * 4 + 4], fx.Int32),
             resr,
             tx * 8 + v * 4,
-            mask=has,
         )
     fma = lambda a, b2: fx.Float32(fx.math.fma(a, a, b2 * b2))  # noqa: E731
     e = [fma(s[4 * i], s[4 * i + 2]) for i in range_constexpr(4)]
     o = [fma(s[4 * i + 1], s[4 * i + 3]) for i in range_constexpr(4)]
     ssq = ((e[0] + e[1]) + (e[2] + e[3])) + ((o[0] + o[1]) + (o[2] + o[3]))
-    return wave_sum_lane63(ssq), s, wv, has
+    return wave_sum_lane63(ssq), s
 
 
-def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(slab_cm: int | None = None):
-    """V33: sum4 INT8 routed slabs + local BF16 shared_expert output + residual -> Gemma RMSNorm + MXFP8."""
-    import os as _os
+def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(slab_cm: int | None = None, max_wpx: int = 64):
+    """V38: persistent 6-wave (384T) sum4 INT8 routed slabs + local BF16 shared_expert + residual -> Gemma RMSNorm + MXFP8,
+    with fused 3-peer SDMA RS u64 flag wait (SYS=0x11 slab loads + workgroup acquire fence, zero L2 flush) and norm weight VGPR reuse."""
     if slab_cm is None:
-        slab_cm = int(_os.getenv("M31_V18_RS_SUM_CM", "2"))
+        slab_cm = 0x11  # SYS (sc0 | sc1): system-coherent HBM loads for SDMA-written slabs without L2 buffer_inv
     SCM = slab_cm
-    name = f"sum4_ptrs_int8_cm{SCM}_add_shared_rmsnorm_mxfp8_rowmajor_h6144_ranks4"
+    MAX_WPX = max_wpx
+    name = f"sum4_ptrs_int8_cm{SCM}_w6p{MAX_WPX}_syswg_add_shared_rmsnorm_mxfp8_rowmajor_h6144_ranks4"
 
     @fx.struct
     class Shared:
-        part: fx.Array[fx.Float32, NW]
+        part: fx.Array[fx.Float32, _NW6]
 
-    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[64 * _NW6, 1, 1])
     def kernel(
         i32_m: fx.Int32,
         i32_sr: fx.Int32,
         i32_so: fx.Int32,
+        i32_wpx: fx.Int32,
         arg_s0: fx.Int64,
         arg_s1: fx.Int64,
         arg_s2: fx.Int64,
@@ -611,39 +688,88 @@ def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(slab_cm: int | None = None):
         i64_q_bytes: fx.Int64,
         i64_s_bytes: fx.Int64,
         i32_eps: fx.Int32,
+        arg_f0: fx.Int64,
+        arg_f1: fx.Int64,
+        arg_f2: fx.Int64,
+        i64_seq: fx.Int64,
     ):
         _set_fp16_ovfl()
         tx = fx.thread_idx.x
-        row, live = xcd_row(fx.block_idx.x, i32_m)
-        if live:
+        bid = fx.block_idx.x
+        xcd = bid % 8
+        local_id = bid // 8
+        base = i32_m // 8
+        rem = i32_m % 8
+        x_min = (xcd < rem).select(xcd, rem)
+        x_start = xcd * base + x_min
+        x_cnt = base + (xcd < rem).select(fx.Int32(1), fx.Int32(0))
+        x_end = x_start + x_cnt
+        row0 = x_start + local_id
+        smem = fx.SharedAllocator().allocate(Shared).peek()
+        part = smem.part.ptr
+        if row0 < x_end:
             lane = tx % 64
             wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-            smem = fx.SharedAllocator().allocate(Shared).peek()
-            part = smem.part.ptr
             nb = H * 2
-            shr = buffer_ops.create_buffer_resource_from_addr(
-                arg_sh + fx.Int64(row) * fx.Int64(nb), num_records_bytes=nb
-            )
-            rr = buffer_ops.create_buffer_resource_from_addr(
-                arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
-            )
             wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
-            resr = buffer_ops.create_buffer_resource_from_addr(
-                arg_res + fx.Int64(row) * fx.Int64(i32_so * 2), num_records_bytes=nb
-            )
             qr = buffer_ops.create_buffer_resource_from_addr(arg_q, num_records_bytes=i64_q_bytes)
             sr = buffer_ops.create_buffer_resource_from_addr(arg_s, num_records_bytes=i64_s_bytes)
-            acc2, s, wv, has = _pre_rowq_ptrs_int8_shared(
-                tx, lane, wave, row, (arg_s0, arg_s1, arg_s2, arg_s3), shr, rr, wr, resr, SCM
+            arg_srcs = (arg_s0, arg_s1, arg_s2, arg_s3)
+
+            # Issue norm weight (reused across all rows in this WG) + row0 local residual & shared loads BEFORE RS wait
+            wv = _ld_bf16_w6(wr, tx, 0) + _ld_bf16_w6(wr, tx, 1)
+            wv1 = [wv[i] + fx.Float32(1.0) for i in range_constexpr(16)]
+            rr0 = buffer_ops.create_buffer_resource_from_addr(
+                arg_r + fx.Int64(row0) * fx.Int64(i32_sr * 2), num_records_bytes=nb
             )
+            shr0 = buffer_ops.create_buffer_resource_from_addr(
+                arg_sh + fx.Int64(row0) * fx.Int64(nb), num_records_bytes=nb
+            )
+            rv0 = _ld_bf16_w6(rr0, tx, 0) + _ld_bf16_w6(rr0, tx, 1)
+            shv0 = _ld_bf16_w6(shr0, tx, 0) + _ld_bf16_w6(shr0, tx, 1)
+
+            # Fused 3-peer SDMA RS u64 flag wait (SYS=0x11 loads bypass L1+L2 to HBM -> workgroup fence only, zero L2 flush)
+            if i64_seq > fx.Int64(0):
+                if tx < 3:
+                    fa = (tx == 0).select(arg_f0, (tx == 1).select(arg_f1, arg_f2))
+                    fv = _load_u64_sys(fa)
+                    while fv < i64_seq:
+                        fx.rocdl.s_sleep(4)
+                        fv = _load_u64_sys(fa)
+                fx.gpu.barrier()
+                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
+
+            acc0, s0 = _pre_row_int8_shared_w6(tx, lane, wave, row0, rv0, shv0, arg_srcs, arg_res, i32_so, SCM)
             if lane == 63:
-                part[wave] = acc2
+                part[wave] = acc0
             fx.gpu.barrier()
-            rstd = rsqrt_rn(
-                _block_sum([part[i] for i in range_constexpr(NW)]),
+            rstd0 = rsqrt_rn(
+                _block_sum6([part[i] for i in range_constexpr(_NW6)]),
                 i32_eps.bitcast(fx.Float32),
             )
-            _tail_rowq(tx, row, lane, s, wv, rstd, has, qr, sr)
+            _tail_rowq_w6(tx, row0, s0, wv1, rstd0, qr, sr)
+
+            row = row0 + i32_wpx
+            while row < x_end:
+                rr = buffer_ops.create_buffer_resource_from_addr(
+                    arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
+                )
+                shr = buffer_ops.create_buffer_resource_from_addr(
+                    arg_sh + fx.Int64(row) * fx.Int64(nb), num_records_bytes=nb
+                )
+                rv = _ld_bf16_w6(rr, tx, 0) + _ld_bf16_w6(rr, tx, 1)
+                shv = _ld_bf16_w6(shr, tx, 0) + _ld_bf16_w6(shr, tx, 1)
+                acc2, s = _pre_row_int8_shared_w6(tx, lane, wave, row, rv, shv, arg_srcs, arg_res, i32_so, SCM)
+                fx.gpu.barrier()
+                if lane == 63:
+                    part[wave] = acc2
+                fx.gpu.barrier()
+                rstd = rsqrt_rn(
+                    _block_sum6([part[i] for i in range_constexpr(_NW6)]),
+                    i32_eps.bitcast(fx.Float32),
+                )
+                _tail_rowq_w6(tx, row, s, wv1, rstd, qr, sr)
+                row = row + i32_wpx
 
     @flyc.jit
     def launch_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(
@@ -663,15 +789,22 @@ def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(slab_cm: int | None = None):
         i32_sr: fx.Int32,
         i32_so: fx.Int32,
         i32_eps: fx.Int32,
+        arg_f0: fx.Int64,
+        arg_f1: fx.Int64,
+        arg_f2: fx.Int64,
+        i64_seq: fx.Int64,
         stream: fx.Stream,
     ):
+        wpx_raw = (i32_m + fx.Int32(7)) // fx.Int32(8)
+        i32_wpx = (wpx_raw < fx.Int32(MAX_WPX)).select(wpx_raw, fx.Int32(MAX_WPX))
         kernel(
-            i32_m, i32_sr, i32_so,
+            i32_m, i32_sr, i32_so, i32_wpx,
             arg_s0, arg_s1, arg_s2, arg_s3,
             arg_sh, arg_r, arg_w, arg_res, arg_q, arg_s,
             i64_q_bytes, i64_s_bytes, i32_eps,
+            arg_f0, arg_f1, arg_f2, i64_seq,
         ).launch(
-            grid=(fx.Int64(xcd_grid(i32_m)), 1, 1), block=(64 * NW, 1, 1), stream=stream
+            grid=(fx.Int64(i32_wpx * fx.Int32(8)), 1, 1), block=(64 * _NW6, 1, 1), stream=stream
         )
 
     launch_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8.kernel_name = name
