@@ -50,10 +50,13 @@ PAD_SCALE = 0x7F7F7F7F
 
 
 def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
-    assert wgs in (16, 32, 64)
+    assert wgs in (16, 32, 64, 128, 256)
     per_src = wgs // WORLD
     name = f"pull_collectives_ranks4_{'fence_' if fence else ''}pull_unpack_q2048_shuffled_w{wgs}"
     grid = FENCE_WGS if fence else wgs
+    # After the acquire fence on local SDMA-received slabs (fence=False), NT (cm=2) reads local HBM at full BW
+    # instead of bypassing caches at SYS scope (0x11). Keep SYS when fence=True (remote peer pulls over xGMI).
+    src_cm = SYS if fence else 2
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -137,7 +140,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                             Vec(
                                 buffer_ops.buffer_load(
                                     src, (row * ROW_UNITS + c) * 4, vec_width=4, dtype=fx.Int32,
-                                    mask=u < n_code, cache_modifier=SYS,
+                                    mask=u < n_code, cache_modifier=src_cm,
                                 )
                             )
                         )
@@ -162,9 +165,9 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                 ok0 = r0 < i32_rows
                 ok1 = r1 < i32_rows
                 la = Vec(buffer_ops.buffer_load(src, (r0 * ROW_UNITS + CODE_UNITS + j) * 4, vec_width=4,
-                                                dtype=fx.Int32, mask=ok0, cache_modifier=SYS))
+                                                dtype=fx.Int32, mask=ok0, cache_modifier=src_cm))
                 lb = Vec(buffer_ops.buffer_load(src, (r1 * ROW_UNITS + CODE_UNITS + j) * 4, vec_width=4,
-                                                dtype=fx.Int32, mask=ok1, cache_modifier=SYS))
+                                                dtype=fx.Int32, mask=ok1, cache_modifier=src_cm))
                 a = [ok0.select(la[q], fx.Int32(PAD_SCALE)) for q in range_constexpr(4)]
                 b = [ok1.select(lb[q], fx.Int32(PAD_SCALE)) for q in range_constexpr(4)]
                 for h in range_constexpr(2):

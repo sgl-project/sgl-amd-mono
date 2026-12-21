@@ -34,12 +34,10 @@ def _int8_ar_cfg(rows: int) -> tuple[int, int | None, bool]:
         if rows <= 768:
             return int(os.getenv("M31_V16_STREAM_RPW_768", "3")), None, False
         return 4, None, False
-    if rows <= 352:
+    if rows <= 384:
         return 2, 1, False
     if rows <= 640:
         return 4, 2, False
-    if rows <= 832:
-        return 8, 4, False
     return 4, 2, True
 import torch.distributed as dist
 from sgl_amd_mono.ops.common.warm_up import launcher

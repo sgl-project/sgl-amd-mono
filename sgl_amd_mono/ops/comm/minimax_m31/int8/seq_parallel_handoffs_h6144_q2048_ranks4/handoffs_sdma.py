@@ -42,7 +42,7 @@ from .mxfp8_pack_q2048 import ROW_BYTES
 
 _FP8 = torch.float8_e4m3fn
 A2A, COMPACT, RS, CODES, GATHER0, GATHER1 = range(6)
-_UNPACK_WGS = 64
+_UNPACK_WGS = 256
 _READY = 0x7FFFFFFF  # the unpack's flag words: always at or past any sequence number
 
 

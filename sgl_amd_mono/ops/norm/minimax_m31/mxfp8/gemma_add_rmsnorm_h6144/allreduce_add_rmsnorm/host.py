@@ -34,7 +34,7 @@ def _int8_s4_cfg(rows: int) -> tuple[int, int | None, bool]:
         return 2, 1, False
     if rows <= 832:
         return 4, 2, False
-    return 8, 4, False
+    return 4, 2, True
 import torch.distributed as dist
 
 from sgl_amd_mono.ops.common import hip_runtime as ops
