@@ -34,7 +34,7 @@ from sgl_amd_mono.ops.norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.add_rmsnorm
     wave_sum_lane63,
 )
 
-from .kernel import SYS, _flag_read, _sel4
+from .kernel import SYS, _flag_read, _global_i32_ptr, _sel4
 from .m31_slots4_stage_pull_int8_v20 import (
     END,
     H,
@@ -69,7 +69,32 @@ def _flag_store_agent(addr, val):
 
 
 def _flag_read_agent(addr):
-    return _flag_read(addr)
+    return fx.Int32(
+        _llvm.LoadOp(
+            T.i32,
+            _global_i32_ptr(addr).llvm_ptr,
+            alignment=4,
+            ordering=_llvm.AtomicOrdering.monotonic,
+            syncscope="agent",
+        ).result
+    )
+
+
+@flyc.jit
+def _load_rank_slab(xr, tx, sc_off, m_sc, is_local):
+    qv = Vec.from_elements([fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)], fx.Int32)
+    sdw = fx.Int32(0)
+    if is_local:
+        qv = Vec(buffer_ops.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=0))
+        sdw = fx.Int32(
+            buffer_ops.buffer_load(xr, sc_off, vec_width=1, dtype=fx.Int32, mask=m_sc, cache_modifier=0)
+        )
+    else:
+        qv = Vec(buffer_ops.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS))
+        sdw = fx.Int32(
+            buffer_ops.buffer_load(xr, sc_off, vec_width=1, dtype=fx.Int32, mask=m_sc, cache_modifier=SYS)
+        )
+    return qv, sdw
 
 
 def _quant_push_row(arg_slots, hr, dst_row_addr, row, tx, lane, wave, store_cm: int):
@@ -129,7 +154,7 @@ def _quant_push_row(arg_slots, hr, dst_row_addr, row, tx, lane, wave, store_cm: 
 
 def compile_slots4_direct_push_norm_v29(nwg: int = 224):
     assert 32 <= nwg <= 256
-    name = f"m31_v29_slots4_direct_push_norm_int8_w{nwg}_h6144_ranks4"
+    name = f"m31_v42_slots4_direct_push_norm_int8_w{nwg}_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -186,7 +211,7 @@ def compile_slots4_direct_push_norm_v29(nwg: int = 224):
             row = dest * br + lrow
             peer_pool = _sel4(dest, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off
             dst_addr = peer_pool + fx.Int64(i32_me) * block + fx.Int64(lrow) * INT8_ROWB
-            _quant_push_row(arg_slots, hr, dst_addr, row, tx, lane, wave, SYS)
+            _quant_push_row(arg_slots, hr, dst_addr, row, tx, lane, wave, 0)
             idx = idx + nwg
 
         # Flush all xGMI SYS writes from this WG, then publish sequence to all 3 peers once all WGs finish.
@@ -208,7 +233,7 @@ def compile_slots4_direct_push_norm_v29(nwg: int = 224):
         while lrow < br:
             row = i32_me * br + lrow
             dst_addr = my_local_pool + fx.Int64(lrow) * INT8_ROWB
-            _quant_push_row(arg_slots, hr, dst_addr, row, tx, lane, wave, SYS)
+            _quant_push_row(arg_slots, hr, dst_addr, row, tx, lane, wave, 0)
             lrow = lrow + nwg
 
         # ---- Single Cross-GPU Synchronization Barrier ----
@@ -221,11 +246,13 @@ def compile_slots4_direct_push_norm_v29(nwg: int = 224):
                     fw = my_c + DP_FLAGS_OFF + fx.Int64(peer * 4)
                     f = _flag_read(fw)
                     while f < i32_seq:
+                        fx.rocdl.s_sleep(1)
                         f = _flag_read(fw)
                 _flag_store_agent(my_c + DP_READY_OFF, i32_seq)
             else:
                 rf = _flag_read_agent(my_c + DP_READY_OFF)
                 while rf < i32_seq:
+                    fx.rocdl.s_sleep(1)
                     rf = _flag_read_agent(my_c + DP_READY_OFF)
         fx.gpu.barrier()
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
@@ -264,20 +291,15 @@ def compile_slots4_direct_push_norm_v29(nwg: int = 224):
             rv = bf16x8(Vec(buffer_ops.buffer_load(rr, tx * 8, vec_width=4, dtype=fx.Int32))) + bf16x8(
                 Vec(buffer_ops.buffer_load(rr, tx * 8 + 4, vec_width=4, dtype=fx.Int32))
             )
-            # Load all 4 rank slabs (SYS ensures L2 bypass for peer xGMI writes within the same kernel)
+            # Load all 4 rank slabs (cm=0 L1/L2 hit for local rank written by same WG in Ph1B; SYS for peer xGMI)
             qvs, sdws = [], []
             for rank in range_constexpr(4):
                 xr = buffer_ops.create_buffer_resource_from_addr(
                     srcs[rank] + row_off, num_records_bytes=_INT8_ROWB
                 )
-                qvs.append(
-                    Vec(buffer_ops.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS))
-                )
-                sdws.append(
-                    fx.Int32(
-                        buffer_ops.buffer_load(xr, sc_off, vec_width=1, dtype=fx.Int32, mask=m_sc, cache_modifier=SYS)
-                    )
-                )
+                qv_r, sdw_r = _load_rank_slab(xr, tx, sc_off, m_sc, i32_me == rank)
+                qvs.append(qv_r)
+                sdws.append(sdw_r)
             acc = [fx.Float32(0.0)] * 16
             for rank in range_constexpr(4):
                 w_sc = fx.Int32(fx.rocdl.ds_bpermute(T.i32, bperm_addr, sdws[rank]))

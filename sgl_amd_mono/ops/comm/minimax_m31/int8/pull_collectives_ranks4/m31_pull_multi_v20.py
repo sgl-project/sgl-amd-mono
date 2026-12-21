@@ -18,10 +18,47 @@ UNROLL = 4
 STEP = NT * 4 * UNROLL  # 4096 dwords = 16 KiB per WG per loop iteration
 
 
+@flyc.jit
+def _copy_field_v42(src, dst, n_dw, pb0, tx, stride_w, is_local):
+    off = pb0 * STEP + tx * 4
+    if is_local:
+        while off < n_dw:
+            vals = []
+            for u in range_constexpr(UNROLL):
+                o = off + u * NT * 4
+                vals.append(
+                    Vec(
+                        buffer_ops.buffer_load(
+                            src, o, vec_width=4, dtype=fx.Int32, mask=o < n_dw, cache_modifier=0
+                        )
+                    )
+                )
+            for u in range_constexpr(UNROLL):
+                o = off + u * NT * 4
+                buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
+            off = off + stride_w * STEP
+    else:
+        while off < n_dw:
+            vals = []
+            for u in range_constexpr(UNROLL):
+                o = off + u * NT * 4
+                vals.append(
+                    Vec(
+                        buffer_ops.buffer_load(
+                            src, o, vec_width=4, dtype=fx.Int32, mask=o < n_dw, cache_modifier=SYS
+                        )
+                    )
+                )
+            for u in range_constexpr(UNROLL):
+                o = off + u * NT * 4
+                buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
+            off = off + stride_w * STEP
+
+
 def compile_device_pull2(pull_wgs: int = 64):
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
     stride_w = pull_wgs // WORLD
-    name = f"m31_v20_device_pull2_w{pull_wgs}"
+    name = f"m31_v42_device_pull2_w{pull_wgs}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -42,6 +79,7 @@ def compile_device_pull2(pull_wgs: int = 64):
             fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
             f = _flag_read(fa)
             while f < i32_seq:
+                fx.rocdl.s_sleep(1)
                 f = _flag_read(fa)
         fx.gpu.barrier()
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
@@ -58,22 +96,7 @@ def compile_device_pull2(pull_wgs: int = 64):
                 ds[fi] + fx.Int64(p) * n_bytes, num_records_bytes=n_bytes
             )
             n_dw = fx.Int32(n_bytes // 4)
-            off = pb0 * STEP + tx * 4
-            while off < n_dw:
-                vals = []
-                for u in range_constexpr(UNROLL):
-                    o = off + u * NT * 4
-                    vals.append(
-                        Vec(
-                            buffer_ops.buffer_load(
-                                src, o, vec_width=4, dtype=fx.Int32, mask=o < n_dw, cache_modifier=SYS
-                            )
-                        )
-                    )
-                for u in range_constexpr(UNROLL):
-                    o = off + u * NT * 4
-                    buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
-                off = off + stride_w * STEP
+            _copy_field_v42(src, dst, n_dw, pb0, tx, stride_w, p == i32_me)
 
     @flyc.jit
     def launch_pull2(
@@ -97,7 +120,7 @@ def compile_device_pull2(pull_wgs: int = 64):
 def compile_device_pull6(pull_wgs: int = 64):
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
     stride_w = pull_wgs // WORLD
-    name = f"m31_v20_device_pull6_w{pull_wgs}"
+    name = f"m31_v42_device_pull6_w{pull_wgs}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -121,6 +144,7 @@ def compile_device_pull6(pull_wgs: int = 64):
             fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
             f = _flag_read(fa)
             while f < i32_seq:
+                fx.rocdl.s_sleep(1)
                 f = _flag_read(fa)
         fx.gpu.barrier()
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
@@ -137,22 +161,7 @@ def compile_device_pull6(pull_wgs: int = 64):
                 ds[fi] + fx.Int64(p) * n_bytes, num_records_bytes=n_bytes
             )
             n_dw = fx.Int32(n_bytes // 4)
-            off = pb0 * STEP + tx * 4
-            while off < n_dw:
-                vals = []
-                for u in range_constexpr(UNROLL):
-                    o = off + u * NT * 4
-                    vals.append(
-                        Vec(
-                            buffer_ops.buffer_load(
-                                src, o, vec_width=4, dtype=fx.Int32, mask=o < n_dw, cache_modifier=SYS
-                            )
-                        )
-                    )
-                for u in range_constexpr(UNROLL):
-                    o = off + u * NT * 4
-                    buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
-                off = off + stride_w * STEP
+            _copy_field_v42(src, dst, n_dw, pb0, tx, stride_w, p == i32_me)
 
     @flyc.jit
     def launch_pull6(

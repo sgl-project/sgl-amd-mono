@@ -37,7 +37,7 @@ def compile_slots4_stage_pull_int8(pullers: int = 64, stagers: int = 160):
     step = NT * 4 * unroll
     pps = pullers // 4
     nwg = pullers + stagers
-    name = f"m31_v20_slots4_stage_pull_int8_sf_p{pullers}_s{stagers}_h6144_ranks4"
+    name = f"m31_v42_slots4_stage_pull_int8_sf_p{pullers}_s{stagers}_h6144_ranks4"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -157,9 +157,10 @@ def compile_slots4_stage_pull_int8(pullers: int = 64, stagers: int = 160):
                     fw = fa + fx.Int64((j * 4 + i32_me) * 4)
                     f = _flag_read(fw)
                     while f < i32_seq:
+                        fx.rocdl.s_sleep(1)
                         f = _flag_read(fw)
                 fx.gpu.barrier()
-                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
                 d1 = ((j + 1) * br // PARTS) * INT8_ROW_DW
                 off = (j * br // PARTS) * INT8_ROW_DW + (pbid // 4) * step + tx * 4
                 while off < d1:
@@ -210,7 +211,7 @@ def _agent_flag_add(addr, val):
             _llvm.AtomicBinOp.add,
             ptr.llvm_ptr,
             fx.Int32(val).ir_value(),
-            _llvm.AtomicOrdering.acq_rel,
+            _llvm.AtomicOrdering.monotonic,
             syncscope="agent",
             alignment=4,
         ).result
@@ -233,7 +234,7 @@ def compile_slots4_stage_pull_int8_v23(
     step = NT * 4 * unroll
     pps = pullers // 3
     nwg = pullers + stagers
-    name = f"m31_v23_slots4_stage_pull_int8_p{pullers}_s{stagers}_pt{parts}_h6144_ranks4"
+    name = f"m31_v42_v23_slots4_stage_pull_int8_p{pullers}_s{stagers}_pt{parts}_h6144_ranks4"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -375,9 +376,10 @@ def compile_slots4_stage_pull_int8_v23(
                     fw = fa + fx.Int64((j * 4 + i32_me) * 4)
                     f = _flag_read(fw)
                     while f < i32_seq:
+                        fx.rocdl.s_sleep(1)
                         f = _flag_read(fw)
                 fx.gpu.barrier()
-                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
                 d1 = ((j + 1) * br // parts) * INT8_ROW_DW
                 off = (j * br // parts) * INT8_ROW_DW + (pbid // 3) * step + tx * 4
                 while off < d1:

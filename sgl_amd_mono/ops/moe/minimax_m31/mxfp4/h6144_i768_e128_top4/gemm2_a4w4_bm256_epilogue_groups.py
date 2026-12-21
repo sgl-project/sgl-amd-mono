@@ -463,12 +463,16 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                     _a0n = [None] * NA
                     _b0n = [None] * NB
                     _b1n = [None] * NB
-                    # A and B of step kc + 2 (B of tile nt + 1 from kc = K_ITERS - 2 on)
+                    # A and B of step kc + 2 (B of tile nt + 1 from kc = K_ITERS - 2 on); clamp past-end prefetches OOB
                     ka = (kc + 2) % K_ITERS
                     kb = (kc + B_STAGES) % K_ITERS
                     nt_b = nt + fx.Int32((kc + B_STAGES) // K_ITERS)
-                    a_off = fx.Int32(ka * A_K_STEP)
-                    b_off = _n_glob(nt_b) * fx.Int32(B_TILE_BYTES) + fx.Int32(kb * B_K_STEP)
+                    in_b = nt_b < fx.Int32(NT)
+                    a_off = in_b.select(fx.Int32(ka * A_K_STEP), a_oob)
+                    b_off = in_b.select(
+                        _n_glob(nt_b) * fx.Int32(B_TILE_BYTES) + fx.Int32(kb * B_K_STEP),
+                        fx.Int32(W2_BYTES),
+                    )
 
                     _scn = [None, None, None, None]
                     _rd_scn = _read_scale_thunks(nt, kc + 1, _scn)
@@ -479,51 +483,97 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                     _sc_gather = [lambda: scale_gather.gather(_g_blk, _g_slot)]
 
                     wait_barrier(_top_vmcnt(kc))
-                    il = (
-                        _riffle(
-                            _g2s_thunks(b0_g2s, bst[0], b_off, NB),
-                            ([] if half else _s2r_thunks(a_s2r, ac1, _a1, NA, False)),
+                    if const_expr(half):
+                        # V42: overlap BOTH B(f+2) halves under c00f, then ALL A/gather/S2R under c01f (identical vmcnt!)
+                        il = (
+                            _g2s_thunks(b0_g2s, bst[0], b_off, NB)
+                            + _g2s_thunks(b1_g2s, bst[1], b_off, NB)
+                            + _rd_scn[:2]
                         )
-                        + _rd_scn[:2]
-                    )
-                    c00f = mfma.call(
-                        a0f,
-                        b0f,
-                        c00f,
-                        saR0,
-                        sbC0,
-                        0,
-                        k2,
-                        interleave=il,
-                        zero_acc=zero_acc,
-                        sb_index=sb_index,
-                    )
-                    # two G2S loaders are never riffled: each one's steps share m0 (s_mov, then s_add per step), so
-                    # interleaving them corrupts the LDS destinations. a0's loads go with c10f.
-                    il = _g2s_thunks(b1_g2s, bst[1], b_off, NB) + _rd_scn[2:]
-                    c01f = mfma.call(
-                        a0f,
-                        b1f_in,
-                        c01f,
-                        saR0,
-                        sbC1,
-                        1,
-                        k2,
-                        interleave=il,
-                        zero_acc=zero_acc,
-                        sb_index=sb_index,
-                    )
-                    a1f = _a1
+                        c00f = mfma.call(
+                            a0f,
+                            b0f,
+                            c00f,
+                            saR0,
+                            sbC0,
+                            0,
+                            k2,
+                            interleave=il,
+                            zero_acc=zero_acc,
+                            sb_index=sb_index,
+                        )
+                        wait_barrier(_mid_vmcnt(kc))
+                        il = (
+                            _riffle(
+                                _g2s_thunks(a0_g2s, ac0, a_off, NA)
+                                + _sc_gather
+                                + _g2s_thunks(a1_g2s, ac1, a_off, NA),
+                                _s2r_thunks(a_s2r, an0, _a0n, NA, False)
+                                + _s2r_thunks(b_s2r, bnx[0], _b0n, NB, True)
+                                + _s2r_thunks(b_s2r, bnx[1], _b1n, NB, True),
+                            )
+                            + _rd_scn[2:]
+                        )
+                        c01f = mfma.call(
+                            a0f,
+                            b1f_in,
+                            c01f,
+                            saR0,
+                            sbC1,
+                            1,
+                            k2,
+                            interleave=il,
+                            zero_acc=zero_acc,
+                            sb_index=sb_index,
+                        )
+                        a0nf = _a0n
+                        c10f = c00f
+                        c11f = c01f
+                    else:
+                        il = (
+                            _riffle(
+                                _g2s_thunks(b0_g2s, bst[0], b_off, NB),
+                                _s2r_thunks(a_s2r, ac1, _a1, NA, False),
+                            )
+                            + _rd_scn[:2]
+                        )
+                        c00f = mfma.call(
+                            a0f,
+                            b0f,
+                            c00f,
+                            saR0,
+                            sbC0,
+                            0,
+                            k2,
+                            interleave=il,
+                            zero_acc=zero_acc,
+                            sb_index=sb_index,
+                        )
+                        # two G2S loaders are never riffled: each one's steps share m0 (s_mov, then s_add per step), so
+                        # interleaving them corrupts the LDS destinations. a0's loads go with c10f.
+                        il = _g2s_thunks(b1_g2s, bst[1], b_off, NB) + _rd_scn[2:]
+                        c01f = mfma.call(
+                            a0f,
+                            b1f_in,
+                            c01f,
+                            saR0,
+                            sbC1,
+                            1,
+                            k2,
+                            interleave=il,
+                            zero_acc=zero_acc,
+                            sb_index=sb_index,
+                        )
+                        a1f = _a1
 
-                    wait_barrier(_mid_vmcnt(kc))
-                    # a0(kc+2) may overwrite ac0 here: its last reads retired before the top barrier, and the s2r reads
-                    # below take an0. Concatenated, not riffled.
-                    il = (
-                        _g2s_thunks(a0_g2s, ac0, a_off, NA)
-                        + _s2r_thunks(a_s2r, an0, _a0n, NA, False)
-                        + _sc_gather
-                    )
-                    if const_expr(not half):
+                        wait_barrier(_mid_vmcnt(kc))
+                        # a0(kc+2) may overwrite ac0 here: its last reads retired before the top barrier, and the s2r reads
+                        # below take an0. Concatenated, not riffled.
+                        il = (
+                            _g2s_thunks(a0_g2s, ac0, a_off, NA)
+                            + _s2r_thunks(a_s2r, an0, _a0n, NA, False)
+                            + _sc_gather
+                        )
                         c10f = mfma.call(
                             a1f,
                             b0f,
@@ -536,17 +586,12 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                             zero_acc=zero_acc,
                             sb_index=sb_index,
                         )
-                    else:
-                        for th in il:
-                            th()
-                        c10f = c00f
-                    a0nf = _a0n
-                    il = _riffle(
-                        _g2s_thunks(a1_g2s, ac1, a_off, NA),
-                        _s2r_thunks(b_s2r, bnx[0], _b0n, NB, True)
-                        + _s2r_thunks(b_s2r, bnx[1], _b1n, NB, True),
-                    )
-                    if const_expr(not half):
+                        a0nf = _a0n
+                        il = _riffle(
+                            _g2s_thunks(a1_g2s, ac1, a_off, NA),
+                            _s2r_thunks(b_s2r, bnx[0], _b0n, NB, True)
+                            + _s2r_thunks(b_s2r, bnx[1], _b1n, NB, True),
+                        )
                         c11f = mfma.call(
                             a1f,
                             b1f_in,
@@ -559,10 +604,6 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                             zero_acc=zero_acc,
                             sb_index=sb_index,
                         )
-                    else:
-                        for th in il:
-                            th()
-                        c11f = c01f
                     sc_next = (_scn[0], _scn[1], _scn[2], _scn[3])
                     return (
                         a0nf,
@@ -698,7 +739,7 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
             else:
                 _compute(half=False)
 
-    @flyc.kernel(name="kernel_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups")
+    @flyc.kernel(name="kernel_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups_v42")
     def kernel_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups(
         A: fx.Tensor,
         W2: fx.Tensor,
@@ -769,7 +810,7 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
             },
         ).launch(grid=(grid_size, 1, 1), block=(256, 1, 1), stream=stream)
 
-    launch_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups.kernel_name = "kernel_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups"
+    launch_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups.kernel_name = "kernel_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups_v42"
     launch_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups.tile = tile
     launch_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups.lds_bytes = (LDS_TILES_BYTES, SCALE_LDS_BYTES2, STG_LDS_BYTES, BM)
     return launch_gemm2_mxfp4_h6144_i768_bm256_epilogue_groups

@@ -47,7 +47,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
     assert 1 <= parts <= MAX_PARTS
     assert pullers % 4 == 0 and stagers % 8 == 0 and pullers + stagers <= 256
     step = NT * 4 * 4
-    name = f'gemma_add_rmsnorm_mxfp8_gather_ranks4_h6144_p{pullers}_n{stagers}_c{parts}'
+    name = f'gemma_add_rmsnorm_mxfp8_gather_ranks4_h6144_v42_p{pullers}_n{stagers}_c{parts}'
 
     @fx.struct
     class Shared:
@@ -134,9 +134,10 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                 if tx == 0:
                     ready = _flag_read(flags+fx.Int64(j*FLAG_STRIDE))
                     while ready < seq:
+                        fx.rocdl.s_sleep(1)
                         ready = _flag_read(flags+fx.Int64(j*FLAG_STRIDE))
                 fx.gpu.barrier()
-                _llvm.FenceOp(_llvm.AtomicOrdering.acquire,syncscope='')
+                _llvm.FenceOp(_llvm.AtomicOrdering.acquire,syncscope='workgroup')
                 r0 = (j*(i32_m//32)//parts)*32
                 r1 = ((j+1)*(i32_m//32)//parts)*32
                 off = r0*(H//4)+(bid//4)*step+tx*4

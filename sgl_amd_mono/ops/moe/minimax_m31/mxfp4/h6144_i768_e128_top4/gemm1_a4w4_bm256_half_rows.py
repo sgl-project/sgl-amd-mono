@@ -434,59 +434,86 @@ def compile_moe_gemm1_mxfp4_h6144_i768(*, E: int, BLOCK_M: int = 256, signal: bo
                 _sc_gather = [lambda: scale_gather.gather(_gk, _slot(_gk))]
 
                 wait_barrier(top_vmcnt)
-                il = (
-                    _riffle(
-                        _g2s_thunks(a0_g2s, ac0, a_off, N_TILES_A),
-                        ([] if half else _s2r_thunks(a_s2r, ac1, _a1, N_TILES_A, False)),
+                if const_expr(half):
+                    # V42: overlap a0+b0 under c00f, then b1+gather+a1+ALL S2R under c01f (identical vmcnt!)
+                    il = (
+                        _g2s_thunks(a0_g2s, ac0, a_off, N_TILES_A)
+                        + _g2s_thunks(b0_g2s, bc0, b_off, N_TILES_B)
+                        + _rd_scn[:2]
+                        + [lambda: fx.rocdl.s_waitcnt(vmcnt=seg2_vmcnt, lgkmcnt=0)]
                     )
-                    + _rd_scn[:2]
-                )
-                c00f = mfma.call(
-                    a0f, b0f, c00f, saR0, sbC, 0, k2, interleave=il, zero_acc=zero_acc
-                )
-
-                il = _riffle(_g2s_thunks(b0_g2s, bc0, b_off, N_TILES_B), _rd_scn[2:])
-                # the second half's wait also under c01f's MFMAs (the barrier keeps its own): it overlaps them
-                il += [lambda: fx.rocdl.s_waitcnt(vmcnt=seg2_vmcnt, lgkmcnt=0)]
-                c01f = mfma.call(
-                    a0f,
-                    b1f_in,
-                    c01f,
-                    saR0,
-                    sbC,
-                    1,
-                    k2,
-                    interleave=il,
-                    zero_acc=zero_acc,
-                )
-                a1f = _a1
-
-                wait_barrier(seg2_vmcnt)
-                il = (
-                    _riffle(
-                        _g2s_thunks(b1_g2s, bc1, b_off, N_TILES_B),
-                        _s2r_thunks(a_s2r, an0, _a0n, N_TILES_A, False),
+                    c00f = mfma.call(
+                        a0f, b0f, c00f, saR0, sbC, 0, k2, interleave=il, zero_acc=zero_acc
                     )
-                    + _sc_gather
-                )
-                if const_expr(not half):
+                    wait_barrier(seg2_vmcnt)
+                    il = (
+                        _riffle(
+                            _g2s_thunks(b1_g2s, bc1, b_off, N_TILES_B)
+                            + _sc_gather
+                            + _g2s_thunks(a1_g2s, ac1, a_off, N_TILES_A),
+                            _s2r_thunks(a_s2r, an0, _a0n, N_TILES_A, False)
+                            + _s2r_thunks(b_s2r, bn0, _b0n, N_TILES_B, True)
+                            + _s2r_thunks(b_s2r, bn1, _b1n, N_TILES_B, True),
+                        )
+                        + _rd_scn[2:]
+                        + [lambda: fx.rocdl.s_waitcnt(vmcnt=_top_vmcnt(1 - k2), lgkmcnt=0)]
+                    )
+                    c01f = mfma.call(
+                        a0f, b1f_in, c01f, saR0, sbC, 1, k2, interleave=il, zero_acc=zero_acc
+                    )
+                    a0nf = _a0n
+                    b0nf = _b0n
+                    b1nf = _b1n
+                    c10f = c00f
+                    c11f = c01f
+                else:
+                    il = (
+                        _riffle(
+                            _g2s_thunks(a0_g2s, ac0, a_off, N_TILES_A),
+                            _s2r_thunks(a_s2r, ac1, _a1, N_TILES_A, False),
+                        )
+                        + _rd_scn[:2]
+                    )
+                    c00f = mfma.call(
+                        a0f, b0f, c00f, saR0, sbC, 0, k2, interleave=il, zero_acc=zero_acc
+                    )
+
+                    il = _riffle(_g2s_thunks(b0_g2s, bc0, b_off, N_TILES_B), _rd_scn[2:])
+                    # the second half's wait also under c01f's MFMAs (the barrier keeps its own): it overlaps them
+                    il += [lambda: fx.rocdl.s_waitcnt(vmcnt=seg2_vmcnt, lgkmcnt=0)]
+                    c01f = mfma.call(
+                        a0f,
+                        b1f_in,
+                        c01f,
+                        saR0,
+                        sbC,
+                        1,
+                        k2,
+                        interleave=il,
+                        zero_acc=zero_acc,
+                    )
+                    a1f = _a1
+
+                    wait_barrier(seg2_vmcnt)
+                    il = (
+                        _riffle(
+                            _g2s_thunks(b1_g2s, bc1, b_off, N_TILES_B),
+                            _s2r_thunks(a_s2r, an0, _a0n, N_TILES_A, False),
+                        )
+                        + _sc_gather
+                    )
                     c10f = mfma.call(
                         a1f, b0f, c10f, saR1, sbC, 0, k2, interleave=il, zero_acc=zero_acc
                     )
-                else:
-                    for th in il:
-                        th()
-                    c10f = c00f
-                a0nf = _a0n
+                    a0nf = _a0n
 
-                il = _riffle(
-                    _g2s_thunks(a1_g2s, ac1, a_off, N_TILES_A),
-                    _s2r_thunks(b_s2r, bn0, _b0n, N_TILES_B, True)
-                    + _s2r_thunks(b_s2r, bn1, _b1n, N_TILES_B, True),
-                )
-                # likewise the next step's top wait under c11f's MFMAs
-                il += [lambda: fx.rocdl.s_waitcnt(vmcnt=_top_vmcnt(1 - k2), lgkmcnt=0)]
-                if const_expr(not half):
+                    il = _riffle(
+                        _g2s_thunks(a1_g2s, ac1, a_off, N_TILES_A),
+                        _s2r_thunks(b_s2r, bn0, _b0n, N_TILES_B, True)
+                        + _s2r_thunks(b_s2r, bn1, _b1n, N_TILES_B, True),
+                    )
+                    # likewise the next step's top wait under c11f's MFMAs
+                    il += [lambda: fx.rocdl.s_waitcnt(vmcnt=_top_vmcnt(1 - k2), lgkmcnt=0)]
                     c11f = mfma.call(
                         a1f,
                         b1f_in,
@@ -498,12 +525,8 @@ def compile_moe_gemm1_mxfp4_h6144_i768(*, E: int, BLOCK_M: int = 256, signal: bo
                         interleave=il,
                         zero_acc=zero_acc,
                     )
-                else:
-                    for th in il:
-                        th()
-                    c11f = c01f
-                b0nf = _b0n
-                b1nf = _b1n
+                    b0nf = _b0n
+                    b1nf = _b1n
 
                 sc_next = (_scn[0], _scn[1], _scn[2] + _scn[3])
                 new_bufs = (an0, an1, ac0, ac1, bn0, bn1, bc0, bc1)
@@ -851,7 +874,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(*, E: int, BLOCK_M: int = 256, signal: bo
             # the last tile's (sanitized) prologue loads land before the LDS goes away
             fx.rocdl.s_waitcnt(vmcnt=0)
 
-    @flyc.kernel(name="kernel_gemm1_mxfp4_h6144_i768_bm256_half_rows")
+    @flyc.kernel(name="kernel_gemm1_mxfp4_h6144_i768_bm256_half_rows_v42")
     def kernel_gemm1_mxfp4_h6144_i768_bm256_half_rows(
         A: fx.Tensor,
         W13: fx.Tensor,

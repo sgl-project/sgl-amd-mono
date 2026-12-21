@@ -65,7 +65,7 @@ class SlotsReduceScatterComm:
         self.stage_pull_int8_large = _stage_pull_int8_v23() if self._use_int8_sp_large else None
         self._use_direct_push_v29 = self._use_int8_sp and os.getenv("M31_V29_SP_SLOTS4_DIRECT_PUSH", "1") != "0"
         self.direct_push_v29_128 = _direct_push_v29(128) if self._use_direct_push_v29 else None
-        self.direct_push_v29_192 = _direct_push_v29(192) if self._use_direct_push_v29 else None
+        self.direct_push_v29_256 = _direct_push_v29(256) if self._use_direct_push_v29 else None
 
     def _check_inputs(self, slots, shared):
         """Validate the slot layout and collective row range."""
@@ -144,7 +144,7 @@ class SlotsReduceScatterComm:
         if self._use_direct_push_v29:
             tot_rows = rows * WORLD
             p = self.pools
-            exe = self.direct_push_v29_192 if tot_rows >= 4096 else self.direct_push_v29_128
+            exe = self.direct_push_v29_256 if tot_rows >= 4096 else self.direct_push_v29_128
             _run_compiled(
                 exe,
                 slots.data_ptr(), shared.data_ptr(),
@@ -206,7 +206,7 @@ class SlotsReduceScatterComm:
             sc0 = torch.empty((32, H // 32), dtype=torch.uint8, device=self.device)
             res0 = torch.empty_like(r)
             _run_compiled(
-                self.direct_push_v29_192,
+                self.direct_push_v29_256,
                 s.data_ptr(), s[:, 0].contiguous().data_ptr(),
                 r.data_ptr(), r[0].data_ptr(), res0.data_ptr(),
                 q0.data_ptr(), sc0.data_ptr(),

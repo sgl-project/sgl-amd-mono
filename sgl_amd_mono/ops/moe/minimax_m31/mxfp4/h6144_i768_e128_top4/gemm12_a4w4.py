@@ -69,7 +69,7 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
 
     if bm == 256:
         _mtag = "_mall" if (os.getenv("M31_V18_PREFILL_W13_MALL", "0") != "0") else ""
-        name = (f"kernel_gemm12_mxfp4_h6144_i768_bm256_half_rows"
+        name = (f"kernel_gemm12_mxfp4_h6144_i768_bm256_v42_half_rows"
                 + ("_epilogue_groups" if epilogue_groups else "") + f"_ns{n_split}{_mtag}")
 
     # GEMM1 = tiles + scale slots + claim words, GEMM2 = tiles + scale slots + staging + ids. If both side by side

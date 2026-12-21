@@ -51,7 +51,7 @@ def compile_device_fence_publish():
 
 def compile_device_pull(pull_wgs: int = PULL_WGS):
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
-    name = f"pull_collectives_ranks4_device_pull_persistent{pull_wgs}"
+    name = f"pull_collectives_ranks4_device_pull_v42_persistent{pull_wgs}"
     """dst[p * block, (p + 1) * block) <- bytes [src_off, src_off + block) of
     rank p's region, p = 0..3 (the local rank's block copied too). Workgroup w
     serves rank w % 4: lane 0 spins until that rank's flag reaches ``seq`` (its
@@ -84,9 +84,10 @@ def compile_device_pull(pull_wgs: int = PULL_WGS):
             fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
             f = _flag_read(fa)
             while f < i32_seq:
+                fx.rocdl.s_sleep(1)
                 f = _flag_read(fa)
         fx.gpu.barrier()
-        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+        _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
         src_a = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off
         src = buffer_ops.create_buffer_resource_from_addr(
             src_a, num_records_bytes=i64_block

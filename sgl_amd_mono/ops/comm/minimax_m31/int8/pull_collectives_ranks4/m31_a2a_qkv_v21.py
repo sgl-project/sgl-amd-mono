@@ -29,7 +29,7 @@ PULL_ACTIVE = 3 * PULL_PER_PEER
 
 
 def compile_fence_pull_a2a_3peers():
-    name = f"m31_v21_fence_pull_a2a_3peers_w{PULL_ACTIVE}"
+    name = f"m31_v42_fence_pull_a2a_3peers_w{PULL_ACTIVE}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -61,9 +61,10 @@ def compile_fence_pull_a2a_3peers():
                 fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
                 f = _flag_read(fa)
                 while f < i32_seq:
+                    fx.rocdl.s_sleep(1)
                     f = _flag_read(fa)
             fx.gpu.barrier()
-            _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+            _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
             src_addr = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_slot_off + fx.Int64(i32_me) * i64_block
             dst_addr = arg_dst + fx.Int64(p) * i64_block
             src = buffer_ops.create_buffer_resource_from_addr(src_addr, num_records_bytes=i64_block)

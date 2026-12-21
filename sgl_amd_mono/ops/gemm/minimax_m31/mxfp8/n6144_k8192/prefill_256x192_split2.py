@@ -69,11 +69,18 @@ def _atomic(addr, v, op):
                                       _llvm.AtomicOrdering.monotonic, syncscope="agent", alignment=4).result)
 
 
+def _load_agent(addr):
+    ptr = fx.inttoptr(fx.PointerType.get(_T.i32, address_space=fx.AddressSpace.Global, alignment=4), fx.Int64(addr))
+    return fx.Int32(_llvm.LoadOp(_T.i32, ptr.llvm_ptr, alignment=4,
+                                 ordering=_llvm.AtomicOrdering.monotonic, syncscope="agent").result)
+
+
 @flyc.jit
 def _spin_nonzero(addr):
-    f = _atomic(addr, 0, _llvm.AtomicBinOp.add)
+    f = _load_agent(addr)
     while f == fx.Int32(0):
-        f = _atomic(addr, 0, _llvm.AtomicBinOp.add)
+        fx.rocdl.s_sleep(2)
+        f = _load_agent(addr)
 
 class ScaleGatherLDS(ScaleGatherBase):
     def tile_group(self, a_base_tile, b_base_tile):
@@ -289,7 +296,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
     # grid_max: workgroups of the launch (256 = one per CU, persistent); a larger value gives
     # every work item its own workgroup (a plain grid), which no co-resident kernel holds back
     GRID_MAX = grid_max
-    name = "flydsl_mxfp8_256x192_n6144_k8192_nt_split2" + ("" if p_steps == 32 else f"_p{p_steps}")
+    name = "flydsl_mxfp8_256x192_n6144_k8192_nt_split2_v42" + ("" if p_steps == 32 else f"_p{p_steps}")
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * 4
 

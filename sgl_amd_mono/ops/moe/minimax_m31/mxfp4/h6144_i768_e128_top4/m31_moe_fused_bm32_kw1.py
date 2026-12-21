@@ -88,6 +88,7 @@ def compile_fused_bm32_kw(
     out_cm: int = 2,
     pf2_g1: bool = True,
     pf2_g2: bool = True,
+    w4_cm: int = 0,
 ):
     assert kw1 in (1, 2) and tn2 in (256, 512)
     bm = 32
@@ -100,7 +101,7 @@ def compile_fused_bm32_kw(
     lds_bytes = 32768  # 32 KiB: 1-pass mr=4 for tn2=256, 2-pass mr=3..4 for tn2=512 (<= 160 KiB for 5 WGs/CU)
     name = (
         f"m31_moe_fused_bm32_kw{kw1}_tn{tn2}"
-        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v39"
+        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_w4{w4_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v42"
     )
 
     @fx.struct
@@ -211,6 +212,7 @@ def compile_fused_bm32_kw(
 
     # ---------- Class 1: Routed GEMM1 (active_mr in {1,2,3,4}, kw1 in {1,2}, compact_pair, SC1) ----------
     def _make_routed_g1(active_mr: int):
+        eff_w_cm = w4_cm if active_mr == 4 else w_cm
         @flyc.jit
         def run_rg1(base, mb, nb, expert, A, AS, W13, WS13, Q, S, IDS, ready_base, m, rows):
             tx = fx.thread_idx.x
@@ -236,7 +238,7 @@ def compile_fused_bm32_kw(
                     [
                         buffer_ops.buffer_load(
                             wr, wd0, vec_width=4, dtype=fx.Int32,
-                            soffset_bytes=(ni * 2 + gu) * (48 * 1024) + k_idx * 1024, cache_modifier=w_cm,
+                            soffset_bytes=(ni * 2 + gu) * (48 * 1024) + k_idx * 1024, cache_modifier=eff_w_cm,
                         )
                         for gu in range_constexpr(2)
                     ]
@@ -283,12 +285,12 @@ def compile_fused_bm32_kw(
                             if const_expr(pf2_g1 and mi == active_mr - 1 and k + 2 < kt1):
                                 bb_cur[ni][gu] = buffer_ops.buffer_load(
                                     wr, wd0, vec_width=4, dtype=fx.Int32,
-                                    soffset_bytes=(ni * 2 + gu) * (48 * 1024) + (k + 2) * 1024, cache_modifier=w_cm,
+                                    soffset_bytes=(ni * 2 + gu) * (48 * 1024) + (k + 2) * 1024, cache_modifier=eff_w_cm,
                                 )
                             elif const_expr((not pf2_g1) and mi == active_mr - 1 and k + 1 < kt1):
                                 bb_cur[ni][gu] = buffer_ops.buffer_load(
                                     wr, wd0, vec_width=4, dtype=fx.Int32,
-                                    soffset_bytes=(ni * 2 + gu) * (48 * 1024) + (k + 1) * 1024, cache_modifier=w_cm,
+                                    soffset_bytes=(ni * 2 + gu) * (48 * 1024) + (k + 1) * 1024, cache_modifier=eff_w_cm,
                                 )
                     if const_expr(mi + 1 < active_mr):
                         aa_cur = aa_step
@@ -398,6 +400,7 @@ def compile_fused_bm32_kw(
 
     # ---------- Class 3: Routed GEMM2 (tn2=512 1-pass for mr=1..2; 2x256 N-split for mr=3..4; 64 AGPRs, 0 spills) ----------
     def _make_routed_g2(active_mr: int):
+        eff_w_cm = w4_cm if active_mr == 4 else w_cm
         if tn2 == 512 and active_mr >= 3:
             @flyc.jit
             def run_rg2_nsplit(base, mb, nb, expert, Q, S, W2, WS2, OUT, IDS, WT, ready_base, m, rows):
@@ -433,7 +436,7 @@ def compile_fused_bm32_kw(
                     for c2 in range_constexpr(3)
                 ]
                 bb_h0 = [
-                    buffer_ops.buffer_load(wr, wd_h0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=w_cm)
+                    buffer_ops.buffer_load(wr, wd_h0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=eff_w_cm)
                     for j in range_constexpr(ni_sub)
                 ]
                 wait_ready_from(ready_addr, nt1, nt2, got0)
@@ -463,7 +466,7 @@ def compile_fused_bm32_kw(
                         sb_all = sb_next
                         bb_cur = bb_next
                     bb_nxt = [
-                        buffer_ops.buffer_load(wr, wd_h, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144 + 1024, cache_modifier=w_cm)
+                        buffer_ops.buffer_load(wr, wd_h, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144 + 1024, cache_modifier=eff_w_cm)
                         for j in range_constexpr(ni_sub)
                     ] if const_expr(pf2_g2) else None
                     aa_next0 = buffer_ops.buffer_load(ar, ad0, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
@@ -482,12 +485,12 @@ def compile_fused_bm32_kw(
                                 if const_expr(pf2_g2 and mi == active_mr - 1 and k + 2 < 6):
                                     bb_cur[j] = buffer_ops.buffer_load(
                                         wr, wd_h, vec_width=4, dtype=fx.Int32,
-                                        soffset_bytes=j * 6144 + (k + 2) * 1024, cache_modifier=w_cm,
+                                        soffset_bytes=j * 6144 + (k + 2) * 1024, cache_modifier=eff_w_cm,
                                     )
                                 elif const_expr((not pf2_g2) and mi == active_mr - 1 and k + 1 < 6):
                                     bb_cur[j] = buffer_ops.buffer_load(
                                         wr, wd_h, vec_width=4, dtype=fx.Int32,
-                                        soffset_bytes=j * 6144 + (k + 1) * 1024, cache_modifier=w_cm,
+                                        soffset_bytes=j * 6144 + (k + 1) * 1024, cache_modifier=eff_w_cm,
                                     )
                             if const_expr(mi + 1 < active_mr):
                                 aa_cur = aa_step
@@ -501,7 +504,7 @@ def compile_fused_bm32_kw(
                             for c2 in range_constexpr(3)
                         ]
                         bb_next = [
-                            buffer_ops.buffer_load(wr, wd_h1, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=w_cm)
+                            buffer_ops.buffer_load(wr, wd_h1, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=eff_w_cm)
                             for j in range_constexpr(ni_sub)
                         ]
                     for mi in range_constexpr(active_mr):
@@ -547,11 +550,11 @@ def compile_fused_bm32_kw(
                 for c2 in range_constexpr(3)
             ]
             bb_cur = [
-                buffer_ops.buffer_load(wr, wd0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=w_cm)
+                buffer_ops.buffer_load(wr, wd0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=eff_w_cm)
                 for j in range_constexpr(ni2)
             ]
             bb_nxt = [
-                buffer_ops.buffer_load(wr, wd0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144 + 1024, cache_modifier=w_cm)
+                buffer_ops.buffer_load(wr, wd0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144 + 1024, cache_modifier=eff_w_cm)
                 for j in range_constexpr(ni2)
             ] if const_expr(pf2_g2) else None
             wait_ready_from(ready_addr, nt1, nt2, got0)
@@ -582,12 +585,12 @@ def compile_fused_bm32_kw(
                         if const_expr(pf2_g2 and mi == active_mr - 1 and k + 2 < 6):
                             bb_cur[j] = buffer_ops.buffer_load(
                                 wr, wd0, vec_width=4, dtype=fx.Int32,
-                                soffset_bytes=j * 6144 + (k + 2) * 1024, cache_modifier=w_cm,
+                                soffset_bytes=j * 6144 + (k + 2) * 1024, cache_modifier=eff_w_cm,
                             )
                         elif const_expr((not pf2_g2) and mi == active_mr - 1 and k + 1 < 6):
                             bb_cur[j] = buffer_ops.buffer_load(
                                 wr, wd0, vec_width=4, dtype=fx.Int32,
-                                soffset_bytes=j * 6144 + (k + 1) * 1024, cache_modifier=w_cm,
+                                soffset_bytes=j * 6144 + (k + 1) * 1024, cache_modifier=eff_w_cm,
                             )
                     if const_expr(mi + 1 < active_mr):
                         aa_cur = aa_step
@@ -749,7 +752,7 @@ def a4w4_experts_fused_kw(
     xq, xs, w13, w2, scales, ids, wt, eids, nv, q8, s8, sw, *,
     rows: int, q, s, out, hq, hs, sh_out, stream,
     kw1: int = 1, tn2: int = 256, w_cm: int = 2, ws_cm: int = 2, sh_cm: int = 0,
-    pf2_g1: bool = True, pf2_g2: bool = True,
+    pf2_g1: bool = True, pf2_g2: bool = True, w4_cm: int = 0,
 ):
     n = xq.shape[0]
     n_sh_mb = (n + 31) // 32
@@ -760,7 +763,7 @@ def a4w4_experts_fused_kw(
     b_pad = ((_p_max + 7) // 8) * 8
     fn = compile_fused_bm32_kw(
         kw1=kw1, tn2=tn2, w_cm=w_cm, ws_cm=ws_cm, sh_cm=sh_cm, out_cm=out_cm,
-        pf2_g1=pf2_g1, pf2_g2=pf2_g2,
+        pf2_g1=pf2_g1, pf2_g2=pf2_g2, w4_cm=w4_cm,
     )
     _run_compiled(
         fn,

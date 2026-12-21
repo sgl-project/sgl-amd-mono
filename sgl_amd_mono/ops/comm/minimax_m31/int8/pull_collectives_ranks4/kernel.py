@@ -54,16 +54,15 @@ def _global_i32_ptr(addr_i64):
 
 
 def _flag_read(addr_i64):
-    """The flag's current value: an atomic add of 0 at system scope (never
-    hoisted out of the spin loop, served by the owner's uncached memory)."""
+    """The flag's current value: non-RMW monotonic load at system scope (never
+    hoisted out of the spin loop, zero atomic RMW serialization on xGMI/MALL)."""
     return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
+        _llvm.LoadOp(
+            T.i32,
             _global_i32_ptr(addr_i64).llvm_ptr,
-            fx.Int32(0).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="",
             alignment=4,
+            ordering=_llvm.AtomicOrdering.monotonic,
+            syncscope="",
         ).result
     )
 

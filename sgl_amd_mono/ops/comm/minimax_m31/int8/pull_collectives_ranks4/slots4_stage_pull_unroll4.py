@@ -53,7 +53,7 @@ def compile_slots4_stage_pull_unroll4():
     step = NT * 4 * unroll  # dwords per puller per loop step
     pps = PULLERS // 4
     nwg = PULLERS + STAGERS
-    name = f"slots4_shared_stage_pull_unroll{unroll}_h6144_ranks4"
+    name = f"slots4_shared_stage_pull_v42_unroll{unroll}_h6144_ranks4"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(arg_slots: fx.Int64, arg_shared: fx.Int64, arg_dst: fx.Int64,
@@ -120,9 +120,10 @@ def compile_slots4_stage_pull_unroll4():
                     fw = fa + fx.Int64((j * 4 + i32_me) * 4)
                     f = _flag_read(fw)
                     while f < i32_seq:
+                        fx.rocdl.s_sleep(1)
                         f = _flag_read(fw)
                 fx.gpu.barrier()
-                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
+                _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
                 d1 = ((j + 1) * br // PARTS) * (H // 2)
                 off = (j * br // PARTS) * (H // 2) + (bid // 4) * step + tx * 4
                 while off < d1:
