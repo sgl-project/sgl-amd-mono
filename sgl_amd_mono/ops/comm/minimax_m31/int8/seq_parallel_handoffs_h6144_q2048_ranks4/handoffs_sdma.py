@@ -442,16 +442,23 @@ class SdmaSeqParallelHandoffs:
                 outs.append(out)
                 items.append((x.data_ptr(), off, fb))
             _run_compiled(_copy4_routed_kernel(), rows, *args8, torch.cuda.current_stream(self.device))
-            # Arm routed-only COMPACT SDMA push (-55% bytes) BEFORE local TP1 shared_dense_full so SDMA hides behind it!
+            # In 2-lane DBO (between is not _noop), run local TP1 shared_dense_full BEFORE arming
+            # COMPACT SDMA push so P2_COMPACT does not collide on the same 3 xGMI links with the
+            # other lane's in-flight P3_RS / P4_QKV transfers (V35: -4.1 to -4.5 ms Dense FFN / -3.5 to -8.2 ms 32K prefill).
             push_items = [
                 (p, src, off + self.rank * rows * n, rows * n)
                 for p in self._peers()
                 for src, off, n in items
             ]
-            seq = self.t.push(COMPACT, push_items, keep=rfields)
-            shared_local = shared_dense_full(local.shared_codes, local.shared_scales, shared_full)
-            between()
-            self.t.wait(COMPACT, seq)
+            if between is not _noop:
+                shared_local = shared_dense_full(local.shared_codes, local.shared_scales, shared_full)
+                seq = self.t.push(COMPACT, push_items, keep=rfields)
+                between()
+                self.t.wait(COMPACT, seq)
+            else:
+                seq = self.t.push(COMPACT, push_items, keep=rfields)
+                shared_local = shared_dense_full(local.shared_codes, local.shared_scales, shared_full)
+                self.t.wait(COMPACT, seq)
             return MoeInput(*outs, shared_codes=None, shared_scales=None), r, shared_local
 
         local, r = shard_compute("moe", xq, xs, o_weight, o_scale, residual, norm_weight, eps, moe_weights=moe_weights)
