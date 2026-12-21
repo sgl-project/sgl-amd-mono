@@ -19,6 +19,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 import sgl_amd_mono
 from sgl_amd_mono.glm53_flash import HF_CONFIG, LINEAR_ATTN_CONFIG
 from sgl_amd_mono.glm53_flash import spec as flash
+from sgl_amd_mono.glm53_flash import state_dtypes
 
 # GLM-5.3-Flash's text-model layer structure (its config.json)
 TEXT = SimpleNamespace(
@@ -154,10 +155,15 @@ def _cfg(**kw):
     return SimpleNamespace(
         **{
             "page_size": 256,
+            "kv_cache_dtype": "auto",
+            "enable_linear_replayssm": False,
+            "enable_linear_replayssm_spec": False,
+            "enable_hisparse": False,
             "speculative_algorithm": None,
             "linear_attn_backend": "triton",
             "linear_attn_decode_backend": None,
             "linear_attn_verify_backend": None,
+            "enable_unified_memory": False,
             **kw,
         }
     )
@@ -167,6 +173,23 @@ def _dtypes(temporal=torch.float32, conv=torch.bfloat16):
     return lambda config: SimpleNamespace(temporal=temporal, conv=conv)
 
 
+@pytest.mark.parametrize(
+    "arg, value",
+    [
+        ("enable_linear_replayssm", True),
+        ("enable_hisparse", True),
+    ],
+)
+def test_the_narrow_launches_refuse_the_args_they_do_not_serve(monkeypatch, arg, value):
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    reasons = flash.SPEC.config_disable_reasons(_cfg(**{arg: value}), FLASH)
+    assert reasons == [f"{arg} {value!r} is not one of {list(flash._NARROW_ARGS[arg])}"]
+
+
 def test_config_reasons_name_each_mismatch(monkeypatch):
     import sglang.srt.configs.mamba_utils as mamba_utils
     import sglang.srt.layers.attention.dsa.utils as dsa_utils
@@ -174,6 +197,8 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
     monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
     monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
     assert flash.SPEC.config_disable_reasons(_cfg(), FLASH) == []
+    # HIP's raw FP8 MLA cache (this PR); Quark MXFP4 may resolve auto to it on gfx950
+    assert flash.SPEC.config_disable_reasons(_cfg(kv_cache_dtype="fp8_e4m3"), FLASH) == []
     # --mamba-ssm-dtype bfloat16
     monkeypatch.setattr(
         mamba_utils, "mamba2_state_dtype", _dtypes(temporal=torch.bfloat16)
@@ -302,7 +327,7 @@ def test_the_state_dtype_is_the_pool_s_not_the_checkpoint_s(monkeypatch):
     text = SimpleNamespace(**{**vars(TEXT), "mamba_ssm_dtype": "float16"})
     config = SimpleNamespace(**{**vars(FLASH), "text_config": text})
     assert flash.SPEC.config_disable_reasons(_cfg(), config) == []
-    assert flash._state_dtypes().temporal == torch.float32
+    assert state_dtypes().temporal == torch.float32
     assert seen == [None, None]
 
 
@@ -366,6 +391,30 @@ def test_mtp_refuses_the_fused_accept(monkeypatch, spec, backends, ok):
     assert ok or "fuses the accept" in reasons[0], reasons
 
 
+@pytest.mark.parametrize(
+    "spec, unified, ok",
+    [("EAGLE", False, True), ("EAGLE", True, False), (None, True, True)],
+)
+def test_mtp_refuses_request_unit_verify_scratch(monkeypatch, spec, unified, ok):
+    # unified memory keeps the verify scratch per request unit; a verify launch
+    # writes it at the request's batch position
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    cfg = _cfg(
+        speculative_algorithm=spec,
+        speculative_eagle_topk=1,
+        speculative_num_steps=3,
+        speculative_num_draft_tokens=4,
+        enable_unified_memory=unified,
+    )
+    reasons = flash.SPEC.config_disable_reasons(cfg, FLASH)
+    assert (reasons == []) == ok, reasons
+    assert ok or "per request unit" in reasons[0], reasons
+
+
 def test_the_spec_requires_sglang_jit_grouped_topk_off():
     # the kernel's router ties follow AITER's grouped top-k; SGLang's JIT grouped
     # top-k (a Triton gate) keeps the lower expert id, so the spec requires it off
@@ -401,6 +450,10 @@ def _lp(**kw):
     )
 
 
+def _exec():
+    return SimpleNamespace(mamba=SimpleNamespace(enable_linear_replayssm_spec=False))
+
+
 def test_model_reasons(monkeypatch):
     import sglang.srt.runtime_context as runtime_context
 
@@ -409,6 +462,7 @@ def test_model_reasons(monkeypatch):
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(tp_size=4)
     )
+    monkeypatch.setattr(runtime_context, "get_exec", _exec)
     refused = {}
 
     def view(name):
@@ -455,6 +509,7 @@ def test_model_reasons_of_the_tail_the_embedding_and_the_dense_layers(monkeypatc
     monkeypatch.setattr(
         runtime_context, "get_parallel", lambda: SimpleNamespace(tp_size=4)
     )
+    monkeypatch.setattr(runtime_context, "get_exec", _exec)
 
     def refuse(why):
         def f(*args):
@@ -726,7 +781,7 @@ def _routed_step(monkeypatch, capture=None):
     slots = torch.tensor([5], dtype=torch.int32)
     linear = SimpleNamespace(
         forward_metadata=SimpleNamespace(mamba_cache_indices=slots),
-        _track_mamba_state_decode=lambda fb, conv, rec, idx, i: tracked.append(
+        track_mamba_state_decode=lambda fb, conv, rec, idx, i: tracked.append(
             (conv, i, idx.tolist())
         ),
     )
@@ -815,6 +870,7 @@ def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False, kv_fp8=False
     monkeypatch.setattr(
         runtime_context, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
     )
+    monkeypatch.setattr(runtime_context, "get_exec", _exec)
     monkeypatch.setattr(
         runtime_context,
         "process_model_config",
