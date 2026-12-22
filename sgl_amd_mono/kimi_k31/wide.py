@@ -717,28 +717,31 @@ def _is_covered(layer) -> bool:
     return hasattr(layer.self_attn, "qkv_conv1d") and isinstance(layer.mlp, KimiK3MoE)
 
 
-def _tail_fusable(layer) -> bool:
+def _tail_fusable(layer, eligible=None) -> bool:
     """A standard layer (DSA) whose MoE tail the next run's first launch can take:
-    a stream-writing latent MoE on the merged front."""
+    a stream-writing latent MoE on the merged front. ``eligible``: predicts
+    ``_eligible_for_fused_front`` before the weights load (``kimi_k31.prebuild``)."""
     from sglang.srt.models.kimi_k3 import KimiK3MoE
 
     mlp = layer.mlp
     return (
         isinstance(mlp, KimiK3MoE)
         and layer._ffn_writes_stream
-        and mlp._eligible_for_fused_front
+        and (mlp._eligible_for_fused_front if eligible is None else eligible(mlp))
         and not getattr(layer, "_sp_moe", False)
         and not getattr(mlp, "_use_mega_moe", False)
     )
 
 
-def _dsa_fusable(layer) -> bool:
+def _dsa_fusable(layer, eligible=None) -> bool:
     """Whether a non-KDA (DSA) layer can run its post-attention chain in ``dsa_post``."""
     if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1") != "1":
         return False
     attn = layer.self_attn
     if (
-        not _tail_fusable(layer)
+        not (
+            _tail_fusable(layer) if eligible is None else _tail_fusable(layer, eligible)
+        )
         or getattr(layer, "is_block_write_layer", False)
         or getattr(layer, "all_reduce_fusion", False)
         or not getattr(attn, "use_output_gate", False)
@@ -834,6 +837,261 @@ class _DSALayer:
         )
         self.w["wf"], self.front_rows = _front_weight(moe, rank)
         self.shared = {t.untyped_storage().data_ptr() for t in layer.parameters()}
+
+
+# ---------------------------------------------------------------- the builds a server needs
+# The launches a bucket compiles, as builder arguments: warmup() and the prediction made
+# while the weights load (kimi_k31.prebuild) plan them with the same code, so a job a
+# prediction built is found by name when the exact plan asks for it. A layer is read
+# through its descriptor's fields (i, nvb, write, t1, eps, onorm_eps, front_rows,
+# up_norm, ip_fmt, ip_split, o_fmt), which _Layer, _DSALayer and the prediction share.
+KDA_BUILDER = "sgl_amd_mono.kimi_k31.gfx950.layer:kda_layer"
+DSA_BUILDER = "sgl_amd_mono.kimi_k31.gfx950.dsa_post:dsa_post"
+
+
+def _layer_cfg(b: int, L: int):
+    from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
+
+    return lay.LayerCfg(
+        *(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(b, L, _layer_opt()))
+    )
+
+
+def _kda_variant(pk, *, captures, capture_stream) -> dict:
+    cap = capture_stream if (pk.i - 1) in captures else False
+    return dict(
+        nvb_a=pk.nvb,
+        nvb_m=pk.nvb + int(pk.write),
+        write_a=pk.write,
+        capture=cap,
+        t1=pk.t1,
+        restart=pk.write,
+    )
+
+
+def _halves(b, cfg, L, kda_layers, dsa_layers) -> tuple:
+    """(half, half_dsa) of bucket b as ``Wide._ensure`` sizes them: one peer layout for
+    every variant of each launch kind (sized for either capture stream too)."""
+    from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
+    from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+
+    half, half_dsa = 0, 0
+    for nvb_a, nvb_m in sorted({(pk.nvb, pk.nvb + int(pk.write)) for pk in kda_layers}):
+        for cap in (False, "attn_res", "prefix"):
+            pl = lay.plan(
+                b,
+                cfg,
+                L,
+                nvb_a=nvb_a,
+                nvb_m=nvb_m,
+                nf=NF,
+                capture=cap,
+                timeline=False,
+                gram_cache=_gram_cache(),
+                tail_groups=lay.tail_groups(b, cfg, NF, _launch_sort(b), _layer_opt()),
+            )[0]
+            half = max(half, pl.peer_offsets[1])
+    dsa_layers = list(dsa_layers)
+    for nvb in sorted({pk.nvb for pk in dsa_layers}):
+        pl = dp.plan(
+            b,
+            cfg.oproj,
+            cfg.front,
+            cfg.sdown,
+            NF,
+            nvb,
+            False,
+            gram_cache=_gram_cache(),
+            tail_groups=dp.tail_groups(
+                b, cfg.front, cfg.sdown, NF, _launch_sort(b), _layer_opt()
+            ),
+        )[0]
+        half_dsa = max(half_dsa, pl.peer_offsets[1])
+    return half, half_dsa
+
+
+def _kda_kwargs(
+    pk, b, L, v, cfg, *, launches, half, state_bf16, ring, gram=None
+) -> dict:
+    kw = dict(
+        m=b,
+        cfg=cfg,
+        L=L,
+        nf=NF,
+        nvb_a=v["nvb_a"],
+        nvb_m=v["nvb_m"],
+        write_a=v["write_a"],
+        nbk=8,
+        launches=launches,
+        eps=pk.eps,
+        eps_n=pk.onorm_eps,
+        capture=v["capture"],
+        t1=v["t1"],
+        restart=v["restart"],
+        half_bytes=half,
+        front_rows=pk.front_rows,
+        up_norm=pk.up_norm,
+        sort=_launch_sort(b),
+        ip_fmt=pk.ip_fmt,
+        ip_split=pk.ip_split,
+        o_fmt=pk.o_fmt,
+        state_bf16=state_bf16,
+        ring=ring,
+        opt=_layer_opt(),
+        timeline=False,
+        # as kda_layer normalizes it, so a warmup build and a step's (0, 0) are one job
+        gram_cached=tuple(gram or (0, 0)) if _gram_cache() else None,
+    )
+    return kw
+
+
+def _dsa_kwargs(pk, b, cfg, *, launches, half_dsa, gram=None) -> dict:
+    return dict(
+        m=b,
+        go=cfg.oproj,
+        gf=cfg.front,
+        gs=cfg.sdown,
+        nf=NF,
+        nvb_m=pk.nvb,
+        nbk=8,
+        launches=launches,
+        eps=pk.eps,
+        half_bytes=half_dsa,
+        front_rows=pk.front_rows,
+        sort=_launch_sort(b),
+        o_fmt=pk.o_fmt,
+        opt=_layer_opt(),
+        timeline=False,
+        gram_cached=int(gram or 0) if _gram_cache() else None,
+    )
+
+
+def _need_kda(kda_layers) -> set:
+    """One layer of each distinct non-capture KDA build (warmup launches these)."""
+    seen, need = set(), set()
+    for pk in kda_layers:
+        v = _kda_variant(pk, captures=set(), capture_stream="attn_res")
+        key = (
+            tuple(sorted(v.items())),
+            pk.ip_fmt,
+            pk.ip_split,
+            pk.o_fmt,
+            pk.front_rows,
+            pk.up_norm,
+        )
+        if key not in seen:
+            seen.add(key)
+            need.add(pk.i)
+    return need
+
+
+def _need_dsa(dsa_layers) -> set:
+    seen, need = set(), set()
+    for pk in dsa_layers:
+        bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt)
+        if bkey not in seen:
+            seen.add(bkey)
+            need.add(pk.i)
+    return need
+
+
+def _step_variants(
+    *, start, end, kda: dict, dsa: dict, entry, captures, capture_stream
+):
+    """The (kind, layer, variant, gram_cached) of every launch a served step makes,
+    walking the layers as ``Wide.backbone`` does (OPT_GRAM_CACHE's Gram entries depend
+    on what the earlier seams of the step stored)."""
+    gc_on, gc_kda, gc_dsa = _gram_cache(), 0, 0
+    out = []
+    i = start
+    while i < end:
+        if i in dsa:
+            nvb = dsa[i].nvb
+            out.append(("dsa", i, None, min(gc_dsa, nvb) if gc_on else None))
+            gc_dsa = max(gc_dsa, nvb)
+            i += 1
+            continue
+        if i in entry or i not in kda:
+            i += 1
+            continue
+        while i in kda:
+            pk = kda[i]
+            v = _kda_variant(pk, captures=captures, capture_stream=capture_stream)
+            gram = None
+            if gc_on:
+                nc_a = min(gc_kda, v["nvb_a"])
+                gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
+                gram = (nc_a, min(gc_kda, v["nvb_m"]))
+                gc_kda = max(gc_kda, v["nvb_m"])
+            out.append(("kda", i, v, gram))
+            i += 1
+    return out
+
+
+def plan_jobs(
+    *,
+    L,
+    buckets,
+    kda: dict,
+    dsa: dict,
+    entry,
+    start,
+    end,
+    captures,
+    capture_stream,
+    state_bf16,
+    ring,
+    warm=None,
+    halves=None,
+) -> list:
+    """Every build the buckets compile: ``[(b, kind, layer, builder, kwargs)]``, the
+    ones warmup launches first (bucket by bucket), then the ones a served step adds
+    (DSpark capture variants, OPT_GRAM_CACHE's per-position Gram variants), which the
+    first step of each bucket would otherwise compile inside the graph capture.
+    ``warm``: b -> (KDA layers, DSA layers) warmup launches (default: one layer of each
+    distinct build). ``halves``: b -> (half, half_dsa) (default: ``_halves``)."""
+    jobs = []
+    kda_l, dsa_l = list(kda.values()), list(dsa.values())
+    step = _step_variants(
+        start=start,
+        end=end,
+        kda=kda,
+        dsa=dsa,
+        entry=entry,
+        captures=captures,
+        capture_stream=capture_stream,
+    )
+    for b in buckets:
+        cfg = _layer_cfg(b, L)
+        half, half_dsa = (
+            halves(b) if halves is not None else _halves(b, cfg, L, kda_l, dsa_l)
+        )
+        wk, wd = (
+            warm[b]
+            if warm is not None
+            else (sorted(_need_kda(kda_l)), sorted(_need_dsa(dsa_l)))
+        )
+        common = dict(launches=len(kda), half=half, state_bf16=state_bf16, ring=ring)
+        for idx in wk:
+            pk = kda[idx]
+            v = _kda_variant(pk, captures=set(), capture_stream="attn_res")
+            jobs.append(
+                (b, "kda", idx, KDA_BUILDER, _kda_kwargs(pk, b, L, v, cfg, **common))
+            )
+        for idx in wd:
+            kw = _dsa_kwargs(dsa[idx], b, cfg, launches=len(dsa), half_dsa=half_dsa)
+            jobs.append((b, "dsa", idx, DSA_BUILDER, kw))
+        for kind, idx, v, gram in step:
+            if kind == "kda":
+                kw = _kda_kwargs(kda[idx], b, L, v, cfg, gram=gram, **common)
+                jobs.append((b, "kda_step", idx, KDA_BUILDER, kw))
+            else:
+                kw = _dsa_kwargs(
+                    dsa[idx], b, cfg, launches=len(dsa), half_dsa=half_dsa, gram=gram
+                )
+                jobs.append((b, "dsa_step", idx, DSA_BUILDER, kw))
+    return jobs
 
 
 def _gather_rank_sets(group, items: set, *, intersect: bool = False) -> list:
@@ -1345,30 +1603,26 @@ class Wide:
                 else torch.zeros(1, k1.NH, k1.HD, k1.HD, dtype=sdt, device=dev)
             ),
         )
+        buckets = tuple(buckets or self.buckets)
+        # one launch per distinct build; the weight formats are per layer, so the
+        # ranks agree on the warmed set before any collective launch (it is the same
+        # for every bucket)
+        warm_kda = _gather_rank_sets(self.group, _need_kda(self.layers.values()))
+        warm_ids = _gather_rank_sets(self.group, _need_dsa(self.dsa_layers.values()))
+        for b in buckets:
+            self._ensure(b=b, L=L)
+        # the builds compile in worker processes (sgl_amd_mono.common.prebuild), most of
+        # them already while the weights loaded; each launch below then loads its object
+        builds = self._prebuild(buckets, warm_kda, warm_ids)
         n = 0
-        for b in buckets or self.buckets:
+        for b in buckets:
             bufs = self._ensure(b=b, L=L)
+            if builds is not None:
+                builds.attach_bucket(b)
             st_idx = torch.full((b // L, L), -1, dtype=torch.int32, device=dev)
             init_slot = torch.full((b // L,), -1, dtype=torch.int32, device=dev)
             num_acc = torch.ones(b // L, dtype=torch.int32, device=dev)
             win_row = torch.full((b // L,), -1, dtype=torch.int32, device=dev)
-            # one launch per distinct build; the weight formats are per layer, so the
-            # ranks agree on the warmed set before any collective launch
-            seen, need = set(), set()
-            for pk in self.layers.values():
-                v = self._variant(pk, captures=set(), capture_stream="attn_res")
-                key = (
-                    tuple(sorted(v.items())),
-                    pk.ip_fmt,
-                    pk.ip_split,
-                    pk.o_fmt,
-                    pk.front_rows,
-                    pk.up_norm,
-                )
-                if key not in seen:
-                    seen.add(key)
-                    need.add(pk.i)
-            warm_kda = _gather_rank_sets(self.group, need)
             for idx in warm_kda:
                 pk = self.layers[idx]
                 v = self._variant(pk, captures=set(), capture_stream="attn_res")
@@ -1389,13 +1643,6 @@ class Wide:
                     torch.cuda.current_stream(),
                 )
                 n += 1
-            seen_dsa, need_dsa = set(), set()
-            for pk in self.dsa_layers.values():
-                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt)
-                if bkey not in seen_dsa:
-                    seen_dsa.add(bkey)
-                    need_dsa.add(pk.i)
-            warm_ids = _gather_rank_sets(self.group, need_dsa)
             for idx in warm_ids:
                 pk = self.dsa_layers[idx]
                 self.epoch[0] += 1
@@ -1414,7 +1661,43 @@ class Wide:
                 )
                 n += 1
             torch.cuda.synchronize()
+        if builds is not None:
+            builds.finish()
         _say(f"warmup: {n} launches compiled and run in {time.time() - t0:.0f} s")
+
+    def _prebuild(self, buckets, warm_kda, warm_ids):
+        """Plan this server's builds exactly and have them compiled in worker
+        processes; None when prebuilding is off. Returns the handle warmup attaches
+        each bucket's objects with."""
+        from sgl_amd_mono.common import prebuild as pb
+        from sgl_amd_mono.kimi_k31 import prebuild as k31pb
+
+        # set by kimi_k3.spec._build (Kimi-K3.1 prebuilds by default, Kimi-K3 when
+        # SGLANG_AMD_MONO_PREBUILD=1)
+        if not getattr(self, "prebuild", pb.enabled(False)) or _tl_dump():
+            return None
+        captures = k31pb._runner_captures(self.bb)
+        jobs = plan_jobs(
+            L=self.L,
+            buckets=buckets,
+            kda=self.layers,
+            dsa=self.dsa_layers,
+            entry=self.entry,
+            start=self.bb.start_layer,
+            end=self.bb.end_layer,
+            captures=captures,
+            capture_stream=_capture_stream(self.bb) if captures else "attn_res",
+            state_bf16=self.state_bf16,
+            ring=self.ring,
+            warm={b: (warm_kda, warm_ids) for b in buckets},
+            halves=lambda b: (self.half[b], self.half_dsa.get(b, 0)),
+        )
+        pool = pb.shared_pool(TP, tag=f"r{self.rank}")
+        # every rank prebuilds, or none does: the attach steps are collectives
+        if not pb.agree_all(self.group, pool is not None):
+            pb.close_shared_pool()
+            return None
+        return k31pb.ExactBuilds(self, jobs, pool)
 
     # ------------------------------------------------------------ KDA state
     def _kda_step(self, fb, R, L, bufs):
