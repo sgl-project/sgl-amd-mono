@@ -192,6 +192,28 @@ PERF_LOSS = 0.05
 GAIN_TYPES = ("Perf", "Feat")
 
 MODELS = {
+    "ergo": {
+        "name": "Amazon Ergo",
+        "packages": ["ergo"],
+        "tp": 8,
+        "paths": {
+            "ERGO_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo",
+            "ERGO_DRAFT_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo-dspark",
+        },
+        "recipe": ("ergo_server", "ARGS"),
+        "kernel_tests": [
+            "test/kernels/test_ergo_kernels.py",
+            "test/kernels/test_ergo_swa_draft_kernels.py",
+            "test/kernels/test_ergo_global_attn_kernels.py",
+        ],
+        "e2e_tests": ["test/e2e/test_ergo_server.py"],
+        "microbench": [
+            "torchrun --nproc-per-node 8 test/kernels/ergo/check_layer.py --widths 7 14 --bench 32 --front --rope --kv 1"
+        ],
+        "evals": TEXT_EVALS,
+        "concurrency": [1, 2, 3],
+        "gate_concurrency": [1, 2],
+    },
     "deepseek_v41": {
         "name": "DeepSeek-V4.1-Flash",
         # Phase 1 of the nightly
@@ -345,7 +367,10 @@ MODELS = {
         "tp": 4,
         "paths": {"GLM_53_FLASH_MODEL_PATH": f"{HF}/amd/GLM-5.3-Flash-Quark-MXFP4"},
         "recipe": ("glm53_flash_server", "ARGS"),
-        "kernel_tests": ["test/kernels/test_glm53_flash_kernels.py"],
+        "kernel_tests": [
+            "test/kernels/test_glm53_flash_kernels.py",
+            "test/kernels/test_glm53_flash_wide_kernels.py",
+        ],
         "e2e_tests": ["test/e2e/test_glm53_flash_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 4 test/kernels/glm53_flash/time_layers.py --kind model --rows 2,4,8"
