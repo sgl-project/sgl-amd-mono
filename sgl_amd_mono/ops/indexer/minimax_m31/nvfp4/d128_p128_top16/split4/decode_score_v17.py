@@ -99,7 +99,7 @@ HEADS = 4
 CHUNK = WORLD * CP_CH
 SC1 = 0x10
 UNIT_MAX = 256
-HALF_MAX = int(os.getenv("M31_V17_SCORE_HALF_MAX", "512"))
+HALF_MAX = int(os.getenv("M31_V17_SCORE_HALF_MAX", "0"))
 _CODE_CM = 0 if os.getenv("M31_V17_SCORE_NO_NT", "1") != "0" else NT
 TK_MAX_ROWS = 128
 MARKER = 0x7FA5A5A5
@@ -352,7 +352,7 @@ def _compile_score_push_fast(ql: int, small: bool = False, topk: bool = False):
 
         total = _uni(incl_l[NR - 1])
         unit = total * NW <= UNIT_MAX
-        half = total * 2 <= HALF_MAX
+        half = (total * 2 <= i32_nwg) if const_expr(HALF_MAX == 0) else (total * 2 <= HALF_MAX)
 
         stage16 = fx.logical_divide(
             fx.make_view(

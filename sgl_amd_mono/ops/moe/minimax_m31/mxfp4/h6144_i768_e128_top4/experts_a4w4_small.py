@@ -107,11 +107,12 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
     if _ENABLE_V16_FUSED_MOE and not inline and not id_rows and kw == 4 and tn == 256 and sh_tn == 256 and _fused_min <= n <= _V24_SMALL_MAX and bm == 32:
         if os.getenv("M31_V23_MOE_KW1", "1") != "0" and _use_compact_pm:
             from .m31_moe_fused_bm32_kw1 import a4w4_experts_fused_kw
-            _sh_kw = 4 if n <= 128 else 2
+            _sh_kw = 4 if n <= 128 else (2 if n <= 224 else 1)
+            _kw1 = 2 if 225 <= n <= 304 else 1
             return a4w4_experts_fused_kw(
                 xq, xs, w13, w2, scales, ids2, wt, eids, nv, q8, s8, sw,
                 rows=rows, q=q, s=s, out=out, hq=hq, hs=hs, sh_out=sh_out, stream=stream,
-                kw1=1, tn2=512, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=False, pf2_g2=True,
+                kw1=_kw1, tn2=512, w_cm=2, ws_cm=0, sh_cm=0, pf2_g1=False, pf2_g2=True,
                 sh_kw=_sh_kw, sh_bm=32, sh_tn2=512, sh_spread=True,
             )
         from .m31_moe_fused_bm32 import a4w4_experts_fused
