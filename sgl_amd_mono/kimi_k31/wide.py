@@ -426,7 +426,9 @@ def _layer_opt() -> int:
     """The KDA layer and DSA post launches' option bits (``kimi_k31.opt``):
     ``SGLANG_AMD_MONO_K31_WIDE_OPT``, defaulting to 16255 (all bit-identical
     opt bits enabled; any bit that does not apply to a bucket is dropped)."""
-    return int(os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT", "16255"))
+    from sgl_amd_mono.kimi_k31.opt import WIDE_OPT
+
+    return int(os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT", str(WIDE_OPT)))
 
 
 def _tl_dump() -> str:
@@ -1124,6 +1126,7 @@ class Wide:
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
         self.peers_dsa_pre, self.half_dsa_pre = {}, {}
+        self.sh_peers, self.peers_ext, self.peers_dsa_ext = {}, {}, {}
         self._pool = None
         self._size(L, max_rows)
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
@@ -1206,6 +1209,27 @@ class Wide:
             restart=pk.write,
         )
 
+    def _sh_remote_ok(self, b, cfg=None):
+        from sgl_amd_mono.kimi_k31.opt import OPT_SH_REMOTE
+
+        if not (_layer_opt() & OPT_SH_REMOTE):
+            return False
+        cfg = self._cfg(b) if cfg is None else cfg
+        return (SL % cfg.sdown.bn) == 0
+
+    def _sh_in_remote(self, i, b, *, t1=True, cfg=None):
+        return (
+            bool(t1)
+            and self._sh_remote_ok(b, cfg)
+            and ((i - 1) in self.layers or (i - 1) in self.dsa_layers)
+        )
+
+    def _sh_out_remote(self, i, b, cfg=None):
+        return self._sh_remote_ok(b, cfg) and (
+            ((i + 1) in self.layers and self.layers[i + 1].t1)
+            or ((i + 1) in self.dsa_pre_layers)
+        )
+
     def _bucket_sizes(self, b, L):
         """Compute (cfg, gs1, half, scratch, half_dsa, scratch_dsa, half_dsa_pre,
         scratch_dsa_pre, max_s1_nin, tl_kda, tl_dsa) for bucket ``b``."""
@@ -1241,6 +1265,7 @@ class Wide:
                         b, cfg, NF, _launch_sort(b), opt_val
                     ),
                     ip_direct=ip_direct,
+                    sh_in_remote=self._sh_in_remote(pk.i, b, t1=pk.t1, cfg=cfg),
                 )[0]
                 half, scratch = (
                     max(half, pl.peer_offsets[1]),
@@ -1276,6 +1301,7 @@ class Wide:
                 len(self.dsa_pre_layers) if _tl_dump() else False,
                 nbk=8,
                 gram_cache=_gram_cache(),
+                sh_in_remote=self._sh_in_remote(pk.i, b, cfg=cfg),
             )
             half_dsa_pre = max(half_dsa_pre, pl.peer_offsets[1])
             scratch_dsa_pre = max(scratch_dsa_pre, pl.scratch_bytes())
@@ -1404,6 +1430,25 @@ class Wide:
                 self.device,
             )
             self.peers_dsa_pre[b].bytes.zero_()
+        if self._sh_remote_ok(b, cfg):
+            sh_bytes = b * TP * SL * 2
+            self.sh_peers[b] = [
+                PeerBuffer(sh_bytes, self.group, self.rank, TP, dev),
+                PeerBuffer(sh_bytes, self.group, self.rank, TP, dev),
+            ]
+            self.sh_peers[b][0].bytes.zero_()
+            self.sh_peers[b][1].bytes.zero_()
+            self.peers_ext[b] = [
+                torch.cat([self.peers[b].addresses, self.sh_peers[b][p].addresses])
+                for p in (0, 1)
+            ]
+            if self.dsa_layers:
+                self.peers_dsa_ext[b] = [
+                    torch.cat(
+                        [self.peers_dsa[b].addresses, self.sh_peers[b][p].addresses]
+                    )
+                    for p in (0, 1)
+                ]
         # the launch's hand-off mailboxes uncached (as the K3 launches): a consumer reads a line at its home memory,
         # not through the producer XCD's L2. A one-rank peer buffer, never freed while the process lives.
         scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)
@@ -1558,9 +1603,15 @@ class Wide:
         fr_r, fr_l, fr_s = (
             pk.front_rows if getattr(pk, "front_rows", None) is not None else (0, 0, 0)
         )
+        sh_in = self._sh_in_remote(pk.i, b, t1=pk.t1, cfg=bufs["cfg"])
+        sh_out = self._sh_out_remote(pk.i, b, cfg=bufs["cfg"])
         return (
             bufs["lat_p"][prev].data_ptr(),
-            bufs["sh"][prev].data_ptr(),
+            (
+                self.sh_peers[b][prev].bytes.data_ptr()
+                if sh_in
+                else bufs["sh"][prev].data_ptr()
+            ),
             w.get("w_up", zt).data_ptr(),
             pre.data_ptr() + col0,
             bufs["mid"].data_ptr(),
@@ -1589,7 +1640,11 @@ class Wide:
             bufs["logits"].data_ptr(),
             bufs["cnt"].data_ptr(),
             bufs["scratch"].data_ptr(),
-            self.peers[b].addresses.data_ptr(),
+            (
+                self.peers_ext[b][cur].data_ptr()
+                if sh_out
+                else self.peers[b].addresses.data_ptr()
+            ),
             self.rank,
             self.epoch.data_ptr(),
             slot,
@@ -1631,6 +1686,8 @@ class Wide:
             timeline="slots" if _tl_dump() else False,
             gram_cached=gram_cached,
             write_logits=_needs_logits_out(getattr(pk, "moe", None), b),
+            sh_in_remote=self._sh_in_remote(pk.i, b, t1=v["t1"], cfg=cfg),
+            sh_out_remote=self._sh_out_remote(pk.i, b, cfg=cfg),
         )[0]
 
     def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot, *, pre_ld=H):
@@ -1672,6 +1729,7 @@ class Wide:
         fr_r, fr_l, fr_s = (
             pk.front_rows if getattr(pk, "front_rows", None) is not None else (0, 0, 0)
         )
+        sh_out = self._sh_out_remote(pk.i, b, cfg=bufs["cfg"])
         return (
             core_ptr,
             w["wo"].data_ptr(),
@@ -1693,7 +1751,11 @@ class Wide:
             bufs["logits"].data_ptr(),
             bufs["cnt_dsa"].data_ptr(),
             bufs["scratch_dsa"].data_ptr(),
-            self.peers_dsa[b].addresses.data_ptr(),
+            (
+                self.peers_dsa_ext[b][cur].data_ptr()
+                if sh_out
+                else self.peers_dsa[b].addresses.data_ptr()
+            ),
             self.rank,
             self.epoch.data_ptr(),
             slot,
@@ -1704,7 +1766,7 @@ class Wide:
             fr_s,
         )
 
-    def _dsa_variant(self, pk, b, *, pre_ld=H):
+    def _dsa_variant(self, pk, b, *, pre_ld=H, cfg=None):
         return dict(
             nvb_m=pk.nvb,
             nbk=8,
@@ -1718,6 +1780,7 @@ class Wide:
             timeline="slots" if _tl_dump() else False,
             pre_ld=pre_ld,
             write_logits=_needs_logits_out(getattr(pk, "moe", None), b),
+            sh_out_remote=self._sh_out_remote(pk.i, b, cfg=cfg),
         )
 
     def _build_dsa_launch(self, pk, b, cfg, gram_cached=None, *, pre_ld=H):
@@ -1729,7 +1792,7 @@ class Wide:
             cfg.front,
             cfg.sdown,
             NF,
-            **self._dsa_variant(pk, b, pre_ld=pre_ld),
+            **self._dsa_variant(pk, b, pre_ld=pre_ld, cfg=cfg),
             gram_cached=gram_cached,
         )[0]
 
@@ -1737,9 +1800,14 @@ class Wide:
         w = pk.w
         col0 = 2 * self.cols.start
         pre = bufs["pout"][prev]
+        sh_in = self._sh_in_remote(pk.i, b, cfg=bufs["cfg"])
         return (
             bufs["lat_p"][prev].data_ptr(),
-            bufs["sh"][prev].data_ptr(),
+            (
+                self.sh_peers[b][prev].bytes.data_ptr()
+                if sh_in
+                else bufs["sh"][prev].data_ptr()
+            ),
             w["w_up"].data_ptr(),
             w["w_n"].data_ptr() if pk.up_norm else 0,
             pre.data_ptr() + col0,
@@ -1761,7 +1829,7 @@ class Wide:
             pre.shape[0] * H * 2 - col0,
         )
 
-    def _dsa_pre_variant(self, pk, b, *, capture=False):
+    def _dsa_pre_variant(self, pk, b, *, capture=False, cfg=None):
         return dict(
             nvb_a=pk.nvb,
             nbk=8,
@@ -1773,6 +1841,7 @@ class Wide:
             timeline="slots" if _tl_dump() else False,
             up_norm=pk.up_norm,
             opt=_layer_opt(),
+            sh_in_remote=self._sh_in_remote(pk.i, b, cfg=cfg),
         )
 
     def _build_dsa_pre_launch(
@@ -1785,7 +1854,7 @@ class Wide:
             cfg.up,
             gs1,
             pk.nin,
-            **self._dsa_pre_variant(pk, b, capture=capture),
+            **self._dsa_pre_variant(pk, b, capture=capture, cfg=cfg),
             gram_cached=gram_cached,
         )[0]
 
@@ -1827,6 +1896,8 @@ class Wide:
             gc_map_kda[pk.i] = gram
             has_fr = pk.front_rows is not None
             wl = _needs_logits_out(getattr(pk, "moe", None), b)
+            sh_in = self._sh_in_remote(pk.i, b, t1=v["t1"], cfg=cfg)
+            sh_out = self._sh_out_remote(pk.i, b, cfg=cfg)
             key = (
                 tuple(sorted(v.items())),
                 pk.ip_fmt,
@@ -1836,6 +1907,8 @@ class Wide:
                 pk.up_norm,
                 gram,
                 wl,
+                sh_in,
+                sh_out,
             )
             if key not in seen:
                 seen.add(key)
@@ -1876,6 +1949,8 @@ class Wide:
                                 timeline=timeline_val,
                                 gram_cached=gram,
                                 write_logits=wl,
+                                sh_in_remote=sh_in,
+                                sh_out_remote=sh_out,
                             ),
                         )
                     )
@@ -1893,6 +1968,7 @@ class Wide:
             gc_map_dsa[pk.i] = gc_val
             has_fr = pk.front_rows is not None
             wl = _needs_logits_out(getattr(pk, "moe", None), b)
+            sh_out = self._sh_out_remote(pk.i, b, cfg=cfg)
             bkey = (
                 pk.nvb,
                 has_fr,
@@ -1901,6 +1977,7 @@ class Wide:
                 pre_ld,
                 gc_val,
                 wl,
+                sh_out,
             )
             if bkey not in seen_dsa:
                 seen_dsa.add(bkey)
@@ -1929,6 +2006,7 @@ class Wide:
                             gram_cached=gc_val,
                             pre_ld=pre_ld,
                             write_logits=wl,
+                            sh_out_remote=sh_out,
                         ),
                     )
                 )
@@ -1942,7 +2020,8 @@ class Wide:
             pk = dsa_pre_layers[idx]
             gc_val = min(gc_dp, pk.nvb) if gc_on else None
             gc_map_dp[pk.i] = gc_val
-            bkey = (pk.nvb, pk.nin, pk.eps, pk.eps_n, pk.up_norm, gc_val)
+            sh_in = self._sh_in_remote(pk.i, b, cfg=cfg)
+            bkey = (pk.nvb, pk.nin, pk.eps, pk.eps_n, pk.up_norm, gc_val, sh_in)
             if bkey not in seen_dp:
                 seen_dp.add(bkey)
                 need_dp.add(pk.i)
@@ -1971,6 +2050,7 @@ class Wide:
                                 up_norm=pk.up_norm,
                                 opt=opt_val,
                                 gram_cached=gc_val,
+                                sh_in_remote=sh_in,
                             ),
                         )
                     )
@@ -2263,6 +2343,26 @@ class Wide:
                 2 * half_dsa_pre + guard.FLAG_BYTES, self.group, self.rank, TP, dev
             )
             self.peers_dsa_pre[b].bytes.zero_()
+        if self._sh_remote_ok(b, cfg):
+            if b not in self.sh_peers:
+                sh_bytes = b * TP * SL * 2
+                self.sh_peers[b] = [
+                    PeerBuffer(sh_bytes, self.group, self.rank, TP, dev),
+                    PeerBuffer(sh_bytes, self.group, self.rank, TP, dev),
+                ]
+            self.sh_peers[b][0].bytes.zero_()
+            self.sh_peers[b][1].bytes.zero_()
+            self.peers_ext[b] = [
+                torch.cat([self.peers[b].addresses, self.sh_peers[b][p].addresses])
+                for p in (0, 1)
+            ]
+            if self.dsa_layers:
+                self.peers_dsa_ext[b] = [
+                    torch.cat(
+                        [self.peers_dsa[b].addresses, self.sh_peers[b][p].addresses]
+                    )
+                    for p in (0, 1)
+                ]
 
         if bufs.get("scratch") is not None and scratch > bufs["scratch"].numel():
             scr_pb = PeerBuffer(scratch, self.group, self.rank, 1, dev)

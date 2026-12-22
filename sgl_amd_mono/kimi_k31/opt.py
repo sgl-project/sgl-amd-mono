@@ -50,6 +50,8 @@ OPT_ROUTER_TILES = 8192
 OPT_IP_DIRECT = 16384
 # idle CTAs during in_proj (0 .. BLOCKS - n_i - 1) prefetch remaining heads' 64 KB rstate into MALL/L2
 OPT_KDA_PREFETCH = 32768
+# sdown pushes shared partials directly to remote peer sh_peers during MoE; next layer's t1 pushes lat only
+OPT_SH_REMOTE = 65536
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -69,4 +71,5 @@ WIDE_OPT = (
     | OPT_ROUTER_TILES
     | OPT_IP_DIRECT
     | OPT_KDA_PREFETCH
+    | OPT_SH_REMOTE
 )
