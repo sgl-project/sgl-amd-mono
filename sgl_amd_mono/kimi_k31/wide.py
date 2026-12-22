@@ -236,6 +236,22 @@ FIT_FRONT = ((90, 128, "128:96:4:2:8"),)
 # OPT_FRONT_COLS_SMALL (kimi_k31.opt): the same at 33 .. 64 rows, where a 64 x 96 tile has a 4 x 2 wave grid (16 x 48
 # a wave): the launch -1.1 us at 48 rows, -0.6 at 60 (KDA layer). 64-column tiles would be 264 tasks.
 FIT_FRONT_SMALL = ((33, 64, "64:96:4:2:8"),)
+# DSA-only front override (8-GPU MI355X ABBA: 2005145 & 2005148):
+# 160:128:2:4:8 saves -7.40us/L at M=132, -7.25us/L at M=138, -1.95us/L at M=156 on dsa_post,
+# while kda_layer prefers 192:96:4:2:8 (+0.8..+2.1us slower with 160:128).
+DSA_FRONT_ROW_RANGES = (
+    (129, 143, "160:128:2:4:8"),
+    (156, 156, "160:128:2:4:8"),
+)
+
+
+def _dsa_front_cfg(b: int, default):
+    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
+
+    s = _row_override(b=b, ranges=DSA_FRONT_ROW_RANGES, default="")
+    if not s:
+        return default
+    return Gemm(*(int(v) for v in s.split(":")))
 
 
 def _row_override(
@@ -1274,18 +1290,19 @@ class Wide:
                 )
                 if _tl_dump():
                     tl_kda.add(pl.scratch_offsets[0]["tl"])
+        dsa_front = _dsa_front_cfg(b, cfg.front)
         for pk in self.dsa_layers.values():
             pl = dp.plan(
                 b,
                 cfg.oproj,
-                cfg.front,
+                dsa_front,
                 cfg.sdown,
                 NF,
                 pk.nvb,
                 len(self.dsa_layers) if _tl_dump() else False,
                 gram_cache=_gram_cache(),
                 tail_groups=dp.tail_groups(
-                    b, cfg.front, cfg.sdown, NF, _launch_sort(b), _layer_opt()
+                    b, dsa_front, cfg.sdown, NF, _launch_sort(b), _layer_opt()
                 ),
             )[0]
             half_dsa = max(half_dsa, pl.peer_offsets[1])
@@ -1528,7 +1545,7 @@ class Wide:
             cnt=torch.zeros(lay.counters(b, cfg, NF), dtype=torch.int32, device=dev),
             cnt_dsa=(
                 torch.zeros(
-                    dp.counters(b, cfg.oproj, cfg.front, NF),
+                    dp.counters(b, cfg.oproj, _dsa_front_cfg(b, cfg.front), NF),
                     dtype=torch.int32,
                     device=dev,
                 )
@@ -1790,7 +1807,7 @@ class Wide:
         return dp.dsa_post(
             b,
             cfg.oproj,
-            cfg.front,
+            _dsa_front_cfg(b, cfg.front),
             cfg.sdown,
             NF,
             **self._dsa_variant(pk, b, pre_ld=pre_ld, cfg=cfg),
@@ -1991,7 +2008,7 @@ class Wide:
                         dict(
                             m=b,
                             go_key=cfg.oproj.key(),
-                            gf_key=cfg.front.key(),
+                            gf_key=_dsa_front_cfg(b, cfg.front).key(),
                             gs_key=cfg.sdown.key(),
                             nf=NF,
                             nvb_m=pk.nvb,
@@ -2401,7 +2418,9 @@ class Wide:
             else:
                 bufs["cnt"].zero_()
         if self.dsa_layers and bufs.get("cnt_dsa") is not None:
-            need_cnt_dsa = dp.counters(b, cfg.oproj, cfg.front, NF)
+            need_cnt_dsa = dp.counters(
+                b, cfg.oproj, _dsa_front_cfg(b, cfg.front), NF
+            )
             if bufs["cnt_dsa"].numel() < need_cnt_dsa:
                 bufs["cnt_dsa"] = torch.zeros(
                     need_cnt_dsa, dtype=torch.int32, device=dev
