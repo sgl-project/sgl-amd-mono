@@ -19,7 +19,7 @@ import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, rocdl, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import fast_cache, guard
@@ -829,7 +829,8 @@ def kda_layer(
                 )
             stamp(timeline, tls, tid, 1)
             lagx = ca["lag_own"].value
-            for task in range(bid, n_u if t1 else 0, BLOCKS):
+            u0 = first_task(bid, max(BLOCKS - n_u, 0))
+            for task in range(u0, n_u if t1 else 0, BLOCKS):
                 sk = task % gu.ks
                 tile = task // gu.ks
                 m0 = (tile // tnu) * gu.bm
@@ -1246,72 +1247,145 @@ def kda_layer(
                 )
             stamp(timeline, tls, tid, 5)
             # ---- T4: o_proj (core_out of this launch)
-            for task in range(bid, n_o, BLOCKS):
+            o0 = first_task(bid, max(BLOCKS - n_o, 0))
+            for task in range(o0, n_o, BLOCKS):
                 sk = task % go.ks
                 tile = task // go.ks
                 m0 = (tile // tno) * go.bm
-                n0 = (tile % tno) * go.bn
-                a4 = ka("core", "wo", "acc_o", "cnt", "kda_tab")
-                wpre = w_preload(
-                    tid, a4.wo, KO, H, n0, sk * kto, kto, go.bm, go.bn, DEPTH, None, o_fmt
-                )
-                _heads_wait(ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD)
-                o_scale = (
-                    pre._kda_args(a4.kda_tab)["w_o_scale"]
-                    if o_fmt != wfmt.BF16
-                    else None
-                )
-                mma_tile(
-                    tid,
-                    a4.core,
-                    KO,
-                    m,
-                    m0,
-                    a4.wo,
-                    KO,
-                    H,
-                    n0,
-                    sk * kto,
-                    kto,
-                    go.bm,
-                    go.bn,
-                    go.wm,
-                    go.wn,
-                    lds.xs.ptr,
-                    lds.ws.ptr,
-                    dev_emit(a4.acc_o, H, n0, m, H, False) if go.ks == 1 else None,
-                    DEPTH,
-                    None if go.ks == 1 else atomic_lin(a4.acc_o, H, n0, m, H, True),
-                    cl,
-                    CM_DEV,
-                    wfmt=o_fmt,
-                    w_scale=o_scale,
-                    wpre=wpre,
-                    pad_skip=ps_o,
-                )
-                _arrive_all(
-                    tid,
-                    a4.cnt + fx.Int64(4 * CNT_STRIDE * cnt_o),
-                    tile,
-                    go.ks,
-                    slot,
-                    CNT_STRIDE,
-                )
-                piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
-                _push_band_flag(
-                    co,
-                    a4.acc_o,
-                    m,
-                    H,
-                    m0 + sk * rb_o,
-                    rb_o,
-                    n0,
-                    go.bn,
-                    go.ks,
-                    "linbf",
-                    SL,
-                    piece,
-                )
+                if const_expr(go.ks == 1):
+                    # Direct XOR-rotated 16B coalesced bf16_lin straight into rs_of(owner):
+                    # zero acc_o write, zero _arrive_all atomic/poll, zero acc_o readback, zero 8-to-1 xGMI incast.
+                    nt_raw = tile % tno
+                    owner = uniform((nt_raw // ct_o) ^ co["rank"])
+                    col_tile = nt_raw % ct_o
+                    n0 = (owner * ct_o + col_tile) * go.bn
+                    a4 = ka("core", "wo", "kda_tab")
+                    wpre = w_preload(
+                        tid, a4.wo, KO, H, n0, 0, kto, go.bm, go.bn, DEPTH, None, o_fmt
+                    )
+                    _heads_wait(ca, m0, go.bm, m, L, 0, kto // k1.HD)
+                    o_scale = (
+                        pre._kda_args(a4.kda_tab)["w_o_scale"]
+                        if o_fmt != wfmt.BF16
+                        else None
+                    )
+                    rs_dst = (
+                        co["rs_of"](owner).value
+                        + fx.Int64(co["rank"]) * fx.Int64(m * SL * 2)
+                    )
+                    mma_tile(
+                        tid,
+                        a4.core,
+                        KO,
+                        m,
+                        m0,
+                        a4.wo,
+                        KO,
+                        H,
+                        n0,
+                        0,
+                        kto,
+                        go.bm,
+                        go.bn,
+                        go.wm,
+                        go.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        None,
+                        DEPTH,
+                        bf16_lin(rs_dst, SL, col_tile * go.bn, m, SL, e=8, cm=CM_SYS),
+                        cl,
+                        CM_DEV,
+                        wfmt=o_fmt,
+                        w_scale=o_scale,
+                        wpre=wpre,
+                        pad_skip=ps_o,
+                    )
+                    rocdl.s_waitcnt(vmcnt=0)
+                    gpu.barrier()
+                    piece = (m0 // rb_o) * ct_o + col_tile
+                    if (tid == 0) & (m0 < m):
+                        co["put"](
+                            co["fl_of"](owner),
+                            co["rank"] * BLOCKS + piece,
+                            fx.Int32(1),
+                        )
+                else:
+                    n0 = (tile % tno) * go.bn
+                    a4 = ka("core", "wo", "acc_o", "cnt", "kda_tab")
+                    wpre = w_preload(
+                        tid,
+                        a4.wo,
+                        KO,
+                        H,
+                        n0,
+                        sk * kto,
+                        kto,
+                        go.bm,
+                        go.bn,
+                        DEPTH,
+                        None,
+                        o_fmt,
+                    )
+                    _heads_wait(
+                        ca, m0, go.bm, m, L, (sk * kto) // k1.HD, kto // k1.HD
+                    )
+                    o_scale = (
+                        pre._kda_args(a4.kda_tab)["w_o_scale"]
+                        if o_fmt != wfmt.BF16
+                        else None
+                    )
+                    mma_tile(
+                        tid,
+                        a4.core,
+                        KO,
+                        m,
+                        m0,
+                        a4.wo,
+                        KO,
+                        H,
+                        n0,
+                        sk * kto,
+                        kto,
+                        go.bm,
+                        go.bn,
+                        go.wm,
+                        go.wn,
+                        lds.xs.ptr,
+                        lds.ws.ptr,
+                        None,
+                        DEPTH,
+                        atomic_lin(a4.acc_o, H, n0, m, H, True),
+                        cl,
+                        CM_DEV,
+                        wfmt=o_fmt,
+                        w_scale=o_scale,
+                        wpre=wpre,
+                        pad_skip=ps_o,
+                    )
+                    _arrive_all(
+                        tid,
+                        a4.cnt + fx.Int64(4 * CNT_STRIDE * cnt_o),
+                        tile,
+                        go.ks,
+                        slot,
+                        CNT_STRIDE,
+                    )
+                    piece = ((m0 + sk * rb_o) // rb_o) * ct_o + (n0 % SL) // go.bn
+                    _push_band_flag(
+                        co,
+                        a4.acc_o,
+                        m,
+                        H,
+                        m0 + sk * rb_o,
+                        rb_o,
+                        n0,
+                        go.bn,
+                        go.ks,
+                        "linbf",
+                        SL,
+                        piece,
+                    )
             stamp(timeline, tls, tid, 6)
             # ---- T5: RS + residual, MLP seam
             for piece in range(bid, ((m + rb_o - 1) // rb_o) * ct_o, BLOCKS):

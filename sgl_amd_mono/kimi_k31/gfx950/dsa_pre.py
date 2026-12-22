@@ -382,7 +382,8 @@ def dsa_pre(
                 )
             stamp(timeline, tls, tid, 1)
             lagx = ca["lag_own"].value
-            for task in range(bid, n_u, BLOCKS):
+            u0 = first_task(bid, max(BLOCKS - n_u, 0))
+            for task in range(u0, n_u, BLOCKS):
                 sk = task % gu.ks
                 tile = task // gu.ks
                 m0 = (tile // tnu) * gu.bm
