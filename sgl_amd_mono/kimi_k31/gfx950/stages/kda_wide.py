@@ -137,6 +137,7 @@ def _issue_state_f32_raw(a, req, h, tid, kpt, ring):
     return tuple(vs)
 
 
+@flyc.jit
 def _wait_ip_tiles(c, req, h, stage):
     """Poll the in_proj tile-done flags needed by (req, h) when ip_direct is enabled."""
     L, tid = c["L"], c["tid"]
