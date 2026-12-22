@@ -91,6 +91,23 @@ def _arrive_all(tid, cnt, tile, ks, slot, stride=1):
     gpu.barrier()
 
 
+@flyc.jit
+def _arrive_last_put(tid, cnt, tile, ks, stride, put_fn, reg, flag_i):
+    """Drain this CTA's merge, increment ``tile``'s counter; ONLY the last K slice
+    signals ``reg[flag_i] = 1``. Early K slices exit immediately with zero spin-wait
+    and zero second barrier so they can immediately start the next stage."""
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if tid == 0:
+        ptr = fx.inttoptr(
+            fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
+            cnt + fx.Int64(tile * (4 * stride)),
+        )
+        old = fx.llvm.atomic_add(ptr, fx.Int32(1), syncscope="agent")
+        if (old + 1) % ks == 0:
+            put_fn(reg, flag_i, fx.Int32(1))
+
+
 def dev_emit(out, ldo, n0, m, n, f32):
     """``emit`` storing bf16 (or f32 partials) at device scope: another XCD's CTA reads them."""
     r_o = rsrc(out, m * ldo * (4 if f32 else 2))

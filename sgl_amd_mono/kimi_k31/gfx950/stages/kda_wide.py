@@ -421,6 +421,9 @@ def kda_head(
 
     # conv: channel (part, d); the conv state is read only, the verify windows go to SGLang's accept
     ip_direct = bool(c.get("ip_direct", False))
+    n_cw = L + CONV_W - 2
+    defer_cw = ip_direct and not defer_kdone and n_cw <= 10
+    cw0 = cw1 = cw2 = cw3 = cw4 = fx.Int32(0)
     if const_expr(ip_direct):
         _wait_ip_tiles(c, req, h, "conv")
     if tid < 3 * HD:
@@ -445,21 +448,38 @@ def kda_head(
             )
             xv = [f32_of(xs[j][0]) for j in range(L)]
         seq = win + xv
-        w_row = uniform(ld_i32(a["win_row"], req))
-        if has_c & (w_row >= 0):
-            # token j's window: the CONV_W - 1 inputs up to and including token j
-            wb = rsrc(
-                a["conv_win"] + fx.Int64(fx.max(w_row, 0)) * fx.Int64(a["cw_seq"]) * 2
-            )
-            cw_tok, cw_q = a["cw_tok"], a["cw_q"]
-            for j in range_constexpr(L):
-                for q in range_constexpr(CONV_W - 1):
-                    bo.buffer_store(
-                        fx.Float32(seq[j + 1 + q]).to(fx.BFloat16),
-                        wb,
-                        j * cw_tok + q * cw_q + chan,
-                        cache_modifier=CM_NT if ip_direct else 0,
-                    )
+        if const_expr(defer_cw):
+            # Pack seq[1 .. n_cw] as bf16 pairs in explicit i32 SSA VGPRs so conv_win
+            # stores fire asynchronously AFTER kdone (never blocking v0..v7 or o_proj).
+            def _pk(k):
+                if 2 * k >= n_cw:
+                    return fx.Int32(0)
+                s_lo = seq[1 + 2 * k]
+                s_hi = seq[1 + 2 * k + 1] if 2 * k + 1 < n_cw else fx.Float32(0.0)
+                return bf16_pair(s_lo, s_hi).bitcast(fx.Int32)
+
+            cw0 = _pk(0)
+            cw1 = _pk(1)
+            cw2 = _pk(2)
+            cw3 = _pk(3)
+            cw4 = _pk(4)
+        else:
+            w_row = uniform(ld_i32(a["win_row"], req))
+            if has_c & (w_row >= 0):
+                # token j's window: the CONV_W - 1 inputs up to and including token j
+                wb = rsrc(
+                    a["conv_win"]
+                    + fx.Int64(fx.max(w_row, 0)) * fx.Int64(a["cw_seq"]) * 2
+                )
+                cw_tok, cw_q = a["cw_tok"], a["cw_q"]
+                for j in range_constexpr(L):
+                    for q in range_constexpr(CONV_W - 1):
+                        bo.buffer_store(
+                            fx.Float32(seq[j + 1 + q]).to(fx.BFloat16),
+                            wb,
+                            j * cw_tok + q * cw_q + chan,
+                            cache_modifier=CM_NT if ip_direct else 0,
+                        )
         for j in range_constexpr(L):
             acc = fx.Float32(0.0)
             for q in range_constexpr(CONV_W):
@@ -831,6 +851,30 @@ def kda_head(
             gpu.barrier()
             if tid == 0:
                 c["put"](c["kdone"], req * NH + h, fx.Int32(1))
+        if const_expr(defer_cw):
+            # Fire-and-forget CM_NT conv_win stores after kdone so o_proj starts immediately
+            # and overlaps the 2.65 MB conv_win writeback.
+            if tid < 3 * HD:
+                w_row = uniform(ld_i32(a["win_row"], req))
+                if has_c & (w_row >= 0):
+                    part_c = tid // HD
+                    d_c = tid % HD
+                    chan_c = part_c * PROJ + h * HD + d_c
+                    wb = rsrc(
+                        a["conv_win"]
+                        + fx.Int64(fx.max(w_row, 0)) * fx.Int64(a["cw_seq"]) * 2
+                    )
+                    cw_tok, cw_q = a["cw_tok"], a["cw_q"]
+                    cw_all = (cw0, cw1, cw2, cw3, cw4)
+                    unpacked = [x for pk in range((n_cw + 1) // 2) for x in bf2_f32(cw_all[pk])]
+                    for j in range_constexpr(L):
+                        for q in range_constexpr(CONV_W - 1):
+                            bo.buffer_store(
+                                unpacked[j + q].to(fx.BFloat16),
+                                wb,
+                                j * cw_tok + q * cw_q + chan_c,
+                                cache_modifier=CM_NT,
+                            )
         gpu.barrier()
     return st_next
 

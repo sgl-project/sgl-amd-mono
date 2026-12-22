@@ -44,6 +44,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import gc_pairs, red_words
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     _arrive_all,
+    _arrive_last_put,
     _push_band_flag,
     dev_emit,
 )
@@ -990,16 +991,24 @@ def kda_layer(
                             fx.Int32(4 * CNT_STRIDE * cnt_i) + ctile * (4 * CNT_STRIDE),
                             fx.Int32(4 * w_ec) + et * (4 * CNT_STRIDE),
                         )
-                        _arrive_all(
-                            tid, a3.cnt + fx.Int64(cbase), 0, gi.ks, slot, CNT_STRIDE
-                        )
                         if const_expr(ip_direct):
-                            if (sk == 0) & (tid == 0):
-                                flag_i = (rhalf == 0).select(
-                                    ctile, fx.Int32(tmi * tni) + et
-                                )
-                                ca["put"](sr(a3, "ipdone"), flag_i, fx.Int32(1))
+                            flag_i = (rhalf == 0).select(
+                                ctile, fx.Int32(tmi * tni) + et
+                            )
+                            _arrive_last_put(
+                                tid,
+                                a3.cnt + fx.Int64(cbase),
+                                0,
+                                gi.ks,
+                                CNT_STRIDE,
+                                ca["put"],
+                                sr(a3, "ipdone"),
+                                flag_i,
+                            )
                         else:
+                            _arrive_all(
+                                tid, a3.cnt + fx.Int64(cbase), 0, gi.ks, slot, CNT_STRIDE
+                            )
                             rbh = bmh // gi.ks
                             pre._finish_proj(
                                 ca,
@@ -1049,18 +1058,26 @@ def kda_layer(
                             wpre=wpre,
                             pad_skip=ps_i,
                         )
-                        _arrive_all(
-                            tid,
-                            a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
-                            ctile,
-                            gi.ks,
-                            slot,
-                            CNT_STRIDE,
-                        )
                         if const_expr(ip_direct):
-                            if (sk == 0) & (tid == 0):
-                                ca["put"](sr(a3, "ipdone"), ctile, fx.Int32(1))
+                            _arrive_last_put(
+                                tid,
+                                a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
+                                ctile,
+                                gi.ks,
+                                CNT_STRIDE,
+                                ca["put"],
+                                sr(a3, "ipdone"),
+                                ctile,
+                            )
                         else:
+                            _arrive_all(
+                                tid,
+                                a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
+                                ctile,
+                                gi.ks,
+                                slot,
+                                CNT_STRIDE,
+                            )
                             rbi = gi.bm // gi.ks
                             pre._finish_proj(
                                 ca,
@@ -1143,18 +1160,26 @@ def kda_layer(
                         wpre=wpre,
                         pad_skip=ps_i,
                     )
-                    _arrive_all(
-                        tid,
-                        a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
-                        tile,
-                        gi.ks,
-                        slot,
-                        CNT_STRIDE,
-                    )
                     if const_expr(ip_direct):
-                        if (sk == 0) & (tid == 0):
-                            ca["put"](sr(a3, "ipdone"), tile, fx.Int32(1))
+                        _arrive_last_put(
+                            tid,
+                            a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
+                            tile,
+                            gi.ks,
+                            CNT_STRIDE,
+                            ca["put"],
+                            sr(a3, "ipdone"),
+                            tile,
+                        )
                     else:
+                        _arrive_all(
+                            tid,
+                            a3.cnt + fx.Int64(4 * CNT_STRIDE * cnt_i),
+                            tile,
+                            gi.ks,
+                            slot,
+                            CNT_STRIDE,
+                        )
                         rbi = gi.bm // gi.ks
                         pre._finish_proj(
                             ca,
