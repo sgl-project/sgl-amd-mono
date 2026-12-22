@@ -37,7 +37,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (
     _push_band_flag,
     dev_emit,
 )
-from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit
+from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin, bf16_emit, bf16_lin
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
     BK,
     DEPTH,
@@ -973,8 +973,10 @@ def dsa_post(
                     peer_dst = sload64(
                         sfresh64(a9.peers) + fx.Int64(fx.Int32(TP) + owner) * 8
                     ) + fx.Int64(a9.rank) * fx.Int64(m * SL * 2)
-                    emit_sd = bf16_emit(
-                        peer_dst, SL, col_tile * gs.bn, m, SL, cm=CM_SYS
+                    sd_e = 8 if (gs.bm * gs.bn) % 4096 == 0 else 4
+                    emit_sd = None
+                    lin_sd = bf16_lin(
+                        peer_dst, SL, col_tile * gs.bn, m, SL, e=sd_e, cm=CM_SYS
                     )
                 else:
                     a9 = ka("w_sd", "sh_out", "scratch")
@@ -982,6 +984,7 @@ def dsa_post(
                     m0 = (task // tns) * gs.bm
                     n0 = (task % tns) * gs.bn
                     emit_sd = bf16_emit(a9.sh_out, H, n0, m, H)
+                    lin_sd = None
                 rows = fx.min(m0 + gs.bm, m) - m0
                 wpre = w_preload(
                     tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
@@ -1009,7 +1012,7 @@ def dsa_post(
                     lds.ws.ptr,
                     emit_sd,
                     DEPTH,
-                    None,
+                    lin_sd,
                     cl,
                     CM_DEV,
                     wpre=wpre,

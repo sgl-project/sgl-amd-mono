@@ -201,6 +201,28 @@ def atomic_emit(out, ldo, n0, m, n, bf16):
     return emit
 
 
+def bf16_lin(out, ldo, n0, m, n, e=8, cm=0):
+    """Lane-contiguous coalesced bf16 stores for an LDS-shuffled epilogue (``e`` in (4, 8)
+    bf16 elements per lane -> 8B vec2 or 16B vec4 coalesced cache-line bursts)."""
+    assert e in (4, 8), e
+    r_o = rsrc(out, m * ldo * 2)
+
+    def store(row, col, vals):
+        ok = (row < m) & (n0 + col < n)
+        words = fx.Vector.from_elements(
+            [
+                bf16_pair(vals[2 * k], vals[2 * k + 1]).bitcast(fx.Int32)
+                for k in range(e // 2)
+            ],
+            fx.Int32,
+        )
+        bo.buffer_store(
+            words, r_o, (row * ldo + n0 + col) // 2, mask=ok, cache_modifier=cm
+        )
+
+    return e, store
+
+
 def atomic_lin(out, ldo, n0, m, n, bf16):
     """Lane-contiguous adds for an LDS-shuffled epilogue: (elements a lane,
     ``add(row, col, vals)``); consecutive lanes take consecutive columns, so a

@@ -65,7 +65,15 @@ def _shuffle(tid, lane, wave, acc, cl, bm, bn, tm, tn, wy, wx, m0, lin):
         idx = (i * WAVES + wave) * per + lane * e
         row, col = idx // bn, idx % bn
         p = cl + row * (bn + 4) + col
-        if const_expr(e > 1):
+        if const_expr(e == 8):
+            v0 = fx.Vector(
+                fx.ptr_load(p, result_type=fx.Vector.make_type(4, fx.Float32))
+            )
+            v1 = fx.Vector(
+                fx.ptr_load(p + 4, result_type=fx.Vector.make_type(4, fx.Float32))
+            )
+            add(m0 + row, col, [v0[d] for d in range(4)] + [v1[d] for d in range(4)])
+        elif const_expr(e > 1):
             v = fx.Vector(
                 fx.ptr_load(p, result_type=fx.Vector.make_type(e, fx.Float32))
             )
