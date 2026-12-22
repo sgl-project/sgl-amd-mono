@@ -59,6 +59,7 @@ from sgl_amd_mono.kimi_k31.opt import (
     OPT_HEADS_EARLY,
     OPT_IP_DIRECT,
     OPT_KDA_AHEAD,
+    OPT_KDA_PREFETCH,
     OPT_PAD_SKIP,
     OPT_ROUTER_TILES,
     OPT_SDOWN_PLACE,
@@ -499,6 +500,16 @@ def kda_layer(
         and (k1.NH - n_e) * n_req <= BLOCKS
     )
     n_e = n_e if heads_early else 0
+    kda_prefetch = bool(
+        opt & OPT_KDA_PREFETCH
+        and ring
+        and not state_bf16
+        and not heads_early
+        and not kda_ahead
+        and n_i < BLOCKS
+        and n_k <= BLOCKS
+        and n_k > BLOCKS - n_i
+    )
     ne_tiles = 2 + 4 * n_e  # early column tiles: f_a, beta, then (head, part)
     ne_tasks = ne_tiles * 2 * gi.ks
     nn_ct = ip_ct - n_e  # the other column tiles a part
@@ -518,6 +529,7 @@ def kda_layer(
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
         | (OPT_IP_DIRECT if ip_direct else 0)
+        | (OPT_KDA_PREFETCH if kda_prefetch else 0)
     )
     def _make_wrow_f(a6):
         n_r, n_l = mf.E_R, mf.L_R
@@ -874,6 +886,15 @@ def kda_layer(
                 )
             stamp(timeline, tls, tid, 3)
             # ---- T3: in_proj -> KDA
+            if const_expr(kda_prefetch):
+                idle_ip = BLOCKS - n_i
+                if bid < idle_ip:
+                    ap = ka("kda_tab")
+                    kpa = pre._kda_args(ap.kda_tab)
+                    for pt in range(idle_ip + bid, n_k, idle_ip):
+                        kdaw.prefetch_state(
+                            kpa, pt // k1.NH, pt % k1.NH, tid, st.kw.peek().v.ptr
+                        )
             kpre = None
             if const_expr(kda_ahead):
                 # a head's CTA has waited since the launch's pushes and runs an in_proj task before its head

@@ -39,6 +39,7 @@ from sgl_amd_mono.common.ops import (
     popcount,
     read_lane_i32,
     rsrc,
+    uniform,
     wave_umax,
     write_lane_i32,
     xshfl,
@@ -271,15 +272,15 @@ def finish_front(
     columns end there (a router tile of OPT_ROUTER_TILES: at L0)."""
     tid = c["tid"]
     rank = c["rank"]
-    q4 = bn // 4
+    q8 = bn // 8
     ntg = gathered_tiles(bn) if ntg is None else ntg
-    rgs = [c["rgat_of"](p) for p in range(TP)]
-    lgs = [c["lgat_of"](p) for p in range(TP)]
-    for it in range(tid, rb * q4, THREADS):
-        row = r0 + it // q4
-        col = n0 + 4 * (it % q4)
+    rgs = [c["rgat_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
+    lgs = [c["lgat_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
+    for it in range(tid, rb * q8, THREADS):
+        row = r0 + it // q8
+        col = n0 + 8 * (it % q8)
         if (row < m) & (col < nlim):
-            v = fx.Vector(
+            v0 = fx.Vector(
                 bo.buffer_load(
                     rsrc(fbuf),
                     row * NF + col,
@@ -288,25 +289,39 @@ def finish_front(
                     cache_modifier=CM_DEV,
                 )
             )
-            bo.buffer_store(
-                fx.Vector.filled(4, 0.0, fx.Float32),
-                rsrc(fbuf),
-                row * NF + col,
-                cache_modifier=CM_DEV,
+            v1 = fx.Vector(
+                bo.buffer_load(
+                    rsrc(fbuf),
+                    row * NF + col + 4,
+                    vec_width=4,
+                    dtype=T.f32,
+                    cache_modifier=CM_DEV,
+                )
             )
+            z4 = fx.Vector.filled(4, 0.0, fx.Float32)
+            bo.buffer_store(z4, rsrc(fbuf), row * NF + col, cache_modifier=CM_DEV)
+            bo.buffer_store(z4, rsrc(fbuf), row * NF + col + 4, cache_modifier=CM_DEV)
             words = fx.Vector.from_elements(
                 [
-                    bf16_pair(v[0], v[1]).bitcast(fx.Int32),
-                    bf16_pair(v[2], v[3]).bitcast(fx.Int32),
+                    bf16_pair(v0[0], v0[1]).bitcast(fx.Int32),
+                    bf16_pair(v0[2], v0[3]).bitcast(fx.Int32),
+                    bf16_pair(v1[0], v1[1]).bitcast(fx.Int32),
+                    bf16_pair(v1[2], v1[3]).bitcast(fx.Int32),
                 ],
                 fx.Int32,
             )
             if col < L0:
                 for p in range_constexpr(TP):
                     bo.buffer_store(
-                        v,
+                        v0,
                         rsrc(rgs[p].value),
                         row * E + rank * E_R + col,
+                        cache_modifier=CM_SYS,
+                    )
+                    bo.buffer_store(
+                        v1,
+                        rsrc(rgs[p].value),
+                        row * E + rank * E_R + col + 4,
                         cache_modifier=CM_SYS,
                     )
             if (col >= L0) & (col < S0):

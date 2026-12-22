@@ -38,6 +38,7 @@ from sgl_amd_mono.common.ops import (
     ld_i32,
     load_ptr64,
     rsrc,
+    uniform,
     wave_sum,
 )
 from sgl_amd_mono.common.plan import (
@@ -450,16 +451,18 @@ def _lred(c, row, m, shs, wn=None):
             ]
         vec = fx.Vector.from_elements(words, fx.Int32)
         if live:
-            for p in range_constexpr(TP):
+            for p in range_constexpr(1, TP + 1):
+                dp = uniform(rank ^ (p % TP))
                 bo.buffer_store(
                     vec,
-                    rsrc(c["lag_of"](p).value),
+                    rsrc(c["lag_of"](dp).value),
                     (row * LAT + rank * LSL + 8 * q) // 2,
                     cache_modifier=CM_SYS,
                 )
         if lane == 0:
-            for p in range_constexpr(TP):
-                c["put"](c["lss_of"](p), rank * m + row, ss)
+            for p in range_constexpr(1, TP + 1):
+                dp = uniform(rank ^ (p % TP))
+                c["put"](c["lss_of"](dp), rank * m + row, ss)
     u = tid - 64
     if (u >= 0) & (u < SL // 8):
         acc = _sum8(c, "srs_own", row * SL + 8 * u, m * SL)
@@ -610,7 +613,7 @@ def _seam(
             c["poll"]([(pdone, (row // rb) * ct + tid, 1)])
         gpu.barrier()
     rank = c["rank"]
-    ags = [c["ag_of"](p) for p in range(TP)]
+    ags = [c["ag_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
 
     def emit(q, live, vec):
         if live:

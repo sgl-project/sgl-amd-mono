@@ -26,7 +26,15 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import fast_cache, guard
-from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, bf2_f32, bf16_pair, load_ptr64, rsrc
+from sgl_amd_mono.common.ops import (
+    CM_DEV,
+    CM_SYS,
+    bf2_f32,
+    bf16_pair,
+    load_ptr64,
+    rsrc,
+    uniform,
+)
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -237,7 +245,7 @@ def _seam_row(
     if first:
         stamp(tl_on, tls, tid, 5)
     rank = c["rank"]
-    ags = [c["ag_of"](p) for p in range(TP)]
+    ags = [c["ag_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
 
     def emit(q, live, vec):
         if live:

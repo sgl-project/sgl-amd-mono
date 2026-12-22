@@ -28,6 +28,7 @@ from sgl_amd_mono.common.ops import (
     hw_rcp,
     hw_rsq,
     rsrc,
+    uniform,
     wave_sum,
 )
 from sgl_amd_mono.common.plan import WAVES
@@ -197,8 +198,9 @@ def attnres_row(
         mine = fx.ptr_load(red + tid)
         for w in range_constexpr(1, WAVES):
             mine = mine + fx.ptr_load(red + w * nv + tid)
-        for p in range_constexpr(8):
-            c["put"](c["xs_of"](p), (rank * m + row) * nv + tid, mine)
+        for p in range_constexpr(1, 9):
+            dp = uniform(rank ^ (p % 8))
+            c["put"](c["xs_of"](dp), (rank * m + row) * nv + tid, mine)
         got = c["poll"](
             [(c["xs_own"], (src * m + row) * nv + tid, 1) for src in range(8)]
         )

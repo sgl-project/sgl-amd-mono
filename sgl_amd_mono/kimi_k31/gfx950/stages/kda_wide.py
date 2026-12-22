@@ -138,6 +138,20 @@ def _issue_state_f32_raw(a, req, h, tid, kpt, ring):
 
 
 @flyc.jit
+def prefetch_state(a, req, h, tid, sink_lds):
+    """Touch every 128-byte cache line of head (req, h)'s 64 KB fp32 rstate (512 lines =
+    1 f32 load per thread) into MALL/L2; write into dead LDS slot so LLVM preserves the load."""
+    acc_idx = uniform(ld_i32(a["num_acc"], req)) - 1
+    slot0 = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + acc_idx))
+    if slot0 >= 0:
+        base0 = rsrc(a["rstate"] + fx.Int64(slot0) * fx.Int64(a["rs_seq"]) * 4)
+        v = fx.Float32(
+            bo.buffer_load(base0, h * HD * HD + tid * 32, vec_width=1, dtype=T.f32)
+        )
+        fx.ptr_store(v, sink_lds + tid)
+
+
+@flyc.jit
 def _wait_ip_tiles(c, req, h, stage):
     """Poll the in_proj tile-done flags needed by (req, h) when ip_direct is enabled."""
     L, tid = c["L"], c["tid"]
