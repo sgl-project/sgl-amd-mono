@@ -37,7 +37,7 @@ def test_optimal_with_fixed_endpoints(extra, monkeypatch):
 
 def test_skips_inexact_launch_buckets(monkeypatch):
     monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
-    assert plan({33: 3, 37: 10}, [1, 32, 48], 6, 8) == [1, 32, 36, 40, 48]
+    assert plan({41: 3, 45: 10}, [1, 40, 48], 6, 8) == [1, 40, 44, 48]
     monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "16,64,96")
     assert plan({5: 8, 7: 4}, [1, 2, 12], 6, 8) == [1, 2, 8, 12]
 
@@ -49,7 +49,7 @@ def test_invalid_inputs():
         ({2: 3}, [1], 6, 2),
         ({1: 1}, [1], 6, -1),
         ({1: 1}, [1], 7, 1),
-        ({1: 1}, [1, 33], 6, 1),
+        ({1: 1}, [1, 41], 6, 1),
     ]:
         with pytest.raises(ValueError):
             plan(hist, fixed, length, extra)

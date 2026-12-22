@@ -130,9 +130,9 @@ SGLANG_READS = {
 
 TP, H, SL, E, NF, LAT, KO, SI = 8, 7168, 896, 896, 2096, 3584, 1536, 768
 # Requests a bucket holds. The launch's sort serves only a step that fills its bucket, so every request
-# count up to 32 is a bucket: with even-only buckets past 8, an odd batch (rows < b) fell back to aiter's own
-# two-launch opus sort (~11 us a layer at 120 rows).
-REQ_BUCKETS = (*range(2, 33), *range(36, 81, 4), 88, 96, 112, 120)
+# count up to 40 is a bucket: with even/4-step buckets past 32, B=33..39 fell back to aiter's own
+# two-launch opus sort (~11 us a layer).
+REQ_BUCKETS = (*range(2, 41), *range(44, 81, 4), 88, 96, 112, 120)
 SUPPORTED_L = (4, 5, 6, 8)
 MAX_WIDE_ROWS = 480  # SORT_MAX_ROWS_AUX16 and tile table ceiling
 BUCKETS = tuple(8 * r for r in REQ_BUCKETS if 8 * r <= MAX_WIDE_ROWS)
@@ -199,7 +199,7 @@ INP_ROW_RANGES = (
     (449, 480, "256:128:1:8:2"),
 )
 OPROJ_ROW_RANGES = (
-    (193, 256, "128:128:4:2:2"),
+    (193, 256, "128:64:4:2:1"),
     (257, 320, "160:128:2:4:2"),
     (321, 384, "192:128:4:2:2"),
     (385, 448, "224:128:2:4:2"),
