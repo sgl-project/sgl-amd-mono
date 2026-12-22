@@ -34,7 +34,6 @@ from sgl_amd_mono.qwen38_flash_next.spec import FP8_MAX_R, MAX_R
 
 MONO_MAX_R = FP8_MAX_R if FP8_MODEL else MAX_R
 
-# a cold FlyDSL cache compiles each batch size's launches at its first forward
 # 5-shot chat GSM8K, 200 questions, at 1 / 4 / 16 requests, two runs a path: 0.98
 # / 0.98 / 0.97 and 0.985 / 0.975 / 0.98 with the monokernel, 0.98 / 0.985 / 0.975
 # and 0.97 / 0.965 / 0.985 on the normal path; accept length 3.09 with the

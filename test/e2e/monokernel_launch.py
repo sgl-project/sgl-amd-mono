@@ -6,6 +6,7 @@ import os
 from sglang.kernels.plugin_kernels.amd.spec import FLAG
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, popen_launch_server
 
+# Kimi-K3.1 loads ~1.56 TB from disk; a cold FlyDSL cache compiles each batch size.
 LAUNCH_TIMEOUT = 3600
 
 
