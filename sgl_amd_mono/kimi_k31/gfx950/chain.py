@@ -234,6 +234,7 @@ def _seam_row(
     ldo=0,
     gcache=None,
     nc=0,
+    ag_lds=None,
 ):
     """The MLP AttnRes seam of one row (``attnres.attnres_row``) once its band's
     pieces are in; the normalized slice goes to every rank's gather region, then
@@ -245,17 +246,22 @@ def _seam_row(
     if first:
         stamp(tl_on, tls, tid, 5)
     rank = c["rank"]
-    ags = [c["ag_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
+    if const_expr(ag_lds is not None):
+        def emit(q, live, vec):
+            if live:
+                fx.ptr_store(vec.bitcast(fx.Float32), ag_lds + 4 * q)
+    else:
+        ags = [c["ag_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
 
-    def emit(q, live, vec):
-        if live:
-            for p in range_constexpr(TP):
-                bo.buffer_store(
-                    vec,
-                    rsrc(ags[p].value),
-                    (row * TP * sl + rank * sl + 8 * q) // 2,
-                    cache_modifier=CM_SYS,
-                )
+        def emit(q, live, vec):
+            if live:
+                for p in range_constexpr(TP):
+                    bo.buffer_store(
+                        vec,
+                        rsrc(ags[p].value),
+                        (row * TP * sl + rank * sl + 8 * q) // 2,
+                        cache_modifier=CM_SYS,
+                    )
 
     attnres_row(
         c,
@@ -279,6 +285,24 @@ def _seam_row(
         gcache=gcache,
         nc=nc,
     )
+    if const_expr(ag_lds is not None):
+        gpu.barrier()
+        lane, wave = tid % 64, tid // 64
+        dp = uniform(rank ^ wave)
+        dst = rsrc(c["ag_of"](dp).value)
+        f4t = fx.Vector.make_type(4, fx.Float32)
+        for qq in range_constexpr(0, sl // 8, 64):
+            q = qq + lane
+            if q < sl // 8:
+                v = fx.Vector(fx.ptr_load(ag_lds + 4 * q, result_type=f4t)).bitcast(
+                    fx.Int32
+                )
+                bo.buffer_store(
+                    v,
+                    dst,
+                    (row * TP * sl + rank * sl + 8 * q) // 2,
+                    cache_modifier=CM_SYS,
+                )
     if first:
         stamp(tl_on, tls, tid, 6)
     rocdl.s_waitcnt(vmcnt=0)

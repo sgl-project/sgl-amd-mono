@@ -824,6 +824,7 @@ def kda_layer(
                     shs,
                     a.bias + fx.Int64(mf.E * 4) if up_norm else None,
                     a.sh_p if const_expr(sh_in_remote) else None,
+                    ag_lds=cl,
                 )
             stamp(timeline, tls, tid, 1)
             lagx = ca["lag_own"].value
@@ -911,6 +912,7 @@ def kda_layer(
                     t1,
                     gcache=sp(a2, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached[0] if const_expr(gram_cached is not None) else 0,
+                    ag_lds=cl,
                 )
             stamp(timeline, tls, tid, 3)
             # ---- T3: in_proj -> KDA
@@ -1339,6 +1341,7 @@ def kda_layer(
                     H,
                     gcache=sp(a5r, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached[1] if const_expr(gram_cached is not None) else 0,
+                    ag_lds=cl,
                 )
                 if const_expr(ip_direct):
                     _zero_ip_row(a5r.ip_buf, row, tid)

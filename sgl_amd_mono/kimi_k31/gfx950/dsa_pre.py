@@ -378,6 +378,7 @@ def dsa_pre(
                     shs,
                     a.w_n if up_norm else None,
                     a.sh_p if const_expr(sh_in_remote) else None,
+                    ag_lds=cl,
                 )
             stamp(timeline, tls, tid, 1)
             lagx = ca["lag_own"].value
@@ -465,6 +466,7 @@ def dsa_pre(
                     True,
                     gcache=sp(a2, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached if const_expr(gram_cached is not None) else 0,
+                    ag_lds=cl,
                 )
             stamp(timeline, tls, tid, 3)
             # ---- T3: merged Stage-1 GEMM [fused_qkv_a | g_proj | wk | weights_proj]

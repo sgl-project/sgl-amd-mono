@@ -194,39 +194,80 @@ def attnres_row(
         if lane == 0:
             fx.ptr_store(tot, red + wave * nv + j)
     gpu.barrier()
-    if tid < nx:
-        mine = fx.ptr_load(red + tid)
-        for w in range_constexpr(1, WAVES):
-            mine = mine + fx.ptr_load(red + w * nv + tid)
-        for p in range_constexpr(1, 9):
-            dp = uniform(rank ^ (p % 8))
-            c["put"](c["xs_of"](dp), (rank * m + row) * nv + tid, mine)
-        got = c["poll"](
-            [(c["xs_own"], (src * m + row) * nv + tid, 1) for src in range(8)]
-        )
-        total = got[0][0].bitcast(fx.Float32)
-        for src in range_constexpr(1, 8):
-            total = total + got[src][0].bitcast(fx.Float32)
-        fx.ptr_store(total, red + WAVES * nv + tid)
-        if const_expr(gcache is not None):
-            # thread 2 R + k holds the bank entry at cache index gc_pairs(nc) + k; thread R + r the
-            # prefix's (r, nvb), snapshot nvb's entries once the prefix is written
-            if const_expr(nvb > nc):
-                if tid >= 2 * r_n:
-                    bo.buffer_store(
-                        total,
-                        rsrc(gcache),
-                        row * gcw + ncp + tid - 2 * r_n,
-                        cache_modifier=CM_DEV,
-                    )
-            if const_expr(bool(write)):
-                if (tid >= r_n) & (tid < 2 * r_n):
-                    bo.buffer_store(
-                        total,
-                        rsrc(gcache),
-                        row * gcw + gc_pairs(nvb) + tid - r_n,
-                        cache_modifier=CM_DEV,
-                    )
+    if const_expr(nx <= 64 and WAVES == 8):
+        if lane < nx:
+            mine = fx.ptr_load(red + lane)
+            for w in range_constexpr(1, WAVES):
+                mine = mine + fx.ptr_load(red + w * nv + lane)
+            if wave > 0:
+                dp = uniform(rank ^ wave)
+                c["put"](c["xs_of"](dp), (rank * m + row) * nv + lane, mine)
+            else:
+                got = c["poll"](
+                    [
+                        (c["xs_own"], ((rank ^ k) * m + row) * nv + lane, 1)
+                        for k in range(1, 8)
+                    ]
+                )
+                # Dyadic XOR-tree sum: bit-identical across all 8 ranks (a+b == b+a in f32),
+                # zero self-store and zero self-poll.
+                p0 = mine + got[0][0].bitcast(fx.Float32)
+                p1 = got[1][0].bitcast(fx.Float32) + got[2][0].bitcast(fx.Float32)
+                p2 = got[3][0].bitcast(fx.Float32) + got[4][0].bitcast(fx.Float32)
+                p3 = got[5][0].bitcast(fx.Float32) + got[6][0].bitcast(fx.Float32)
+                total = (p0 + p1) + (p2 + p3)
+                fx.ptr_store(total, red + WAVES * nv + lane)
+                if const_expr(gcache is not None):
+                    if const_expr(nvb > nc):
+                        if lane >= 2 * r_n:
+                            bo.buffer_store(
+                                total,
+                                rsrc(gcache),
+                                row * gcw + ncp + lane - 2 * r_n,
+                                cache_modifier=CM_DEV,
+                            )
+                    if const_expr(bool(write)):
+                        if (lane >= r_n) & (lane < 2 * r_n):
+                            bo.buffer_store(
+                                total,
+                                rsrc(gcache),
+                                row * gcw + gc_pairs(nvb) + lane - r_n,
+                                cache_modifier=CM_DEV,
+                            )
+    else:
+        if tid < nx:
+            mine = fx.ptr_load(red + tid)
+            for w in range_constexpr(1, WAVES):
+                mine = mine + fx.ptr_load(red + w * nv + tid)
+            for p in range_constexpr(1, 9):
+                dp = uniform(rank ^ (p % 8))
+                c["put"](c["xs_of"](dp), (rank * m + row) * nv + tid, mine)
+            got = c["poll"](
+                [(c["xs_own"], (src * m + row) * nv + tid, 1) for src in range(8)]
+            )
+            total = got[0][0].bitcast(fx.Float32)
+            for src in range_constexpr(1, 8):
+                total = total + got[src][0].bitcast(fx.Float32)
+            fx.ptr_store(total, red + WAVES * nv + tid)
+            if const_expr(gcache is not None):
+                # thread 2 R + k holds the bank entry at cache index gc_pairs(nc) + k; thread R + r the
+                # prefix's (r, nvb), snapshot nvb's entries once the prefix is written
+                if const_expr(nvb > nc):
+                    if tid >= 2 * r_n:
+                        bo.buffer_store(
+                            total,
+                            rsrc(gcache),
+                            row * gcw + ncp + tid - 2 * r_n,
+                            cache_modifier=CM_DEV,
+                        )
+                if const_expr(bool(write)):
+                    if (tid >= r_n) & (tid < 2 * r_n):
+                        bo.buffer_store(
+                            total,
+                            rsrc(gcache),
+                            row * gcw + gc_pairs(nvb) + tid - r_n,
+                            cache_modifier=CM_DEV,
+                        )
     if const_expr(gcache is not None and nx < nv):
         if (tid >= nx) & (tid < nv):
             fx.ptr_store(cached, red + WAVES * nv + tid)

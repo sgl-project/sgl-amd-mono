@@ -459,14 +459,14 @@ def _sum8(c, region, base, stride):
 
 
 @flyc.jit
-def _lred(c, row, m, shs, wn=None, sh_own=None):
+def _lred(c, row, m, shs, wn=None, sh_own=None, ag_lds=None):
     """The owner's row: latent sum -> every rank's gather region + the slice's sum
     of squares (tagged) to every rank; shared sum (f32) -> local scratch. ``wn``: the
     latent norm weight (f32 [LAT]) the gathered latent is scaled by (the up projection
     then takes SGLang's weight as is); the sum of squares stays the unscaled row's."""
     tid = c["tid"]
     rank = c["rank"]
-    lane = tid % 64
+    lane, wave = tid % 64, tid // 64
     if tid < TP:
         c["poll"]([(c["rsf_own"], tid * m + row, 1)])
     gpu.barrier()
@@ -500,19 +500,25 @@ def _lred(c, row, m, shs, wn=None, sh_own=None):
                 for k in range(4)
             ]
         vec = fx.Vector.from_elements(words, fx.Int32)
-        if live:
-            for p in range_constexpr(1, TP + 1):
-                dp = uniform(rank ^ (p % TP))
-                bo.buffer_store(
-                    vec,
-                    rsrc(c["lag_of"](dp).value),
-                    (row * LAT + rank * LSL + 8 * q) // 2,
-                    cache_modifier=CM_SYS,
-                )
-        if lane == 0:
-            for p in range_constexpr(1, TP + 1):
-                dp = uniform(rank ^ (p % TP))
-                c["put"](c["lss_of"](dp), rank * m + row, ss)
+        if const_expr(ag_lds is not None):
+            if live:
+                fx.ptr_store(vec.bitcast(fx.Float32), ag_lds + 4 * q)
+            if lane == 0:
+                fx.ptr_store(ss, ag_lds + 4 * (LSL // 8))
+        else:
+            if live:
+                for p in range_constexpr(1, TP + 1):
+                    dp = uniform(rank ^ (p % TP))
+                    bo.buffer_store(
+                        vec,
+                        rsrc(c["lag_of"](dp).value),
+                        (row * LAT + rank * LSL + 8 * q) // 2,
+                        cache_modifier=CM_SYS,
+                    )
+            if lane == 0:
+                for p in range_constexpr(1, TP + 1):
+                    dp = uniform(rank ^ (p % TP))
+                    c["put"](c["lss_of"](dp), rank * m + row, ss)
     u = tid - 64
     if (u >= 0) & (u < SL // 8):
         if const_expr(sh_own is not None):
@@ -526,6 +532,23 @@ def _lred(c, row, m, shs, wn=None, sh_own=None):
                 row * SL + 8 * u + 4 * k,
                 cache_modifier=CM_DEV,
             )
+    if const_expr(ag_lds is not None):
+        gpu.barrier()
+        dp = uniform(rank ^ wave)
+        if lane < LSL // 8:
+            f4t = fx.Vector.make_type(4, fx.Float32)
+            v = fx.Vector(fx.ptr_load(ag_lds + 4 * lane, result_type=f4t)).bitcast(
+                fx.Int32
+            )
+            bo.buffer_store(
+                v,
+                rsrc(c["lag_of"](dp).value),
+                (row * LAT + rank * LSL + 8 * lane) // 2,
+                cache_modifier=CM_SYS,
+            )
+        if lane == 0:
+            ss_v = fx.ptr_load(ag_lds + 4 * (LSL // 8))
+            c["put"](c["lss_of"](dp), rank * m + row, ss_v)
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     coll.put_each_peer(c, [("lagf", rank * m + row, fx.Int32(1))])
@@ -659,6 +682,7 @@ def _seam(
     wait=True,
     gcache=None,
     nc=0,
+    ag_lds=None,
 ):
     tid = c["tid"]
     if const_expr(wait):
@@ -666,17 +690,22 @@ def _seam(
             c["poll"]([(pdone, (row // rb) * ct + tid, 1)])
         gpu.barrier()
     rank = c["rank"]
-    ags = [c["ag_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
+    if const_expr(ag_lds is not None):
+        def emit(q, live, vec):
+            if live:
+                fx.ptr_store(vec.bitcast(fx.Float32), ag_lds + 4 * q)
+    else:
+        ags = [c["ag_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
 
-    def emit(q, live, vec):
-        if live:
-            for p in range_constexpr(TP):
-                bo.buffer_store(
-                    vec,
-                    rsrc(ags[p].value),
-                    (row * H + rank * SL + 8 * q) // 2,
-                    cache_modifier=CM_SYS,
-                )
+        def emit(q, live, vec):
+            if live:
+                for p in range_constexpr(TP):
+                    bo.buffer_store(
+                        vec,
+                        rsrc(ags[p].value),
+                        (row * H + rank * SL + 8 * q) // 2,
+                        cache_modifier=CM_SYS,
+                    )
 
     cap_mode = "attn_res" if capture is True else (capture or None)
     assert cap_mode in (None, "attn_res", "prefix"), capture
@@ -722,6 +751,24 @@ def _seam(
         gcache=gcache,
         nc=nc,
     )
+    if const_expr(ag_lds is not None):
+        gpu.barrier()
+        lane, wave = tid % 64, tid // 64
+        dp = uniform(rank ^ wave)
+        dst = rsrc(c["ag_of"](dp).value)
+        f4t = fx.Vector.make_type(4, fx.Float32)
+        for qq in range_constexpr(0, SL // 8, 64):
+            q = qq + lane
+            if q < SL // 8:
+                v = fx.Vector(fx.ptr_load(ag_lds + 4 * q, result_type=f4t)).bitcast(
+                    fx.Int32
+                )
+                bo.buffer_store(
+                    v,
+                    dst,
+                    (row * H + rank * SL + 8 * q) // 2,
+                    cache_modifier=CM_SYS,
+                )
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     coll.put_each_peer(

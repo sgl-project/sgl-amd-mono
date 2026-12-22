@@ -649,6 +649,7 @@ def dsa_post(
                     H,
                     gcache=sp(a5r, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached if const_expr(gram_cached is not None) else 0,
+                    ag_lds=cl,
                 )
             stamp(timeline, tls, tid, 3)
             # ---- T6: MoE front

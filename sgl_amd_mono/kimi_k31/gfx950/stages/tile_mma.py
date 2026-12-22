@@ -353,7 +353,7 @@ def mma_tile(
     if depth < steps:
         pend.append(loads(depth))
     gpu.barrier()
-    pipe = os.environ.get("K31_MMA_PIPE", "1") != "0" and bm <= 128
+    pipe = os.environ.get("K31_MMA_PIPE", "1") != "0" and bm <= 128 and m <= bm
     for j in range_constexpr(steps):
         buf = j % 2
         if const_expr(pipe):
