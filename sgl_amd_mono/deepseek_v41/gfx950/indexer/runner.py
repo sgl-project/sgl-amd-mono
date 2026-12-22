@@ -19,7 +19,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
 
 from . import index_plan as ip
 from .candidate_table import PLANE_ROWS, map_compact_selection, reindex_table
-from .k2i import MAX_ROWS, build_k2i
+from .k2i import MAX_ROWS
 from .walk_plan import fill_walk_plan_device, new_plan
 
 # the SGLang names this module reads, pinned by test/unit/test_contract.py
@@ -93,11 +93,12 @@ class K2iRunner:
         self._kernels: dict = {}
 
     def kernel(self, rows: int):
+        from ... import prebuild
         from ..runner import no_capture
 
         if rows not in self._kernels:
             no_capture(f"K2i width {rows}")
-            self._kernels[rows] = build_k2i(rows)
+            self._kernels[rows] = prebuild.k2i_of(rows)
         return self._kernels[rows]
 
     def walk_plan(

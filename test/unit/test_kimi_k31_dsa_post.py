@@ -407,6 +407,8 @@ def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> N
     """warmup() deduplicates collective dsa_post builds by key and bumps self.epoch[0] once per launch."""
     dispatched = _dispatch_directly(monkeypatch)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    # the launches compile in place, not in prebuild workers (common/prebuild.py)
+    monkeypatch.setenv("SGLANG_AMD_MONO_PREBUILD", "0")
 
     b = 32
     pk0 = SimpleNamespace(i=3, nvb=1, front_rows=None, eps=1e-6, o_fmt=None)

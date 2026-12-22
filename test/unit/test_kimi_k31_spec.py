@@ -412,7 +412,7 @@ def test_a_draft_length_serving_no_routed_wide_width_builds_no_wide_launch(monke
     monkeypatch.setattr(wide, "Wide", FakeWide)
     monkeypatch.setattr(wide, "tokens", lambda: 8)
     monkeypatch.setattr(wide, "_say", lambda msg: None)
-    monkeypatch.setattr(k3, "_build_narrow", lambda *a: SimpleNamespace(lm=None))
+    monkeypatch.setattr(k3, "_build_narrow", lambda *a, **k: SimpleNamespace(lm=None))
     monkeypatch.setattr(
         rc,
         "get_parallel",

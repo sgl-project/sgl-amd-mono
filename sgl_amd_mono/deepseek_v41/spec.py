@@ -1211,7 +1211,7 @@ def _longest_context(hf_config) -> int:
 def _build(model, hf_config, ctx) -> _Built:
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_amd_mono.deepseek_v41 import glue
+    from sgl_amd_mono.deepseek_v41 import glue, prebuild
     from sgl_amd_mono.deepseek_v41.gfx950.runner import (
         DSV41MonoRunner,
     )
@@ -1246,11 +1246,16 @@ def _build(model, hf_config, ctx) -> _Built:
         for fold in (True, False)
     }
     k2 = {(L.ratio > 0, L.index) for L in layers.values()}
-    # ranks share FlyDSL's disk cache (a lock per kernel), so each starts at its own slice
-    widths = list(ctx.widths)
+    widths = {
+        m: dict(k1=k1, k2=k2, k2i=k2i, tok_par=runner.tok_par(m)) for m in ctx.widths
+    }
+    # ranks share FlyDSL's disk cache and a kept object directory (a lock per build), so
+    # each starts at its own slice
     start = len(widths) * p.tp_rank // p.tp_size
-    for m in widths[start:] + widths[:start]:
-        runner.precompile(m, k1=k1, k2=k2, k2i=k2i, tok_par=runner.tok_par(m))
+    prebuild.run(runner, widths, p.tp_group.cpu_group, start, "deepseek_v41")
+    order = list(widths)
+    for m in order[start:] + order[:start]:
+        runner.precompile(m, **widths[m])
     glue.prewarm(device)
     fused.prewarm(model)
     return _Built(model, runner, layers)
