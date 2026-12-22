@@ -499,7 +499,10 @@ def kda_layer(
     # other tiles are in. Every CTA then runs at most one of the remaining heads once in_proj is done.
     n_req = m // L
     ip_ct = k1.PROJ // gi.bn  # column tiles a projection part (q, k, v, g2)
-    n_e = ((BLOCKS - n_i) // gi.ks - 2) // 4 if n_i < BLOCKS else 0
+    n_e_max = ((BLOCKS - n_i) // gi.ks - 2) // 4 if n_i < BLOCKS else 0
+    # Use the minimum early heads/req needed to fit remaining heads in 1 wave (<= BLOCKS),
+    # freeing idle CTAs to prefetch KDA states and host the double-slot early heads.
+    n_e = min(n_e_max, max(1, k1.NH - BLOCKS // n_req)) if n_k > BLOCKS else 0
     heads_early = bool(
         opt & OPT_HEADS_EARLY
         and n_k > BLOCKS
@@ -507,7 +510,7 @@ def kda_layer(
         and ip_fmt == wfmt.BF16
         and not ip_split
         and tmi == 1
-        and gi.bm % 64 == 0
+        and gi.bm % 32 == 0
         and gi.bn % 64 == 0
         and m > gi.bm // 2
         and k1.PROJ % gi.bn == 0
@@ -944,6 +947,26 @@ def kda_layer(
                     )
                 kpre = (kfb, kst)
             xa = ca["ag_own"].value
+            if const_expr(heads_early and (ne_tasks + 4 * nn_ct * gi.ks) < BLOCKS):
+                tot_ip = ne_tasks + 4 * nn_ct * gi.ks
+                if bid >= tot_ip:
+                    ap = ka("kda_tab")
+                    kpa = pre._kda_args(ap.kda_tab)
+                    e_id_p = bid - tot_ip
+                    ne_h_p = n_e * n_req
+                    nj_p = first_task(e_id_p, ne_h_p)
+                    if e_id_p < ne_h_p:
+                        kdaw.prefetch_state(
+                            kpa, e_id_p // n_e, e_id_p % n_e, tid, st.kw.peek().v.ptr
+                        )
+                    if nj_p < (k1.NH - n_e) * n_req:
+                        kdaw.prefetch_state(
+                            kpa,
+                            nj_p // (k1.NH - n_e),
+                            n_e + nj_p % (k1.NH - n_e),
+                            tid,
+                            st.kw.peek().v.ptr,
+                        )
             if const_expr(heads_early):
                 # tasks 0 .. ne_tasks - 1: the early column tiles in two row halves; then the other tiles whole
                 bmh = gi.bm // 2
@@ -978,8 +1001,8 @@ def kda_layer(
                             kti,
                             bmh,
                             gi.bn,
-                            2,
-                            4,
+                            1 if bmh % 32 else 2,
+                            8 if bmh % 32 else 4,
                             lds.xs.ptr,
                             lds.ws.ptr,
                             None,
@@ -1222,18 +1245,20 @@ def kda_layer(
                 }
             )
             if const_expr(heads_early):
-                # slot 0: this CTA's early head (CTAs 0 .. n_e x requests - 1, each behind an early in_proj task);
-                # slot 1: one of the other heads, placed from the first CTA with no early head on
+                # slot 0: early heads start on idle CTAs (bid >= tot_ip) when available so double-slot
+                # CTAs have zero in_proj work and warm prefetched KDA states; slot 1: remaining heads.
                 kwl_p = st.kw.peek().v.ptr
                 ne_h = n_e * n_req
-                nj = first_task(bid, ne_h)
-                for hs in range((bid < ne_h).select(fx.Int32(0), fx.Int32(1)), 2):
+                tot_ip = ne_tasks + 4 * nn_ct * gi.ks
+                e_id = ((bid - tot_ip) & (BLOCKS - 1)) if const_expr(tot_ip < BLOCKS) else bid
+                nj = first_task(e_id, ne_h)
+                for hs in range((e_id < ne_h).select(fx.Int32(0), fx.Int32(1)), 2):
                     is_e = hs == 0
                     if is_e | (nj < (k1.NH - n_e) * n_req):
                         kdaw.kda_head(
                             ca,
-                            is_e.select(bid // n_e, nj // (k1.NH - n_e)),
-                            is_e.select(bid % n_e, n_e + nj % (k1.NH - n_e)),
+                            is_e.select(e_id // n_e, nj // (k1.NH - n_e)),
+                            is_e.select(e_id % n_e, n_e + nj % (k1.NH - n_e)),
                             kwl_p,
                             kpt,
                         )
