@@ -720,6 +720,7 @@ def kda_layer(
             tnf,
             ft["ntg"],
             nlim,
+            ag_lds=env["cl"],
         )
 
     def layer_body(
@@ -1563,6 +1564,7 @@ def kda_layer(
                         nbf,
                         sr(a6, "smark"),
                         tnf,
+                        ag_lds=cl,
                     )
             stamp(timeline, tls, tid, 9)
             # ---- T6 tail: routing + latent for the experts, shared SiTU + down

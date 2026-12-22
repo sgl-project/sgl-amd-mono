@@ -478,6 +478,7 @@ def dsa_post(
             tnf,
             ft["ntg"],
             nlim,
+            ag_lds=env["cl"],
         )
 
     def dsa_post_body(
@@ -822,6 +823,7 @@ def dsa_post(
                         nbf,
                         sr(a6, "smark"),
                         tnf,
+                        ag_lds=cl,
                     )
             stamp(timeline, tls, tid, 4)
             # ---- T6 tail: routing + latent for the experts, shared SiTU + down

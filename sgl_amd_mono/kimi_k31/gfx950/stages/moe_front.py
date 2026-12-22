@@ -263,7 +263,22 @@ def _quant8(v):
 
 @flyc.jit
 def finish_front(
-    c, fbuf, sgu, m, r0, rb, n0, bn, band, t, nbf, smark, tnf, ntg=None, nlim=NF
+    c,
+    fbuf,
+    sgu,
+    m,
+    r0,
+    rb,
+    n0,
+    bn,
+    band,
+    t,
+    nbf,
+    smark,
+    tnf,
+    ntg=None,
+    nlim=NF,
+    ag_lds=None,
 ):
     """Rows r0 .. r0 + rb of finished front tile t (columns n0 ..): router / latent
     columns to every rank, shared columns to local scratch; zero the tile; flag
@@ -274,8 +289,9 @@ def finish_front(
     rank = c["rank"]
     q8 = bn // 8
     ntg = gathered_tiles(bn) if ntg is None else ntg
-    rgs = [c["rgat_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
-    lgs = [c["lgat_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
+    if const_expr(ag_lds is None):
+        rgs = [c["rgat_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
+        lgs = [c["lgat_of"](uniform(rank ^ (p % TP))) for p in range(1, TP + 1)]
     for it in range(tid, rb * q8, THREADS):
         row = r0 + it // q8
         col = n0 + 8 * (it % q8)
@@ -310,28 +326,35 @@ def finish_front(
                 ],
                 fx.Int32,
             )
-            if col < L0:
-                for p in range_constexpr(TP):
-                    bo.buffer_store(
-                        v0,
-                        rsrc(rgs[p].value),
-                        row * E + rank * E_R + col,
-                        cache_modifier=CM_SYS,
-                    )
-                    bo.buffer_store(
-                        v1,
-                        rsrc(rgs[p].value),
-                        row * E + rank * E_R + col + 4,
-                        cache_modifier=CM_SYS,
-                    )
-            if (col >= L0) & (col < S0):
-                for p in range_constexpr(TP):
-                    bo.buffer_store(
-                        words,
-                        rsrc(lgs[p].value),
-                        (row * LAT + rank * L_R + col - L0) // 2,
-                        cache_modifier=CM_SYS,
-                    )
+            if const_expr(ag_lds is not None):
+                if col < L0:
+                    fx.ptr_store(v0, ag_lds + 8 * it)
+                    fx.ptr_store(v1, ag_lds + 8 * it + 4)
+                if (col >= L0) & (col < S0):
+                    fx.ptr_store(words.bitcast(fx.Float32), ag_lds + 8 * it)
+            else:
+                if col < L0:
+                    for p in range_constexpr(TP):
+                        bo.buffer_store(
+                            v0,
+                            rsrc(rgs[p].value),
+                            row * E + rank * E_R + col,
+                            cache_modifier=CM_SYS,
+                        )
+                        bo.buffer_store(
+                            v1,
+                            rsrc(rgs[p].value),
+                            row * E + rank * E_R + col + 4,
+                            cache_modifier=CM_SYS,
+                        )
+                if (col >= L0) & (col < S0):
+                    for p in range_constexpr(TP):
+                        bo.buffer_store(
+                            words,
+                            rsrc(lgs[p].value),
+                            (row * LAT + rank * L_R + col - L0) // 2,
+                            cache_modifier=CM_SYS,
+                        )
             if col >= S0:
                 bo.buffer_store(
                     words,
@@ -339,6 +362,45 @@ def finish_front(
                     (row * 2 * SI + col - S0) // 2,
                     cache_modifier=CM_DEV,
                 )
+    if const_expr(ag_lds is not None):
+        if n0 < S0:
+            gpu.barrier()
+            lane, wave = tid % 64, tid // 64
+            dp = uniform(rank ^ wave)
+            rg_dst = rsrc(c["rgat_of"](dp).value)
+            lg_dst = rsrc(c["lgat_of"](dp).value)
+            f4t = fx.Vector.make_type(4, fx.Float32)
+            for it in range(lane, rb * q8, 64):
+                row = r0 + it // q8
+                col = n0 + 8 * (it % q8)
+                if (row < m) & (col < nlim):
+                    if col < L0:
+                        vv0 = fx.Vector(fx.ptr_load(ag_lds + 8 * it, result_type=f4t))
+                        vv1 = fx.Vector(
+                            fx.ptr_load(ag_lds + 8 * it + 4, result_type=f4t)
+                        )
+                        bo.buffer_store(
+                            vv0,
+                            rg_dst,
+                            row * E + rank * E_R + col,
+                            cache_modifier=CM_SYS,
+                        )
+                        bo.buffer_store(
+                            vv1,
+                            rg_dst,
+                            row * E + rank * E_R + col + 4,
+                            cache_modifier=CM_SYS,
+                        )
+                    if (col >= L0) & (col < S0):
+                        ww = fx.Vector(
+                            fx.ptr_load(ag_lds + 8 * it, result_type=f4t)
+                        ).bitcast(fx.Int32)
+                        bo.buffer_store(
+                            ww,
+                            lg_dst,
+                            (row * LAT + rank * L_R + col - L0) // 2,
+                            cache_modifier=CM_SYS,
+                        )
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
     # a partial tile's pieces past row m hold no rows: their band (>= nbf) would flag another rank's
