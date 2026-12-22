@@ -345,9 +345,12 @@ def mma_tile(
     if depth < steps:
         pend.append(loads(depth))
     gpu.barrier()
-    pipe = os.environ.get("K31_MMA_PIPE", "1") != "0"
+    pipe = os.environ.get("K31_MMA_PIPE", "1") != "0" and bm <= 128
     for j in range_constexpr(steps):
         buf = j % 2
+        if const_expr(pipe):
+            if j + 1 < steps and j + 1 + depth < steps:
+                pend.append(loads(j + 1 + depth))
         for kk in range_constexpr(BK // 32):
             a = [
                 _frag(ws, buf, bn, wx * tn + b * 16 + lane % 16, kk, lane)
@@ -386,8 +389,6 @@ def mma_tile(
                 if j + 1 < steps:
                     rocdl.sched_barrier(0)
                     _store(pend.pop(0), xs, ws, 1 - buf, bm, bn, wfmt, live_rows, tail)
-                    if j + 1 + depth < steps:
-                        pend.append(loads(j + 1 + depth))
                     rocdl.sched_barrier(0)
         rocdl.sched_barrier(0)
         if j + 1 < steps:
