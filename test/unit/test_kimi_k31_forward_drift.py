@@ -5,7 +5,7 @@ source digest on SGLang main (fbb46d0fab, which merged the Kimi-K3.1 branch).
 layer's forward up to its MoE's TP partials; the outer forwards are Kimi-K3's
 ``_Built``, pinned in test_kimi_k3_forward_drift.py. The layer forward's MegaMoE and CP-shard MLP branches and the causal-LM
 forward's CP branch are not taken by a routed verify step (no MoE a2a backend, CP
-only on context-parallel extends), nor are its KDA DWDP hooks or the sequence-parallel
+only on context-parallel extends), nor are its dense DWDP hooks or the sequence-parallel
 branches (PD prefill and extends only).
 """
 
@@ -16,10 +16,13 @@ import pytest
 from sglang.srt.models import kimi_k3
 
 PINNED = {
+    # AgentX gathers auxiliary rows during prefill only. Routed steps skip it.
     ("KimiK3LinearModel", "forward"): ("fb98ed8cc9ad0647", "wide.Wide.backbone"),
+    # SGLang #54827 and #57134: only the DWDP hooks changed (on_attn_end, then the
+    # _kda_dwdp -> _dense_dwdp rename), which a routed verify step does not run
+    # SGLang #54663: only the DWDP hooks again (shared-expert DWDP on pure-TP prefill)
     ("KimiK3DecoderLayer", "forward"): (
-        # SGLang #57134: rename _kda_dwdp -> _dense_dwdp (unused on routed steps)
-        "60a3c30a1f35be57",
+        "e35e8f7cc99c5b6a",
         "wide.Wide._tail_front / _dsa_step",
     ),
 }

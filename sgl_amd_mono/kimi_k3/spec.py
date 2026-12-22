@@ -93,24 +93,21 @@ K2_OPT = os.environ.get("SGLANG_AMD_MONO_K3_K2_OPT")
 MLA_PRE = os.environ.get("SGLANG_AMD_MONO_K3_MLA_PRE", "1") == "1"
 # SGLANG_AMD_MONO_K3_K1=0 builds no K1: every KDA layer keeps SGLang's attention.
 K1 = os.environ.get("SGLANG_AMD_MONO_K3_K1", "1") == "1"
-# opt-in at DCP>1, default-on at DCP=1 (SGLANG_AMD_MONO_K3_TILED=0/1 overrides): the narrow
-# launches read their bf16 weights from copies laid out in MFMA operand tiles, so a wave load is
-# one 1 KB piece (same bits): K1's in_proj (~90 MB a KDA layer) and the MLA front's stage 1-2
-# weights (~74 MB a DSA layer), about 8 GB per GPU. At DCP=1 (low-concurrency rungs like c1/c4)
-# MI355X has ample HBM headroom; at DCP>1 (high concurrency) KV/Mamba pools keep the memory.
+# SGLANG_AMD_MONO_K3_TILED=0/1, default on at DCP1 only: the narrow launches read their bf16
+# weights from copies laid out in MFMA operand tiles, so a wave load is one 1 KB piece (same bits):
+# K1's in_proj (~90 MB a KDA layer) and the MLA front's stage 1-2 weights (~74 MB a DSA layer), about
+# 8 GB per GPU. DCP>1 serves high concurrency, where the KV and Mamba pools need that memory.
 _TILED_ENV = os.environ.get("SGLANG_AMD_MONO_K3_TILED")
-TILED = _TILED_ENV == "1"
 
 
 def tiled_enabled() -> bool:
+    from sglang.srt.runtime_context import get_parallel
+
     if _TILED_ENV is not None:
         return _TILED_ENV == "1"
-    try:
-        from sglang.srt.runtime_context import get_parallel
+    return get_parallel().attn_dcp_size == 1
 
-        return get_parallel().attn_dcp_size == 1
-    except Exception:
-        return False
+
 # SGLANG_AMD_MONO_K3_WIDE=0 keeps only the <=8-row narrow launches.
 WIDE = os.environ.get("SGLANG_AMD_MONO_K3_WIDE", "1") == "1"
 # Defer K2's sentinel FINAL all-reduce into the next layer's K1 / mla_pre seam
@@ -832,7 +829,7 @@ def _build_narrow(model, hf_config, ctx, narrow_widths):
         _warmup(runner, layers[rows], rows)
     if tiled_enabled():
         logger.info(
-            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: K1 and the MLA front read tiled "
+            "monokernel: SGLANG_AMD_MONO_K3_TILED is on: narrow launches read tiled "
             "weight copies, %.2f GiB more device memory on rank %d",
             (
                 k1_mod.tiled_copy_bytes(backbone.layers)
@@ -1703,10 +1700,15 @@ class _Built:
                 zero_allocator=zero_allocator,
                 capture_gathered=None,
             )
-            # Complete the dense prefix's owed residual so the first covered
-            # K1/MLA layer (layer 1) receives a written tensor and engages K1.
-            if (i + 1) in by_layer and not isinstance(out, torch.Tensor):
-                out = fold(out, forward_batch)
+            # Only a launch replacing attn_boundary.prepare needs the prefix
+            # folded here. Stock attention consumes the owed output itself.
+            if not isinstance(out, torch.Tensor):
+                front = by_layer.get(i + 1)
+                if front is not None and (
+                    front.mla is not None
+                    or (front.k1 is not None and self._k1_state is not None)
+                ):
+                    out = fold(out, forward_batch)
             return out
         bank = self.backbone.attn_bank.current
         core = self._core(
