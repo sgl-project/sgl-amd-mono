@@ -159,7 +159,7 @@ def nvfp4_index_score_prefill(
     assert _cdiv(max_seq_len, _kernel.BLK) <= score.shape[2]
     exe, nseg, qt, grid, shared = _score_plan(
         heads, batch, max_query_len, max_seq_len, q_idx.device, exact,
-        target_workgroups, causal_grid,
+        target_workgroups, causal_grid, total_q=total_q,
     )
     lut = () if shared else (nvfp4_e4m3_lut(q_idx.device).data_ptr(),)
     _run_compiled(
@@ -188,14 +188,14 @@ def nvfp4_index_score_prefill(
 
 
 def _score_plan(heads, batch, max_query_len, max_seq_len, device, exact=False,
-                target_workgroups=None, causal_grid=False):
+                target_workgroups=None, causal_grid=False, total_q=None):
     """The scorer, segments, query tiles, grid and route of a call; shared by the standalone and gathered chains."""
     max_blocks = _cdiv(max_seq_len, _kernel.BLK)
     work = max_blocks * _cdiv(max_query_len, 256) * batch * heads
     small = max_query_len * heads <= 128 or work < SMALL_WORK
     shared = exact or (small if PIN_SHARED is None else PIN_SHARED)
     mq = PIN_MQ or (1 if small else 2)
-    _long_twg = int(os.getenv("M31_V18_SCORE_PREFILL_TWG", "512"))
+    _long_twg = int(os.getenv("M31_V18_SCORE_PREFILL_TWG", "2048"))
     _mid_twg = int(os.getenv("M31_V34_SCORE_PREFILL_MID_TWG", "1024"))
     _prefix_len = max_seq_len - max_query_len
     if not shared and target_workgroups is None and _long_twg > 0 and _prefix_len >= 32768:
@@ -211,13 +211,20 @@ def _score_plan(heads, batch, max_query_len, max_seq_len, device, exact=False,
     )
     tile_q = _kernel_shared().tile_q(mq) if shared else _kernel.TILE_Q
     qt = _cdiv(max_query_len * heads, tile_q)
+    # Use active query tiles (bounded by total_q) so ragged cached batches do not
+    # let ghost tiles crush nseg down to 1-2 across long-prefix requests.
+    active_qt = (
+        min(qt * batch, _cdiv(total_q * heads, tile_q) + batch)
+        if total_q is not None
+        else qt * batch
+    )
     # kernel.py: segments of whole 4-block store groups; shared: single blocks
     min_seg = 1 if shared else _kernel.GROUP
     max_nseg = max(1, min(MAX_SEGMENTS, max_blocks // min_seg))
-    nseg = max(1, min(max_nseg, target // max(1, qt * batch)))
+    nseg = max(1, min(max_nseg, target // max(1, active_qt)))
     slots = WORKGROUPS_PER_CU * _num_cus(device)
     while nseg < max_nseg:
-        rounds = qt * batch * nseg / slots
+        rounds = active_qt * nseg / slots
         if rounds / math.ceil(rounds) >= MIN_ROUND_FILL:
             break
         nseg += 1
