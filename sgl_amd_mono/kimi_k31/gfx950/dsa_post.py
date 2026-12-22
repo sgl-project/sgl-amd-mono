@@ -16,7 +16,7 @@ from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import fast_cache, guard
-from sgl_amd_mono.common.ops import CM_DEV, KernArgs, load_ptr64
+from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, KernArgs, load_ptr64, sfresh64, sload64, uniform
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -180,6 +180,7 @@ def dsa_post(
     gram_cached=None,
     pre_ld=H,
     write_logits=True,
+    sh_out_remote=False,
 ):
     """Build the DSA post-attention launch; returns ``(launch, plan)``.
 
@@ -195,6 +196,8 @@ def dsa_post(
     assert sort is None or sort in mf.SORT_KINDS, sort
     gram_cached = int(gram_cached or 0) if opt & OPT_GRAM_CACHE else None
     write_logits = bool(write_logits)
+    sh_out_remote = bool(sh_out_remote)
+    assert not sh_out_remote or SL % gs.bn == 0, (SL, gs.bn)
     if isinstance(front_rows, bool):
         has_front_rows = front_rows
     else:
@@ -220,6 +223,7 @@ def dsa_post(
         gram_cached,
         pre_ld,
         write_logits,
+        sh_out_remote,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -401,6 +405,7 @@ def dsa_post(
         + (f"_opt{opt_tag}" if opt_tag else "")
         + (f"_gc{gram_cached}" if gram_cached is not None else "")
         + ("" if write_logits else "_nlg")
+        + ("_sho" if sh_out_remote else "")
         + ("_pSL" if pre_ld == SL else "_pH")
     )
 
@@ -956,10 +961,27 @@ def dsa_post(
             if const_expr(sd_base > 0):
                 sd0 = first_task(bid, sd_base)
             for task in range(sd0, n_s, BLOCKS):
-                a9 = ka("w_sd", "sh_out", "scratch")
-                hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
-                m0 = (task // tns) * gs.bm
-                n0 = (task % tns) * gs.bn
+                if const_expr(sh_out_remote):
+                    a9 = ka("w_sd", "peers", "scratch", "rank")
+                    hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
+                    c_per_peer = SL // gs.bn
+                    m0 = (task // tns) * gs.bm
+                    nt_raw = task % tns
+                    owner = uniform((nt_raw // c_per_peer) ^ a9.rank)
+                    col_tile = nt_raw % c_per_peer
+                    n0 = (owner * c_per_peer + col_tile) * gs.bn
+                    peer_dst = sload64(
+                        sfresh64(a9.peers) + fx.Int64(fx.Int32(TP) + owner) * 8
+                    ) + fx.Int64(a9.rank) * fx.Int64(m * SL * 2)
+                    emit_sd = bf16_emit(
+                        peer_dst, SL, col_tile * gs.bn, m, SL, cm=CM_SYS
+                    )
+                else:
+                    a9 = ka("w_sd", "sh_out", "scratch")
+                    hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
+                    m0 = (task // tns) * gs.bm
+                    n0 = (task % tns) * gs.bn
+                    emit_sd = bf16_emit(a9.sh_out, H, n0, m, H)
                 rows = fx.min(m0 + gs.bm, m) - m0
                 wpre = w_preload(
                     tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
@@ -985,7 +1007,7 @@ def dsa_post(
                     gs.wn,
                     lds.xs.ptr,
                     lds.ws.ptr,
-                    bf16_emit(a9.sh_out, H, n0, m, H),
+                    emit_sd,
                     DEPTH,
                     None,
                     cl,

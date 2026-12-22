@@ -143,7 +143,7 @@ def tile_reduce(tid, lane, wave, acc, red, m, nb, emit):
         gpu.barrier()
 
 
-def bf16_emit(out, ldo, n0, m, n):
+def bf16_emit(out, ldo, n0, m, n, cm=0):
     """``emit`` storing bf16 into the row-major [m, ldo] at ``out``, columns n0 + col."""
     r_o = rsrc(out, m * ldo * 2)  # sized: a masked store is an out-of-range offset
 
@@ -157,7 +157,7 @@ def bf16_emit(out, ldo, n0, m, n):
         )
         ok = (row < m) & (n0 + col < n)
         ok = ok if live is None else ok & live
-        bo.buffer_store(words, r_o, (row * ldo + n0 + col) // 2, mask=ok)
+        bo.buffer_store(words, r_o, (row * ldo + n0 + col) // 2, mask=ok, cache_modifier=cm)
 
     return emit
 

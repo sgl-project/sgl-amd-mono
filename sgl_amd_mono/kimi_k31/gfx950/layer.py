@@ -23,7 +23,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import fast_cache, guard
-from sgl_amd_mono.common.ops import CM_DEV, KernArgs, load_ptr64, rsrc
+from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, KernArgs, load_ptr64, rsrc, sfresh64, sload64, uniform
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -125,6 +125,7 @@ def plan(
     gram_cache=False,
     tail_groups=False,
     ip_direct=False,
+    sh_in_remote=False,
 ):
     """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift). ``tail_groups``:
     the build's ``tail_groups(...)`` (0 / False, 1 / True: group CTAs, 3: and OPT_ROUTER_TILES' router tiles)."""
@@ -133,6 +134,8 @@ def plan(
     p = Plan()
     for r in pp.regions:
         if ip_direct and r.name == "proj":
+            continue
+        if sh_in_remote and r.name == "srs":
             continue
         p.region(r.name, r.nbytes, r.peer)
     if ip_direct:
@@ -256,6 +259,8 @@ def kda_layer(
     opt=0,
     gram_cached=None,
     write_logits=True,
+    sh_in_remote=False,
+    sh_out_remote=False,
 ):
     """Build the layer launch; returns (launch, plan). Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj
@@ -307,7 +312,7 @@ def kda_layer(
             **locals(),
             "front_rows": has_front_rows,
             "gram_cached": str(gram_cached),
-            "mma_pipe": os.environ.get("K31_MMA_PIPE", "0"),
+            "mma_pipe": os.environ.get("K31_MMA_PIPE", "1"),
         },
         SOURCES,
     )
@@ -341,6 +346,8 @@ def kda_layer(
         opt,
         gram_cached,
         write_logits,
+        bool(sh_in_remote),
+        bool(sh_out_remote),
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -369,6 +376,9 @@ def kda_layer(
     router = tmode == 3
     rbn, rwm, rwn = mf.router_tile(m, gf) if router else (0, 0, 0)
     ft = mf.front_tiles(gf.bn, rbn if router else None)
+    sh_in_remote = bool(sh_in_remote) and bool(t1)
+    sh_out_remote = bool(sh_out_remote)
+    assert not sh_out_remote or SL % gs.bn == 0, (SL, gs.bn)
     ip_direct = bool(opt & OPT_IP_DIRECT and k1.HD % gi.bn == 0)
     pl, pp, po = plan(
         m,
@@ -382,12 +392,17 @@ def kda_layer(
         gram_cached is not None,
         tmode,
         ip_direct=ip_direct,
+        sh_in_remote=sh_in_remote,
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
     half = max(half, half_bytes)
     soffs, _ = pl.scratch_offsets
-    pre_offs = {r.name: offs[r.name] for r in pp.regions if r.peer}
+    pre_offs = {
+        r.name: offs[r.name]
+        for r in pp.regions
+        if r.peer and not (sh_in_remote and r.name == "srs")
+    }
     if capture:
         pre_offs.update(cap=offs["cap"], capf=offs["capf"])
     post_offs = {r.name: offs["o_" + r.name] for r in po.regions if r.peer}
@@ -629,7 +644,9 @@ def kda_layer(
         + (f"_o{opt_tag}" if opt_tag else "")
         + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
         + ("" if write_logits else "_nlg")
-        + ("_mp1" if os.environ.get("K31_MMA_PIPE", "0") == "1" else "")
+        + ("_mp1" if os.environ.get("K31_MMA_PIPE", "1") != "0" else "")
+        + ("_shi" if sh_in_remote else "")
+        + ("_sho" if sh_out_remote else "")
         + "_cs_pH_rp"
     )
 
@@ -795,10 +812,18 @@ def kda_layer(
             )
             shs, pd_a = sp(a, "shs"), sr(a, "pdone")
             if const_expr(t1):
-                pre._push_all(ca, bid, m, a.lat_p, a.sh_p)
+                if const_expr(sh_in_remote):
+                    pre._push_all_lat_only(ca, bid, m, a.lat_p)
+                else:
+                    pre._push_all(ca, bid, m, a.lat_p, a.sh_p)
             for row in range(bid, m if t1 else 0, BLOCKS):
                 pre._lred(
-                    ca, row, m, shs, a.bias + fx.Int64(mf.E * 4) if up_norm else None
+                    ca,
+                    row,
+                    m,
+                    shs,
+                    a.bias + fx.Int64(mf.E * 4) if up_norm else None,
+                    a.sh_p if const_expr(sh_in_remote) else None,
                 )
             stamp(timeline, tls, tid, 1)
             lagx = ca["lag_own"].value
@@ -1630,10 +1655,27 @@ def kda_layer(
             if const_expr(sd_base > 0):
                 sd0 = first_task(bid, sd_base)
             for task in range(sd0, n_s, BLOCKS):
-                a9 = ka("w_sd", "sh_out", "scratch")
-                hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
-                m0 = (task // tns) * gs.bm
-                n0 = (task % tns) * gs.bn
+                if const_expr(sh_out_remote):
+                    a9 = ka("w_sd", "peers", "scratch", "rank")
+                    hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
+                    c_per_peer = SL // gs.bn
+                    m0 = (task // tns) * gs.bm
+                    nt_raw = task % tns
+                    owner = uniform((nt_raw // c_per_peer) ^ a9.rank)
+                    col_tile = nt_raw % c_per_peer
+                    n0 = (owner * c_per_peer + col_tile) * gs.bn
+                    peer_dst = sload64(
+                        sfresh64(a9.peers) + fx.Int64(fx.Int32(TP) + owner) * 8
+                    ) + fx.Int64(a9.rank) * fx.Int64(m * SL * 2)
+                    emit_sd = bf16_emit(
+                        peer_dst, SL, col_tile * gs.bn, m, SL, cm=CM_SYS
+                    )
+                else:
+                    a9 = ka("w_sd", "sh_out", "scratch")
+                    hbuf, hmark = sp(a9, "hbuf"), sr(a9, "hmark")
+                    m0 = (task // tns) * gs.bm
+                    n0 = (task % tns) * gs.bn
+                    emit_sd = bf16_emit(a9.sh_out, H, n0, m, H)
                 rows = fx.min(m0 + gs.bm, m) - m0
                 wpre = w_preload(
                     tid, a9.w_sd, mf.SI, H, n0, 0, mf.SI, gs.bm, gs.bn, DEPTH
@@ -1660,7 +1702,7 @@ def kda_layer(
                     gs.wn,
                     lds.xs.ptr,
                     lds.ws.ptr,
-                    bf16_emit(a9.sh_out, H, n0, m, H),
+                    emit_sd,
                     DEPTH,
                     None,
                     cl,

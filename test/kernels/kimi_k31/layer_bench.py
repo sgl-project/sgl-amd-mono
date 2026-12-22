@@ -234,6 +234,7 @@ def run(args, m, rank, dev, cpu):
         if args.front_map
         else None
     )
+    sh_rem = bool(args.sh_remote) and not args.no_t1
     launch, pl = lay.kda_layer(
         m,
         cfg,
@@ -254,6 +255,8 @@ def run(args, m, rank, dev, cpu):
         up_norm=args.up_norm,
         sort=args.sort,
         opt=opt,
+        sh_in_remote=sh_rem,
+        sh_out_remote=sh_rem,
     )
     if rank == 0 and args.plan:
         print(pl.describe(), flush=True)
@@ -494,6 +497,32 @@ def run(args, m, rank, dev, cpu):
     cnt = zeros("cnt", (lay.counters(m, cfg, nf),), torch.int32)
     scratch = zeros("scratch", (pl.scratch_bytes(),), torch.uint8)
     pa_ = peers.addresses.data_ptr()
+    sh_in_pb, sh_out_pb, peers_ext = None, None, None
+    sh_in_buf = None
+    if sh_rem:
+        # sh_in_pb[i, src, row, col] holds every source rank's slice of this rank's columns (written by prev sdown)
+        # sh_out_pb[i, src, row, col] receives this launch's sdown direct peer pushes
+        sh_stride_bytes = TP * m * sl * 2
+        sh_in_pb = PeerBuffer(nl * sh_stride_bytes, cpu, rank, TP, dev)
+        sh_out_pb = PeerBuffer(nl * sh_stride_bytes, cpu, rank, TP, dev)
+        sh_in_pb.bytes.zero_()
+        sh_out_pb.bytes.zero_()
+        sh_in_buf = sh_in_pb.bytes.view(BF).view(nl, TP, m, sl)
+        peers_ext = [
+            torch.cat(
+                [peers.addresses, sh_out_pb.addresses + i * sh_stride_bytes]
+            ).contiguous()
+            for i in range(nl)
+        ]
+
+        def _populate_sh_in(sh_p_tensor):
+            # sh_p_tensor: [nl, m, H] -> scatter owner j's [nl, m, sl] to rank j's [nl, src=rank, m, sl]
+            send = sh_p_tensor.view(nl, m, TP, sl).permute(2, 0, 1, 3).contiguous()
+            recv = torch.empty_like(send)
+            dist.all_to_all_single(recv, send)
+            sh_in_buf.copy_(recv.permute(1, 0, 2, 3))
+
+        _populate_sh_in(cur["sh_p"])
     assert nl % step == 0
     # --wsets N: launch i reads weight copy i % N (same values; N x 160 MB past the MALL = cold weights as in serving)
     wsets = [(w_up_r, w_ip, wo, wf_dev, w_sd)] + [
@@ -507,7 +536,7 @@ def run(args, m, rank, dev, cpu):
         w_up_r, w_ip, wo, wf_dev, w_sd = wsets[i % len(wsets)]
         launch(
             cur["lat_p"][i].data_ptr(),
-            cur["sh_p"][i].data_ptr(),
+            sh_in_buf[i].data_ptr() if sh_rem else cur["sh_p"][i].data_ptr(),
             w_up_r.data_ptr(),
             cur["prefix"][i].data_ptr() + col0,
             mid[i].data_ptr(),
@@ -536,7 +565,7 @@ def run(args, m, rank, dev, cpu):
             logits_out[i].data_ptr(),
             cnt.data_ptr(),
             scratch.data_ptr(),
-            pa_,
+            peers_ext[i].data_ptr() if sh_rem else pa_,
             rank,
             epoch.data_ptr(),
             i % step,
@@ -579,16 +608,28 @@ def run(args, m, rank, dev, cpu):
         s = sets[r % SETS]
         for k in cur:
             cur[k].copy_(s[k])
+        if sh_rem:
+            _populate_sh_in(cur["sh_p"])
         if args.no_t1:
             mid.copy_(s["ref"]["mid"])
         conv.copy_(conv0.unsqueeze(0).expand_as(conv))
         graph.replay()
+        if sh_rem:
+            # Reconstruct this rank's full [nl, m, H] sh_out from every peer's sh_out_pb[:, rank, :, :]
+            torch.cuda.synchronize()
+            dist.barrier(group=cpu)
+            recv_o = sh_out_pb.bytes.view(BF).view(nl, TP, m, sl).permute(1, 0, 2, 3).contiguous()
+            back_o = torch.empty_like(recv_o)
+            dist.all_to_all_single(back_o, recv_o)
+            sh_got = back_o.permute(1, 2, 0, 3).reshape(nl, m, H)
+        else:
+            sh_got = sh_out
         for k, got in (
             ("mid", mid),
             ("h", pout[..., cols]),
             ("core", core),
             ("latent", lat_out),
-            ("sh", sh_out),
+            ("sh", sh_got),
         ):
             worst[k] = max(worst[k], rel(got, s["ref"][k]))
         others = torch.cat(
@@ -742,6 +783,11 @@ def main():
     )
     p.add_argument(
         "--timeline", action="store_true", help="per-stage CTA marks of the last launch"
+    )
+    p.add_argument(
+        "--sh-remote",
+        action="store_true",
+        help="sdown writes directly to peer sh_peers and t1 push sends lat_p only",
     )
     p.add_argument(
         "--sort",

@@ -96,6 +96,7 @@ def plan(
     timeline=False,
     nbk=8,
     gram_cache=False,
+    sh_in_remote=False,
 ):
     """Peer and scratch plan for ``dsa_pre``.
 
@@ -115,7 +116,8 @@ def plan(
     )
     p = Plan()
     p.region("lrs", TP * m * LSL * 2)
-    p.region("srs", TP * m * SL * 2)
+    if not sh_in_remote:
+        p.region("srs", TP * m * SL * 2)
     p.region("rsf", TP * m * 8)
     p.region("lag", m * LAT * 2)
     p.region("lss", TP * m * 8)
@@ -193,11 +195,13 @@ def dsa_pre(
     up_norm=True,
     opt=0,
     gram_cached=None,
+    sh_in_remote=False,
 ):
     """Build the DSA pre-attention launch; returns ``(launch, plan)``."""
     capture = "attn_res" if capture is True else (capture or False)
     assert capture in (False, "attn_res", "prefix"), capture
     gram_cached = int(gram_cached or 0) if opt & OPT_GRAM_CACHE else None
+    sh_in_remote = bool(sh_in_remote)
     keyed = key_tuple(locals(), SOURCES)
     key = (
         m,
@@ -215,6 +219,7 @@ def dsa_pre(
         up_norm,
         opt,
         gram_cached,
+        sh_in_remote,
     )
     if key in _BUILDS:
         return _BUILDS[key]
@@ -240,6 +245,7 @@ def dsa_pre(
         launches if timeline == "slots" else bool(timeline),
         nbk=nbk,
         gram_cache=gram_cached is not None,
+        sh_in_remote=sh_in_remote,
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -295,6 +301,7 @@ def dsa_pre(
         + ("_un" if up_norm else "")
         + (f"_opt{opt_tag}" if opt_tag else "")
         + (f"_gc{gram_cached}" if gram_cached is not None else "")
+        + ("_shi" if sh_in_remote else "")
         + "_pH"
     )
 
@@ -359,9 +366,19 @@ def dsa_pre(
                 *(("w_n",) if up_norm else ()),
             )
             shs, pd_a = sp(a, "shs"), sr(a, "pdone")
-            pre._push_all(ca, bid, m, a.lat_p, a.sh_p)
+            if const_expr(sh_in_remote):
+                pre._push_all_lat_only(ca, bid, m, a.lat_p)
+            else:
+                pre._push_all(ca, bid, m, a.lat_p, a.sh_p)
             for row in range(bid, m, BLOCKS):
-                pre._lred(ca, row, m, shs, a.w_n if up_norm else None)
+                pre._lred(
+                    ca,
+                    row,
+                    m,
+                    shs,
+                    a.w_n if up_norm else None,
+                    a.sh_p if const_expr(sh_in_remote) else None,
+                )
             stamp(timeline, tls, tid, 1)
             lagx = ca["lag_own"].value
             for task in range(bid, n_u, BLOCKS):

@@ -388,11 +388,57 @@ def _push_all(c, bid, m, lat_p, sh_p):
             c["put"](c["rsf_of"](j), rank * m + row, fx.Int32(1))
 
 
-def _sum8(c, region, base, stride):
+@flyc.jit
+def _push_all_lat_only(c, bid, m, lat_p):
+    """Push ONLY this rank's latent partials (``lat_p``) to each owner's ``lrs`` when
+    ``sh_p`` was already pushed directly into peers' ``sh_peers`` during the previous layer's
+    ``sdown`` (overlapped with FP4 MoE). Spreads rounds across waves (up to 8 rounds in
+    parallel: 1 load + 1 remote store per thread for M <= 256!)."""
+    tid = c["tid"]
+    rank = c["rank"]
+    lane, wave = tid % 64, tid // 64
+    waves = THREADS // 64
+    nt = m * TP
+    rounds = (nt + BLOCKS - 1) // BLOCKS
+    for r0 in range_constexpr(0, rounds, waves):
+        r = r0 + wave
+        t = bid + r * BLOCKS
+        live = (r < rounds) & (t < nt)
+        tt = fx.min(t, nt - 1)
+        row, j = tt // TP, tt % TP
+        if live & (lane < LSL // 8):
+            v = fx.Vector(
+                bo.buffer_load(
+                    rsrc(lat_p),
+                    (row * LAT + j * LSL + 8 * lane) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+            bo.buffer_store(
+                v,
+                rsrc(c["lrs_of"](j).value),
+                ((rank * m + row) * LSL + 8 * lane) // 2,
+                cache_modifier=CM_SYS,
+            )
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    for r0 in range_constexpr(0, rounds, waves):
+        r = r0 + wave
+        t = bid + r * BLOCKS
+        live = (r < rounds) & (t < nt)
+        tt = fx.min(t, nt - 1)
+        row, j = tt // TP, tt % TP
+        if (lane == 0) & live:
+            c["put"](c["rsf_of"](j), rank * m + row, fx.Int32(1))
+
+
+def _sum8_ptr(ptr, base, stride):
+    r_p = rsrc(ptr)
     got = [
         fx.Vector(
             bo.buffer_load(
-                rsrc(c[region].value),
+                r_p,
                 (src * stride + base) // 2,
                 vec_width=4,
                 dtype=T.i32,
@@ -408,8 +454,12 @@ def _sum8(c, region, base, stride):
     return acc
 
 
+def _sum8(c, region, base, stride):
+    return _sum8_ptr(c[region].value, base, stride)
+
+
 @flyc.jit
-def _lred(c, row, m, shs, wn=None):
+def _lred(c, row, m, shs, wn=None, sh_own=None):
     """The owner's row: latent sum -> every rank's gather region + the slice's sum
     of squares (tagged) to every rank; shared sum (f32) -> local scratch. ``wn``: the
     latent norm weight (f32 [LAT]) the gathered latent is scaled by (the up projection
@@ -465,7 +515,10 @@ def _lred(c, row, m, shs, wn=None):
                 c["put"](c["lss_of"](dp), rank * m + row, ss)
     u = tid - 64
     if (u >= 0) & (u < SL // 8):
-        acc = _sum8(c, "srs_own", row * SL + 8 * u, m * SL)
+        if const_expr(sh_own is not None):
+            acc = _sum8_ptr(sh_own, row * SL + 8 * u, m * SL)
+        else:
+            acc = _sum8(c, "srs_own", row * SL + 8 * u, m * SL)
         for k in range_constexpr(2):
             bo.buffer_store(
                 fx.Vector.from_elements(acc[4 * k : 4 * k + 4], fx.Float32),
