@@ -183,7 +183,7 @@ CFGS = {  # rows -> (up, in_proj, o_proj, front, shared down): bm:bn:wm:wn:ks; a
 # round there, except in_proj, whose 224-row tiles would take 300 tasks: 256-row tiles, untimed.
 FRONT_ROW_RANGES = (
     (65, 96, "96:128:2:4:8"),
-    (129, 192, "96:128:2:4:4"),
+    (129, 192, "64:128:2:4:4"),
     (193, 256, "128:96:4:2:4"),
     (257, 320, "160:128:2:4:4"),
     (321, 384, "192:128:4:2:4"),
