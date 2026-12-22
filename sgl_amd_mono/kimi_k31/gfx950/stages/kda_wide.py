@@ -451,18 +451,16 @@ def kda_head(
         if const_expr(defer_cw):
             # Pack seq[1 .. n_cw] as bf16 pairs in explicit i32 SSA VGPRs so conv_win
             # stores fire asynchronously AFTER kdone (never blocking v0..v7 or o_proj).
-            def _pk(k):
-                if 2 * k >= n_cw:
-                    return fx.Int32(0)
-                s_lo = seq[1 + 2 * k]
-                s_hi = seq[1 + 2 * k + 1] if 2 * k + 1 < n_cw else fx.Float32(0.0)
-                return bf16_pair(s_lo, s_hi).bitcast(fx.Int32)
-
-            cw0 = _pk(0)
-            cw1 = _pk(1)
-            cw2 = _pk(2)
-            cw3 = _pk(3)
-            cw4 = _pk(4)
+            cw_pairs = [
+                bf16_pair(
+                    seq[1 + 2 * k],
+                    seq[1 + 2 * k + 1] if 2 * k + 1 < n_cw else fx.Float32(0.0),
+                ).bitcast(fx.Int32)
+                if 2 * k < n_cw
+                else fx.Int32(0)
+                for k in range(5)
+            ]
+            cw0, cw1, cw2, cw3, cw4 = cw_pairs
         else:
             w_row = uniform(ld_i32(a["win_row"], req))
             if has_c & (w_row >= 0):
