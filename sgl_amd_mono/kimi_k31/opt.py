@@ -45,6 +45,9 @@ OPT_FRONT_COLS_SMALL = 4096
 # other tiles from the first latent column on. A group's top-k waits for the router tiles alone, and a narrow tile's
 # K loop is shorter (a 60-row router GEMM alone: 9.9 us on 64 x 96 tiles, 6.2 on 64 x 32): the picks start earlier
 OPT_ROUTER_TILES = 8192
+# direct ip_buf bf16 handoff (in_proj -> KDA) via per-tile flags instead of the 4x larger tagged f32 proj
+# bounce in uncached scratch; rows of ip_buf are zeroed right after post._seam_row finishes each row
+OPT_IP_DIRECT = 16384
 
 # what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
 # replaces the word, for debugging: 0 is the launches before the bits
@@ -62,4 +65,5 @@ WIDE_OPT = (
     | OPT_TAIL_GROUPS_SMALL
     | OPT_FRONT_COLS_SMALL
     | OPT_ROUTER_TILES
+    | OPT_IP_DIRECT
 )

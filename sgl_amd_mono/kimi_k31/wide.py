@@ -1213,12 +1213,16 @@ class Wide:
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
+        from sgl_amd_mono.kimi_k31.opt import OPT_IP_DIRECT
+
         cfg = self._cfg(b)
         gs1 = dpr.s1_cfg(b)
         half, half_dsa, half_dsa_pre = 0, 0, 0
         scratch, scratch_dsa, scratch_dsa_pre = 0, 0, 0
         max_s1_nin = 0
         tl_kda, tl_dsa = set(), set()  # the stamp region's offset: one for every variant
+        opt_val = _layer_opt()
+        ip_direct = bool(opt_val & OPT_IP_DIRECT and 128 % cfg.inp.bn == 0)
         for pk in self.layers.values():
             nvb_a, nvb_m = pk.nvb, pk.nvb + int(pk.write)
             # sized for either capture stream too: the captured layers come later
@@ -1234,8 +1238,9 @@ class Wide:
                     timeline=len(self.layers) if _tl_dump() else False,
                     gram_cache=_gram_cache(),
                     tail_groups=lay.tail_groups(
-                        b, cfg, NF, _launch_sort(b), _layer_opt()
+                        b, cfg, NF, _launch_sort(b), opt_val
                     ),
+                    ip_direct=ip_direct,
                 )[0]
                 half, scratch = (
                     max(half, pl.peer_offsets[1]),

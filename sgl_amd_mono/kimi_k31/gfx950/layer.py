@@ -17,11 +17,12 @@ import dataclasses
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, gpu
+from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import fast_cache, guard
-from sgl_amd_mono.common.ops import CM_DEV, KernArgs, load_ptr64
+from sgl_amd_mono.common.ops import CM_DEV, KernArgs, load_ptr64, rsrc
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -56,6 +57,7 @@ from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import (
 from sgl_amd_mono.kimi_k31.opt import (
     OPT_GRAM_CACHE,
     OPT_HEADS_EARLY,
+    OPT_IP_DIRECT,
     OPT_KDA_AHEAD,
     OPT_PAD_SKIP,
     OPT_ROUTER_TILES,
@@ -120,6 +122,7 @@ def plan(
     timeline=False,
     gram_cache=False,
     tail_groups=False,
+    ip_direct=False,
 ):
     """(combined Plan, pre plan, post plan, post region offset shift, post scratch shift). ``tail_groups``:
     the build's ``tail_groups(...)`` (0 / False, 1 / True: group CTAs, 3: and OPT_ROUTER_TILES' router tiles)."""
@@ -127,7 +130,14 @@ def plan(
     po = post.plan(m, cfg.oproj, cfg.front, nf, nvb_m)
     p = Plan()
     for r in pp.regions:
+        if ip_direct and r.name == "proj":
+            continue
         p.region(r.name, r.nbytes, r.peer)
+    if ip_direct:
+        gi = cfg.inp
+        tmi = (m + gi.bm - 1) // gi.bm
+        tni = (k1.NPROJ + gi.bn - 1) // gi.bn
+        p.region("ipdone", (tmi * tni + EARLY_CNT) * 8, peer=False)
     p.region("kdone", (m // L) * k1.NH * 8, peer=False)
     for r in po.regions:
         p.region("o_" + r.name, r.nbytes, r.peer)
@@ -182,6 +192,20 @@ def tail_groups(m, cfg, nf, sort, opt):
     n_s = ((m + gs.bm - 1) // gs.bm) * (H // gs.bn)
     sort = ("sgl" if sort is True else sort) or None
     return mf.tail_mode(opt, m, sort, gf, nf, n_s)
+
+
+@flyc.jit
+def _zero_ip_row(ip_buf, row, tid):
+    """Zero one row (NPROJ=6288 bf16 = 786 vec4 i32) of ip_buf at CM_DEV after all
+    KDA heads for this row have finished (called right after post._seam_row returns)."""
+    r = rsrc(ip_buf)
+    base = (row * k1.NPROJ) // 2
+    z4 = fx.Vector.filled(4, 0, fx.Int32)
+    n_v4 = k1.NPROJ // 8
+    for i in range_constexpr((n_v4 + THREADS - 1) // THREADS):
+        it = tid + i * THREADS
+        if it < n_v4:
+            bo.buffer_store(z4, r, base + it * 4, cache_modifier=CM_DEV)
 
 
 @flyc.jit
@@ -342,6 +366,7 @@ def kda_layer(
     router = tmode == 3
     rbn, rwm, rwn = mf.router_tile(m, gf) if router else (0, 0, 0)
     ft = mf.front_tiles(gf.bn, rbn if router else None)
+    ip_direct = bool(opt & OPT_IP_DIRECT and k1.HD % gi.bn == 0)
     pl, pp, po = plan(
         m,
         cfg,
@@ -353,6 +378,7 @@ def kda_layer(
         launches if timeline == "slots" else bool(timeline),
         gram_cached is not None,
         tmode,
+        ip_direct=ip_direct,
     )
     offs, half = pl.peer_offsets
     assert half_bytes == 0 or half <= half_bytes, (half, half_bytes)
@@ -491,6 +517,7 @@ def kda_layer(
         | (mf.groups_bit(m) if tail_grp else 0)
         | (OPT_PAD_SKIP if ps_u or ps_i or ps_o or ps_f or ps_s else 0)
         | (OPT_ROUTER_TILES if router else 0)
+        | (OPT_IP_DIRECT if ip_direct else 0)
     )
     def _make_wrow_f(a6):
         n_r, n_l = mf.E_R, mf.L_R
@@ -915,19 +942,26 @@ def kda_layer(
                         _arrive_all(
                             tid, a3.cnt + fx.Int64(cbase), 0, gi.ks, slot, CNT_STRIDE
                         )
-                        rbh = bmh // gi.ks
-                        pre._finish_proj(
-                            ca,
-                            a3.ip_buf,
-                            m,
-                            nin,
-                            m0 + sk * rbh,
-                            rbh,
-                            n0,
-                            gi.bn,
-                            gi.ks,
-                            sr(a3, "proj"),
-                        )
+                        if const_expr(ip_direct):
+                            if (sk == 0) & (tid == 0):
+                                flag_i = (rhalf == 0).select(
+                                    ctile, fx.Int32(tmi * tni) + et
+                                )
+                                ca["put"](sr(a3, "ipdone"), flag_i, fx.Int32(1))
+                        else:
+                            rbh = bmh // gi.ks
+                            pre._finish_proj(
+                                ca,
+                                a3.ip_buf,
+                                m,
+                                nin,
+                                m0 + sk * rbh,
+                                rbh,
+                                n0,
+                                gi.bn,
+                                gi.ks,
+                                sr(a3, "proj"),
+                            )
                     else:
                         nt = (task - ne_tasks) // gi.ks
                         sk = (task - ne_tasks) % gi.ks
@@ -972,19 +1006,23 @@ def kda_layer(
                             slot,
                             CNT_STRIDE,
                         )
-                        rbi = gi.bm // gi.ks
-                        pre._finish_proj(
-                            ca,
-                            a3.ip_buf,
-                            m,
-                            nin,
-                            sk * rbi,
-                            rbi,
-                            n0,
-                            gi.bn,
-                            gi.ks,
-                            sr(a3, "proj"),
-                        )
+                        if const_expr(ip_direct):
+                            if (sk == 0) & (tid == 0):
+                                ca["put"](sr(a3, "ipdone"), ctile, fx.Int32(1))
+                        else:
+                            rbi = gi.bm // gi.ks
+                            pre._finish_proj(
+                                ca,
+                                a3.ip_buf,
+                                m,
+                                nin,
+                                sk * rbi,
+                                rbi,
+                                n0,
+                                gi.bn,
+                                gi.ks,
+                                sr(a3, "proj"),
+                            )
             else:
                 f0 = first_task(bid, max(BLOCKS - n_i, 0))
                 for task in range(f0, n_i, BLOCKS):
@@ -1062,22 +1100,26 @@ def kda_layer(
                         slot,
                         CNT_STRIDE,
                     )
-                    rbi = gi.bm // gi.ks
-                    pre._finish_proj(
-                        ca,
-                        a3.ip_buf,
-                        m,
-                        nin,
-                        m0 + sk * rbi,
-                        rbi,
-                        n0,
-                        gi.bn,
-                        gi.ks,
-                        sr(a3, "proj"),
-                    )
+                    if const_expr(ip_direct):
+                        if (sk == 0) & (tid == 0):
+                            ca["put"](sr(a3, "ipdone"), tile, fx.Int32(1))
+                    else:
+                        rbi = gi.bm // gi.ks
+                        pre._finish_proj(
+                            ca,
+                            a3.ip_buf,
+                            m,
+                            nin,
+                            m0 + sk * rbi,
+                            rbi,
+                            n0,
+                            gi.bn,
+                            gi.ks,
+                            sr(a3, "proj"),
+                        )
             stamp(timeline, tls, tid, 4)
-            a = ka("kda_tab", "scratch")
-            proj, kdone = sr(a, "proj"), sr(a, "kdone")
+            a = ka("kda_tab", "scratch", *(("ip_buf",) if ip_direct else ()))
+            kdone = sr(a, "kdone")
             ca.update(
                 {
                     "S": m,
@@ -1087,7 +1129,14 @@ def kda_layer(
                     "wave": tid // 64,
                     "lb": -5.0,
                     "onorm_eps": eps_n,
-                    "proj": proj,
+                    "proj": None if ip_direct else sr(a, "proj"),
+                    "ip_direct": ip_direct,
+                    "ip_buf": a.ip_buf if ip_direct else None,
+                    "ip_done": sr(a, "ipdone") if ip_direct else None,
+                    "ip_bm": gi.bm,
+                    "ip_bn": gi.bn,
+                    "ip_tni": tni,
+                    "ip_early": (n_e, ip_ct, tmi * tni) if heads_early else None,
                     "args": pre._kda_args(a.kda_tab),
                     "kdone": kdone,
                     "state_bf16": state_bf16,
@@ -1209,7 +1258,14 @@ def kda_layer(
                 )
             stamp(timeline, tls, tid, 7)
             for row in range(bid, m, BLOCKS):
-                a5r = ka("prefix_out", "bank", "cw_m", "w_ln", "scratch")
+                a5r = ka(
+                    "prefix_out",
+                    "bank",
+                    "cw_m",
+                    "w_ln",
+                    "scratch",
+                    *(("ip_buf",) if ip_direct else ()),
+                )
                 post._seam_row(
                     co,
                     row,
@@ -1235,6 +1291,8 @@ def kda_layer(
                     gcache=sp(a5r, "gcache") if const_expr(gram_cached is not None) else None,
                     nc=gram_cached[1] if const_expr(gram_cached is not None) else 0,
                 )
+                if const_expr(ip_direct):
+                    _zero_ip_row(a5r.ip_buf, row, tid)
             stamp(timeline, tls, tid, 8)
             # ---- T6: MoE front
             xm = co["ag_own"].value

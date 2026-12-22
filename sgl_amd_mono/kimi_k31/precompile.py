@@ -506,8 +506,11 @@ def kimi_k31_specs(
             sort_kind = sort
 
         # Match Wide._bucket_sizes(b, L) exactly for half_bytes!
+        from sgl_amd_mono.kimi_k31.opt import OPT_IP_DIRECT
+
         half = 0
         tmode_kda = lay.tail_groups(b, cfg, wide.NF, sort_kind, opt_val)
+        ip_direct = bool(opt_val & OPT_IP_DIRECT and 128 % cfg.inp.bn == 0)
         for i in kda_layers:
             nvb = _cdiv(i, attn_res_block_size)
             write = (i % attn_res_block_size) == 0
@@ -524,6 +527,7 @@ def kimi_k31_specs(
                     timeline=False,
                     gram_cache=gc_on,
                     tail_groups=tmode_kda,
+                    ip_direct=ip_direct,
                 )[0]
                 half = max(half, pl.peer_offsets[1])
 

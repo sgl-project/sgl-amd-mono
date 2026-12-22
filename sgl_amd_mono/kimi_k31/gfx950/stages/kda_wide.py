@@ -137,6 +137,75 @@ def _issue_state_f32_raw(a, req, h, tid, kpt, ring):
     return tuple(vs)
 
 
+def _wait_ip_tiles(c, req, h, stage):
+    """Poll the in_proj tile-done flags needed by (req, h) when ip_direct is enabled."""
+    L, tid = c["L"], c["tid"]
+    ip_done = c["ip_done"]
+    ip_bm, ip_bn, ip_tni = c["ip_bm"], c["ip_bn"], c["ip_tni"]
+    c_per_h = HD // ip_bn
+    ip_early = c["ip_early"]
+    r_lo = req * L
+    r_hi = req * L + L - 1
+    if const_expr(ip_early is None):
+        mt0 = r_lo // ip_bm
+        mt1 = r_hi // ip_bm
+        if const_expr(stage == "conv"):
+            cts = (
+                [h * c_per_h + j for j in range(c_per_h)]
+                + [(PROJ // ip_bn) + h * c_per_h + j for j in range(c_per_h)]
+                + [(2 * PROJ // ip_bn) + h * c_per_h + j for j in range(c_per_h)]
+                + [(FA_0 // ip_bn) + j for j in range(c_per_h)]
+                + [(BETA_0 + h) // ip_bn]
+            )
+        else:
+            cts = [(3 * PROJ // ip_bn) + h * c_per_h + j for j in range(c_per_h)]
+        nc = len(cts)
+        if tid < 2 * nc:
+            use_mt1 = tid >= nc
+            ci = use_mt1.select(tid - nc, tid)
+            ct = cts[0]
+            for k in range_constexpr(1, nc):
+                ct = (ci == k).select(cts[k], ct)
+            mt = use_mt1.select(mt1, mt0)
+            c["poll"]([(ip_done, mt * ip_tni + ct, 1)])
+    else:
+        n_e, ip_ct, early_base = ip_early
+        bmh = ip_bm // 2
+        rh0 = r_lo // bmh
+        rh1 = r_hi // bmh
+        is_eh = h < n_e
+
+        def _eflag(ct, et, is_e, rh):
+            return is_e.select((rh == 0).select(ct, fx.Int32(early_base) + et), ct)
+
+        if const_expr(stage == "conv"):
+            f0 = [
+                _eflag(h, fx.Int32(2) + 4 * h, is_eh, rh0),
+                _eflag(fx.Int32(ip_ct) + h, fx.Int32(3) + 4 * h, is_eh, rh0),
+                _eflag(fx.Int32(2 * ip_ct) + h, fx.Int32(4) + 4 * h, is_eh, rh0),
+                (rh0 == 0).select(fx.Int32(4 * ip_ct), fx.Int32(early_base)),
+                (rh0 == 0).select(fx.Int32(4 * ip_ct + 1), fx.Int32(early_base + 1)),
+            ]
+            f1 = [
+                _eflag(h, fx.Int32(2) + 4 * h, is_eh, rh1),
+                _eflag(fx.Int32(ip_ct) + h, fx.Int32(3) + 4 * h, is_eh, rh1),
+                _eflag(fx.Int32(2 * ip_ct) + h, fx.Int32(4) + 4 * h, is_eh, rh1),
+                (rh1 == 0).select(fx.Int32(4 * ip_ct), fx.Int32(early_base)),
+                (rh1 == 0).select(fx.Int32(4 * ip_ct + 1), fx.Int32(early_base + 1)),
+            ]
+        else:
+            f0 = [_eflag(fx.Int32(3 * ip_ct) + h, fx.Int32(5) + 4 * h, is_eh, rh0)]
+            f1 = [_eflag(fx.Int32(3 * ip_ct) + h, fx.Int32(5) + 4 * h, is_eh, rh1)]
+        flags = f0 + f1
+        nf = len(flags)
+        if tid < nf:
+            fl = flags[0]
+            for k in range_constexpr(1, nf):
+                fl = (tid == k).select(flags[k], fl)
+            c["poll"]([(ip_done, fl, 1)])
+    gpu.barrier()
+
+
 @flyc.jit
 def kda_head(
     c,
@@ -336,6 +405,9 @@ def kda_head(
             gpu.barrier()
 
     # conv: channel (part, d); the conv state is read only, the verify windows go to SGLang's accept
+    ip_direct = bool(c.get("ip_direct", False))
+    if const_expr(ip_direct):
+        _wait_ip_tiles(c, req, h, "conv")
     if tid < 3 * HD:
         part = tid // HD
         d = tid % HD
@@ -347,8 +419,16 @@ def kda_head(
             bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
         )
         win = [ld_bf(cs, co + (acc_idx + j) * cs_tok) for j in range(CONV_W - 1)]
-        xs = c["poll"]([(c["proj"], (req * L + j) * NPROJ + chan, 1) for j in range(L)])
-        xv = [f32_of(xs[j][0]) for j in range(L)]
+        if const_expr(ip_direct):
+            ip_buf = c["ip_buf"]
+            xv = [
+                ld_bf(ip_buf, (req * L + j) * NPROJ + chan, CM_DEV) for j in range(L)
+            ]
+        else:
+            xs = c["poll"](
+                [(c["proj"], (req * L + j) * NPROJ + chan, 1) for j in range(L)]
+            )
+            xv = [f32_of(xs[j][0]) for j in range(L)]
         seq = win + xv
         w_row = uniform(ld_i32(a["win_row"], req))
         if has_c & (w_row >= 0):
@@ -363,6 +443,7 @@ def kda_head(
                         fx.Float32(seq[j + 1 + q]).to(fx.BFloat16),
                         wb,
                         j * cw_tok + q * cw_q + chan,
+                        cache_modifier=CM_NT if ip_direct else 0,
                     )
         for j in range_constexpr(L):
             acc = fx.Float32(0.0)
@@ -372,9 +453,19 @@ def kda_head(
             if const_expr(ring):
                 at = (h * ring_len + j) * HD + d
                 if has_c & (part == 1):
-                    bo.buffer_store(fx.Float32(o).to(fx.BFloat16), ring_k, at)
+                    bo.buffer_store(
+                        fx.Float32(o).to(fx.BFloat16),
+                        ring_k,
+                        at,
+                        cache_modifier=CM_NT if ip_direct else 0,
+                    )
                 if has_c & (part == 2):
-                    bo.buffer_store(fx.Float32(o).to(fx.BFloat16), ring_v, at)
+                    bo.buffer_store(
+                        fx.Float32(o).to(fx.BFloat16),
+                        ring_v,
+                        at,
+                        cache_modifier=CM_NT if ip_direct else 0,
+                    )
             if part < 2:
                 fx.ptr_store(o, qkl + ((2 * j + part) * HD + d))
             if part == 2:
@@ -384,19 +475,38 @@ def kda_head(
     n_fa = L * HD
     for i in range_constexpr((n_fa + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, n_fa - 1)
-        got = c["poll"]([(c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1)])
-        if tid + THREADS * i < n_fa:
-            fx.ptr_store(f32_of(got[0][0]), fa_l + e)
-    if tid < L:
-        b = sigmoid(
-            f32_of(
-                c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)])[0][0]
+        if const_expr(ip_direct):
+            val = ld_bf(c["ip_buf"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, CM_DEV)
+            if tid + THREADS * i < n_fa:
+                fx.ptr_store(val, fa_l + e)
+        else:
+            got = c["poll"](
+                [(c["proj"], (req * L + e // HD) * NPROJ + FA_0 + e % HD, 1)]
             )
-        )
+            if tid + THREADS * i < n_fa:
+                fx.ptr_store(f32_of(got[0][0]), fa_l + e)
+    if tid < L:
+        if const_expr(ip_direct):
+            b = sigmoid(
+                ld_bf(c["ip_buf"], (req * L + tid) * NPROJ + BETA_0 + h, CM_DEV)
+            )
+        else:
+            b = sigmoid(
+                f32_of(
+                    c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)])[
+                        0
+                    ][0]
+                )
+            )
         fx.ptr_store(b, beta + tid)
         if const_expr(ring):
             if has_c:
-                bo.buffer_store(b, ring_b, h * ring_len + tid)
+                bo.buffer_store(
+                    b,
+                    ring_b,
+                    h * ring_len + tid,
+                    cache_modifier=CM_NT if ip_direct else 0,
+                )
     gpu.barrier()
     t = fx.min(lane % 16, L - 1)
     gacc = fx.Vector.filled(4, 0.0, fx.Float32)
@@ -420,7 +530,12 @@ def kda_head(
             fx.ptr_store(hw_exp2(gate * fx.Float32(LOG2E)), decay + (t * HD + kk))
             if const_expr(ring):
                 if has_c:
-                    bo.buffer_store(gate, ring_g, (h * ring_len + t) * HD + kk)
+                    bo.buffer_store(
+                        gate,
+                        ring_g,
+                        (h * ring_len + t) * HD + kk,
+                        cache_modifier=CM_NT if ip_direct else 0,
+                    )
     # l2norm: q / k row r (2 L rows of 128) on wave r % 8
     for rr in range_constexpr((2 * L + WAVES - 1) // WAVES):
         row = fx.min(wave + WAVES * rr, 2 * L - 1)
@@ -646,23 +761,40 @@ def kda_head(
         st_next = (nv0, nv1, nv2, nv3, nv4, nv5, nv6, nv7)
 
     # gated RMSNorm: wave j = token j
+    if const_expr(ip_direct):
+        _wait_ip_tiles(c, req, h, "g2")
     for jj in range_constexpr((L + WAVES - 1) // WAVES):
         j = fx.min(wave + WAVES * jj, L - 1)
         x0 = fx.ptr_load(ol + (j * HD + lane))
         x1 = fx.ptr_load(ol + (j * HD + 64 + lane))
         ss = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
         rr_ = hw_rsq(ss * fx.Float32(1.0 / HD) + fx.Float32(c["onorm_eps"]))
-        g2 = c["poll"](
-            [
-                (c["proj"], (req * L + j) * NPROJ + G2_0 + h * HD + lane + 64 * u, 1)
+        if const_expr(ip_direct):
+            g2_v = [
+                ld_bf(
+                    c["ip_buf"],
+                    (req * L + j) * NPROJ + G2_0 + h * HD + lane + 64 * u,
+                    CM_DEV,
+                )
                 for u in range(2)
             ]
-        )
+        else:
+            g2 = c["poll"](
+                [
+                    (
+                        c["proj"],
+                        (req * L + j) * NPROJ + G2_0 + h * HD + lane + 64 * u,
+                        1,
+                    )
+                    for u in range(2)
+                ]
+            )
+            g2_v = [f32_of(g2[u][0]) for u in range(2)]
         if wave + WAVES * jj < L:
             on_w, core_out = a["on_w"], rsrc(a["core_out"])
             for u, x in ((0, x0), (1, x1)):
                 e = lane + 64 * u
-                y = x * rr_ * ld_bf(on_w, e) * sigmoid(f32_of(g2[u][0]))
+                y = x * rr_ * ld_bf(on_w, e) * sigmoid(g2_v[u])
                 bo.buffer_store(
                     y.to(fx.BFloat16),
                     core_out,
