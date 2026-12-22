@@ -226,12 +226,11 @@ _TUNED_ROW_KEYS = tuple(sorted(CFGS))
 # 96/128/160/192/224/256 row tiles in SDOWN_ROW_RANGES (224 tasks via bn=64 across 129..448 rows, 112 tasks elsewhere).
 FIT_OPROJ = ((129, 192, "96:64:2:4:1"),)
 FIT_SDOWN = ()
-# OPT_FRONT_COLS (kimi_k31.opt): at 97 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256
-# CTAs, each loading a 128-row x tile and a 128-row weight tile a K step. 96-column tiles are 22 x 8 = 176 tasks
-# with 3/4 of the weight bytes and MFMAs a task: the tile GEMM alone 21.3 -> 18.2 us at 120 rows, the launch
-# -0.6 .. -1.3 us at 108 rows (three interleaved pairs). Not at 65 .. 96 rows: a 96 x 96 tile has no 8-wave grid of
-# 16 x 16 MFMA tiles, and 128-row tiles there were no faster (84 rows).
-FIT_FRONT = ((97, 128, "128:96:4:2:8"),)
+# OPT_FRONT_COLS (kimi_k31.opt): at 90 .. 128 rows the front's 17 column tiles x 8 K slices run on 136 of the 256
+# CTAs, each loading a 96/128-row x tile and a 128-row weight tile a K step. 96-column tiles are 22 x 8 = 176 tasks
+# (200 with OPT_ROUTER_TILES) with 3/4 of the weight bytes and MFMAs a task; with OPT_PAD_SKIP skipping rows 96..127,
+# M=96 (B16 L6) improves -0.65 to -1.10 us/layer (-0.06 to -0.10 ms/step across 92 layers) in 8-GPU ABBA.
+FIT_FRONT = ((90, 128, "128:96:4:2:8"),)
 # OPT_FRONT_COLS_SMALL (kimi_k31.opt): the same at 33 .. 64 rows, where a 64 x 96 tile has a 4 x 2 wave grid (16 x 48
 # a wave): the launch -1.1 us at 48 rows, -0.6 at 60 (KDA layer). 64-column tiles would be 264 tasks.
 FIT_FRONT_SMALL = ((33, 64, "64:96:4:2:8"),)
