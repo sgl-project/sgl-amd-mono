@@ -14,6 +14,7 @@ input), and the bank row the attention seam writes (the MLP seam reads it).
 """
 
 import dataclasses
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -306,6 +307,7 @@ def kda_layer(
             **locals(),
             "front_rows": has_front_rows,
             "gram_cached": str(gram_cached),
+            "mma_pipe": os.environ.get("K31_MMA_PIPE", "0"),
         },
         SOURCES,
     )
@@ -627,6 +629,7 @@ def kda_layer(
         + (f"_o{opt_tag}" if opt_tag else "")
         + ("_gc%d%d" % gram_cached if gram_cached is not None else "")
         + ("" if write_logits else "_nlg")
+        + ("_mp1" if os.environ.get("K31_MMA_PIPE", "0") == "1" else "")
         + "_cs_pH_rp"
     )
 

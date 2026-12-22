@@ -323,7 +323,11 @@ def region_context(
 
     def region(name):
         def of(p):
-            base = base_of(p) if isinstance(p, int) else load_ptr64(peers, p)
+            base = (
+                base_of(p)
+                if isinstance(p, int)
+                else sload64(sfresh64(peers) + fx.Int64(p) * 8)
+            )
             return shift(preg(base, offs[name], name), par)
 
         return of
