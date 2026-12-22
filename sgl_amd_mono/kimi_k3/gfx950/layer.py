@@ -208,6 +208,7 @@ class K2Build(msgspec.Struct, frozen=True):
     guint: bool = False  # w13's AITER layout; see stages.moe.MoeBuild
     opt: int = 0  # the OPT_* bits
     ofmt: int = k2a.O_BF16  # o_proj's weight format; see stages.oproj.O_BF16
+    situ_1rcp: bool = k2b.NARROW_SITU_1RCP  # routed experts only
 
 
 def peer_layout(s):
@@ -497,6 +498,7 @@ def build(key: K2Build):
         + ("_f1" if key.fold else "")
         + (f"_o{key.opt}" if key.opt else "")
         + (f"_w{key.ofmt}" if key.ofmt != k2a.O_BF16 else "")
+        + ("_situ1rcp" if key.situ_1rcp else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -598,6 +600,7 @@ def build(key: K2Build):
                 "ln_eps": key.ln_eps,
                 "xp": key.xp,
                 "guint": key.guint,
+                "situ_1rcp": key.situ_1rcp,
                 "ofmt": key.ofmt,
                 "lazy_inter": True,
                 "put": mb.put,
