@@ -213,7 +213,7 @@ _STOCK_CLASS_METHODS: dict[
 # ``source_digest``. A mismatch keeps the stock draft on every TP rank.
 # Update a digest only after checking the upstream diff against the reproduction.
 REVIEWED_SOURCES: dict[tuple[str, str, str], str] = {
-    ("sglang.srt.models.dflash", "DFlashAttention", "forward"): "12257cbeb8ca1262",
+    ("sglang.srt.models.dflash", "DFlashAttention", "forward"): "5e45fb9345c87148",
     (
         "sglang.srt.models.dflash",
         "DFlashAttention",
@@ -315,6 +315,7 @@ SGLANG_READS = {
         "DFlashDraftModel",
         "DFlashMLP",
         "apply_qk_norm",
+        "apply_qk_rope",
         "forward(input_ids)",
         "forward(positions)",
         "forward(forward_batch)",
@@ -1085,7 +1086,7 @@ def _attn_pre_o_proj(attn, positions, hidden_states, forward_batch) -> torch.Ten
             attn.head_dim,
             allow_inplace=not attn.use_gemma_norm,
         )
-        q, k = attn.rotary_emb(positions, q, k)
+        q, k = attn.apply_qk_rope(positions, q, k)
     kwargs = {} if attn.save_kv_cache else {"save_kv_cache": False}
     return attn.attn(q, k, v, forward_batch, **kwargs)
 
@@ -1470,7 +1471,7 @@ def _agree_build_plan(parallel, widths: tuple[int, ...]) -> tuple[int, ...] | No
         if parallel.tp_rank == 0:
             logger.warning(
                 "Kimi-K3.1 DSpark: using the stock draft forward on all ranks "
-                "(rank %d: %s). The fused draft requires SGLang 2bff9ed863 or "
+                "(rank %d: %s). The fused draft requires SGLang 9501f01822 or "
                 "later with matching sources. Set SGLANG_AMD_MONO_K31_DRAFT=0 "
                 "to disable only the draft monokernel.",
                 rank,

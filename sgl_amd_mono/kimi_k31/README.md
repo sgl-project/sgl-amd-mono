@@ -7,7 +7,7 @@ launches. See [the serving recipes](../../test/e2e/kimi_k31_server.py) for
 
 ## DSpark draft
 
-The fused draft is enabled by default and requires **SGLang commit `2bff9ed863`
+The fused draft is enabled by default and requires **SGLang commit `9501f01822`
 or later** with matching DFlash and DSpark sources. Set
 `SGLANG_AMD_MONO_K31_DRAFT=0` before startup to keep SGLang's draft forward
 without disabling target verification.

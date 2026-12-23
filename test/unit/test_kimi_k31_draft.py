@@ -780,7 +780,7 @@ def test_source_drift_keeps_stock_draft_on_all_ranks(monkeypatch, caplog, drift_
     assert f"rank {drift_rank}" in caplog.text
     assert "DFlashMLP.forward" in caplog.text
     assert "SGLANG_AMD_MONO_K31_DRAFT=0" in caplog.text
-    assert "2bff9ed863" in caplog.text
+    assert "9501f01822" in caplog.text
 
 
 def test_build_votes_and_draft_forward_routing():
