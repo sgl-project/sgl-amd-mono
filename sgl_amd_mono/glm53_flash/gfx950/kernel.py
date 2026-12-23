@@ -3702,6 +3702,8 @@ def build_flash_kernel(key: FlashBuild):
                             lds_st(keys, tid, tot)
                         gpu.barrier()
                         prefix, remain = select_digit(shift, prefix, remain)
+                    # every wave has read keys 256 and 257 before block_scan writes them
+                    gpu.barrier()
                     T = prefix
                     above20 = [v & ((k >> 20) > (T >> 20)) for v, k in zip(valid, kk)]
                     above8 = [v & ((k >> 8) > (T >> 8)) for v, k in zip(valid, kk)]
@@ -5613,6 +5615,9 @@ def build_flash_kernel(key: FlashBuild):
                             s * MOE_SLOTS + slot,
                             lds_ld(dnw, s * MOE_SLOTS + slot),
                         )
+            if const_expr(N_UG > G):
+                # every wave has read ug_red before the next round writes it
+                gpu.barrier()
 
         # ======== 4. mid MXFP8 quant + expert down + route weighting + MoE TP reduce
         DN_R = (DN_TILE + 15) // 16
