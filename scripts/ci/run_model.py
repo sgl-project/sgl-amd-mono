@@ -733,7 +733,7 @@ class Run:
                 "image": self.result["image"],
                 "measured": time.strftime("%Y-%m-%d"),
             }
-            # write then rename: a job on the other node may be reading it
+            # write then rename: a job on another node may be reading it
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps({**got, **stamp}))
             os.replace(tmp, path)

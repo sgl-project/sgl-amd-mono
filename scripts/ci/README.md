@@ -35,7 +35,7 @@ after, on that commit: `image-baked-mono-unit-tests` (in `common`) and
 | `unit-tests (CPU)`, every push | ✓ | | | | | | |
 | `common`, in every run | ✓ | ✓ | | | | | |
 | PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
-| PR: shared code changed, or code of more than 3 models | | ✓ | ✓ | ✓ | ✓ | | ✓ |
+| PR: shared code changed, or code in more than 3 model packages | | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | PR: the model's own code changed | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | nightly | | ✓ | ✓ | ✓ | ✓ | ✓ (GSM8K) | |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -224,7 +224,7 @@ A real report (from before `test (common)` ran `unit-tests` too):
 | ⏭️ not run | `kernel-tests`, `kernel-speed`, `server-accuracy`, `server-speed` | `server-tests` failed | – |
 ```
 
-The PR test's GPU jobs share the four runners with the nightly and with each
+The PR test's GPU jobs share the GPU runners with the nightly and with each
 other, so a run can wait hours for one. While it waits or runs, its pending
 status says where it stands: `Waiting for a GPU runner: ~N jobs ahead. Will run
 ...`, then `3/14 done; running <model>; 9 waiting, ~N jobs ahead`. The plan job
@@ -235,10 +235,10 @@ oldest first, so it is an estimate.
 
 The same scheduled pass cancels the scheduled nightly run when a GPU job of it has
 waited for a runner more than 12 hours (`NIGHTLY_MAX_QUEUE_HOURS` in
-`queue_status.py`) and none of its GPU jobs is running: the nightly's jobs take
-about 4.5 GPU hours, so it should end the day it starts, and the next one tests a
-newer image. GitHub cancels a whole run, so it waits for a running job to end
-rather than kill it. A nightly dispatched by hand and the weekly run are never
+`queue_status.py`) and none of its GPU jobs is running: the nightly's longest
+job takes up to about 5 hours, so it should end the day it starts, and the next
+one tests a newer image. GitHub cancels a whole run, so it waits for a running
+job to end rather than kill it. A nightly dispatched by hand and the weekly run are never
 cancelled this way.
 
 ## The PR test
@@ -255,8 +255,8 @@ and `AMD PR test`. `unit-tests` in `test (common)` gives the verdict on the unit
 tests a few minutes after the label, and a failed `common` keeps the model jobs
 from starting.
 
-The GPU jobs start one after another, so a PR that breaks something fails without
-holding both GPU runners for hours:
+The GPU jobs run in two steps, so a PR that breaks something fails without
+holding the GPU runners for hours:
 
 1. `test (common)` runs `unit-tests` and the common `kernel-tests`, as the
    nightly does (about 15 minutes). A unit test that fails the same way on the
@@ -284,10 +284,10 @@ warn. A dispatch with
   `pyproject.toml` runs every model, with `server-speed` and no
   `server-accuracy` (a model whose own code also changed keeps every check);
 - so does each changed model of a PR whose code changes in more than
-  `MAX_PACKAGES_MEASURED` (3) model packages (`sgl_amd_mono/<pkg>/`), such as a
-  refactor or an API move across packages: `server-accuracy` on every model would
-  hold both GPU runners for most of a day. To run it on such a PR anyway, run the
-  workflow by hand with `models`;
+  `MAX_PACKAGES_MEASURED` (3) model packages (`sgl_amd_mono/<pkg>/`; those of
+  models the PR test never runs do not count), such as a refactor or an API move
+  across packages: `server-accuracy` on every model would add hours of runner time.
+  To run it on such a PR anyway, run the workflow by hand with `models`;
 - a model whose tests changed (`test/...`) but not its package code runs neither:
   the served kernels are the base branch's;
 - every PR runs `common`, before any model.
@@ -313,7 +313,7 @@ these sides:
   weekly run), and never write the reference. GSM8K with neither a `baseline`
   nor an off score to compare against fails. The reference is on
   shared storage (`$CI_SHARED_DIR/monokernel_off_ref`), since a job can land on
-  either node, and the container mounts it directly: writable in the weekly run
+  any of the nodes, and the container mounts it directly: writable in the weekly run
   only, read-only in the PR test and the nightly. The weekly run hands the files
   it writes to the directory's owner (the runner account).
 
