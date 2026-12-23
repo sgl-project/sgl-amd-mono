@@ -185,7 +185,9 @@ def _fused_large_launcher(rt: int, kw: int, sb: bool):
 
 
 def _fused_large_cfg(m: int):
-    """V25 empirically optimal 1-launch KW-wave fused QKV+insert config for M=385..1152 (SGLang layout)."""
+    """V25/V46 empirically optimal 1-launch KW-wave fused QKV+insert config for M=289..1152 (SGLang layout)."""
+    if 289 <= m <= 384:
+        return (2, 3, True)
     if 385 <= m <= 576:
         return (3, 3, True)
     if 577 <= m <= 768:
@@ -242,7 +244,7 @@ def warmup_sglang(device: torch.device) -> None:
         _k_wave_launcher(rows, True)
     for tp, sk in ((1, 3), (2, 2), (1, 2)):
         _reduce_launcher(tp, sk, True)
-    for cfg in ((3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
+    for cfg in ((2, 3, True), (3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
         _fused_large_launcher(*cfg)
 
 
@@ -255,7 +257,7 @@ def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
     ins: tuple,
     eps: float,
 ) -> bool:
-    """SGLang row-major NVFP4 KV layout 1-launch fused QKV+insert (1..64, 129..192, 385..1152) and defer+reduce (65..128, 193..288).
+    """SGLang row-major NVFP4 KV layout 1-launch fused QKV+insert (1..64, 129..192, 289..1152) and defer+reduce (65..128, 193..288).
     Returns True if handled, False if caller should fall back to unfused GEMM + writer."""
     if not (1 <= m <= 1152):
         return False
