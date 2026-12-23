@@ -68,7 +68,7 @@ BASES = [64 + sum((c + L + 127) // 64 * 64 for c in CONTEXTS[:r]) for r in range
 
 def _requests(max_reqs):
     if os.environ.get("MONO_CI_QUICK_KERNELS"):
-        # 2 requests have their own MXFP4 verify schedule
+        # 1 and 2 requests have their own MXFP4 verify schedules
         return sorted({1, 2, max_reqs})
     return range(1, max_reqs + 1)
 
