@@ -30,7 +30,7 @@ from sgl_amd_mono.minimax_m31.ops.gemm.common.mxfp8_gemm_decode import (
     _pin_accumulators,
 )
 
-from .reference import K, N
+from .constants import K, N
 
 SOURCES = kernel_sources(__name__)
 
