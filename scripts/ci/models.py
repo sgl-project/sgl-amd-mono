@@ -488,6 +488,7 @@ MODELS = {
         "standalone_ops": [
             "attention/draft_prefix_commit_d128",
             "attention/draft_prefix_gqa16_d128",
+            "attention/mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128",
             "attention/pack_nvfp4_prefill",
             "attention/sparse_prefill_gqa16_d128_p128_top16",
             "comm/all_to_all_n50016_ranks4",
