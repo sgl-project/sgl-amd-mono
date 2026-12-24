@@ -170,13 +170,14 @@ if (( ${#DEVICES[@]} != CI_GPUS )); then
     exit 1
 fi
 echo "[mono-ci-job] GPUs ${SPUR_JOB_GPUS:-} -> ${DEVICES[*]}"
-# A running container of ours that maps one of these GPUs belongs to no live job:
-# a killed job's, which accounting may not report ended yet and which may hold no
-# memory right now. Memory a removed container held can take a few seconds to drop.
+# A running container of ours or of SGLang's CI that maps one of these GPUs belongs
+# to no live job: a killed job's, which accounting may not report ended yet and
+# which may hold no memory right now. Memory a removed container held can take a few
+# seconds to drop.
 for attempt in 1 2 3 4 5 6; do
     remove_ended
     busy=""
-    running="$(docker ps -q --filter name='^sgl-amd-mono-ci-')"
+    running="$(docker ps -q --filter name='^(sgl-amd-mono-ci-|ci_sglang_)')"
     for c in $running; do
         # (one that cannot be inspected counts as mapping all of them)
         mapped=" $(docker inspect -f '{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}' "$c" 2>/dev/null || echo /dev/dri) "
@@ -235,6 +236,8 @@ rc=0
 docker exec "$NAME" "${RUN_MODEL[@]}" || rc=$?
 # 75 (run_model.py SPEED_LATER): the server-speed job is next, and holds a whole node.
 # Only its container unpacks this, as the PR's code wrote it.
-[[ "$rc" != 75 ]] || docker exec "$NAME" sh -c \
-    'tar cf - /root/.cache /root/.flydsl /tmp/sgl-amd-mono-cache-* 2>/dev/null' > "$CI_KERNELS" || true
+if [[ "$rc" == 75 ]]; then
+    docker exec "$NAME" sh -c 'cd / && tar cf - $(ls -d root/.cache root/.flydsl tmp/sgl-amd-mono-cache-* 2>/dev/null)' \
+        > "$CI_KERNELS.part" && mv "$CI_KERNELS.part" "$CI_KERNELS" || rm -f "$CI_KERNELS.part"
+fi
 exit "$rc"

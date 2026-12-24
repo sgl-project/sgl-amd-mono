@@ -296,7 +296,7 @@ jobs:
     # Two runners on a cluster host that submits Slurm jobs (scripts/ci/runner.sh);
     # each job takes one of the two CI nodes.
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
-    timeout-minutes: 1200
+    timeout-minutes: 2880
     strategy:
       fail-fast: false
       matrix:

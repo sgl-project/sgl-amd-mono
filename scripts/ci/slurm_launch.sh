@@ -97,7 +97,7 @@ export CI_KERNELS="${CI_KERNELS%/*}/kernels.tar"
 
 JOB_ID=""
 cleanup() {
-    rm -f "$CI_KERNELS"
+    rm -f "$CI_KERNELS"*
     if [[ -n "$JOB_ID" && ! -f "$CI_EXIT_FILE" ]]; then
         echo "Cancelling cluster job $JOB_ID"
         scancel "$JOB_ID" 2>/dev/null || true
@@ -141,13 +141,11 @@ job_state() {  # "<STATE> <REASON>", or empty if neither the controller nor acco
 }
 
 collect() {
-    local out="$RUN_DIR/out.tgz"
-    # (a server-speed job that left none: what the job before it found still counts)
-    [[ -s "$out" ]] || out="${CI_SPEED_AFTER:-$out}"
     mkdir -p "$CI_RESULTS"
-    tar xzf "$out" -C "$CI_RESULTS" 2>/dev/null || echo "no results from the job"
-    rm -rf "$CI_RESULTS/job.log"
-    cat ${CI_SPEED_AFTER:+"${CI_SPEED_AFTER%/*}"/attempt*.log} "$LOG" > "$CI_RESULTS/job.log" 2>/dev/null || true
+    tar xzf "$RUN_DIR/out.tgz" -C "$CI_RESULTS" 2>/dev/null || echo "no results from the job"
+    # (the PR's code wrote out/: a link in it would name a file of this host)
+    find "$CI_RESULTS" -type l -delete
+    cat "$LOG" >> "$CI_RESULTS/job.log" 2>/dev/null || true
 }
 
 for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
@@ -192,12 +190,12 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     stream_log           # also picks up the last lines of the log
 
     if [[ -s "$CI_EXIT_FILE" ]]; then
+        collect
         rc="$(tr -dc 0-9 < "$CI_EXIT_FILE")"
         if [[ "$CI_SPEED" == later && "$rc" == "$SPEED_LATER" ]]; then
             echo "Job $JOB_ID ran the other checks; server-speed runs next, alone on a node"
             exec env CI_SPEED_AFTER="$RUN_DIR/out.tgz" bash "$SCRIPT_DIR/slurm_launch.sh" "$MODEL" "$CHECKS"
         fi
-        collect
         echo "Job $JOB_ID finished with exit code ${rc:-unknown}"
         exit "${rc:-1}"
     fi
@@ -209,6 +207,5 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     echo "Job $JOB_ID never started (${state:-gone} ${reason:-}); resubmitting"
     JOB_ID=""
 done
-[[ -z "${CI_SPEED_AFTER:-}" ]] || collect
 echo "ERROR: no job started after $SUBMIT_ATTEMPTS attempts" >&2
 exit 1

@@ -9,6 +9,8 @@ the list, scripts/ci/README.md the table). A PR runs the entries whose
 
 An entry's fields, and the check each feeds:
 
+* ``tp``, and ``job_gpus`` where a test needs more: the GPUs the job gets (read
+  from the base branch, so a PR that needs more changes them first);
 * ``kernel_tests``: kernel-tests;
 * ``microbench`` (kernel timing scripts): kernel-speed;
 * ``recipe`` (a module under ``test/e2e`` and its argument list; or ``env`` /

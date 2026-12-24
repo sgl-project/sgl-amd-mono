@@ -1028,7 +1028,9 @@ class Run:
         if not self.m.get("concurrency"):
             return WARN, "no speed test for this model in CI yet"
         if why:
-            return WARN, f"not run ({why}): author-provided InferenceX results needed"
+            # (the job before a server-speed job could serve the model)
+            state = FAIL if a.speed == "only" else WARN
+            return state, f"not run ({why}): author-provided InferenceX results needed"
         if a.mode == "pr":
             base = self.base_has_package()
             self.result["baseline"] = (
