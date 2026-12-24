@@ -4,9 +4,9 @@
 import flydsl.compiler as flyc
 import torch
 
+from .constants import K, N
 from .kernel import MT_MAX, compile_mxfp8_gemm_n50016_k6144
 from .quant import K4_BLOCKS, quantize_k6144
-from .reference import K, N
 
 MAX_M = 2048
 _WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
