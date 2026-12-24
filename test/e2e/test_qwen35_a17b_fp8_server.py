@@ -11,6 +11,7 @@ import re
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import requests
@@ -28,6 +29,9 @@ from sglang.test.test_utils import (
 
 LAUNCH_TIMEOUT = 3600
 GSM8K_BOUND = 0.90
+# With thinking off the model often answers with the number alone, which is right about
+# three times in four, on the normal path too: the prompt asks for the steps.
+GSM8K_PROMPT = Path(__file__).with_name("gsm8k_steps.yaml")
 KL_BOUND = 0.06
 
 
@@ -101,7 +105,8 @@ class TestMonokernelDecode(CustomTestCase):
                 seed=42,
                 # 12 requests decode without a CUDA graph: thinking takes over an hour
                 sgl_eval_thinking=False,
-            )
+            ),
+            prompt_yaml=GSM8K_PROMPT,
         )
         print(f"{metrics=}")
         self.assertGreater(metrics["score"], GSM8K_BOUND)
