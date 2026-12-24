@@ -366,7 +366,7 @@ def _build(model, hf_config, ctx):
         # fault-injection test knows which launch stopped
         fault=None,
         block_fp8=block_fp8,
-        batch_sizes=[w for w in ctx.widths if w <= target._serving_max_reqs(hf_config)],
+        batch_sizes=sorted(w // target.TOKENS for w in ctx.widths),
     )
     runner.set_deadline(ctx.deadline_s)
     draft = _Draft(model, runner)
