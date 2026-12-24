@@ -23,6 +23,7 @@ from sgl_amd_mono.minimax_m31.ops.common import buffer_ops
 from sgl_amd_mono.minimax_m31.ops.common.tensor_shim import _run_compiled
 from sgl_amd_mono.minimax_m31.ops.common.warm_up import launcher
 from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm as mx_gemm
+from sgl_amd_mono.minimax_m31.ops.indexer.d128_p128_top16.constants import score_width
 from sgl_amd_mono.minimax_m31.ops.indexer.d128_p128_top16.topk.prefill_kernel import (
     SEL_DWORDS,
 )
@@ -1223,10 +1224,6 @@ def flash_decode_nvfp4_fused(
     )
     select16 = index_score is not None and max_topk == 16 and final_seq_lens is not None
     if select16:
-        from sgl_amd_mono.minimax_m31.ops.indexer.d128_p128_top16.reference import (
-            score_width,
-        )
-
         s_row = int(index_score.stride(1))
         width = (
             score_width(int(index_max_seq_len))
