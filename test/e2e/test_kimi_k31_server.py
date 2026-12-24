@@ -11,7 +11,6 @@ covers what only a server shows: that the routing is live and that the tokens
 are right.
 """
 
-import os
 import re
 import tempfile
 import unittest
@@ -19,6 +18,7 @@ from pathlib import Path
 
 import torch
 from kimi_k31_server import ARGS, ENV, MODEL
+from monokernel_launch import launch
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
@@ -26,12 +26,9 @@ from sglang.test.kl_test_utils import (
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
-# The checkpoint is ~1.56 TB; loading it from the node's disk takes a while.
-LAUNCH_TIMEOUT = 3600
 # Provisional, for gross failures only: Kimi-K3 scores 0.975 to 0.990 on its
 # recipe. Set it from the first runs of this one.
 GSM8K_BOUND = 0.93
@@ -59,13 +56,8 @@ class TestMonokernelKimiK31(CustomTestCase):
         cls.logs = tuple(
             tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err")
         )
-        cls.process = popen_launch_server(
-            MODEL,
-            DEFAULT_URL_FOR_TEST,
-            timeout=LAUNCH_TIMEOUT,
-            other_args=ARGS + ["--enable-amd-monokernel", "--watchdog-timeout", "600"],
-            env={**os.environ, **ENV},
-            return_stdout_stderr=cls.logs,
+        cls.process = launch(
+            MODEL, ARGS, ENV, extra_args=["--watchdog-timeout", "600"], log=cls.logs
         )
 
     @classmethod

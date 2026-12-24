@@ -10,7 +10,6 @@ shared expert of sgl-project/sglang#41899 (and layer_block at 16 rows); and a
 fault on one rank that stops the server before any token of the failed step is
 sent."""
 
-import os
 import re
 import resource
 import tempfile
@@ -19,6 +18,7 @@ import unittest
 from types import SimpleNamespace
 
 import requests
+from monokernel_launch import launch
 from qwen38_a95b_mxfp4_server import ARGS, ENV, MODEL, NEXTN
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
@@ -27,11 +27,9 @@ from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 
-LAUNCH_TIMEOUT = 3600
 # For gross failures: the normal path scores about 0.95 or more (thinking on)
 GSM8K_BOUND = 0.90
 # Decode against prefill, one batch of prompts at a time (every decode step covered)
@@ -39,15 +37,7 @@ KL_BOUND = 0.06
 
 
 def _launch(extra_env=None, extra_args=(), log=None):
-    env = {**os.environ, **ENV, **(extra_env or {})}
-    return popen_launch_server(
-        MODEL,
-        DEFAULT_URL_FOR_TEST,
-        timeout=LAUNCH_TIMEOUT,
-        other_args=ARGS + ["--enable-amd-monokernel", *extra_args],
-        env=env,
-        return_stdout_stderr=log,
-    )
+    return launch(MODEL, ARGS, ENV, extra_env=extra_env, extra_args=extra_args, log=log)
 
 
 def _gsm8k(num_threads):

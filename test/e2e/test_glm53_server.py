@@ -22,6 +22,7 @@ import pytest
 import requests
 import torch
 from glm53_server import ARGS, ENV, MODEL, MTP, TP2_ARGS
+from monokernel_launch import launch
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
 )
@@ -29,7 +30,6 @@ from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    popen_launch_server,
     terminate_and_kill_process_tree,
 )
 from transformers import AutoConfig
@@ -37,7 +37,6 @@ from transformers import AutoConfig
 from sgl_amd_mono.glm53 import spec
 from sgl_amd_mono.glm53.gfx950 import layout
 
-LAUNCH_TIMEOUT = 3600
 # the MXFP4 checkpoint (amd/GLM-5.3-Quark-MXFP4-AttnFP8), not the FP8 one
 _quant = AutoConfig.from_pretrained(MODEL, trust_remote_code=True).quantization_config
 MXFP4 = _quant.get("quant_method") == "quark"
@@ -58,15 +57,7 @@ MTP_ACCEPT_BOUND = 2.5
 
 
 def _launch(extra_env=None, extra_args=(), log=None, args=ARGS):
-    env = {**os.environ, **ENV, **(extra_env or {})}
-    return popen_launch_server(
-        MODEL,
-        DEFAULT_URL_FOR_TEST,
-        timeout=LAUNCH_TIMEOUT,
-        other_args=args + ["--enable-amd-monokernel", *extra_args],
-        env=env,
-        return_stdout_stderr=log,
-    )
+    return launch(MODEL, args, ENV, extra_env=extra_env, extra_args=extra_args, log=log)
 
 
 def _gsm8k():

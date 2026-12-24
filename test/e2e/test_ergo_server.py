@@ -10,13 +10,10 @@ from pathlib import Path
 
 import requests
 from ergo_server import ARGS, ENV, MODEL
+from monokernel_launch import launch
 from sglang.test.kl_test_utils import compare_kl_divergence
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST as URL
-from sglang.test.test_utils import (
-    CustomTestCase,
-    popen_launch_server,
-    terminate_and_kill_process_tree,
-)
+from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
 QUESTIONS = (
     "Explain how a stable priority queue handles deletion. Implement it in Python with tests and complexity bounds.",
@@ -55,14 +52,7 @@ class TestErgoServer(CustomTestCase):
         if env.get("SGLANG_SIMULATE_ACC_LEN"):
             raise RuntimeError("This test needs real DSpark acceptance")
         cls.logs = (tempfile.NamedTemporaryFile(), tempfile.NamedTemporaryFile())
-        cls.process = popen_launch_server(
-            MODEL,
-            URL,
-            timeout=3600,
-            other_args=ARGS + ["--enable-amd-monokernel"],
-            env=env,
-            return_stdout_stderr=cls.logs,
-        )
+        cls.process = launch(MODEL, ARGS, ENV, log=cls.logs)
 
     @classmethod
     def tearDownClass(cls):
