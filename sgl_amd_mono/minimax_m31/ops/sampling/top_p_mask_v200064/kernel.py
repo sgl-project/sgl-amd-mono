@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""vLLM's split top-p pipeline (stats, five pivot rounds, mask) in one launch, bit for bit (``reference.py``).
+"""vLLM's split top-p pipeline (stats, five pivot rounds, mask) in one launch.
 
 One 512-thread workgroup per (row, slice), as Triton's programs, two per CU (<= 128 VGPRs); a row's S workgroups run
 on one XCD (workgroup w on XCD w % 8) and meet at row barriers (a monotonic agent-scope counter; the last workgroup out
@@ -27,6 +27,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.minimax_m31.ops.common import buffer_ops
 from sgl_amd_mono.minimax_m31.ops.common.warm_up import launcher
 
+from .barrier import _atomic, arrive_and_wait
 from .constants import ROUNDS
 from .constants import F as NF
 from .constants import V
@@ -40,7 +41,6 @@ ROW_WORDS = 8192  # workspace words per row: stats [S][4] at 0, partials [ROUNDS
 PARTS_AT = 256
 CNT_WORDS = 32  # per row: barrier count, done count (one 128-byte line)
 MAX_ROWS = 64
-DBG_WORDS = 64  # timing stamps after the counters
 SC1 = 0  # the partials meet in the XCD's L2: plain stores (L1 is write-through), loads of lines not read before
 
 
@@ -169,26 +169,6 @@ def _log(x):
     return fx.math.fma(y, F(LN2_HI), f1)
 
 
-def _gptr_i32(addr):
-    return fx.inttoptr(
-        fx.PointerType.get(T.i32, address_space=fx.AddressSpace.Global, alignment=4),
-        addr,
-    )
-
-
-def _atomic(addr, op, value):
-    return I(
-        _llvm.AtomicRMWOp(
-            op,
-            _gptr_i32(addr).llvm_ptr,
-            I(value).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="agent",
-            alignment=4,
-        ).result
-    )
-
-
 def _scan63(v, op):
     """Triton's wave reduction (row_shr 8, 4, 2, 1, row_bcast 15, row_bcast 31; the value of lane 63), uniform."""
     for ctrl in (0x118, 0x114, 0x112, 0x111):
@@ -226,10 +206,6 @@ def _ladder(lo, hi):
     return [lo * _exp((r * F(float(f + 1))) / F(9.0)) for f in range(NF)]
 
 
-def _now():
-    return I64(_llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
-
-
 # state words in LDS (per Z group g at g * NSTATE): the search state _topp_sb_combine carries, then the barrier count
 FIELDS = (
     "lo",
@@ -251,15 +227,15 @@ NSTATE = len(FIELDS)
 
 
 @launcher
-def compile_top_p_mask(S: int, timing: bool = False):
-    """``timing``: workgroup 0 stores s_memrealtime stamps (100 MHz) at the phase ends (debug)."""
+def compile_top_p_mask(S: int):
+    """Split a 200064-entry vocabulary row across 16 or 32 workgroups."""
     keyed = key_tuple(locals(), SOURCES)
     assert S in (16, 32)
     L = V // S
     NQ = -(-L // 2048)
     NCH = -(-L // 8192)
     NW = NQ * NF * 8  # per-wave slots of a round: [q][f][wave]
-    name = f"top_p_mask_f32_v200064_s{S}" + ("_timing" if timing else "")
+    name = f"top_p_mask_f32_v200064_s{S}"
     COMB = (4, 2, 1, 8) if S == 16 else (4, 2, 1, 16, 8)
     PPW = 64 // S  # combine: pivots per wave pass (lane = f_sub * S + s)
 
@@ -313,17 +289,6 @@ def compile_top_p_mask(S: int, timing: bool = False):
         g5 = (
             (lane & 32) != 0
         )  # Z group of the column this thread holds in the round layout (column bit 5)
-        dbg = buffer_ops.create_buffer_resource_from_addr(
-            arg_ws + MAX_ROWS * (ROW_WORDS + CNT_WORDS) * 4,
-            num_records_bytes=(is_t0 & (wg == 0)).select(I(DBG_WORDS * 4), I(0)),
-        )
-
-        def stamp(k):
-            if const_expr(timing):
-                t_ = _now()
-                buffer_ops.buffer_store(
-                    Vec.from_elements([t_.to(I), (t_ >> I64(32)).to(I)], I), dbg, 2 * k
-                )
 
         def read_state():
             out = {}
@@ -335,7 +300,6 @@ def compile_top_p_mask(S: int, timing: bool = False):
             return out, I(smem.st.ptr[2 * NSTATE])
 
         if p < F(1.0):
-            stamp(0)
             xr = buffer_ops.create_buffer_resource_from_addr(
                 arg_x + (I64(row_c) * I64(i32_sx) + I64(sl * L)) * 4,
                 num_records_bytes=L * 4,
@@ -418,16 +382,11 @@ def compile_top_p_mask(S: int, timing: bool = False):
                     sl * 4,
                     cache_modifier=SC1,
                 )
-            stamp(1)
             fx.rocdl.s_waitcnt(vmcnt=0)
             fx.gpu.barrier()
             if is_t0:
-                _atomic(cnt_addr, _llvm.AtomicBinOp.add, 1)
-                seen = _atomic(cnt_addr, _llvm.AtomicBinOp.add, 0)
-                while seen < S:
-                    seen = _atomic(cnt_addr, _llvm.AtomicBinOp.add, 0)
+                arrive_and_wait(cnt_addr, S)
             fx.gpu.barrier()
-            stamp(2)
 
             # ---- 2. row stats: lane l holds slice l % S (every wave)
             sv = Vec(
@@ -496,7 +455,6 @@ def compile_top_p_mask(S: int, timing: bool = False):
                 for q in range_constexpr(NQ)
                 for r in range_constexpr(4)
             ]
-            stamp(3)
 
             # ---- 4. rounds (state per Z group in LDS)
             for jr in range_constexpr(ROUNDS):
@@ -592,16 +550,11 @@ def compile_top_p_mask(S: int, timing: bool = False):
                             PARTS_AT + ((jr * S + sl) * NF + tx) * 4,
                             cache_modifier=SC1,
                         )
-                    stamp(4 + 2 * jr)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.gpu.barrier()
                     if is_t0:
-                        _atomic(cnt_addr, _llvm.AtomicBinOp.add, 1)
-                        seen = _atomic(cnt_addr, _llvm.AtomicBinOp.add, 0)
-                        while seen < (nbar + 1) * S:
-                            seen = _atomic(cnt_addr, _llvm.AtomicBinOp.add, 0)
+                        arrive_and_wait(cnt_addr, (nbar + 1) * S)
                     fx.gpu.barrier()
-                    stamp(5 + 2 * jr)
                     # combine (wave 0; lane = f_sub * S + s) -> the new state in LDS
                     if wave == 0:
                         cmass, cgmin, cnmin = [], [], []
@@ -734,7 +687,6 @@ def compile_top_p_mask(S: int, timing: bool = False):
                                     smem.st.ptr[gi * NSTATE + i] = _bi(new[g][k])
                             smem.st.ptr[2 * NSTATE] = nbar + 1
                     fx.gpu.barrier()
-            stamp(14)
 
             # ---- 5. mask
             stv, _ = read_state()
@@ -854,7 +806,6 @@ def compile_top_p_mask(S: int, timing: bool = False):
                         xr,
                         cplx_t.select(q * 2048 + tx * 4, I(L)),
                     )
-            stamp(15)
 
             # ---- the last workgroup of the row out resets the counters (every workgroup passed its last poll)
             if is_t0:
