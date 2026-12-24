@@ -8,7 +8,14 @@ from sgl_amd_mono.ops.gemm.common import gemm
 
 
 @pytest.mark.parametrize(
-    "m,n,k", [(7, 2560, 6144), (49, 6144, 2048), (3073, 2560, 6144), (4096, 6144, 8192)]
+    "m,n,k",
+    [
+        (7, 2560, 6144),
+        (49, 6144, 2048),
+        (3073, 2560, 6144),
+        (513, 6144, 8192),
+        (4096, 6144, 8192),
+    ],
 )
 def test_mxfp8_projection_and_replay(m, n, k):
     pytest.importorskip("flydsl")

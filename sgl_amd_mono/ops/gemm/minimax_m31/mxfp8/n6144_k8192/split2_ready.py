@@ -11,6 +11,7 @@ import torch
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.ops.common import buffer_ops
 
@@ -21,6 +22,11 @@ SOURCES = kernel_sources(__name__)
 def _clear_launcher():
     keyed = key_tuple(locals(), SOURCES)
 
+    # The standalone operator has no server deadline. Use half of the
+    # minimum supported five-second watchdog, in device-clock ticks.
+    deadline = guard.deadline_ticks(2.5)
+    assert 0 < deadline < 2**31
+
     @flyc.kernel(name="flydsl_mxfp8_split2_clear_ready", known_block_size=[256, 1, 1])
     def clear(ready: fx.Tensor):
         rsrc = buffer_ops.create_buffer_resource(
@@ -30,6 +36,16 @@ def _clear_launcher():
         for i in range_constexpr(8):
             buffer_ops.buffer_store(
                 zero, rsrc, (fx.thread_idx.x + i * 256) * 16, offset_is_bytes=True
+            )
+
+        # Lane 1 cleared bytes 16..31 in its first store. The high
+        # deadline word and the sticky failure words stay zero.
+        if fx.thread_idx.x == 1:
+            buffer_ops.buffer_store(
+                fx.Int32(deadline),
+                rsrc,
+                fx.Int32(16 + 4 * guard.GUARD_DEADLINE),
+                offset_is_bytes=True,
             )
 
     @flyc.jit

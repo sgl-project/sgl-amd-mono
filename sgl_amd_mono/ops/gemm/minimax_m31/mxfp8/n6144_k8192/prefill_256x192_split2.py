@@ -8,7 +8,7 @@ workgroup g runs on XCD g % 8; slot q = g // 8 gives the split q % 2 and the til
 (q // 2) * 8 + g % 8, so both splits of a tile share their XCD's L2. Split 0 takes the first
 P_STEPS = 32 of the 64 K steps, stores its fp32 accumulators fragment-packed (each lane its
 own 16 bytes, fully coalesced) into a caller workspace, waits for the stores (vmcnt 0) and
-raises the tile's ready word with a relaxed agent-scope atomic. Split 1 takes the other 32
+raises the tile's ready word with an agent-scope release. Split 1 takes the other 32
 steps, spins on the word (an atomic add of 0; the store takes ~2 us, less than giving split 1
 more K steps costs: 30 / 34 and 28 / 36 lose 1.6-3.5 %), loads the partial from the L2, adds it
 to its own (own + partner: fp32 addition is commutative, so the bits do not depend on timing),
@@ -73,7 +73,7 @@ def _addr(t):
 
 
 def _atomic(addr, v, op):
-    """A relaxed agent-scope atomic on a counter word (returns the old value)."""
+    """Publish or rearm one agent-scope counter word (returns the old value)."""
     ptr = fx.inttoptr(
         fx.PointerType.get(_T.i32, address_space=fx.AddressSpace.Global, alignment=4),
         fx.Int64(addr),
@@ -83,7 +83,7 @@ def _atomic(addr, v, op):
             op,
             ptr.llvm_ptr,
             fx.Int32(v).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
+            _llvm.AtomicOrdering.release,
             syncscope="agent",
             alignment=4,
         ).result
@@ -100,18 +100,25 @@ def _load_agent(addr):
             _T.i32,
             ptr.llvm_ptr,
             alignment=4,
-            ordering=_llvm.AtomicOrdering.monotonic,
+            ordering=_llvm.AtomicOrdering.acquire,
             syncscope="agent",
         ).result
     )
 
 
-@flyc.jit
-def _spin_nonzero(addr):
-    f = _load_agent(addr)
-    while f == fx.Int32(0):
-        fx.rocdl.s_sleep(2)
-        f = _load_agent(addr)
+def _spin_nonzero(addr, flags):
+    from sgl_amd_mono.common import guard, sync
+
+    # The first ready line's unused words 4..11 hold this launch's guard.
+    # Every tile has its own ready word. A failed split stops the whole grid.
+    def load():
+        return _load_agent(addr)
+
+    def pending(value):
+        return value == fx.Int32(0)
+
+    with guard.scope(guard.Guard(flags + fx.Int64(16))):
+        sync._spin(load, pending)
 
 
 class ScaleGatherLDS(ScaleGatherBase):
@@ -954,7 +961,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
                 _atomic(flg1, 1, _llvm.AtomicBinOp.add)
         if is_cons:
             if tid == fx.Int32(0):
-                _spin_nonzero(flg1)
+                _spin_nonzero(flg1, flg_addr)
         fx.gpu.barrier()
 
         def _finish():
