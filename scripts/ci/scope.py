@@ -81,6 +81,26 @@ def models_for(files):
     }
     tests = {p for f in changed if f.startswith("test/") and (p := package_of(f))}
 
+    # A reference belongs to every model consuming it. If a new operation
+    # is absent from the base branch manifest, run every standalone suite.
+    for filename in changed:
+        parts = Path(filename).parts
+        if parts[:2] != ("test", "kernels"):
+            continue
+        if filename == "test/kernels/test_ops.py":
+            consumers = []
+        elif len(parts) == 5 and parts[-1] in {"reference.py", "cases.py"}:
+            op = "/".join(parts[2:4])
+            consumers = [
+                m for m in PR_MODELS.values() if op in m.get("standalone_ops", ())
+            ]
+        else:
+            continue
+        if not consumers:
+            consumers = [m for m in PR_MODELS.values() if m.get("standalone_ops")]
+        for model in consumers:
+            tests.update(model["packages"])
+
     def changed_in(m, pkgs):
         return ", ".join(sorted(set(m["packages"]) & pkgs))
 
