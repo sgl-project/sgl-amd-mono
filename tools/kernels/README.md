@@ -25,7 +25,11 @@ and any reduction are timed along with the projection. Packing a checkpoint
 weight is a load-time operation and stays outside the timer. Checks repeat with
 negated input after graph capture. Unsupported cases fail before timing.
 
-The runner checks the forced configuration before timing. For a trial it
+The runner traces the actual selector calls during one untimed eager call or
+graph capture. It rejects a missing route, an unexpected physical shape or a
+second lookup that changes the selected schedule. The JSON fields
+`baseline_path` and `candidate_path` list the activation producers in call
+order. The hook is removed before timing. For a trial the runner
 temporarily replaces just the requested physical row in the offline table.
 Both sides then run the serving selector, including during graph capture.
 The context manager restores the original table even after a failed check.

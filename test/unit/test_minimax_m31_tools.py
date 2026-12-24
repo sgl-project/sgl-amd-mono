@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 
-from tools.kernels.bench import summarize
+from tools.kernels.bench import _trace_dispatch, summarize
 from tools.kernels.routes import candidate_config, case_id, explain, mxfp8, parse_case
 
 
@@ -79,3 +81,33 @@ def test_trial_requires_every_round_to_clear_noise():
         dict(worst_change_pct=-2),
     ):
         assert recommendation(result | change) == "keep"
+
+
+def test_trial_follows_the_second_lookup_and_restores_the_selector():
+    key = mxfp8.Key(6144, 8192)
+    rows = 4
+    args = (rows, key.n, key.k)
+    served = candidate_config(key, rows, "served")
+    other = candidate_config(key, rows, "row_major")
+
+    def route(m, n, k, x):
+        return mxfp8.lookup(mxfp8.Key(n, k, x), m).config
+
+    gemm = SimpleNamespace(_route=route)
+    with _trace_dispatch(gemm, key, rows, served) as path:
+        assert gemm._route(*args, key.x) == served
+    assert path == ["bf16"]
+    with pytest.raises(RuntimeError, match="row_major schedule"):
+        with _trace_dispatch(gemm, key, rows, served):
+            gemm._route(*args, key.x)
+            gemm._route(*args, "row_major")
+    with pytest.raises(RuntimeError, match="physical shape"):
+        with _trace_dispatch(gemm, key, rows, served):
+            gemm._route(8, key.n, key.k, key.x)
+    with pytest.raises(RuntimeError, match="bypassed"):
+        with _trace_dispatch(gemm, key, rows, other):
+            gemm._route(*args, "row_major")
+    with pytest.raises(RuntimeError, match="bypassed"):
+        with _trace_dispatch(gemm, key, rows, served):
+            pass
+    assert gemm._route is route

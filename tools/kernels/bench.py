@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare both full linear calls under normal dispatch with identical tensors."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from runpy import run_path
 from statistics import median
+from unittest.mock import patch
 
 from .routes import candidate_config, explain, trial_row
 
@@ -32,17 +33,37 @@ def summarize(samples):
     }
 
 
-def _capture(call, stream, mode, verify=None):
+@contextmanager
+def _trace_dispatch(gemm, key, m, expected):
+    """Observe the full linear, including the lookup after quantization."""
+    route = gemm._route
+    producers = []
+
+    def traced(rows, n, k, x):
+        if (rows, n, k) != (m, key.n, key.k):
+            raise RuntimeError(f"Unexpected physical shape {(rows, n, k)}")
+        config = route(rows, n, k, x)
+        if config != expected:
+            raise RuntimeError(f"Unexpected {x} schedule at M={rows}")
+        producers.append(x)
+        return config
+
+    # Only the single-process offline check uses this hook. Remove it before
+    # taking any timings, including the eager baseline.
+    with patch.object(gemm, "_route", traced):
+        yield producers
+    if not producers or producers[0] != key.x:
+        raise RuntimeError("Linear bypassed the requested input route")
+
+
+def _capture(call, stream, mode):
     import torch
 
     if mode == "eager":
-        if verify:
-            verify()
+        call()
         return call
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        if verify:
-            verify()
         out = call()
 
     def replay():
@@ -95,10 +116,6 @@ def run(key, m, candidate, *, rounds=None, replays=None):
         expected = linear(x, w, s)
         weight, scales = gemm.preshuffle_mxfp8_weight(w, s)
 
-        def verify(expected_config=selected):
-            if gemm._select_config(m, key.n, key.k) != expected_config:
-                raise RuntimeError("Normal dispatch did not select the requested row")
-
         def served():
             return gemm.mxfp8_linear(x, weight, scales)
 
@@ -110,10 +127,13 @@ def run(key, m, candidate, *, rounds=None, replays=None):
         for cfg in (selected, config):
             y = gemm.mxfp8_linear(x, weight, scales, config=cfg)
             torch.testing.assert_close(y, expected, atol=0, rtol=0)
-        a = _capture(served, stream, key.mode, verify)
-        with trial():
-            b = _capture(served, stream, key.mode, lambda: verify(config))
-        control = _capture(served, stream, key.mode, verify)
+        with _trace_dispatch(gemm, key, m, selected) as baseline_path:
+            a = _capture(served, stream, key.mode)
+        with trial(), _trace_dispatch(gemm, key, m, config) as candidate_path:
+            b = _capture(served, stream, key.mode)
+        with _trace_dispatch(gemm, key, m, selected):
+            control = _capture(served, stream, key.mode)
+        report.update(baseline_path=baseline_path, candidate_path=candidate_path)
         for sign in (1, -1):
             if sign < 0:
                 x.neg_()
