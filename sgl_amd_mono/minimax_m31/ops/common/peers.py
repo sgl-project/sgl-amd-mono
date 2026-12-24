@@ -2,7 +2,7 @@
 """TP4 guard records in IPC-visible flag buffers.
 
 Each rank writes its own wait record before the communicator's first barrier.
-The first eight words are the standard guard block. Four 64-bit IPC addresses
+Word seven holds the writer rank. Four 64-bit IPC addresses
 follow, then four system-scope error flags, one per possible failing rank.
 Each pointer is the peer address *as seen by the writer*.
 """
@@ -26,16 +26,10 @@ class DeviceBytes:
 
 def prepare(rank, pointers, device, offset):
     """Populate the aligned 80 bytes reserved for the guard on this rank."""
-    from sgl_amd_mono.common import guard
-
     if len(pointers) != 4 or not 0 <= rank < 4 or offset % 16:
         raise ValueError("TP4 needs four IPC addresses and a 16-byte aligned guard")
     records = [p + offset for p in pointers]
-    # Half the shortest supported server watchdog. Standalone operators
-    # have no monokernel spec from which to obtain a server deadline.
-    ticks = guard.deadline_ticks(2.5)
     record = torch.zeros(GUARD_BYTES // 4, dtype=torch.int32, device="cpu")
-    record[guard.GUARD_DEADLINE] = ticks
     record[7] = rank
     record[8:16].view(torch.int64).copy_(
         torch.tensor(records, dtype=torch.int64, device="cpu")
@@ -46,22 +40,21 @@ def prepare(rank, pointers, device, offset):
 
 def wait(record, load, pending, first=None):
     """Trace a bounded poll with the same sticky peer failure as the TP4 launches."""
-    import flydsl.expr as fx
+    from .guards import wait_peer
 
-    from sgl_amd_mono.common import guard, sync
+    return wait_peer(record, load, pending, first)
 
-    # Recover only the writer's rank on the error path. The common wait's
-    # normal path needs no extra system loads when the first poll succeeds.
-    class PeerGuard(guard.Guard):
-        def fail(self, site):
-            self.rank = self._word(7)
-            super().fail(site)
 
-    g = PeerGuard(
-        record, own=record, peers=record + fx.Int64(32), npes=4, flags_offset=64
-    )
-    with guard.scope(g):
-        return sync._spin(load, pending, first=first)
+def wait_until(record, address, read, target, *, signed=False):
+    """Poll a target sequence, including wrapping signed counters."""
+
+    def load():
+        return read(address)
+
+    def pending(value):
+        return value - target < 0 if signed else value < target
+
+    return wait(record, load, pending)
 
 
 def release(rank, group, device, *allocations):
