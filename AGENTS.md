@@ -61,6 +61,20 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   this layout, and copy the nearest existing model rather than starting blank
   (`deepseek_v41/` splits a layer into two launches, `glm53/` and `glm53_flash/`
   run a whole layer as one).
+- Put a standalone operator under `<model>/ops/<family>/`. Keep a simple
+  implementation in one file and group private helpers with their kernel.
+  Keep the model's tuning table under `<model>/ops/gemm/<format>.py`.
+  Select by local weight geometry, layout and actual rows after padding.
+  Check inclusive bounds for overlaps and leave untested shapes on the
+  serving implementation. Tune offline and keep the incumbent on a tie.
+- A standalone kernel must import without SGLang or AITER, including its
+  helpers. Bind it through one SGLang adapter per operation. Check the
+  fallback's weight layout before packing and warm the chosen kernels before
+  capture. Put CPU dispatch tests in `test/unit/` and the PyTorch reference
+  and cases in `test/kernels/<family>/<op>/`, outside the wheel.
+- Models never import each other's operators. Promote a GEMM implementation
+  to `common/gemm/<format>/` only after two models independently select it
+  and both pass accuracy and serving comparisons. Keep their tables local.
 - The HIP device runtime every model shares is `common/`: the guard
   (`guard.py`), epochs, the mailbox and synchronization (`sync.py`), peer memory
   (`peer.py`), the plan and kernel cache key (`plan.py`), timeline stamps.
