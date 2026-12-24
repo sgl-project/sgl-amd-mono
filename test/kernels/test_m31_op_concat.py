@@ -8,7 +8,7 @@ import torch.distributed as dist
 
 
 def main():
-    from sgl_amd_mono.ops.gemm.minimax_m31.bf16.concat_n1536_k30720 import comm, host
+    from sgl_amd_mono.minimax_m31.ops.gemm.concat_n1536_k30720 import comm, host
 
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)

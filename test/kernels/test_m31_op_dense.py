@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from sgl_amd_mono.ops.gemm.common import gemm
+from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
 
 
 @pytest.mark.parametrize(
