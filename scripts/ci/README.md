@@ -151,7 +151,7 @@ check's state, detail and seconds.
 A nightly or weekly report starts with the failures that the last scheduled run did not
 have, then, folded, those it had, with the night they began. A failure is the same one
 while its test fails with an error of the same words; what did not run, or only warns,
-keeps what it had. Each scheduled run hands them on in its `nightly-failures` artifact.
+keeps what it had. Each scheduled run hands them on in its `nightly-state` artifact.
 
 Top to bottom: the verdict; one table of every check item (a row a job, then the
 PR's own checks: CODEOWNERS, Doc, New model); **Env**, once and folded; each job's
