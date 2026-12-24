@@ -10,6 +10,22 @@ Each pointer is the peer address *as seen by the writer*.
 import torch
 
 GUARD_BYTES = 80
+# Keep the domain's data and flag rows aligned after the guard.
+PREFIX = 256
+
+
+def allocate_guarded(nbytes):
+    """Return the flag base, with an IPC-visible guard just before it."""
+    from .hip_runtime import allocate_shared_buffer_and_handle
+
+    address, handle = allocate_shared_buffer_and_handle(nbytes + PREFIX)
+    return address + PREFIX, handle
+
+
+def open_guarded(handle):
+    from .hip_runtime import open_mem_handle
+
+    return open_mem_handle(handle) + PREFIX
 
 
 class DeviceBytes:
@@ -57,7 +73,7 @@ def wait_until(record, address, read, target, *, signed=False):
     return wait(record, load, pending)
 
 
-def release(rank, group, device, *allocations):
+def release(rank, group, device, *allocations, guarded=(), borrowed=None):
     """Close remote HIP mappings on all ranks before freeing any local owner."""
     import ctypes
 
@@ -65,9 +81,11 @@ def release(rank, group, device, *allocations):
 
     from sgl_amd_mono.minimax_m31.ops.common.hip_runtime import load_hip_runtime
 
-    if not any(allocations):
+    tables = [(table, 0) for table in allocations]
+    tables.extend((table, PREFIX) for table in guarded)
+    if not any(table for table, _ in tables):
         return
-    if any(len(a) != 4 for a in allocations) or rank not in range(4):
+    if any(len(a) != 4 for a, _ in tables) or rank not in range(4):
         raise ValueError("each TP4 allocation must contain four peer addresses")
     hip = load_hip_runtime()
     hip.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
@@ -75,15 +93,21 @@ def release(rank, group, device, *allocations):
     torch.cuda.synchronize(device)
     dist.barrier(group=group)
     failures = []
-    for table in allocations:
+    if borrowed is not None:
+        for ptr in borrowed.values():
+            rc = hip.hipIpcCloseMemHandle(ptr)
+            if rc:
+                failures.append(f"hipIpcCloseMemHandle(graph)={rc}")
+        borrowed.clear()
+    for table, offset in tables:
         for peer, ptr in enumerate(table):
             if peer != rank:
-                rc = hip.hipIpcCloseMemHandle(ptr)
+                rc = hip.hipIpcCloseMemHandle(ptr - offset)
                 if rc:
                     failures.append(f"hipIpcCloseMemHandle({peer})={rc}")
     dist.barrier(group=group)
-    for table in allocations:
-        rc = hip.hipFree(table[rank])
+    for table, offset in tables:
+        rc = hip.hipFree(table[rank] - offset)
         table.clear()
         if rc:
             failures.append(f"hipFree({rank})={rc}")
