@@ -235,9 +235,9 @@ a warmup builds are the ones its graph capture finds.
   the residual streams (and their sum-of-squares partials) ping-ponging between two buffers, then advances the epoch.
 - **Build keys** (`gfx950/config.MonoBuild`): the weight format, cache strides (`req_to_token`, the verify scratch, the MRoPE
   position stride), the mamba slot map's width and the SSM state dtype (f32, or bf16 with
-  `SGLANG_MAMBA_SSM_DTYPE=bfloat16`) are compile-time constants. The pools do not exist at build, so each batch
-  size's launches compile at its first forward (the decode graph runner's eager warmup), and FlyDSL keeps them in
-  its disk cache, so a restart with the same pool layout loads them. Building tables or kernels inside a capture
+  `SGLANG_MAMBA_SSM_DTYPE=bfloat16`) are compile-time constants. The pools do not exist at build, so the
+  launches of every served batch size compile, in parallel, at the first forward (the decode graph runner's eager
+  warmup), and FlyDSL keeps them in its disk cache, so a restart with the same pool layout loads them. Building tables or kernels inside a capture
   raises.
 - **CUDA graphs**: captured batches within the checkpoint's request limit run the launches. The wider graphs
   and eager steps outside the covered widths run SGLang's forward.

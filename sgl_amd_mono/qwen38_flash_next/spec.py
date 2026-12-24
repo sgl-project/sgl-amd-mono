@@ -460,6 +460,7 @@ def _build(model, hf_config, ctx) -> _Built:
         device=m.embed_tokens.weight.device,
         fault=guard.fault_injection(0),
         block_fp8=block_fp8,
+        batch_sizes=sorted(w // TOKENS for w in ctx.widths),
     )
     runner.set_deadline(ctx.deadline_s)
     built = _Built(model, runner)
@@ -468,14 +469,14 @@ def _build(model, hf_config, ctx) -> _Built:
 
         check.weights(model, kinds, block_fp8=block_fp8)
     # The launches compile the cache strides in, and SGLang sizes the caches after
-    # the build: each batch size's launches compile at its first forward (the
-    # decode graph runner's eager warmup), then come from FlyDSL's disk cache.
+    # the build: the first forward (the decode graph runner's eager warmup) compiles
+    # every batch size's launches, then they come from FlyDSL's disk cache.
     logger.info(
-        "Qwen3.8-Flash-Next monokernel (%s): %d launches a verify step; each batch size "
-        "of %s compiles at its first forward (minutes on a cold FlyDSL cache)",
+        "Qwen3.8-Flash-Next monokernel (%s): %d launches a verify step; the first forward "
+        "compiles those of batch sizes %s (minutes on a cold FlyDSL cache)",
         "block-FP8" if block_fp8 else "MXFP4",
         len(runner.plans),
-        sorted(w // TOKENS for w in ctx.widths),
+        list(runner.batch_sizes),
     )
     return built
 
