@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The prefill top-16 of a step (or a micro-batch) in one call: the one-GPU block scores of every prefill row
 (``score_prefill.nvfp4_index_score_prefill``: 128-row tiles on small work, else 512-row tiles) and their top-16 ids
-(``topk.index_topk_prefill_indices``: a window tile per ``max_seq_len``). The ids are ``reference.topk_reference``
+(``topk.index_topk_prefill_indices``: a window tile per ``max_seq_len``). The ids are the top 16 blocks
 of the scores. An entry (``sgl_amd_mono.minimax_m31.ops.common.warm_up``): its first call compiles every variant the served sizes reach.
 """
 
@@ -10,8 +10,8 @@ import torch
 
 from sgl_amd_mono.minimax_m31.ops.common.warm_up import entry
 
+from .constants import BLK, TOPK, D, score_width
 from .host_stream import current_stream
-from .reference import BLK, TOPK, D, score_width
 from .score_prefill.host import nvfp4_index_score_prefill
 from .topk.host import index_topk_prefill_indices
 from .topk.prefill_kernel import PREFILL_STRIPS
@@ -64,7 +64,7 @@ def index_prefill_top16(
     ``topk_idx``, -1 past a row's block count; returns ``topk_idx``.
 
     Args:
-        score: the scores' workspace ``[H, rows, >= reference.score_width(max_seq_len)]`` fp32 (default: allocated
+        score: the scores' workspace ``[H, rows, >= score_width(max_seq_len)]`` fp32 (default: allocated
             per call).
         stream: the launch stream (default the current one).
     """

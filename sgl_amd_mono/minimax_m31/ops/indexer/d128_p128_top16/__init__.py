@@ -14,5 +14,5 @@ dim 128, 128-token blocks (one index page each), top-16 blocks.
 - ``split4``: the decode indexer split over four GPUs on the rank-owned index
   cache (rank r holds the blocks b % 4 == r).
 
-The contract is ``reference.py``.
+Reference checks live under ``test/kernels/indexer/d128_p128_top16``.
 """

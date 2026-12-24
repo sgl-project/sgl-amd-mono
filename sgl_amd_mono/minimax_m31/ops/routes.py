@@ -39,7 +39,6 @@ OPS = {
     "gemm.minimax_m31.mxfp8.n50016_k6144": "gemm.mxfp8_n50016_k6144",
     "gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144": "gemm.qkv_peer_slab_n10240_k6144.gfx950",
     "indexer.minimax_m31.nvfp4.d128_p128_top16.prefill_top16": "indexer.d128_p128_top16.prefill_top16",
-    "indexer.minimax_m31.nvfp4.d128_p128_top16.reference": "indexer.d128_p128_top16.reference",
     "indexer.minimax_m31.nvfp4.d128_p128_top16.score_decode": "indexer.d128_p128_top16.score_decode",
     "indexer.minimax_m31.nvfp4.d128_p128_top16.split4_host": "indexer.d128_p128_top16.split4.host",
     "indexer.minimax_m31.nvfp4.d128_p128_top16.wide_top16": "indexer.d128_p128_top16.topk.m31_wide_top16",
