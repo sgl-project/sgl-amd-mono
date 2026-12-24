@@ -437,7 +437,7 @@ def _run_workers(items, workers, on_progress, failed) -> list:
     cmd = [
         sys.executable,
         "-c",
-        "from sgl_amd_mono.ops.common.warm_up import _worker_main; _worker_main()",
+        "from sgl_amd_mono.minimax_m31.ops.common.warm_up import _worker_main; _worker_main()",
     ]
     errors, done = [], set()
     try:

@@ -18,7 +18,7 @@ Behavior matches upstream; formatting and type annotations differ only to
 satisfy aiter's lint.
 
 Example:
-    >>> from sgl_amd_mono.ops.common import buffer_ops
+    >>> from sgl_amd_mono.minimax_m31.ops.common import buffer_ops
     >>> from flydsl.expr import arith
     >>>
     >>> rsrc = buffer_ops.create_buffer_resource(A)

@@ -4,12 +4,12 @@
 import pytest
 import torch
 
-from sgl_amd_mono.ops.common.shuffle import (
+from sgl_amd_mono.minimax_m31.ops.common.shuffle import (
     e8m0_shuffle,
     shuffle_scale_a16w4,
     shuffle_weight,
 )
-from sgl_amd_mono.ops.common.warm_up import _build, _spec
+from sgl_amd_mono.minimax_m31.ops.common.warm_up import _build, _spec
 
 
 def test_mxfp8_weight_tile_bytes():
