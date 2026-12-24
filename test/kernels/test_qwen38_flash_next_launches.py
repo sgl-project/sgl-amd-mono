@@ -5,7 +5,7 @@ with the PLE, [4-7], [8-11] with the final mixer) and the MTP head, on pools of
 SGLang's shapes with random state, with an 8-slot and SGLang's 4-slot index-key
 ring (``RINGS``). Verify steps (prelude, PLE, middle, final-mixer
 launches, MRoPE positions) and both draft modes cover 1–8 MXFP4
-requests (1 and 8 in quick CI) and 1–2 FP8 requests, with a padded verify
+requests (1, 2 and 8 in quick CI) and 1–2 FP8 requests, with a padded verify
 case per format. Every step leaves the error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's
 ring, its scratch rows), also from a CUDA graph, which replays an unpadded step
@@ -68,7 +68,8 @@ BASES = [64 + sum((c + L + 127) // 64 * 64 for c in CONTEXTS[:r]) for r in range
 
 def _requests(max_reqs):
     if os.environ.get("MONO_CI_QUICK_KERNELS"):
-        return (1, max_reqs)
+        # 1 and 2 requests have their own MXFP4 verify schedules
+        return sorted({1, 2, max_reqs})
     return range(1, max_reqs + 1)
 
 
