@@ -491,6 +491,7 @@ MODELS = {
             "gemm/concat_bf16",
             "gemm/mxfp8",
             "moe/h6144_i768_e128_top4",
+            "norm/allreduce_gemma_bf16_h6144",
         ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
         "microbench": [],
