@@ -20,9 +20,15 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.minimax_m31.ops.common import buffer_ops
-from sgl_amd_mono.minimax_m31.ops.gemm.common.mxfp8_gemm_4wave import _acc_read, _cvt_pk_bf16
-from sgl_amd_mono.minimax_m31.ops.gemm.common.mxfp8_gemm_decode import _pack8, _pin_accumulators
 from sgl_amd_mono.minimax_m31.ops.gemm.bf16_n50016_k6144.publish import SYS_CM, flag_add
+from sgl_amd_mono.minimax_m31.ops.gemm.common.mxfp8_gemm_4wave import (
+    _acc_read,
+    _cvt_pk_bf16,
+)
+from sgl_amd_mono.minimax_m31.ops.gemm.common.mxfp8_gemm_decode import (
+    _pack8,
+    _pin_accumulators,
+)
 
 from .reference import K, N
 
