@@ -108,8 +108,8 @@ def _why_not(model, step_logits) -> str | None:
         return "no fp32 step logits"
     if step_logits.shape[1] > markov.MAX_STEPS:
         return f"{step_logits.shape[1]} draft steps, the kernel's at most {markov.MAX_STEPS}"
-    if step_logits.shape[-1] != head.vocab_size:
-        return f"step logits {step_logits.shape[-1]} wide, not the vocab's {head.vocab_size}"
+    if step_logits.shape[-1] != part:
+        return "step logits gathered whole, not on the shards"
     if shard.org_vocab_start != group.rank_in_group * part or part % 4:
         return f"vocab shards of {part} not at the ranks' multiples of the partition"
     return None
@@ -137,7 +137,6 @@ class _Sampler:
             group.rank_in_group,
             group.world_size,
             device,
-            gamma,
             self.width,
         )
         self.ops = markov.ops()
@@ -145,12 +144,12 @@ class _Sampler:
     def block(self, base_logits, anchor, temps, noise, out, step_logits):
         """Every step of a [bs, gamma, padded] base logits block: tokens to ``out``
         ([bs * gamma]), the sampled sequences' step logits to ``step_logits``
-        ([bs, gamma, vocab])."""
+        ([bs, gamma, padded])."""
         x = self.exchange
         self.ops.markov_block(
             base_logits, self.embed, self.head, anchor, temps, noise.offset,
             int(noise.key), self.vocab_start, out, self.gamma, x.tok, x.control, x.peers,
-            x.rank, step_logits, self.width, self.deadline_s,
+            x.rank, step_logits, self.deadline_s,
         )  # fmt: skip
 
     def step(self, hidden_states, anchor_tokens):

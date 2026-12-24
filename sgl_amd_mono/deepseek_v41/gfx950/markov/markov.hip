@@ -2,7 +2,7 @@
 // Adapted from AKLR (https://github.com/AMD-AGI/AKLR, MIT, Copyright (C) 2025-2026 Advanced Micro Devices, Inc.).
 // A sampled DSpark draft's Markov block on this rank's vocab shard as SGLang's MarkovSampleStep, every step in one
 // launch: each step's bias GEMV, Philox Gumbel-max scores and the shard's bests, the ranks' bests swapped through
-// peer buffers, and after the last step the sampled sequences' step logits of every rank's shard gathered whole.
+// peer buffers; the sampled sequences' step logits stay on this rank's shard, where SGLang's accept reads them.
 #include <climits>
 #include <cstdint>
 
@@ -35,8 +35,7 @@ constexpr int MAX_STEPS     = 8;
 constexpr int MAX_BLOCKS    = 256; // a block a CU at most: a TP2 shard's 64640 rows are 253
 constexpr int POLL_ONE      = 8;   // a step's records a lane of wave 0, one sequence (every rank's blocks: at most 512)
 // the exchange buffer: every block's step record, 8 B each [launch parity 2][step][sequence][source rank][block]
-// (markov.py's EXCHANGE_BYTES), then the rank's step logits [MAX_SEQ, gamma, part] f32
-constexpr int EXCHANGE_BYTES = 2 * MAX_STEPS * MAX_SEQ * MAX_TP * MAX_BLOCKS * 8;
+// (__init__.py's EXCHANGE_BYTES)
 // a record: the candidate key (ordered score bits, then the inverted global index) above a 15-bit launch tag
 constexpr int      TAG_BITS = 15;
 constexpr uint64_t TAG_MASK = (1ull << TAG_BITS) - 1;
@@ -53,13 +52,13 @@ struct Params {
     const float    *temps; // [nseq]
     int64_t        *offset;
     uint32_t        key_lo, key_hi;
-    int             vocab_start, width, padded, gamma, nseq, blocks, rank, tp, part, vocab;
+    int             vocab_start, width, padded, gamma, nseq, blocks, rank, tp;
     int64_t        *out; // sequence s's token of step t at out[s * out_stride + t]
     int64_t         out_stride;
     int64_t        *tok;      // [nseq] the last step's tokens
     uint32_t       *counts; // [blocks] each block's launches
-    float          *whole; // sequence s's step t row at whole + s * whole_seq_stride + t * whole_step_stride, [vocab]
-    int64_t         whole_seq_stride, whole_step_stride;
+    float          *step_logits; // sequence s's step t row at step_logits + s * seq_stride + t * row_stride, [padded]
+    int64_t         seq_stride, row_stride;
     void           *recv[MAX_TP]; // every rank's exchange buffer
     uint64_t        deadline_ticks;
 };
@@ -289,7 +288,6 @@ markov_block_kernel(const Params p) {
     const uint32_t count  = s_count;
     const uint64_t tag    = 1 + count % static_cast<uint32_t>(TAG_MASK); // never 0; the launch two back differs
     const int      parity = static_cast<int>(count & 1u);
-    float         *slab   = reinterpret_cast<float *>(static_cast<char *>(p.recv[p.rank]) + EXCHANGE_BYTES);
     uint64_t      *mine   = static_cast<uint64_t *>(p.recv[p.rank]);
     const int      polls  = nseq * p.tp * p.blocks; // records a step, at most 4 a thread
     MARKOV_STAMP(1);
@@ -319,8 +317,8 @@ markov_block_kernel(const Params p) {
                 const int r = lane * ROWS_PER_PASS + grp, v = blockIdx.x * BLOCK_ROWS + r;
                 if (v < p.padded) {
                     const float value = sbase[step][0][r] + (v < p.width ? round_bf16(own) : 0.0f);
-                    if (stemp[0] != 0.0f) { // a sampled sequence's step logits, for the gather
-                        slab[static_cast<int64_t>(step) * p.part + v] = value;
+                    if (stemp[0] != 0.0f) { // a sampled sequence's step logits
+                        p.step_logits[step * p.row_stride + v] = value;
                     }
                     if (v < p.width) {
                         best = select_key(stemp[0], snoise[0][r], value);
@@ -366,8 +364,8 @@ markov_block_kernel(const Params p) {
                     if (v < p.padded) {
                         const float bias  = v < p.width ? round_bf16(sv[seq][r]) : 0.0f;
                         const float value = sbase[step][seq][r] + bias;
-                        if (stemp[seq] != 0.0f) { // a sampled sequence's step logits, for the gather
-                            slab[(static_cast<int64_t>(seq) * p.gamma + step) * p.part + v] = value;
+                        if (stemp[seq] != 0.0f) { // a sampled sequence's step logits
+                            p.step_logits[seq * p.seq_stride + step * p.row_stride + v] = value;
                         }
                         if (v < p.width) {
                             best = select_key(stemp[seq], snoise[seq][r], value);
@@ -380,9 +378,6 @@ markov_block_kernel(const Params p) {
                     }
                 }
             }
-        }
-        if (step + 1 == p.gamma) { // every step's logits stored before the last step's records: the gather reads them
-            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
         }
         __syncthreads();
         MARKOV_STAMP(2 + 5 * step);
@@ -554,25 +549,6 @@ markov_block_kernel(const Params p) {
             p.offset[0] = offset + 1;
         }
     }
-    // the last step's records came after every rank's step logits: gather the sampled sequences' rows
-    for (int seq = 0; seq < nseq; ++seq) {
-        if (p.temps[seq] == 0.0f) {
-            continue;
-        }
-        for (int rs = 0; rs < p.gamma * p.tp; ++rs) {
-            const int       step = rs / p.tp, src = rs % p.tp;
-            const int       start = src * p.part;
-            const int       quads = min(p.part, p.vocab - start) / 4;
-            const uint32x4 *from  = reinterpret_cast<const uint32x4 *>(
-                                       static_cast<const char *>(p.recv[src]) + EXCHANGE_BYTES) +
-                                   (static_cast<int64_t>(seq) * p.gamma + step) * (p.part / 4);
-            uint32x4 *to = reinterpret_cast<uint32x4 *>(p.whole + seq * p.whole_seq_stride +
-                                                        step * p.whole_step_stride + start);
-            for (int i = blockIdx.x * THREADS + threadIdx.x; i < quads; i += p.blocks * THREADS) {
-                to[i] = load_nt(from + i);
-            }
-        }
-    }
 }
 
 void check(const at::Tensor &t, const at::Tensor &ref, at::ScalarType dtype, const char *name) {
@@ -585,12 +561,12 @@ void check(const at::Tensor &t, const at::Tensor &ref, at::ScalarType dtype, con
 // base [nseq, gamma, padded] bf16 (unit inner stride), embed [vocab, 256], head [width, 256] bf16, anchor / tok
 // [nseq] int64, temps [nseq] f32, offset [1] int64 (advanced once), out int64 (sequence s's step t token at
 // s * out_stride + t), control int32 [blocks] (zeroed once), peers [tp] int64 on the host: every
-// rank's exchange buffer; whole [nseq, gamma, vocab] f32 (any outer strides): a sampled sequence's step logits,
-// every rank's shard of part columns
+// rank's exchange buffer; step_logits [nseq, gamma, padded] f32 (any outer strides): a sampled sequence's step
+// logits on this rank's shard
 void markov_block(const at::Tensor &base, const at::Tensor &embed, const at::Tensor &head, const at::Tensor &anchor,
                   const at::Tensor &temps, at::Tensor &offset, int64_t key, int64_t vocab_start, at::Tensor &out,
                   int64_t out_stride, at::Tensor &tok, at::Tensor &control, const at::Tensor &peers, int64_t rank,
-                  at::Tensor &whole, int64_t part, double deadline_s) {
+                  at::Tensor &step_logits, double deadline_s) {
     const int64_t nseq  = base.size(0);
     const int64_t width = head.size(0);
     TORCH_CHECK(base.dim() == 3 && nseq >= 1 && nseq <= MAX_SEQ && base.size(1) >= 1 && base.size(1) <= MAX_STEPS,
@@ -609,16 +585,14 @@ void markov_block(const at::Tensor &base, const at::Tensor &embed, const at::Ten
     check(out, base, at::kLong, "out");
     check(tok, base, at::kLong, "tok");
     check(control, base, at::kInt, "control");
-    check(whole, base, at::kFloat, "whole");
+    check(step_logits, base, at::kFloat, "step_logits");
     TORCH_CHECK(peers.device().is_cpu() && peers.scalar_type() == at::kLong && peers.numel() >= 1 &&
                     peers.numel() <= MAX_TP,
                 "peers: every rank's exchange buffer (int64, host)");
-    const int64_t gamma = base.size(1), vocab = whole.size(2);
-    TORCH_CHECK(whole.dim() == 3 && whole.size(0) >= nseq && whole.size(1) == gamma, "whole [nseq, gamma, vocab]");
-    TORCH_CHECK(part % 4 == 0 && vocab % 4 == 0 && whole.stride(0) % 4 == 0 && whole.stride(1) % 4 == 0 &&
-                    reinterpret_cast<uintptr_t>(whole.data_ptr()) % 16 == 0 && base.size(2) <= part,
-                "16 B aligned rows and shards, the padded shard within part");
-    TORCH_CHECK(peers.numel() * part >= vocab && (peers.numel() - 1) * part < vocab, "the shards tile the vocab");
+    const int64_t gamma = base.size(1);
+    TORCH_CHECK(step_logits.dim() == 3 && step_logits.size(0) >= nseq && step_logits.size(1) == gamma &&
+                    step_logits.size(2) == base.size(2),
+                "step_logits [nseq, gamma, padded]");
     Params p{};
     p.logits        = static_cast<const bfloat16 *>(base.data_ptr());
     p.logits_stride = base.stride(0);
@@ -643,15 +617,13 @@ void markov_block(const at::Tensor &base, const at::Tensor &embed, const at::Ten
     TORCH_CHECK(nseq > 1 || peers.numel() * p.blocks <= POLL_ONE * WAVE, "one sequence's records on wave 0");
     p.rank             = static_cast<int>(rank);
     p.tp               = static_cast<int>(peers.numel());
-    p.part             = static_cast<int>(part);
-    p.vocab            = static_cast<int>(vocab);
     p.out              = out.data_ptr<int64_t>();
     p.out_stride       = out_stride;
     p.tok              = tok.data_ptr<int64_t>();
     p.counts           = reinterpret_cast<uint32_t *>(control.data_ptr<int>());
-    p.whole            = whole.data_ptr<float>();
-    p.whole_seq_stride = whole.stride(0);
-    p.whole_step_stride = whole.stride(1);
+    p.step_logits      = step_logits.data_ptr<float>();
+    p.seq_stride       = step_logits.stride(0);
+    p.row_stride       = step_logits.stride(1);
     p.deadline_ticks   = static_cast<uint64_t>(deadline_s * 1e8); // the 100 MHz realtime clock
     for (int r = 0; r < p.tp; ++r) {
         p.recv[r] = reinterpret_cast<void *>(peers.data_ptr<int64_t>()[r]);
@@ -675,6 +647,6 @@ void markov_block(const at::Tensor &base, const at::Tensor &embed, const at::Ten
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
     m.def("markov_block(Tensor base, Tensor embed, Tensor head, Tensor anchor, Tensor temps, Tensor(a!) offset, "
           "int key, int vocab_start, Tensor(b!) out, int out_stride, Tensor(c!) tok, Tensor(d!) control, "
-          "Tensor peers, int rank, Tensor(e!) whole, int part, float deadline_s) -> ()");
+          "Tensor peers, int rank, Tensor(e!) step_logits, float deadline_s) -> ()");
     m.impl("markov_block", at::kCUDA, &markov_block);
 }

@@ -1,5 +1,5 @@
 """Check the sampled DSpark Markov block (gfx950/markov, one launch) against SGLang's arithmetic (torchrun,
-TP2 to TP8): the tokens on every rank alike, the whole step logits of the sampled rows (a
+TP2 to TP8): the tokens on every rank alike, this rank's shard of the sampled rows' step logits (a
 temperature-0 row's left unwritten) and the noise counter, eager and under graph replay; and
 the draft sampler's block (draft_sampler) against SGLang's ``draft_markov_block`` on a TP-sharded
 ``DSparkV4MarkovHead``."""
@@ -31,7 +31,7 @@ class _Group:
 def against_sglang(rank, tp, cpu, dev, w1, w2, gamma) -> list:
     """The draft sampler's block (``draft_sampler._Sampler``) vs SGLang's
     ``draft_markov_block`` on the head SGLang builds when markov_w2 is TP-sharded, at
-    every batch size the kernels serve: tokens bitwise, the sampled rows' whole step logits
+    every batch size the kernels serve: tokens bitwise, the sampled rows' step logits on the shard
     within a bias rounding, a temperature-0 row's unwritten, the noise counter advanced
     once. -> the failing batch sizes."""
     from sglang.srt.distributed.device_communicators.vocab_gather import (
@@ -77,7 +77,7 @@ def against_sglang(rank, tp, cpu, dev, w1, w2, gamma) -> list:
     )
     key, top = 0x0FED_CBA9_8765, markov.MAX_SEQUENCES
     noise = DraftNoise(key=key, offset=torch.zeros(1, dtype=torch.int64, device=dev))
-    step_logits = torch.zeros(top, gamma, VOCAB, dtype=torch.float32, device=dev)
+    step_logits = torch.zeros(top, gamma, part, dtype=torch.float32, device=dev)
     why = draft_sampler._why_not(model, step_logits)
     if why is not None:
         return [f"the static rules refuse the head: {why}"]
@@ -94,21 +94,21 @@ def against_sglang(rank, tp, cpu, dev, w1, w2, gamma) -> list:
         anchor = torch.randint(0, VOCAB, (bs,), generator=g, device=dev).long()
         temps = torch.tensor([1.0, 0.0, 0.7, 1.3][:bs], device=dev)
         offset = torch.randint(0, 1 << 30, (1,), generator=g, device=dev)
-        want_logits = torch.empty(bs, gamma, VOCAB, dtype=torch.float32, device=dev)
+        want_logits = torch.empty(bs, gamma, part, dtype=torch.float32, device=dev)
         want, _ = draft_markov_block(
             markov_head=head, base_logits=base, anchor_tokens=anchor, draft_hidden=None,
             step_temperatures=temps, noise=DraftNoise(key=key, offset=offset.clone()),
             tp_sync=_NoSync(), logits_out=want_logits, greedy_draft=False,
+            sharded_accept=True,
         )  # fmt: skip
         got_logits = torch.zeros_like(want_logits)
         got = torch.empty(bs * gamma, dtype=torch.int64, device=dev)
         n = DraftNoise(key=key, offset=offset.clone())
         sampler.block(base, anchor, temps, n, got, got_logits)
         torch.cuda.synchronize()
-        whole = group.all_gather(base.float(), dim=-1)[..., :VOCAB]
         sampled = temps != 0
         # the bias GEMV sums in another order: a bf16 rounding flip of the bias now and then
-        bias = (want_logits - whole).abs()[sampled]
+        bias = (want_logits - base.float()).abs()[sampled]
         apart = (got_logits - want_logits).abs()[sampled]
         bad = []
         if not torch.equal(got.view(bs, gamma), want.long()):
@@ -187,7 +187,7 @@ def main():
     part = padded = VOCAB // tp
     vocab_start = rank * part
     w2s = w2[vocab_start : vocab_start + part]
-    ops, x = markov.ops(), markov.Exchange(cpu, rank, tp, dev, gamma, part)
+    ops, x = markov.ops(), markov.Exchange(cpu, rank, tp, dev, part)
     for bs in range(1, markov.MAX_SEQUENCES + 1):
         gr = torch.Generator(device=dev).manual_seed(100 + 13 * rank + bs)
         base = (torch.randn(bs, gamma, padded, generator=gr, device=dev) * 3).bfloat16()
@@ -200,30 +200,24 @@ def main():
         )
         temps = torch.tensor([1.0, 0.0, 0.7, 1.3][:bs], device=dev)
         offset0 = 17 * bs
-        want, shard_logits = reference(
+        want, want_logits = reference(
             base, w1, w2s, anchor, temps, key, offset0, vocab_start, None
         )
-        every = [torch.empty_like(shard_logits) for _ in range(tp)]
-        dist.all_gather(every, shard_logits)
-        want_logits = torch.cat(every, dim=2)
-        every = [torch.empty_like(base) for _ in range(tp)]
-        dist.all_gather(every, base)
-        whole_base = torch.cat(every, dim=2).float()
         sampled = temps != 0
         offset = torch.tensor([offset0], dtype=torch.int64, device=dev)
         out = torch.zeros(bs * gamma, dtype=torch.int64, device=dev)
-        logits = torch.zeros(bs, gamma, VOCAB, dtype=torch.float32, device=dev)
+        logits = torch.zeros(bs, gamma, padded, dtype=torch.float32, device=dev)
 
         def block():
             ops.markov_block(
                 base, w1, w2s, anchor, temps, offset, key, vocab_start, out, gamma,
-                x.tok, x.control, x.peers, rank, logits, part, 20.0,
+                x.tok, x.control, x.peers, rank, logits, 20.0,
             )  # fmt: skip
 
         block()
         torch.cuda.synchronize()
         bad_tok = int((out.view(bs, gamma) != want).sum())
-        bias = (want_logits - whole_base).abs()[sampled]
+        bias = (want_logits - base.float()).abs()[sampled]
         apart = (logits - want_logits).abs()[sampled]
         bad_logit = int((apart > bias * 2**-7 + 1e-6).sum()) + int(
             logits[~sampled].count_nonzero()
