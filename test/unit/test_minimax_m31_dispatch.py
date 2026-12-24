@@ -10,6 +10,15 @@ from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8
 from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
 
 
+def test_negotiated_shapes_require_every_mode_and_producer(monkeypatch):
+    assert gemm.tuned_shapes() == mxfp8.SHAPES
+    assert not gemm.tuned_shapes(torch.float16)
+    for key in mxfp8.ROUTES.copy():
+        with monkeypatch.context() as mp:
+            mp.delitem(mxfp8.ROUTES, key)
+            assert (key.n, key.k) not in gemm.tuned_shapes()
+
+
 def test_all_route_boundaries_are_reachable():
     for key, rows in mxfp8.ROUTES.items():
         assert mxfp8.covers(key.n, key.k)
@@ -63,6 +72,7 @@ def test_reject_overlap_and_keep_gaps_on_original_layout(monkeypatch):
     assert mxfp8.lookup(key, 24) is None
     assert mxfp8.lookup(key, 32) == rows[1]
     assert not mxfp8.covers(key.n, key.k)
+    assert gemm.tuned_shapes() == mxfp8.SHAPES - {(key.n, key.k)}
     assert mxfp8.covers(key.n, key.k, row.last)
     weight = torch.empty((key.n, key.k), dtype=torch.float8_e4m3fn, device="meta")
     scale = torch.empty((key.n, key.k // 32), dtype=torch.uint8, device="meta")

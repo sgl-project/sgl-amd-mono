@@ -83,7 +83,9 @@ _PRELOAD_HINTS = {
 
 def tuned_shapes(out_dtype: torch.dtype = torch.bfloat16) -> frozenset[tuple[int, int]]:
     """Only these weights may be converted to the packed TP4 layout."""
-    return mxfp8.SHAPES if out_dtype == torch.bfloat16 else frozenset()
+    if out_dtype != torch.bfloat16:
+        return frozenset()
+    return frozenset(shape for shape in mxfp8.SHAPES if mxfp8.covers(*shape))
 
 
 # Graph and eager rows share the same tuple until a mode has its own tuning.
