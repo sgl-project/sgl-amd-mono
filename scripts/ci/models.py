@@ -489,6 +489,7 @@ MODELS = {
             "attention/draft_prefix_commit_d128",
             "attention/draft_prefix_gqa16_d128",
             "attention/pack_nvfp4_prefill",
+            "attention/sparse_prefill_gqa16_d128_p128_top16",
             "comm/all_to_all_n50016_ranks4",
             "comm/sdma_push_ranks4",
             "gemm/concat_bf16",
