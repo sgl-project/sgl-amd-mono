@@ -488,8 +488,11 @@ MODELS = {
         "standalone_ops": [
             "attention/draft_prefix_commit_d128",
             "attention/pack_nvfp4_prefill",
+            "gemm/bf16_n50016_k6144",
             "gemm/concat_bf16",
             "gemm/mxfp8",
+            "gemm/mxfp8_n50016_k6144",
+            "gemm/n200064_k256",
         ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
         "microbench": [],
