@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Body of one slurm_launch.sh job: one model's checks on a whole MI355X node.
 #
-# Fetches the PR and base commits onto node-local scratch (the shared home is too
-# slow to hold checkouts), copies in the CI scripts the runner checked out from
+# Fetches the PR merged into its base branch (merge_pr.sh) and the base branch onto
+# node-local scratch (the shared home is too slow to hold checkouts), copies in the CI
+# scripts the runner checked out from
 # the base branch (so a PR cannot change what runs outside the container), starts
 # the SGLang ROCm container and runs scripts/ci/run_model.py in it. The run's
 # out/ (result.json, logs) goes back to $CI_RUN_DIR/out.tgz on shared storage.
@@ -49,14 +50,6 @@ finish() {
 trap finish EXIT
 set -e
 
-checkout() {  # DIR SHA: the commit's tree, fetched by SHA (a fork's PR head via refs/pull)
-    git init -q "$1"
-    git -C "$1" fetch -q --depth 1 "$CI_REPO" "$2" \
-        || git -C "$1" fetch -q "$CI_REPO" "refs/pull/${CI_PR:?}/head"
-    git -C "$1" -c advice.detachedHead=false checkout -q "$2"
-    echo "[mono-ci-job] $(basename "$1"): $(git -C "$1" log -1 --format='%h %s')"
-}
-
 mkdir -p "$WS/out" "$WS/harness/scripts" "$CACHE"
 cp -a "$CI_HARNESS" "$WS/harness/scripts/ci"
 
@@ -101,8 +94,11 @@ done
 # CI_STAGE_ONLY=1: fill the mirror and stop (staging a node ahead of the CI)
 [[ -n "${CI_STAGE_ONLY:-}" ]] && exit 0
 
-checkout "$WS/pr" "$CI_PR_SHA"
-checkout "$WS/base" "$CI_BASE_SHA"
+bash "$CI_HARNESS/merge_pr.sh" "$WS/pr" "$CI_REPO" "$CI_BASE_SHA" "$CI_PR_SHA"
+bash "$CI_HARNESS/merge_pr.sh" "$WS/base" "$CI_REPO" "$CI_BASE_SHA" "$CI_BASE_SHA"
+for sha in "$CI_PR_SHA" "$CI_BASE_SHA"; do
+    echo "[mono-ci-job] merged: $(git -C "$WS/pr" log -1 --format='%h %s' "$sha")"
+done
 
 mkdir -p "$MONOKERNEL_OFF_REF_SHARED"
 

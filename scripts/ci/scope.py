@@ -131,6 +131,16 @@ def models_for(files):
     return {"common": ("no model package changed", False, False)}
 
 
+def merge_rule(base, conflicts):
+    """Whether the PR merges into its base branch (``conflicts``: None if it does): the
+    jobs test the two merged."""
+    if conflicts is None:
+        return "pass", f"every job tests the PR merged into {base}"
+    names = ", ".join("`{}`".format(f.replace("`", "'")) for f in conflicts[:10])
+    more = f" and {len(conflicts) - 10} more files" * (len(conflicts) > 10)
+    return "fail", f"conflicts with {base}" + (f" in {names}{more}" if names else "")
+
+
 def codeowners_rule(files):
     """The rule: do not modify .github/CODEOWNERS. A new model's added owner line
     (the PR template asks for one) is left to the reviewer; any other edit fails."""
@@ -200,6 +210,8 @@ def main():
     ap.add_argument("--title", required=True)
     ap.add_argument("--pr-dir", required=True)
     ap.add_argument("--models", default="", help="comma-separated: run these instead")
+    ap.add_argument("--base", default="its base branch", help="merged into this")
+    ap.add_argument("--conflicts", help="they conflict: a file with merge_pr.sh's list")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -218,6 +230,10 @@ def main():
         k: {"why": why, "checks": checks_for(k, "pr", speed, accuracy)}
         for k, (why, speed, accuracy) in models.items()
     }
+    conflicts = None
+    if args.conflicts:
+        conflicts = Path(args.conflicts).read_text().splitlines()
+        models = {}  # nothing to test
     m = TITLE.match(args.title)
     title_type = m.group(1) if m else ""
     scope = {
@@ -225,6 +241,7 @@ def main():
         "title_type": title_type,
         "needs_gain": title_type in GAIN_TYPES,
         "rules": {
+            "merge": merge_rule(args.base, conflicts),
             "codeowners": codeowners_rule(files),
             "doc": doc_rule(files, Path(args.pr_dir)),
             "new_model": new_model_rule(files),
@@ -242,7 +259,8 @@ def main():
                 if k != "common"
             ]
             f.write(f"matrix={json.dumps(matrix)}\n")
-            f.write(f"common_checks={','.join(models['common']['checks'])}\n")
+            common = models.get("common", {"checks": []})["checks"]
+            f.write(f"common_checks={','.join(common)}\n")
             f.write(f"has_models={str(bool(matrix)).lower()}\n")
             f.write(f"title_type={title_type}\n")
 

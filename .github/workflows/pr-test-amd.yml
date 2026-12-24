@@ -140,37 +140,47 @@ jobs:
           [[ "$(jq -r .state pr.json)" == open ]] || { echo "PR #$PR is not open"; exit 1; }
           pr_sha="${EVENT_SHA:-$(jq -r .head.sha pr.json)}"
           base_ref="$(jq -r .base.ref pr.json)"
-          # The PR's merge-base, not the base branch's tip: the base side then holds
-          # exactly what the PR started from, and the comparison is the PR's own diff.
-          base_sha="$(gh api "repos/$REPO/compare/$base_ref...$pr_sha" --jq .merge_base_commit.sha 2>/dev/null || true)"
-          [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || base_sha="$(gh api "repos/$REPO/commits/$base_ref" --jq .sha)"
+          # The base branch as it is now. The jobs test the PR merged into it, and compare
+          # that with it: the comparison is the PR's own diff.
+          base_sha="$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$REPO" "refs/heads/$base_ref" | cut -f1)"
           jq -r .title pr.json > title.txt
           gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[]' | jq -s . > files.json
           {
             echo "pr=$PR"
             echo "pr_sha=$pr_sha"
+            echo "base_ref=$base_ref"
             echo "base_sha=$base_sha"
           } >> "$GITHUB_OUTPUT"
           echo "PR #$PR head $pr_sha, base $base_ref at $base_sha: $(cat title.txt)"
 
       # Read only: scope.py looks for model READMEs; nothing from the PR runs here.
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.pr.outputs.pr_sha }}
-          path: pr
-          persist-credentials: false
-          allow-unsafe-pr-checkout: true
+      - name: Merge the PR into its base branch
+        id: merge
+        env:
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          PR_SHA: ${{ steps.pr.outputs.pr_sha }}
+        run: |
+          rc=0
+          bash harness/scripts/ci/merge_pr.sh pr "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            "$BASE_SHA" "$PR_SHA" > conflicts.txt || rc=$?
+          (( rc == 0 || rc == 3 )) # 3: they conflict, which the report says
+          echo "conflict=$([[ $rc == 3 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Scope
         id: scope
         env:
           MODELS: ${{ inputs.models }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          CONFLICTS: ${{ steps.merge.outputs.conflict == 'true' && 'conflicts.txt' || '' }}
         run: |
+          base="\`$BASE_REF\` at \`${BASE_SHA:0:7}\` ($(git -C pr log -1 --format=%cs "$BASE_SHA"))"
           python3 harness/scripts/ci/scope.py --files files.json --title "$(cat title.txt)" \
-            --pr-dir pr --models "$MODELS" --out scope.json
+            --pr-dir pr --base "$base" --conflicts "$CONFLICTS" --models "$MODELS" --out scope.json
 
       - name: Image
         id: image
+        if: steps.merge.outputs.conflict != 'true'
         env:
           IMAGE: ${{ inputs.image }}
         run: |
@@ -192,6 +202,7 @@ jobs:
             title.txt
 
       - name: Pending status
+        if: steps.merge.outputs.conflict != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -213,7 +224,8 @@ jobs:
   #    jobs still run.
   common:
     needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    # (no checks: the PR conflicts with its base branch)
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.common_checks != '' }}
     # The name a model's job has: `test (<model>)`.
     name: test (common)
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
@@ -409,6 +421,9 @@ jobs:
           fi
           state=success; desc="All checks passed"
           if (( rc )); then state=failure; desc="A check failed; see the PR comment"; fi
+          if [[ "$(jq '.models | length' artifacts/scope/scope.json)" == 0 ]]; then
+            state=error; desc="Not run: the PR has conflicts; merge its base branch into it and push"
+          fi
           gh api "repos/$REPO/statuses/$SHA" -f state="$state" -f context="$STATUS_CONTEXT" \
             -f target_url="$RUN_URL" -f description="$desc" > /dev/null
           exit "$rc"
