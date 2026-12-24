@@ -84,7 +84,7 @@ def nvfp4_index_score_decode(
     query_len: int,
     max_seq_len: int,
 ) -> None:
-    """The decode index scores (``reference.decode_scores_reference``) for blocks below ``cdiv(seq_len, 128)``, fp8
+    """The decode index scores for blocks below ``cdiv(seq_len, 128)``, fp8
     keys."""
     total_q, num_heads, _ = q_idx.shape
     num_reqs = total_q // query_len
@@ -253,7 +253,7 @@ def nvfp4_index_score_top16(
     """The decode top-16 block ids of every (head, row) in the plain block order, in two launches: the scores
     (``nvfp4_index_score_rows``) then the selection (``nvfp4_index_top16_from_scores``). ``score``: a workspace
     (contents unspecified after); None allocates one. Graph-safe (lengths are read on the device)."""
-    from ..reference import score_width
+    from ..constants import score_width
 
     if score is None:
         score = torch.empty(
@@ -297,7 +297,7 @@ def nvfp4_index_top16_from_scores(
     rows at one head x 4 / 8 rows, else ``topk.index_topk_decode_indices``. On the scores of
     ``nvfp4_index_score_rows`` the ids equal the entry's bit for bit (for a consumer that cannot run
     ``row_top16_prologue_ids``)."""
-    from ..reference import score_width
+    from ..constants import score_width
     from ..topk import index_topk_decode_indices
 
     heads, rows = int(topk_idx.shape[0]), int(rows)
@@ -453,7 +453,7 @@ def _rows_inputs(
     query_len,
     max_seq_len,
 ):
-    from ..reference import score_width
+    from ..constants import score_width
 
     (q, cache, table, seq, init, local, _), kw = _top16_inputs(
         mode,
