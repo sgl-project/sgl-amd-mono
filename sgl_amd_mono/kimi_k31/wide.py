@@ -929,6 +929,8 @@ def _dsa_pre_weights(layer):
         and wsc == 1.0
     )
     if qn:
+        # Stage 3 reads [head, KV, QN]. Rebuild after weight updates:
+        # a contiguous copy (1.5 MiB per layer per rank) won't track changes to w_kc.
         w_kc = wkc.transpose(1, 2).contiguous().view(dpre.NHQ * dpre.KV, dpre.QN)
         if w_kc.data_ptr() % 16 != 0:
             w_kc = w_kc.clone()
@@ -1047,6 +1049,7 @@ class Wide:
         _say(
             f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {len(dsa_idx)} dsa_post layers"
             + (f" ({dsa_idx[0]} .. {dsa_idx[-1]})" if dsa_idx else "")
+            + f", {sum(pk.pre_w is not None for pk in self.dsa_layers.values())} dsa_pre layers"
             + f", {L} tokens a request, buckets {self.buckets}, captures {sorted(caps)}, "
             f"block-write {[i for i in idx if self.layers[i].write]}, tails into a run's first launch "
             f"{sorted(self.entry)}"
@@ -1201,6 +1204,13 @@ class Wide:
         scr_dsa = scr_dsa_pb.bytes if scr_dsa_pb is not None else None
         if scr_dsa is not None:
             scr_dsa.zero_()
+        pre_bufs = None
+        if any(pk.pre_w is not None for pk in self.dsa_layers.values()):
+            from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpre
+
+            pre_bufs = dpre.alloc_buffers(
+                b, dev, qn=any(pk.pre_qn for pk in self.dsa_layers.values())
+            )
         bufs = dict(
             cfg=cfg,
             mid=z(b, SL),
@@ -1228,15 +1238,7 @@ class Wide:
                 if self.dsa_layers
                 else None
             ),
-            dsa_pre=(
-                __import__(
-                    "sgl_amd_mono.kimi_k31.gfx950.dsa_pre", fromlist=["alloc_buffers"]
-                ).alloc_buffers(
-                    b, dev, qn=any(pk.pre_qn for pk in self.dsa_layers.values())
-                )
-                if any(pk.pre_w is not None for pk in self.dsa_layers.values())
-                else None
-            ),
+            dsa_pre=pre_bufs,
             scratch=scr,
             scratch_pb=scr_pb,
             scratch_dsa=scr_dsa,

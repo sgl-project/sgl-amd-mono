@@ -120,7 +120,7 @@ def _is_gfx950() -> bool:
 @pytest.mark.skipif(not _is_gfx950(), reason="requires MI355X gfx950")
 @pytest.mark.parametrize(
     "bucket,rows",
-    [(16, 16), (24, 24), (24, 16), (64, 64), (80, 72)],
+    [(16, 16), (24, 24), (24, 16), (48, 48), (64, 64), (80, 72)],
 )
 def test_dsa_pre_gpu_parity_and_inactive_row_isolation(bucket: int, rows: int) -> None:
     """Derived property: dsa_pre matches PyTorch across masked M tiles and leaves inactive rows untouched."""

@@ -72,8 +72,8 @@ def _s1_merged_kernel(
     pid_k = tl.program_id(2)
 
     n0 = pid_n * BLOCK_N
-    # All segment boundaries (2112, 3648, 3776) are multiples of 64; only the
-    # trailing w_p slice (32 rows at [3776, 3808)) is narrower than BLOCK_N=64.
+    # Segment starts align to both BLOCK_N values (32 for M <= 32, else 64).
+    # The final 32 rows of w_p fill a 32-wide tile or half a 64-wide tile.
     is_qkv = n0 < _LATW
     is_g = (n0 >= _LATW) & (n0 < _LATW + _GATE)
     is_k = (n0 >= _LATW + _GATE) & (n0 < _LATW + _GATE + _IK)
