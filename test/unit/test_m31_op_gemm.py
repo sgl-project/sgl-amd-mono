@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from sgl_amd_mono.ops.gemm.common import gemm
+from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
 
 
 def test_deferred_qkv_never_reads_past_the_norm_tiles():
