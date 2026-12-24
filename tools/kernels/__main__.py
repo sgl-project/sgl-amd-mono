@@ -21,7 +21,7 @@ def main():
     ls = commands.add_parser("list")
     ls.add_argument("model", choices=[MODEL])
     ls.add_argument("--op", choices=[OP], default=OP)
-    for action in ("explain", "check", "bench"):
+    for action in ("explain", "check", "bench", "tune"):
         cmd = commands.add_parser(action)
         cmd.add_argument("case_id", type=parse_case)
         cmd.add_argument("--m", type=rows, required=True)
@@ -29,9 +29,12 @@ def main():
             cmd.add_argument("--padded-m", type=int)
         else:
             cmd.add_argument(
-                "--candidate", choices=["served", "row_major"], default="served"
+                "--candidate",
+                choices=["served", "row_major"],
+                default="row_major" if action == "tune" else "served",
             )
-            if action == "bench":
+            if action in ("bench", "tune"):
+                cmd.add_argument("--against", choices=["served"], default="served")
                 cmd.add_argument("--rounds", type=int, default=6)
                 cmd.add_argument("--replays", type=int, default=80)
     args = parser.parse_args()
@@ -43,7 +46,7 @@ def main():
         if args.action == "explain":
             report = explain(args.case_id, m, args.padded_m)
         else:
-            from .bench import run
+            from .bench import recommendation, run
 
             report = run(
                 args.case_id,
@@ -52,6 +55,10 @@ def main():
                 rounds=getattr(args, "rounds", None),
                 replays=getattr(args, "replays", None),
             )
+            if args.action in ("bench", "tune"):
+                report["against"] = args.against
+            if args.action == "tune":
+                report["next"] = recommendation(report)
         print(json.dumps(report, allow_nan=False), flush=True)
 
 

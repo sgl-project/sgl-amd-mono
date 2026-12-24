@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare a forced full linear call and normal dispatch with identical tensors."""
+"""Compare both full linear calls under normal dispatch with identical tensors."""
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from runpy import run_path
 from statistics import median
 
-from .routes import candidate_config, explain
+from .routes import candidate_config, explain, trial_row
 
 # The Python stdlib may own the 'test' namespace. Load these exact files from
 # this checkout, not an installed test package or a second set of fixtures.
@@ -25,6 +26,7 @@ def summarize(samples):
     return {
         "aa_max_abs_pct": max(aa),
         "change_pct": median(ab),
+        "worst_change_pct": max(ab),
         "faster_rounds": sum(v < 0 for v in ab),
         "rounds_us": samples,
     }
@@ -64,7 +66,7 @@ def _time(call, repeats):
 
 
 def run(key, m, candidate, *, rounds=None, replays=None):
-    """Run only declared MiniMax producer routes. Never change the live table."""
+    """Exercise both routes in an isolated process using the production selector."""
     config = candidate_config(key, m, candidate)
     selected = candidate_config(key, m, "served")
     if rounds is not None and (rounds < 2 or not replays or replays < 1):
@@ -93,15 +95,15 @@ def run(key, m, candidate, *, rounds=None, replays=None):
         expected = linear(x, w, s)
         weight, scales = gemm.preshuffle_mxfp8_weight(w, s)
 
-        def verify():
-            if gemm._select_config(m, key.n, key.k) != selected:
+        def verify(expected_config=selected):
+            if gemm._select_config(m, key.n, key.k) != expected_config:
                 raise RuntimeError("Normal dispatch did not select the requested row")
 
         def served():
             return gemm.mxfp8_linear(x, weight, scales)
 
-        def forced():
-            return gemm.mxfp8_linear(x, weight, scales, config=config)
+        def trial():
+            return trial_row(key, m, config)
 
         # Warm the exact two configurations even if eager has a different row.
         # No selector assertion or reference work enters a timed call.
@@ -109,28 +111,49 @@ def run(key, m, candidate, *, rounds=None, replays=None):
             y = gemm.mxfp8_linear(x, weight, scales, config=cfg)
             torch.testing.assert_close(y, expected, atol=0, rtol=0)
         a = _capture(served, stream, key.mode, verify)
-        b = _capture(forced, stream, key.mode)
+        with trial():
+            b = _capture(served, stream, key.mode, lambda: verify(config))
         control = _capture(served, stream, key.mode, verify)
         for sign in (1, -1):
             if sign < 0:
                 x.neg_()
-            for call in (a, control, b):
+            for call in (a, control):
                 torch.testing.assert_close(call(), sign * expected, atol=0, rtol=0)
+            with trial():
+                torch.testing.assert_close(b(), sign * expected, atol=0, rtol=0)
         report["exact"] = True
         if rounds is not None:
             x.neg_()
-            for call in (a, control, b):
-                _time(call, replays)
+
+            # Both sides pay for the real selector in eager mode. Change
+            # the table outside the timer. Graphs retain the captured route.
+            def compare(other, *, candidate=False):
+                first = _time(a, replays)
+                with trial() if candidate else nullcontext():
+                    middle = [_time(other, replays) for _ in range(2)]
+                return [first, *middle, _time(a, replays)]
+
+            compare(control)
+            compare(b, candidate=True)
             samples = []
             for _ in range(rounds):
                 samples.append(
                     {
-                        "aa": [
-                            _time(call, replays) for call in (a, control, control, a)
-                        ],
-                        "ab": [_time(call, replays) for call in (a, b, b, a)],
+                        "aa": compare(control),
+                        "ab": compare(b, candidate=True),
                     }
                 )
             report.update(summarize(samples), replays=replays)
         stream.synchronize()
     return report
+
+
+def recommendation(report):
+    """A repeatable kernel win merits a serving check, never an automatic edit."""
+    if (
+        report["exact"]
+        and not report["same_config"]
+        and report["worst_change_pct"] < -report["aa_max_abs_pct"]
+    ):
+        return "check_serving"
+    return "keep"

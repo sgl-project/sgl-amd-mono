@@ -48,3 +48,34 @@ def test_abba_keeps_all_rounds_and_aa_noise():
     assert result["aa_max_abs_pct"] == 0
     assert result["change_pct"] == pytest.approx(-400 / 23)
     assert result["faster_rounds"] == 2
+
+
+@pytest.mark.parametrize("m", (1, 4, 5, 8, 16))
+def test_offline_trial_changes_just_one_row_and_restores_on_error(m):
+    from tools.kernels.routes import trial_row
+
+    key = mxfp8.Key(6144, 8192)
+    rows = mxfp8.ROUTES[key]
+    cfg = candidate_config(key, m, "row_major")
+    eager = key._replace(mode="eager")
+    before = [mxfp8.lookup(key, i).config for i in range(1, 18)]
+    with pytest.raises(RuntimeError, match="end trial"), trial_row(key, m, cfg):
+        assert mxfp8.covers(key.n, key.k)
+        for i, original in enumerate(before, 1):
+            assert mxfp8.lookup(eager, i).config == original
+            assert mxfp8.lookup(key, i).config == (cfg if i == m else original)
+        raise RuntimeError("end trial")
+    assert mxfp8.ROUTES[key] is rows
+
+
+def test_trial_requires_every_round_to_clear_noise():
+    from tools.kernels.bench import recommendation
+
+    result = dict(exact=True, same_config=False, worst_change_pct=-3, aa_max_abs_pct=2)
+    assert recommendation(result) == "check_serving"
+    for change in (
+        dict(exact=False),
+        dict(same_config=True),
+        dict(worst_change_pct=-2),
+    ):
+        assert recommendation(result | change) == "keep"

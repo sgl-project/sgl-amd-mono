@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Describe the same physical shapes that the loaded model uses."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 
 from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8
@@ -61,3 +62,31 @@ def candidate_config(key, m, candidate):
     # alternative. Do not feed shuffled activations into a row-major tile.
     alternative = key if candidate == "served" else key._replace(x=candidate)
     return mxfp8.lookup(alternative, m).config
+
+
+@contextmanager
+def trial_row(key, m, config):
+    """Override one physical row in the offline process only."""
+    original = mxfp8.ROUTES[key]
+    hit = mxfp8.lookup(key, m)
+    if hit is None:
+        raise ValueError("Cannot tune an unserved row")
+    if hit.config == config:
+        yield
+        return
+    split = []
+    for row in original:
+        if row is not hit:
+            split.append(row)
+            continue
+        if row.first < m:
+            split.append(row._replace(last=m - 1))
+        split.append(mxfp8.Rows(m, m, config))
+        if m < row.last:
+            split.append(row._replace(first=m + 1))
+    mxfp8.validate(split)
+    mxfp8.ROUTES[key] = tuple(split)
+    try:
+        yield
+    finally:
+        mxfp8.ROUTES[key] = original
