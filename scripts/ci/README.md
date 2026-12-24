@@ -282,7 +282,10 @@ warn. A dispatch with
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs every check;
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or
   `pyproject.toml` runs every model, with `server-speed` and no
-  `server-accuracy` (a model whose own code also changed keeps every check);
+  `server-accuracy` (a model whose own code also changed keeps every check). When
+  all it changes in `sgl_amd_mono/__init__.py` is entries of `SPECS` and
+  `IMPLEMENTATIONS`, such as a new model's, that file runs, with the same checks,
+  only the models that use those entries (`archs` and `packages` in `models.py`);
 - so does each changed model of a PR whose code changes in more than
   `MAX_PACKAGES_MEASURED` (3) model packages (`sgl_amd_mono/<pkg>/`), such as a
   refactor or an API move across packages: `server-accuracy` on every model would

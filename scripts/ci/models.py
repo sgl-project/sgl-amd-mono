@@ -19,6 +19,10 @@ An entry's fields, and the check each feeds:
 * ``evals`` and ``eval_args`` ({benchmark: extra sgl-eval arguments}):
   server-accuracy.
 
+``archs`` names the architectures its server looks a spec up for, the target's and the
+draft's (a draft can be another model's), as SGLang names them: a PR that only changes
+registered specs runs the models that use them.
+
 An entry without a checkpoint on the CI nodes, or on a GPU the nodes do not
 have, still runs its kernel tests; the report names what it could not run.
 """
@@ -195,6 +199,7 @@ MODELS = {
     "ergo": {
         "name": "Amazon Ergo",
         "packages": ["ergo"],
+        "archs": ["ErgoForCausalLM", "DSparkDraftModel"],
         "tp": 8,
         "paths": {
             "ERGO_MODEL_PATH": f"{HF}/Amazon-FMR/Ergo",
@@ -221,6 +226,7 @@ MODELS = {
         # set from the first weekly report
         "baseline": {},
         "packages": ["deepseek_v41"],
+        "archs": ["DeepseekV4ForCausalLM", "DeepseekV4ForCausalLMDSpark"],
         "tp": 4,
         "paths": {
             "DEEPSEEK_V41_FLASH_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4.1-Flash"
@@ -245,6 +251,7 @@ MODELS = {
         # test, nor in the nightly. A dispatch with models=deepseek_v4 still runs it.
         "pr": False,
         "packages": ["deepseek_v4"],
+        "archs": ["DeepseekV4ForCausalLM", "DeepseekV4ForCausalLMDSpark"],
         "tp": 8,
         "paths": {"DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro"},
         # SGLang's two-pool fp8 unified KV
@@ -285,6 +292,7 @@ MODELS = {
         # set from the first weekly report
         "baseline": {},
         "packages": ["glm53"],
+        "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
         "tp": 8,
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/zai-org/GLM-5.3"},
         "recipe": ("glm53_server", "ARGS"),
@@ -301,6 +309,7 @@ MODELS = {
     "glm52_mxfp4": {
         "name": "GLM-5.2 (MXFP4)",
         "packages": ["glm53"],
+        "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
         "tp": 8,
         # GLM-5.3's recipe: the spec tells the checkpoints apart
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.2-MXFP4"},
@@ -324,6 +333,7 @@ MODELS = {
         # models=glm53_mxfp4 still runs it.
         "pr": False,
         "packages": ["glm53"],
+        "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
         "tp": 8,
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "ARGS"),
@@ -341,6 +351,7 @@ MODELS = {
     "glm53_mxfp4_tp2": {
         "name": "GLM-5.3 (MXFP4), TP2",
         "packages": ["glm53"],
+        "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
         "tp": 2,
         "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "TP2_ARGS"),
@@ -364,6 +375,10 @@ MODELS = {
         # set from the first weekly report
         "baseline": {},
         "packages": ["glm53_flash"],
+        "archs": [
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        ],
         "tp": 4,
         "paths": {"GLM_53_FLASH_MODEL_PATH": f"{HF}/amd/GLM-5.3-Flash-Quark-MXFP4"},
         "recipe": ("glm53_flash_server", "ARGS"),
@@ -386,6 +401,7 @@ MODELS = {
         # A dispatch with models=kimi_k3 still runs it.
         "pr": False,
         "packages": ["kimi_k3", "kimi_k31"],
+        "archs": ["KimiK3ForConditionalGeneration", "DSparkDraftModel"],
         "tp": 8,
         "paths": {
             "KIMI_K3_MODEL_PATH": f"{HF}/moonshotai/Kimi-K3",
@@ -419,6 +435,7 @@ MODELS = {
         # own (kimi_k3's run them), so a PR job would only re-run the unit tests.
         "pr": False,
         "packages": ["kimi_k3", "kimi_k31"],
+        "archs": ["KimiK3ForConditionalGeneration", "DSparkDraftModel"],
         "tp": 8,
         "paths": {
             "KIMI_K3_QUARK_MODEL_PATH": f"{HF}/amd/Kimi-K3-Quark-MXFP4-AttnFP8",
@@ -438,6 +455,7 @@ MODELS = {
         # the weekly run (Saturdays)
         "weekly": True,
         "packages": ["kimi_k31", "kimi_k3"],
+        "archs": ["KimiK31ForConditionalGeneration", "DFlash2DraftModel"],
         "tp": 8,
         "paths": {
             "KIMI_K31_MODEL_PATH": f"{HF}/moonshotai/Kimi-K3.1-Pro",
@@ -477,6 +495,11 @@ MODELS = {
         # to serve yet)
         "weekly": True,
         "packages": ["minimax_m31"],
+        "archs": [
+            "MiniMaxM3SparseForConditionalGeneration",
+            "MiniMaxM3SparseForCausalLM",
+            "DSparkMiniMaxDraftModel",
+        ],
         "tp": 4,
         # the launches cover MI350X only; the CI nodes are MI355X
         "gpus": ["mi350x"],
@@ -495,6 +518,7 @@ MODELS = {
         # set from the first weekly report
         "baseline": {},
         "packages": ["qwen35_a17b"],
+        "archs": ["Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForCausalLMMTP"],
         "tp": 4,
         "paths": {"QWEN35_FP8_MODEL_PATH": f"{HF}/Qwen/Qwen3.5-397B-A17B-FP8"},
         # InferenceX MI355X FP8: EAGLE, 3 steps, top-1, 4 draft tokens; ARGS_CI
@@ -522,6 +546,7 @@ MODELS = {
         "pr": False,
         "weekly": True,
         "packages": ["qwen38_a95b_mxfp4"],
+        "archs": ["Qwen3_5MoeForCausalLM", "Qwen3_5ForCausalLMMTP"],
         "tp": 8,
         "paths": {
             "QWEN38_A95B_MXFP4_MODEL_PATH": f"{HF}/amd/Qwen3.8-2.4T-A95B-Quark-MXFP4"
@@ -543,6 +568,7 @@ MODELS = {
         "baseline": {},
         # qwen4_exp: the family spec SGLang registers for its architecture
         "packages": ["qwen38_flash_next", "qwen4_exp"],
+        "archs": ["Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"],
         "tp": 1,
         "paths": {
             "QWEN38_FLASH_NEXT_MODEL_PATH": f"{HF}/amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8"
@@ -562,6 +588,7 @@ MODELS = {
     "qwen4_35b_a3b": {
         "name": "Qwen4-35B-A3B (BF16)",
         "packages": ["qwen4_35b_a3b", "qwen4_exp"],
+        "archs": ["Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"],
         "tp": 1,
         "paths": {"QWEN4_35B_A3B_MODEL_PATH": f"{HF}/Qwen/Qwen4-35B-A3B-1118"},
         "recipe": ("qwen4_35b_a3b_mtp_server", "ARGS"),
@@ -582,6 +609,7 @@ MODELS = {
         # serving recipe
         "weekly": True,
         "packages": ["muse_spark"],
+        "archs": ["MuseSparkForConditionalGeneration", "DFlash2DraftModel"],
         "tp": 8,
         # no checkpoint staged; the one recipe, the opt-in TLX implementation's
         # (test/e2e/muse_spark_tlx_server.py), is run by hand
