@@ -16,7 +16,7 @@
 #
 # Environment (exported by slurm_launch.sh): CI_MODEL CI_CHECKS CI_MODE CI_HARNESS CI_REPO
 # CI_PR CI_PR_SHA CI_BASE_SHA CI_IMAGE CI_NODE_SCRATCH CI_MODEL_ROOT CI_RUN_DIR
-# CI_EXIT_FILE CI_GPUS
+# CI_EXIT_FILE CI_GPUS CI_SPEED CI_SPEED_AFTER CI_KERNELS
 
 exec 2>&1   # some schedulers' batch --output captures stdout only
 set -uo pipefail
@@ -71,6 +71,7 @@ checkout() {  # DIR SHA: the commit's tree, fetched by SHA (a fork's PR head via
 }
 
 mkdir -p "$WS/out" "$WS/harness/scripts" "$CACHE"
+[[ "${CI_SPEED:-with}" != only ]] || tar xzf "$CI_SPEED_AFTER" -C "$WS/out"
 cp -a "$CI_HARNESS" "$WS/harness/scripts/ci"
 
 # The model's checkpoints, mirrored to local disk: shared storage reads too slowly
@@ -207,7 +208,7 @@ fi
 # Its own bridge network: on the default bridge, other jobs' containers could
 # reach its servers and torchrun stores.
 NET="$(docker network create "$NAME")"
-CID="$(docker run -d --name "$NAME" --network "$NET" \
+CID="$(docker run -d --name "$NAME" --hostname "$(hostname)" --network "$NET" \
     --device /dev/kfd ${DEVICES[@]/#/--device } --group-add video \
     --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
     --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -226,6 +227,14 @@ if [[ -s "$HF_TOKEN_FILE" ]]; then
 fi
 
 RUN_MODEL=(python3 /ci/harness/scripts/ci/run_model.py
-    --model "$CI_MODEL" --checks "${CI_CHECKS:?}" --mode "${CI_MODE:-pr}" --pr /ci/pr --base /ci/base --out /ci/out --cache /cache)
+    --model "$CI_MODEL" --checks "${CI_CHECKS:?}" --mode "${CI_MODE:-pr}" --speed "${CI_SPEED:-with}" --pr /ci/pr --base /ci/base --out /ci/out --cache /cache)
 
-docker exec "$NAME" "${RUN_MODEL[@]}"
+[[ "${CI_SPEED:-with}" != only ]] || docker exec -i "$NAME" tar xf - -C / < "$CI_KERNELS" \
+    || echo "[mono-ci-job] no compiled kernels from the job before this one"
+rc=0
+docker exec "$NAME" "${RUN_MODEL[@]}" || rc=$?
+# 75 (run_model.py SPEED_LATER): the server-speed job is next, and holds a whole node.
+# Only its container unpacks this, as the PR's code wrote it.
+[[ "$rc" != 75 ]] || docker exec "$NAME" sh -c \
+    'tar cf - /root/.cache /root/.flydsl /tmp/sgl-amd-mono-cache-* 2>/dev/null' > "$CI_KERNELS" || true
+exit "$rc"

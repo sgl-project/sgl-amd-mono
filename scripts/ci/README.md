@@ -413,14 +413,19 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   added to that list; a node feature or reservation for the CI's nodes would
   remove that step.
 - GPUs: a job asks for the GPUs its model needs (`job_gpus` in `models.py`: the
-  model's TP, more where a kernel test runs at a larger TP; 4 for `common`), and for a
-  whole node when it runs `server-speed`, whose gate a neighbour's load could move. An
+  model's TP, more where a kernel test runs at a larger TP; 4 for `common`). An
   8-GPU job takes a whole node, whichever of the four is free. A smaller one shares
   v3-022 or v3-123 with others; v3-010 and v3-060 take whole-node jobs only, as the
   cluster's scheduler lets small jobs pass a waiting whole-node one. Each job's
   container sees only its own GPUs and has its own bridge network (so fixed ports in
   the servers and tests cannot collide, and no other job's container can reach them);
   jobs on one node share the checkpoint mirror and the caches.
+- `server-speed` always has a node to itself, as a neighbour's load could move its
+  gate. For a model of fewer than 8 GPUs the model's GitHub job therefore submits two
+  Slurm jobs, one after the other: the other checks on the model's GPUs, then
+  `server-speed` on a whole node, only if it has something to measure and, in a PR
+  test, no check failed. The second adds its row to the first one's `result.json`, so
+  the job, its artifact and its report table are one model's as before.
 - Runners: eight, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
   that can submit jobs to the partition (a login node or a runner VM; today
   `crs-m2m-cpu-spur-arc-016`, account `z1_sglangci`). A runner takes one job at a

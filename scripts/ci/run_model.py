@@ -1,5 +1,5 @@
 """One job of the AMD PR test, nightly or weekly run: one model's checks, inside
-the SGLang ROCm container on a whole CI node.
+the SGLang ROCm container on a CI node.
 
     python3 scripts/ci/run_model.py --mode pr --model deepseek_v41 \\
         --checks server-startup,server-tests,kernel-tests,kernel-speed \\
@@ -88,6 +88,9 @@ IMAGE_BAKED_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
+# The exit code of ``--speed later`` when server-speed has to run (slurm_launch.sh
+# reads it).
+SPEED_LATER = 75
 
 
 def per_question(run_dir):
@@ -312,6 +315,10 @@ class Run:
             "accuracy": {},
             "routing": {},
         }
+        if args.speed == "only":
+            self.result = json.loads((self.out / "result.json").read_text())
+            self.result.pop("finished", None)
+        self.speed_later = False
         self.installed = None  # the checkout install() last installed
         self.install_failed = {}  # checkout -> why its install failed
         for k, v in self.m.get("paths", {}).items():
@@ -823,8 +830,19 @@ class Run:
         res = self.result["checks"]
         failed = None
         for name in self.checks:
+            if a.speed == "only" and name != "server-speed":
+                continue
             if failed:
                 res[name] = {"state": NOT_RUN, "detail": f"`{failed}` failed"}
+                continue
+            if (
+                (a.speed, name) == ("later", "server-speed")
+                and self.m.get("concurrency")
+                and not why
+            ):
+                self.speed_later = True
+                if a.mode == "pr" and self.base_has_package():
+                    self.compile_base()
                 continue
             t0 = time.time()
             try:
@@ -993,6 +1011,15 @@ class Run:
             return FAIL, f"failed: `{bad[0]}`"
         return PASS, f"{len(self.m['microbench'])} script(s) on {sides}; output below"
 
+    def compile_base(self):
+        """Start the base's server once, on this job's GPUs: the server-speed job,
+        which holds a whole node, then finds both sides' kernels compiled."""
+        try:
+            self.install(self.args.base)
+            self.stop(self.serve("server-speed-base-compile")[0])
+        except RuntimeError as e:  # server-speed fails on it, not this job
+            self.log(f"compiling the base branch's kernels: {e}")
+
     def server_speed(self, why):
         """The speed test (each after an untimed pass of the same load). A PR: the
         base branch, then the PR, monokernels on. The nightly: main against the
@@ -1025,6 +1052,8 @@ class Run:
             else:
                 self.read_monokernel_off_ref([], perf=True)
         state, text, _ = speed_result(self.key, self.result)
+        if a.speed == "only":
+            text += f"; on node {'-'.join(platform.node().split('-')[-2:])}, alone"
         return state, text
 
     def server_accuracy(self, why):
@@ -1132,6 +1161,14 @@ def main():
         help=f"the job's checks, comma-separated: {', '.join(CHECKS)}",
     )
     ap.add_argument("--mode", choices=("pr", "nightly", "weekly"), default="pr")
+    ap.add_argument(
+        "--speed",
+        choices=("with", "later", "only"),
+        default="with",
+        help="server-speed: with the job's other checks; left to a later job (exit "
+        f"code {SPEED_LATER} if it has to run); or that job, which runs it alone and "
+        "adds it to the first one's result.json, in --out",
+    )
     args = ap.parse_args()
     if args.model != "common" and args.model not in MODELS:
         sys.exit(f"unknown model {args.model}")
@@ -1149,6 +1186,8 @@ def main():
     finally:
         run.result["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         run.save()
+    if run.speed_later:
+        sys.exit(SPEED_LATER)
 
 
 if __name__ == "__main__":

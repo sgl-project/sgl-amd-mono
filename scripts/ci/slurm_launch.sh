@@ -3,8 +3,8 @@
 #
 # The GitHub runner lives on a cluster host that can submit Slurm jobs (a login node
 # or a runner VM) and does no GPU work. This
-# script submits slurm_job.sh for the GPUs the model needs (models.py job_gpus),
-# streams the
+# script submits slurm_job.sh for the GPUs the model needs (models.py job_gpus), and
+# server-speed as a second job on a whole node when that is fewer than 8, streams the
 # job's log into the step output, unpacks the job's out/ into $CI_RESULTS, and
 # exits non-zero only when the job itself failed to run (the test outcome is in
 # result.json, which report.py judges). The job fetches the commits under test
@@ -63,8 +63,17 @@ WHOLE_NODE_ONLY=crsuse2-m2m-v3-010,crsuse2-m2m-v3-060
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CI_GPUS="$(python3 "$SCRIPT_DIR/models.py" gpus "$MODEL")"
-# server-speed gates on a few percent of TPOT: no neighbours on the node
-[[ ",$CHECKS," == *,server-speed,* ]] && CI_GPUS=8
+# server-speed gates on a few percent of TPOT: no neighbours on the node. For a
+# model of fewer GPUs it is a job of its own, after one that runs the other checks
+# (run_model.py --speed). This script runs once for each: CI_SPEED_AFTER, set for
+# the second, is the first one's out.tgz.
+CI_SPEED=with
+if [[ -n "${CI_SPEED_AFTER:-}" ]]; then
+    CI_SPEED=only CI_GPUS=8
+elif (( CI_GPUS < 8 )); then
+    CI_SPEED=later
+fi
+SPEED_LATER=75   # run_model.py's exit code when server-speed has to run
 if (( CI_GPUS == 8 )); then
     SBATCH_GPUS=(--exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE")
 else
@@ -72,7 +81,7 @@ else
 fi
 # The workflow's cleanup step cancels by this name.
 JOB_NAME="sgl-amd-mono-ci-${GITHUB_RUN_ID:-0}-${MODEL}"
-RUN_DIR="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/runs/${JOB_NAME}-${GITHUB_RUN_ATTEMPT:-1}"
+RUN_DIR="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/runs/${JOB_NAME}-${GITHUB_RUN_ATTEMPT:-1}${CI_SPEED_AFTER:+-speed}"
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR"
 # The node reads the CI scripts from shared storage; the runner's own disk may be local.
@@ -81,10 +90,14 @@ cp -r "$SCRIPT_DIR" "$RUN_DIR/ci"
 # Read by slurm_job.sh; sbatch exports the submitting environment.
 export CI_MODE="${CI_MODE:-pr}" CI_MODEL="$MODEL" CI_CHECKS="$CHECKS" CI_HARNESS="$RUN_DIR/ci" CI_RUN_DIR="$RUN_DIR"
 export CI_REPO="${CI_REPO:-${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-sgl-project/sgl-amd-mono}}"
-export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}" CI_GPUS
+export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}" CI_GPUS CI_SPEED
+# What the first job compiled, for the server-speed job's container to start from.
+CI_KERNELS="${CI_SPEED_AFTER:-$RUN_DIR/out.tgz}"
+export CI_KERNELS="${CI_KERNELS%/*}/kernels.tar"
 
 JOB_ID=""
 cleanup() {
+    rm -f "$CI_KERNELS"
     if [[ -n "$JOB_ID" && ! -f "$CI_EXIT_FILE" ]]; then
         echo "Cancelling cluster job $JOB_ID"
         scancel "$JOB_ID" 2>/dev/null || true
@@ -128,9 +141,13 @@ job_state() {  # "<STATE> <REASON>", or empty if neither the controller nor acco
 }
 
 collect() {
+    local out="$RUN_DIR/out.tgz"
+    # (a server-speed job that left none: what the job before it found still counts)
+    [[ -s "$out" ]] || out="${CI_SPEED_AFTER:-$out}"
     mkdir -p "$CI_RESULTS"
-    tar xzf "$RUN_DIR/out.tgz" -C "$CI_RESULTS" 2>/dev/null || echo "no results from the job"
-    cp "$LOG" "$CI_RESULTS/job.log" 2>/dev/null || true
+    tar xzf "$out" -C "$CI_RESULTS" 2>/dev/null || echo "no results from the job"
+    rm -rf "$CI_RESULTS/job.log"
+    cat ${CI_SPEED_AFTER:+"${CI_SPEED_AFTER%/*}"/attempt*.log} "$LOG" > "$CI_RESULTS/job.log" 2>/dev/null || true
 }
 
 for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
@@ -175,8 +192,12 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     stream_log           # also picks up the last lines of the log
 
     if [[ -s "$CI_EXIT_FILE" ]]; then
-        collect
         rc="$(tr -dc 0-9 < "$CI_EXIT_FILE")"
+        if [[ "$CI_SPEED" == later && "$rc" == "$SPEED_LATER" ]]; then
+            echo "Job $JOB_ID ran the other checks; server-speed runs next, alone on a node"
+            exec env CI_SPEED_AFTER="$RUN_DIR/out.tgz" bash "$SCRIPT_DIR/slurm_launch.sh" "$MODEL" "$CHECKS"
+        fi
+        collect
         echo "Job $JOB_ID finished with exit code ${rc:-unknown}"
         exit "${rc:-1}"
     fi
@@ -188,5 +209,6 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     echo "Job $JOB_ID never started (${state:-gone} ${reason:-}); resubmitting"
     JOB_ID=""
 done
+[[ -z "${CI_SPEED_AFTER:-}" ]] || collect
 echo "ERROR: no job started after $SUBMIT_ATTEMPTS attempts" >&2
 exit 1
