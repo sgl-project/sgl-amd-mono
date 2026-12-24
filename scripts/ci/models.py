@@ -491,6 +491,7 @@ MODELS = {
             "comm/sdma_push_ranks4",
             "gemm/concat_bf16",
             "gemm/mxfp8",
+            "indexer/d128_p128_top16",
             "moe/h6144_i768_e128_top4",
             "norm/allreduce_gemma_bf16_h6144",
         ],
