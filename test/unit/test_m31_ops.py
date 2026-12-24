@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for the boundary between optional draft and packed TP4 operations."""
+"""CPU checks for the boundary between local operators and peer communication."""
 
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import draft_prefix, tp4
+from sgl_amd_mono.minimax_m31.ops import comm, draft_prefix
+from sgl_amd_mono.minimax_m31.ops.attention import api as attention
+from sgl_amd_mono.minimax_m31.ops.gemm import api as gemm
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
@@ -51,8 +53,28 @@ def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
         plan.fused, "flash_decode_nvfp4_fused", lambda *args, **kw: kw["scratch_bufs"]
     )
     q = torch.empty(8, 16, 128)
-    first, second = tp4.SparseDecodePlan(8), tp4.SparseDecodePlan(8)
+    first, second = attention.SparseDecodePlan(8), attention.SparseDecodePlan(8)
     scratch = first(q)
     assert scratch is not None
     assert first(q) is scratch
     assert second(q) is not scratch
+
+
+@pytest.mark.parametrize("size", [1, 2, 8])
+def test_local_projection_is_independent_of_peer_support(size):
+    # The same local projection can be used by different sharding plans.
+    assert (6144, 2048) in gemm.linear.tuned_shapes()
+    with pytest.raises(ImportError, match=f"{size} ranks"):
+        comm.for_world_size(size)
+    assert comm.for_world_size(4).gather_tokens is not None
+
+
+def test_uncovered_local_shape_preserves_checkpoint_bytes():
+    weights = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
+    scales = torch.arange(256 * 4, dtype=torch.uint8).view(256, 4)
+    original = weights.clone(), scales.clone()
+    assert not gemm.linear.preshuffle_mxfp8_weight_(
+        weights.view(torch.float8_e4m3fn), scales
+    )
+    assert torch.equal(weights, original[0])
+    assert torch.equal(scales, original[1])

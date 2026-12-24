@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""TP4 MXFP8 schedules for local (N, K) and the M actually presented to the kernel.
+"""MXFP8 schedules for local (N, K) and the M actually presented to the kernel.
 
 The same gfx950 selection is legal for graph capture and eager execution.
 The four input paths are distinct. A tiled producer may use the decode rows.

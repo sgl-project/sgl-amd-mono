@@ -82,7 +82,7 @@ _PRELOAD_HINTS = {
 
 
 def tuned_shapes(out_dtype: torch.dtype = torch.bfloat16) -> frozenset[tuple[int, int]]:
-    """Only these weights may be converted to the packed TP4 layout."""
+    """Only these weights may be converted to the packed MXFP8 layout."""
     if out_dtype != torch.bfloat16:
         return frozenset()
     return frozenset(shape for shape in mxfp8.SHAPES if mxfp8.covers(*shape))
@@ -582,7 +582,7 @@ def mxfp8_gemm_shuffled(
     """``A @ W^T`` on a decode row for codes already in the (16, 16) layout
     ([ceil(m / tile) * tile, K], the tile from ``prequant_code_tile_rows``) and scales in
     AITER's shuffled layout ([ceil(rows / 32) * 32, K / 32]). With ``defer_reduce``,
-    TP4 QKV also tunes the split for a fused norm/RoPE/insert consumer: return
+    The QKV projection also tunes the split for a fused norm/RoPE/insert consumer: return
     ``SkPartials`` where measured faster, keeping the producer's code layout.
     An explicit ``config`` (tests/benchmarks) overrides both tables."""
     n, k = weight.shape[0], activation.shape[1]
