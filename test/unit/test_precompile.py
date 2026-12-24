@@ -1,7 +1,10 @@
 """The parallel compile: each key once, and a failure leaves the launches to their first call."""
 
+import os
 import pickle
 import subprocess
+import sys
+import time
 import types
 
 import pytest
@@ -18,16 +21,14 @@ def runs(monkeypatch, tmp_path):
     """The keys of each process started; ``runs.fail`` makes the next ones fail."""
     out = types.SimpleNamespace(keys=[], fail=False)
 
-    def run(cmd, input, check, timeout):
-        out.keys.append(pickle.loads(input)[1])
+    def run(job):
+        out.keys.append(pickle.loads(job)[1])
         if out.fail:
-            raise subprocess.CalledProcessError(1, cmd)
+            raise subprocess.CalledProcessError(1, "helper")
 
-    monkeypatch.setitem(
-        precompile.sys.modules, "flydsl", types.SimpleNamespace(__version__="0")
-    )
+    monkeypatch.setitem(sys.modules, "flydsl", types.SimpleNamespace(__version__="0"))
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(precompile.subprocess, "run", run)
+    monkeypatch.setattr(precompile, "_run_helper", run)
     monkeypatch.setattr(precompile.torch.cuda, "current_device", lambda: 0)
     return out
 
@@ -47,3 +48,21 @@ def test_a_failure_is_logged_and_tried_again(runs, caplog):
     runs.fail = False
     precompile.compile_parallel(build, [1, 2], "a")
     assert runs.keys == [[1, 2]] * 2
+
+
+def test_a_timeout_stops_the_workers_too(monkeypatch, tmp_path):
+    pid = tmp_path / "pid"
+    helper = tmp_path / "helper"
+    helper.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {pid}\nwait\n")
+    helper.chmod(0o755)
+    monkeypatch.setattr(precompile.sys, "executable", str(helper))
+    monkeypatch.setattr(precompile, "TIMEOUT_S", 1)
+    with pytest.raises(subprocess.TimeoutExpired):
+        precompile._run_helper(b"")
+    for _ in range(50):  # the killed worker is reaped by init
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    raise AssertionError("the worker outlived the helper")

@@ -7,6 +7,7 @@ requests on it), its build keys and its fallback forward. SGLang checks the
 declared requirements, the same way for every spec."""
 
 import inspect
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -540,6 +541,23 @@ def test_fp8_routes_narrow_verify_but_keeps_larger_stock_graphs(monkeypatch, res
     ) == sorted({*range(1, q38.FP8_MAX_R + 1), 4, 8, 16})
     target.hf_config = VL
     assert q38.SPEC.widths("gfx950") == q38.WIDTHS
+
+
+def test_only_batch_sizes_the_server_runs_compile_ahead(monkeypatch):
+    from sgl_amd_mono.qwen38_flash_next.gfx950 import runner as rn
+
+    kernel = SimpleNamespace(SOURCES="", build_qwen38_flash_next_kernel=None)
+    monkeypatch.setitem(sys.modules, f"{rn.__package__}.kernel", kernel)
+    monkeypatch.setattr(rn, "no_capture", lambda what: None)
+    compiled = []
+    monkeypatch.setattr(
+        rn, "compile_parallel", lambda b, keys, s: compiled.append(keys)
+    )
+    r = object.__new__(rn.DraftRunner)
+    r.batch_sizes, r.max_reqs = range(1, 9), q38.FP8_MAX_R  # the graphs go wider
+    for slots in (16, 1):
+        r._precompile(lambda R: [R], SimpleNamespace(size=slots))
+    assert compiled == [[1, 2], [1]]
 
 
 def test_the_requirements_are_declared_sglang_reads():

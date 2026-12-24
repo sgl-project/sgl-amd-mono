@@ -6,6 +6,7 @@ import inspect
 import logging
 import os
 import pickle
+import signal
 import subprocess
 import sys
 import time
@@ -16,7 +17,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 WORKERS = 16
-TIMEOUT_S = 1800
+TIMEOUT_S = 600
 
 
 def compile_only(launch) -> None:
@@ -53,24 +54,36 @@ def compile_parallel(build, keys, sources: str) -> None:
     if len(keys) < 2:
         return
     start = time.perf_counter()
-    # A fresh interpreter: SGLang's scheduler process may not fork (it runs on the GPU).
     try:
-        subprocess.run(
-            [sys.executable, "-m", __name__],
-            input=pickle.dumps((build, keys, torch.cuda.current_device())),
-            check=True,
-            timeout=TIMEOUT_S,
-        )
+        _run_helper(pickle.dumps((build, keys, torch.cuda.current_device())))
+        for k in keys:
+            stamp(k).touch()
     except (OSError, subprocess.SubprocessError) as e:
         logger.warning("compiling %d launches in parallel failed: %s", len(keys), e)
         return
-    for k in keys:
-        stamp(k).touch()
     logger.info(
         "compiled %d launches in parallel in %.0f s",
         len(keys),
         time.perf_counter() - start,
     )
+
+
+def _run_helper(job: bytes) -> None:
+    """Run this module on ``job`` in a fresh interpreter (the server's process holds the
+    GPU and cannot fork), in its own process group: a worker left over by a failure
+    would keep FlyDSL's lock on the kernel it compiles."""
+    cmd = [sys.executable, "-m", __name__]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, start_new_session=True)
+    try:
+        p.communicate(job, timeout=TIMEOUT_S)
+        if p.returncode:
+            raise subprocess.CalledProcessError(p.returncode, cmd)
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
 
 
 def _compile(build, key, device: int) -> None:
