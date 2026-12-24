@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fixed projection inputs shared by device checks and offline timing."""
 
+ROUNDING = {"o_rounding_decode": (4, 6144, 8192), "o_rounding_split": (419, 6144, 8192)}
 CASES = {
+    **ROUNDING,
     "qkv_decode": (7, 2560, 6144),
     "o_decode": (49, 6144, 2048),
     "qkv_large": (3073, 2560, 6144),
@@ -31,6 +33,17 @@ def inputs(case, *, device, seed=109):
         )
 
     x = signs(m, k).bfloat16()
+    if case in ROUNDING.values():
+        # Two ties in opposite directions. Vary the block maximum across
+        # 448 * 2**-8 and include an empty block in each row. The resulting
+        # dot products are still exact in FP32 under both reduction orders.
+        blocks = x.view(m, -1, 32)
+        blocks[:, :, 0].mul_(1.0625)
+        blocks[:, :, 1].mul_(1.1875)
+        blocks[:, 0::4, 2].mul_(1.75)
+        blocks[:, 1::4, 2].mul_(1.7578125)
+        blocks[:, 2::4, :].mul_(0.5)
+        blocks[:, 3::4, :].zero_()
     weight = signs(n, k).to(torch.float8_e4m3fn)
     scale = torch.randint(
         127, 129, (n, k // 32), generator=gen, device=device, dtype=torch.uint8
