@@ -22,9 +22,7 @@ import pytest
 import requests
 import torch
 from glm53_server import ARGS, ENV, MODEL, MTP, TP2_ARGS
-from sglang.test.kl_test_utils import (
-    test_input_output_logprobs_match_helper as assert_logprobs_match,
-)
+from prefill_match import GLM_NOISY, assert_matches_prefill
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
@@ -52,6 +50,8 @@ GSM8K_BOUND = 0.90
 # On the MXFP4 checkpoint SGLang's own decode against its prefill (monokernels off)
 # reaches 0.060 (0.009 on the FP8 one): twice that
 KL_BOUND = 0.12 if MXFP4 else 0.06
+# GLM-5.2's noisy prompts are judged apart: 0.03 to 0.27 in 65 CI batches
+KL_NOISY = {"noisy": GLM_NOISY, "noisy_bound": 0.4} if MXFP4 else {}
 # MTP (3 draft tokens) accepts about 3.3 tokens a step on this GSM8K run at TP8;
 # the bound is for gross failures
 MTP_ACCEPT_BOUND = 2.5
@@ -111,11 +111,11 @@ class TestMonokernelDecode(CustomTestCase):
         # reads none of this batch's pages
         for rows in (2, 3, 7, 11, 16):
             requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
-            assert_logprobs_match(
-                DEFAULT_URL_FOR_TEST,
-                {MODEL: {"kl_div": KL_BOUND}},
+            assert_matches_prefill(
                 MODEL,
-                max_samples=rows,
+                KL_BOUND,
+                rows,
+                **KL_NOISY,
                 max_new_tokens=512,
                 trust_remote_code=True,
             )
