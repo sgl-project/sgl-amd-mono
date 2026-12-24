@@ -74,6 +74,21 @@ def _first(load, first):
 
 
 @flyc.jit
+def check_peer(record, polls, start):
+    """Bound a caller's own ballot or workgroup-wide polling loop."""
+    polls = _uniform(polls + 1)
+    if (polls & 63) == 0:
+        now = _clock()
+        start = (polls == 64).select(now, start)
+        if now - start > fx.Int32(DEADLINE_TICKS):
+            _notify_peers(record)
+            _stop_launch()
+        if _failed(record):
+            _stop_launch()
+    return polls, start
+
+
+@flyc.jit
 def wait_peer(record, load, pending, first=None):
     """Abort on timeout or a peer failure. Recheck sticky flags every 64 polls."""
     v = _first(load, first)
@@ -82,15 +97,7 @@ def wait_peer(record, load, pending, first=None):
     while pending(v):
         rocdl.s_sleep(1)
         v = load()
-        polls = _uniform(polls + 1)
-        if (polls & 63) == 0:
-            now = _clock()
-            start = (polls == 64).select(now, start)
-            if now - start > fx.Int32(DEADLINE_TICKS):
-                _notify_peers(record)
-                _stop_launch()
-            if _failed(record):
-                _stop_launch()
+        polls, start = check_peer(record, polls, start)
     return v
 
 
