@@ -15,8 +15,8 @@ int64 pointer table, a row a layer plus a global row (``layout.P_*``,
 (the decode graph runner's warmup) and kept, and a graph replays them. The cache
 strides are compile-time constants of the kernel (``config.MonoBuild``), so a
 batch size's launches compile at that forward too, not at build: the pools do
-not exist yet then. The first forward compiles the launches of every served batch
-size in parallel (``common/precompile.py``).
+not exist yet then. The first forward compiles the launches of every captured
+batch size in parallel (``common/precompile.py``).
 
 Word 0 of the epoch buffer is the step: the host moves it on after a step's last
 launch, and every mailbox tag is ``step * LAUNCH_SLOTS + launch + 1``; words 1-5
@@ -138,7 +138,7 @@ class _Base:
         self, device, eos_token_id: int, fault, block_fp8: bool, batch_sizes=()
     ):
         ensure_writable_flydsl_cache()
-        self.batch_sizes = tuple(batch_sizes)  # what the server is set up for
+        self.batch_sizes = tuple(batch_sizes)  # captured, compiled together
         self.device = device
         self.eos_token_id = int(eos_token_id)
         self.fault_site, self.fault_after = fault or (0, 0)
