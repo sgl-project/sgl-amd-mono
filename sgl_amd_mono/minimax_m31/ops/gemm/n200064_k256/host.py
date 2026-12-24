@@ -6,11 +6,11 @@ import functools
 
 import torch
 
+from .constants import K, N
 from .kernel import compile_bf16_gemm_packed_rows_shuffled
 from .kernel_direct import compile_bf16_gemm_packed_rows
 from .kernel_m128 import compile_bf16_gemm_packed_rows_m128
 from .pack import compile_pack_bf16_rows
-from .reference import K, N
 
 # Sweep at 3/4/8/16/32/64 rows: keep direct stores below 8;
 # LDS output transpose wins above that, especially at 32/64 rows.

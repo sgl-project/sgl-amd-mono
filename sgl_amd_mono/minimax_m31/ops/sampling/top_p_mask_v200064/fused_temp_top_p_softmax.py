@@ -29,6 +29,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.minimax_m31.ops.common import buffer_ops
 from sgl_amd_mono.minimax_m31.ops.common.warm_up import launcher
 
+from .barrier import _atomic, arrive_and_wait
 from .constants import V
 
 SOURCES = kernel_sources(__name__)
@@ -155,26 +156,6 @@ def _wsum(v):
 
 def _wmax(v):
     return _scan63(v, _fmax)
-
-
-def _gptr_i32(addr):
-    return fx.inttoptr(
-        fx.PointerType.get(T.i32, address_space=fx.AddressSpace.Global, alignment=4),
-        addr,
-    )
-
-
-def _atomic_g(addr, op, value):
-    return I(
-        _llvm.AtomicRMWOp(
-            op,
-            _gptr_i32(addr).llvm_ptr,
-            I(value).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="agent",
-            alignment=4,
-        ).result
-    )
 
 
 def _lds_ptr(addr):
@@ -384,10 +365,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
             fx.gpu.barrier()
             # Barrier #1
             if is_t0:
-                _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 1)
-                seen = _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 0)
-                while seen < S:
-                    seen = _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 0)
+                arrive_and_wait(cnt_addr, S)
             fx.gpu.barrier()
 
             # ---- Phase 2: Global (M, Z, inv_Z) + exact register probabilities ----
@@ -470,10 +448,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                     fx.gpu.barrier()
                     # Barrier #2
                     if is_t0:
-                        _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 1)
-                        seen = _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 0)
-                        while seen < 2 * S:
-                            seen = _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 0)
+                        arrive_and_wait(cnt_addr, 2 * S)
                     fx.gpu.barrier()
 
                     # Sum across S slices in parallel (128 threads, 1 per bin)
@@ -590,10 +565,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                         fx.gpu.barrier()
                         # Barrier #3
                         if is_t0:
-                            _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 1)
-                            seen = _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 0)
-                            while seen < 3 * S:
-                                seen = _atomic_g(cnt_addr, _llvm.AtomicBinOp.add, 0)
+                            arrive_and_wait(cnt_addr, 3 * S)
                         fx.gpu.barrier()
 
                         if tx < BINS:
@@ -652,10 +624,10 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
 
             # Reset row counters once all S workgroups finish
             if is_t0:
-                t = _atomic_g(cnt_addr + 4, _llvm.AtomicBinOp.add, 1)
+                t = _atomic(cnt_addr + 4, _llvm.AtomicBinOp.add, 1)
                 if t == S - 1:
-                    _atomic_g(cnt_addr, _llvm.AtomicBinOp.xchg, 0)
-                    _atomic_g(cnt_addr + 4, _llvm.AtomicBinOp.xchg, 0)
+                    _atomic(cnt_addr, _llvm.AtomicBinOp.xchg, 0)
+                    _atomic(cnt_addr + 4, _llvm.AtomicBinOp.xchg, 0)
 
     @flyc.jit
     def launch_fused_temp_top_p_softmax(

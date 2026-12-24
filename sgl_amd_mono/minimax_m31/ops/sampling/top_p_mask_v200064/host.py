@@ -6,11 +6,11 @@ import functools
 
 import torch
 
+from sgl_amd_mono.minimax_m31.ops.common.tensor_shim import _run_compiled
 from sgl_amd_mono.minimax_m31.ops.common.warm_up import entry
 
 from . import fused_temp_top_p_softmax as _fused_top_p
 from . import kernel as _kernel
-from . import kernel_rows as _kernel_rows
 from .constants import SPLIT_MAX_BATCH, V, splits_for
 
 
@@ -29,59 +29,11 @@ def _kernel_exe(slices: int):
 def _workspace(device: torch.device) -> torch.Tensor:
     """Partials + row counters, one set per device (as vLLM's ``_TRITON_SPLIT_CACHE``: launches on one stream);
     zeroed once, every launch leaves its counters at zero."""
-    words = (
-        _kernel.MAX_ROWS * (_kernel.ROW_WORDS + _kernel.CNT_WORDS) + _kernel.DBG_WORDS
-    )
+    words = _kernel.MAX_ROWS * (_kernel.ROW_WORDS + _kernel.CNT_WORDS)
     return torch.zeros(words, dtype=torch.int32, device=device)
 
 
-def _run_compiled(exe, *args):
-    """First call compiles and runs (``flyc.compile``); later calls dispatch the cached CompiledFunction."""
-    import flydsl.compiler as flyc
-
-    cf = getattr(exe, "_cf", None)
-    if cf is None:
-        exe._cf = flyc.compile(exe, *args)
-    else:
-        cf(*args)
-
-
-def top_p_blocker(vocab_size: int, mask_value: float) -> str | None:
-    """Why ``top_p_mask`` cannot stand in for a model's split top-p chain (None: it can)."""
-    from . import available
-
-    if not available():
-        return "needs gfx950 with FlyDSL"
-    if vocab_size != V:
-        return f"vocab {vocab_size} (the kernel is built for {V})"
-    if mask_value != float("-inf"):
-        return f"mask value {mask_value} (the kernel writes -inf)"
-    return None
-
-
-@functools.cache
-def _rows_exe():
-    return _kernel_rows.compile_top_p_mask_rows()
-
-
-@functools.cache
-def _sigma_table(device: torch.device) -> torch.Tensor:
-    from .sigma_table import NORMAL_CDF_TO_SIGMA
-
-    return torch.tensor(NORMAL_CDF_TO_SIGMA, dtype=torch.float32, device=device)
-
-
-_ROWS_WORKSPACE: dict = {}
-
-
-def rows_grid(n: int, index: int) -> int:
-    """Workgroups of the > 64-row kernel (vLLM's program count: one per row up to the CU count)."""
-    return min(n, _num_cu(index))
-
-
-def _top_p_mask(
-    logits: torch.Tensor, p: torch.Tensor, buffer: torch.Tensor | None = None
-) -> torch.Tensor:
+def _top_p_mask(logits: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     n = logits.shape[0]
     assert (
         logits.dtype == torch.float32
@@ -89,35 +41,9 @@ def _top_p_mask(
         and logits.shape[1] == V
         and logits.stride(1) == 1
     )
-    assert n >= 1, n
+    if not 1 <= n <= SPLIT_MAX_BATCH:
+        raise ValueError("Split top-p requires a tile of one to 64 rows")
     assert p.dtype == torch.float32 and p.shape == (n,) and p.is_contiguous()
-    if n > SPLIT_MAX_BATCH:
-        grid = rows_grid(n, logits.device.index)
-        if buffer is None:
-            buffer = _ROWS_WORKSPACE.get(logits.device)
-            if buffer is None or buffer.shape[0] < grid:
-                buffer = torch.empty(
-                    (grid, V), dtype=torch.float32, device=logits.device
-                )
-                _ROWS_WORKSPACE[logits.device] = buffer
-        assert (
-            buffer.dtype == torch.float32
-            and buffer.shape[0] >= grid
-            and buffer.shape[1] == V
-        )
-        assert buffer.is_contiguous()
-        _run_compiled(
-            _rows_exe(),
-            logits.data_ptr(),
-            logits.stride(0),
-            p.data_ptr(),
-            _sigma_table(logits.device).data_ptr(),
-            buffer.data_ptr(),
-            n,
-            grid,
-            torch.cuda.current_stream(),
-        )
-        return logits
     s = splits_for(n, V, _num_cu(logits.device.index))
     _run_compiled(
         _kernel_exe(s),
@@ -132,48 +58,38 @@ def _top_p_mask(
     return logits
 
 
-def _mode(logits, p, buffer=None):
-    """One mode: the variant (slice count, or the > 64-row kernel) follows the row count (``sgl_amd_mono.minimax_m31.ops.common.warm_up``)."""
-    return ()
-
-
 def _sizes(mode):
-    """The first row count of each slice count, and the first of the > 64-row kernel."""
+    """First tile size for each supported split count."""
     cu = _num_cu(torch.cuda.current_device())
     first = {}
     for n in range(1, SPLIT_MAX_BATCH + 1):
         first.setdefault(splits_for(n, V, cu), n)
-    return tuple(first.values()) + (SPLIT_MAX_BATCH + 1,)
+    return tuple(first.values())
 
 
-def _inputs(mode, n, logits, p, buffer=None):
+def _inputs(mode, n, logits, p):
     """Zero rows at p 0.95 (compile-only: nothing launches)."""
     x = torch.zeros(n, V, dtype=torch.float32, device=logits.device)
     return (x, torch.full((n,), 0.95, dtype=torch.float32, device=logits.device)), {}
 
 
 top_p_mask = entry(
-    "sampling/top_p_mask_f32_v200064", mode=_mode, sizes=_sizes, inputs=_inputs
+    "sampling/top_p_mask_f32_v200064",
+    mode=lambda logits, p: (),
+    sizes=_sizes,
+    inputs=_inputs,
 )(_top_p_mask)
-top_p_mask.__doc__ = """vLLM's ``apply_top_k_top_p_triton(logits, None, p)``: masks fp32 ``logits`` [n, 200064] (unit
-column stride, any row stride) in place with -inf, bit for bit (``reference.py``); ``p`` fp32 [n]; rows with p >= 1
-stay as they are. At <= 64 rows its split top-p pipeline in one launch (one workspace per device: launches on one
-stream, or graphs replayed one after another); above, its one-program-per-row kernel, with ``buffer`` (fp32
-[>= rows_grid(n), 200064], contiguous; vLLM's) as the workspace, else one per device. CUDA-graph safe. Returns
-``logits``."""
+top_p_mask.__doc__ = (
+    """Mask one tile of FP32 logits in place, leaving rows with p >= 1 untouched."""
+)
 
 
 def warmup_top_p_mask(device: torch.device) -> None:
-    """Compile every variant (S 32 at <= 8 rows, S 16 above on 256 CUs, the > 64-row kernel) and allocate the split
-    pipeline's workspace, before graph capture; nothing compiles after it. The > 64-row workspace is freed (a caller
-    passes its own ``buffer``)."""
+    """Compile both tile sizes before graph capture."""
     for n in _sizes(()):
         x = torch.zeros(n, V, dtype=torch.float32, device=device)
         top_p_mask(x, torch.full((n,), 0.95, dtype=torch.float32, device=device))
     torch.cuda.synchronize(device)
-    device = torch.device(device)
-    index = torch.cuda.current_device() if device.index is None else device.index
-    _ROWS_WORKSPACE.pop(torch.device("cuda", index), None)
 
 
 @functools.cache
