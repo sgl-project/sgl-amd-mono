@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The MXFP8 GEMM rows and kernels of the o_proj N 6144 x K 2048 (TP4), registered with the common dispatcher
 (``gemm.common.gemm._SHAPE_HOSTS``): its windows ahead of the tuned table (the 128x192 tile here, the
-256x192 persistent tile of ``gemm/minimax_m31/mxfp8/n6144_k8192`` at K 2048), the producer rows of pre-quantized codes, and
+256x192 persistent tile of ``ops/gemm/n6144_k8192`` at K 2048), the producer rows of pre-quantized codes, and
 the decode row whose activation stages through LDS (``decode_astage``)."""
 
 import functools

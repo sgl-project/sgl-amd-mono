@@ -8,7 +8,7 @@ Both implementations consume the same E4M3 weights and E8M0 per-32 scales.
 The AITER implementation is adapted from PR #4254 at revision 1e2e3a5 (its MXFP8 case).
 
 The dispatcher first checks shape-specific overrides under
-gemm/minimax_m31/mxfp8, then the shared table in mxfp8_gemm_tuned.py.
+ops/gemm, then the shared table in mxfp8_gemm_tuned.py.
 Only an activation producer that emits the expected tiled layout can use the
 decode rows.
 """
@@ -67,7 +67,7 @@ _SHUFFLED_A_KERNELS = _DECODE_KERNELS
 _FOURWAVE_KERNEL = "4wave"
 _FOURWAVE_NT_KERNEL = "4wave_nt"
 _FOURWAVE_KERNELS = (_FOURWAVE_KERNEL, _FOURWAVE_NT_KERNEL)
-# Shapes with kernels of their own (gemm/minimax_m31/mxfp8/n<N>_k<K>/host.py): ``select`` (their rows
+# Shapes with kernels of their own (ops/gemm/n<N>_k<K>/host.py): ``select`` (their rows
 # ahead of the table), ``LAUNCHERS`` (kernel name -> launch), and optionally
 # ``select_prequant``, ``select_deferred``, ``decode_launcher``. The dispatcher imports a
 # host on first use.
