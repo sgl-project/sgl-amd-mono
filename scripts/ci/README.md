@@ -403,22 +403,25 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
 
 ## Infrastructure
 
-- Nodes: two MI355X nodes of a Slurm cluster, kept for this CI. Other CI shares
-  their partition, so `slurm_launch.sh` keeps its jobs off the other nodes. Its
-  `SLURM_EXCLUDE` list and `WHOLE_NODE_ONLY` (the node kept for 8-GPU jobs) are
-  the only places that name a node (they are in this repo, so every change to
-  them is reviewed here). A node added to the partition later is not excluded until it is
-  added to that list; a node feature or reservation for the CI's two nodes would
+- Nodes: four MI355X nodes of a Slurm cluster: two kept for this CI and two
+  shared with SGLang's scheduled MI35x jobs, which use them a few hours a day (a
+  job of either CI waits in Slurm for the GPUs the other holds). Other CI
+  shares the partition, so `slurm_launch.sh` keeps its jobs off the other nodes. Its
+  `SLURM_EXCLUDE` and `WHOLE_NODE_ONLY` lists are the only places that decide which
+  nodes the CI uses (they are in this repo, so every change to them is reviewed here);
+  nothing else names a node. A node added to the partition later is not excluded until it is
+  added to that list; a node feature or reservation for the CI's nodes would
   remove that step.
 - GPUs: a job asks for the GPUs its model needs (`job_gpus` in `models.py`: the
-  model's TP, more where a kernel test runs at a larger TP; 4 for `common`), and
-  for a whole node when it runs `server-speed`, whose gate a neighbour's load
-  could move. An 8-GPU job takes a whole node, whichever of the two is free. A smaller one shares
-  v3-123 with others; v3-060 takes 8-GPU jobs only, so that an 8-GPU job always
-  gets a whole node in time. Each job's container sees only its own GPUs and has
-  its own bridge network (so fixed ports in the servers and tests cannot
-  collide, and no other job's container can reach them); jobs on one node share the checkpoint mirror and the caches.
-- Runners: four, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
+  model's TP, more where a kernel test runs at a larger TP; 4 for `common`), and for a
+  whole node when it runs `server-speed`, whose gate a neighbour's load could move. An
+  8-GPU job takes a whole node, whichever of the four is free. A smaller one shares
+  v3-022 or v3-123 with others; v3-010 and v3-060 take whole-node jobs only, as the
+  cluster's scheduler lets small jobs pass a waiting whole-node one. Each job's
+  container sees only its own GPUs and has its own bridge network (so fixed ports in
+  the servers and tests cannot collide, and no other job's container can reach them);
+  jobs on one node share the checkpoint mirror and the caches.
+- Runners: eight, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
   that can submit jobs to the partition (a login node or a runner VM; today
   `crs-m2m-cpu-spur-arc-016`, account `z1_sglangci`). A runner takes one job at a
   time; a job the nodes have no room for waits in the cluster's queue, and that

@@ -4,8 +4,8 @@
 #
 # Each runner instance (rN) takes one job at a time, and slurm_launch.sh submits
 # it for the GPUs its model needs: an 8-GPU job holds a node, smaller ones share
-# one, so the nodes run more jobs at once than two runners would hand out (the
-# CI has four). The runner does no GPU work: it checks out the CI scripts and runs sbatch/squeue
+# one, so the CI has more runners (eight) than nodes (four). The runner
+# does no GPU work: it checks out the CI scripts and runs sbatch/squeue
 # (slurm_launch.sh). Each instance is a systemd --user service; the host reaps a
 # user's sessions at logout, so this needs `loginctl enable-linger`.
 #

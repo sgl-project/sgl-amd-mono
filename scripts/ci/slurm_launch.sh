@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one model's checks as a Slurm job on one of the CI's two nodes.
+# Run one model's checks as a Slurm job on one of the CI's nodes.
 #
 # The GitHub runner lives on a cluster host that can submit Slurm jobs (a login node
 # or a runner VM) and does no GPU work. This
@@ -51,14 +51,15 @@ if [[ ! "$TIME_LIMIT" =~ ^([0-9]+-)?[0-9]+:[0-9]{2}:[0-9]{2}$ ]]; then
     exit 2
 fi
 
-# The CI's two nodes are crsuse2-m2m-v3-060 and v3-123. The partition is shared
-# with SGLang's and Miles' CI, so keep the scheduler off its other nodes.
-SLURM_EXCLUDE=crsuse2-m2m-v3-010,crsuse2-m2m-v3-022,crsuse2-m2m-v3-025,crsuse2-m2m-v3-090
-# An 8-GPU job takes a whole node (--exclusive), whichever of the two is free. A
-# smaller job asks for its GPUs only and shares v3-123 with others; v3-060 is
-# kept for 8-GPU jobs, so that small jobs packed on both nodes cannot keep them
-# from ever finding a whole node.
-WHOLE_NODE_ONLY=crsuse2-m2m-v3-060
+# The CI's nodes are crsuse2-m2m-v3-060 and v3-123, kept for it, and v3-010 and
+# v3-022, shared with SGLang's scheduled MI35x jobs (a few short jobs a day). The
+# partition is also Miles' CI's, so keep the scheduler off its nodes.
+SLURM_EXCLUDE=crsuse2-m2m-v3-025,crsuse2-m2m-v3-090
+# An 8-GPU job takes a whole node (--exclusive), whichever of the four is free. A
+# smaller job asks for its GPUs only and shares v3-022 or v3-123 with others; the
+# other two are kept for 8-GPU jobs, so that small jobs packed on every node cannot
+# keep them from ever finding a whole one (SGLang's jobs treat v3-010 the same way).
+WHOLE_NODE_ONLY=crsuse2-m2m-v3-010,crsuse2-m2m-v3-060
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CI_GPUS="$(python3 "$SCRIPT_DIR/models.py" gpus "$MODEL")"
