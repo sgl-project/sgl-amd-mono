@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.minimax_m31.ops.common import buffer_ops
 
-from .reference import N as V
+from .constants import N as V
 
 SOURCES = kernel_sources(__name__)
 
