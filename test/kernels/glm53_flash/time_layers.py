@@ -2,7 +2,7 @@
 
     torchrun --nproc-per-node 4 test/kernels/glm53_flash/time_layers.py \\
         --kind model --rows 2,4,8 [--pos 2047] [--layers 12] [--row-major] [--per-row-moe] \\
-        [--state-bf16]
+        [--state-bf16] [--fp8-experts]
 
 One HIP graph holds a step of launches, inputs chained layer to layer, every row
 live. Each layer has its own random weights (``check_layer.py``'s, seeded by layer,
@@ -17,7 +17,8 @@ step's tokens, the dense layers 1 and 2, layers 3 to 44, then the tail. ``kda``,
 ``--layers`` launches of one kind; each ``embed`` and ``head`` launch takes the step's
 input, the others the previous launch's output. FP8 projections are read in place (AITER's (16, 16) layout), or row-major with
 ``--row-major``. KDA launches keep an f32 recurrent state, or a bf16 one with
-``--state-bf16`` (``FlashBuild.state_bf16``). After an eager step and 20 warm-up replays, each of ``--trials``
+``--state-bf16`` (``FlashBuild.state_bf16``). The experts are MXFP4, or block FP8
+with ``--fp8-experts``. After an eager step and 20 warm-up replays, each of ``--trials``
 trials replays the graph ``--reps`` times; rank 0 prints per-launch microseconds
 (trial time / (reps x launches)): the median, minimum and maximum over trials, the
 slowest rank's median, and whether every error word stayed clean."""
@@ -92,13 +93,37 @@ def _verify_caches(rows: int, L: int, pos: int, device):
     return caches, table, pt.repeat_interleave(L, 0).contiguous()
 
 
-def _kda_state(args, rows: int, tp: int, device):
-    """``check_layer``'s KDA state, its recurrent state in bf16 with ``--state-bf16``."""
+def _kda_state(args, rows: int, tp: int, device, verify: int = 1):
+    """``check_layer``'s KDA state, its recurrent state in bf16 with ``--state-bf16``;
+    with ``verify`` L > 1, rows // L requests (slots 1 ..) of L rows each, pads on
+    slot 0, and the verify scratch (a row a request)."""
     from msgspec.structs import replace
 
-    state, idx = cl.kda_state(rows, tp, device)
+    from sgl_amd_mono.glm53_flash.gfx950.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+
+    if verify == 1:
+        state, idx = cl.kda_state(rows, tp, device)
+    else:
+        R = rows // verify
+        state, _ = cl.kda_state(R, tp, device)
+        P, H = KDA_PROJ // tp, KDA_HEADS // tp
+        state = replace(
+            state,
+            inter_rec=torch.zeros(
+                R + 1, verify, H, KDA_DIM, KDA_DIM, dtype=torch.float32, device=device
+            ),
+            inter_conv=torch.zeros(
+                R + 1, verify, 3, 3 * P, dtype=torch.bfloat16, device=device
+            ),
+        )
+        idx = torch.zeros(rows, dtype=torch.int32, device=device)
+        idx[: R * verify] = torch.arange(
+            1, R + 1, dtype=torch.int32, device=device
+        ).repeat_interleave(verify)
     if args.state_bf16:
         state = replace(state, rec_state=state.rec_state.bfloat16())
+        if state.inter_rec is not None:
+            state = replace(state, inter_rec=state.inter_rec.bfloat16())
     return state, idx
 
 
@@ -133,10 +158,11 @@ def _build(args, kinds: list, rows: int, rank: int, tp: int, group, device):
             dense_shuffled=shuffled and dense,
             tokens=kind == "embed",
             head=head,
+            expert_fp8=args.fp8_experts and not (dense or head),
             grouped=not args.per_row_moe
             and rows >= GROUPED_FROM
             and not (dense or head),
-            verify=args.verify if dsa else 1,
+            verify=args.verify if kind in ("kda", "dsa") else 1,
         )
         runtimes[kind] = FlashRuntime(key, rank, group, device)
         runtimes[kind].set_deadline(60.0)
@@ -163,10 +189,10 @@ def _build(args, kinds: list, rows: int, rank: int, tp: int, group, device):
                 kw["step"] = cl.step_inputs(rows, rows, tp, device)
             extra.append(kw)
             continue
-        ffn = cl.ffn_weights(rank, tp, device)
+        ffn = cl.ffn_weights(rank, tp, device, args.fp8_experts)
         if kind == "kda":
             attn = cl.kda_weights(rank, tp, device)
-            state, idx = _kda_state(args, rows, tp, device)
+            state, idx = _kda_state(args, rows, tp, device, args.verify)
             ops.append(FlashLayerOp(runtimes[kind], ffn, n, kda=attn))
             extra.append(dict(state=state, state_idx=idx))
         else:
@@ -241,6 +267,7 @@ def _time(args, rows: int, rank: int, tp: int, group, device) -> None:
             f"launches={len(kinds)} "
             f"pos={args.pos} fp8={'row-major' if args.row_major else 'in-place'} "
             f"state={'bf16' if args.state_bf16 else 'f32'} "
+            f"experts={'fp8' if args.fp8_experts else 'mxfp4'} "
             f"us_per_launch median={median:.2f} min={min(per_launch):.2f} "
             f"max={max(per_launch):.2f} "
             f"slowest_rank_median={max(m for m, _ in medians):.2f} "
@@ -275,6 +302,9 @@ def main() -> int:
     ap.add_argument("--max-pools", type=int, default=262144, help="1M-token context")
     ap.add_argument("--row-major", action="store_true", help="row-major FP8 weights")
     ap.add_argument(
+        "--fp8-experts", action="store_true", help="block-FP8 experts (else MXFP4)"
+    )
+    ap.add_argument(
         "--per-row-moe",
         action="store_true",
         help="the per-row MoE at every width, the baseline of the grouped one",
@@ -283,10 +313,15 @@ def main() -> int:
         "--state-bf16", action="store_true", help="a bf16 KDA recurrent state"
     )
     ap.add_argument(
-        "--verify", type=int, default=1, help="dsa: an MTP verify step's rows a request"
+        "--verify",
+        type=int,
+        default=1,
+        help="kda or dsa: an MTP verify step's rows a request",
     )
     args = ap.parse_args()
-    assert args.verify == 1 or args.kind == "dsa", "--verify times dsa launches"
+    assert args.verify == 1 or args.kind in ("kda", "dsa"), (
+        "--verify times kda or dsa launches"
+    )
     cl.MAX_LEN = max(cl.MAX_LEN, (args.pos + args.verify - 1 + 256) // 256 * 256)
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))

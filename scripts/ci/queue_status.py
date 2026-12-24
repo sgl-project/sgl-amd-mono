@@ -2,7 +2,7 @@
 
     python scripts/ci/queue_status.py [--run RUN_ID] [--models "a, b"] [--dry-run]
 
-The PR test's GPU jobs share the two runners labelled ``sgl-amd-mono-mi355x`` with
+The PR test's GPU jobs share the four runners labelled ``sgl-amd-mono-mi355x`` with
 the nightly, and a run's status otherwise reads "Running: <models>" from the moment
 it is planned to the moment its last job ends, which can be most of a day: it looks
 hung while it waits. This rewrites the pending description of every PR test still
@@ -19,22 +19,36 @@ sets the final status.
 
 ``--run`` handles that one run only (the plan job calls it before its GPU jobs
 exist, with ``--models`` for the description); without it, every PR test that is
-queued or in progress (the queue-status workflow, on a schedule). Reads
-``GITHUB_TOKEN`` (actions: read, statuses: write) and ``GITHUB_REPOSITORY``.
+queued or in progress (the queue-status workflow, on a schedule). The scheduled
+pass also cancels the scheduled nightly run when a GPU job of it has waited for a
+runner more than ``NIGHTLY_MAX_QUEUE_HOURS`` and none of its GPU jobs is running
+(GitHub cancels a whole run, and a running job would lose its hours): the nightly
+should end the day it starts, and the next one tests a newer image. A nightly a
+maintainer dispatches (to validate a branch) and the weekly run, whose nine jobs
+queue behind each other for most of a day by design, are never cancelled. Reads ``GITHUB_TOKEN``
+(actions: read, statuses: write; actions: write to cancel) and
+``GITHUB_REPOSITORY``.
 """
 
 import argparse
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 RUNNER_LABEL = "sgl-amd-mono-mi355x"
 CONTEXT = "AMD PR test"
 PR_TEST = "pr-test-amd.yml"
-GPU_WORKFLOWS = (PR_TEST, "nightly-amd.yml")
+NIGHTLY = "nightly-amd.yml"
+GPU_WORKFLOWS = (PR_TEST, NIGHTLY)
+# A nightly GPU job still waiting for a runner after this long cancels its run. The
+# nightly's jobs take ~4.5 GPU hours (about 2.5 h on the two runners), so a job
+# that starts by then still ends well inside the day.
+NIGHTLY_MAX_QUEUE_HOURS = float(os.environ.get("NIGHTLY_MAX_QUEUE_HOURS", "12"))
 
 
 def api(path, method="GET", body=None):
@@ -49,7 +63,32 @@ def api(path, method="GET", body=None):
         },
     )
     with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+        data = r.read()
+        return json.loads(data) if data else None
+
+
+def hours_since(ts, now):
+    return (
+        now - datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    ).total_seconds() / 3600
+
+
+def stale_nightly(runs, jobs, now):
+    """(run, hours) for each scheduled nightly run (not the weekly one, nor a
+    dispatched run) with a GPU job that has waited for a runner more than
+    NIGHTLY_MAX_QUEUE_HOURS and no GPU job running."""
+    for run in runs:
+        if run.get("event") != "schedule":
+            continue
+        if any(j["status"] == "in_progress" for j in jobs[run["id"]]):
+            continue  # cancelling would kill it; check again once it ends
+        waited = [
+            hours_since(j["created_at"], now)
+            for j in jobs[run["id"]]
+            if j["status"] == "queued" and j["name"].startswith("nightly (")
+        ]
+        if waited and max(waited) > NIGHTLY_MAX_QUEUE_HOURS:
+            yield run, max(waited)
 
 
 def active_runs(repo, workflow):
@@ -76,9 +115,11 @@ def gpu_jobs(repo, run_id):
 
 
 def model_of(job):
-    """``test (qwen38_flash_next, full)`` -> ``qwen38_flash_next``; the name otherwise."""
+    """``test (qwen38_flash_next)`` -> ``qwen38_flash_next``; the name otherwise."""
     name = job["name"]
-    return name[name.find("(") + 1 :].split(",")[0].strip() if "(" in name else name
+    # (a run from before the rename has a second word after the model: up to the comma)
+    inner = name[name.find("(") + 1 :].split(",")[0]
+    return inner.rstrip(")").strip() if "(" in name else name
 
 
 def describe(jobs, ahead, models=""):
@@ -130,7 +171,33 @@ def main():
 
     runs = {w: active_runs(repo, w) for w in GPU_WORKFLOWS}
     jobs = {r["id"]: gpu_jobs(repo, r["id"]) for w in GPU_WORKFLOWS for r in runs[w]}
-    running = sum(j["status"] == "in_progress" for js in jobs.values() for j in js)
+
+    if args.run is None:
+        now = datetime.now(timezone.utc)
+        cancelled = set()
+        for run, hours in list(stale_nightly(runs[NIGHTLY], jobs, now)):
+            print(
+                f"cancel nightly run {run['id']}: a GPU job has waited {hours:.1f} h "
+                f"for a runner (limit {NIGHTLY_MAX_QUEUE_HOURS:g} h)"
+            )
+            if args.dry_run:
+                cancelled.add(run["id"])
+                continue
+            try:
+                api(f"repos/{repo}/actions/runs/{run['id']}/cancel", "POST")
+                cancelled.add(run["id"])
+            except urllib.error.HTTPError as e:
+                # e.g. 409: it ended since the list; the statuses still get updated
+                print(f"  not cancelled: HTTP {e.code} {e.reason}")
+        # its jobs no longer stand ahead of any PR test
+        runs[NIGHTLY] = [r for r in runs[NIGHTLY] if r["id"] not in cancelled]
+
+    running = sum(
+        j["status"] == "in_progress"
+        for w in GPU_WORKFLOWS
+        for r in runs[w]
+        for j in jobs[r["id"]]
+    )
     queued = [
         (r["created_at"], r["id"], sum(j["status"] == "queued" for j in jobs[r["id"]]))
         for w in GPU_WORKFLOWS

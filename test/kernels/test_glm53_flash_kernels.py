@@ -4,7 +4,9 @@ each launch kind finishes on every rank with no error word and the same output,
 and writes exactly its valid rows' state or cache rows (none of a pad row's); a
 sparse-attention launch on AITER-shuffled FP8 projections equals the row-major one
 bitwise; the router's top-8 equals SGLang's on keys that tie in bf16; and rows past
-2048 tokens attend to their selected pools and then their tail, as SGLang selects; a
+2048 tokens attend to their selected pools and then their tail, as SGLang selects, and
+a row's pool select, split across CTAs past 100K tokens, selects the pools of a one-CTA
+select in its order; a
 graph of several launches of each kind replays the eager step bitwise at every width
 the TP size builds. The dense launch's MLP output is within the spec's bound of an f32
 MLP on its own FFN input, on shuffled and row-major FP8 alike; the launch from the
@@ -17,7 +19,10 @@ launch on the same values, its written state and verify scratch rounded to bf16;
 sparse-attention
 launches and key selection hold for rows past 65536 pools of a 1M-token context, up
 to 650000 tokens; the tail's logits match a torch tail and an f32 tail, back-to-back
-tails included."""
+tails included. On the E4M3 MLA cache a sparse-attention launch writes the bf16-cache
+launch's rows narrowed to E4M3 and, where a row's own latent is exact in both, equals
+it bitwise. On block-FP8 experts the MoE is within a bound of an f32 MoE that
+quantizes its activations as the launch does, and the launch and verify checks hold."""
 
 import subprocess
 import sys
@@ -76,7 +81,7 @@ class TestMonoGlm53FlashKernels(CustomTestCase):
         self._check("--kind", "ffn", "--rows", "4", "--check-routing")
 
     def test_long_rows_attend_their_tail(self):
-        self._check("--kind", "dsa", "--check-keys")
+        self._check("--kind", "dsa", "--check-keys", "--compare-select")
 
     def test_graph_replays_equal_the_eager_step(self):
         for kind, layers in (("kda", 4), ("dsa", 4), ("dense", 2), ("embed", 1)):
@@ -156,7 +161,25 @@ class TestMonoGlm53FlashKernels(CustomTestCase):
         for rows, args in (
             (4, ["--launches", "2", "--lens", "262148,650000,65537,0"]),
             (8, ["--launches", "2", "--lens", mixed]),
-            (4, ["--check-keys", "--lens", "331001,262149,650000,100003"]),
+            (
+                4,
+                [
+                    "--check-keys",
+                    "--compare-select",
+                    "--lens",
+                    "331001,262149,650000,100003",
+                ],
+            ),
+            # rows on both sides of ISEL_ONE_POOLS (100K tokens) in one launch
+            (
+                8,
+                [
+                    "--check-keys",
+                    "--compare-select",
+                    "--lens",
+                    "100003,100007,99999,262150,65537,3000,2051,650000",
+                ],
+            ),
         ):
             for tp in (2, 4, 8):
                 if tp > 2 or rows <= 4:
@@ -164,6 +187,46 @@ class TestMonoGlm53FlashKernels(CustomTestCase):
 
     def test_the_tail_matches_a_torch_tail(self):
         self._check("--kind", "head", "--check-head", widths=(2, 4, 8))
+
+    def test_block_fp8_experts(self):
+        # the zai-org checkpoint's experts: the MoE at the widths of either MoE order,
+        # each attention kind with a pad row, and MTP 3 and 5 verify launches
+        fp8 = "--fp8-experts"
+        self._check("--kind", "ffn", fp8, "--check-moe", widths=(2, 4, 8, 16))
+        for kind in ("kda", "dsa"):
+            extra = (fp8, "--fp8-kv") if kind == "dsa" else (fp8,)
+            self._check(
+                "--kind", kind, "--rows", "4", "--pad-rows", "1", "--writes", *extra
+            )
+        for kind, rows, verify in (("kda", 4, 4), ("kda", 16, 4), ("dsa", 8, 6)):
+            args = ["--kind", kind, "--rows", str(rows), "--verify", str(verify), fp8]
+            if kind == "dsa":
+                args.append("--fp8-kv")
+            for tp in (2, 4, 8):
+                if tp > 2 or rows <= 4:
+                    self._run(tp, *args)
+
+    def test_fp8_kv_cache(self):
+        # HIP raw E4M3 MLA cache (same layout TileLang / AITER DSA use): writes,
+        # the bf16-cache launch's values, MTP verify, and long-context loads
+        kv = "--fp8-kv"
+        self._check("--kind", "dsa", "--rows", "4", "--pad-rows", "1", "--writes", kv)
+        self._check(
+            "--kind", "dsa", "--pad-rows", "1", "--check-kv-fp8", widths=(4, 16)
+        )
+        for rows, verify in ((4, 4), (8, 6)):
+            for tp in (2, 4, 8):
+                if tp > 2 or rows <= 4:
+                    self._run(
+                        tp,
+                        "--kind",
+                        "dsa",
+                        "--rows",
+                        str(rows),
+                        "--verify",
+                        str(verify),
+                        kv,
+                    )
 
 
 if __name__ == "__main__":
