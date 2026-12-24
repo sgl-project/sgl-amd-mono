@@ -150,8 +150,8 @@ class DecoderArNorm:
 
     def close(self):
         """Collectively release the peer mappings after the last graph replay."""
-        self.staged.close()
         self.slots.close()
+        self.staged.close()
 
     def pre_attention(
         self,

@@ -225,12 +225,41 @@ def _alloc_handle(ptr: int) -> tuple[int, bytes]:
     hip = _hip()
     base, size = ctypes.c_void_p(), ctypes.c_size_t()
     rc = hip.hipMemGetAddressRange(ctypes.byref(base), ctypes.byref(size), ptr)
-    assert rc == 0, f"hipMemGetAddressRange failed: {rc}"
+    if rc:
+        raise RuntimeError(f"hipMemGetAddressRange failed: {rc}")
     h = _IpcHandle()
     rc = hip.hipIpcGetMemHandle(ctypes.byref(h), base)
-    assert rc == 0, f"hipIpcGetMemHandle failed: {rc}"
+    if rc:
+        raise RuntimeError(f"hipIpcGetMemHandle failed: {rc}")
     # the raw bytes: a c_char field reads back only up to its first NUL
     return base.value, ctypes.string_at(ctypes.addressof(h), ctypes.sizeof(h))
+
+
+def check_ipc(device):
+    """Verify the device, stream and allocator before entering a collective."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("HIP IPC requires a CUDA device on ROCm")
+    selected = torch.cuda.current_device()
+    if device.index is not None and device.index != selected:
+        raise ValueError("select the requested device before initializing TP4 IPC")
+    stream = torch.cuda.Stream(device=device)
+    stream.synchronize()
+    runtime = load_hip_runtime()
+    expected = ctypes.cast(runtime.hipGetDevice, ctypes.c_void_p).value
+    # The two independently typed IPC bindings must resolve to the same
+    # runtime as PyTorch, even when another extension loads a second HIP.
+    for lib in (ops._hip(), _hip()):
+        current = ctypes.c_int(-1)
+        if (
+            ctypes.cast(lib.hipGetDevice, ctypes.c_void_p).value != expected
+            or lib.hipGetDevice(ctypes.byref(current))
+            or current.value != selected
+            or lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
+        ):
+            raise RuntimeError("TP4 IPC runtime, device or stream mismatch")
+    sample = torch.empty((320, 6144), dtype=torch.bfloat16, device=device)
+    _alloc_handle(sample.data_ptr())
 
 
 def _open_handle(raw: bytes) -> int:
@@ -239,7 +268,8 @@ def _open_handle(raw: bytes) -> int:
     ctypes.memmove(ctypes.addressof(h), raw, len(raw))
     ptr = ctypes.c_void_p()
     rc = hip.hipIpcOpenMemHandle(ctypes.byref(ptr), h, 1)  # lazy peer access
-    assert rc == 0, f"hipIpcOpenMemHandle failed: {rc}"
+    if rc:
+        raise RuntimeError(f"hipIpcOpenMemHandle failed: {rc}")
     return ptr.value
 
 
