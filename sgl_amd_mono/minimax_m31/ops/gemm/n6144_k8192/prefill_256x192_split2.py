@@ -9,7 +9,7 @@ workgroup g runs on XCD g % 8; slot q = g // 8 gives the split q % 2 and the til
 P_STEPS = 32 of the 64 K steps, stores its fp32 accumulators fragment-packed (each lane its
 own 16 bytes, fully coalesced) into a caller workspace, waits for the stores (vmcnt 0) and
 raises the tile's ready word with an agent-scope release. Split 1 takes the other 32
-steps, spins on the word (an atomic add of 0; the store takes ~2 us, less than giving split 1
+steps, polls the ready word (bounded acquire; the store takes ~2 us, less than giving split 1
 more K steps costs: 30 / 34 and 28 / 36 lose 1.6-3.5 %), loads the partial from the L2, adds it
 to its own (own + partner: fp32 addition is commutative, so the bits do not depend on timing),
 stores bf16 through the LDS transpose and re-arms the word to 0. Split 0 has the lower workgroup
@@ -25,10 +25,10 @@ from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import rocdl as _rocdl
-from flydsl.expr.typing import T as _T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.minimax_m31 import atomics
 from sgl_amd_mono.minimax_m31.ops.common import buffer_ops
 from sgl_amd_mono.minimax_m31.ops.gemm.common.mxfp8_gemm_4wave import (
     _LDS_BUF_BYTES,
@@ -72,50 +72,17 @@ def _addr(t):
     return fx.Int64(fx.ptrtoint(fx.get_iter(t)))
 
 
-def _atomic(addr, v, op):
-    """Publish or rearm one agent-scope counter word (returns the old value)."""
-    ptr = fx.inttoptr(
-        fx.PointerType.get(_T.i32, address_space=fx.AddressSpace.Global, alignment=4),
-        fx.Int64(addr),
-    )
-    return fx.Int32(
-        _llvm.AtomicRMWOp(
-            op,
-            ptr.llvm_ptr,
-            fx.Int32(v).ir_value(),
-            _llvm.AtomicOrdering.release,
-            syncscope="agent",
-            alignment=4,
-        ).result
-    )
-
-
-def _load_agent(addr):
-    ptr = fx.inttoptr(
-        fx.PointerType.get(_T.i32, address_space=fx.AddressSpace.Global, alignment=4),
-        fx.Int64(addr),
-    )
-    return fx.Int32(
-        _llvm.LoadOp(
-            _T.i32,
-            ptr.llvm_ptr,
-            alignment=4,
-            ordering=_llvm.AtomicOrdering.acquire,
-            syncscope="agent",
-        ).result
-    )
-
-
 def _spin_nonzero(addr):
     from sgl_amd_mono.minimax_m31.ops.common.guards import wait_local
 
     def load():
-        return _load_agent(addr)
+        return atomics.load32(addr, 0, "agent")
 
     def pending(value):
         return value == fx.Int32(0)
 
     wait_local(load, pending)
+    atomics.sync_acquire("agent")
 
 
 class ScaleGatherLDS(ScaleGatherBase):
@@ -927,10 +894,6 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
         # L2, adds (own + partner) and stores bf16 ----
         tid = fx.Int32(fx.thread_idx.x)
         FRAG = 4 * N_ACCUMS * 256 * 16  # one WG's partial, bytes
-        scr = buffer_ops.create_buffer_resource_from_addr(
-            scr_addr,
-            num_records_bytes=(fx.Int32(n_work) // fx.Int32(2)) * fx.Int32(FRAG),
-        )
         flg1 = flg_addr + fx.Int64(wg * fx.Int32(32)) * fx.Int64(4)
         is_prod = split == fx.Int32(0)
         is_cons = split == fx.Int32(1)
@@ -941,13 +904,10 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
                 for i in range_constexpr(N_ACCUMS):
                     v = accs[qd][i]
                     f = [_acc_read(v, e) for e in range_constexpr(4)]
-                    vec = Vec.from_elements(f, fx.Float32).bitcast(fx.Int32)
-                    buffer_ops.buffer_store(
-                        vec,
-                        scr,
-                        my_base + fx.Int32((qd * N_ACCUMS + i) * 256 * 16),
-                        offset_is_bytes=True,
-                    )
+                    # One aligned vector per lane, made available at agent scope.
+                    word = Vec.from_elements(f, fx.Float32).bitcast(fx.Int32)
+                    byte = my_base + fx.Int32((qd * N_ACCUMS + i) * 256 * 16)
+                    atomics.store128(scr_addr, byte // 4, word, "agent")
 
         if is_prod:
             _publish()
@@ -955,7 +915,10 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
         fx.gpu.barrier()
         if is_prod:
             if tid == fx.Int32(0):
-                _atomic(flg1, 1, _llvm.AtomicBinOp.add)
+                # Every producer wave has drained its stores. Publish once and
+                # acquire once after a successful poll, as in minimax_m31.sync.
+                atomics.sync_release("agent")
+                atomics.store32(flg1, 0, 1, "agent")
         if is_cons:
             if tid == fx.Int32(0):
                 _spin_nonzero(flg1)
@@ -964,14 +927,10 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
         def _finish():
             def _ld(qd):
                 return [
-                    Vec(
-                        buffer_ops.buffer_load(
-                            scr,
-                            (my_base + fx.Int32((qd * N_ACCUMS + i) * 256 * 16))
-                            // fx.Int32(4),
-                            vec_width=4,
-                            dtype=fx.Int32,
-                        )
+                    atomics.load128(
+                        scr_addr,
+                        (my_base + fx.Int32((qd * N_ACCUMS + i) * 256 * 16)) // 4,
+                        "agent",
                     ).bitcast(fx.Float32)
                     for i in range_constexpr(N_ACCUMS)
                 ]
@@ -1003,7 +962,9 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
             _finish()
         if is_cons:
             if tid == fx.Int32(0):
-                _atomic(flg1, 0, _llvm.AtomicBinOp.xchg)
+                # No same-launch reader observes the reset. The next use is
+                # ordered by the kernel boundary on the owning stream.
+                atomics.store32(flg1, 0, 0, "agent")
 
     @flyc.jit
     def launch_gemm_256x192_split2(
