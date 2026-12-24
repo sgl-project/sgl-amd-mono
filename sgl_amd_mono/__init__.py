@@ -106,7 +106,13 @@ SGLANG_READS = {
     ),
     # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46625).
     "srt/arg_groups/resolution_hooks.py": ("register_resolution_hook",),
-    "kernels/plugin_kernels/amd/ops.py": ("register_op",),
+    "optional:kernels/plugin_kernels/amd/ops.py": (
+        "register_op",
+        "register_op(name)",
+        "register_op(path)",
+        "register_op(devices)",
+        "register_op(api_version)",
+    ),
 }
 
 _RESOLVING_CFG: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -271,6 +277,8 @@ def register_specs() -> None:
         from sglang.kernels.plugin_kernels.amd.spec import register
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         from sglang.srt.monokernels.spec import register
+    else:
+        _register_minimax_ops()
 
     # SGLANG_AMD_MONO_MUSE_DRAFT=0: the Muse Spark DFlash2 draft is not registered, so SGLang runs the draft's own
     # forward (a stack whose draft configuration the draft kernels do not read) while the target runs the kernels
@@ -291,7 +299,6 @@ def register_specs() -> None:
                 model_type=model_type,
             )
     _install_monokernel_resolution_hook()
-    _register_minimax_ops()
 
     # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this
     # package's kernels with that LLVM instead of FlyDSL's bundled one (common/rocm_codegen.py)
