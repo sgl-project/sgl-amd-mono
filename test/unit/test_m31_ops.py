@@ -1,47 +1,58 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The standalone TP4 operators must resolve without running device code."""
-
-import builtins
+"""CPU checks for the boundary between optional draft and packed TP4 operations."""
 
 import pytest
+import torch
 
-import sgl_amd_mono
-from sgl_amd_mono.minimax_m31.ops import routes
-
-
-@pytest.mark.parametrize("missing", ["sglang.kernels.plugin_kernels.amd.ops", "dep"])
-def test_only_an_absent_registry_is_optional(missing, monkeypatch):
-    original = builtins.__import__
-
-    def load(name, *args, **kwargs):
-        if name == "sglang.kernels.plugin_kernels.amd.ops":
-            raise ModuleNotFoundError(name=missing)
-        return original(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", load)
-    if missing == "dep":
-        with pytest.raises(ModuleNotFoundError) as exc:
-            sgl_amd_mono._register_minimax_ops()
-        assert exc.value.name == missing
-    else:
-        sgl_amd_mono._register_minimax_ops()
+from sgl_amd_mono.minimax_m31.ops import draft_prefix, tp4
 
 
-def test_gfx950_registration():
-    registry = pytest.importorskip("sglang.kernels.plugin_kernels.amd.ops")
-    sgl_amd_mono.register_specs()
-    # Multiple worker initializers may load the same plugin.
-    sgl_amd_mono.register_specs()
-    assert routes.API_VERSION == registry.OP_API_VERSION
-    for name in routes.OPS:
-        assert registry.op_registered(name)
-        assert registry.find_op(name, isa="gfx942")[0] is None
-        target, reason = registry.find_op(name, isa="gfx950")
-        assert target is not None, reason
-        assert not reason
-    pack = registry.require_op(
-        "attention.minimax_m31.nvfp4.pack_nvfp4_prefill", isa="gfx950"
+def test_draft_decline_leaves_the_destination_intact(monkeypatch):
+    output = torch.full((7, 16, 128), -1.0, dtype=torch.bfloat16)
+    args = dict(
+        q_extend=torch.zeros_like(output),
+        k_extend=None,
+        v_extend=None,
+        k_buffer=torch.empty(0, dtype=torch.float8_e4m3fn),
+        v_buffer=torch.empty(0, dtype=torch.float8_e4m3fn),
+        qo_indptr=torch.tensor([0, 7]),
+        kv_indptr=torch.tensor([0, 1], dtype=torch.int32),
+        kv_indices=torch.tensor([0]),
+        sm_scale=1.0,
+        o_out=output,
+        k_scale=1.0,
+        v_scale=1.0,
+        sliding_window_size=4096,
+        l_ext=7,
+        l_pad=8,
+        att_out=None,
+        att_lse=None,
+        max_splits=8,
     )
-    assert callable(pack)
-    gemm = registry.require_op("gemm.minimax_m31.mxfp8", isa="gfx950")
-    assert callable(gemm.mxfp8_gemm_shuffled)
+    assert not draft_prefix.try_verify(**(args | {"k_scale": 0.5}))
+    assert torch.all(output == -1)
+
+    def partial_write(**kwargs):
+        output.zero_()
+        raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(draft_prefix.prefix, "draft_prefix_stage1", partial_write)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        draft_prefix.try_verify(**args)
+
+
+def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
+    from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode_gqa16_d128_p128_top16 import (
+        plan,
+    )
+
+    monkeypatch.setattr(plan.fused, "alloc_fused_scratch", lambda *args: object())
+    monkeypatch.setattr(
+        plan.fused, "flash_decode_nvfp4_fused", lambda *args, **kw: kw["scratch_bufs"]
+    )
+    q = torch.empty(8, 16, 128)
+    first, second = tp4.SparseDecodePlan(8), tp4.SparseDecodePlan(8)
+    scratch = first(q)
+    assert scratch is not None
+    assert first(q) is scratch
+    assert second(q) is not scratch
