@@ -350,7 +350,14 @@ def _rank_owned_top16_mode(cp, iq, *args, **kwargs):
 
 
 def _rank_owned_top16_sizes(mode):
-    ql, max_reqs, _, _ = mode
+    from ..topk.host import MAX_SLOTS
+
+    ql, max_reqs, width, _ = mode
+    # Above 1024 rows score_topk uses the narrow two-launch selector.
+    # At longer contexts the caller uses score_push + wide_top16 instead.
+    # Don't synthesize a batch that the narrow selector cannot represent.
+    if ql in (4, 8) and width > MAX_SLOTS * 64:
+        max_reqs = min(max_reqs, 1024 // ql)
     # the prefix-sum capacity, the fused / standalone selection and the > 512-row selector edges
     edges = (
         1,
