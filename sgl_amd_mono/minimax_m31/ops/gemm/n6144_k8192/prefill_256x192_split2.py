@@ -106,19 +106,16 @@ def _load_agent(addr):
     )
 
 
-def _spin_nonzero(addr, flags):
-    from sgl_amd_mono.common import guard, sync
+def _spin_nonzero(addr):
+    from sgl_amd_mono.minimax_m31.ops.common.guards import wait_local
 
-    # The first ready line's unused words 4..11 hold this launch's guard.
-    # Every tile has its own ready word. A failed split stops the whole grid.
     def load():
         return _load_agent(addr)
 
     def pending(value):
         return value == fx.Int32(0)
 
-    with guard.scope(guard.Guard(flags + fx.Int64(16))):
-        sync._spin(load, pending)
+    wait_local(load, pending)
 
 
 class ScaleGatherLDS(ScaleGatherBase):
@@ -961,7 +958,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
                 _atomic(flg1, 1, _llvm.AtomicBinOp.add)
         if is_cons:
             if tid == fx.Int32(0):
-                _spin_nonzero(flg1, flg_addr)
+                _spin_nonzero(flg1)
         fx.gpu.barrier()
 
         def _finish():
