@@ -488,6 +488,7 @@ MODELS = {
         "standalone_ops": [
             "attention/draft_prefix_commit_d128",
             "attention/pack_nvfp4_prefill",
+            "comm/sdma_push_ranks4",
             "gemm/concat_bf16",
             "gemm/mxfp8",
             "moe/h6144_i768_e128_top4",
