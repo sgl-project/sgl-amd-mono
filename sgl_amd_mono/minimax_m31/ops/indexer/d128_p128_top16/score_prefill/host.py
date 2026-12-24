@@ -144,7 +144,7 @@ def nvfp4_index_score_prefill(
     causal_grid: bool = False,
     stream=None,
 ) -> None:
-    """The prefill index scores (``reference.prefill_scores_reference``) for 1, 2 or 4 index heads, fp8 keys or
+    """The prefill index scores for 1, 2 or 4 index heads, fp8 keys or
     (``exact``) exact f16 keys.
 
     Args:
