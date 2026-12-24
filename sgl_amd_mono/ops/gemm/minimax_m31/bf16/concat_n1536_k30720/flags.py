@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """System-scope epoch flags, copied from the all-reduce family."""
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr.typing import T
+
+from sgl_amd_mono.ops.common import peers
 
 
 def _gptr(addr):
@@ -21,7 +22,7 @@ def _flag_store(addr, v):
         _llvm.AtomicBinOp.xchg,
         _gptr(addr).llvm_ptr,
         fx.Int32(v).ir_value(),
-        _llvm.AtomicOrdering.monotonic,
+        _llvm.AtomicOrdering.release,
         syncscope="",
         alignment=4,
     )
@@ -38,15 +39,19 @@ def _flag_read(addr):
             _llvm.AtomicBinOp.add,
             _gptr(addr).llvm_ptr,
             fx.Int32(0).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
+            _llvm.AtomicOrdering.acquire,
             syncscope="",
             alignment=4,
         ).result
     )
 
 
-@flyc.jit
-def _spin(a, e):
-    f = _flag_read(a)
-    while (f - e) < 0:  # signed difference: the counts may wrap
-        f = _flag_read(a)
+def _spin(mine, a, e):
+    def load():
+        return _flag_read(a)
+
+    def pending(value):
+        # Epoch differences stay signed so wraparound is well defined.
+        return (value - e) < 0
+
+    peers.wait(mine + fx.Int64(16), load, pending)

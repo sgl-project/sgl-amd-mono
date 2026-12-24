@@ -2,30 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Eager four-rank N-shard projection with a two-slot peer gather."""
 
-import ctypes
 import functools
 
 import torch
 import torch.distributed as dist
 
 from sgl_amd_mono.ops.common import hip_runtime as ops
+from sgl_amd_mono.ops.common import peers
 
 from . import host
 from .gather import DATA_OFF, compile_gather
 from .host import bf16_concat_linear, run
 from .reduce_gather import compile_reduce_gather
-
-
-class _DevicePointer:
-    """A raw device allocation as a tensor (``__cuda_array_interface__``)."""
-
-    def __init__(self, ptr: int, nbytes: int):
-        self.__cuda_array_interface__ = {
-            "shape": (nbytes,),
-            "typestr": "|u1",
-            "data": (ptr, False),
-            "version": 3,
-        }
 
 
 def exchange(obj, rank: int, group) -> list:
@@ -67,9 +55,12 @@ class ConcatLinearComm:
         self.bufs = [
             ptr if r == rank else ops.open_mem_handle(every[r]) for r in range(4)
         ]
+        # The first line uses words 0..3 for arrival. Its remaining 112
+        # bytes can hold the peer guard without moving the data slots.
+        peers.prepare(rank, self.bufs, packed_weight.device, 16)
         self.stage = (
             torch.as_tensor(
-                _DevicePointer(ptr + DATA_OFF, 2 * self.slot_bytes),
+                peers.DeviceBytes(ptr + DATA_OFF, 2 * self.slot_bytes),
                 device=packed_weight.device,
             )
             .view(torch.bfloat16)
@@ -129,14 +120,5 @@ class ConcatLinearComm:
                 self(xs, out)
 
     def close(self):
-        torch.cuda.synchronize()
-        dist.barrier(group=self.group)
-        hip = ops._hip()
-        hip.hipFree.argtypes = [ctypes.c_void_p]
-        hip.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
-        for r, p in enumerate(self.bufs):
-            rc = (hip.hipFree if r == self.rank else hip.hipIpcCloseMemHandle)(
-                ctypes.c_void_p(p)
-            )
-            assert rc == 0, rc
-        self.bufs = []
+        self.stage = None
+        peers.release(self.rank, self.group, self.weight.device, self.bufs)

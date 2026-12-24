@@ -59,7 +59,7 @@ def compile_gather(rpw):
                 b0, (peer == 1).select(b1, (peer == 2).select(b2, b3))
             )
             _flag_store(ptr + fx.Int64((g * LINE + me) * 4), epoch)
-            _spin(mine + fx.Int64((g * LINE + peer) * 4), epoch)
+            _spin(mine, mine + fx.Int64((g * LINE + peer) * 4), epoch)
         fx.gpu.barrier()
         dst = buffer_ops.create_buffer_resource(
             out, num_records_bytes=fx.Int64(rows) * (6144 * 2)

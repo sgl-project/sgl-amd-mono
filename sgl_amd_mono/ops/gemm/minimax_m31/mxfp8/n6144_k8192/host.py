@@ -24,7 +24,7 @@ _PREFILL_N6144_K8192_192_SPLIT2_KERNEL = "prefill_n6144_k8192_256x192_split2"
 
 def select(m: int, out_dtype: torch.dtype, allow_decode: bool) -> _Config | None:
     """The rows ahead of the tuned table (``_select_config``), or None."""
-    # One-tile epilogue: measured graph/eager gain on the lower full-o_proj window.
+    # The one-tile epilogue needs a single round of workgroups.
     if out_dtype == torch.bfloat16 and 1281 <= m <= 1536:
         return _Config(
             256, 192, 128, 1, 1, 1, _PREFILL_N6144_K8192_192_ONE_KERNEL, 2, 2
@@ -34,9 +34,7 @@ def select(m: int, out_dtype: torch.dtype, allow_decode: bool) -> _Config | None
         return _Config(256, 192, 128, 1, 1, 1, _PREFILL_N6144_K8192_192_KERNEL, 2, 2)
 
     # The full o_proj at 417-1024 rows (SP: 1024 rows at 4096 tokens): 64-128 256x192
-    # tiles, two K splits each on one XCD with a fixed-role fp32 hand-off (128-256 workgroups
-    # pulling 30 % less each than the one-launch 128x192 / 128x256 rows):
-    # 1024 -6.4 %, 897 -6.1 %, 769-896 -11 %, 417-768 -15..-22 %, graph and eager.
+    # tiles, two K splits per tile, at most one workgroup per CU.
     if out_dtype == torch.bfloat16 and 416 < m <= 1024:
         return _Config(
             256, 192, 128, 1, 1, 1, _PREFILL_N6144_K8192_192_SPLIT2_KERNEL, 2, 2
