@@ -11,6 +11,7 @@ CASES = {
     "o_split_end": (1024, 6144, 8192),
     "o_after_split": (1025, 6144, 8192),
     "o_large": (4096, 6144, 8192),
+    "concurrent_split": None,
 }
 
 
@@ -38,6 +39,9 @@ def inputs(case, *, device, seed=109):
 
 
 def check(case):
+    if case is None:
+        return check_concurrent_split()
+
     import torch
 
     from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
@@ -60,3 +64,49 @@ def check(case):
     torch.cuda.current_stream().wait_stream(stream)
     torch.testing.assert_close(forced, expected, atol=0, rtol=0)
     torch.testing.assert_close(replayed, -expected, atol=0, rtol=0)
+
+
+def check_concurrent_split():
+    """Two captured callers and an eager caller must not share ready words."""
+    import torch
+
+    from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
+
+    from .reference import linear
+
+    shape = CASES["o_split_partial"]
+    assert "split2" in gemm._select_config(*shape).kernel
+    x, w, s = inputs(shape, device="cuda")
+    weight, scales = gemm.preshuffle_mxfp8_weight(w, s)
+    values = [x, -x, x.roll(1, 0), x.roll(2, 1)]
+    expected = [linear(v, w, s) for v in values]
+
+    streams = [torch.cuda.Stream() for _ in range(3)]
+    initial = torch.cuda.current_stream()
+    calls = []
+    for rank, stream in enumerate(streams):
+        stream.wait_stream(initial)
+        with torch.cuda.stream(stream):
+            buf = values[rank].clone()
+            result = gemm.mxfp8_linear(buf, weight, scales)
+            graph = None
+            if rank < 2:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    result = gemm.mxfp8_linear(buf, weight, scales)
+            calls.append((stream, graph, buf, result))
+
+    errors = []
+    for step in range(16):
+        for rank, (stream, graph, buf, result) in enumerate(calls):
+            with torch.cuda.stream(stream):
+                i = (step + rank + 1) % len(values)
+                buf.copy_(values[i])
+                if graph is None:
+                    result = gemm.mxfp8_linear(buf, weight, scales)
+                else:
+                    graph.replay()
+                errors.append((result != expected[i]).any())
+    for stream in streams:
+        initial.wait_stream(stream)
+    assert not torch.stack(errors).any().item()
