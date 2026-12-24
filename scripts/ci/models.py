@@ -490,6 +490,7 @@ MODELS = {
             "attention/pack_nvfp4_prefill",
             "gemm/concat_bf16",
             "gemm/mxfp8",
+            "moe/h6144_i768_e128_top4",
         ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
         "microbench": [],
