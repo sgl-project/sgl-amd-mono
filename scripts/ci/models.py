@@ -15,7 +15,8 @@ An entry's fields, and the check each feeds:
   ``args`` given here) and ``paths`` (the checkpoints on the CI nodes): the server
   of server-startup, server-speed and server-accuracy;
 * ``e2e_tests`` and ``server_tests_timeout`` (seconds, 6 h if unset): server-tests;
-* ``concurrency`` and ``gate_concurrency``: server-speed;
+* ``concurrency``, ``gate_concurrency`` and ``tpot_loss`` ({concurrency: the TPOT
+  loss that fails there, where the noise is above PERF_LOSS}): server-speed;
 * ``evals`` and ``eval_args`` ({benchmark: extra sgl-eval arguments}):
   server-accuracy.
 
@@ -81,7 +82,7 @@ CHECKS = {
     "kernel-tests": "the job's kernel test files (`kernel_tests`; `COMMON_KERNEL_TESTS` in `common`)",
     "kernel-speed": "the kernel timing scripts (`microbench`); the timings are shown, not judged",
     "server-accuracy": "sgl-eval benchmarks, monokernels on against off",
-    "server-speed": "median TPOT of the fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model; a loss gates at its `gate_concurrency`: the PR against its base, main against the monokernel-off reference",
+    "server-speed": "median ITL and TPOT of the fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model; a loss gates at its `gate_concurrency`: the PR against its base, main against the monokernel-off reference",
 }
 
 
@@ -180,14 +181,16 @@ def eval_args(model: dict, name: str):
 # One-sided significance level of the GSM8K test.
 ALPHA = 0.05
 
-# The speed gate, base side (the PR's merge-base) to PR. Every PR fails on a
-# median-TPOT loss of more than PERF_LOSS at a gate (covered) concurrency; at the
-# other measured concurrencies such a loss warns. A [Perf] or [Feat] PR's gain is
-# shown, not judged: its author gives the speedup, measured where it applies.
-# PERF_LOSS is above the single-run noise: the same commit timed twice in one job
-# differs by up to ~3.5% in median TPOT (DeepSeek-V4.1, c2-c8: the acceptance
-# length and the other requests' prefills vary from run to run), so a 2% bound
-# failed PRs that changed nothing.
+# The speed gate, base side (the PR's merge-base) to PR. Every PR fails on a loss of
+# more than ITL_LOSS in median ITL (if TPOT shares it) or PERF_LOSS in median TPOT at a
+# gate (covered) concurrency; at the other measured concurrencies such a loss warns. A
+# [Perf] or [Feat] PR's gain is shown, not judged: its author gives the speedup, measured
+# where it applies. Median ITL (a token's share of the step that brought it) is the
+# steadier: on PRs that did not touch the model it moved by 1.9% at most (222
+# comparisons, 2026-11-24 to 12-24). TPOT also shows the acceptance length and the
+# other requests' prefills, and varies with them by up to ~3.5%, and by 13% for
+# Qwen3.8-Flash-Next at one request (`tpot_loss`).
+ITL_LOSS = 0.03
 PERF_LOSS = 0.05
 GAIN_TYPES = ("Perf", "Feat")
 
@@ -558,6 +561,7 @@ MODELS = {
         # NEXTN verify steps of 4 rows a request, up to 8 requests
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
+        "tpot_loss": {1: 0.2},
     },
     "qwen4_35b_a3b": {
         "name": "Qwen4-35B-A3B (BF16)",

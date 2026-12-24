@@ -35,6 +35,7 @@ from models import (  # noqa: E402
     CHECKS,
     EVALS,
     EXTRA_EVALS,
+    ITL_LOSS,
     MODELS,
     PERF_LOSS,
     evals_for,
@@ -145,9 +146,10 @@ def accuracy_result(key, r):
 def speed_result(key, r):
     """server-speed: (state, text, the table's rows). The PR test: base side (the
     PR's merge-base) → PR, both monokernels on, with the loss gate. Nightly and
-    weekly: monokernels off → on, for the record. Only median TPOT gates: a loss
-    over PERF_LOSS at a covered concurrency (``gate_concurrency``) fails a PR, at
-    the others it warns. A speed test that failed fails the check at any
+    weekly: monokernels off → on, for the record. Median ITL and TPOT gate: a loss
+    over ITL_LOSS that TPOT shares, or over PERF_LOSS in TPOT (the model's ``tpot_loss``
+    where it has one), at a covered concurrency (``gate_concurrency``) fails a PR; other
+    such losses warn. A speed test that failed fails the check at any
     concurrency; one that was not measured fails it at a covered concurrency.
     Output throughput is shown, and a loss over PERF_LOSS at a covered concurrency
     warns. The other serving metrics swing too much with
@@ -158,8 +160,9 @@ def speed_result(key, r):
     base, new = perf.get("off" if nightly else "base", {}), perf.get("on", {})
     if "error" in new:
         return FAIL, f"monokernels on: {new['error']}", []
-    # rows: (conc, base TPOT, new TPOT, TPOT gain, base tok/s, new tok/s, note)
+    # rows: (conc, base TPOT, new TPOT, TPOT gain, ITL gain, base tok/s, new tok/s, note)
     rows, states = [], []
+    tpot_loss = m.get("tpot_loss", {})
     # (a trial run measures the concurrencies MONO_CI_CONCURRENCY names)
     for c in r.get("concurrency") or m["concurrency"]:
         p, b = new.get(str(c), {}), base.get(str(c), {})
@@ -174,6 +177,7 @@ def speed_result(key, r):
                     b.get("median_tpot_ms"),
                     None,
                     None,
+                    None,
                     bt,
                     pt,
                     p.get("error", "no result"),
@@ -182,22 +186,31 @@ def speed_result(key, r):
             continue
         if not b.get("median_tpot_ms"):
             states.append(WARN)
-            rows.append((c, None, p["median_tpot_ms"], None, bt, pt, "no base result"))
+            row = (c, None, p["median_tpot_ms"], None, None, bt, pt, "no base result")
+            rows.append(row)
             continue
         gain = b["median_tpot_ms"] / p["median_tpot_ms"] - 1
-        note = ""
-        if gain < -PERF_LOSS:
-            states.append(FAIL if covered and not nightly else WARN)
-            note = f"TPOT {-gain:.1%} worse" + (
-                "" if covered and not nightly else " (warning)"
-            )
-        if covered:
-            if bt and pt and pt / bt - 1 < -PERF_LOSS:
-                states.append(WARN)
-                note = "; ".join(
-                    x for x in (note, f"throughput {pt / bt - 1:+.1%} (warning)") if x
-                )
-        rows.append((c, b["median_tpot_ms"], p["median_tpot_ms"], gain, bt, pt, note))
+        itl, notes = None, []
+        if b.get("median_itl_ms") and p.get("median_itl_ms"):
+            itl = b["median_itl_ms"] / p["median_itl_ms"] - 1
+        elif not nightly:  # (an older monokernel-off reference has none)
+            states.append(WARN)
+            notes.append("no ITL result (warning)")
+        for name, g, loss, fails in (
+            # an ITL loss that TPOT shares less than half of is not a slower step: the
+            # median token came in a step that accepted fewer
+            ("ITL", itl, ITL_LOSS, itl is not None and gain < itl / 2),
+            ("TPOT", gain, PERF_LOSS, gain < -tpot_loss.get(c, PERF_LOSS)),
+        ):
+            if g is not None and g < -loss:
+                fails = fails and covered and not nightly
+                states.append(FAIL if fails else WARN)
+                notes.append(f"{name} {-g:.1%} worse" + " (warning)" * (not fails))
+        if covered and bt and pt and pt / bt - 1 < -PERF_LOSS:
+            states.append(WARN)
+            notes.append(f"throughput {pt / bt - 1:+.1%} (warning)")
+        sides = b["median_tpot_ms"], p["median_tpot_ms"]
+        rows.append((c, *sides, gain, itl, bt, pt, "; ".join(notes)))
     summary = ", ".join(
         f"conc {c}: {b:.2f} → {p:.2f} ms ({1 + g:.2f}×)"
         for c, b, p, g, *_ in rows
@@ -207,13 +220,16 @@ def speed_result(key, r):
         rule = "monokernels off → on; a loss warns"
         sides = "off → on"
     else:
-        rule = f"no loss over {PERF_LOSS:.0%} at conc {m['gate_concurrency']}"
+        rule = f"no loss over {ITL_LOSS:.0%} in median ITL or {PERF_LOSS:.0%} in TPOT"
+        rule += "".join(f" ({x:.0%} at conc {c})" for c, x in tpot_loss.items())
+        rule += f" at conc {m['gate_concurrency']}"
         if r.get("concurrency"):
             rule += f"; a trial run of conc {r['concurrency']} alone"
         sides = "base → PR"
+    worse = "; ".join(f"conc {c}: {note}" for c, *_, note in rows if note)
     return (
         worst(PASS, *states),
-        f"median TPOT, {sides}: {summary or 'n/a'} ({rule})",
+        f"{worse and worse + ' · '}median TPOT, {sides}: {summary or 'n/a'} ({rule})",
         rows,
     )
 
@@ -508,14 +524,14 @@ def job_section(key, r, why="", env=None, run="test", log_url=""):
             "",
             "<details><summary>server-speed (InferenceX fixed length: 8k/1k, range ratio 0.8)</summary>",
             "",
-            f"| conc | {left} TPOT p50 (ms) | {right} TPOT p50 (ms) | speedup | {left} tok/s | {right} tok/s | |",
-            "|---|---|---|---|---|---|---|",
+            f"| conc | {left} TPOT p50 (ms) | {right} TPOT p50 (ms) | speedup | ITL p50 speedup | {left} tok/s | {right} tok/s | |",
+            "|---|---|---|---|---|---|---|---|",
         ]
-        for c, b, p, g, bt, pt, note in rows:
+        for c, b, p, g, itl, bt, pt, note in rows:
             fmt = lambda v: f"{v:.2f}" if v is not None else "–"  # noqa: E731
-            sp = f"{1 + g:.3f}×" if g is not None else "–"
+            sp, isp = (f"{1 + x:.3f}×" if x is not None else "–" for x in (g, itl))
             lines.append(
-                f"| {c} | {fmt(b)} | {fmt(p)} | {sp} | {fmt(bt)} | {fmt(pt)} | {note} |"
+                f"| {c} | {fmt(b)} | {fmt(p)} | {sp} | {isp} | {fmt(bt)} | {fmt(pt)} | {note} |"
             )
         lines.append("\n</details>")
     main = r.get("mode") in ("nightly", "weekly")

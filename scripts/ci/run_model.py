@@ -591,6 +591,7 @@ class Run:
                         # the metrics the report judges; the others swing too
                         # much with the monokernels
                         "median_tpot_ms",
+                        "median_itl_ms",
                         "output_throughput",
                         "completed",
                     )
