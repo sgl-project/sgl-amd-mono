@@ -10,18 +10,24 @@ def reference(src, slots, request_ids, lengths, page_req, page_pos):
     valid = pos < lengths[row, None]
     ids = slots[request_ids[row, None].long(), pos.masked_fill(~valid, 0)].long()
     ids %= src.size(0) * 128
+    heads = src.size(1) // 18432
 
     def gather(x):
-        return x.reshape(-1, x.size(1) // 128)[ids].masked_fill(~valid[..., None], 0)
+        x = x.view(-1, heads, 128, x.size(1) // (heads * 128)).transpose(1, 2)
+        x = x.reshape(-1, *x.shape[2:])[ids].masked_fill(~valid[..., None, None], 0)
+        # One row per page and KV head.
+        return x.transpose(1, 2).flatten(0, 1)
 
-    key, ks, value, vs = [gather(t) for t in src.split([8192, 1024, 8192, 1024], dim=1)]
-    n = row.numel()
+    sizes = [size * heads for size in (8192, 1024, 8192, 1024)]
+    key, ks, value, vs = [gather(t) for t in src.split(sizes, dim=1)]
+    n = row.numel() * heads
     # K scales are laid out as 32-token x 2-scale tiles.
     ks = ks.view(n, 4, 4, 2, 4, 4, 2).permute(0, 1, 5, 2, 4, 3, 6)
     # In each eight-token group V carries the same feature of two tokens per byte.
     codes = torch.stack((value & 15, value >> 4), dim=-1).view(n, 16, 8, 128)
     codes = codes.transpose(2, 3).reshape(n, 8192, 2)
     v = codes[..., 0] | (codes[..., 1] << 4)
-    return torch.cat(
-        [x.flatten(1) for x in (key, ks, v, vs.transpose(1, 2))], dim=1
-    ).view(n, 2, 128, 72)
+    sides = (key, ks, v, vs.transpose(1, 2))
+    return torch.cat([x.reshape(row.numel(), -1) for x in sides], dim=1).view(
+        -1, 2 * heads, 128, 72
+    )

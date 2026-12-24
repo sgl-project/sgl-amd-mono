@@ -1,25 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ragged NVFP4 pages, signed aliases and a full prefill chunk."""
+"""Ragged NVFP4 pages, signed aliases and a full prefill chunk, for one KV head and four."""
 
 CASES = {
-    "single_token": ((1,), 32),
-    "ragged_tail": ((147, 128), 32),
-    "scale_tiles": ((7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129), 64),
-    "cached": ((4097, 8193, 1024), 32),
-    "chunk_32k": ((32768,), 64),
+    "single_token": ((1,), 32, 1),
+    "ragged_tail": ((147, 128), 32, 1),
+    "scale_tiles": ((7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129), 64, 1),
+    "cached": ((4097, 8193, 1024), 32, 1),
+    "chunk_32k": ((32768,), 64, 1),
+    "four_heads_ragged": ((1, 147, 33, 128), 32, 4),
+    "four_heads_chunk": ((8192, 4097), 64, 4),
 }
 
 
 def _inputs(case, device):
     import torch
 
-    lengths, bits = case
+    lengths, bits, heads = case
     n = len(lengths)
     pages = [(length + 127) // 128 for length in lengths]
     count, width = sum(pages), max(lengths)
     gen = torch.Generator(device=device).manual_seed(127)
     src = torch.randint(
-        256, (count, 18432), dtype=torch.uint8, device=device, generator=gen
+        256, (count, 18432 * heads), dtype=torch.uint8, device=device, generator=gen
     )
     dtype = torch.int32 if bits == 32 else torch.int64
     # A nonzero row offset and padded table stride ensure the kernel can't
@@ -43,7 +45,7 @@ def _inputs(case, device):
     pos = torch.tensor(
         [i for p in pages for i in range(p * 2)], dtype=torch.int32, device=device
     )
-    out = torch.empty((count, 2, 128, 72), dtype=torch.uint8, device=device)
+    out = torch.empty((count, 2 * heads, 128, 72), dtype=torch.uint8, device=device)
     return (src, table, requests, lens, req, pos), out
 
 

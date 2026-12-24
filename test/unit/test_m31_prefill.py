@@ -16,3 +16,24 @@ def test_prefill_tile_boundaries():
     ):
         assert host._variant(first) is expected
         assert host._variant(last) is expected
+
+
+def test_supported_head_layouts():
+    supports = host.supports_nvfp4_sparse_prefill
+    assert supports(16, 1, 128, 16, 128)
+    assert supports(64, 4, 128, 16, 128)
+    for layout in (
+        (32, 2, 128, 16, 128),
+        (64, 1, 128, 16, 128),
+        (64, 4, 64, 16, 128),
+        (64, 4, 128, 8, 128),
+        (64, 4, 128, 16, 64),
+    ):
+        assert not supports(*layout)
+
+
+def test_warm_up_reaches_every_tile():
+    tiles = {host._walk, host._two, host._shared, host._three, host._four}
+    for heads in (1, 4):
+        sizes = host.warm_sizes((heads, False, True, 0))
+        assert {host._variant(n * heads) for n in sizes} == tiles

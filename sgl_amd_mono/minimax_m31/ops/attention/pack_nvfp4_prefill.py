@@ -18,8 +18,12 @@ def _batch_pack(
     row_stride,
     capacity,
     R: tl.constexpr,
+    HEADS: tl.constexpr,
 ):
     pg = tl.program_id(0)
+    h = tl.program_id(1)
+    side = 9216 * HEADS
+    scales = 8192 * HEADS
     t = tl.arange(0, R)
     request = tl.load(page_req + pg * 2)
     pool = tl.load(request_ids + request).to(tl.int64)
@@ -29,29 +33,30 @@ def _batch_pack(
     ids = tl.load(slots + pool * row_stride + pos, valid, other=0).to(tl.int64)
     # Negative slots are aliases in the circular token table.
     ids = (ids + capacity) % capacity
-    p = (ids // 128) * 18432
+    p = (ids // 128) * (2 * side)
     token = ids % 128
     col = tl.arange(0, 64)
-    data = p + token * 64
-    dst = dst_ptr + pg * 18432
+    data = p + h * 8192 + token * 64
+    dst = dst_ptr + pg * (2 * side) + h * 8192
     k = tl.load(src + data[:, None] + col[None, :], valid[:, None], other=0)
     tl.store(dst + t[:, None] * 64 + col[None, :], k)
     # Transpose V nibbles in groups of eight tokens. Each input byte is loaded once.
-    v = tl.load(src + 9216 + data[:, None] + col[None, :], valid[:, None], other=0)
+    v = tl.load(src + side + data[:, None] + col[None, :], valid[:, None], other=0)
     x = tl.reshape(v, (R // 8, 4, 2, 64))
     x = tl.permute(x, (0, 3, 1, 2))
     first, second = tl.split(x)
     lo = (first & 15) | ((second & 15) << 4)
     hi = (first >> 4) | (second & 240)
     vals = tl.permute(tl.join(lo, hi), (0, 1, 3, 2))
-    tl.store(dst + 9216 + tl.arange(0, R * 64), tl.reshape(vals, (R * 64,)))
+    tl.store(dst + side + tl.arange(0, R * 64), tl.reshape(vals, (R * 64,)))
     g = tl.arange(0, 8)
-    scale = p + token * 8
-    ks = tl.load(src + 8192 + scale[:, None] + g[None, :], valid[:, None], other=0)
-    vs = tl.load(src + 17408 + scale[:, None] + g[None, :], valid[:, None], other=0)
+    scale = p + scales + h * 1024 + token * 8
+    dst = dst_ptr + pg * (2 * side) + scales + h * 1024
+    ks = tl.load(src + scale[:, None] + g[None, :], valid[:, None], other=0)
+    vs = tl.load(src + side + scale[:, None] + g[None, :], valid[:, None], other=0)
     loc = 256 * (t // 32) + 16 * ((t // 8) % 4) + 4 * (t % 4) + 2 * ((t // 4) % 2)
-    tl.store(dst + 8192 + loc[:, None] + 64 * (g[None, :] // 2) + g[None, :] % 2, ks)
-    tl.store(dst + 17408 + t[:, None] + 128 * g[None, :], vs)
+    tl.store(dst + loc[:, None] + 64 * (g[None, :] // 2) + g[None, :] % 2, ks)
+    tl.store(dst + side + t[:, None] + 128 * g[None, :], vs)
 
 
 def pack_nvfp4_prefill(
@@ -67,17 +72,22 @@ def pack_nvfp4_prefill(
     """Pack K and transposed V with their scales, zeroing partial-page tails.
 
     Each source row contains K data, K scales, V data and V scales in that
-    order. The metadata lists pairs of consecutive 64-token tiles per page.
-    Positions are tile numbers within a request, not physical page numbers.
+    order, each for all KV heads in turn. The metadata lists pairs of
+    consecutive 64-token tiles per page. Positions are tile numbers within a
+    request, not physical page numbers.
     """
+    heads = out.shape[1] // 2 if out.ndim == 4 else 0
     if (
         src.ndim != 2
-        or src.shape[1] != 18432
+        or not heads
+        or src.shape[1] != 18432 * heads
         or not src.shape[0]
         or src.dtype != torch.uint8
         or not src.is_contiguous()
     ):
-        raise ValueError("Expected packed 18432-byte NVFP4 source pages")
+        raise ValueError(
+            "Expected packed NVFP4 source pages of 18432 bytes per KV head"
+        )
     if (
         slots.ndim != 2
         or slots.stride(1) != 1
@@ -99,18 +109,18 @@ def pack_nvfp4_prefill(
         )
     pages = page_req.numel() // 2
     if (
-        out.shape != (pages, 2, 128, 72)
+        out.shape != (pages, 2 * heads, 128, 72)
         or out.dtype != torch.uint8
         or out.device != src.device
         or not out.is_contiguous()
         or out.untyped_storage().data_ptr() == src.untyped_storage().data_ptr()
     ):
         raise ValueError(
-            "Expected a separate contiguous uint8 output [pages, 2, 128, 72]"
+            "Expected a separate contiguous uint8 output [pages, 2 * heads, 128, 72]"
         )
     if pages == 0:
         return
-    _batch_pack[(pages,)](
+    _batch_pack[(pages, heads)](
         src,
         slots,
         request_ids,
@@ -121,5 +131,6 @@ def pack_nvfp4_prefill(
         slots.stride(0),
         src.size(0) * 128,
         128,
+        heads,
         num_warps=4,
     )
