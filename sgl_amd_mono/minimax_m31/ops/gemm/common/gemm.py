@@ -7,43 +7,22 @@ of every MXFP8 linear (``mxfp8_linear``, ``mxfp8_gemm``, ``mxfp8_gemm_shuffled``
 Both implementations consume the same E4M3 weights and E8M0 per-32 scales.
 The AITER implementation is adapted from PR #4254 at revision 1e2e3a5 (its MXFP8 case).
 
-The dispatcher first checks shape-specific overrides under
-ops/gemm, then the shared table in mxfp8_gemm_tuned.py.
-Only an activation producer that emits the expected tiled layout can use the
-decode rows.
+The model-local mxfp8 table owns all selection, including the shape-specific
+prefill and deferred reduction schedules. The launcher modules own only code.
 """
 
-import csv
 import dataclasses
 import functools
 import importlib
-import io
-from dataclasses import dataclass
+from contextvars import ContextVar
 
 import torch
 
-from .mxfp8_gemm_tuned import TUNED_CSV
+from .. import mxfp8
+from ..mxfp8 import Config as _Config
 
 MXFP8_VALUE_DTYPE = torch.float8_e4m3fn
 MXFP8_SCALE_DTYPE = torch.uint8
-
-
-@dataclass(frozen=True)
-class _Config:
-    tile_m: int
-    tile_n: int
-    tile_k: int
-    waves_per_eu: int
-    xcd_swizzle: int
-    split_k: int
-    kernel: str = "aiter"
-    waves_m: int = 0
-    waves_n: int = 0
-    # decode kernel only: W steps / A blocks in flight ahead of the MFMAs
-    la_w: int = 0
-    la_a: int = 0
-    min_m: int = 0
-    w_cm: int | None = None
 
 
 # The decode-tier kernel (mxfp8_gemm_decode.py) rows: tile_m = 16 * row tiles, tile_n =
@@ -67,10 +46,8 @@ _SHUFFLED_A_KERNELS = _DECODE_KERNELS
 _FOURWAVE_KERNEL = "4wave"
 _FOURWAVE_NT_KERNEL = "4wave_nt"
 _FOURWAVE_KERNELS = (_FOURWAVE_KERNEL, _FOURWAVE_NT_KERNEL)
-# Shapes with kernels of their own (ops/gemm/n<N>_k<K>/host.py): ``select`` (their rows
-# ahead of the table), ``LAUNCHERS`` (kernel name -> launch), and optionally
-# ``select_prequant``, ``select_deferred``, ``decode_launcher``. The dispatcher imports a
-# host on first use.
+# Only three projections have shape-specific launchers. The selection table
+# stays importable without any launch dependencies.
 _SHAPE_HOSTS = {
     (2560, 6144): "sgl_amd_mono.minimax_m31.ops.gemm.n2560_k6144.host",
     (6144, 2048): "sgl_amd_mono.minimax_m31.ops.gemm.n6144_k2048.host",
@@ -104,117 +81,31 @@ _PRELOAD_HINTS = {
 }
 
 
-# Graph-replay tuned on one MI355X with pointer-distinct rotating weights above
-# LLC. M is an inclusive upper bound; dtype-specific rows override the "any"
-# AITER defaults only within their measured range.
-@functools.cache
-def _load_tuned_configs() -> dict[
-    tuple[int, int, str], tuple[tuple[int, _Config], ...]
-]:
-    configs: dict[tuple[int, int, str], list[tuple[int, _Config]]] = {}
-    # the CSV text of the tuned table (mxfp8_gemm_tuned.py)
-    for row in csv.DictReader(io.StringIO(TUNED_CSV)):
-        shape = (int(row["N"]), int(row["K"]), row["out_dtype"])
-        config = _Config(
-            tile_m=int(row["tile_m"]),
-            tile_n=int(row["tile_n"]),
-            tile_k=int(row["tile_k"]),
-            waves_per_eu=int(row["waves_per_eu"]),
-            xcd_swizzle=int(row["xcd_swizzle"]),
-            split_k=int(row["split_k"]),
-            kernel=row["kernel"],
-            waves_m=int(row["waves_m"]),
-            waves_n=int(row["waves_n"]),
-            la_w=int(row.get("la_w") or 0),
-            la_a=int(row.get("la_a") or 0),
-            min_m=int(row.get("min_m") or 0),
-            w_cm=int(row["w_cm"]) if row.get("w_cm") else None,
-        )
-        if config.w_cm is not None and (
-            config.kernel not in _DECODE_KERNELS or config.w_cm not in (0, 1, 2)
-        ):
-            raise ValueError(f"Invalid decode weight cache modifier: {row}")
-        if config.min_m and (
-            row["out_dtype"] == "any" or not 0 < config.min_m <= int(row["M"])
-        ):
-            raise ValueError(f"Invalid dtype-specific MXFP8 GEMM range: {row}")
-        if config.kernel not in (
-            "aiter",
-            _STAGED_KERNEL,
-            *_DECODE_KERNELS,
-            *_FOURWAVE_KERNELS,
-        ):
-            raise ValueError(f"Unknown MXFP8 GEMM kernel: {config.kernel}")
-        if config.kernel in _FOURWAVE_KERNELS:
-            # tile_m / tile_n = the tile (256 / 128 per side, sub-tiles of the 256x256
-            # parent); split_k = 1 runs the remainder round of parent tiles as one
-            # round of sub-tiles, 0 leaves it
-            if not (
-                row["out_dtype"] == "bf16"
-                and config.tile_m in (128, 256)
-                and config.tile_n in (128, 256)
-                and config.tile_k == 128
-                and config.waves_m == 2
-                and config.waves_n == 2
-                and config.split_k in (0, 1)
-                and shape[0] % 256 == 0
-                and shape[1] % 256 == 0
-            ):
-                raise ValueError(f"Unsupported 4-wave MXFP8 GEMM config: {row}")
-        if config.kernel in _DECODE_KERNELS:
-            steps = shape[1] // 128 // (config.split_k * config.waves_m)
-            fold = _decode_fold(config)
-            if not (
-                row["out_dtype"] == "bf16"
-                and (config.tile_m % 16 == 0 or fold > 1)
-                and steps % fold == 0
-                and config.tile_n % 16 == 0
-                and shape[0] % config.tile_n == 0
-                and 1 <= config.waves_m <= 8
-                and config.waves_n in (0, 1)
-                and config.split_k >= 1
-                and shape[1] % (256 * config.split_k * config.waves_m) == 0
-                and (
-                    # la 0 / 0: the deepest lookahead that fits the registers
-                    config.la_w == config.la_a == 0
-                    or (
-                        1 <= config.la_w <= steps
-                        and 1
-                        <= config.la_a
-                        <= steps * max(1, config.tile_m // 16) // fold
-                    )
-                )
-            ):
-                raise ValueError(f"Unsupported decode MXFP8 GEMM config: {row}")
-        if config.kernel == _STAGED_KERNEL:
-            tiles = (64, 128) if config.waves_n == 2 else (128, 256)
-            if not (
-                row["out_dtype"] in ("bf16", "fp16")
-                and config.waves_m == 2
-                and config.waves_n in (2, 4)
-                and config.tile_m in tiles
-                and config.tile_n in tiles
-                and config.tile_k == 128
-                and config.split_k > 0
-                and shape[0] % config.tile_n == 0
-                and shape[0] >= config.tile_n
-                and shape[1] % (256 * config.split_k) == 0
-            ):
-                raise ValueError(f"Unsupported staged MXFP8 GEMM config: {row}")
-        configs.setdefault(shape, []).append((int(row["M"]), config))
-    return {
-        shape: tuple(sorted(shape_configs, key=lambda row: row[0]))
-        for shape, shape_configs in configs.items()
-    }
-
-
 def tuned_shapes(out_dtype: torch.dtype = torch.bfloat16) -> frozenset[tuple[int, int]]:
-    """The (N, K) weight shapes whose table has rows tuned for ``out_dtype`` (bf16 or
-    fp16 output). A caller that switches its linears to this entry by shape switches
-    these: any other shape runs only the AITER default rows or the generic fallback
-    tiles, which were never measured against other kernels."""
-    name = {torch.bfloat16: "bf16", torch.float16: "fp16"}[out_dtype]
-    return frozenset((n, k) for n, k, d in _load_tuned_configs() if d == name)
+    """Only these weights may be converted to the packed TP4 layout."""
+    if out_dtype != torch.bfloat16:
+        return frozenset()
+    return frozenset(shape for shape in mxfp8.SHAPES if mxfp8.covers(*shape))
+
+
+# Graph and eager rows share the same tuple until a mode has its own tuning.
+# Only query capture state for a shape whose choices actually differ.
+_warmup_mode = ContextVar("minimax_m31_warmup_mode", default=None)
+
+
+def _route(m: int, n: int, k: int, x: str) -> _Config:
+    key = mxfp8.Key(n, k, x)
+    eager = mxfp8.Key(n, k, x, mode="eager")
+    if mxfp8.ROUTES.get(key) is not mxfp8.ROUTES.get(eager):
+        mode = _warmup_mode.get()
+        if mode == "eager" or (
+            mode is None and not torch.cuda.is_current_stream_capturing()
+        ):
+            key = eager
+    row = mxfp8.lookup(key, m)
+    if row is None:
+        raise ValueError(f"No packed MXFP8 schedule for M={m}, {key}")
+    return row.config
 
 
 def _select_config(
@@ -224,66 +115,9 @@ def _select_config(
     out_dtype: torch.dtype = torch.bfloat16,
     allow_decode: bool = True,
 ) -> _Config:
-    """The decode-tier rows read the activation in the weight's (16, 16) layout. A caller
-    that quantizes itself (mxfp8_linear) or a producer that writes that layout
-    (``prequant_code_tile_rows``: the fused norm + quant) gets them; a caller that brings
-    row-major codes would pay a host-side shuffle of ~5-7 us, more than the kernel saves,
-    so it asks with ``allow_decode=False`` and gets the "any" (AITER) row where the
-    dtype-specific row is a decode row."""
-    host = _shape_host(n, k)
-    if host is not None:
-        config = host.select(m, out_dtype, allow_decode)
-        if config is not None:
-            return config
-    configs = _load_tuned_configs()
-    dtype_name = "bf16" if out_dtype == torch.bfloat16 else "fp16"
-    tuned_configs = configs.get((n, k, dtype_name))
-    if tuned_configs is not None and m <= tuned_configs[-1][0]:
-        for tuned_m, config in tuned_configs:
-            if m <= tuned_m:
-                if m >= config.min_m and (
-                    allow_decode or config.kernel not in _SHUFFLED_A_KERNELS
-                ):
-                    return config
-                break
-    # Preserve the AITER defaults outside the dtype-specific measured ranges.
-    tuned_configs = configs.get((n, k, "any"))
-    if tuned_configs is not None:
-        for tuned_m, config in tuned_configs:
-            if m <= tuned_m:
-                return config
-        return tuned_configs[-1][1]
-
-    # Fallback configs for untuned (N, K) shapes.
-    if m <= 16:
-        config = _Config(32, 64, 128, 0, 0, 1)
-    elif m <= 256:
-        config = _Config(64, 64, 128, 0, 0, 1)
-    elif m <= 1024:
-        config = _Config(128, 128, 128, 2, 4, 1)
-    else:
-        config = _Config(128, 256, 128, 2, 4, 1)
-    # The kernel requires N to be divisible by tile_n.
-    tile_n = config.tile_n
-    while n % tile_n:
-        tile_n //= 2
-    split_k = 1
-    if m <= 256:
-        # Use split-K to fill the 256 MI355X CUs at small M.
-        workgroups = ((m + config.tile_m - 1) // config.tile_m) * (n // tile_n)
-        needed = (256 + workgroups - 1) // workgroups
-        for candidate in range(needed, min(32, k // 256) + 1):
-            if k % (candidate * 256) == 0:
-                split_k = candidate
-                break
-    return _Config(
-        config.tile_m,
-        tile_n,
-        config.tile_k,
-        config.waves_per_eu,
-        config.xcd_swizzle,
-        split_k,
-    )
+    if out_dtype != torch.bfloat16:
+        raise ValueError("Packed MiniMax MXFP8 requires BF16 output")
+    return _route(m, n, k, "bf16" if allow_decode else "row_major")
 
 
 # The first _run_compiled compiles and executes; warmup must cover capture shapes.
@@ -480,7 +314,8 @@ def preshuffle_mxfp8_weight_(weight: torch.Tensor, weight_scale: torch.Tensor) -
     if (
         weight.dtype != MXFP8_VALUE_DTYPE
         or tuple(weight_scale.shape) != (n, k // 32)
-        or (n, k) not in tuned_shapes(torch.bfloat16)
+        or weight_scale.dtype != MXFP8_SCALE_DTYPE
+        or not mxfp8.covers(n, k)
     ):
         return False
     w_sh, s_sh = preshuffle_mxfp8_weight(weight, weight_scale)
@@ -577,7 +412,7 @@ def mxfp8_linear(
     config: _Config | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``x @ W^T`` for a bf16 / fp16 activation and a preshuffled MXFP8 weight: the
+    """``x @ W^T`` for a BF16 activation and a preshuffled MXFP8 weight: the
     activation quantizer is the one the table's kernel wants (the decode kernel reads
     the codes in the weight's (16, 16) layout, the others row-major). ``config``: run
     this configuration instead of the table's (tests, benchmarks). ``out`` may supply a
@@ -689,27 +524,15 @@ def mxfp8_gemm(
 
 
 def _select_prequant_config(m: int, n: int, k: int, out_dtype: torch.dtype) -> _Config:
-    """A codes input can avoid the K-wave reduction paid by tiny bf16 rows.
-
-    BF16 callers retain their rows, including the in-kernel quantizers. The code layout is
-    still (16,16); at 17-32 rows both the 16-row tile and the 32-row tile
-    allocate exactly 32 rows, so producers' buffer sizes and bytes agree.
-    """
-    host = _shape_host(n, k)
-    if host is not None and hasattr(host, "select_prequant"):
-        config = host.select_prequant(m, out_dtype)
-        if config is not None:
-            return config
-    return _select_config(m, n, k, out_dtype)
+    if out_dtype != torch.bfloat16:
+        raise ValueError("Prequantized MiniMax MXFP8 requires BF16 output")
+    return _route(m, n, k, "prequant")
 
 
 def _deferred_qkv_config(m: int, n: int, k: int, config: _Config) -> _Config:
-    """QKV partials consumed by the fused norm/RoPE/insert reduction: the shape folder's
-    rows (``select_deferred``; TP4 QKV), else ``config``."""
-    host = _shape_host(n, k)
-    if host is not None and hasattr(host, "select_deferred"):
-        return host.select_deferred(m, config)
-    return config
+    if (n, k) != (2560, 6144):
+        return config
+    return _route(m, n, k, "deferred")
 
 
 def prequant_code_tile_rows(
@@ -720,7 +543,7 @@ def prequant_code_tile_rows(
     of its decode row. The producer then writes the codes in the weight's (16, 16)
     layout, rows padded to the tile, and calls ``mxfp8_gemm_shuffled``: the decode row
     without the host-side shuffle ``mxfp8_gemm`` would need."""
-    if k % 256 or out_dtype != torch.bfloat16:
+    if not m or k % 256 or out_dtype != torch.bfloat16:
         return 0
     config = _select_prequant_config(m, n, k, out_dtype)
     if config.kernel not in _SHUFFLED_A_KERNELS:
@@ -951,7 +774,17 @@ def warmup_mxfp8_gemm_weight(
     key = (n, k, weight.device, out_dtype)
     if _warmed_weights.get(key, 0) >= max_num_tokens:
         return
-    _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype)
+    distinct = any(
+        mxfp8.ROUTES[mxfp8.Key(n, k, x)]
+        is not mxfp8.ROUTES[mxfp8.Key(n, k, x, mode="eager")]
+        for x in mxfp8.INPUTS
+    )
+    for mode in ("graph", "eager") if distinct else ("graph",):
+        token = _warmup_mode.set(mode)
+        try:
+            _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype)
+        finally:
+            _warmup_mode.reset(token)
     if k == 6144:  # the fused add + norm + quant that writes this GEMM's codes
         from sgl_amd_mono.minimax_m31.ops.norm.gemma_add_rmsnorm_h6144.add_rmsnorm import (
             warmup_for_gemm,
@@ -970,7 +803,7 @@ _warmed_weights: dict[tuple, int] = {}
 def _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype) -> None:
     n, k = weight.shape
     representatives = {}
-    for m in range(1, max_num_tokens + 1):
+    for m in mxfp8.warmup_rows(n, k, max_num_tokens, _warmup_mode.get() or "graph"):
         for allow_decode in (True, False):
             config = _select_config(m, n, k, out_dtype, allow_decode)
             prequant = _select_prequant_config(m, n, k, out_dtype)
