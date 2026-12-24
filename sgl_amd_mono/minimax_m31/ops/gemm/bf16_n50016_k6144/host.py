@@ -8,11 +8,11 @@ import torch
 
 from sgl_amd_mono.minimax_m31.ops.common.warm_up import entry
 
+from .constants import K, N
 from .indexed import compile_indexed_bf16_gemm_n50016_k6144
 from .kernel import MT_MAX, compile_bf16_gemm_n50016_k6144
 from .large import compile_large_bf16_gemm_n50016_k6144
 from .large_indexed import compile_large_indexed_bf16_gemm_n50016_k6144
-from .reference import K, N
 
 MAX_M = 2048
 
