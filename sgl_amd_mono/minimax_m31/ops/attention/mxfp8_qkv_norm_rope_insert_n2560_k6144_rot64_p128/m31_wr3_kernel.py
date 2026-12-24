@@ -448,9 +448,15 @@ def compile_writer(
 
 
 def run_writer(qkv, ins, eps, *, q_hpw=4, nw=4, vec_kv_store=True, kv_first=True):
-    """Write BF16 GEMM output to the same buffers as the fused projection."""
-    (qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs, q, iq) = ins
+    """Write NVFP4 pages and return Q, K, V, FP8 index Q and BF16 index K."""
+    qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs = ins
     m = qkv.shape[0]
+    # The writer addresses three extra planes relative to the end of Q. Own
+    # their storage here so no caller can accidentally pass a Q-only buffer.
+    slab = qkv.new_empty(m * (NQ + 3) * D)
+    q = slab[: m * NQ * D].view(m, NQ * D)
+    k, v, ik = slab[m * NQ * D :].view(3, m, D).unbind(0)
+    iq = qkv.new_empty((m, D), dtype=torch.float8_e4m3fn)
     _run_compiled(
         compile_writer(
             q_hpw=q_hpw, nw=nw, vec_kv_store=vec_kv_store, kv_first=kv_first
@@ -478,3 +484,4 @@ def run_writer(qkv, ins, eps, *, q_hpw=4, nw=4, vec_kv_store=True, kv_first=True
         struct.unpack("<i", struct.pack("<f", eps))[0],
         torch.cuda.current_stream(qkv.device),
     )
+    return q, k, v, iq, ik
