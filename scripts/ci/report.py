@@ -534,6 +534,11 @@ def job_section(key, r, why="", env=None, run="test", log_url=""):
     return "\n".join(lines)
 
 
+def _words(error):
+    """What stays of an error from night to night: its words, without its numbers."""
+    return " ".join(re.findall(r"[A-Za-z_]{2,}", error))
+
+
 def new_failures(jobs, before, date, url, run):
     """Tonight's failures against the last report's: (the report's lines, what the next
     report compares with). ``before``, as this returned it: {model: {check: {failed test,
@@ -559,24 +564,24 @@ def new_failures(jobs, before, date, url, run):
                 failed[""] = c["detail"].split(f"{BR}{BR}")[-1].split(" · ")[0]
             elif t.get("rc") not in (None, 0, 1, 5):
                 failed[""] = f"pytest exited {t['rc']}: not every test ran"
-            groups = {}
+            groups = {}  # one row for each error, or a new one could hide behind another
             for i, error in failed.items():
                 text = error if i else re.sub(r"\([^()]*\)", "", error)
-                words = " ".join(re.findall(r"[A-Za-z_]{2,}", text))[:600]
-                now[i] = {"error": words, "since": date, "url": url}
-                was = had.get(i, {}).get("error") == words
+                now[i] = {"error": _words(text), "since": date, "url": url}
+                was = had.get(i, {}).get("error") == now[i]["error"]
                 if was:
                     now[i] = had[i]
-                group = not was, now[i]["since"], now[i]["url"], not i
-                groups.setdefault(group, []).append(i)
-            for (is_new, since, first, _), tests in sorted(groups.items()):
-                error = t.get("failed_why", {}).get(tests[0], ":")
-                if error.endswith(":"):  # the first line of several
-                    error = failed[tests[0]]
-                text = _code(error[:300])
-                if tests[0]:
+                why = t.get("failed_why", {}).get(i, ":")
+                if why.endswith(":"):  # the first line of several
+                    why = error
+                group = not was, now[i]["since"], now[i]["url"], not i, _words(why)
+                groups.setdefault(group, []).append((i, why))
+            for (is_new, since, first, *_), tests in sorted(groups.items()):
+                i, why = tests[0]
+                text = _code(why[:300])
+                if i:
                     n = f"{len(tests)} case{'s' * (len(tests) != 1)}"
-                    text = f"{n}, {_code(_test_case(tests[0]))}: {text}"
+                    text = f"{n}, {_code(_test_case(i))}: {text}"
                 row = f"| `{job_name(key, r, run)}` | `{check}` | {text} |"
                 if is_new:
                     new.append(row)

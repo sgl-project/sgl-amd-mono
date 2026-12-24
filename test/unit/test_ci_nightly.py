@@ -52,6 +52,21 @@ def test_another_error_or_a_failure_that_returns_is_new():
     assert seen == [(1, 0), (1, 0), (0, 0), (1, 0)]
 
 
+def test_one_more_name_at_the_end_of_a_long_error_is_new():
+    names = " ".join(f"srt/layers/attention/backend.py: a_long_name_{c}" for c in A)
+    seen, _ = nights(
+        check("unit-tests", "fail", failed={A: names[:900]}),
+        check("unit-tests", "fail", failed={A: names[:900] + " srt/x.py: one_more"}),
+    )
+    assert seen == [(1, 0), (1, 0)]
+
+
+def test_each_error_has_a_row_of_its_own():
+    fails = {A: "x_x 1", B: "x_x 2", "test.unit.test_y::test_c": "y_y"}
+    seen, text = nights(check("unit-tests", "fail", failed=fails))
+    assert seen == [(2, 0)] and "2 cases" in text and "test_c`: `y_y`" in text
+
+
 def test_what_did_not_run_keeps_what_it_had():
     fails = check("server-tests", "fail", failed={A: "x_x", B: "y_y"})
     seen, _ = nights(
@@ -62,7 +77,7 @@ def test_what_did_not_run_keeps_what_it_had():
         check("server-tests", "fail", failed={A: "x_x"}, ran=[A]),
         fails,
     )
-    assert seen == [(1, 0), (1, 0), (0, 0), (0, 0), (0, 1), (0, 1)]
+    assert seen == [(2, 0), (1, 0), (0, 0), (0, 0), (0, 1), (0, 2)]
 
 
 def test_pytest_that_did_not_finish_is_a_failure_of_its_own():
