@@ -9,7 +9,7 @@ workgroup g runs on XCD g % 8; slot q = g // 8 gives the split q % 2 and the til
 P_STEPS = 32 of the 64 K steps, stores its fp32 accumulators fragment-packed (each lane its
 own 16 bytes, fully coalesced) into a caller workspace, waits for the stores (vmcnt 0) and
 raises the tile's ready word with an agent-scope release. Split 1 takes the other 32
-steps, spins on the word (an atomic add of 0; the store takes ~2 us, less than giving split 1
+steps, polls the ready word (bounded acquire; the store takes ~2 us, less than giving split 1
 more K steps costs: 30 / 34 and 28 / 36 lose 1.6-3.5 %), loads the partial from the L2, adds it
 to its own (own + partner: fp32 addition is commutative, so the bits do not depend on timing),
 stores bf16 through the LDS transpose and re-arms the word to 0. Split 0 has the lower workgroup
@@ -904,12 +904,10 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
                 for i in range_constexpr(N_ACCUMS):
                     v = accs[qd][i]
                     f = [_acc_read(v, e) for e in range_constexpr(4)]
-                    # The two aligned 64-bit stores make this fragment available to
-                    # the whole agent. Only scratch is shared between these workgroups.
-                    pair = Vec.from_elements(f, fx.Float32).bitcast(fx.Int64)
+                    # One aligned vector per lane, made available at agent scope.
+                    word = Vec.from_elements(f, fx.Float32).bitcast(fx.Int32)
                     byte = my_base + fx.Int32((qd * N_ACCUMS + i) * 256 * 16)
-                    atomics.store64(scr_addr, byte // 8, pair[0], "agent")
-                    atomics.store64(scr_addr, byte // 8 + 1, pair[1], "agent")
+                    atomics.store128(scr_addr, byte // 4, word, "agent")
 
         if is_prod:
             _publish()

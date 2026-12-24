@@ -66,8 +66,7 @@ def store16(addr, i, v, scope):
     )
 
 
-def load128(addr, i, scope):
-    """Dwords i .. i + 3 (i a multiple of 4): one load-visible at ``scope``."""
+def _vector_ref(addr, i, scope):
     ptr = _llvm.IntToPtrOp(
         ir.Type.parse("!llvm.ptr<1>"), as_ir_value(addr + fx.Int64(i) * 4)
     ).result
@@ -75,6 +74,20 @@ def load128(addr, i, scope):
         ir.Attribute.parse(f'#llvm.md_node<#llvm.md_string<"{scope}">>'),
         results=[ir.Type.parse("!llvm.metadata")],
     ).result
+    return ptr, md
+
+
+def store128(addr, i, value, scope):
+    """Store four aligned dwords starting at i, available at the given scope."""
+    ptr, md = _vector_ref(addr, i, scope)
+    _llvm.CallIntrinsicOp(
+        None, "llvm.amdgcn.av.store.b128.p1", [ptr, as_ir_value(value), md], [], []
+    )
+
+
+def load128(addr, i, scope):
+    """Load four aligned dwords starting at i, visible at the given scope."""
+    ptr, md = _vector_ref(addr, i, scope)
     return fx.Vector(
         _llvm.CallIntrinsicOp(
             T.vec(4, T.i32), "llvm.amdgcn.av.load.b128.p1", [ptr, md], [], []
