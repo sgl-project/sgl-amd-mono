@@ -23,7 +23,7 @@ def _weights(moe, torch):
         packed(0x22, 128, 1536, 3072),
         packed(115, 128, 1536, 192),
         packed(0x22, 128, 6144, 384),
-        packed(115, 6144, 24),
+        packed(115, 128, 6144, 24),
         shared=shared,
     )
 
