@@ -534,9 +534,78 @@ def job_section(key, r, why="", env=None, run="test", log_url=""):
     return "\n".join(lines)
 
 
-def report(title, run_url, jobs, rule_rows=(), run="test", notes=(), urls=None):
-    """The whole report: (state, markdown). The verdict, one table of every check
-    item (a row a job, then the PR's own checks), the Env block once, then each
+def new_failures(jobs, before, date, url, run):
+    """Tonight's failures against the last report's: (the report's lines, what the next
+    report compares with). ``before``, as this returned it: {model: {check: {failed test,
+    or "" for the check itself: {error, since, url}}}}. A failure is the same one while
+    its error has the same words. What did not run tonight, or only warns, keeps what it
+    had."""
+    after = {key: dict(checks) for key, checks in before.items()}
+    new, old = [], []
+    for key, r, _ in jobs:
+        job = {"state": FAIL if r.get("error") else PASS, "detail": r.get("error")}
+        for check, c in [("job", job), *r.get("checks", {}).items()]:
+            had = after.setdefault(key, {}).get(check, {})
+            t = r.get("tests", {}).get(check, {})
+            if c["state"] not in (PASS, FAIL):
+                continue
+            # a test the weekly run alone has, or one after pytest stopped, did not run
+            now = {i: f for i, f in had.items() if i and i not in t.get("ran", had)}
+            after[key][check] = now
+            if c["state"] == PASS:
+                continue
+            failed = dict(t.get("failed_msgs") or {})
+            if not failed:  # (an image-baked check's detail starts with the image)
+                failed[""] = c["detail"].split(f"{BR}{BR}")[-1].split(" · ")[0]
+            elif t.get("rc") not in (None, 0, 1, 5):
+                failed[""] = f"pytest exited {t['rc']}: not every test ran"
+            groups = {}
+            for i, error in failed.items():
+                text = error if i else re.sub(r"\([^()]*\)", "", error)
+                words = " ".join(re.findall(r"[A-Za-z_]{2,}", text))[:600]
+                now[i] = {"error": words, "since": date, "url": url}
+                was = had.get(i, {}).get("error") == words
+                if was:
+                    now[i] = had[i]
+                group = not was, now[i]["since"], now[i]["url"], not i
+                groups.setdefault(group, []).append(i)
+            for (is_new, since, first, _), tests in sorted(groups.items()):
+                error = t.get("failed_why", {}).get(tests[0], ":")
+                if error.endswith(":"):  # the first line of several
+                    error = failed[tests[0]]
+                text = _code(error[:300])
+                if tests[0]:
+                    n = f"{len(tests)} case{'s' * (len(tests) != 1)}"
+                    text = f"{n}, {_code(_test_case(tests[0]))}: {text}"
+                row = f"| `{job_name(key, r, run)}` | `{check}` | {text} |"
+                if is_new:
+                    new.append(row)
+                else:
+                    old.append(f"{row} [{since}]({first}) |")
+    lines = [f"**New since the last nightly: {len(new)}**", ""]
+    if not before:
+        lines += ["No earlier report to compare with, so every failure is new.", ""]
+    if new:
+        lines += ["| Job | Check | Failed |", "|---|---|---|", *new, ""]
+    if old:
+        lines += [
+            f"<details><summary>Failing since an earlier night: {len(old)}</summary>",
+            "",
+            "| Job | Check | Failed | Since |",
+            "|---|---|---|---|",
+            *old,
+            "",
+            "</details>",
+            "",
+        ]
+    return lines, after
+
+
+def report(
+    title, run_url, jobs, rule_rows=(), run="test", notes=(), urls=None, lead=()
+):
+    """The whole report: (state, markdown). The verdict, ``lead``, one table of every
+    check item (a row a job, then the PR's own checks), the Env block once, then each
     job's detail. ``jobs``: [(key, result, why)]."""
     rows = [(f"`{job_name(k, r, run)}`", *job_summary(k, r)) for k, r, _ in jobs]
     rows += rule_rows
@@ -546,7 +615,7 @@ def report(title, run_url, jobs, rule_rows=(), run="test", notes=(), urls=None):
     lines = [MARKER, f"## {title}: {ICON[overall]}", ""]
     if run_url:
         lines += [f"[Run]({run_url})", ""]
-    lines += ["| | Check item | Result |", "|---|---|---|"]
+    lines += [*lead, "| | Check item | Result |", "|---|---|---|"]
     lines += [f"| {ICON[s]} | {n} | {_cell(t)} |" for n, s, t in rows]
     lines += ["", *env_block(env), *notes]
     for key, r, why in jobs:
@@ -613,6 +682,11 @@ def main():
         default="",
         help="nightly: the models the run started, comma-separated (one without a result fails)",
     )
+    ap.add_argument(
+        "--failures",
+        help="nightly: what failed at the last report (JSON); updated with tonight's",
+    )
+    ap.add_argument("--date", default="", help="nightly: the day the run started")
     ap.add_argument("--model", help="judge one model only (its job's status)")
     ap.add_argument("--run-url", default="")
     ap.add_argument("--out")
@@ -648,8 +722,23 @@ def main():
                 "changes a model, and on main every Saturday (the weekly run).",
                 "",
             ]
+        lead = []
+        if args.failures:
+            kept = Path(args.failures)
+            try:
+                before = json.loads(kept.read_text())
+            except (OSError, ValueError):  # none yet, or not whole: the report goes on
+                before = {}
+            lead, after = new_failures(jobs, before, args.date, args.run_url, run)
+            kept.write_text(json.dumps(after, indent=1))
         overall, text = report(
-            args.title, args.run_url, jobs, run=run, notes=notes, urls=job_urls()
+            args.title,
+            args.run_url,
+            jobs,
+            run=run,
+            notes=notes,
+            urls=job_urls(),
+            lead=lead,
         )
     else:
         scope = json.loads(Path(args.scope).read_text())
