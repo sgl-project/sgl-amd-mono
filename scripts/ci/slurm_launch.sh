@@ -57,8 +57,8 @@ fi
 SLURM_EXCLUDE=crsuse2-m2m-v3-025,crsuse2-m2m-v3-090
 # An 8-GPU job takes a whole node (--exclusive), whichever of the four is free. A
 # smaller job asks for its GPUs only and shares v3-022 or v3-123 with others; the
-# other two are kept for 8-GPU jobs, so that small jobs packed on every node cannot
-# keep them from ever finding a whole one (SGLang's jobs treat v3-010 the same way).
+# other two are kept for whole-node jobs, which would otherwise wait for small jobs
+# to end on every node (SGLang's CI keeps v3-010 the same way).
 WHOLE_NODE_ONLY=crsuse2-m2m-v3-010,crsuse2-m2m-v3-060
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -143,8 +143,6 @@ job_state() {  # "<STATE> <REASON>", or empty if neither the controller nor acco
 collect() {
     mkdir -p "$CI_RESULTS"
     tar xzf "$RUN_DIR/out.tgz" -C "$CI_RESULTS" 2>/dev/null || echo "no results from the job"
-    # (the PR's code wrote out/: a link in it would name a file of this host)
-    find "$CI_RESULTS" -type l -delete
     cat "$LOG" >> "$CI_RESULTS/job.log" 2>/dev/null || true
 }
 

@@ -50,8 +50,9 @@ finish() {
     local rc=$?
     [[ -z "${CID:-}" ]] || docker rm -f "$CID" >/dev/null 2>&1 || true
     [[ -z "${NET:-}" ]] || docker network rm "$NET" >/dev/null 2>&1 || true
-    # (out/ is the PR's to write: not through a link to other jobs' files)
-    [[ -L "$WS/out" ]] || tar czf "$CI_RUN_DIR/out.tgz" -C "$WS/out" . 2>/dev/null || true
+    # (out/ is the PR's to write: files only, as a link would name one of another job
+    # or of the runner host, where this is unpacked and uploaded)
+    [[ -L "$WS/out" ]] || (cd "$WS/out" && find . -type f -print0 | tar czf "$CI_RUN_DIR/out.tgz" --null -T -) 2>/dev/null || true
     # The container wrote as root; remove its files from inside one (never pulling).
     { docker image inspect "$CI_IMAGE" >/dev/null 2>&1 \
         && docker run --rm -v "$CI_NODE_SCRATCH:/s" "$CI_IMAGE" rm -rf "/s/${WS##*/}" >/dev/null 2>&1; } \
@@ -133,8 +134,8 @@ checkout "$WS/base" "$CI_BASE_SHA"
 
 mkdir -p "$MONOKERNEL_OFF_REF_SHARED"
 
-# This CI's containers and networks whose job ended without removing them (killed
-# before its EXIT trap ran), and this job's own from before a requeue. A job that
+# The containers and networks of this CI, and SGLang's containers, whose job ended
+# without removing them (killed before its EXIT trap ran), and this job's own from before a requeue. A job that
 # holds the node removes all of them. Otherwise other jobs of ours may be running
 # on the node, so only a job that accounting reports ended (an empty answer may be
 # a live job; a long state is cut to 10 characters). By ID, as a requeued job's
@@ -147,7 +148,7 @@ remove_ended() {
         elif (( CI_GPUS == 8 )); then
             state="this job holds the node"
         else
-            state="$(sacct -n -j "${name#sgl-amd-mono-ci-}" -o State 2>/dev/null </dev/null | awk 'NF {print $1; exit}' || true)"
+            state="$(sacct -n -j "${name##*[-_]}" -o State 2>/dev/null </dev/null | awk 'NF {print $1; exit}' || true)"
             [[ "$state" =~ ^(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE) ]] || continue
         fi
         echo "[mono-ci-job] removing $kind $name ($id): $state"
@@ -157,7 +158,7 @@ remove_ended() {
             docker network rm "$id" >/dev/null 2>&1 || true
         fi
     done < <({ docker ps -a --format 'container {{.ID}} {{.Names}}'
-               docker network ls --format 'network {{.ID}} {{.Name}}'; } | grep -E ' sgl-amd-mono-ci-[0-9]+$')
+               docker network ls --format 'network {{.ID}} {{.Name}}'; } | grep -E ' (sgl-amd-mono-ci-|ci_sglang_)[0-9]+$')
 }
 
 # The GPUs the scheduler gave this job: the job's own /dev/dri holds only their
@@ -237,7 +238,8 @@ docker exec "$NAME" "${RUN_MODEL[@]}" || rc=$?
 # 75 (run_model.py SPEED_LATER): the server-speed job is next, and holds a whole node.
 # Only its container unpacks this, as the PR's code wrote it.
 if [[ "$rc" == 75 ]]; then
-    docker exec "$NAME" sh -c 'cd / && tar cf - $(ls -d root/.cache root/.flydsl tmp/sgl-amd-mono-cache-* 2>/dev/null)' \
+    docker exec "$NAME" sh -c 'cd / && find root/.cache root/.flydsl sgl-workspace/aiter/aiter/jit tmp/sgl-amd-mono-cache-* \
+        ! -type d -newer ci/harness -print0 2>/dev/null | tar cf - --null -T -' \
         > "$CI_KERNELS.part" && mv "$CI_KERNELS.part" "$CI_KERNELS" || rm -f "$CI_KERNELS.part"
 fi
 exit "$rc"

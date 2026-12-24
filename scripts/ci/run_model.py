@@ -813,14 +813,15 @@ class Run:
         self.trust_checkouts()
         # (its dependencies may move a package the versions below name)
         self.sh(f"pip install -q {SGL_EVAL}", "setup")
+        env = {}
         try:
-            self.result["versions"] = versions(a.pr, a.base, a.mode)
+            env = versions(a.pr, a.base, a.mode)
         except Exception as e:  # never the job's failure
-            self.result["versions"] = {}
             self.log(f"Env not read: {type(e).__name__}: {e}")
         self.log("Env:")
-        for name, value in self.result["versions"].items():
+        for name, value in env.items():
             self.log(f"  {name}: {value}")
+        self.result.setdefault("versions", env)  # the first job's, not server-speed's
         self.save()
         # why the model's server cannot run here, or None
         why = self.model_ready() if self.key != "common" else None
@@ -1017,8 +1018,8 @@ class Run:
         try:
             self.install(self.args.base)
             self.stop(self.serve("server-speed-base-compile")[0])
-        except RuntimeError as e:  # server-speed fails on it, not this job
-            self.log(f"compiling the base branch's kernels: {e}")
+        except Exception as e:  # server-speed meets it again, and judges it
+            self.log(f"compiling the base's kernels: {type(e).__name__}: {e}")
 
     def server_speed(self, why):
         """The speed test (each after an untimed pass of the same load). A PR: the

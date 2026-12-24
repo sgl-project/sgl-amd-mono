@@ -415,8 +415,8 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
 - GPUs: a job asks for the GPUs its model needs (`job_gpus` in `models.py`: the
   model's TP, more where a kernel test runs at a larger TP; 4 for `common`). An
   8-GPU job takes a whole node, whichever of the four is free. A smaller one shares
-  v3-022 or v3-123 with others; v3-010 and v3-060 take whole-node jobs only, as the
-  cluster's scheduler lets small jobs pass a waiting whole-node one. Each job's
+  v3-022 or v3-123 with others; v3-010 and v3-060 take whole-node jobs only, which
+  would otherwise wait for small jobs to end on every node. Each job's
   container sees only its own GPUs and has its own bridge network (so fixed ports in
   the servers and tests cannot collide, and no other job's container can reach them);
   jobs on one node share the checkpoint mirror and the caches.
