@@ -41,8 +41,9 @@ after, on that commit: `image-baked-mono-unit-tests` (in `common`) and
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 - `common` runs the same two checks in the PR test, the nightly and the weekly: all
-  of `test/unit` and every test of the three shared kernel test files, in the SGLang
-  image on a GPU node (the nightly and weekly add `image-baked-mono-unit-tests`). Its `unit-tests` is the verdict on the unit tests.
+  of `test/unit` and the three shared kernel test files, in the SGLang image on a GPU
+  node (the nightly and weekly add `image-baked-mono-unit-tests`). A PR leaves out the
+  TP4 fault sweep (`PR_COMMON_KERNEL_SELECT`, about 9 minutes), which the nightly runs. Its `unit-tests` is the verdict on the unit tests.
 - `unit-tests (CPU)` is a fast first look, on every push, with no label. It runs
   the `test/unit` tests that need neither AITER nor a GPU, against the SGLang
   source of the newest ROCm image: on main (2026-12-07) 562 passed, 14 skipped,

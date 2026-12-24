@@ -68,6 +68,10 @@ COMMON_KERNEL_TESTS = [
     "test/kernels/test_guard_multi_rank.py",
     "test/kernels/test_compiled_dispatch.py",
 ]
+# What `common` leaves out of a PR (pytest -k) and runs in the nightly and weekly: the
+# TP4 fault sweep, 8 fault runs in about 9 minutes. The TP2 fault test and the clean
+# TP4 run stay in every PR.
+PR_COMMON_KERNEL_SELECT = "not test_fault_stops_every_rank_tp4"
 
 # The checks, in the order a job runs them: {name: what it runs}. The one place
 # that names them: run_model.py runs the method of the same name (- as _), and the
@@ -556,7 +560,7 @@ MODELS = {
         "microbench": [],
         "evals": TEXT_EVALS,
         # NEXTN verify steps of 4 rows a request, up to 8 requests
-        "concurrency": [1, 2, 4, 8, 16],
+        "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 8],
     },
     "qwen4_35b_a3b": {

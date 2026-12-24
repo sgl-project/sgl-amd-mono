@@ -76,7 +76,8 @@ class TestMonokernelVerify(CustomTestCase):
                 temperature=1.0,
                 top_p=0.95,
                 seed=42,
-                sgl_eval_thinking=True,
+                # thinking off, as in test_qwen35_a17b_fp8_server.py
+                sgl_eval_thinking=False,
             )
         )
         print(f"{metrics=}")

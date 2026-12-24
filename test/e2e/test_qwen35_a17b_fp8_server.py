@@ -99,7 +99,8 @@ class TestMonokernelDecode(CustomTestCase):
                 temperature=1.0,
                 top_p=0.95,
                 seed=42,
-                sgl_eval_thinking=True,
+                # 12 requests decode without a CUDA graph: thinking takes over an hour
+                sgl_eval_thinking=False,
             )
         )
         print(f"{metrics=}")
