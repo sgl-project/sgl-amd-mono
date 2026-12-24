@@ -18,7 +18,7 @@ from sgl_amd_mono.minimax_m31.ops.common import peers as ipc
 
 from .bf16_stage import compile_bf16_stage
 from .device_sequence import compile_device_fence_publish, compile_device_pull
-from .host import WORLD, Pools, _exchange, _kernels, _run_compiled
+from .host import WORLD, Pools, _kernels, _run_compiled, exchange
 from .m31_slots4_direct_push_norm_v29 import compile_slots4_direct_push_norm_v29
 from .slots4_stage_pull_unroll4 import FLAG_BYTES, compile_slots4_stage_pull_unroll4
 from .slots4_stage_rows import compile_slots4_stage_rows
@@ -60,7 +60,7 @@ class SlotsReduceScatterComm:
         ptr, handle = ops.allocate_shared_buffer_and_handle(
             FLAG_BYTES + ipc.GUARD_BYTES
         )
-        handles = _exchange(handle, rank, WORLD, cpu_group)
+        handles = exchange(handle, rank, WORLD, cpu_group)
         self.chunk_flags = [
             ptr if r == rank else ops.open_mem_handle(h) for r, h in enumerate(handles)
         ]

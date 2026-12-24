@@ -114,7 +114,7 @@ def _open_pool(handle: bytes, device: torch.device) -> int:
     return ptr.value
 
 
-def _exchange(obj, rank: int, world: int, group) -> list:
+def exchange(obj, rank: int, world: int, group) -> list:
     """Every rank's ``obj`` (broadcasts: ``all_gather_object`` is unavailable on
     gloo under inference mode, which the profile run enters)."""
     out = [[None] for _ in range(world)]
@@ -147,7 +147,7 @@ class Pools:
         flag_ptr, flag_handle = ops.allocate_shared_buffer_and_handle(
             max(_ALIGN, sets * _kernel.FLAG_STRIDE)
         )
-        peers = _exchange((handle, flag_handle), rank, world, group)
+        peers = exchange((handle, flag_handle), rank, world, group)
         self.pool_ptrs = [
             ptr if r == rank else _open_pool(h, device)
             for r, (h, _) in enumerate(peers)

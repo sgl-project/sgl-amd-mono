@@ -44,7 +44,7 @@ from sgl_amd_mono.minimax_m31.ops.norm.gemma_add_rmsnorm_h6144.add_rmsnorm.commo
     wave_sum_lane63,
 )
 
-from .host import WORLD, _alloc_pool, _exchange, _open_pool, _run_compiled, ops
+from .host import WORLD, _alloc_pool, _open_pool, _run_compiled, exchange, ops
 from .kernel import SYS, _flag_add, _flag_read, _sel4
 
 SOURCES = kernel_sources(__name__)
@@ -400,7 +400,7 @@ class NormAllGatherComm:
         self.stride = self.scale_off + max_rows * (H // 32)
         ptr, handle, self.pool = _alloc_pool(2 * self.stride, device)
         flag, fh = ops.allocate_shared_buffer_and_handle(FLAG_BYTES + ipc.GUARD_BYTES)
-        peers = _exchange((handle, fh), rank, WORLD, group)
+        peers = exchange((handle, fh), rank, WORLD, group)
         self.pointers = [
             ptr if r == rank else _open_pool(h, device)
             for r, (h, _) in enumerate(peers)

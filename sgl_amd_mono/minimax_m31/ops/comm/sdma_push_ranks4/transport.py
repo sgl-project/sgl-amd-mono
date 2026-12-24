@@ -38,9 +38,9 @@ import torch.distributed as dist
 
 from sgl_amd_mono.minimax_m31.ops.comm.pull_collectives_ranks4.host import (
     _alloc_pool,
-    _exchange,
     _open_pool,
     _run_compiled,
+    exchange,
 )
 from sgl_amd_mono.minimax_m31.ops.common import hip_runtime as ops
 from sgl_amd_mono.minimax_m31.ops.common import peers as ipc
@@ -143,7 +143,7 @@ class SdmaPush:
         )
         # the sequence words the flag copies read (uncached: a stream write must reach HBM before an engine reads it)
         self.seq_words, _ = ops.allocate_shared_buffer_and_handle(RING * 8)
-        peers = _exchange(
+        peers = exchange(
             (handle, flag_handle, rt.pci_key(device)), rank, WORLD, cpu_group
         )
         self.pool_ptrs = [
