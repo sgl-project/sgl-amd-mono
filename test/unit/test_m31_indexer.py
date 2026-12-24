@@ -13,6 +13,15 @@ def test_score_strip_width_includes_every_page():
     assert score_width(0) == 64
 
 
+def test_warmup_respects_the_standalone_selector_page_limit():
+    sizes = host._rank_owned_top16_sizes
+    assert max(sizes((8, 256, 8192, 0))) == 256
+    for width in (8192 + 64, 8192 + 128, 16384):
+        assert max(sizes((8, 256, width, 0))) == 128
+        assert max(sizes((8, 64, width, 0))) == 64
+        assert max(sizes((4, 256, width, 0))) == 256
+
+
 def test_release_rank_owned_buffers_once(monkeypatch):
     calls = []
 
