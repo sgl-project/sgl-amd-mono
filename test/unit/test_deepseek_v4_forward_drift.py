@@ -1,5 +1,5 @@
 """The SGLang methods DeepSeek-V4-Pro's span launches stand in for, pinned by
-source digest on SGLang e44ddda929.
+source digest on SGLang 17c0bb6bf2.
 
 ``layer_launch.py`` switches each served layer's ``forward`` to two launches for the
 length of a routed DSpark verify step, with SGLang's indexer scoring and sparse
@@ -187,7 +187,7 @@ PINNED = {
         "eps, the order of the results)",
     ),
     ("srt/models/deepseek_v4.py", "DeepseekV4DecoderLayerBase.hc_pre"): (
-        "6ec07cdde8a4b0c1",
+        "e161e4ab934935db",
         "the pre launch's boundary A of the model's first layer (hc_pre alone); also "
         "every boundary of the draft's stages (draft_stage)",
     ),
