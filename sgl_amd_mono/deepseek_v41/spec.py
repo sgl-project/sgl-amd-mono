@@ -1308,3 +1308,11 @@ SPEC = MonoSpec(
     # a routed step scores every index source with K2i (_select)
     unread_metadata=frozenset({StepMetadata.LOW_RATIO_DECODE_SCHEDULE}),
 )
+
+# gfx1250 (MI455X) runs ROCm/ATOM's single-launch step kernel instead (``gfx1250/spec.py``)
+from sgl_amd_mono.common.arch import GFX1250  # noqa: E402
+
+if GFX1250:
+    from sgl_amd_mono.deepseek_v41.gfx1250 import spec as _gfx1250  # noqa: E402
+
+    SPEC = _gfx1250.SPEC

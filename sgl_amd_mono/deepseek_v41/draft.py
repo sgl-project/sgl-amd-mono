@@ -290,3 +290,11 @@ SPEC = MonoSpec(
     load_tensor=_load_tensor,
     tokens_per_request=_tokens_per_request,
 )
+
+# gfx1250 (MI455X): the draft keeps SGLang's forward (``gfx1250/spec.py``)
+from sgl_amd_mono.common.arch import GFX1250  # noqa: E402
+
+if GFX1250:
+    from sgl_amd_mono.deepseek_v41.gfx1250 import spec as _gfx1250  # noqa: E402
+
+    SPEC = _gfx1250.DRAFT_SPEC

@@ -1,6 +1,7 @@
 default_stages: [pre-commit, pre-push, manual]
-# vendored TLX kernels, kept in their own formatting (their README)
-exclude: ^sgl_amd_mono/muse_spark/muse_tlx/kernels/
+# vendored kernels, kept in their own formatting: the TLX kernels (their README) and
+# the gfx1250 DeepSeek-V4.1 step kernel from vLLM's port of ROCm/ATOM
+exclude: ^sgl_amd_mono/(muse_spark/muse_tlx/kernels|deepseek_v41/gfx1250/(kernels|plan))/
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
