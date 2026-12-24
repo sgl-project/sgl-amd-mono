@@ -132,7 +132,6 @@ SGLANG_READS = {
         "is_unified_kv_fp8",
         "is_unified_kv_triton",
     ),
-    "srt/environ.py": ("envs", "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY"),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/cp/utils.py": ("is_cp_active",),
     "srt/utils/device.py": ("is_gfx95_supported", "is_hip"),
@@ -325,7 +324,6 @@ class Calls(msgspec.Struct):
 
 
 def sglang_calls() -> Calls:
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
         is_unified_kv_fp8,
         is_unified_kv_triton,
@@ -366,11 +364,7 @@ def sglang_calls() -> Calls:
     return Calls(
         attn_backend=get_attn_backend,
         is_cp_active=is_cp_active,
-        unified_fp8=bool(
-            is_unified_kv_triton()
-            and is_unified_kv_fp8()
-            and envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get()
-        ),
+        unified_fp8=bool(is_unified_kv_triton() and is_unified_kv_fp8()),
         gfx95=bool(is_hip() and is_gfx95_supported()),
         skips_reduce=should_skip_mlp_all_reduce,
         sp_active=lambda: get_forward().sp_active,
