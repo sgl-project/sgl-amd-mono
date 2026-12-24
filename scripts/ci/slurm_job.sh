@@ -16,7 +16,7 @@
 #
 # Environment (exported by slurm_launch.sh): CI_MODEL CI_CHECKS CI_MODE CI_HARNESS CI_REPO
 # CI_PR CI_PR_SHA CI_BASE_SHA CI_IMAGE CI_NODE_SCRATCH CI_MODEL_ROOT CI_RUN_DIR
-# CI_EXIT_FILE CI_GPUS CI_SPEED CI_SPEED_AFTER CI_KERNELS
+# CI_EXIT_FILE CI_GPUS CI_SPEED CI_SPEED_AFTER
 
 exec 2>&1   # some schedulers' batch --output captures stdout only
 set -uo pipefail
@@ -59,6 +59,8 @@ finish() {
         || rm -rf "$WS" 2>/dev/null || true
     echo "$rc" > "$CI_EXIT_FILE"
     echo "[mono-ci-job] exit $rc $(date -u +%FT%TZ)"
+    # 75 (run_model.py SPEED_LATER) is no failure, and accounting would call it one
+    [[ "$rc" != 75 ]] || exit 0
 }
 trap finish EXIT
 set -e
@@ -231,15 +233,4 @@ fi
 RUN_MODEL=(python3 /ci/harness/scripts/ci/run_model.py
     --model "$CI_MODEL" --checks "${CI_CHECKS:?}" --mode "${CI_MODE:-pr}" --speed "${CI_SPEED:-with}" --pr /ci/pr --base /ci/base --out /ci/out --cache /cache)
 
-[[ "${CI_SPEED:-with}" != only ]] || docker exec -i "$NAME" tar xf - -C / < "$CI_KERNELS" \
-    || echo "[mono-ci-job] no compiled kernels from the job before this one"
-rc=0
-docker exec "$NAME" "${RUN_MODEL[@]}" || rc=$?
-# 75 (run_model.py SPEED_LATER): the server-speed job is next, and holds a whole node.
-# Only its container unpacks this, as the PR's code wrote it.
-if [[ "$rc" == 75 ]]; then
-    docker exec "$NAME" sh -c 'cd / && find root/.cache root/.flydsl sgl-workspace/aiter/aiter/jit tmp/sgl-amd-mono-cache-* \
-        ! -type d -newer ci/harness -print0 2>/dev/null | tar cf - --null -T -' \
-        > "$CI_KERNELS.part" && mv "$CI_KERNELS.part" "$CI_KERNELS" || rm -f "$CI_KERNELS.part"
-fi
-exit "$rc"
+docker exec "$NAME" "${RUN_MODEL[@]}"

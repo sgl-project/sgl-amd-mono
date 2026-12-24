@@ -842,8 +842,6 @@ class Run:
                 and not why
             ):
                 self.speed_later = True
-                if a.mode == "pr" and self.base_has_package():
-                    self.compile_base()
                 continue
             t0 = time.time()
             try:
@@ -1011,15 +1009,6 @@ class Run:
         if bad:
             return FAIL, f"failed: `{bad[0]}`"
         return PASS, f"{len(self.m['microbench'])} script(s) on {sides}; output below"
-
-    def compile_base(self):
-        """Start the base's server once, on this job's GPUs: the server-speed job,
-        which holds a whole node, then finds both sides' kernels compiled."""
-        try:
-            self.install(self.args.base)
-            self.stop(self.serve("server-speed-base-compile")[0])
-        except Exception as e:  # server-speed meets it again, and judges it
-            self.log(f"compiling the base's kernels: {type(e).__name__}: {e}")
 
     def server_speed(self, why):
         """The speed test (each after an untimed pass of the same load). A PR: the

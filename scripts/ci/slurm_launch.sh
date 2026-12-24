@@ -91,13 +91,9 @@ cp -r "$SCRIPT_DIR" "$RUN_DIR/ci"
 export CI_MODE="${CI_MODE:-pr}" CI_MODEL="$MODEL" CI_CHECKS="$CHECKS" CI_HARNESS="$RUN_DIR/ci" CI_RUN_DIR="$RUN_DIR"
 export CI_REPO="${CI_REPO:-${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-sgl-project/sgl-amd-mono}}"
 export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}" CI_GPUS CI_SPEED
-# What the first job compiled, for the server-speed job's container to start from.
-CI_KERNELS="${CI_SPEED_AFTER:-$RUN_DIR/out.tgz}"
-export CI_KERNELS="${CI_KERNELS%/*}/kernels.tar"
 
 JOB_ID=""
 cleanup() {
-    rm -f "$CI_KERNELS"*
     if [[ -n "$JOB_ID" && ! -f "$CI_EXIT_FILE" ]]; then
         echo "Cancelling cluster job $JOB_ID"
         scancel "$JOB_ID" 2>/dev/null || true
