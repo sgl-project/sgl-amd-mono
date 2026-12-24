@@ -436,7 +436,10 @@ class SkPartials:
         self.out_dtype = out_dtype
 
     def materialize(self) -> torch.Tensor:
-        from sgl_amd_mono.minimax_m31.ops.common.tensor_shim import _run_compiled, ptr_arg
+        from sgl_amd_mono.minimax_m31.ops.common.tensor_shim import (
+            _run_compiled,
+            ptr_arg,
+        )
 
         name = "bf16" if self.out_dtype == torch.bfloat16 else "fp16"
         out = torch.empty(
@@ -458,7 +461,10 @@ class SkPartials:
 def preshuffle_mxfp8_weight(
     weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from sgl_amd_mono.minimax_m31.ops.common.shuffle import shuffle_scale_a16w4, shuffle_weight
+    from sgl_amd_mono.minimax_m31.ops.common.shuffle import (
+        shuffle_scale_a16w4,
+        shuffle_weight,
+    )
 
     return (
         shuffle_weight(weight, layout=(16, 16)),
