@@ -679,8 +679,8 @@ class Run:
             rc = self.sh(cmd, name, cwd=src, timeout=3600)
             log = (self.logs / f"{name}.log").read_text(errors="replace")
             # nanobind's leak report at each rank's exit is longer than what is shown
-            tail = re.sub(r"nanobind: leaked .*?refleaks\.html\n?", "", log, flags=re.S)
-            tail = tail[-4000:]
+            leaks = r"(nanobind: (leaked|this is)| - (leaked|\.{3})) .*\n?|See \S+?leaks\.html\n?"
+            tail = re.sub(leaks, "", log)[-4000:]
             self.result["kernel_speed"].setdefault(side, []).append(
                 {"cmd": cmd, "rc": rc, "tail": tail}
             )
