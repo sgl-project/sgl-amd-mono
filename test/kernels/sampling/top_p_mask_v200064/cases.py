@@ -13,10 +13,10 @@ CASES = {
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.sampling.top_p_mask_v200064 import (
-        fused_temp_top_p_softmax,
-        top_p_mask,
+    from sgl_amd_mono.minimax_m31.ops import (
+        sampling_top_p_fused_temp_top_p_softmax as fused_temp_top_p_softmax,
     )
+    from sgl_amd_mono.minimax_m31.ops.sampling_top_p import top_p_mask
 
     from .reference import probabilities
 

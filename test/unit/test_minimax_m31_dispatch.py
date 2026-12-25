@@ -6,8 +6,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8
-from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
+from sgl_amd_mono.minimax_m31.ops import gemm
+from sgl_amd_mono.minimax_m31.ops import gemm_mxfp8 as mxfp8
 
 
 def test_negotiated_shapes_require_every_mode_and_producer(monkeypatch):
@@ -42,7 +42,7 @@ def test_all_route_boundaries_are_reachable():
                 assert key.n % 256 == key.k % 256 == 0
                 assert c.tile_k == 128 and c.waves_m == c.waves_n == 2
             elif c.kernel != "aiter":
-                assert gemm._shape_launcher(c.kernel) is not None
+                assert gemm.mxfp8.LAUNCHERS.get(c.kernel) is not None
 
 
 def test_dispatch_uses_physical_rows_and_input_layout():
@@ -136,3 +136,23 @@ def test_warmup_visits_all_input_transitions_and_remainder_tiles():
 
                 inside = (m for m in starts if row.first <= m <= row.last)
                 assert plans(inside) == plans(range(row.first, row.last + 1))
+
+
+def test_decode_override_requires_local_shape_and_compatible_input(monkeypatch):
+    from sgl_amd_mono.minimax_m31.ops import gemm_decode, gemm_output_decode_astage
+
+    config = mxfp8.lookup(mxfp8.Key(6144, 2048), 97).config
+    monkeypatch.setattr(
+        gemm_output_decode_astage,
+        "compile_mxfp8_gemm_n6144_k2048_astage",
+        lambda: "lds",
+    )
+    monkeypatch.setattr(
+        gemm_decode, "compile_mxfp8_gemm_decode", lambda **kwargs: "common"
+    )
+    # Bypass the compilation cache so the test cannot leave fake executables.
+    select = gemm._decode_launcher.__wrapped__
+    assert select(6144, 2048, config, False) == "lds"
+    assert select(6144, 8192, config, False) == "common"
+    assert select(6144, 2048, config, True) == "common"
+    assert select(6144, 2048, replace(config, la_w=1), False) == "common"

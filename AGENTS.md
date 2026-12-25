@@ -103,9 +103,7 @@ checks are static and run on CPU against the installed SGLang:
 - A module that imports from `sglang` lists every name it reads in
   `SGLANG_READS`, by file (`"new.py|old.py"` for a file that moved between
   SGLang versions; `f(p)` for a parameter, `"x"` for a string literal).
-  For a module that the plugin explicitly supports running without, prefix
-  its path with `optional:`. Test both the absent module and import errors
-  inside it. `test/unit/test_contract.py` checks every name if it exists.
+  `test/unit/test_contract.py` checks each one.
 - A forward that reproduces SGLang's own is pinned by source digest
   (`test/unit/test_<model>_forward_drift.py`). When a digest fails, read the
   SGLang change and update the copy before the digest, in the same commit.

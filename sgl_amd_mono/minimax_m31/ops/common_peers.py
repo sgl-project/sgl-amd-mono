@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TP4 guard records in IPC-visible flag buffers.
+
+Each rank writes its own wait record before the communicator's first barrier.
+Word seven holds the writer rank. Four 64-bit IPC addresses
+follow, then four system-scope error flags, one per possible failing rank.
+Each pointer is the peer address *as seen by the writer*.
+"""
+
+import torch
+
+GUARD_BYTES = 80
+# Keep the domain's data and flag rows aligned after the guard.
+PREFIX = 256
+
+
+def allocate_guarded(nbytes):
+    """Return the flag base, with an IPC-visible guard just before it."""
+    from .common_hip_runtime import allocate_shared_buffer_and_handle
+
+    address, handle = allocate_shared_buffer_and_handle(nbytes + PREFIX)
+    return address + PREFIX, handle
+
+
+def open_guarded(handle):
+    from .common_hip_runtime import open_mem_handle
+
+    return open_mem_handle(handle) + PREFIX
+
+
+class DeviceBytes:
+    """A byte view of IPC memory. The caller owns the allocation."""
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
+def prepare(rank, pointers, device, offset):
+    """Populate the aligned 80 bytes reserved for the guard on this rank."""
+    if len(pointers) != 4 or not 0 <= rank < 4 or offset % 16:
+        raise ValueError("TP4 needs four IPC addresses and a 16-byte aligned guard")
+    records = [p + offset for p in pointers]
+    record = torch.zeros(GUARD_BYTES // 4, dtype=torch.int32, device="cpu")
+    record[7] = rank
+    record[8:16].view(torch.int64).copy_(
+        torch.tensor(records, dtype=torch.int64, device="cpu")
+    )
+    target = torch.as_tensor(DeviceBytes(records[rank], GUARD_BYTES), device=device)
+    target.copy_(record.view(torch.uint8))
+
+
+def wait(record, load, pending, first=None):
+    """Trace a bounded poll with the same sticky peer failure as the TP4 launches."""
+    from .common_guards import wait_peer
+
+    return wait_peer(record, load, pending, first)
+
+
+def wait_until(record, address, read, target, *, signed=False):
+    """Poll a target sequence, including wrapping signed counters."""
+
+    def load():
+        return read(address)
+
+    def pending(value):
+        return value - target < 0 if signed else value < target
+
+    return wait(record, load, pending)
+
+
+def release(rank, group, device, *allocations, guarded=(), borrowed=None):
+    """Close remote HIP mappings on all ranks before freeing any local owner."""
+    import ctypes
+
+    import torch.distributed as dist
+
+    from .common_hip_runtime import load_hip_runtime
+
+    tables = [(table, 0) for table in allocations]
+    tables.extend((table, PREFIX) for table in guarded)
+    if not any(table for table, _ in tables):
+        return
+    if any(len(a) != 4 for a, _ in tables) or rank not in range(4):
+        raise ValueError("each TP4 allocation must contain four peer addresses")
+    hip = load_hip_runtime()
+    hip.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
+    hip.hipFree.argtypes = [ctypes.c_void_p]
+    torch.cuda.synchronize(device)
+    dist.barrier(group=group)
+    failures = []
+    if borrowed is not None:
+        for ptr in borrowed.values():
+            rc = hip.hipIpcCloseMemHandle(ptr)
+            if rc:
+                failures.append(f"hipIpcCloseMemHandle(graph)={rc}")
+        borrowed.clear()
+    for table, offset in tables:
+        for peer, ptr in enumerate(table):
+            if peer != rank:
+                rc = hip.hipIpcCloseMemHandle(ptr - offset)
+                if rc:
+                    failures.append(f"hipIpcCloseMemHandle({peer})={rc}")
+    dist.barrier(group=group)
+    for table, offset in tables:
+        rc = hip.hipFree(table[rank] - offset)
+        table.clear()
+        if rc:
+            failures.append(f"hipFree({rank})={rc}")
+    if failures:
+        raise RuntimeError(", ".join(failures))

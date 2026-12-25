@@ -3,7 +3,7 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.ops.moe.h6144_i768_e128_top4 import layout
+from sgl_amd_mono.minimax_m31.ops import moe_layout as layout
 
 
 def test_mxfp4_interleaves_separate_gate_up_rows():

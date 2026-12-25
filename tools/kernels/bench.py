@@ -95,7 +95,7 @@ def run(key, m, candidate, *, rounds=None, replays=None):
 
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
+    from sgl_amd_mono.minimax_m31.ops import gemm
 
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if getattr(props, "gcnArchName", "").split(":")[0] != key.arch:

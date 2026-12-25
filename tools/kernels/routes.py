@@ -4,7 +4,7 @@
 from contextlib import contextmanager
 from dataclasses import asdict
 
-from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8
+from sgl_amd_mono.minimax_m31.ops import gemm_mxfp8 as mxfp8
 
 MODEL = "minimax_m31"
 OP = "gemm.mxfp8"

@@ -50,9 +50,7 @@ def _inputs(case, device):
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.pack_nvfp4_prefill import (
-        pack_nvfp4_prefill,
-    )
+    from sgl_amd_mono.minimax_m31.ops.attention_pack import pack_nvfp4_prefill
 
     from .reference import reference
 

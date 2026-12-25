@@ -8,9 +8,7 @@ Every module that imports from ``sglang`` lists what it reads in
 repair, instead of failing at a GPU server's startup. The checks are static
 (AST): no module of this package is imported. A file that moved between SGLang
 versions is named by its locations newest first, ``"new.py|old.py"``; the first one
-the installed SGLang has is checked. Prefix an optional extension with
-``optional:`` to check all its names whenever the module exists.
-Run it against each SGLang this package
+the installed SGLang has is checked. Run it against each SGLang this package
 supports, and nightly against SGLang main.
 """
 
@@ -114,9 +112,7 @@ def test_every_sglang_import_is_declared(path):
 def test_sglang_provides_what_the_plugin_reads(path):
     missing = []
     for pattern, names in _declared(path).items():
-        files = _files(pattern.removeprefix("optional:"))
-        if not files and pattern.startswith("optional:"):
-            continue
+        files = _files(pattern)
         assert files, f"{_id(path)}: no file matches {pattern}"
         provided = frozenset().union(*map(_provided, files))
         missing += [f"{pattern}: {n}" for n in names if n not in provided]

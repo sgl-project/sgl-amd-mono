@@ -7,7 +7,7 @@ CASES = {"partial_tile": 7, "wide_tile": 193}
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm import bf16_n50016_k6144 as op
+    from sgl_amd_mono.minimax_m31.ops import gemm_lm_head as op
 
     from .reference import K, N, bf16_gemm_n50016_k6144_reference
 

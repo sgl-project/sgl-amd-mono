@@ -57,7 +57,7 @@ def check(case):
 
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
+    from sgl_amd_mono.minimax_m31.ops import gemm
 
     from .reference import linear
 
@@ -83,7 +83,7 @@ def check_concurrent_split():
     """Two captured callers and an eager caller must not share ready words."""
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
+    from sgl_amd_mono.minimax_m31.ops import gemm
 
     from .reference import linear
 
