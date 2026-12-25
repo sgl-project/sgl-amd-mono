@@ -17,6 +17,8 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     topk_transform_paged_hip,
 )
 
+from sgl_amd_mono.common.plan import BLOCKS, WAVES
+
 from . import index_plan as ip
 from .candidate_table import PLANE_ROWS, map_compact_selection, reindex_table
 from .k2i import MAX_ROWS, build_k2i
@@ -92,13 +94,28 @@ class K2iRunner:
         )
         self._kernels: dict = {}
 
-    def kernel(self, rows: int):
+    def kernel(
+        self,
+        rows: int,
+        *,
+        full: bool = False,
+        single: bool = False,
+        trow_lead: bool = False,
+        two_pass: bool = True,
+    ):
         from ..runner import no_capture
 
-        if rows not in self._kernels:
+        key = (rows, full, single, trow_lead, two_pass)
+        if key not in self._kernels:
             no_capture(f"K2i width {rows}")
-            self._kernels[rows] = build_k2i(rows)
-        return self._kernels[rows]
+            self._kernels[key] = build_k2i(
+                rows,
+                full=full,
+                single=single,
+                trow_lead=trow_lead,
+                two_pass=two_pass,
+            )
+        return self._kernels[key]
 
     def walk_plan(
         self, *, ratio: int, bounds: torch.Tensor, rows: int, per_req: int
@@ -194,9 +211,42 @@ class K2iRunner:
             rows=rows, query=query, plane=plane, plan=self.plans[ratio], itab=page_table,
             itab_stride=page_table.stride(0), itab_len=page_table.shape[1],
             ibatch=self.owners[per_req - 1], ishift=3, ibound=bounds, lstride=width,
-            reindex=0,
+            reindex=0, per_req=per_req, **self.full_build(rows, per_req, ratio),
         )  # fmt: skip
         return self.ilog[: rows * width].view(rows, width)
+
+    def full_build(self, rows: int, per_req: int, ratio: int) -> dict:
+        """The build flags of a FULL or producer launch: ``rows`` rows, ``per_req`` a request."""
+        return dict(
+            full=True,
+            # a piece starts at its request's first row when a request fits in one piece
+            trow_lead=per_req <= ip.WALK_ROWS,
+            # a FULL layer's build has no REINDEX branch; a ratio-1/ratio-2 one-request
+            # step (rows <= WALK_ROWS) derives its chunk split from the bounds instead of
+            # the plan, spreading the visible chunks over all BLOCKS CTAs
+            single=(
+                ratio in (1, 2)
+                and rows <= ip.WALK_ROWS
+                and per_req >= rows
+                and self.bound_max <= 2048 * ip.CHUNK
+            ),
+            # a one-request build needs its second step pass only when the visible bound
+            # can reach past BLOCKS * WAVES 64-key steps (131072 columns): a 64k-context
+            # server (65664) folds it out, a 128k one (131200) keeps it
+            two_pass=self.bound_max > BLOCKS * WAVES * ip.STEP,
+        )
+
+    def builds(self, rows: int) -> list:
+        """The flags of every build a step of ``rows`` rows can launch: the FULL or producer
+        launch of each request size and compress ratio, and the REINDEX launch."""
+        flags = [
+            self.full_build(rows, per_req, ratio)
+            for per_req in range(1, rows + 1)
+            if rows % per_req == 0
+            for ratio in self.plans
+        ]
+        flags.append({})  # REINDEX: ``kernel``'s defaults
+        return [f for i, f in enumerate(flags) if f not in flags[:i]]
 
     def score_candidates(
         self, *, candidates, rows, per_req, query, plane, page_table, bounds,
@@ -226,21 +276,26 @@ class K2iRunner:
         self._score(
             rows=rows, query=query, plane=plane, plan=self.plans[1], itab=self.cand_table,
             itab_stride=ip.TOPK_BLOCKS, itab_len=ip.TOPK_BLOCKS, ibatch=owners, ishift=0,
-            ibound=lens, lstride=COMPACT, reindex=1,
+            ibound=lens, lstride=COMPACT, reindex=1, per_req=per_req,
         )  # fmt: skip
         return self.ilog[: rows * COMPACT].view(rows, COMPACT), lens, ids
 
     def _score(
         self, *, rows, query, plane, plan, itab, itab_stride, itab_len, ibatch, ishift,
-        ibound, lstride, reindex,
+        ibound, lstride, reindex, per_req, full=False, single=False, trow_lead=False,
+        two_pass=True,
     ) -> None:  # fmt: skip
         q_fp4, q_scale, weights = query
         payload, scale = plane
         _run_compiled(
-            self.kernel(rows),
+            self.kernel(
+                rows, full=full, single=single, trow_lead=trow_lead,
+                two_pass=two_pass,
+            ),
+            # same order as k2i.build_k2i's launch signature: 64-bit args, then 32-bit
             q_fp4.data_ptr(), q_scale.data_ptr(), weights.data_ptr(), payload.data_ptr(), scale.data_ptr(),
-            plan.data_ptr(), itab.data_ptr(), itab_stride, itab_len, ibatch.data_ptr(), ishift,
-            ibound.data_ptr(), self.ilog.data_ptr(), lstride, reindex,
+            plan.data_ptr(), itab.data_ptr(), ibatch.data_ptr(), ibound.data_ptr(), self.ilog.data_ptr(),
+            itab_stride, itab_len, ishift, lstride, reindex, per_req,
             torch.cuda.current_stream(),
         )  # fmt: skip
 

@@ -175,29 +175,9 @@ def _gemv_steps(c, k, split, tiled=False):
     return [(part * per + i, None) for i in range(per)]
 
 
-def gemv_fp8_loads(c, w, ws, k, rg, split=None, tiled=False, row_major=False):
-    """Issue this wave's weight loads of FP8 GEMV rows 16 ``rg`` .. for ``gemv_fp8_mfmas``."""
-    steps = (k + 127) // 128
-    r_w, r_ws = rsrc(w), rsrc(ws)
-    if const_expr(tiled):
-        assert WAVES % split == 0
-        rg = rg + c["wave"] // split
-    return [
-        _fp8_step_load(
-            c,
-            r_w,
-            r_ws,
-            k,
-            rg,
-            st if live is None else fx.min(st, steps - 1),
-            row_major,
-        )
-        for st, live in _gemv_steps(c, k, split, tiled)
-    ]
-
-
 def gemv_fp8_mfmas(c, k, xl, xsl, red, ops, split=None, tiled=False, rows=None):
-    """Multiply ``gemv_fp8_loads``' operands with the LDS rows into ``red`` (K order as the original kernel)."""
+    """Multiply this wave's FP8 weight operands (``_fp8_step_load``'s, one a step of
+    ``_gemv_steps``) with the LDS rows into ``red`` (K order as the original kernel)."""
     lane, wave = c["lane"], c["wave"]
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for i, (st, live) in enumerate(_gemv_steps(c, k, split, tiled)):

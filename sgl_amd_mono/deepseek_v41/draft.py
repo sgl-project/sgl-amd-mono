@@ -258,7 +258,6 @@ def _build(model, hf_config, ctx) -> _Draft:
         topk=TOPK,
         ug_groups=UG_GROUPS,
         swa_width=SWA_WIDTH,
-        shuffled=bool(target.shuffled_layout(s.self_attn for s in model.stages)),
     )
     runner.set_deadline(ctx.deadline_s)
     widths = list(ctx.widths)

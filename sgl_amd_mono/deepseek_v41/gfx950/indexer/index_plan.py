@@ -15,6 +15,7 @@ import numpy as np
 from sgl_amd_mono.common.plan import cdiv, sel
 
 CHUNK = 128  # columns a score task: 16 tiles of 8 rows
+CHUNK_SHIFT = 7  # CHUNK == 1 << CHUNK_SHIFT
 TOPK = 512
 TOPK_BLOCKS = 2048
 BLOCK_ROWS = 8  # a candidate block, and an index tile (an FP4 plane's page)
@@ -32,8 +33,12 @@ def scored(bound):
 
 
 def score_chunks(bound):
-    """A token's scored chunks; chunk ch covers columns [CHUNK ch, CHUNK (ch + 1))."""
-    return sel(scored(bound), cdiv(bound, CHUNK), 0)
+    """A token's scored chunks; chunk ch covers columns [CHUNK ch, CHUNK (ch + 1)).
+
+    ``bound`` is below the column bound (the task's longest context, well inside Int32),
+    so the ceiling division by the power-of-two CHUNK is a shift; ``scored`` masks the
+    unscored case."""
+    return sel(scored(bound), (bound + CHUNK - 1) >> CHUNK_SHIFT, 0)
 
 
 def fill_walk_plan(*, bounds, owners, plan):

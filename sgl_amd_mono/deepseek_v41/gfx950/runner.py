@@ -35,7 +35,7 @@ from .layer import (
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS
 from .stages.moe_shape import TOPK as ROUTE_TOPK
-from .token_par import token_par
+from .token_par import peer_layout, token_par
 
 __all__ = [
     "BLOCKS",
@@ -125,6 +125,25 @@ def no_capture(what: str) -> None:
         )
 
 
+def preshuffle(w: torch.Tensor) -> torch.Tensor:
+    """aiter's (16, 16) preshuffle of an e4m3 [N, K] weight (``attention/gemv.py::
+    w_offset``): [N / 16, K / 32, 2, 16 rows, 16 B], a fresh contiguous copy (the
+    caller's row-major tensor is untouched). K1 and K2 read wqkv, wq_b, the index
+    query's wq_b and wo_b in this layout only; a row-major checkpoint's are copied
+    into it once, at build (``spec._weights``)."""
+    n, k = w.shape
+    if n % 16 or k % 32:
+        raise RuntimeError(f"preshuffle: {tuple(w.shape)} is not [16a, 32b]")
+    u = w.contiguous().view(torch.uint8)
+    return (
+        u.view(n // 16, 16, k // 32, 2, 16)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .view(n, k)
+        .view(w.dtype)
+    )
+
+
 class FFNWeights(msgspec.Struct):
     """One layer's FFN-launch tensors on this rank, in SGLang's loaded layout."""
 
@@ -173,15 +192,15 @@ class K1Weights(msgspec.Struct):
     hc_scale: torch.Tensor  # [3] f32
     hc_base: torch.Tensor  # [24] f32
     norm: torch.Tensor  # [5120] input_layernorm
-    wqkv: torch.Tensor  # [1792, 5120] e4m3, row-major: wq_a then wkv_a
+    wqkv: torch.Tensor  # [1792, 5120] e4m3, (16, 16) preshuffle: wq_a then wkv_a
     wqkv_s: torch.Tensor  # [56, 160] E8M0 (32 x 32 blocks)
     q_norm: torch.Tensor  # [1280] bf16
     kv_norm: torch.Tensor  # [512] bf16
-    wqb: torch.Tensor  # [heads * 512, 1280] e4m3, row-major
+    wqb: torch.Tensor  # [heads * 512, 1280] e4m3, (16, 16) preshuffle
     wqb_s: torch.Tensor  # [heads * 16, 40] E8M0
     cos_sin: torch.Tensor  # [positions, 64] f32: 32 cos, then 32 sin
     # an index source's indexer (replicated), for K1's index query; None without one
-    iq_w: torch.Tensor | None = None  # wq_b [4096, 1280] e4m3
+    iq_w: torch.Tensor | None = None  # wq_b [4096, 1280] e4m3, (16, 16) preshuffle
     iq_ws: torch.Tensor | None = None  # its E8M0 blocks [128, 40]
     iw_w: torch.Tensor | None = None  # weights_proj [32, 5120] bf16
     iw_scale: float = 0.0
@@ -235,7 +254,7 @@ class K2Weights(msgspec.Struct):
 
     woa: torch.Tensor  # [G * 1024, 4096] e4m3, row-major
     woa_s: torch.Tensor  # [G * 32, 128] E8M0 (32 x 32 blocks)
-    wob: torch.Tensor  # [5120, G * 1024] e4m3, row-major
+    wob: torch.Tensor  # [5120, G * 1024] e4m3, (16, 16) preshuffle
     wob_s: torch.Tensor  # [160, G * 32] E8M0
     sink: torch.Tensor  # [heads] f32, this rank's
     cos_sin: torch.Tensor  # [positions, 64] f32: 32 cos, then 32 sin
@@ -260,8 +279,8 @@ class DSV41MonoRunner:
     """The mono decode runner of one TP rank (``group``: gloo, for the peer handle exchange).
 
     The route and window are the target's by default; the DSpark draft's runner has its
-    own (128 experts, top-3, a FP4 group an ug task, and a window of 128 plus the block's
-    keys)."""
+    own (128 experts, top-3, a FP4 group an ug task below ``FINE_UG_ROWS`` rows, and a
+    window of 128 plus the block's keys)."""
 
     def __init__(
         self,
@@ -287,9 +306,14 @@ class DSV41MonoRunner:
             )
         self.ug_groups = ug_groups
         self.timeline_on = os.environ.get("SGLANG_AMD_MONO_TIMELINE") == "1"
+        # kernel checks only: TP2 K2 builds that leave the consumed wo_b partials readable
+        self.attn_dump_on = os.environ.get("SGLANG_AMD_MONO_DSV41_ATTN_DUMP") == "1"
         self.token_par_on = os.environ.get("SGLANG_AMD_MONO_TOKEN_PAR", "1") == "1"
-        # K1 / K2 read wqkv, wq_b and wo_b in aiter's (16, 16) preshuffle
-        self.shuffled = shuffled
+        # K1 and K2 are built for aiter's (16, 16) preshuffle of wqkv, wq_b, the index
+        # query's wq_b and wo_b, the layout K1Weights / K2Weights hold them in (a
+        # row-major checkpoint's as copies made at build, ``preshuffle``); ``shuffled``,
+        # the checkpoint's layout, changes no launch
+        self.shuffled = True
         self.d = Dims(tp)
         dev = torch.device(device)
         if dev.index is None:
@@ -339,6 +363,15 @@ class DSV41MonoRunner:
         half = peer_half_bytes(tp)
         self.peer = PeerBuffer(2 * half + guard.FLAG_BYTES, group, rank, tp, dev)
         self.peer.bytes.zero_()
+        if tp == 2:
+            # TP2's attention TP-sum and MoE down partials are plain 4 B sentinel words
+            # their readers re-arm: start SENT
+            lay = peer_layout(MAX_TOKENS, tp)
+            for region in ("atts", "ffs"):
+                off, n = lay[region]
+                for par in (0, 1):
+                    lo = par * half + off
+                    self.peer.bytes[lo : lo + n].fill_(0xFF)
         self._kernels: dict = {}
         # the index sources' indexer (``enable_k2i``): the target's runner only
         self.k2i = None
@@ -364,13 +397,17 @@ class DSV41MonoRunner:
         buf = self._scratch.get(tokens)
         if buf is None:
             no_capture(f"step width {tokens}")
+            route = self.route_at(tokens)
+            lay = scratch_layout(tokens, self.tp, self.timeline_on, **route)
             buf = torch.zeros(
-                scratch_bytes(
-                    tokens, self.tp, self.timeline_on, **self.route_at(tokens)
-                ),
+                scratch_bytes(tokens, self.tp, self.timeline_on, **route),
                 dtype=torch.uint8,
                 device=self.device,
             )
+            if self.tp == 2:
+                # TP2 K2's attention TP-sum self partials: plain 4 B sentinel words
+                off, n = lay["attn_self"]
+                buf[off : off + n].fill_(0xFF)
             self._scratch[tokens] = buf
         return buf
 
@@ -378,10 +415,17 @@ class DSV41MonoRunner:
         """The route every launch and the scratch of this width share.
 
         Below ``FINE_UG_ROWS`` rows an ug task takes one FP4 group, so twice the tasks
-        end closer together (ROCm/ATOM's fine ug); the draft fixes its own."""
+        end closer together (ROCm/ATOM's fine ug); the draft fixes its own there."""
         ug = self.ug_groups
         if ug is None:
             ug = 1 if tokens < FINE_UG_ROWS else 2
+        # from FINE_UG_ROWS rows every route (the draft's too) takes two FP4 groups an ug
+        # task: a task's route lookup, x8 gather and epilogue do not shrink with its
+        # weight bytes, so one group a task would run them twice as often for the same
+        # weights. The groups change the task's K slices (``RouteShape.ug_k_slices``),
+        # so the ug sums' order, not their products.
+        if tokens >= FINE_UG_ROWS:
+            ug = 2
         return {**self.route, "ug_groups": ug}
 
     def timeline(self, tokens: int) -> torch.Tensor:
@@ -455,14 +499,15 @@ class DSV41MonoRunner:
         """Allocate this width's scratch and compile its launches without running them.
 
         K1 for each (fold, index, iq) in ``k1``, K2 for each (compressed, index) in
-        ``k2``, the FFN launch, and K2i (``enable_k2i`` first)."""
+        ``k2``, the FFN launch, and every K2i build the width can launch
+        (``K2iRunner.builds``; ``enable_k2i`` first)."""
         self.scratch(tokens)
         kernels = [self.k1_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k1)]
         kernels += [self.k2_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k2)]
         if ffn:
             kernels.append(self.ffn_kernel(tokens))
         if k2i:
-            kernels.append(self.k2i.kernel(tokens))
+            kernels += [self.k2i.kernel(tokens, **f) for f in self.k2i.builds(tokens)]
         for launch in kernels:
             compile_only(launch)
 
@@ -492,7 +537,9 @@ class DSV41MonoRunner:
                 MonoBuild(
                     tokens,
                     self.tp,
-                    kt=True,
+                    # K1 wrote the table this K2 reads, but an index source's (its K2
+                    # prologue builds it); only the cache key reads it
+                    kt=not index,
                     index=index,
                     compressed=compressed,
                     shuffled=self.shuffled,
@@ -500,6 +547,7 @@ class DSV41MonoRunner:
                     fault_after=self.fault_after,
                     timeline=self.timeline_on,
                     tok_par=tok_par,
+                    attn_dump=self.attn_dump_on,
                     **self.route_at(tokens),
                 )
             )
