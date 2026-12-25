@@ -40,12 +40,15 @@ SGLANG_READS = {
         "_forward_routed",
         "_route_quant_fuse_eligible",
         "_hip",
-        # DSA layers stop before o_proj for dsa_post
+        # DSA layers stop before o_proj for dsa_post, and accept dsa_pre Stage-1 output
         "forward_pre_o_proj",
         "use_output_gate",
         "mlp_res_norm",
         "mlp_res_proj",
         "prev_valid_blocks",
+        "_merged_stage1_w",
+        "_merged_stage1_dims",
+        '"_precomputed_stage1"',
     ),
     "srt/layers/layer_boundary/__init__.py": (
         "AttentionInputs",
@@ -809,6 +812,113 @@ def _pre_o_proj(layer, x, positions, fb, zero_allocator):
             get_attn_tp_context().clear_attn_inputs()
 
 
+def _pre_o_proj_from_s1(layer, s1, positions, fb, zero_allocator):
+    """Run ``layer.self_attn`` up to ``o_proj`` from ``dsa_pre``'s merged Stage-1 output."""
+    attn = layer.self_attn
+    attn.__dict__["_precomputed_stage1"] = s1
+    try:
+        return _pre_o_proj(layer, s1, positions, fb, zero_allocator)
+    finally:
+        attn.__dict__.pop("_precomputed_stage1", None)
+
+
+def _dsa_pre_fusable(layer, prev_layer) -> bool:
+    """Whether a DSA layer can run its incoming MoE tail + AttnRes seam + merged Stage-1
+    GEMM in ``dsa_pre`` (staying in column-sharded wide state across the DSA boundary)."""
+    if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", "1") != "1":
+        return False
+    if (
+        getattr(layer, "is_block_write_layer", False)
+        or getattr(layer, "all_reduce_fusion", False)
+        or not _tail_fusable(prev_layer)
+    ):
+        return False
+    from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
+
+    attn = layer.self_attn
+    w_s1 = getattr(attn, "_merged_stage1_w", None)
+    dims = getattr(attn, "_merged_stage1_dims", None)
+    if (
+        w_s1 is None
+        or dims is None
+        or not isinstance(w_s1, torch.Tensor)
+        or w_s1.dtype != torch.bfloat16
+        or not w_s1.is_contiguous()
+        or w_s1.dim() != 2
+        or w_s1.shape[1] != H
+        or w_s1.shape[0] % 16 != 0
+        or w_s1.shape[0] > dpr.S1_NIN
+    ):
+        return False
+    ln = getattr(layer, "input_layernorm", None)
+    w_in = getattr(ln, "weight", None)
+    res_norm = getattr(layer, "self_attention_res_norm", None)
+    res_proj = getattr(layer, "self_attention_res_proj", None)
+    res_proj_w = getattr(res_proj, "weight", None)
+    prev_moe = prev_layer.mlp
+    w_up = getattr(getattr(prev_moe, "routed_expert_up_proj", None), "weight", None)
+    w_rn = getattr(getattr(prev_moe, "routed_expert_norm", None), "weight", None)
+    return (
+        w_in is not None
+        and w_in.dtype == torch.bfloat16
+        and tuple(w_in.shape) == (H,)
+        and w_in.is_contiguous()
+        and res_norm is not None
+        and res_proj_w is not None
+        and res_proj_w.numel() == H
+        and res_proj_w.is_contiguous()
+        and getattr(ln, "variance_epsilon", None) is not None
+        and getattr(res_norm, "variance_epsilon", None) == ln.variance_epsilon
+        and isinstance(getattr(res_norm, "weight", None), torch.Tensor)
+        and tuple(res_norm.weight.shape) == (H,)
+        and w_up is not None
+        and w_up.dtype == torch.bfloat16
+        and tuple(w_up.shape) == (H, LAT)
+        and w_rn is not None
+        and tuple(w_rn.shape) == (LAT,)
+    )
+
+
+class _DSAPreLayer:
+    """A fusable DSA layer's incoming MoE-tail + attention-seam + Stage-1 weights."""
+
+    def __init__(self, backbone, i, rank):
+        from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
+
+        layer = backbone.layers[i]
+        prev = backbone.layers[i - 1].mlp
+        self.i, self.layer = i, layer
+        self.nvb = layer.prev_valid_blocks
+        self.eps = layer.input_layernorm.variance_epsilon
+        self.eps_n = prev.routed_expert_norm.variance_epsilon
+        w_s1 = layer.self_attn._merged_stage1_w
+        self.nin = int(w_s1.shape[0])
+        up = prev.routed_expert_up_proj.weight[rank * SL : (rank + 1) * SL]
+        if up.is_contiguous():
+            w_up, self.up_norm = up, True
+            w_n = prev.routed_expert_norm.weight.float().contiguous()
+        else:
+            w_up = pa.fold_up(
+                prev.routed_expert_up_proj.weight, prev.routed_expert_norm.weight, rank
+            )
+            self.up_norm, w_n = False, None
+        self.w = dict(
+            w_up=w_up,
+            w_n=w_n,
+            cw_a=(
+                layer.self_attention_res_norm.weight.float()
+                * layer.self_attention_res_proj.weight.view(H).float()
+            ).contiguous(),
+            w_in=layer.input_layernorm.weight,
+            w_s1=w_s1,
+        )
+        self.shared = {
+            t.untyped_storage().data_ptr()
+            for mod in (layer, backbone.layers[i - 1])
+            for t in mod.parameters()
+        }
+
+
 class _DSALayer:
     """A fusable DSA layer's weights as ``dsa_post`` reads them."""
 
@@ -881,9 +991,18 @@ class Wide:
             if i not in cov and _dsa_fusable(bb.layers[i])
         }
         dsa_idx = _gather_rank_sets(group, local_dsa, intersect=True)
+        dsa_set = set(dsa_idx)
+        local_dsa_pre = {
+            i
+            for i in dsa_idx
+            if (i - 1) in (cov | dsa_set)
+            and _dsa_pre_fusable(bb.layers[i], bb.layers[i - 1])
+        }
+        dsa_pre_idx = _gather_rank_sets(group, local_dsa_pre, intersect=True)
         a0 = torch.cuda.memory_allocated()
         self.layers = {i: _Layer(bb, i, rank, cov | self.entry) for i in idx}
         self.dsa_layers = {i: _DSALayer(bb, i, rank) for i in dsa_idx}
+        self.dsa_pre_layers = {i: _DSAPreLayer(bb, i, rank) for i in dsa_pre_idx}
         a1 = torch.cuda.memory_allocated()
         for i in dsa_idx:
             if i not in self.entry and (i + 1) in self.layers:
@@ -894,9 +1013,13 @@ class Wide:
         self.slots_dsa = {
             i: n for n, i in enumerate(dsa_idx)
         }  # a DSA launch's slot in its own peer ring
+        self.slots_dsa_pre = {
+            i: n for n, i in enumerate(dsa_pre_idx)
+        }  # a dsa_pre launch's slot in its own peer ring
         caps = set(bb.dspark_layers_to_capture or ())
         self.peers, self.bufs, self.half = {}, {}, {}
         self.peers_dsa, self.half_dsa = {}, {}
+        self.peers_dsa_pre, self.half_dsa_pre = {}, {}
         self._size(L, max_rows)
         self.tabs = {}  # (bucket, layer) -> KDA table: every pointer in it is fixed once built
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
@@ -913,12 +1036,18 @@ class Wide:
         _say(
             f"{len(idx)} covered layers ({idx[0]} .. {idx[-1]}), {len(dsa_idx)} dsa_post layers"
             + (f" ({dsa_idx[0]} .. {dsa_idx[-1]})" if dsa_idx else "")
+            + f", {len(dsa_pre_idx)} dsa_pre layers"
+            + (f" ({dsa_pre_idx[0]} .. {dsa_pre_idx[-1]})" if dsa_pre_idx else "")
             + f", {L} tokens a request, buckets {self.buckets}, captures {sorted(caps)}, "
             f"block-write {[i for i in idx if self.layers[i].write]}, tails into a run's first launch "
             f"{sorted(self.entry)}"
         )
         own, seen = {}, set()
-        for ly in (*self.layers.values(), *self.dsa_layers.values()):
+        for ly in (
+            *self.layers.values(),
+            *self.dsa_layers.values(),
+            *self.dsa_pre_layers.values(),
+        ):
             for k, t in (*ly.w.items(), *getattr(ly, "kda_w", {}).items()):
                 if t is None:  # a bf16 weight's absent FP8 scale or tail
                     continue
@@ -979,10 +1108,14 @@ class Wide:
             return self.bufs[b]
         from sgl_amd_mono.common.peer import PeerBuffer
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
         from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
         cfg = self._cfg(b)
-        half, half_dsa, scratch, scratch_dsa = 0, 0, 0, 0
+        gs1 = dpr.s1_cfg(b)
+        half, half_dsa, half_dsa_pre = 0, 0, 0
+        scratch, scratch_dsa, scratch_dsa_pre = 0, 0, 0
+        max_s1_nin = 0
         tl_kda, tl_dsa = (
             set(),
             set(),
@@ -1029,6 +1162,20 @@ class Wide:
             scratch_dsa = max(scratch_dsa, pl.scratch_bytes())
             if _tl_dump():
                 tl_dsa.add(pl.scratch_offsets[0]["tl"])
+        for pk in self.dsa_pre_layers.values():
+            pl = dpr.plan(
+                b,
+                cfg.up,
+                gs1,
+                pk.nin,
+                pk.nvb,
+                len(self.dsa_pre_layers) if _tl_dump() else False,
+                nbk=8,
+                gram_cache=_gram_cache(),
+            )
+            half_dsa_pre = max(half_dsa_pre, pl.peer_offsets[1])
+            scratch_dsa_pre = max(scratch_dsa_pre, pl.scratch_bytes())
+            max_s1_nin = max(max_s1_nin, pk.nin)
         from sgl_amd_mono.common import guard
 
         self.half[b] = (
@@ -1044,6 +1191,17 @@ class Wide:
                 2 * half_dsa + guard.FLAG_BYTES, self.group, self.rank, TP, self.device
             )
             self.peers_dsa[b].bytes.zero_()
+        if self.dsa_pre_layers:
+            # Dedicated peer ring for dsa_pre so incoming DSA mailboxes never alias KDA or dsa_post.
+            self.half_dsa_pre[b] = half_dsa_pre
+            self.peers_dsa_pre[b] = PeerBuffer(
+                2 * half_dsa_pre + guard.FLAG_BYTES,
+                self.group,
+                self.rank,
+                TP,
+                self.device,
+            )
+            self.peers_dsa_pre[b].bytes.zero_()
         dev, bf = self.device, torch.bfloat16
 
         def z(*shape, dt=bf):
@@ -1067,8 +1225,17 @@ class Wide:
         scr_dsa = scr_dsa_pb.bytes if scr_dsa_pb is not None else None
         if scr_dsa is not None:
             scr_dsa.zero_()
+        scr_dsa_pre_pb = (
+            PeerBuffer(max(scratch_dsa_pre, 256), self.group, self.rank, 1, dev)
+            if self.dsa_pre_layers
+            else None
+        )
+        scr_dsa_pre = scr_dsa_pre_pb.bytes if scr_dsa_pre_pb is not None else None
+        if scr_dsa_pre is not None:
+            scr_dsa_pre.zero_()
         bufs = dict(
             cfg=cfg,
+            gs1=gs1,
             mid=z(b, SL),
             bank=z(b, 8, SL),
             pout=[z(b, H), z(b, H)],
@@ -1094,10 +1261,22 @@ class Wide:
                 if self.dsa_layers
                 else None
             ),
+            cnt_dsa_pre=(
+                torch.zeros(
+                    dpr.counters(b, cfg.up, gs1, max_s1_nin),
+                    dtype=torch.int32,
+                    device=dev,
+                )
+                if self.dsa_pre_layers
+                else None
+            ),
+            dsa_s1=z(b, max_s1_nin) if self.dsa_pre_layers else None,
             scratch=scr,
             scratch_pb=scr_pb,
             scratch_dsa=scr_dsa,
             scratch_dsa_pb=scr_dsa_pb,
+            scratch_dsa_pre=scr_dsa_pre,
+            scratch_dsa_pre_pb=scr_dsa_pre_pb,
             st_idx=torch.full((b // L, L), -1, dtype=torch.int32, device=dev),
             init_slot=torch.full((b // L,), -1, dtype=torch.int32, device=dev),
             ramp=torch.arange(L, dtype=torch.int32, device=dev).view(1, L),
@@ -1220,7 +1399,7 @@ class Wide:
             gram_cached=gram_cached,
         )[0]
 
-    def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot):
+    def _dsa_launch_args(self, pk, b, bufs, core, prefix, cur, slot, *, pre_ld=H):
         from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
         w = pk.w
@@ -1240,19 +1419,27 @@ class Wide:
             if rows < b:
                 bufs["core"][rows:].zero_()
             core_ptr = bufs["core"].data_ptr()
-        if prefix.stride() == (H, 1):
-            pre = prefix
-            pfx_bytes = pre.shape[0] * H * 2 - col0
+        if pre_ld == SL:
+            assert prefix.shape == (b, SL) and prefix.stride() == (SL, 1), (
+                prefix.shape,
+                prefix.stride(),
+            )
+            pre_ptr = prefix.data_ptr()
+            pfx_bytes = b * SL * 2
+        elif prefix.stride() == (H, 1):
+            pre_ptr = prefix.data_ptr() + col0
+            pfx_bytes = prefix.shape[0] * H * 2 - col0
         else:
             # attn_boundary.prepare already materialized the previous layer's stream on this stream.
             pre = bufs["pout"][1 - cur]
             pre[:rows, self.cols] = prefix[:, self.cols]
+            pre_ptr = pre.data_ptr() + col0
             pfx_bytes = rows * H * 2 - col0
         return (
             core_ptr,
             w["wo"].data_ptr(),
             w["wo_s"].data_ptr() if pk.o_fmt != wfmt.BF16 else 0,
-            pre.data_ptr() + col0,
+            pre_ptr,
             bufs["pout"][cur].data_ptr() + col0,
             bufs["bank"].data_ptr(),
             w["cw_m"].data_ptr(),
@@ -1277,7 +1464,7 @@ class Wide:
             bufs["sort"].data_ptr(),
         )
 
-    def _dsa_variant(self, pk, b):
+    def _dsa_variant(self, pk, b, *, pre_ld=H):
         return dict(
             nvb_m=pk.nvb,
             nbk=8,
@@ -1289,9 +1476,10 @@ class Wide:
             o_fmt=pk.o_fmt,
             opt=_layer_opt(),
             timeline="slots" if _tl_dump() else False,
+            pre_ld=pre_ld,
         )
 
-    def _build_dsa_launch(self, pk, b, cfg, gram_cached=None):
+    def _build_dsa_launch(self, pk, b, cfg, gram_cached=None, *, pre_ld=H):
         from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
 
         return dp.dsa_post(
@@ -1300,7 +1488,63 @@ class Wide:
             cfg.front,
             cfg.sdown,
             NF,
-            **self._dsa_variant(pk, b),
+            **self._dsa_variant(pk, b, pre_ld=pre_ld),
+            gram_cached=gram_cached,
+        )[0]
+
+    def _dsa_pre_launch_args(self, pk, b, bufs, prev, slot):
+        w = pk.w
+        col0 = 2 * self.cols.start
+        pre = bufs["pout"][prev]
+        return (
+            bufs["lat_p"][prev].data_ptr(),
+            bufs["sh"][prev].data_ptr(),
+            w["w_up"].data_ptr(),
+            w["w_n"].data_ptr() if pk.up_norm else 0,
+            pre.data_ptr() + col0,
+            bufs["mid"].data_ptr(),
+            bufs["bank"].data_ptr(),
+            w["cw_a"].data_ptr(),
+            w["w_in"].data_ptr(),
+            w["w_s1"].data_ptr(),
+            bufs["dsa_s1"].data_ptr(),
+            bufs["acc_u"].data_ptr(),
+            bufs["cap"].data_ptr(),
+            H,
+            bufs["cnt_dsa_pre"].data_ptr(),
+            bufs["scratch_dsa_pre"].data_ptr(),
+            self.peers_dsa_pre[b].addresses.data_ptr(),
+            self.rank,
+            self.epoch.data_ptr(),
+            slot,
+            pre.shape[0] * H * 2 - col0,
+        )
+
+    def _dsa_pre_variant(self, pk, b, *, capture=False):
+        return dict(
+            nvb_a=pk.nvb,
+            nbk=8,
+            launches=len(self.dsa_pre_layers),
+            eps=pk.eps,
+            eps_n=pk.eps_n,
+            capture=capture,
+            half_bytes=self.half_dsa_pre[b],
+            timeline="slots" if _tl_dump() else False,
+            up_norm=pk.up_norm,
+            opt=_layer_opt(),
+        )
+
+    def _build_dsa_pre_launch(
+        self, pk, b, cfg, gs1, gram_cached=None, *, capture=False
+    ):
+        from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpr
+
+        return dpr.dsa_pre(
+            b,
+            cfg.up,
+            gs1,
+            pk.nin,
+            **self._dsa_pre_variant(pk, b, capture=capture),
             gram_cached=gram_cached,
         )[0]
 
@@ -1389,26 +1633,49 @@ class Wide:
                     torch.cuda.current_stream(),
                 )
                 n += 1
+            dsa_pre_layers = getattr(self, "dsa_pre_layers", {})
             seen_dsa, need_dsa = set(), set()
             for pk in self.dsa_layers.values():
-                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt)
+                pre_ld = SL if pk.i in dsa_pre_layers else H
+                bkey = (pk.nvb, pk.front_rows, pk.eps, pk.o_fmt, pre_ld)
                 if bkey not in seen_dsa:
                     seen_dsa.add(bkey)
                     need_dsa.add(pk.i)
             warm_ids = _gather_rank_sets(self.group, need_dsa)
             for idx in warm_ids:
                 pk = self.dsa_layers[idx]
+                pre_ld = SL if pk.i in dsa_pre_layers else H
+                pre_kw = {} if pre_ld == H else {"pre_ld": pre_ld}
                 self.epoch[0] += 1
                 _run_compiled(
-                    self._build_dsa_launch(pk, b, bufs["cfg"]),
+                    self._build_dsa_launch(pk, b, bufs["cfg"], **pre_kw),
                     *self._dsa_launch_args(
                         pk,
                         b,
                         bufs,
                         bufs["core"],
-                        bufs["pout"][0],
+                        bufs["mid"] if pre_ld == SL else bufs["pout"][0],
                         1,
                         self.slots_dsa[pk.i],
+                        **pre_kw,
+                    ),
+                    torch.cuda.current_stream(),
+                )
+                n += 1
+            seen_dp, need_dp = set(), set()
+            for pk in dsa_pre_layers.values():
+                bkey = (pk.nvb, pk.nin, pk.eps, pk.eps_n, pk.up_norm)
+                if bkey not in seen_dp:
+                    seen_dp.add(bkey)
+                    need_dp.add(pk.i)
+            warm_dp = _gather_rank_sets(self.group, need_dp)
+            for idx in warm_dp:
+                pk = dsa_pre_layers[idx]
+                self.epoch[0] += 1
+                _run_compiled(
+                    self._build_dsa_pre_launch(pk, b, bufs["cfg"], bufs["gs1"]),
+                    *self._dsa_pre_launch_args(
+                        pk, b, bufs, 0, self.slots_dsa_pre[pk.i]
                     ),
                     torch.cuda.current_stream(),
                 )
@@ -1614,28 +1881,73 @@ class Wide:
         rows,
         ping,
         gram_cached=None,
+        *,
+        pre_pk=None,
+        pre_gram_cached=None,
+        pre_capture=False,
     ):
-        """One fusable DSA layer: attention up to ``forward_pre_o_proj``,
-        ``dsa_post`` launch, then SGLang's routed experts onto ``lat_p[cur]``."""
+        """One fusable DSA layer: either ``dsa_pre`` -> ``_pre_o_proj_from_s1`` ->
+        ``dsa_post(pre_ld=SL)`` (staying in column-sharded wide state) or SGLang's
+        ``attn_boundary.prepare`` -> ``_pre_o_proj`` -> ``dsa_post(pre_ld=H)``,
+        followed by SGLang's routed experts onto ``lat_p[cur]``."""
         from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.srt.layers.layer_boundary.residual.batch import written_residual
 
         layer = pk.layer
-        h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
-        prefix = written_residual(fb)
-        assert prefix is not None and prefix.shape == (rows, H), (prefix, rows)
-        core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+        if pre_pk is not None:
+            _run_compiled(
+                self._build_dsa_pre_launch(
+                    pre_pk,
+                    b,
+                    bufs["cfg"],
+                    bufs["gs1"],
+                    **(
+                        {}
+                        if pre_gram_cached is None
+                        else {"gram_cached": pre_gram_cached}
+                    ),
+                    capture=pre_capture,
+                ),
+                *self._dsa_pre_launch_args(
+                    pre_pk, b, bufs, ping, self.slots_dsa_pre[pre_pk.i]
+                ),
+                torch.cuda.current_stream(),
+            )
+            core = _pre_o_proj_from_s1(
+                layer,
+                bufs["dsa_s1"][:rows, : pre_pk.nin],
+                positions,
+                fb,
+                zero_allocator,
+            )
+            prefix = bufs["mid"]
+            pre_ld = SL
+        else:
+            h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
+            prefix = written_residual(fb)
+            assert prefix is not None and prefix.shape == (rows, H), (prefix, rows)
+            core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
+            pre_ld = H
         assert core.shape == (rows, KO), (core.shape, rows, KO)
         cur = 1 - ping
+        pre_kw = {} if pre_ld == H else {"pre_ld": pre_ld}
         _run_compiled(
             self._build_dsa_launch(
                 pk,
                 b,
                 bufs["cfg"],
                 **({} if gram_cached is None else {"gram_cached": gram_cached}),
+                **pre_kw,
             ),
             *self._dsa_launch_args(
-                pk, b, bufs, core, prefix, cur, self.slots_dsa[pk.i]
+                pk,
+                b,
+                bufs,
+                core,
+                prefix,
+                cur,
+                self.slots_dsa[pk.i],
+                **pre_kw,
             ),
             torch.cuda.current_stream(),
         )
@@ -1692,21 +2004,34 @@ class Wide:
         cols = self.cols
         i = m.start_layer
         ping = 0
+        in_wide_col = False
         entry_prefix = None  # SGLang's prefix the next run's first launch reads (kept alive until it is enqueued)
         bank_synced_nvb = 0
+        wide_nvb = 0
         # OPT_GRAM_CACHE: the leading bank snapshots whose Gram entries a seam of this step has stored, in the
-        # KDA layer launches' scratch and in the DSA post launches' (a snapshot is written once a step)
-        gc_on, gc_kda, gc_dsa = _gram_cache(), 0, 0
+        # KDA layer launches' scratch and in the DSA post / pre launches' (a snapshot is written once a step)
+        gc_on, gc_kda, gc_dsa, gc_dsa_pre = _gram_cache(), 0, 0, 0
 
         def sync_bank(res):
-            nonlocal bank_synced_nvb
+            nonlocal bank_synced_nvb, wide_nvb
             nvb = res.num_valid_blocks
             if nvb > bank_synced_nvb:
                 bufs["bank"][:rows, bank_synced_nvb:nvb] = res.block_residual[
                     :rows, bank_synced_nvb:nvb, cols
                 ]
                 bank_synced_nvb = nvb
-            return nvb
+            wide_nvb = max(wide_nvb, bank_synced_nvb)
+            return wide_nvb
+
+        def flush_bank(res):
+            nonlocal bank_synced_nvb
+            if wide_nvb > bank_synced_nvb:
+                gathered = tensor_model_parallel_all_gather(
+                    bufs["bank"][:rows, bank_synced_nvb:wide_nvb].contiguous(), dim=-1
+                )
+                res.block_residual[:rows, bank_synced_nvb:wide_nvb].copy_(gathered)
+                res.num_valid_blocks = wide_nvb
+                bank_synced_nvb = wide_nvb
 
         while i < m.end_layer:
             if i in self.dsa_layers:
@@ -1714,6 +2039,11 @@ class Wide:
                 nvb = sync_bank(res)
                 pk = self.dsa_layers[i]
                 assert nvb == pk.nvb, (i, nvb, pk.nvb)
+                use_pre = in_wide_col and i in self.dsa_pre_layers
+                if not use_pre:
+                    flush_bank(res)
+                pre_pk = self.dsa_pre_layers[i] if use_pre else None
+                pre_cap = capture_stream if (use_pre and (i - 1) in captures) else False
                 ping = self._dsa_step(
                     pk,
                     hidden,
@@ -1725,21 +2055,38 @@ class Wide:
                     rows,
                     ping,
                     min(gc_dsa, nvb) if gc_on else None,
+                    pre_pk=pre_pk,
+                    pre_gram_cached=(
+                        min(gc_dsa_pre, nvb) if (gc_on and use_pre) else None
+                    ),
+                    pre_capture=pre_cap,
                 )
                 gc_dsa = max(gc_dsa, nvb)
-                # When i is in self.entry, the next KDA launch (i+1, t1=True) consumes
-                # pout[ping], sh[ping], and lat_p[ping] directly via entry_prefix=None
-                # (and performs DSpark capture of layer i if i is in captures).
+                if use_pre:
+                    gc_dsa_pre = max(gc_dsa_pre, nvb)
+                    if pre_cap:
+                        aux.append(bufs["cap"][:rows].clone())
+                # Stay in column-sharded wide state when the next layer is either a KDA
+                # run taking our tail (i in self.entry) or another dsa_pre layer (e.g. 91->92).
                 entry_prefix = None
-                if i not in self.entry:
+                next_stays = (i in self.entry and (i + 1) in self.layers) or (
+                    i + 1
+                ) in self.dsa_pre_layers
+                if next_stays:
+                    in_wide_col = True
+                else:
+                    flush_bank(res)
                     hidden = set_written(
                         self._exit_stream(pk.moe, b, rows, bufs, ping), fb
                     )
+                    in_wide_col = False
                     if i in captures:
                         aux.append(m._dspark_capture_stream(i, hidden, fb))
                 i += 1
                 continue
             if i in self.entry:
+                flush_bank(m.attn_bank.require())
+                in_wide_col = False
                 prefix = self._tail_front(
                     m.layers[i],
                     hidden,
@@ -1757,6 +2104,8 @@ class Wide:
                 i += 1
                 continue
             if i not in self.layers:
+                flush_bank(m.attn_bank.require())
+                in_wide_col = False
                 hidden = m.layers[i](
                     positions=built._positions,
                     hidden_states=hidden,
@@ -1786,9 +2135,9 @@ class Wide:
                 pk = self.layers[li]
                 v = self._variant(pk, captures=captures, capture_stream=capture_stream)
                 assert v["t1"] == (n > 0 or (li - 1) in self.entry)
-                assert res.num_valid_blocks == pk.nvb, (
+                assert wide_nvb == pk.nvb, (
                     li,
-                    res.num_valid_blocks,
+                    wide_nvb,
                     pk.nvb,
                 )
                 tab = self._kda_table(pk, ks, b, bufs)
@@ -1818,12 +2167,7 @@ class Wide:
                 if v["capture"]:
                     aux.append(bufs["cap"][:rows].clone())
                 if pk.write:
-                    res.write(
-                        tensor_model_parallel_all_gather(
-                            bufs["bank"][:rows, pk.nvb].contiguous(), dim=-1
-                        )
-                    )
-                    bank_synced_nvb = max(bank_synced_nvb, pk.nvb + 1)
+                    wide_nvb = max(wide_nvb, pk.nvb + 1)
                 lat_p = bufs["lat_p"][cur]
                 _routed(
                     pk.moe,
@@ -1836,11 +2180,20 @@ class Wide:
                     sortv=bufs["sortv"] if rows == b else None,
                 )
                 ping = cur
-            # leave: the last layer's MoE tail on SGLang
-            last = self.layers[run[-1]]
-            hidden = set_written(self._exit_stream(last.moe, b, rows, bufs, ping), fb)
-            if run[-1] in captures:
-                aux.append(m._dspark_capture_stream(run[-1], hidden, fb))
+            # leave: stay in column-sharded state if the next layer runs dsa_pre;
+            # else run the last layer's MoE tail on SGLang
+            if i in self.dsa_pre_layers:
+                in_wide_col = True
+            else:
+                flush_bank(res)
+                last = self.layers[run[-1]]
+                hidden = set_written(
+                    self._exit_stream(last.moe, b, rows, bufs, ping), fb
+                )
+                in_wide_col = False
+                if run[-1] in captures:
+                    aux.append(m._dspark_capture_stream(run[-1], hidden, fb))
+        flush_bank(m.attn_bank.require())
         hidden = final_norm(hidden, fb, m._final_read, capture=None, skip_empty=True)
         m.attn_bank.close()
         if m.dspark_layers_to_capture is not None:
