@@ -4,7 +4,19 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import attention, attention_draft, comm, gemm, moe
+from sgl_amd_mono.minimax_m31.ops import (
+    attention,
+    attention_draft,
+    comm,
+    gemm,
+    moe,
+    sampling,
+)
+
+
+def test_sampling_exports_callable_launchers():
+    assert callable(sampling.top_p.fused_temp_top_p_softmax)
+    assert callable(sampling.top_p.top_p_mask)
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
