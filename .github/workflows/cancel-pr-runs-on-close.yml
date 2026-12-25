@@ -1,7 +1,7 @@
 name: Cancel PR Runs on Close
 
 # Cancels every unfinished run of a PR when it closes (merged or not), so a merged or
-# abandoned PR stops holding the two CI nodes. Two kinds of runs belong to a PR:
+# abandoned PR stops holding the CI nodes. Two kinds of runs belong to a PR:
 # - runs on its head branch (label-triggered PR tests, lint, unit tests), matched by
 #   branch and head repository, as in sgl-project/sglang's cancel-pr-workflows-on-close.yml;
 # - PR tests a maintainer dispatched with its number (`gh workflow run pr-test-amd.yml
