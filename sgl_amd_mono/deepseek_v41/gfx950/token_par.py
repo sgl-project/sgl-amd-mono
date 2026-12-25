@@ -19,6 +19,9 @@ from .stages.seam import HC, HIDDEN
 
 # below this many rows the gathers' extra hop costs more than a rank's few rows save (ROCm/ATOM)
 TOKEN_PAR_FROM = 12
+# the step's widest build (layer.MAX_TOKENS): the TP2 attention TP-sum sentinel region is
+# sized by it, so its offset is 0 at every width
+MAX_TOKENS = 48
 QX_WORDS = Q_RANK // 4  # the q latent's e4m3 words
 QX_GROUPS = Q_RANK // 32
 KG_WORDS = DATA // 4 + 2  # a window record's data words, then its two scale words
@@ -62,15 +65,25 @@ def peer_layout(s: int, tp: int) -> dict[str, tuple[int, int]]:
     the q latent's MXFP8 words / codes, KG the window records, NBG and QRG an index
     source's normed rows and qr, and IWG its index head weights (bf16 pairs)."""
     row = s * HIDDEN // 2
+    # gathered rows are plain bf16 words (HIDDEN // 2 words a row, no per-pair tag) with one
+    # tagged flag a row: a tag a pair doubled every peer read of them (FFN norms, index normed)
+    plain = s * HIDDEN // 4  # in 8 B units
     return pair_layout(
         [
+            # TP2 K2's attention TP-sum partials are plain 4 B sentinel words
+            # (common.sync.sent_ix): [src][16-col wo_b task][token][8 pairs], sized for
+            # the widest step so the region's offset is 0 at every width (no cross-width
+            # aliasing with the tagged regions that follow)
+            ("atts", MAX_TOKENS * HIDDEN // 2),
             ("attn", tp * row),
             ("ffn", tp * row),
-            ("xg", row),
+            ("xg", plain),
+            ("xgr", s),
             ("qg", s * QX_WORDS),
             ("qgs", s * QX_GROUPS),
             ("kg", s * KG_WORDS),
-            ("nbg", row),
+            ("nbg", plain),
+            ("nbgr", s * 16),  # one 128 B line a row: no flag contention
             ("qrg", s * Q_RANK // 2),
             ("iwg", s * 16),
         ],

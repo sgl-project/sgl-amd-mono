@@ -212,4 +212,18 @@ class RouteShape(msgspec.Struct, frozen=True):
 
 
 def route_shape(key: MoeBuild) -> RouteShape:
-    return RouteShape(key.experts, key.topk, key.tokens, key.tp, key.ug_groups)
+    # Past one token tile a 384-expert rank has enough pick tiles for four FP4 groups an
+    # ug task (256 rows): half the per-task x8 gather, queue and epilogue overhead and
+    # one wave a full K (no k-slice split). The 128-expert draft's few tiles leave a
+    # one-task tail at four groups, and a rank width whose groups do not divide by four
+    # would pad, so both keep the build's ug_groups.
+    ug = key.ug_groups
+    groups = Dims(key.tp).inter_real // UG_PART
+    if key.tokens > TILE:
+        if ug == 2 and key.experts >= 256 and groups % 4 == 0:
+            ug = 4
+        elif ug == 1 and groups % 2 == 0:
+            # the 128-expert draft: two groups a task (half the per-task gathers and
+            # hand-offs) with its 25 rows still enough pick tiles to keep 256 CTAs busy
+            ug = 2
+    return RouteShape(key.experts, key.topk, key.tokens, key.tp, ug)

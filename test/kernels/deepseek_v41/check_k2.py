@@ -2,8 +2,9 @@
 
 XO against a torch attention, X8B and the pushed wo_b partial against wo_a / wo_b of K2's own
 XO / X8B, the output bit for bit against the FFN launch fed that partial; the index-source,
-window-only and token-parallel (this rank's rows) K2 bit for bit against the K2 of the same keys;
-then a graph replay."""
+window-only and token-parallel (this rank's rows) K2 bit for bit against the K2 of the same keys
+(a window-only build that chunks the window's keys its own way: its XO within the XO bounds
+instead); then a graph replay."""
 
 import argparse
 import os
@@ -137,15 +138,35 @@ def attention_xo(q, swa_keys, comp_keys, lists, sink, pos, cos_sin):
     return torch.cat([o[..., :NOPE], r], -1).reshape(M, H * HEAD_DIM).bfloat16().float()
 
 
+def read_xo(scratch, layout, rows, cols):
+    """K2's bf16 XO [rows, cols] in f32."""
+    o = layout["xo"][0]
+    return (
+        scratch[o : o + rows * cols * 2].view(torch.bfloat16).view(rows, cols).float()
+    )
+
+
+def xo_close(xo, ref, live) -> bool:
+    """XO within the check's bounds of ``ref``: the cosine over the live rows, and each one's."""
+    row = F.cosine_similarity(xo[live], ref[live], dim=1)
+    return (
+        cos(xo[live], ref[live]) > NUMERICS.bound("k2.attn_out.cosine")
+        and row.min().item() > 0.999
+    )
+
+
 def pushed_partials(runner, rows, tp):
     """[tp, rows, 5120] bf16: every rank's wo_b partial as the last K2 pushed it into this
-    rank's ATTN region (bf16 pairs next to their tags, ``seam.attn_region_pair``)."""
+    rank's ATTN region (bf16 pairs next to their tags, ``seam.attn_region_pair``). A K2
+    whose TP sum consumes sentinel words (TP2) leaves them there only in an attn_dump
+    build (SGLANG_AMD_MONO_ATTN_DUMP=1, set in ``main``)."""
     from sgl_amd_mono.deepseek_v41.gfx950.layer import (
         peer_half_bytes,
     )
+    from sgl_amd_mono.deepseek_v41.gfx950.token_par import peer_offsets
 
     ep = int(runner.epoch[0].item()) - 1  # the K2 launch's epoch (run_ffn moved it on)
-    base = (ep & 1) * peer_half_bytes(tp)
+    base = (ep & 1) * peer_half_bytes(tp) + peer_offsets(rows, tp)["attn"]
     words = runner.peer.bytes[base : base + tp * rows * HIDDEN // 2 * 8].view(
         torch.int32
     )
@@ -218,6 +239,8 @@ def main():
     mw.check(tp)
     if args.timeline:  # the runner builds its launches with stage marks
         os.environ["SGLANG_AMD_MONO_TIMELINE"] = "1"
+    # K2 builds that leave a TP2 TP sum's consumed wo_b partials readable (pushed_partials)
+    os.environ["SGLANG_AMD_MONO_ATTN_DUMP"] = "1"
     runner = DSV41MonoRunner(tp, rank, cpu, dev, shuffled=args.shuffled)
 
     # the KV caches are alike on every rank; the heads, wo_a and wo_b are this rank's
@@ -339,15 +362,24 @@ def main():
             and torch.equal(runner.kt[: M * (WINDOW + TOPK)], kt.reshape(-1))
             and torch.equal(runner.klen[: 2 * M], klen)
         )
-        # a window-only K2 (no compressed cache) against the full K2 on a window-keys-only table
+        # a window-only K2 (no compressed cache) against the full K2 on a window-keys-only table:
+        # bit for bit, or (a window-only build that chunks the keys its own way, so its bf16
+        # partials round apart) both builds' XO within the XO bounds of the window's attention
         kt0, klen0 = window_only(M, lists, dev)
-        pair = []
+        pair, win_xo = [], []
         for comp in (comp_raw, None):
             runner.kt[: M * (WINDOW + TOPK)] = kt0.reshape(-1)
             runner.klen[: 2 * M] = klen0
             pair.append(runner.k2(aw, mw, M, pos, swa_raw, SWA_BLOCK, comp, COMP_BLOCK))
-        torch.cuda.synchronize()
-        checks["window only"] = all(torch.equal(a, b) for a, b in zip(*pair))
+            torch.cuda.synchronize()
+            win_xo.append(read_xo(sc, lay, M, d.q_rows))
+        win_same = all(torch.equal(a, b) for a, b in zip(*pair))
+        win_lists = [(swa, []) for swa, _ in lists]
+        win_ref = attention_xo(q, swa_keys, comp_keys, win_lists, sink, pos, cos_sin)
+        checks["window only"] = win_same or (
+            all(xo_close(x, win_ref, live) for x in win_xo)
+            and all(torch.isfinite(t).all().item() for p in pair for t in p)
+        )
         if token_par(M, tp):
             # token parallel: this rank's rows of every output, bit for bit
             n = M // tp
@@ -375,7 +407,7 @@ def main():
                 f"min-row {row_cos.min().item():.5f} | x8b rel {rel(x8b, x8b_ref):.5f} | "
                 f"wo_b partial rel {rel(own[live], part_ref[live]):.2e}, {100 * part_share:.3f}% differ "
                 f"(max {part_ulps:.0f} ulp) | "
-                f"ffn stages bit for bit {same}",
+                f"ffn stages bit for bit {same} | window only bit for bit {win_same}",
                 flush=True,
             )
         fails += [f"M={M} {k}" for k in bad]

@@ -57,6 +57,20 @@ def wait_stores():
         rocdl.s_waitcnt(vmcnt=0)
 
 
+def lds_barrier():
+    """A workgroup barrier for an LDS hand-off only.
+
+    ``gpu.barrier()`` lowers to a device-scope release/acquire fence around the
+    barrier, and the release fence drains the wave's outstanding global stores and
+    loads (``s_waitcnt vmcnt(0)``): every ``res_out``/``lin``/``pmix`` store issued
+    before the hand-off was waited on there.  The seam's hand-offs inside a CTA are
+    LDS only (the cross-CTA ones are tagged mailbox pairs, already uncached); a
+    workgroup-scoped fence orders the LDS and nothing else."""
+    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
+    rocdl.s_barrier()
+    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
+
+
 def rsrc(addr, nbytes=None):
     return bo.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
 
@@ -422,12 +436,14 @@ def fp8_pack4(a, b, c, d):
 def peer_bases(peers, tp):
     """Load every rank's peer buffer base from the ``peers`` table once.
 
-    gfx1250: scalar loads. LLVM rematerializes the bases at each push rather than keep
-    them live; a scalar reload waits on ``kmcnt`` only, where a vector reload's
-    ``s_wait_loadcnt 0`` would also drain every weight load in flight."""
-    if GFX1250:
-        return [sload64(fx.Int64(peers) + fx.Int64(8 * p)) for p in range(tp)]
-    return [load_ptr64(peers, p) for p in range(tp)]
+    Scalar loads (gfx950 and gfx1250): LLVM rematerializes the bases at each push
+    rather than keep them live, and a scalar reload waits on the scalar cache only,
+    where a vector reload's ``s_waitcnt vmcnt(0)`` would also drain every weight load
+    in flight.  On gfx950 the vector form also forced the peers-table load+wait (and
+    the epoch load) into the K1 tok-par / K2 entry block, in front of stamp 32 /
+    stamp 0 (the 2.1-2.7 us K1->K2 gap on all 8 shapes); the scalar loads sink to
+    the first mailbox/wo_b use."""
+    return [sload64(fx.Int64(peers) + fx.Int64(8 * p)) for p in range(tp)]
 
 
 def sum_partials(poll, own, pair_of, tp):

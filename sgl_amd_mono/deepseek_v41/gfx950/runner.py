@@ -35,7 +35,7 @@ from .layer import (
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS
 from .stages.moe_shape import TOPK as ROUTE_TOPK
-from .token_par import token_par
+from .token_par import peer_layout, token_par
 
 __all__ = [
     "BLOCKS",
@@ -123,6 +123,37 @@ def no_capture(what: str) -> None:
         raise RuntimeError(
             f"DSv4.1 mono decode: {what} first reached inside a CUDA graph capture"
         )
+
+
+def _shuffle_16x16(w: torch.Tensor) -> torch.Tensor:
+    """aiter's (16, 16) preshuffle of an e4m3 [N, K] weight (``attention/gemv.py::
+    w_offset``): [N / 16, K / 32, 2, 16 rows, 16 B], a fresh contiguous copy (the
+    caller's row-major tensor is untouched)."""
+    n, k = w.shape
+    if n % 16 or k % 32:
+        raise RuntimeError(f"preshuffle: {tuple(w.shape)} is not [16a, 32b]")
+    u = w.contiguous().view(torch.uint8)
+    return (
+        u.view(n // 16, 16, k // 32, 2, 16)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .view(n, k)
+        .view(w.dtype)
+    )
+
+
+def _preshuffled(w: torch.Tensor | None) -> torch.Tensor | None:
+    """The (16, 16)-shuffled copy of ``w``, cached on the tensor: a ``shuffled=False``
+    runner preshuffles its row-major holders once, at the first (eager) call, and
+    re-shuffles if the holder was updated in place (its version changed)."""
+    if w is None:
+        return None
+    out = getattr(w, "_mono_shuffled", None)
+    if out is None or getattr(w, "_mono_shuffled_v", None) != w._version:
+        out = _shuffle_16x16(w)
+        w._mono_shuffled = out
+        w._mono_shuffled_v = w._version
+    return out
 
 
 class FFNWeights(msgspec.Struct):
@@ -287,9 +318,14 @@ class DSV41MonoRunner:
             )
         self.ug_groups = ug_groups
         self.timeline_on = os.environ.get("SGLANG_AMD_MONO_TIMELINE") == "1"
+        # kernel checks only: TP2 K2 builds that leave the consumed wo_b partials readable
+        self.attn_dump_on = os.environ.get("SGLANG_AMD_MONO_ATTN_DUMP") == "1"
         self.token_par_on = os.environ.get("SGLANG_AMD_MONO_TOKEN_PAR", "1") == "1"
-        # K1 / K2 read wqkv, wq_b and wo_b in aiter's (16, 16) preshuffle
-        self.shuffled = shuffled
+        # K1 / K2 read wqkv, wq_b and wo_b in aiter's (16, 16) preshuffle: a holder
+        # that arrives row-major (``shuffled=False``) is preshuffled once, on its first
+        # call, into a copy the launches read; the kernels are built for that layout
+        self.shuffled = True
+        self._preshuffle = not shuffled
         self.d = Dims(tp)
         dev = torch.device(device)
         if dev.index is None:
@@ -339,6 +375,12 @@ class DSV41MonoRunner:
         half = peer_half_bytes(tp)
         self.peer = PeerBuffer(2 * half + guard.FLAG_BYTES, group, rank, tp, dev)
         self.peer.bytes.zero_()
+        if tp == 2:
+            # TP2 K2's attention TP-sum partials are plain 4 B sentinel words: start SENT
+            atts_off, atts_n = peer_layout(MAX_TOKENS, tp)["atts"]
+            for par in (0, 1):
+                lo = par * half + atts_off
+                self.peer.bytes[lo : lo + atts_n].fill_(0xFF)
         self._kernels: dict = {}
         # the index sources' indexer (``enable_k2i``): the target's runner only
         self.k2i = None
@@ -364,13 +406,17 @@ class DSV41MonoRunner:
         buf = self._scratch.get(tokens)
         if buf is None:
             no_capture(f"step width {tokens}")
+            route = self.route_at(tokens)
+            lay = scratch_layout(tokens, self.tp, self.timeline_on, **route)
             buf = torch.zeros(
-                scratch_bytes(
-                    tokens, self.tp, self.timeline_on, **self.route_at(tokens)
-                ),
+                scratch_bytes(tokens, self.tp, self.timeline_on, **route),
                 dtype=torch.uint8,
                 device=self.device,
             )
+            if self.tp == 2:
+                # TP2 K2's attention TP-sum self partials: plain 4 B sentinel words
+                off, n = lay["attn_self"]
+                buf[off : off + n].fill_(0xFF)
             self._scratch[tokens] = buf
         return buf
 
@@ -382,6 +428,13 @@ class DSV41MonoRunner:
         ug = self.ug_groups
         if ug is None:
             ug = 1 if tokens < FINE_UG_ROWS else 2
+        # dispatch (budgets-dispatch): from FINE_UG_ROWS rows on an ug task takes two
+        # FP4 groups. One group halved the task's bytes but doubled the per-task route
+        # lookup, x8 gather and epilogue, which cost the 128-expert draft 4-6% of its
+        # layer (h8, measured 224.3 -> 210.4 us vs the stock); it is a partition of the
+        # same math, so every S >= FINE_UG_ROWS build takes the faster two-group task.
+        if tokens >= FINE_UG_ROWS:
+            ug = 2
         return {**self.route, "ug_groups": ug}
 
     def timeline(self, tokens: int) -> torch.Tensor:
@@ -416,20 +469,23 @@ class DSV41MonoRunner:
         fold: bool = True,
         index: bool = False,
         iq: bool = False,
+        kt: bool = False,
         tok_par: bool = False,
     ):
         """K1 at this width; it writes K2's key table unless the layer is an index
         source (whose top-k comes after K1). ``iq``: the index query too, where
-        ``iq_fused``."""
+        ``iq_fused``. ``kt``: an index source's K1 writes the table too, for keys
+        final before K1 (its K2 then runs as ``index=False``)."""
         iq = iq and self.iq_fused(tokens, tok_par)
-        key = (tokens, "k1", fold, index, iq, tok_par)
+        kt = kt or not index
+        key = (tokens, "k1", fold, index, iq, kt, tok_par)
         if key not in self._kernels:
             no_capture(f"K1 width {tokens}")
             self._kernels[key] = build_mono_k1(
                 MonoBuild(
                     tokens,
                     self.tp,
-                    kt=not index,
+                    kt=kt,
                     fold=fold,
                     index=index,
                     shuffled=self.shuffled,
@@ -454,8 +510,8 @@ class DSV41MonoRunner:
     ) -> None:
         """Allocate this width's scratch and compile its launches without running them.
 
-        K1 for each (fold, index, iq) in ``k1``, K2 for each (compressed, index) in
-        ``k2``, the FFN launch, and K2i (``enable_k2i`` first)."""
+        K1 for each (fold, index, iq[, kt]) in ``k1``, K2 for each (compressed,
+        index) in ``k2``, the FFN launch, and K2i (``enable_k2i`` first)."""
         self.scratch(tokens)
         kernels = [self.k1_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k1)]
         kernels += [self.k2_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k2)]
@@ -492,7 +548,9 @@ class DSV41MonoRunner:
                 MonoBuild(
                     tokens,
                     self.tp,
-                    kt=True,
+                    # K1 wrote the table this K2 reads, but an index source's (its K2
+                    # prologue builds it); only the cache key reads it
+                    kt=not index,
                     index=index,
                     compressed=compressed,
                     shuffled=self.shuffled,
@@ -500,6 +558,7 @@ class DSV41MonoRunner:
                     fault_after=self.fault_after,
                     timeline=self.timeline_on,
                     tok_par=tok_par,
+                    attn_dump=self.attn_dump_on,
                     **self.route_at(tokens),
                 )
             )
@@ -609,6 +668,7 @@ class DSV41MonoRunner:
         index: bool = False,
         tok_par: bool = False,
         aux: torch.Tensor | None = None,  # [>= M, 5120] bf16, any row stride: a capture
+        kt: bool = False,
     ):
         """Run K1: the pending post, this layer's attention seam and the attention front.
 
@@ -616,7 +676,9 @@ class DSV41MonoRunner:
         post, comb, pre) as views of the runner's buffers. ``x`` None: the residual
         arrives settled, with no post to fold in (the first layer, after an Engram
         write). ``index``: an index source, whose top-k comes after K1, so K1 writes
-        ``normed`` and ``qr`` for the indexer and leaves the key table to K2.
+        ``normed`` and ``qr`` for the indexer and leaves the key table to K2; with
+        ``kt`` its keys are final before K1 (nothing rewrites them before K2), so K1
+        writes the table too and K2 runs as ``index=False``.
         ``tok_par`` (``token_par``): the residual, post, comb and pre rows in and out
         are this rank's alone. ``aux`` receives the residual streams' mean for DSpark."""
         M = residual.shape[0]
@@ -670,15 +732,20 @@ class DSV41MonoRunner:
                     + ("None" if t is None else f"{tuple(t.shape)} {t.dtype}")
                 )
         swa_idx, swa_lens, topk, topk_lens = (t.data_ptr() for t in keys)
+        wqkv, wqb, iq_w = (
+            (_preshuffled(w.wqkv), _preshuffled(w.wqb), _preshuffled(w.iq_w))
+            if self._preshuffle
+            else (w.wqkv, w.wqb, w.iq_w)
+        )
         iq = w.iq_w is not None and self.iq_fused(M, tok_par)
         iqa = (
-            (w.iq_w.data_ptr(), w.iq_ws.data_ptr(), w.iw_w.data_ptr())
+            (iq_w.data_ptr(), w.iq_ws.data_ptr(), w.iw_w.data_ptr())
             if iq
             else (0, 0, 0)
         )
         iw_bits = struct.unpack("<i", struct.pack("<f", w.iw_scale))[0]
         _run_compiled(
-            self.k1_kernel(M, fold, index, iq, tok_par),
+            self.k1_kernel(M, fold, index, iq, kt, tok_par),
             residual.data_ptr(),
             x.data_ptr(),
             post.data_ptr(),
@@ -694,11 +761,11 @@ class DSV41MonoRunner:
             self.post_a.data_ptr(),
             self.comb_a.data_ptr(),
             self.pre_a.data_ptr(),
-            w.wqkv.data_ptr(),
+            wqkv.data_ptr(),
             w.wqkv_s.data_ptr(),
             w.q_norm.data_ptr(),
             w.kv_norm.data_ptr(),
-            w.wqb.data_ptr(),
+            wqb.data_ptr(),
             w.wqb_s.data_ptr(),
             w.cos_sin.data_ptr(),
             pos.data_ptr(),
@@ -779,6 +846,8 @@ class DSV41MonoRunner:
             },
         )
         check_cache("K2 SWA cache", swa, swa_block)
+        # K2 reads wo_b preshuffled and wo_a row-major (its bf16 GEMV) in either layout
+        wob = _preshuffled(aw.wob) if self._preshuffle else aw.wob
         compressed = comp is not None
         if compressed:
             check_cache("K2 compressed cache", comp, comp_block)
@@ -813,7 +882,7 @@ class DSV41MonoRunner:
             aw.cos_sin.data_ptr(),
             aw.woa.data_ptr(),
             aw.woa_s.data_ptr(),
-            aw.wob.data_ptr(),
+            wob.data_ptr(),
             aw.wob_s.data_ptr(),
             self.zero_rec.data_ptr(),
             residual.data_ptr(),
