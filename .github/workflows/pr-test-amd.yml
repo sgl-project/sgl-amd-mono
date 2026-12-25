@@ -174,9 +174,12 @@ jobs:
         env:
           IMAGE: ${{ inputs.image }}
         run: |
+          # With its digest: a tag can be pushed again, and a node that has the tag does
+          # not pull it, so the run's jobs would test different images.
           if [[ -z "$IMAGE" ]]; then
             tag="$(curl -sfL 'https://hub.docker.com/v2/repositories/rocm/sgl-dev/tags?page_size=100&ordering=last_updated&name=-rocm10-mi35x-' \
-              | jq -r '.results[].name' | grep -E '^v[0-9][0-9A-Za-z.]*-rocm10-mi35x-[0-9]{8}$' \
+              | jq -r '.results[] | "\(.name)@\(.digest)"' \
+              | grep -E '^v[0-9][0-9A-Za-z.]*-rocm10-mi35x-[0-9]{8}@sha256:[0-9a-f]{64}$' \
               | sort -t- -k4 -r | head -1)"
             [[ -n "$tag" ]] || { echo "no rocm10 mi35x image found"; exit 1; }
             IMAGE="rocm/sgl-dev:$tag"
