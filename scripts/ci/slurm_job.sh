@@ -90,8 +90,7 @@ remove_ended() {
     while read -r kind name; do
         id="${name#sgl-amd-mono-ci-}" id="${id%-dl}"
         (( CI_GPUS == 8 )) || [[ "$id" == "$JOB_ID" ]] \
-            || sacct -n -j "$id" -o State 2>/dev/null </dev/null \
-                | grep -qE '^ *(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE)' \
+            || [[ "$(sacct -n -j "$id" -o State 2>/dev/null </dev/null)" =~ ^\ *(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE) ]] \
             || continue
         echo "[mono-ci-job] removing $kind $name"
         if [[ "$kind" == network ]]; then docker network rm "$name"; else docker rm -f "$name"; fi >/dev/null 2>&1 || true
