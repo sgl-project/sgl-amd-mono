@@ -37,6 +37,13 @@ def ld_bf(ptr, i):
     )
 
 
+def ld_vec(ptr, i, n, f32=False, cm=0):
+    """``n`` 32-bit elements (i32, or ``f32``) of ``ptr`` from element ``i``."""
+    dtype = T.f32 if f32 else T.i32
+    v = bo.buffer_load(rsrc(ptr), i, vec_width=n, dtype=dtype, cache_modifier=cm)
+    return fx.Vector(v) if n > 1 else v
+
+
 def token_tiles(s):
     """Return a step's token passes [(first token, tokens)]."""
     return [(t0, min(TILE, s - t0)) for t0 in range(0, s, TILE)]
