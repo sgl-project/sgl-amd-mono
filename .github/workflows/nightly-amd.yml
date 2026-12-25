@@ -1,8 +1,9 @@
 name: Nightly (AMD)
 
 # main on the newest SGLang ROCm image: `common` and one job a nightly model
-# (`nightly` in scripts/ci/models.py; the weekly run adds the `weekly` models), each
-# a list of checks (scripts/ci/README.md has the table: which checks run when).
+# (`nightly` in scripts/ci/models.py; the weekly run adds the `weekly` models; the PR
+# test's others take turns), each a list of checks (scripts/ci/README.md has the table:
+# which checks run when).
 # Sunday to Friday the nightly runs server-accuracy on GSM8K, monokernels on,
 # against the monokernel-off reference (an off side of its own when the reference
 # lacks the model's recipe): it catches what a PR that skipped
@@ -13,9 +14,10 @@ name: Nightly (AMD)
 
 on:
   schedule:
-    - cron: "17 5 * * 0-5"
+    # 20:17 UTC: seven hours after the day's image, when the fewest PR tests run
+    - cron: "17 20 * * 0-5"
     # weekly: every benchmark
-    - cron: "17 5 * * 6"
+    - cron: "17 20 * * 6"
   workflow_dispatch:
     inputs:
       weekly:
@@ -69,7 +71,7 @@ jobs:
         env:
           MODELS: ${{ inputs.models }}
           SPEED: ${{ inputs.speed && '--speed' || '' }}
-          WEEKLY: ${{ github.event.schedule == '17 5 * * 6' || inputs.weekly }}
+          WEEKLY: ${{ github.event.schedule == '17 20 * * 6' || inputs.weekly }}
         run: |
           mode=nightly; [[ "$WEEKLY" == true ]] && mode=weekly
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
@@ -196,10 +198,10 @@ jobs:
         with:
           path: artifacts
 
-      # What failed at the last scheduled run, for the report to tell the new failures.
-      # Only those runs keep it: one started by hand may run other models or images. If
-      # it cannot be read, the report goes on without it and hands nothing on, so the
-      # next one compares with the same run.
+      # What failed at the last scheduled run, for the report to tell the new failures, and
+      # the newest image main passes each model on. Only those runs keep it: one started by
+      # hand may run other models or images. If it cannot be read, the report goes on
+      # without it and hands nothing on, so the next one compares with the same run.
       - name: Earlier failures
         id: earlier
         continue-on-error: true
@@ -229,7 +231,8 @@ jobs:
           python3 harness/scripts/ci/report.py --nightly --results results --expect "$expect" \
             --title "AMD ${{ needs.plan.outputs.mode }} (main)" \
             --run-url "$RUN_URL" --date "${{ needs.plan.outputs.date }}" \
-            --failures failures.json --out report.md > /dev/null || rc=$?
+            --failures failures.json ${{ github.event_name == 'schedule' && '--known-good known-good.json' || '' }} \
+            --out report.md > /dev/null || rc=$?
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
 
@@ -237,6 +240,8 @@ jobs:
         if: always() && github.event_name == 'schedule' && steps.earlier.outcome == 'success'
         with:
           name: nightly-state
-          path: failures.json
+          path: |
+            failures.json
+            known-good.json
           retention-days: 90
           overwrite: true

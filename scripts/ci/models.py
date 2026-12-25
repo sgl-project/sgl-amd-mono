@@ -94,6 +94,19 @@ SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.t
 # to run server-accuracy on a PR.
 MAX_PACKAGES_MEASURED = 3
 
+# The PR test's models that are not marked ``nightly`` take turns there: each runs
+# every this many nights, with the checks every PR job has.
+NIGHTS_PER_TURN = 4
+
+
+def turn(night: int):
+    """The models whose turn day number ``night`` is."""
+    others = [
+        k for k, m in MODELS.items() if m.get("pr", True) and not m.get("nightly")
+    ]
+    return others[night % NIGHTS_PER_TURN :: NIGHTS_PER_TURN]
+
+
 # The fixed-length speed test (InferenceX's): random prompts of 8k +/- 20% tokens
 # in, 1k +/- 20% out, 10 prompts a concurrency slot.
 ISL, OSL, RANGE_RATIO, PROMPTS_PER_SLOT = 8192, 1024, 0.8, 10
@@ -642,11 +655,12 @@ if __name__ == "__main__":
         print(*sorted({repo for paths in served for repo in paths.values()}))
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
     # run's matrix, as JSON: [{model, checks}], the checks comma-separated. Without
-    # --models: `common`, the models marked ``nightly`` and, in the weekly run,
-    # those marked ``weekly``.
+    # --models: `common`, the models marked ``nightly``, in the weekly run those
+    # marked ``weekly``, and tonight's ``turn``.
     elif sys.argv[1:2] in (["nightly"], ["weekly"]):
         import argparse
         import json
+        import time
 
         ap = argparse.ArgumentParser()
         ap.add_argument("run")
@@ -666,6 +680,14 @@ if __name__ == "__main__":
             {"model": k, "checks": ",".join(checks_for(k, a.run, a.speed))}
             for k in keys
         ]
+        if not a.models:
+            # (from noon to noon UTC: a nightly can wait for the last one past midnight)
+            night = int(time.time() / 86400 - 0.5)
+            matrix += [
+                {"model": k, "checks": ",".join(checks_for(k, speed=a.speed))}
+                for k in turn(night)
+                if k not in keys
+            ]
         print(json.dumps(matrix))
     else:
         sys.exit(
