@@ -501,6 +501,8 @@ MODELS = {
             "test/kernels/test_ops.py",
         ],
         "standalone_ops": [
+            "attention/draft_prefix_commit_d128",
+            "attention/pack_nvfp4_prefill",
             "gemm/bf16_n50016_k6144",
             "gemm/concat_bf16",
             "gemm/mxfp8",
