@@ -471,6 +471,8 @@ class DraftRunner:
         """Layer ``i``'s attention half on ``rows`` rows (D-pre, D-attn, D-post): (attn_out,
         the residual after the input norm's fused add), bf16. ``trace`` (check mode):
         every launch synchronized and logged, so a hang names its launch."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
         _f32_bits, _ptr = _k("runner")._f32_bits, _k("runner")._ptr
 
         def mark(what):
@@ -502,31 +504,33 @@ class DraftRunner:
             self.coef[:rows],
             self.attn_out[:rows],
         )
-        pre(
+        _run_compiled(pre,
             _ptr(hidden), _ptr(residual), int(first), _ptr(v["w_in"]), _ptr(v["w_kpa"]), _ptr(v["base_a"]), _ptr(v["w_qkv"]),
             _ptr(v["q_norm"]), _ptr(v["k_norm"]), _ptr(v["cos_sin"]), _ptr(positions), int(positions.dtype == torch.int64),
             _ptr(slots), int(slots.dtype == torch.int64), _ptr(k_cache), _ptr(v_cache), _ptr(res_pre), _ptr(q), _ptr(coef),
-            _ptr(self.scratch_pre), _ptr(self.epoch), i, stream=stream,
+            _ptr(self.scratch_pre), _ptr(self.epoch), i, stream,
         )  # fmt: skip
         mark("D-pre")
         # the draft batch is a TARGET_VERIFY batch: seq_lens is the (compact) prefix, the
         # block's DRAFT_TOKENS keys follow it; the compact cache holds the window, so no
         # window mask (the window is the cache)
-        dattn(
+        _run_compiled(dattn,
             _ptr(q), _ptr(o), _ptr(k_cache), _ptr(v_cache), _ptr(table), table.shape[1], table.numel() * 4, _ptr(rpi),
             int(rpi.dtype == torch.int64), _ptr(lens), int(lens.dtype == torch.int64), DRAFT_TOKENS, 0, 0,
-            _f32_bits(float(attn.scaling)), _ptr(self.scratch_attn), _ptr(self.epoch), i, stream=stream,
+            _f32_bits(float(attn.scaling)), _ptr(self.scratch_attn), _ptr(self.epoch), i, stream,
         )  # fmt: skip
         mark("D-attn")
-        post(
+        _run_compiled(post,
             _ptr(o), _ptr(v["w_o"]), _ptr(coef), _ptr(v["base_a"]), _ptr(attn_out), _ptr(self.scratch_post),
-            self.peers_post.local, _ptr(self.peers_post.addresses), self.rank, _ptr(self.epoch), i, stream=stream,
+            self.peers_post.local, _ptr(self.peers_post.addresses), self.rank, _ptr(self.epoch), i, stream,
         )  # fmt: skip
         mark("D-post")
         return attn_out, res_pre
 
     def launch_draft(self, rows: int, hidden, positions, forward_batch, stream):
         """Every layer on ``rows`` rows as one D-draft launch: (out, the residual), bf16."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
         _f32_bits, _ptr = _k("runner")._f32_bits, _k("runner")._ptr
 
         backend = self._backend()
@@ -557,7 +561,7 @@ class DraftRunner:
         extra = (
             () if GFX1250 else (_ptr(self.w_final) if self.w_final is not None else 0,)
         )
-        self.draft_kernel(rows)(
+        _run_compiled(self.draft_kernel(rows),
             _ptr(self.wtab), *kv, _ptr(hidden), _ptr(self.aviews[0]["cos_sin"]), _ptr(positions),
             int(positions.dtype == torch.int64), _ptr(slots), int(slots.dtype == torch.int64), _ptr(self.res_pre),
             _ptr(self.q), _ptr(self.coef), _ptr(self.scratch_pre), _ptr(self.o), _ptr(table),
@@ -565,7 +569,7 @@ class DraftRunner:
             int(lens.dtype == torch.int64), _f32_bits(float(attn.scaling)), _ptr(self.scratch_attn), _ptr(self.attn_out),
             _ptr(self.scratch_post), self.peers_post.local, _ptr(self.peers_post.addresses), _ptr(res_out), _ptr(out),
             _ptr(self.scratch), self.peers.local, _ptr(self.peers.addresses), _ptr(self.flags), self.rank,
-            _ptr(self.epoch), *extra, stream=stream,
+            _ptr(self.epoch), *extra, stream,
         )  # fmt: skip
         return out, res_out
 
@@ -573,14 +577,16 @@ class DraftRunner:
         self, i: int, rows: int, attn_out: torch.Tensor, residual: torch.Tensor, stream
     ):
         """Layer ``i``'s MLP half on ``rows`` rows: (out, the updated residual), bf16."""
+        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
         _ptr = _k("runner")._ptr
 
         v = self.views[i]
         res_out, out = self.res_out[:rows], self.out[:rows]
-        self.kernel(rows)(
+        _run_compiled(self.kernel(rows),
             _ptr(residual), _ptr(attn_out), _ptr(v["w_post"]), _ptr(v["w_kp"]), _ptr(v["base"]), _ptr(v["w_gu"]), _ptr(v["w_down"]),
             _ptr(res_out), _ptr(out), _ptr(self.scratch), self.peers.local, _ptr(self.peers.addresses), self.rank,
-            _ptr(self.epoch), i, stream=stream,
+            _ptr(self.epoch), i, stream,
         )  # fmt: skip
         return out, res_out
 
