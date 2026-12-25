@@ -155,7 +155,7 @@ while its test fails with an error of the same words; what did not run, or only 
 keeps what it had. Each scheduled run hands them on in its `nightly-state` artifact.
 
 Top to bottom: the verdict; one table of every check item (a row a job, then the
-PR's own checks: CODEOWNERS, Doc, New model); **Env**, once and folded; each job's
+PR's own checks: Merge, CODEOWNERS, Doc, New model); **Env**, once and folded; each job's
 checks. A failed job's row names its first failed check, the first failed file
 and the first error. Env is what the run ran on, read once by each job at its start
 (`result.json["versions"]`; `?` for what it cannot read) and printed in its log: the
@@ -261,6 +261,14 @@ and `AMD PR test`. `unit-tests` in `test (common)` gives the verdict on the unit
 tests a few minutes after the label, and a failed `common` keeps the model jobs
 from starting.
 
+The PR test tests what the merge would give: each run takes the PR merged into its base
+branch as that is when the run starts (`merge_pr.sh`), so a fix that main already has is in
+it, and so is a break. The report's "PR check: Merge" row names the commit. A PR that
+conflicts with its base branch is not tested: its status is `error`, not `failure`, and the
+report lists the files. When main moves later, nothing runs again. "Re-run all jobs" takes
+main as it is then, "Re-run failed jobs" the commit of the first attempt. (The CPU job tests
+the PR's branch as it is.)
+
 The GPU jobs start one after another, so a PR that breaks something fails without
 holding both GPU runners for hours:
 
@@ -308,10 +316,10 @@ Every server is the model's recipe under `test/e2e`, from the PR (or `env` and
 installs each checkout in turn over the image's sgl-amd-mono and serves it on
 these sides:
 
-- **base**: the PR's merge-base with its base branch, monokernels on (PR test
-  only), so the comparison is the PR's own diff. `kernel-speed` times the base too
+- **base**: the commit of its base branch that the PR is merged into, monokernels on (PR
+  test only), so the comparison is the PR's own diff. `kernel-speed` times the base too
   when the job measures `server-speed`;
-- **on**: the PR (main in the nightly and weekly), monokernels on;
+- **on**: the PR merged into it (main in the nightly and weekly), monokernels on;
 - **off**: the same build, monokernels off (SGLang's own path). It does not
   depend on the package, so the weekly run's off result for the model's recipe
   (and the model's `eval_args` for the benchmark, if any) is
@@ -382,6 +390,7 @@ A PR's two statuses fail when a check fails. `unit-tests (CPU)`, its own status:
 - a check raised an error, a check did not run with no failed check before it,
   the job ended before its checks finished, or a job
   never started because `test (common)` failed;
+- the PR conflicts with its base branch: no job runs;
 - the PR adds or deletes `.github/CODEOWNERS`, or changes its existing lines (a
   new model's added owner line is a warning for the reviewer).
 
@@ -442,7 +451,7 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   old copy.
 - `slurm_launch.sh` (on the runner) submits `slurm_job.sh` as a whole-node job,
   streams its log and collects its results; `slurm_job.sh` (on the node) fetches
-  the PR and base commits onto node-local disk, starts the SGLang ROCm container
+  the PR, merged into its base, and the base onto node-local disk, starts the SGLang ROCm container
   and runs `run_model.py` in it. The CI scripts come from the base branch; only
   the package and its tests come from the PR.
 - Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, unless the run pins one.

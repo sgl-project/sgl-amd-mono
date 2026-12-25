@@ -343,11 +343,15 @@ def first_failure(c):
 # What a job ran on (``result.json["versions"]``, run_model.versions): (the key, its
 # label in a PR test, its label in the nightly and weekly), in the order shown.
 ENV = [
-    ("sgl-amd-mono", "sgl-amd-mono, PR head (tested)", "sgl-amd-mono, main (tested)"),
-    ("sgl-amd-mono base", "sgl-amd-mono, main (speed baseline)", None),
+    (
+        "sgl-amd-mono",
+        "sgl-amd-mono, PR head (tested, merged into its base branch)",
+        "sgl-amd-mono, main (tested)",
+    ),
+    ("sgl-amd-mono base", "sgl-amd-mono, base branch (the speed baseline)", None),
     (
         "sgl-amd-mono baked into the image",
-        "sgl-amd-mono, baked into the image (replaced by PR head)",
+        "sgl-amd-mono, baked into the image (replaced by the PR)",
         "sgl-amd-mono, baked into the image (tested by the image-baked-mono checks)",
     ),
     *((k, k, k) for k in ("SGLang", "SGLang image", "AITER", "FlyDSL", "torch")),
@@ -667,6 +671,18 @@ def best_gain(key, r):
     return max(gains, default=None)
 
 
+# The report of a PR that does not merge into its base branch.
+CONFLICT = """{marker}
+## AMD PR test: ⛔ not run, the PR has conflicts
+
+[Run]({run})
+
+No test ran and none failed: the PR {why}.
+
+Merge the base branch into the PR (or rebase it), resolve them and push. On a PR with the
+`run-ci` label, the test then starts again by itself.
+"""
+
 # Set by --not-run: why the jobs without a result never started (an earlier job of
 # the PR test failed)
 NOT_RUN_WHY = ""
@@ -764,12 +780,21 @@ def main():
     else:
         scope = json.loads(Path(args.scope).read_text())
         rules = scope["rules"]
+        if rules["merge"][0] == FAIL:
+            # a verdict of its own, which no failed test can look like
+            text = CONFLICT.format(
+                marker=MARKER, run=args.run_url, why=rules["merge"][1]
+            )
+            Path(args.out or os.devnull).write_text(text, encoding="utf-8")
+            print(text)
+            sys.exit(1)
         jobs = [
             (k, load(results, k), scope["models"][k]["why"])
             for k in sorted(scope["models"])
         ]
         # the PR's own checks, last: what its file list alone decides (scope.py)
         rule_rows = [
+            ("PR check: Merge", *rules["merge"]),
             ("PR check: CODEOWNERS", *rules["codeowners"]),
             ("PR check: Doc", *rules["doc"]),
         ]

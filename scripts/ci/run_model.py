@@ -19,9 +19,10 @@ Each checkout is installed in turn over the image's sgl-amd-mono (editable), and
 every server takes the PR's recipe (``test/e2e``), so the sides of a comparison
 differ only in the package or in ``--enable-amd-monokernel``. Sides:
 
-* ``base``: the PR's merge-base with its base branch, monokernels on (PR mode):
-  kernel-speed and server-speed;
-* ``on``: the PR (main in the nightly and weekly), monokernels on: server-speed
+* ``base``: the PR's base branch, monokernels on (PR mode): kernel-speed and
+  server-speed;
+* ``on``: the PR merged into that commit of its base branch (merge_pr.sh; main in the
+  nightly and weekly), monokernels on: server-speed
   and server-accuracy;
 * ``off``: the same build, monokernels off (SGLang's own path): server-accuracy,
   and server-speed in the weekly run. It does not depend on the package, so the
@@ -165,10 +166,10 @@ def versions(pr, base, mode):
     {name: "short-sha date subject" of a git checkout, or the installed version}.
     "?" for what cannot be read: this never fails the job."""
 
-    def commit(path):
+    def commit(path, rev="HEAD"):
         try:
             got = subprocess.run(
-                ["git", "-C", str(path), "log", "-1", "--format=%h %cs %s"],
+                ["git", "-C", str(path), "log", "-1", "--format=%h %cs %s", rev],
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -201,8 +202,8 @@ def versions(pr, base, mode):
         ("SGLang image", os.environ.get("CI_IMAGE", "")),
         ("node", platform.node()),
         ("SGLang", commit("/sgl-workspace/sglang")),
-        ("sgl-amd-mono", commit(pr)),
-        # a PR's merge-base
+        # (a PR's checkout is the merge of these two)
+        ("sgl-amd-mono", commit(pr, os.environ.get("CI_PR_SHA") or "HEAD")),
         *([("sgl-amd-mono base", commit(base))] if mode == "pr" else []),
         ("sgl-amd-mono baked into the image", commit(IMAGE_BAKED_MONO_SRC)),
         ("AITER", package(("amd-aiter", "aiter"), "/sgl-workspace/aiter")),
