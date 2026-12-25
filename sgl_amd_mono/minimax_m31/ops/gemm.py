@@ -15,15 +15,11 @@ import dataclasses
 import functools
 import sys
 from contextvars import ContextVar
+from importlib import import_module
 
 import torch
 
-from . import gemm_concat as concat
-from . import gemm_draft_head as draft_head
-from . import gemm_gate_up as gate_up
-from . import gemm_lm_head as lm_head
 from . import gemm_mxfp8 as mxfp8
-from . import gemm_vocab as vocab_project
 from .gemm_mxfp8 import Config as _Config
 
 MXFP8_VALUE_DTYPE = torch.float8_e4m3fn
@@ -280,17 +276,24 @@ def preshuffle_mxfp8_weight(
     )
 
 
+def _weight_blocker(weight, weight_scale):
+    if weight.ndim != 2 or weight.dtype != MXFP8_VALUE_DTYPE:
+        return "expected a 2D E4M3 weight"
+    n, k = weight.shape
+    if weight_scale.shape != (n, k // 32) or weight_scale.dtype != MXFP8_SCALE_DTYPE:
+        return "expected uint8 E8M0 scales [N, K/32]"
+    if weight.device != weight_scale.device:
+        return "weight and scales must share a device"
+    if not mxfp8.covers(n, k):
+        return f"incomplete packed MXFP8 coverage for N={n}, K={k}"
+    return None
+
+
 def preshuffle_mxfp8_weight_(weight: torch.Tensor, weight_scale: torch.Tensor) -> bool:
     """``preshuffle_mxfp8_weight`` in place (the tensors keep their storage). False, and
     nothing changed, when the weight is not an E4M3 [N, K] with E8M0 [N, K / 32] scales of
     a shape the table has rows for (bf16 out)."""
-    n, k = weight.shape
-    if (
-        weight.dtype != MXFP8_VALUE_DTYPE
-        or tuple(weight_scale.shape) != (n, k // 32)
-        or weight_scale.dtype != MXFP8_SCALE_DTYPE
-        or not mxfp8.covers(n, k)
-    ):
+    if _weight_blocker(weight, weight_scale) is not None:
         return False
     w_sh, s_sh = preshuffle_mxfp8_weight(weight, weight_scale)
     weight.copy_(w_sh)
@@ -375,6 +378,85 @@ def _validate_oproj_output(
     )
     if any(torch._C._overlaps(out, tensor) for tensor in inputs):
         raise ValueError("out= must not overlap the inputs")
+
+
+def mxfp8_linear_shapes():
+    """Local weights covered for every producer in eager and graph mode."""
+    return tuned_shapes()
+
+
+def mxfp8_linear_blocker(
+    x, weight, weight_scale, out_dtype=torch.bfloat16, *, config=None, out=None
+) -> str | None:
+    """Check packed linear metadata. The caller owns the packing contract."""
+    if config is not None:
+        return "explicit schedules are for offline trials only"
+    if reason := _weight_blocker(weight, weight_scale):
+        return reason
+    if not weight.is_contiguous() or not weight_scale.is_contiguous():
+        return "packed weights and scales must be contiguous"
+    return _input_blocker(x, weight, weight_scale, out_dtype, out, mxfp8.MAX_ROWS)
+
+
+def _input_blocker(x, weight, weight_scale, out_dtype, out, max_rows):
+    n, k = weight.shape
+    if x.ndim != 2 or x.shape[1] != k or x.device != weight.device:
+        return f"expected [M, {k}] on {weight.device}"
+    if x.dtype != torch.bfloat16 or out_dtype != torch.bfloat16:
+        return "expected BF16 input and output"
+    if x.shape[0] > max_rows:
+        return f"row count exceeds {max_rows}"
+    if out is not None:
+        try:
+            _validate_oproj_output(
+                out, x, weight, weight_scale, out_dtype, x.shape[0], n, k
+            )
+        except ValueError as exc:
+            return str(exc)
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _PreparedLinear:
+    weight: torch.Tensor
+    scales: torch.Tensor
+    max_rows: int
+
+    def blocker(self, x, *, out=None):
+        return _input_blocker(
+            x, self.weight, self.scales, torch.bfloat16, out, self.max_rows
+        )
+
+    def __call__(self, x, *, out=None):
+        if reason := self.blocker(x, out=out):
+            raise ValueError(reason)
+        return mxfp8_linear(x, self.weight, self.scales, out=out)
+
+
+def prepare_mxfp8_linear(
+    weight, weight_scale, *, max_rows: int
+) -> _PreparedLinear | str:
+    """Bind a copy of checkpoint weights on gfx950. Never mutate the caller's layout."""
+    if reason := _weight_blocker(weight, weight_scale):
+        return reason
+    if not 1 <= max_rows <= mxfp8.MAX_ROWS:
+        return f"max_rows must be between 1 and {mxfp8.MAX_ROWS}"
+    if not weight.is_contiguous() or not weight_scale.is_contiguous():
+        return "expected contiguous checkpoint tensors"
+    if getattr(weight, "is_shuffled", False):
+        return "expected checkpoint layout, got shuffled weight"
+    if (
+        weight.device.type != "cuda"
+        or getattr(
+            torch.cuda.get_device_properties(weight.device), "gcnArchName", ""
+        ).split(":")[0]
+        != "gfx950"
+    ):
+        return "requires gfx950"
+    with torch.cuda.device(weight.device):
+        packed, scales = preshuffle_mxfp8_weight(weight, weight_scale)
+        warmup_mxfp8_gemm_weight(packed, scales, max_rows, torch.bfloat16)
+    return _PreparedLinear(packed, scales, max_rows)
 
 
 def mxfp8_linear(
@@ -849,7 +931,23 @@ def _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype) -> None:
 
 # Family and linear callers share the same dispatcher and compilation caches.
 api = linear = sys.modules[__name__]
-lm_head_host = lm_head
+
+
+# A linear-only caller should not load vocabulary, draft or concatenation kernels.
+def __getattr__(name):
+    module = {
+        "concat": "gemm_concat",
+        "draft_head": "gemm_draft_head",
+        "gate_up": "gemm_gate_up",
+        "lm_head": "gemm_lm_head",
+        "lm_head_host": "gemm_lm_head",
+        "vocab_project": "gemm_vocab",
+    }.get(name)
+    if module is None:
+        raise AttributeError(name)
+    globals()[name] = value = import_module(f".{module}", __package__)
+    return value
+
 
 __all__ = [
     "SkPartials",
@@ -859,6 +957,9 @@ __all__ = [
     "mxfp8_gemm_prequant",
     "mxfp8_gemm_shuffled",
     "mxfp8_linear",
+    "mxfp8_linear_shapes",
+    "mxfp8_linear_blocker",
+    "prepare_mxfp8_linear",
     "prequant_buffers",
     "prequant_code_tile_rows",
     "preshuffle_mxfp8_weight",
