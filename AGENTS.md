@@ -61,17 +61,25 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   this layout, and copy the nearest existing model rather than starting blank
   (`deepseek_v41/` splits a layer into two launches, `glm53/` and `glm53_flash/`
   run a whole layer as one).
-- Put a standalone operator under `<model>/ops/<family>/`. Keep a simple
-  implementation in one file and group private helpers with their kernel.
-  Keep the model's tuning table under `<model>/ops/gemm/<format>.py`.
-  Select by local weight geometry, layout and actual rows after padding.
-  Check inclusive bounds for overlaps and leave untested shapes on the
-  serving implementation. Tune offline and keep the incumbent on a tie.
-- A standalone kernel must import without SGLang or AITER, including its
-  helpers. Bind it through one SGLang adapter per operation. Check the
-  fallback's weight layout before packing and warm the chosen kernels before
-  capture. Put CPU dispatch tests in `test/unit/` and the PyTorch reference
-  and cases in `test/kernels/<family>/<op>/`, outside the wheel.
+- For a standalone operator, follow the [add-kernel skill](.agents/skills/add-kernel/SKILL.md).
+  Keep one public file per family under `<model>/ops/`, such as `gemm.py`.
+  Large implementations and schedules are flat siblings such as
+  `gemm_decode.py` and `gemm_mxfp8.py`. Keep device imports out of
+  schedule metadata. Load peers only after checking the group in `comm.py`.
+- A standalone implementation imports without SGLang or AITER. Choose by
+  local tensor geometry, dtype, layout, physical rows and execution mode.
+  Only communication uses group size or rank. Keep compatible variants
+  behind the existing family API and in the same SGLang adapter.
+- New selectable operations expose `op`, `op_blocker` and `op_shapes`.
+  The blocker accepts the same arguments and returns the first reason or
+  `None` using host metadata. Bind state in `prepare_op` when needed.
+  Decline before changing storage. After a write or launch, propagate
+  errors. Keep existing API v2 names for callers.
+- Keep independent reference code and GPU cases under
+  `test/kernels/<family>/<op>/` and host checks in `test/unit/`.
+  Warm the supported variants before capture. Measure the actual dispatch
+  with both warm and rotating weights when applicable. Only change measured
+  winning ranges and keep the incumbent on a tie.
 - Models never import each other's operators. Promote a GEMM implementation
   to `common/gemm/<format>/` only after two models independently select it
   and both pass accuracy and serving comparisons. Keep their tables local.

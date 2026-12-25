@@ -14,6 +14,7 @@ CASES = {
     "o_after_split": (1025, 6144, 8192),
     "o_large": (4096, 6144, 8192),
     "concurrent_split": None,
+    "prepared_no_compile": "prepared",
 }
 
 
@@ -52,6 +53,8 @@ def inputs(case, *, device, seed=109):
 
 
 def check(case):
+    if case == "prepared":
+        return check_prepared()
     if case is None:
         return check_concurrent_split()
 
@@ -123,3 +126,36 @@ def check_concurrent_split():
     for stream in streams:
         initial.wait_stream(stream)
     assert not torch.stack(errors).any().item()
+
+
+def check_prepared():
+    """Capture on both sides of the split threshold without compiling a new variant."""
+    from unittest.mock import patch
+
+    import flydsl.compiler as flyc
+    import torch
+
+    from sgl_amd_mono.minimax_m31.ops import gemm
+
+    from .reference import linear
+
+    x, w, s = inputs((417, 6144, 8192), device="cuda")
+    expected = linear(x, w, s)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        prepared = gemm.prepare_mxfp8_linear(w, s, max_rows=417)
+        assert callable(prepared), prepared
+        with patch.object(flyc, "compile", side_effect=AssertionError("late compile")):
+            for m in (1, 416, 417):
+                eager = prepared(x[:m])
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    replay = prepared(x[:m])
+                x.neg_()
+                graph.replay()
+                torch.testing.assert_close(eager, expected[:m], atol=0, rtol=0)
+                torch.testing.assert_close(replay, -expected[:m], atol=0, rtol=0)
+                x.neg_()
+        assert prepared.blocker(x.new_empty((418, 8192)))
+    torch.cuda.current_stream().wait_stream(stream)
