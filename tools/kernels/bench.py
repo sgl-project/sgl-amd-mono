@@ -73,7 +73,16 @@ def _capture(call, stream, mode):
     return replay
 
 
-def _time(call, repeats):
+def _weight_count(weights, pair_bytes):
+    if weights == "warm":
+        return 1
+    if weights != "rotating":
+        raise ValueError(f"Unknown weight mode: {weights}")
+    # Keep at least 512 MiB of other weights between reads on gfx950.
+    return 1 + ((512 << 20) + pair_bytes - 1) // pair_bytes
+
+
+def _time(call, repeats, calls_per_replay):
     import torch
 
     begin = torch.cuda.Event(enable_timing=True)
@@ -83,10 +92,10 @@ def _time(call, repeats):
         call()
     end.record()
     end.synchronize()
-    return begin.elapsed_time(end) * 1000 / repeats
+    return begin.elapsed_time(end) * 1000 / (repeats * calls_per_replay)
 
 
-def run(key, m, candidate, *, rounds=None, replays=None):
+def run(key, m, candidate, *, rounds=None, replays=None, weights="warm"):
     """Exercise both routes in an isolated process using the production selector."""
     config = candidate_config(key, m, candidate)
     selected = candidate_config(key, m, "served")
@@ -116,8 +125,19 @@ def run(key, m, candidate, *, rounds=None, replays=None):
         expected = linear(x, w, s)
         weight, scales = gemm.preshuffle_mxfp8_weight(w, s)
 
+        pair_bytes = weight.nbytes + scales.nbytes
+        count = _weight_count(weights, pair_bytes)
+        ring = [(weight, scales)]
+        ring.extend((weight.clone(), scales.clone()) for _ in range(count - 1))
+        report.update(
+            weights=weights, calls_per_replay=count, weight_bytes=count * pair_bytes
+        )
+
         def served():
-            return gemm.mxfp8_linear(x, weight, scales)
+            # Capture a full rotation so graph replay never reuses a single address.
+            for w_packed, s_packed in ring:
+                output = gemm.mxfp8_linear(x, w_packed, s_packed)
+            return output
 
         def trial():
             return trial_row(key, m, config)
@@ -133,7 +153,17 @@ def run(key, m, candidate, *, rounds=None, replays=None):
             b = _capture(served, stream, key.mode)
         with _trace_dispatch(gemm, key, m, selected):
             control = _capture(served, stream, key.mode)
-        report.update(baseline_path=baseline_path, candidate_path=candidate_path)
+
+        def one_path(path):
+            width, extra = divmod(len(path), count)
+            if extra or path != path[:width] * count:
+                raise RuntimeError("Weight rotation changed the selected route")
+            return path[:width]
+
+        report.update(
+            baseline_path=one_path(baseline_path),
+            candidate_path=one_path(candidate_path),
+        )
         for sign in (1, -1):
             if sign < 0:
                 x.neg_()
@@ -148,10 +178,10 @@ def run(key, m, candidate, *, rounds=None, replays=None):
             # Both sides pay for the real selector in eager mode. Change
             # the table outside the timer. Graphs retain the captured route.
             def compare(other, *, candidate=False):
-                first = _time(a, replays)
+                first = _time(a, replays, count)
                 with trial() if candidate else nullcontext():
-                    middle = [_time(other, replays) for _ in range(2)]
-                return [first, *middle, _time(a, replays)]
+                    middle = [_time(other, replays, count) for _ in range(2)]
+                return [first, *middle, _time(a, replays, count)]
 
             compare(control)
             compare(b, candidate=True)

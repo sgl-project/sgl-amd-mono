@@ -10,6 +10,7 @@ python -m tools.kernels explain "$id" --m 412 --padded-m 417
 python -m tools.kernels check "$id" --m 416:417
 python -m tools.kernels bench "$id" --m 4 --candidate row_major --against served
 python -m tools.kernels tune "$id" --m 4:8
+python -m tools.kernels tune "$id" --m 416:417 --weights rotating --replays 8
 ```
 
 The ID includes local N × K, activation producer, packed weight layout and
@@ -38,8 +39,16 @@ Each JSON line records the selected range, both configurations, GPU and raw
 microseconds per call. A/A compares two independent instances of the baseline.
 Each round then measures A/B/B/A against the forced candidate. Negative change
 means less GPU time. Compare against the noise and check `same_config` before
-interpreting a difference. Eager and graph measurements are separate. This is
-a warm, fixed-weight screen. Tune compares the registered row-major schedule
+interpreting a difference. Eager and graph measurements are separate. Use
+`--weights warm` (the default) for one fixed packed weight. With
+`--weights rotating`, each replay traverses independent copies of the
+packed weight and scales. At least 512 MiB of other weights separate
+successive reads of the same address on gfx950. This approximates a cold
+weight stream. It does not guarantee a cache miss. The JSON includes
+`weight_bytes` and `calls_per_replay`. Times are per projection. Keep the
+two modes separate and use the same replay count within a comparison.
+
+Tune compares the registered row-major schedule
 by default. It recommends a serving check only when the configurations differ,
 both outputs match the reference, and every paired round saves more time
 than the largest baseline fluctuation. Results never change a source file.

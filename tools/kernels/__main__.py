@@ -37,6 +37,12 @@ def main():
                 cmd.add_argument("--against", choices=["served"], default="served")
                 cmd.add_argument("--rounds", type=int, default=6)
                 cmd.add_argument("--replays", type=int, default=80)
+                cmd.add_argument(
+                    "--weights",
+                    choices=("warm", "rotating"),
+                    default="warm",
+                    help="Reuse one packed weight or rotate through at least 512 MiB on gfx950",
+                )
     args = parser.parse_args()
     if args.action == "list":
         for key in sorted(mxfp8.ROUTES):
@@ -54,6 +60,7 @@ def main():
                 args.candidate,
                 rounds=getattr(args, "rounds", None),
                 replays=getattr(args, "replays", None),
+                weights=getattr(args, "weights", "warm"),
             )
             if args.action in ("bench", "tune"):
                 report["against"] = args.against

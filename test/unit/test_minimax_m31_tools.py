@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.kernels.bench import _trace_dispatch, summarize
+from tools.kernels.bench import _trace_dispatch, _weight_count, summarize
 from tools.kernels.routes import candidate_config, case_id, explain, mxfp8, parse_case
 
 
@@ -111,3 +111,10 @@ def test_trial_follows_the_second_lookup_and_restores_the_selector():
         with _trace_dispatch(gemm, key, rows, served):
             pass
     assert gemm._route is route
+
+
+@pytest.mark.parametrize("pair_bytes", [4 << 20, 51 << 20, 512 << 20, 513 << 20])
+def test_rotation_keeps_other_weights_between_reuses(pair_bytes):
+    assert _weight_count("warm", pair_bytes) == 1
+    count = _weight_count("rotating", pair_bytes)
+    assert (count - 2) * pair_bytes < (512 << 20) <= (count - 1) * pair_bytes
