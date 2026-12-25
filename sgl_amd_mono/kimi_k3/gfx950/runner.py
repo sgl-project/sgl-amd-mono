@@ -50,10 +50,17 @@ class K3MonoRunner:
         # same functions.
         self.peer = PeerBuffer(layer.peer_alloc_bytes(), group, rank, tp, device)
         layer.init_peer(self.peer.bytes)
-        # One prefix buffer, not one a layer: the layers run in sequence.
+        # Ping-pong prefix buffers so K2's prefix_in and prefix never alias even
+        # when deferred final reduce updates prefix in-place in K1 / mla_pre.
         self.prefix = torch.empty(
             MAX_ROWS, layer.HIDDEN, dtype=torch.bfloat16, device=device
         )
+        self._prefix_alt = torch.empty_like(self.prefix)
+
+    def prefix_other(self, ref, rows: int) -> torch.Tensor:
+        if ref is not None and ref.data_ptr() == self.prefix.data_ptr():
+            return self._prefix_alt[:rows]
+        return self.prefix[:rows]
 
     def set_deadline(self, seconds: float) -> None:
         """Every wait's deadline, below the server's watchdog timeout."""

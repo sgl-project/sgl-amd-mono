@@ -424,8 +424,11 @@ def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> N
     w.buckets = (b,)
     w.epoch = torch.tensor([7, 0, 123, 456], dtype=torch.int32)
     built_ids = []
-    w._build_dsa_launch = lambda pk_, b_, cfg_: (
-        built_ids.append(pk_.i) or (lambda *args, stream=None: None)
+    built_gc = []
+    w._build_dsa_launch = lambda pk_, b_, cfg_, **kw: (
+        built_ids.append(pk_.i)
+        or built_gc.append(kw.get("gram_cached"))
+        or (lambda *args, stream=None: None)
     )
     w._dsa_launch_args = lambda *args: ()
     bufs = dict(
@@ -438,8 +441,18 @@ def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> N
     )
     w._ensure = lambda *, b, L: bufs
 
+    monkeypatch.setattr(wide, "_gram_cache", lambda: False)
     w.warmup(buckets=(b,))
 
     assert built_ids == [3, 11]
+    assert built_gc == [None, None]
     assert len(dispatched) == 2
     assert int(w.epoch[0].item()) == 9
+
+    built_ids.clear()
+    built_gc.clear()
+    monkeypatch.setattr(wide, "_gram_cache", lambda: True)
+    w.warmup(buckets=(b,))
+    assert built_ids == [3, 7, 11]
+    assert built_gc == [0, 1, 1]
+    assert int(w.epoch[0].item()) == 12

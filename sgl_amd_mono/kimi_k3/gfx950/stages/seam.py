@@ -17,6 +17,8 @@ from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    bf2_f32,
+    bf16_round,
     bf_hi,
     bf_lo,
     butterfly,
@@ -26,7 +28,7 @@ from sgl_amd_mono.common.ops import (
     wave_max,
 )
 from sgl_amd_mono.common.plan import THREADS
-from sgl_amd_mono.common.sync import publish
+from sgl_amd_mono.common.sync import poll_sent, publish, rearm_sent, sent_item, sent_ix
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     COLS,
     GSL,
@@ -35,6 +37,8 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     QC,
 )
 from sgl_amd_mono.kimi_k3.gfx950.stamps import mark
+
+TP = 8
 
 
 def ld_bf4(ptr, i):
@@ -314,6 +318,13 @@ def stage_slice_prefix(c, task, ld):
             (t * HIDDEN + col) // 2,
             cache_modifier=pre_cm,
         )
+    if const_expr(c.get("write_idx", -1) >= 0):  # noqa: SIM102 (traced)
+        if live:
+            bo.buffer_store(
+                bf4_words(pre),
+                rsrc(a["blocks"]),
+                (t * a["blk_sm"] + c["write_idx"] * a["blk_sr"] + col) // 2,
+            )
     v = [live.select(pre[j], fx.Float32(0.0)) for j in range(4)]
     w, q = _f4(ld["w"]), _f4(ld["q"])
     if live:
@@ -505,3 +516,46 @@ def stage_mix(c, task, ld=None):
     mark(c, 32)  # mix: x rows issued (the flag's drain follows)
     publish(c["put"], c["xrdy"], task, fx.Int32(1), tid == 0)
     gpu.barrier()
+
+
+@flyc.jit
+def stage_reduce_final_half(c, task):
+    """Reduce the previous K2's deferred sentinel FINAL partials on the first half
+    of the CTA (two (token, column pair) items per thread, rank order) into
+    ``c["delta_lds"]``; the second half skips it so ``stage_slice_blocks`` overlaps."""
+    s, tid = c["S"], c["tid"]
+    half = THREADS // 2
+    n = s * (COLS // 2)
+    if tid < half:
+        items = [tid + half * r for r in range((n + half - 1) // half)]
+        tcs = [sent_item(fx.min(k, n - 1), s) for k in items]
+        idx = []
+        for t, cp in tcs:
+            col = task * COLS + 2 * cp
+            idx += [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)]
+        lives = []
+        for k in items:
+            lives += [k < n] * TP
+        ws = poll_sent(c["finals_own"], idx, lives, rearm=False)
+        for r in range_constexpr(len(items)):
+            t, cp = tcs[r]
+            lo, hi = bf2_f32(ws[r * TP])
+            for src in range_constexpr(1, TP):
+                l2, h2 = bf2_f32(ws[r * TP + src])
+                lo, hi = lo + l2, hi + h2
+            if items[r] < n:
+                fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
+                fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
+
+
+@flyc.jit
+def rearm_final(c, task):
+    """Re-arm the sentinel FINAL words ``stage_reduce_final_half`` read for ``task``,
+    after ``stage_mix`` publishes x (off the critical path)."""
+    s, tid = c["S"], c["tid"]
+    if tid < s * (COLS // 2):
+        t, cp = sent_item(tid, s)
+        col = task * COLS + 2 * cp
+        rearm_sent(
+            c["finals_own"], [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)]
+        )
