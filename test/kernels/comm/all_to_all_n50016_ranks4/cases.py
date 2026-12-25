@@ -9,8 +9,8 @@ def check(case):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops.comm.all_gather_c7_ranks4 import I64C7AllGather
-    from sgl_amd_mono.minimax_m31.ops.comm.all_to_all_n50016_ranks4 import RowAllToAll
+    from sgl_amd_mono.minimax_m31.ops.comm_tokens import I64C7AllGather
+    from sgl_amd_mono.minimax_m31.ops.comm_vocab_exchange import RowAllToAll
 
     from .reference import row
 

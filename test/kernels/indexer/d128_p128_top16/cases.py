@@ -7,7 +7,9 @@ CASES = {"short_tail": (64, 9), "middle": (4096, 3073), "high_ties": (16384, 825
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.indexer.d128_p128_top16.topk import m31_wide_top16
+    from sgl_amd_mono.minimax_m31.ops import (
+        attention_index_topk_wide_top16 as m31_wide_top16,
+    )
 
     from .reference import select
 

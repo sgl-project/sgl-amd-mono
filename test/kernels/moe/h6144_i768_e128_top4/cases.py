@@ -31,8 +31,8 @@ def _weights(moe, torch):
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.moe import h6144_i768_e128_top4 as moe
-    from sgl_amd_mono.minimax_m31.ops.moe.h6144_i768_e128_top4 import chain
+    from sgl_amd_mono.minimax_m31.ops import moe
+    from sgl_amd_mono.minimax_m31.ops import moe_chain as chain
 
     from . import reference
 

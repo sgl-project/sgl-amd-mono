@@ -1,2 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model-specific gfx950 operations and their shared launch helpers."""
+"""MiniMax M3.1 public operator API. Keep metadata free of device imports."""
+
+API_VERSION = 2

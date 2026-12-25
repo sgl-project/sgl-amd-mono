@@ -7,15 +7,9 @@ CASES = {"multi_split": 32, "single": 240, "tail": 264, "group": 712}
 def check(rows):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode_gqa16_d128_p128_top16 import (
-        m31_sparse_fp8 as fp8,
-    )
-    from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode_gqa16_d128_p128_top16 import (
-        m31_sparse_frozen as single,
-    )
-    from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode_gqa16_d128_p128_top16 import (
-        m31_sparse_fused as fused,
-    )
+    from sgl_amd_mono.minimax_m31.ops import attention_decode_fp8 as fp8
+    from sgl_amd_mono.minimax_m31.ops import attention_decode_frozen as single
+    from sgl_amd_mono.minimax_m31.ops import attention_decode_fused as fused
 
     from .reference import fill_pages, inputs
 

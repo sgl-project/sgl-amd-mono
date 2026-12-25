@@ -9,9 +9,7 @@ def check(case):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops.norm.allreduce_gemma_bf16_h6144 import (
-        Bf16ArNormComm,
-    )
+    from sgl_amd_mono.minimax_m31.ops.comm_reduce_norm import Bf16ArNormComm
 
     from .reference import reference
 

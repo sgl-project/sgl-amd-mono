@@ -13,9 +13,7 @@ CASES = {
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.sparse_prefill_gqa16_d128_p128_top16 import (
-        nvfp4_sparse_prefill,
-    )
+    from sgl_amd_mono.minimax_m31.ops.attention_prefill import nvfp4_sparse_prefill
 
     from .reference import unpack_rows
 

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 pytest.importorskip("flydsl")
-from sgl_amd_mono.minimax_m31.ops.comm.sdma_push_ranks4 import transport
+from sgl_amd_mono.minimax_m31.ops import comm_sdma as transport
 
 
 def test_slot_reuse_waits_for_zero_signal():

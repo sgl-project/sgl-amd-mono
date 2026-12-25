@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops.gemm.common import gemm
+from sgl_amd_mono.minimax_m31.ops import gemm
 
 
 def test_deferred_qkv_never_reads_past_the_norm_tiles():
@@ -30,7 +30,7 @@ def test_row_major_codes_never_select_a_tiled_decode_kernel(n, k):
         cfg = gemm._select_config(m, n, k, allow_decode=False)
         assert cfg.kernel not in gemm._SHUFFLED_A_KERNELS
         if cfg.kernel not in ("aiter", "staged_ab", "4wave", "4wave_nt"):
-            assert gemm._shape_launcher(cfg.kernel) is not None
+            assert gemm.mxfp8.LAUNCHERS.get(cfg.kernel) is not None
 
 
 def test_oproj_rejects_aliased_output_before_launching():

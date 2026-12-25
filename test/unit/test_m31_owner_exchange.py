@@ -6,12 +6,10 @@ from unittest.mock import Mock, call
 import pytest
 
 pytest.importorskip("flydsl")
-from sgl_amd_mono.minimax_m31.ops.comm import owner_exchange as owner
-from sgl_amd_mono.minimax_m31.ops.comm.all_gather_c7_ranks4 import I64C7AllGather
-from sgl_amd_mono.minimax_m31.ops.comm.all_to_all_n50016_ranks4 import RowAllToAll
-from sgl_amd_mono.minimax_m31.ops.sampling.markov_w2_gumbel_argmax import (
-    MarkovTP4Walker,
-)
+from sgl_amd_mono.minimax_m31.ops import comm_owner_exchange as owner
+from sgl_amd_mono.minimax_m31.ops.comm_sampler_walk import MarkovTP4Walker
+from sgl_amd_mono.minimax_m31.ops.comm_tokens import I64C7AllGather
+from sgl_amd_mono.minimax_m31.ops.comm_vocab_exchange import RowAllToAll
 
 
 @pytest.mark.parametrize("cls", [I64C7AllGather, RowAllToAll, MarkovTP4Walker])

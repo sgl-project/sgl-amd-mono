@@ -5,10 +5,9 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from sgl_amd_mono.minimax_m31.ops.common import hip_runtime, peers
-from sgl_amd_mono.minimax_m31.ops.norm.gemma_add_rmsnorm_h6144 import (
-    allreduce_add_rmsnorm as ar,
-)
+from sgl_amd_mono.minimax_m31.ops import comm_reduce_residual as ar
+from sgl_amd_mono.minimax_m31.ops import common_hip_runtime as hip_runtime
+from sgl_amd_mono.minimax_m31.ops import common_peers as peers
 
 
 @pytest.mark.parametrize(

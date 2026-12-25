@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP4 selection boundaries and workspace sizing for gfx950."""
 
-from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode_gqa16_d128_p128_top16 import (
-    m31_sparse_fp8 as fp8,
-)
-from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode_gqa16_d128_p128_top16 import (
-    m31_sparse_fused as fused,
-)
+from sgl_amd_mono.minimax_m31.ops import attention_decode_fp8 as fp8
+from sgl_amd_mono.minimax_m31.ops import attention_decode_fused as fused
 
 
 def test_decode_splits():
