@@ -95,16 +95,15 @@ def _rt(**kw):
 
 
 def test_choose_transport_keeps_single_host_ipc():
-    assert hf.choose_transport(4, 4) == "ipc"  # TP4 on a 4-GPU host: unchanged
-    assert hf.choose_transport(2, 8) == "ipc"
-    assert hf.choose_transport(8, 4) == "fabric"  # TP8 over two 4-GPU trays
-    assert hf.choose_transport(8, 8) == "ipc"
+    assert hf.choose_transport(["a"] * 4) == "ipc"  # TP4 on one host: unchanged
+    assert hf.choose_transport(["a"] * 8) == "ipc"
+    assert hf.choose_transport(["a"] * 4 + ["b"] * 4) == "fabric"  # TP8 over two trays
     assert (
-        hf.choose_transport(2, 4, "fabric") == "fabric"
-        and hf.choose_transport(8, 4, "ipc") == "ipc"
+        hf.choose_transport(["a"] * 2, "fabric") == "fabric"
+        and hf.choose_transport(["a", "b"], "ipc") == "ipc"
     )
     with pytest.raises(ValueError):
-        hf.choose_transport(4, 4, "rdma")
+        hf.choose_transport(["a"] * 4, "rdma")
 
 
 def test_allocate_rounds_to_granule_and_orders_calls():
@@ -138,14 +137,16 @@ def test_export_then_import_maps_the_peer():
     ]
 
 
-@pytest.mark.parametrize("fail", ["create", "map", "access", "reserve"])
+@pytest.mark.parametrize("fail", ["create", "map", "access", "reserve", "memset"])
 def test_allocate_errors_raise_and_unwind(fail):
     rt, lib = _rt(fail=fail)
     with pytest.raises(RuntimeError, match="failed"):
         rt.allocate(1 << 20)
-    if fail in ("map", "access"):
-        names = [c[0] for c in lib.calls]
+    names = [c[0] for c in lib.calls]
+    if fail in ("map", "access", "memset"):
         assert "unmap" in names and "free" in names  # the reserved range is not leaked
+    # the physical allocation is released once, and only when it was created
+    assert names.count("release") == (fail != "create")
 
 
 def test_open_handle_rejects_wrong_size_handle():
@@ -288,11 +289,21 @@ def test_a_fabric_failure_on_any_rank_fails_every_rank(collectives, where, step)
         peer.PeerBuffer(1 << 20, None, 0, 4, "cpu", transport="fabric", fabric=fab)
 
 
-def test_the_group_picks_its_transport_from_the_host_gpu_count(
-    monkeypatch, collectives
-):
-    """8 ranks on a 4-GPU host: fabric (and the IPC path is never called); one rank: IPC."""
-    monkeypatch.setattr(peer.torch.cuda, "device_count", lambda: 4)
+def test_the_group_picks_its_transport_from_its_hosts(monkeypatch, collectives):
+    """8 ranks on two hosts: fabric (and the IPC path is never called); 8 ranks on one
+    host or one rank: IPC."""
+    hosts = ["a"] * 4 + ["b"] * 4
+    gather = peer.dist.all_gather_object
+
+    def all_gather_object(out, obj, group=None):
+        if isinstance(obj, str):  # the host names
+            out[:] = hosts
+        elif obj is not None and isinstance(obj[1], bytes):  # the IPC handles
+            out[:] = [obj] * len(out)
+        else:
+            gather(out, obj, group)
+
+    monkeypatch.setattr(peer.dist, "all_gather_object", all_gather_object)
     monkeypatch.setattr(
         peer,
         "_alloc_uncached",
@@ -301,5 +312,12 @@ def test_the_group_picks_its_transport_from_the_host_gpu_count(
     buf = peer.PeerBuffer(1 << 20, None, 0, 8, "cpu", fabric=_FakeFabric(0))
     assert buf.transport == "fabric" and len(buf.addresses.tolist()) == 8
     monkeypatch.setattr(peer, "_alloc_uncached", lambda *a: 0x5000)
+    monkeypatch.setattr(peer, "_handle", lambda ptr: b"h")
+    monkeypatch.setattr(peer, "_open", lambda handle: 0x6000)
+    hosts = ["a"] * 8
+    same = peer.PeerBuffer(1 << 20, None, 0, 8, "cpu", fabric=_FakeFabric(0))
+    assert (
+        same.transport == "ipc" and same.addresses.tolist() == [0x5000] + [0x6000] * 7
+    )
     one = peer.PeerBuffer(1 << 20, None, 0, 1, "cpu", fabric=_FakeFabric(0))
     assert one.transport == "ipc" and one.addresses.tolist() == [0x5000]

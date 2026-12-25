@@ -2,9 +2,8 @@
 
 ``create_shared_buffer`` supports only CUDA. Construction is collective, and all
 ranks refuse together. A TP group on one host shares its buffers through HIP IPC
-handles; a group with more ranks than the host has GPUs spans hosts (TP8 over two
-4-GPU hosts of one UALink pod), and shares them through HIP fabric handles
-(``hip_fabric``).
+handles; a group that spans hosts (TP8 over two 4-GPU hosts of one UALink pod) shares
+them through HIP fabric handles (``hip_fabric``).
 
 Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6 (MIT License,
 Copyright (C) 2026, Advanced Micro Devices, Inc.): atom/mono/runtime/peer_memory.py.
@@ -14,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import socket
 
 import torch
 import torch.distributed as dist
@@ -130,13 +130,20 @@ def _agree(ok: bool, group) -> bool:
     return bool(flag.item())
 
 
+def _hosts(group, npes: int) -> list:
+    """Every rank's host name (a collective every rank must reach)."""
+    hosts: list = [None] * npes
+    dist.all_gather_object(hosts, socket.gethostname(), group=group)
+    return hosts
+
+
 class PeerBuffer:
     """One uncached (``fine_grained``: coherent cached) buffer a rank and every peer's
     address (``addresses``, int64 on the device). ``group`` is a CPU (gloo) group of the
     ``npes`` ranks.
 
-    ``transport``: ``"ipc"`` or ``"fabric"``; None picks fabric for a group larger than
-    this host's GPU count (``hip_fabric.choose_transport``). A fabric buffer is HIP's
+    ``transport``: ``"ipc"`` or ``"fabric"``; None picks fabric for a group that spans
+    hosts (``hip_fabric.choose_transport``). A fabric buffer is HIP's
     pinned fabric type whatever ``fine_grained`` asks. ``fabric``: the VMM runtime
     (a CPU test injects a fake one)."""
 
@@ -155,11 +162,10 @@ class PeerBuffer:
 
         self.rank = rank
         self._opened: list[int] = []
-        self.transport = (
-            choose_transport(npes, torch.cuda.device_count(), transport)
-            if npes > 1
-            else "ipc"
-        )
+        self.transport = "ipc"
+        if npes > 1:
+            hosts = _hosts(group, npes) if transport is None else ()
+            self.transport = choose_transport(hosts, transport)
         if self.transport == "fabric":
             self._init_fabric(
                 nbytes, group, rank, npes, device, fabric or FabricRuntime()

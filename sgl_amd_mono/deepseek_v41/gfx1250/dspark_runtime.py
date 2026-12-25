@@ -99,7 +99,7 @@ SGLANG_READS = {
         "return_logprob",
         "req_to_token_pool",
     ),
-    "srt/sampling/sampling_batch_info.py": ("facts", "edits_logits"),
+    "srt/sampling/sampling_batch_info.py": ("facts", "edits_logits", "seeded"),
     "srt/sampling/sampling_params.py": ("temperature", "top_p", "top_k", "min_p"),
     "srt/mem_cache/deepseek_v4_memory_pool.py": ("full_to_swa_index_mapping",),
     "srt/mem_cache/kv/alloc/runner_ids.py": ("is_translating",),
@@ -328,11 +328,23 @@ class Gfx1250DSparkRuntime:
             return "no sampling info"
         if info.facts.edits_logits:
             return "a logits stage (grammar, penalties, logit bias, custom processor)"
+        if info.facts.seeded:
+            return "a sampling seed"
         p = batch.reqs[0].sampling_params
         if p.min_p > 0:
             return "min_p"
         if p.top_k not in (1, TOP_K_ALL, -1):
             return f"top_k {p.top_k}"
+        return None
+
+    def _length_refusal(self, prefix: int) -> Optional[str]:
+        """Why the step cannot take a round after ``prefix`` tokens (a host bound):
+        the page tables or ``step_refusal``. The same on every rank."""
+        pages = self.pages.full.shape[1]
+        if -(-prefix // self.pages.page) + 1 >= pages:
+            return "a context past the page tables"
+        if step_refusal(ROWS, prefix + ROWS, pages) is not None:
+            return "a context past the index scorer or the window block table"
         return None
 
     def _decline(self, why: str) -> None:
@@ -361,9 +373,7 @@ class Gfx1250DSparkRuntime:
             return None
         try:
             return self._round(batch, on_publish)
-        except (
-            MonoUnsupported
-        ) as err:  # refused before any launch: identical on every rank
+        except MonoUnsupported as err:  # identical on every rank
             self.off = str(err)
             if self.runner.rank == 0:
                 logger.warning(
@@ -398,6 +408,10 @@ class Gfx1250DSparkRuntime:
             else draft_input.nxt_kv_lens_cpu
         )
         prefix_bound = int(bound.max())
+        why = self._length_refusal(prefix_bound)
+        if why is not None:
+            self._decline(why)
+            return None
         kernel_drafts = runner.draft_held and req.rid == self._rid
         # the last round's glue wrote this round's window and inputs, and its draft
         # launch ran right after it
@@ -721,10 +735,7 @@ class Gfx1250DSparkRuntime:
         nxt = min(prefix_bound, int(req.kv.kv_committed_len) + ROWS) + ROWS
         if nxt + ROWS > int(req.kv.kv_allocated_len):
             return None
-        pages = self.pages.full.shape[1]
-        if -(-nxt // self.pages.page) + 1 >= pages:
-            return None
-        if step_refusal(ROWS, nxt + ROWS, pages) is not None:
+        if self._length_refusal(nxt) is not None:
             return None
         return nxt
 

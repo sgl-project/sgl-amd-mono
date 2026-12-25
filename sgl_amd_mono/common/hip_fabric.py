@@ -71,20 +71,19 @@ class _FabricHandle(ctypes.Structure):
     _fields_ = [("data", ctypes.c_ubyte * FABRIC_HANDLE_BYTES)]
 
 
-def choose_transport(npes: int, local_devices: int, explicit: str | None = None) -> str:
-    """The transport of a peer group of ``npes`` ranks: ``"ipc"`` or ``"fabric"``.
+def choose_transport(hosts, explicit: str | None = None) -> str:
+    """The transport of a peer group whose ranks run on ``hosts`` (one host name a
+    rank, the same list on every rank): ``"ipc"`` or ``"fabric"``.
 
-    A group with more ranks than this host has GPUs (one GPU a rank) spans hosts and
-    needs fabric handles; any smaller group keeps HIP IPC (TP4 on a 4-GPU host). Every
-    rank of a TP group decides alike when its hosts have the same GPU count.
-    ``explicit`` is for a caller that knows better (a two-rank group on two hosts)."""
+    A group on more than one host needs fabric handles; a group on one host keeps HIP
+    IPC. ``explicit`` is for a caller that knows better."""
     if explicit is not None:
         if explicit not in ("ipc", "fabric"):
             raise ValueError(
                 f"peer transport must be 'ipc' or 'fabric', got {explicit!r}"
             )
         return explicit
-    return "fabric" if npes > max(int(local_devices), 1) else "ipc"
+    return "fabric" if len(set(hosts)) > 1 else "ipc"
 
 
 def hip_library():
@@ -234,8 +233,16 @@ class FabricRuntime:
             lib.hipMemCreate(ctypes.byref(mh), size, ctypes.byref(prop), 0),
             "hipMemCreate(fabric)",
         )
-        va = self._map(int(mh.value or 0), size, gran)
-        self.check(lib.hipMemset(ctypes.c_void_p(va), 0, size), "hipMemset")
+        va = 0
+        try:
+            va = self._map(int(mh.value or 0), size, gran)
+            self.check(lib.hipMemset(ctypes.c_void_p(va), 0, size), "hipMemset")
+        except Exception:
+            if va:  # _map unmaps and frees its range when it fails
+                lib.hipMemUnmap(ctypes.c_void_p(va), size)
+                lib.hipMemAddressFree(ctypes.c_void_p(va), size)
+            lib.hipMemRelease(mh)
+            raise
         return FabricMapping(va=va, size=size, mem_handle=int(mh.value or 0))
 
     def export_handle(self, mapping: FabricMapping) -> bytes:

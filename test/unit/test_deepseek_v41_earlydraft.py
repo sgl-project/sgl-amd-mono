@@ -709,3 +709,54 @@ def test_a_glue_past_its_bound_stops_the_next_early_round(monkeypatch):
     rt.early_bad[0] = 1
     with pytest.raises(RuntimeError, match="past its host bound"):
         _rounds(rt, log, [(req, 104)])
+
+
+def _serve(rt, log, req, seq, seeded=False):
+    """``decode_round`` of one round; returns its result and launches."""
+    del log[:]
+    batch = _batch(req, seq)
+    facts = SimpleNamespace(edits_logits=False, seeded=seeded)
+    batch.sampling_info = SimpleNamespace(facts=facts)
+    out = rt.decode_round(batch, on_publish=lambda new: log.append("publish"))
+    return out, list(log)
+
+
+def test_the_length_refusal_names_the_page_tables_and_the_step_limits():
+    assert _bare(page=16, pages=64)._length_refusal(992) is None
+    assert "page tables" in _bare(page=16, pages=64)._length_refusal(993)
+    rt = _bare(page=16, pages=(1 << 20) // 16 + 2)
+    assert rt._length_refusal((1 << 20) - ROWS) is None
+    assert "index scorer" in rt._length_refusal((1 << 20) - ROWS + 1)
+
+
+def test_a_round_past_the_page_tables_declines_before_any_launch(monkeypatch):
+    import sys
+
+    rt, log = _runtime(monkeypatch, early=True)
+    planner = sys.modules["sglang.srt.speculative.dspark_components.dspark_planner"]
+    alloc = planner.alloc_verify_window
+    monkeypatch.setattr(
+        planner, "alloc_verify_window", lambda **kw: log.append("alloc") or alloc(**kw)
+    )
+    req = _req(100, 256)
+    assert _serve(rt, log, req, 100)[0] is not None
+    assert rt._early is not None  # the next round's draft launch ran
+    # SGLang's host bound (its allocation) is past the 64 pages of 16
+    req.kv.kv_allocated_len = 993
+    out, got = _serve(rt, log, req, 104)
+    assert out is None and got == []
+    assert rt.off is None and rt.declined == 1
+    assert rt._early is None and not rt.runner.draft_held
+    # a shorter round runs on the kernel again
+    out, got = _serve(rt, log, _req(10, 256, rid="b", slot=2), 10)
+    assert out is not None and "alloc" in got and "step" in got
+
+
+def test_a_request_with_a_seed_declines(monkeypatch):
+    rt, log = _runtime(monkeypatch, early=False)
+    req = _req(100, 256)
+    out, got = _serve(rt, log, req, 100, seeded=True)
+    assert out is None and got == [] and rt.off is None
+    assert rt._why == {"a sampling seed": 1}
+    out, got = _serve(rt, log, req, 100)
+    assert out is not None and "step" in got

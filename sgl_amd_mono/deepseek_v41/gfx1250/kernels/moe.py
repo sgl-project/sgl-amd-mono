@@ -1198,7 +1198,7 @@ def shact(TR):
     return SHACT if need <= SHACT else -(-need // 4096) * 4096
 SHA_R, SHA_NB, SHA_SL = 4096, 8, 2304   # (shA) the shared UG's async A rings past c["sm"]: 8 waves x SHA_NB slots
 assert SHA_R + 8 * SHA_NB * SHA_SL <= 160000
-SHAL = 198000                      # LDS (down CTA): the row's shared MID row (fp8 [640], then codes [20] at SHAL + 640)
+SHAL = 198000                      # LDS (down CTA): the row's shared MID row (fp8 [MROW], then codes [KCODES] at SHAL + MROW)
 # Waves 0..2's rings must sit below O_WTS (the route weights: a ring over it overwrote them, TP8: O_WTS = 49264 is below the 3rd
 # ring's end 2816 + 3 * 16384; TP4: 61936 is not). N1 rings fit there; the others go past the shared-down slice SHDL (the TP8 slice
 # is 3 K units, the TP4 one 5: the TP8 SHDL ends at 162224), below SHAL.
@@ -1954,7 +1954,7 @@ def _shared_ug_pass(c, j, TR, mi):
                 hx.put2(a + i64(16), _pk_bf2(x[4], x[5]), _pk_bf2(x[6], x[7]), c["mtag"])
 
 
-PAL, PALW = 199168, MROW + CROW             # (udir) LDS: a pick wave's MXFP8 MID row (fp8 [640], codes [20] at + 640), between SHAL and X8LO
+PAL, PALW = 199168, MROW + CROW             # (udir) LDS: a pick wave's MXFP8 MID row (fp8 [MROW], codes [KCODES] at + MROW), between SHAL and X8LO
 DFL = PAL + 6 * PALW                # (16-wave dn_row) LDS: a role's MID row in LDS, tagged (int [8])
 LTW = 1 << 20                       # its wait's s_sleep rounds cap (the main wave's own poll is bounded: POLL_TICKS)
 
@@ -2346,7 +2346,7 @@ def mid_ll(c, ad, l, dst, dg=None):
 @ASTRewriter.transform
 def _mid_ll0(c, ad, l, dst, dg=None):
     """(udir) lane l < 18 polls block l of the LL MID row at ad (its 8 words + code word, tag c["mtag"]) -> LDS dst [32 l ..]
-    and its e8m0 code -> dst + 640 + l; lanes 18, 19: the down's K pad (zeros, code 1) -- the bytes the global MID row /
+    and its e8m0 code -> dst + MROW + l; lanes 18, 19: the down's K pad (zeros, code 1) -- the bytes the global MID row /
     codes had."""
     mt_ = hx.hang_tag(c["mtag"], hx.SITE_MID_LL)   # (cN hangsite, diagnostic: the compared tag)
     hx.mark(330, c["mtag"])   # (wide steps, wave 0) in mid_ll of this layer
@@ -2470,7 +2470,7 @@ def _mid_ll_lane(c, ad, l, dst, dg=None):
 @ASTRewriter.transform
 def sh_act_q8(c, r, l, sm):
     """(the down's shared wave) lane l < 18: block l of row r's shared act (16 LL words: tiles 4 l .. 4 l + 3) polled,
-    then ug_epilogue's MXFP8 of the 32 values (same amax / e8m0 / cvt) -> LDS SHAL [32 l ..] + code SHAL + 640 + l;
+    then ug_epilogue's MXFP8 of the 32 values (same amax / e8m0 / cvt) -> LDS SHAL [32 l ..] + code SHAL + MROW + l;
     lanes 18, 19: the down's K pad (zeros, code 1)."""
     sh_act_q8_to(c, r, l, sm + SHAL)
 
@@ -3722,7 +3722,7 @@ def dn_union(c, i, TR):
                 hx.bar()   # the main waves only (named barrier of waves 0..7: the helpers run the shared down meanwhile)
                 wt = hx.lload(sm + O_WTS + pk * 4, F32)
                 rowb = (tl < 8).select(sm + DNU_STG0 + tl * PALW, sm + DNU_STG1 + (tl - 8) * PALW)
-                B = [(ldb_l(rowb, ks, l), hx.lload(rowb + 640 + ks * 4, I32)) for ks in range(DNU)]
+                B = [(ldb_l(rowb, ks, l), hx.lload(rowb + MROW + ks * 4, I32)) for ks in range(DNU)]
                 for it in range(ntw):
                     tt = t_lo + ws + it * 8
                     cur = aq
@@ -3833,7 +3833,7 @@ def _dnt_entry(c, e, n, pk, ui, t_lo, ntw, l):
     hx.bar()   # the main waves only
     wt = hx.lload(sm + O_WTS + pk * 4, F32)
     rowb = (tl < 8).select(sm + DNU_STG0 + tl * PALW, sm + DNU_STG1 + (tl - 8) * PALW)
-    B = [(ldb_l(rowb, ks, l), hx.lload(rowb + 640 + ks * 4, I32)) for ks in range(DNU)]
+    B = [(ldb_l(rowb, ks, l), hx.lload(rowb + MROW + ks * 4, I32)) for ks in range(DNU)]
     for it3 in range((ntw + (NB - 1)) // NB):   # NB tiles a trip: every ring slot static (slot q = tile it3 NB + q)
         for q in range_constexpr(NB):
             it = it3 * NB + q
@@ -3891,7 +3891,7 @@ def _dnt_unit(c, e, n, pk, ui, t0_, l):
     hx.bar()
     wt = hx.lload(sm + O_WTS + pk * 4, F32)
     rowb = (tl < 8).select(sm + DNU_STG0 + tl * PALW, sm + DNU_STG1 + (tl - 8) * PALW)
-    B = [(ldb_l(rowb, ks, l), hx.lload(rowb + 640 + ks * 4, I32)) for ks in range(DNU)]
+    B = [(ldb_l(rowb, ks, l), hx.lload(rowb + MROW + ks * 4, I32)) for ks in range(DNU)]
     nxt = I32(0)
     for it in range_constexpr(T):
         q = it % NB
@@ -4079,7 +4079,7 @@ def dn_union_q(c, TR):
             hx.bar()   # the main waves only (the helpers run the shared down meanwhile)
             wt = hx.lload(sm + O_WTS + pk * 4, F32)
             rowb = (tl < 8).select(sm + DNU_STG0 + tl * PALW, sm + DNU_STG1 + (tl - 8) * PALW)
-            B = [(ldb_l(rowb, ks, l), hx.lload(rowb + 640 + ks * 4, I32)) for ks in range(DNU)]
+            B = [(ldb_l(rowb, ks, l), hx.lload(rowb + MROW + ks * 4, I32)) for ks in range(DNU)]
             nxt = I32(0)
             for it in range_constexpr(DNQ_TILES):
                 tt = t0_ + it * 8
@@ -4228,7 +4228,7 @@ def dn_union_qh(c, TR):
         kb = kb + 1
         wt = hx.lload(sm + O_WTS + pk * 4, F32)
         rowb = (tl < 8).select(sm + DNQH_STG0 + tl * PALW, sm + DNQH_STG1 + (tl - 8) * PALW)
-        B = [(ldb_l(rowb, ks, l), hx.lload(rowb + 640 + ks * 4, I32)) for ks in range(DNU)]
+        B = [(ldb_l(rowb, ks, l), hx.lload(rowb + MROW + ks * 4, I32)) for ks in range(DNU)]
         nxt = I32(0)
         for it in range_constexpr(DNQ_TILES):
             tt = t0_ + it * 8
@@ -4274,7 +4274,7 @@ def dn_union_shared(c, rr, TR):
         lds_tag_wait(sm + DNU_SHT + p * 4, c["mtag"], 4)   # (who 4: the union down's shared helpers)
     j = ws - 8
     rowb = sm + DNU_SHS + fx.min(tl, I32(NPS - 1)) * PALW
-    B = [(ldb_l(rowb, ks, l), hx.lload(rowb + 640 + ks * 4, I32)) for ks in range(DNU)]
+    B = [(ldb_l(rowb, ks, l), hx.lload(rowb + MROW + ks * 4, I32)) for ks in range(DNU)]
     ra = [lda8_l(sm + SHDL + (j * DNU + ks) * UNIT8, l) for ks in range(DNU)]
     acc = fx.Vector.filled(8, 0.0, F32)
     for ks in range_constexpr(DNU):
