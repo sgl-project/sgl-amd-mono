@@ -13,10 +13,7 @@ CASES = {
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops import (
-        sampling_top_p_fused_temp_top_p_softmax as fused_temp_top_p_softmax,
-    )
-    from sgl_amd_mono.minimax_m31.ops.sampling_top_p import top_p_mask
+    from sgl_amd_mono.minimax_m31.ops.sampling import top_p
 
     from .reference import probabilities
 
@@ -30,9 +27,9 @@ def check(case):
     expected = probabilities(logits, temp, p)
     if mask_only:
         # The caller slices large verification batches into 64-row tiles.
-        top_p_mask.__wrapped__(logits, p)
+        top_p.top_p_mask.__wrapped__(logits, p)
         actual = logits.softmax(-1)
         assert torch.isneginf(logits[:, 2:]).all()
     else:
-        actual = fused_temp_top_p_softmax(logits, temp, p, stride=1)
+        actual = top_p.fused_temp_top_p_softmax(logits, temp, p, stride=1)
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-5)
