@@ -496,7 +496,17 @@ MODELS = {
         # the launches cover MI350X only; the CI nodes are MI355X
         "gpus": ["mi350x"],
         "paths": {},
-        "kernel_tests": ["test/kernels/test_minimax_m31_ffn.py"],
+        "kernel_tests": [
+            "test/kernels/test_minimax_m31_ffn.py",
+            "test/kernels/test_ops.py",
+        ],
+        "standalone_ops": [
+            "gemm/bf16_n50016_k6144",
+            "gemm/concat_bf16",
+            "gemm/mxfp8",
+            "gemm/mxfp8_n50016_k6144",
+            "gemm/n200064_k256",
+        ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
         "microbench": [],
         "evals": [],
