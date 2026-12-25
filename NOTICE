@@ -50,3 +50,11 @@ The Ergo layer, stages, layout and reference check are adapted from
 vllm-project/vllm at 2573ec592e42ee0999a422a3b504ed876be29a96,
 Copyright contributors to the vLLM project, under the Apache License 2.0.
 Each adapted file names the corresponding source path in its header.
+
+The gfx950 operations under sgl_amd_mono/minimax_m31/ops are adapted
+from amd-kernels
+(https://github.com/Inferact/amd-kernels), Copyright contributors to the
+amd-kernels project. The FlyDSL buffer, launch and MFMA helpers are adapted
+from ROCm/aiter (amd-aiter 0.1.21.post2). Each file retains its license and
+copyright notices. The MIT license above also applies to common/tensor_shim.py,
+Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
