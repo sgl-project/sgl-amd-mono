@@ -447,6 +447,11 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   and runs `run_model.py` in it. The CI scripts come from the base branch; only
   the package and its tests come from the PR.
 - Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, unless the run pins one.
+  In the PR test a model's job takes the newest one main passes on instead (the nightly's
+  record, 14 days old at most), so that what SGLang broke since is not the PR's failure.
+  It stays on the newest when the code follows a newer one: the PR's title names SGLang,
+  AITER or FlyDSL, or its `test_contract.py` fails there on the model's packages
+  (`known-good.log` in the job's artifact). The report's Env says where a job's image differs.
 - Checkpoints: Hugging Face repos (`paths` in `models.py`), on each node's local disk
   (`$CI_NODE_SCRATCH/hf-models`). The weekly run downloads every model's to every
   node; after adding a model, or for a new or wiped node, run

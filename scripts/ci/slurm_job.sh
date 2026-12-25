@@ -9,7 +9,7 @@
 #
 # Environment (exported by slurm_launch.sh): CI_MODEL CI_CHECKS CI_MODE CI_HARNESS CI_REPO
 # CI_PR CI_PR_SHA CI_BASE_SHA CI_IMAGE CI_NODE_SCRATCH CI_RUN_DIR
-# CI_EXIT_FILE
+# CI_EXIT_FILE, and in the PR test CI_KNOWN_GOOD
 
 exec 2>&1   # some schedulers' batch --output captures stdout only
 set -uo pipefail
@@ -78,6 +78,17 @@ if ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
         [[ "$wait" == 0 ]] && { echo "cannot pull $CI_IMAGE"; exit 1; }
         echo "pull failed; retrying in ${wait}s"; sleep "$wait"
     done
+fi
+
+# A PR's model runs on the newest image main passes on, so that what SGLang broke since is
+# not the PR's failure, unless the PR's code reads SGLang names which that image lacks: its
+# contract test tells, in a container that has nothing of the node but the PR's checkout.
+if [[ -n "${CI_KNOWN_GOOD:-}" && "$CI_KNOWN_GOOD" != "$CI_IMAGE" ]] \
+    && timeout 1800 docker run --rm --name "$NAME-contract" --network none -v "$WS/pr:/pr:ro" -w /pr "$CI_KNOWN_GOOD" \
+        timeout -s KILL 300 python3 -m pytest -p no:cacheprovider test/unit/test_contract.py \
+        -k "$(python3 "$WS/harness/scripts/ci/models.py" contract "$CI_MODEL")" > "$WS/out/known-good.log" 2>&1; then
+    CI_IMAGE="$CI_KNOWN_GOOD"
+    echo "[mono-ci-job] image=$CI_IMAGE, the newest main passes on"
 fi
 
 # The model's checkpoints (models.py's paths; all: every model's), downloaded to the
