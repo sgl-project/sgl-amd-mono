@@ -24,10 +24,8 @@ An entry's fields, and the check each feeds:
 draft's (a draft can be another model's), as SGLang names them: a PR that only changes
 registered specs runs the models that use them.
 
-An entry the nodes cannot serve (``blocked``: why, such as a checkpoint not on the
-Hugging Face Hub; or a GPU they do not have) still runs its kernel tests; the report
-names what it could not run. A checkpoint in ``paths`` that a job cannot download
-fails its server checks.
+An entry the nodes cannot serve (``blocked``: why; or a GPU they do not have) still
+runs its kernel tests; the report names what it could not run.
 """
 
 # The CI nodes' GPU.
@@ -639,12 +637,9 @@ if __name__ == "__main__":
     # `python3 models.py paths MODEL|all`: the checkpoints (Hugging Face repo IDs) of a
     # model, or of every model, that the CI nodes can serve
     if len(sys.argv) == 3 and sys.argv[1] == "paths":
-        repos = {}  # a dict for its order
-        for k, m in MODELS.items():
-            if sys.argv[2] in (k, "all") and not m.get("blocked"):
-                if GPU in m.get("gpus", [GPU]):
-                    repos |= dict.fromkeys(m.get("paths", {}).values())
-        print(" ".join(repos))
+        served = [m for k, m in MODELS.items() if sys.argv[2] in (k, "all")]
+        served = [m["paths"] for m in served if not m.get("blocked")]
+        print(*sorted({repo for paths in served for repo in paths.values()}))
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
     # run's matrix, as JSON: [{model, checks}], the checks comma-separated. Without
     # --models: `common`, the models marked ``nightly`` and, in the weekly run,

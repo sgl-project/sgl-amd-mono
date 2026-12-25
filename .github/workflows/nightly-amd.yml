@@ -10,8 +10,6 @@ name: Nightly (AMD)
 # Saturday's weekly run measures server-speed and every benchmark, monokernels on
 # and off, at every kernel width; its off results become the monokernel-off
 # reference (monokernel_off_ref) the nightly and the PR test read until the next one.
-# It also downloads every model's checkpoints to each node, as a dispatch with `download`
-# does: after a model is added, or for a new or wiped node.
 
 on:
   schedule:
@@ -32,7 +30,7 @@ on:
         type: boolean
         default: false
       download:
-        description: "Only download every model's checkpoints to each CI node; no tests"
+        description: "Only download every model's checkpoints to each CI node (after adding a model, or for a new or wiped node)"
         type: boolean
         default: false
       image:
@@ -97,16 +95,16 @@ jobs:
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
           echo "image: $IMAGE"
 
+  # Every model's checkpoints on every node, so that a test job does not wait for them
   download:
     needs: plan
-    if: inputs.download || github.event.schedule == '17 5 * * 6'
+    if: inputs.download || needs.plan.outputs.mode == 'weekly'
     name: download (${{ matrix.node }})
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
     timeout-minutes: 1440
     strategy:
       fail-fast: false
       matrix:
-        # the CI's nodes (slurm_launch.sh)
         node: [crsuse2-m2m-v3-010, crsuse2-m2m-v3-022, crsuse2-m2m-v3-060, crsuse2-m2m-v3-123]
     env:
       CI_NODE: ${{ matrix.node }}
@@ -121,12 +119,7 @@ jobs:
           sparse-checkout: scripts/ci
           persist-credentials: false
 
-      - name: Download on the CI node
-        run: bash harness/scripts/ci/slurm_launch.sh all download
-
-      - name: Cancel the cluster job
-        if: cancelled()
-        run: scancel --name "sgl-amd-mono-ci-${{ github.run_id }}-all-${{ matrix.node }}" || true
+      - run: bash harness/scripts/ci/slurm_launch.sh all download
 
   test:
     needs: plan

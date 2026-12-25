@@ -278,10 +278,10 @@ holding both GPU runners for hours:
 `scope.py` maps a PR's changed files to models (`models.py`) and gives each its
 checks (the table above). The PR test runs every entry but those with
 `"pr": False`: a model InferenceX lists as deprecated (DeepSeek-V4-Pro, Kimi-K3),
-one InferenceX does not benchmark (Qwen3.8-2.4T-A95B), one whose kernel cases run
-under another entry (GLM-5.3 MXFP4 TP8), or a `blocked` one without kernel tests of
-its own (Kimi-K3 Quark). Entries with kernel tests but no recipe the nodes can serve
-(Muse-Spark, MiniMax-M3.1-Flash) stay in; their server checks warn. A dispatch with
+one InferenceX does not benchmark (Qwen3.8-2.4T-A95B), or one whose kernel
+cases run under another entry (GLM-5.3 MXFP4 TP8, Kimi-K3 Quark). Entries with
+kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash)
+stay in; their server checks warn. A dispatch with
 `models` still runs it, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs every check;
@@ -403,10 +403,9 @@ GPQA, AIME26 and MMMU-Pro have too few questions to gate on (GPQA gates only in 
 PR with `run-ci-extra`), so a score more than its `warn` margin below the off
 run's is a warning, as is a slowdown with the monokernels on.
 
-Warnings do not fail it: a GPU the nodes do not have, a model the CI cannot serve yet
-(`blocked`: its SGLang support has not merged, its checkpoint is not on the Hub), a
-benchmark the CI cannot run yet, a model package without a `README.md` (Doc), or
-a model package `models.py` does not list yet (New model).
+Warnings do not fail it: a GPU the nodes do not have, a model whose SGLang support
+has not merged (`blocked`), a benchmark the CI cannot run yet, a model package without
+a `README.md` (Doc), or a model package `models.py` does not list yet (New model).
 Until the CI covers a check, the author runs it and gives the results in the PR,
 and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
 (sgl-eval does not run them); SWE-bench Verified stays with the author.
@@ -445,22 +444,18 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   and runs `run_model.py` in it. The CI scripts come from the base branch; only
   the package and its tests come from the PR.
 - Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, unless the run pins one.
-- Checkpoints: Hugging Face repos (`paths` in `models.py`: env var -> repo ID).
-  A job that starts a server first downloads them into the node's model cache
-  (`$CI_NODE_SCRATCH/hf-models`, local disk; files already there are not fetched
-  again), before any PR code runs, and links `ready/<repo ID>` to the snapshot once
-  it is complete. The test container mounts the cache read-only and serves that
-  path. If a repo cannot be downloaded, the server checks fail. The weekly run
-  downloads every model's repos to every node ahead of the tests; after adding a
-  model, or for a new or wiped node, run
-  `gh workflow run nightly-amd.yml -f download=true`.
+- Checkpoints: Hugging Face repos (`paths` in `models.py`), on each node's local disk
+  (`$CI_NODE_SCRATCH/hf-models`). The weekly run downloads every model's to every
+  node; after adding a model, or for a new or wiped node, run
+  `gh workflow run nightly-amd.yml -f download=true`. A test job downloads what its
+  model still lacks, and fails if it cannot.
 - GPQA is a gated dataset: the job fills its cache with the token in
   `~/.sgl_amd_mono_ci/hf_token` on the runner account, before any PR code runs.
 
 ## Adding a model
 
 Add an entry to `MODELS` in `models.py`: its packages, the server (a recipe module
-under `test/e2e` and its argument list), its checkpoints' Hugging Face repo IDs, its
+under `test/e2e` and its argument list), its checkpoints' Hugging Face repos, its
 kernel and server tests, timing scripts, accuracy benchmarks and concurrencies
 (`gate_concurrency`: the ones its launches cover). The top of `models.py` says
 which check each field feeds.

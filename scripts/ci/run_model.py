@@ -79,8 +79,6 @@ from report import (  # noqa: E402
 )
 
 PORT = 31000
-# <repo ID> links to the checkpoint slurm_job.sh downloaded.
-MODELS_READY = "/hf-models/ready"
 LAUNCH_TIMEOUT = 3600
 SGL_EVAL = "sgl-eval==0.1.3"
 # Trial runs of the CI itself: fewer examples a benchmark, other concurrencies.
@@ -317,9 +315,8 @@ class Run:
         }
         self.installed = None  # the checkout install() last installed
         self.install_failed = {}  # checkout -> why its install failed
-        self.missing = []  # the checkpoints the job could not download
         for k, v in self.m.get("paths", {}).items():
-            os.environ[k] = v
+            os.environ[k] = f"/hf-models/ready/{v}"  # slurm_job.sh downloaded it
 
     # -- plumbing -------------------------------------------------------------
 
@@ -476,15 +473,6 @@ class Run:
             return f"the launches cover {', '.join(self.m['gpus'])} only; CI nodes are {GPU}"
         if not self.m.get("paths") or not ("recipe" in self.m or "args" in self.m):
             return "no checkpoint or serving recipe on the CI nodes"
-        # Each checkpoint is a Hugging Face repo that slurm_job.sh downloaded into the
-        # node's model cache, at a path that does not change with the repo's revision.
-        for k, repo in self.m["paths"].items():
-            if os.path.isdir(f"{MODELS_READY}/{repo}"):
-                os.environ[k] = f"{MODELS_READY}/{repo}"
-            else:
-                self.missing.append(repo)
-        if self.missing:
-            return f"the job could not download {', '.join(self.missing)} (its log says why)"
         return None
 
     def serve(self, side, mono=True):
@@ -699,16 +687,12 @@ class Run:
         model and server recipe: the latest weekly run's off-side result. The
         weekly run writes it, the PR test and the nightly read it. None on a trial
         run (MONO_CI_NUM_EXAMPLES): its few examples neither read nor write it.
-        The checkpoints' revisions are part of the key (ready/<repo> links to one).
         For a benchmark the model has ``eval_args`` for, all of the benchmark's
         sgl-eval arguments are part of the key: a reference measured with others
         is not read."""
         if NUM_EXAMPLES:
             return None
-        key = [
-            self.recipe(),
-            [os.path.realpath(os.environ[k]) for k in self.m["paths"]],
-        ]
+        key = self.recipe()
         if self.m.get("eval_args", {}).get(name):
             key = [key, eval_args(self.m, name)]
         recipe = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
@@ -846,11 +830,7 @@ class Run:
                 continue
             t0 = time.time()
             try:
-                if self.missing and "server" in name:
-                    # not a warning: the PR would pass with its server untested
-                    state, detail = FAIL, why
-                else:
-                    state, detail = getattr(self, name.replace("-", "_"))(why)
+                state, detail = getattr(self, name.replace("-", "_"))(why)
             except Exception as e:  # an install that failed, a step that raised
                 state, detail = FAIL, f"`{type(e).__name__}: {e}`"
             res[name] = {
@@ -863,8 +843,7 @@ class Run:
             # A PR test stops at its first failed check: a PR whose server does not
             # start fails in minutes, not after its kernel tests and the base side.
             # The nightly and weekly run every check.
-            # (a missing checkpoint is not the PR's: its kernel tests still run)
-            if state == FAIL and a.mode == "pr" and not self.missing:
+            if state == FAIL and a.mode == "pr":
                 failed = name
         self.image_baked_fixed_on_main()
         self.save()

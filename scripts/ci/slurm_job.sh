@@ -38,7 +38,7 @@ echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL checks=${CI
 finish() {
     local rc=$?
     tar czf "$CI_RUN_DIR/out.tgz" -C "$WS/out" . 2>/dev/null || true
-    docker rm -f "$NAME" "$NAME-dl" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
     # The container wrote as root; remove its files from inside one (never pulling).
     { docker image inspect "$CI_IMAGE" >/dev/null 2>&1 \
         && docker run --rm -v "$CI_NODE_SCRATCH:/s" "$CI_IMAGE" rm -rf "/s/job-$JOB_ID" >/dev/null 2>&1; } \
@@ -80,66 +80,41 @@ if ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
     done
 fi
 
-# The model's checkpoints (Hugging Face repos, models.py's paths), downloaded into
-# the node's model cache before any PR code runs. The test container mounts that
-# cache read-only, so a PR cannot change the weights a later job loads. Only a job
-# that starts a server needs them; the nightly workflow's download jobs (CI_MODEL=all)
-# fill a node ahead of the tests. ready/<repo> links to a snapshot once all its
-# files are in; run_model.py serves that path and fails the server checks without one.
+# The model's checkpoints (models.py's paths; all: every model's), downloaded to the
+# node before any PR code runs. ready/<repo> links to a whole snapshot, which
+# run_model.py serves. The test container mounts them read-only: a PR cannot change
+# the weights a later job loads.
 MODEL_CACHE="$CI_NODE_SCRATCH/hf-models"
 mkdir -p "$MODEL_CACHE"
 repos="$(python3 "$WS/harness/scripts/ci/models.py" paths "$CI_MODEL")"
-limit=3h; [[ "$CI_MODEL" == all ]] && limit=15h
-if [[ -n "$repos" && ( "${CI_CHECKS:-}" == *server* || "$CI_MODEL" == all ) ]]; then
-    echo "[mono-ci-job] checkpoints: $repos $(date -u +%FT%TZ)"
-    # shellcheck disable=SC2086  # one argument a repo ID
-    timeout -k 60 "$limit" docker run --rm --name "$NAME-dl" --network host -v "$MODEL_CACHE:/hf-models" \
+if [[ -n "$repos" && "$CI_CHECKS" =~ server|download ]]; then
+    # shellcheck disable=SC2086  # one argument a repo
+    docker run --rm --name "$NAME-dl" --network host -v "$MODEL_CACHE:/hf-models" \
         --env-file <(printf 'HF_TOKEN=%s\n' "$(tr -d '[:space:]' < "$HF_TOKEN_FILE" 2>/dev/null)") \
         "$CI_IMAGE" python3 -c '
-import glob, os, sys, time
-from huggingface_hub import HfApi, scan_cache_dir, snapshot_download
-for part in glob.glob("/hf-models/hub/*/blobs/*.incomplete"):  # of a cancelled job
-    os.remove(part)
-served = {}
+import os, sys
+from huggingface_hub import HfApi, snapshot_download
+missing = False
 for repo in sys.argv[1:]:
     ready = f"/hf-models/ready/{repo}"
-    for wait in 30, 120, 0:
-        try:
-            # by commit: without the Hub, snapshot_download would return a partial
-            # cached snapshot instead of failing
-            info = HfApi().model_info(repo, files_metadata=True)
-            sha = info.sha
-            snap = snapshot_download(repo, revision=sha, cache_dir="/hf-models/hub", max_workers=16)
-            if any(os.path.getsize(f"{snap}/{f.rfilename}") != f.size for f in info.siblings):
-                raise OSError("incomplete snapshot")
-            break
-        except Exception as e:
-            print(f"[mono-ci-job] cannot download {repo}: {type(e).__name__}: {e}", flush=True)
-            time.sleep(wait)
-    else:
+    try:
+        # by commit: without the Hub, snapshot_download would return a partial
+        # cached snapshot instead of failing
+        sha = HfApi().model_info(repo).sha
+        snap = snapshot_download(repo, revision=sha, cache_dir="/hf-models/hub", max_workers=16)
+    except Exception as e:
+        print(f"[mono-ci-job] cannot download {repo}: {type(e).__name__}: {e}")
+        missing |= not os.path.isdir(ready)  # else the node has an earlier download
         continue
     os.makedirs(os.path.dirname(ready), exist_ok=True)
-    if os.path.lexists(ready + ".tmp"):
-        os.remove(ready + ".tmp")
-    os.symlink(os.path.relpath(snap, os.path.dirname(ready)), ready + ".tmp")
-    os.replace(ready + ".tmp", ready)
-    print(f"[mono-ci-job] {repo}: {sha}", flush=True)
-    served[repo] = sha
-# the disk does not hold several revisions of every model
-cache = scan_cache_dir("/hf-models/hub")
-old = [r.commit_hash for c in cache.repos if c.repo_id in served
-       for r in c.revisions if r.commit_hash != served[c.repo_id]]
-cache.delete_revisions(*old).execute()
-' $repos || docker rm -f "$NAME-dl" >/dev/null 2>&1 || true
-    echo "[mono-ci-job] checkpoints done $(date -u +%FT%TZ); $(df -h --output=avail "$MODEL_CACHE" | tail -1) free"
+    if os.path.islink(ready):
+        os.remove(ready)
+    os.symlink(os.path.relpath(snap, os.path.dirname(ready)), ready)
+    print(f"[mono-ci-job] {repo}: {sha}")
+sys.exit(missing)
+' $repos
 fi
-if [[ "$CI_MODEL" == all ]]; then
-    rc=0
-    for repo in $repos; do
-        [[ -d "$MODEL_CACHE/ready/$repo" ]] || { echo "[mono-ci-job] missing: $repo"; rc=1; }
-    done
-    exit "$rc"
-fi
+[[ "$CI_CHECKS" == download ]] && exit 0
 
 docker run -d --name "$NAME" \
     --network host --ipc host \
