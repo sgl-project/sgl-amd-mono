@@ -234,8 +234,9 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     # OP_KS: out_proj K parts staged one after the other (og [S][6144 / OP_KS]; S = 32:
     # three parts keep the weights in registers); OG_BATCH: og polls per round
     if block_fp8:
-        OP_KS = 1
-        S_OG = act_stride(GDN_VAL_DIM)
+        # the bf16 og rows of S > 8 do not fit the LDS whole: staged in K parts
+        OP_KS = 1 if NT <= 8 else 2
+        S_OG = act_stride(GDN_VAL_DIM // OP_KS)
         OG_BATCH = 8
     elif QB:
         OP_KS = 1 if NT <= 8 else 2
@@ -2435,25 +2436,35 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 """The native FP8 checkpoint's row-major BF16 out projection."""
                 if bid < LY.OUT_RG:
                     rw = _rsrc(ptr(layer, LY.P_OUT))
-                    CPW = GDN_VAL_DIM // 64 // WAVES
+                    KP = GDN_VAL_DIM // OP_KS  # K elements of one staged part
+                    CPW = KP // 64 // WAVES
                     acc = zero_acc()
-                    stage_bf16_mb(
-                        mb(layer, "og"), GDN_VAL_DIM, ACT, S_OG, batch=OG_BATCH
-                    )
-                    for j0 in range_constexpr(0, CPW, 3):
-                        units = [
-                            unit_bf16(
-                                rw,
-                                bid,
-                                wave * CPW + j,
-                                GDN_VAL_DIM // 64,
-                                bcol(ACT, S_OG, (wave * CPW + j) * 32),
-                                row_major=True,
-                            )
-                            for j in range(j0, min(j0 + 3, CPW))
-                        ]
-                        acc = mma_units(acc, units)
-                        _pin(acc, mem=True)
+                    for hh in range_constexpr(OP_KS):
+                        if const_expr(hh > 0):
+                            gpu.barrier()  # every wave is done with the previous part
+                        stage_bf16_mb(
+                            mb(layer, "og"),
+                            KP,
+                            ACT,
+                            S_OG,
+                            batch=OG_BATCH,
+                            row_elems=GDN_VAL_DIM,
+                            elem0=hh * KP,
+                        )
+                        for j0 in range_constexpr(0, CPW, 3):
+                            units = [
+                                unit_bf16(
+                                    rw,
+                                    bid,
+                                    hh * (KP // 64) + wave * CPW + j,
+                                    GDN_VAL_DIM // 64,
+                                    bcol(ACT, S_OG, (wave * CPW + j) * 32),
+                                    row_major=True,
+                                )
+                                for j in range(j0, min(j0 + 3, CPW))
+                            ]
+                            acc = mma_units(acc, units)
+                            _pin(acc, mem=True)
                     store_acc(acc)
                     gpu.barrier()
                     combine_rows(
