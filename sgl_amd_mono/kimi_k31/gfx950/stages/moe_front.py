@@ -571,7 +571,7 @@ GROUP_ROWS = 4
 HEAD_SLOTS = (
     E // 64 + 1
 )  # a lane's sorted candidates and the spent lane's pad, (key, tie word) each
-GROUP_MAX_ROWS = 128
+GROUP_MAX_ROWS = 320
 
 
 def route_groups(m):
@@ -607,15 +607,16 @@ def tail_mode(opt, m, sort, gf, nf, n_s):
 def groups_apply(on, m, sort, n_f, n_s):
     """Whether the bucket's group bit (``on``: opt & ``groups_bit(m)``) applies to a build of m rows with
     ``sort``, n_f front tasks (on the last CTAs) and n_s shared down tasks: the groups on CTAs 0 ..
-    route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs, the shared down tasks after them
-    in one round."""
+    route_groups(m) - 1 clear of the front's tasks and of the situ rows' CTAs (which loop over CTAs
+    n_g .. BLOCKS - 1 when n_g + m > BLOCKS), the shared down tasks after them in one round."""
     n_g = route_groups(m)
     return bool(
         on
         and sort == "aux16"
         and m <= GROUP_MAX_ROWS
         and n_g + n_s <= BLOCKS
-        and n_g <= BLOCKS - max(n_f, m)
+        and n_g <= BLOCKS - n_f
+        and n_g < BLOCKS
     )
 
 
