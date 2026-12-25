@@ -11,12 +11,13 @@
 # itself; from here it takes only this directory, the base branch's CI scripts.
 #
 # Usage: slurm_launch.sh MODEL CHECKS   (CHECKS: the job's checks, comma-separated;
-#        see run_model.py --checks. Not needed with CI_STAGE_ONLY)
+#        see run_model.py --checks)
+#        CI_NODE=<node> slurm_launch.sh all download   downloads every model's
+#        checkpoints to that node, and runs no check
 #
 # Runner environment (its .env):
 #   SLURM_PARTITION, SLURM_ACCOUNT, SLURM_QOS
-#   CI_NODE_SCRATCH  node-local directory for the checkouts, model mirror and cache
-#   CI_MODEL_ROOT    the checkpoints' root on shared storage (models.py's paths)
+#   CI_NODE_SCRATCH  node-local directory for the checkouts and the cache (HF models among them)
 # Job environment (the workflow): CI_IMAGE, CI_PR, CI_PR_SHA, CI_BASE_SHA (the PR's
 #   merge-base), CI_RESULTS (where to unpack the results; default
 #   $GITHUB_WORKSPACE/results/MODEL), CI_MODE (pr, the default; nightly or weekly:
@@ -33,7 +34,7 @@ set -euo pipefail
 
 MODEL="${1:?usage: slurm_launch.sh MODEL CHECKS}"
 CHECKS="${2:-}"
-if [[ -z "$CHECKS" && -z "${CI_STAGE_ONLY:-}" ]]; then
+if [[ -z "$CHECKS" ]]; then
     echo "usage: slurm_launch.sh MODEL CHECKS" >&2
     exit 2
 fi
@@ -41,7 +42,6 @@ fi
 : "${SLURM_ACCOUNT:?set in the runner environment}"
 : "${SLURM_QOS:?set in the runner environment}"
 : "${CI_NODE_SCRATCH:?set in the runner environment}"
-: "${CI_MODEL_ROOT:?set in the runner environment}"
 : "${CI_IMAGE:?}" "${CI_PR_SHA:?}" "${CI_BASE_SHA:?}"
 CI_RESULTS="${CI_RESULTS:-${GITHUB_WORKSPACE:?}/results/$MODEL}"
 TIME_LIMIT="${TIME_LIMIT:-16:00:00}"
@@ -55,32 +55,30 @@ fi
 # v3-022, shared with SGLang's scheduled MI35x jobs (a few short jobs a day). The
 # partition is also Miles' CI's, so keep the scheduler off its nodes.
 SLURM_EXCLUDE=crsuse2-m2m-v3-025,crsuse2-m2m-v3-090
-# An 8-GPU job takes a whole node (--exclusive), whichever of the four is free. A
-# smaller job asks for its GPUs only and shares v3-022 or v3-123 with others; the
-# other two are kept for whole-node jobs, which would otherwise wait for small jobs
-# to end on every node (SGLang's CI keeps v3-010 the same way).
+# An 8-GPU job takes a whole node, whichever of the four is free. A smaller one shares
+# v3-022 or v3-123; the other two are kept for whole-node jobs, which would otherwise
+# wait for small jobs to end on every node.
 WHOLE_NODE_ONLY=crsuse2-m2m-v3-010,crsuse2-m2m-v3-060
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CI_GPUS="$(python3 "$SCRIPT_DIR/models.py" gpus "$MODEL")"
-# server-speed gates on a few percent of TPOT: no neighbours on the node. For a
-# model of fewer GPUs it is a job of its own, after one that runs the other checks
-# (run_model.py --speed). This script runs once for each: CI_SPEED_AFTER, set for
-# the second, is the first one's out.tgz.
+# server-speed gates on a few percent, so it has no neighbours on the node. For a model of
+# fewer GPUs it is a job of its own, after one that runs the other checks (run_model.py
+# --speed). This script runs once for each: CI_SPEED_AFTER, set for the second, is the
+# first one's out.tgz.
 CI_SPEED=with
 if [[ -n "${CI_SPEED_AFTER:-}" ]]; then
     CI_SPEED=only CI_GPUS=8
 elif (( CI_GPUS < 8 )); then
     CI_SPEED=later
 fi
-SPEED_LATER=75   # run_model.py's exit code when server-speed has to run
 if (( CI_GPUS == 8 )); then
     SBATCH_GPUS=(--exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE")
 else
     SBATCH_GPUS=(--gres="gpu:$CI_GPUS" --exclude="$SLURM_EXCLUDE,$WHOLE_NODE_ONLY")
 fi
 # The workflow's cleanup step cancels by this name.
-JOB_NAME="sgl-amd-mono-ci-${GITHUB_RUN_ID:-0}-${MODEL}"
+JOB_NAME="sgl-amd-mono-ci-${GITHUB_RUN_ID:-0}-${MODEL}${CI_NODE:+-$CI_NODE}"
 RUN_DIR="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/runs/${JOB_NAME}-${GITHUB_RUN_ATTEMPT:-1}${CI_SPEED_AFTER:+-speed}"
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR"
@@ -147,7 +145,7 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     : > "$LOG"
     rm -f "$CI_EXIT_FILE"
     JOB_ID="$(sbatch --parsable -p "$SLURM_PARTITION" -A "$SLURM_ACCOUNT" -q "$SLURM_QOS" \
-        -N1 "${SBATCH_GPUS[@]}" -t "$TIME_LIMIT" \
+        -N1 "${SBATCH_GPUS[@]}" ${CI_NODE:+-w "$CI_NODE"} -t "$TIME_LIMIT" \
         -J "$JOB_NAME" --output "$LOG" "$CI_HARNESS/slurm_job.sh")"
     JOB_ID="${JOB_ID%%;*}"
     echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL gpus=$CI_GPUS checks=$CHECKS image=$CI_IMAGE"
@@ -186,7 +184,7 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     if [[ -s "$CI_EXIT_FILE" ]]; then
         collect
         rc="$(tr -dc 0-9 < "$CI_EXIT_FILE")"
-        if [[ "$CI_SPEED" == later && "$rc" == "$SPEED_LATER" ]]; then
+        if [[ "$CI_SPEED" == later && "$rc" == 75 ]]; then  # run_model.py SPEED_LATER
             echo "Job $JOB_ID ran the other checks; server-speed runs next, alone on a node"
             exec env CI_SPEED_AFTER="$RUN_DIR/out.tgz" bash "$SCRIPT_DIR/slurm_launch.sh" "$MODEL" "$CHECKS"
         fi

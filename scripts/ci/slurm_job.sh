@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 # Body of one slurm_launch.sh job: one model's checks on an MI355X node.
 #
-# An 8-GPU job holds the node whole; a smaller one shares it with other jobs of
-# this CI. Each job runs in its own container, named after the job, that sees
-# only the GPUs the scheduler gave the job (their render devices) and has its own
-# network and IPC namespaces, so the servers' and the tests' fixed ports and
-# shared memory cannot collide.
-# The jobs share the node's checkpoint mirror and the dataset and pip caches.
+# An 8-GPU job holds the node; a smaller one shares it with other jobs of this CI. Its
+# container sees only the job's GPUs and has its own network and IPC namespaces, so the
+# servers' and tests' fixed ports and shared memory do not collide.
 #
 # Fetches the PR and base commits onto node-local scratch (the shared home is too
 # slow to hold checkouts), copies in the CI scripts the runner checked out from
@@ -15,18 +12,16 @@
 # out/ (result.json, logs) goes back to $CI_RUN_DIR/out.tgz on shared storage.
 #
 # Environment (exported by slurm_launch.sh): CI_MODEL CI_CHECKS CI_MODE CI_HARNESS CI_REPO
-# CI_PR CI_PR_SHA CI_BASE_SHA CI_IMAGE CI_NODE_SCRATCH CI_MODEL_ROOT CI_RUN_DIR
+# CI_PR CI_PR_SHA CI_BASE_SHA CI_IMAGE CI_NODE_SCRATCH CI_RUN_DIR
 # CI_EXIT_FILE CI_GPUS CI_SPEED CI_SPEED_AFTER
 
 exec 2>&1   # some schedulers' batch --output captures stdout only
 set -uo pipefail
 
 : "${CI_MODEL:?}" "${CI_HARNESS:?}" "${CI_REPO:?}" "${CI_PR_SHA:?}" "${CI_BASE_SHA:?}"
-: "${CI_IMAGE:?}" "${CI_NODE_SCRATCH:?}" "${CI_MODEL_ROOT:?}" "${CI_RUN_DIR:?}" "${CI_EXIT_FILE:?}"
+: "${CI_IMAGE:?}" "${CI_NODE_SCRATCH:?}" "${CI_RUN_DIR:?}" "${CI_EXIT_FILE:?}" "${CI_GPUS:?}"
 JOB_ID="${SLURM_JOB_ID:-${SPUR_JOB_ID:-$$}}"
-# A fresh one per attempt: a requeued job must not run what the last attempt's
-# container could have written.
-WS="$(mkdir -p "$CI_NODE_SCRATCH" && mktemp -d "$CI_NODE_SCRATCH/job-$JOB_ID.XXXXXX")" || exit 1
+WS="$CI_NODE_SCRATCH/job-$JOB_ID"
 CACHE="$CI_NODE_SCRATCH/cache"
 NAME="sgl-amd-mono-ci-$JOB_ID"
 # The CI's HF token (read access to gated datasets such as GPQA), if the runner
@@ -42,25 +37,21 @@ MONOKERNEL_OFF_REF_SHARED="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/monokernel_o
 MONOKERNEL_OFF_REF_MOUNT=ro
 [[ "${CI_MODE:-pr}" == weekly ]] && MONOKERNEL_OFF_REF_MOUNT=rw
 
-CI_GPUS="${CI_GPUS:-8}"
-
 echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL gpus=$CI_GPUS checks=${CI_CHECKS:-} image=$CI_IMAGE $(date -u +%FT%TZ)"
 
 finish() {
     local rc=$?
-    [[ -z "${CID:-}" ]] || docker rm -f "$CID" >/dev/null 2>&1 || true
-    [[ -z "${NET:-}" ]] || docker network rm "$NET" >/dev/null 2>&1 || true
-    # (out/ is the PR's to write: files only, as a link would name one of another job
-    # or of the runner host, where this is unpacked and uploaded)
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    docker network rm "$NAME" >/dev/null 2>&1 || true
+    # Files only: the PR writes out/, and a link in it could name a file of the runner
+    # host, where this is unpacked and uploaded.
     [[ -L "$WS/out" ]] || (cd "$WS/out" && find . -type f -print0 | tar czf "$CI_RUN_DIR/out.tgz" --null -T -) 2>/dev/null || true
     # The container wrote as root; remove its files from inside one (never pulling).
     { docker image inspect "$CI_IMAGE" >/dev/null 2>&1 \
-        && docker run --rm -v "$CI_NODE_SCRATCH:/s" "$CI_IMAGE" rm -rf "/s/${WS##*/}" >/dev/null 2>&1; } \
+        && docker run --rm -v "$CI_NODE_SCRATCH:/s" "$CI_IMAGE" rm -rf "/s/job-$JOB_ID" >/dev/null 2>&1; } \
         || rm -rf "$WS" 2>/dev/null || true
     echo "$rc" > "$CI_EXIT_FILE"
     echo "[mono-ci-job] exit $rc $(date -u +%FT%TZ)"
-    # 75 (run_model.py SPEED_LATER) is no failure, and accounting would call it one
-    [[ "$rc" != 75 ]] || exit 0
 }
 trap finish EXIT
 set -e
@@ -74,129 +65,50 @@ checkout() {  # DIR SHA: the commit's tree, fetched by SHA (a fork's PR head via
 }
 
 mkdir -p "$WS/out" "$WS/harness/scripts" "$CACHE"
-[[ "${CI_SPEED:-with}" != only ]] || tar xzf "$CI_SPEED_AFTER" -C "$WS/out"
+[[ "$CI_SPEED" != only ]] || tar xzf "$CI_SPEED_AFTER" -C "$WS/out"
 cp -a "$CI_HARNESS" "$WS/harness/scripts/ci"
-
-# The model's checkpoints, mirrored to local disk: shared storage reads too slowly
-# to load servers from. A mirror is redone when its source's config or index
-# changes; the container sees the mirror at the checkpoint's path (models.py's).
-# A checkpoint kept elsewhere on the cluster is named in the runner account's
-# CHECKPOINT_SOURCES file, one "<path in models.py> <where it is>" a line.
-MIRROR="$CI_NODE_SCRATCH/models"
-CHECKPOINT_SOURCES="${CHECKPOINT_SOURCES:-$HOME/.sgl_amd_mono_ci/checkpoint_sources}"
-mkdir -p "$MIRROR$CI_MODEL_ROOT"
-# Jobs on a node share the mirror: a job holds a shared lock on each of its
-# checkpoints while it runs, and one that has to copy a checkpoint takes its lock
-# exclusively, so it waits for the jobs that read it. A job holds the
-# checkpoint's gate while it takes that lock, so jobs that come later wait behind
-# a copy instead of keeping it from ever starting.
-mirror() {
-    local path=$1 dst="$MIRROR$1" src stamp lock gate
-    mkdir -p "$MIRROR/.locks$path"
-    exec {gate}> "$MIRROR/.locks$path/.gate" {lock}> "$MIRROR/.locks$path/.lock"
-    flock -x "$gate"
-    # (|| true: no sources file is fine, and a failed substitution would end the job under set -e)
-    src="$(awk -v p="$path" '$1 == p {print $2; exit}' "$CHECKPOINT_SOURCES" 2>/dev/null || true)"
-    src="${src:-$path}"
-    if [[ ! -d "$src" ]]; then
-        # downloaded straight to the mirror, or not on the cluster
-        [[ -d "$dst" ]] || echo "[mono-ci-job] no checkpoint at $src"
-    else
-        stamp="$(stat -c '%n %s %Y' "$src"/config.json "$src"/*.index.json 2>/dev/null || true)"
-        if [[ ! -f "$dst/.mirror" || "$(cat "$dst/.mirror")" != "$stamp" ]]; then
-            flock -x "$lock"
-            echo "[mono-ci-job] mirroring $src to $dst $(date -u +%FT%TZ)"
-            mkdir -p "$dst"
-            rm -f "$dst/.mirror"
-            # -L: a hub-cache snapshot is symlinks into its blobs. .cache: huggingface-cli's
-            # download metadata, not always readable by others
-            rsync -aL --delete --exclude .mirror --exclude .cache "$src/" "$dst/"
-            echo "$stamp" > "$dst/.mirror"
-            echo "[mono-ci-job] mirrored $src $(date -u +%FT%TZ)"
-        fi
-    fi
-    flock -s "$lock"
-    exec {gate}>&-
-}
-# CI_MODEL=all with CI_STAGE_ONLY: every checkpoint the library supports
-if [[ "$CI_MODEL" == all ]]; then
-    paths="$(python3 "$WS/harness/scripts/ci/models.py" checkpoints)"
-else
-    paths="$(python3 "$WS/harness/scripts/ci/models.py" paths "$CI_MODEL")"
-fi
-# in one order, so that two jobs never wait on each other's locks
-for path in $(printf '%s\n' $paths | sort -u); do
-    mirror "$path"
-done
-# CI_STAGE_ONLY=1: fill the mirror and stop (staging a node ahead of the CI)
-[[ -n "${CI_STAGE_ONLY:-}" ]] && exit 0
 
 checkout "$WS/pr" "$CI_PR_SHA"
 checkout "$WS/base" "$CI_BASE_SHA"
 
 mkdir -p "$MONOKERNEL_OFF_REF_SHARED"
 
-# The containers and networks of this CI, and SGLang's containers, whose job ended
-# without removing them (killed before its EXIT trap ran), and this job's own from before a requeue. A job that
-# holds the node removes all of them. Otherwise other jobs of ours may be running
-# on the node, so only a job that accounting reports ended (an empty answer may be
-# a live job; a long state is cut to 10 characters). By ID, as a requeued job's
-# new container has the old one's name.
-remove_ended() {
-    local kind id name state
-    while read -r kind id name; do
-        if [[ "$name" == "$NAME" ]]; then
-            state="this job before a requeue"
-        elif (( CI_GPUS == 8 )); then
-            state="this job holds the node"
-        else
-            state="$(sacct -n -j "${name##*[-_]}" -o State 2>/dev/null </dev/null | awk 'NF {print $1; exit}' || true)"
-            [[ "$state" =~ ^(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE) ]] || continue
-        fi
-        echo "[mono-ci-job] removing $kind $name ($id): $state"
-        if [[ "$kind" == container ]]; then
-            docker rm -f "$id" >/dev/null 2>&1 || true
-        else
-            docker network rm "$id" >/dev/null 2>&1 || true
-        fi
-    done < <({ docker ps -a --format 'container {{.ID}} {{.Names}}'
-               docker network ls --format 'network {{.ID}} {{.Name}}'; } | grep -E ' (sgl-amd-mono-ci-|ci_sglang_)[0-9]+$')
-}
-
-# The GPUs the scheduler gave this job: the job's own /dev/dri holds only their
-# render devices. The container is not in the job's cgroup, so it gets only these.
-shopt -s nullglob
+# The job's own /dev/dri holds only the GPUs the scheduler gave it. The container is not
+# in the job's cgroup, so it is given these devices one by one.
 DEVICES=(/dev/dri/renderD*)
-shopt -u nullglob
 if (( ${#DEVICES[@]} != CI_GPUS )); then
-    echo "ERROR: asked for $CI_GPUS GPUs, the job sees ${DEVICES[*]} (SPUR_JOB_GPUS=${SPUR_JOB_GPUS:-})"
+    echo "ERROR: asked for $CI_GPUS GPUs, the job sees ${DEVICES[*]}"
     exit 1
 fi
-echo "[mono-ci-job] GPUs ${SPUR_JOB_GPUS:-} -> ${DEVICES[*]}"
-# A running container of ours or of SGLang's CI that maps one of these GPUs belongs
-# to no live job: a killed job's, which accounting may not report ended yet and
-# which may hold no memory right now. Memory a removed container held can take a few
-# seconds to drop.
+echo "[mono-ci-job] GPUs: ${DEVICES[*]}"
+
+# This CI's containers and networks of jobs that ended without removing them. A job that
+# holds the node removes all; another one those of its own ID (a requeue) and of the jobs
+# that accounting reports ended.
+remove_ended() {
+    local kind name id
+    while read -r kind name; do
+        id="${name#sgl-amd-mono-ci-}" id="${id%-dl}"
+        (( CI_GPUS == 8 )) || [[ "$id" == "$JOB_ID" ]] \
+            || sacct -n -j "$id" -o State 2>/dev/null </dev/null \
+                | grep -qE '^ *(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE)' \
+            || continue
+        echo "[mono-ci-job] removing $kind $name"
+        if [[ "$kind" == network ]]; then docker network rm "$name"; else docker rm -f "$name"; fi >/dev/null 2>&1 || true
+    done < <({ docker ps -a --format 'container {{.Names}}'
+               docker network ls --format 'network {{.Name}}'; } | grep -E ' sgl-amd-mono-ci-[0-9]+(-dl)?$')
+}
+# The memory of a container just removed takes a few seconds to drop, and accounting can
+# be late to report a killed job.
 for attempt in 1 2 3 4 5 6; do
     remove_ended
     busy=""
-    running="$(docker ps -q --filter name='^(sgl-amd-mono-ci-|ci_sglang_)')"
-    for c in $running; do
-        # (one that cannot be inspected counts as mapping all of them)
-        mapped=" $(docker inspect -f '{{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}' "$c" 2>/dev/null || echo /dev/dri) "
-        for dev in "${DEVICES[@]}"; do
-            [[ "$mapped" == *" $dev "* || "$mapped" == *" /dev/dri "* ]] && busy+=" $dev:container-$c"
-        done
-    done
     for dev in "${DEVICES[@]}"; do
         d="/sys/class/drm/${dev##*/}/device"
-        used=$(< "$d/mem_info_vram_used")
-        total=$(< "$d/mem_info_vram_total")
-        [[ "$used" =~ ^[0-9]+$ && "$total" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: cannot read $dev's memory"; exit 1; }
-        (( used * 100 > total * 5 )) && busy+=" $dev:$((used >> 30))GiB"
+        (( $(< "$d/mem_info_vram_used") * 20 > $(< "$d/mem_info_vram_total") )) && busy+=" $dev"
     done
     [[ -z "$busy" ]] && break
-    (( attempt == 6 )) && { echo "ERROR: this job's GPUs are in use:$busy"; docker ps -a; exit 1; }
+    (( attempt == 6 )) && { echo "ERROR: this job's GPUs are in use:$busy"; docker ps; exit 1; }
     sleep 10
 done
 
@@ -209,19 +121,55 @@ if ! docker image inspect "$CI_IMAGE" >/dev/null 2>&1; then
     done
 fi
 
-# Its own bridge network: on the default bridge, other jobs' containers could
-# reach its servers and torchrun stores.
-NET="$(docker network create "$NAME")"
-CID="$(docker run -d --name "$NAME" --hostname "$(hostname)" --network "$NET" \
-    --device /dev/kfd ${DEVICES[@]/#/--device } --group-add video \
+# The model's checkpoints (models.py's paths; all: every model's), downloaded to the
+# node before any PR code runs. ready/<repo> links to a whole snapshot, which
+# run_model.py serves. The test container mounts them read-only: a PR cannot change
+# the weights a later job loads.
+MODEL_CACHE="$CI_NODE_SCRATCH/hf-models"
+mkdir -p "$MODEL_CACHE"
+repos="$(python3 "$WS/harness/scripts/ci/models.py" paths "$CI_MODEL")"
+if [[ -n "$repos" && "$CI_CHECKS" =~ server|download ]]; then
+    # shellcheck disable=SC2086  # one argument a repo
+    docker run --rm --name "$NAME-dl" --network host -v "$MODEL_CACHE:/hf-models" \
+        --env-file <(printf 'HF_TOKEN=%s\n' "$(tr -d '[:space:]' < "$HF_TOKEN_FILE" 2>/dev/null)") \
+        "$CI_IMAGE" python3 -c '
+import os, sys, tempfile
+from huggingface_hub import HfApi, snapshot_download
+missing = False
+for repo in sys.argv[1:]:
+    ready = f"/hf-models/ready/{repo}"
+    try:
+        # by commit: without the Hub, snapshot_download would return a partial
+        # cached snapshot instead of failing
+        sha = HfApi().model_info(repo).sha
+        snap = snapshot_download(repo, revision=sha, cache_dir="/hf-models/hub", max_workers=16)
+    except Exception as e:
+        print(f"[mono-ci-job] cannot download {repo}: {type(e).__name__}: {e}")
+        missing |= not os.path.isdir(ready)  # else the node has an earlier download
+        continue
+    os.makedirs(os.path.dirname(ready), exist_ok=True)
+    # replaced in one step: another job on the node may be loading it
+    link = tempfile.mktemp(dir=os.path.dirname(ready))
+    os.symlink(os.path.relpath(snap, os.path.dirname(ready)), link)
+    os.replace(link, ready)
+    print(f"[mono-ci-job] {repo}: {sha}")
+sys.exit(missing)
+' $repos
+fi
+[[ "$CI_CHECKS" == download ]] && exit 0
+
+# (a network of its own: on the default bridge other jobs' containers could reach it)
+docker network create "$NAME" >/dev/null
+docker run -d --name "$NAME" --hostname "$(hostname)" --network "$NAME" \
+    --device /dev/kfd "${DEVICES[@]/#/--device=}" --group-add video \
     --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
     --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 \
     -v "$WS:/ci" -v "$CACHE:/cache" -v "$MONOKERNEL_OFF_REF_SHARED:/cache/monokernel_off_ref:$MONOKERNEL_OFF_REF_MOUNT" \
-    -v "$MIRROR$CI_MODEL_ROOT:$CI_MODEL_ROOT:ro" \
+    -v "$MODEL_CACHE:/hf-models:ro" \
     -e HF_HOME=/cache/hf -e PIP_CACHE_DIR=/cache/pip \
-    -e CI_MODEL_ROOT="$CI_MODEL_ROOT" -e CI_IMAGE="$CI_IMAGE" -e CI_PR_SHA="$CI_PR_SHA" -e CI_BASE_SHA="$CI_BASE_SHA" \
+    -e CI_IMAGE="$CI_IMAGE" -e CI_PR_SHA="$CI_PR_SHA" -e CI_BASE_SHA="$CI_BASE_SHA" \
     -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA \
-    -w /ci "$CI_IMAGE" sleep infinity)"
+    -w /ci "$CI_IMAGE" sleep infinity
 
 if [[ -s "$HF_TOKEN_FILE" ]]; then
     echo "[mono-ci-job] filling the gated dataset cache"
@@ -231,6 +179,6 @@ if [[ -s "$HF_TOKEN_FILE" ]]; then
 fi
 
 RUN_MODEL=(python3 /ci/harness/scripts/ci/run_model.py
-    --model "$CI_MODEL" --checks "${CI_CHECKS:?}" --mode "${CI_MODE:-pr}" --speed "${CI_SPEED:-with}" --pr /ci/pr --base /ci/base --out /ci/out --cache /cache)
+    --model "$CI_MODEL" --checks "${CI_CHECKS:?}" --mode "${CI_MODE:-pr}" --speed "$CI_SPEED" --pr /ci/pr --base /ci/base --out /ci/out --cache /cache)
 
 docker exec "$NAME" "${RUN_MODEL[@]}"
