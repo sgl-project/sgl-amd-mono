@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run one model's checks as a whole-node Slurm job on one of the CI's nodes.
+# Run one model's checks as a Slurm job on one of the CI's nodes.
 #
 # The GitHub runner lives on a cluster host that can submit Slurm jobs (a login node
 # or a runner VM) and does no GPU work. This
-# script submits slurm_job.sh to whichever of the CI's nodes is free, streams the
+# script submits slurm_job.sh for the GPUs the model needs (models.py job_gpus), and
+# server-speed as a second job on a whole node when that is fewer than 8, streams the
 # job's log into the step output, unpacks the job's out/ into $CI_RESULTS, and
 # exits non-zero only when the job itself failed to run (the test outcome is in
 # result.json, which report.py judges). The job fetches the commits under test
@@ -52,14 +53,33 @@ fi
 
 # The CI's nodes are crsuse2-m2m-v3-060 and v3-123, kept for it, and v3-010 and
 # v3-022, shared with SGLang's scheduled MI35x jobs (a few short jobs a day). The
-# partition is also Miles' CI's, so keep the scheduler off its nodes; with
-# --exclusive each job takes a whole node, whichever of the four is free.
+# partition is also Miles' CI's, so keep the scheduler off its nodes.
 SLURM_EXCLUDE=crsuse2-m2m-v3-025,crsuse2-m2m-v3-090
+# An 8-GPU job takes a whole node, whichever of the four is free. A smaller one shares
+# v3-022 or v3-123; the other two are kept for whole-node jobs, which would otherwise
+# wait for small jobs to end on every node.
+WHOLE_NODE_ONLY=crsuse2-m2m-v3-010,crsuse2-m2m-v3-060
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CI_GPUS="$(python3 "$SCRIPT_DIR/models.py" gpus "$MODEL")"
+# server-speed gates on a few percent, so it has no neighbours on the node. For a model of
+# fewer GPUs it is a job of its own, after one that runs the other checks (run_model.py
+# --speed). This script runs once for each: CI_SPEED_AFTER, set for the second, is the
+# first one's out.tgz.
+CI_SPEED=with
+if [[ -n "${CI_SPEED_AFTER:-}" ]]; then
+    CI_SPEED=only CI_GPUS=8
+elif (( CI_GPUS < 8 )); then
+    CI_SPEED=later
+fi
+if (( CI_GPUS == 8 )); then
+    SBATCH_GPUS=(--exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE")
+else
+    SBATCH_GPUS=(--gres="gpu:$CI_GPUS" --exclude="$SLURM_EXCLUDE,$WHOLE_NODE_ONLY")
+fi
 # The workflow's cleanup step cancels by this name.
 JOB_NAME="sgl-amd-mono-ci-${GITHUB_RUN_ID:-0}-${MODEL}${CI_NODE:+-$CI_NODE}"
-RUN_DIR="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/runs/${JOB_NAME}-${GITHUB_RUN_ATTEMPT:-1}"
+RUN_DIR="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/runs/${JOB_NAME}-${GITHUB_RUN_ATTEMPT:-1}${CI_SPEED_AFTER:+-speed}"
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR"
 # The node reads the CI scripts from shared storage; the runner's own disk may be local.
@@ -68,7 +88,7 @@ cp -r "$SCRIPT_DIR" "$RUN_DIR/ci"
 # Read by slurm_job.sh; sbatch exports the submitting environment.
 export CI_MODE="${CI_MODE:-pr}" CI_MODEL="$MODEL" CI_CHECKS="$CHECKS" CI_HARNESS="$RUN_DIR/ci" CI_RUN_DIR="$RUN_DIR"
 export CI_REPO="${CI_REPO:-${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-sgl-project/sgl-amd-mono}}"
-export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}"
+export CI_EXIT_FILE="$RUN_DIR/exit_code" CI_NODE_SCRATCH CI_PR="${CI_PR:-}" CI_GPUS CI_SPEED
 
 JOB_ID=""
 cleanup() {
@@ -117,7 +137,7 @@ job_state() {  # "<STATE> <REASON>", or empty if neither the controller nor acco
 collect() {
     mkdir -p "$CI_RESULTS"
     tar xzf "$RUN_DIR/out.tgz" -C "$CI_RESULTS" 2>/dev/null || echo "no results from the job"
-    cp "$LOG" "$CI_RESULTS/job.log" 2>/dev/null || true
+    cat "$LOG" >> "$CI_RESULTS/job.log" 2>/dev/null || true
 }
 
 for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
@@ -125,10 +145,10 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     : > "$LOG"
     rm -f "$CI_EXIT_FILE"
     JOB_ID="$(sbatch --parsable -p "$SLURM_PARTITION" -A "$SLURM_ACCOUNT" -q "$SLURM_QOS" \
-        -N1 --exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE" ${CI_NODE:+-w "$CI_NODE"} -t "$TIME_LIMIT" \
+        -N1 "${SBATCH_GPUS[@]}" ${CI_NODE:+-w "$CI_NODE"} -t "$TIME_LIMIT" \
         -J "$JOB_NAME" --output "$LOG" "$CI_HARNESS/slurm_job.sh")"
     JOB_ID="${JOB_ID%%;*}"
-    echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL checks=$CHECKS image=$CI_IMAGE"
+    echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL gpus=$CI_GPUS checks=$CHECKS image=$CI_IMAGE"
 
     LOG_OFFSET=0
     misses=0
@@ -164,6 +184,10 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     if [[ -s "$CI_EXIT_FILE" ]]; then
         collect
         rc="$(tr -dc 0-9 < "$CI_EXIT_FILE")"
+        if [[ "$CI_SPEED" == later && "$rc" == 75 ]]; then  # run_model.py SPEED_LATER
+            echo "Job $JOB_ID ran the other checks; server-speed runs next, alone on a node"
+            exec env CI_SPEED_AFTER="$RUN_DIR/out.tgz" bash "$SCRIPT_DIR/slurm_launch.sh" "$MODEL" "$CHECKS"
+        fi
         echo "Job $JOB_ID finished with exit code ${rc:-unknown}"
         exit "${rc:-1}"
     fi
