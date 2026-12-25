@@ -55,6 +55,21 @@ def test_a_downloaded_checkpoint_is_served(tmp_path, monkeypatch):
         assert os.environ[name] == f"{tmp_path}/ready/{repo}"
 
 
+def test_a_new_revision_has_no_monokernel_off_reference(tmp_path, monkeypatch):
+    link = tmp_path / "ready"
+    monkeypatch.setenv("QWEN35_FP8_MODEL_PATH", str(link))
+    root = Path(__file__).resolve().parents[2]
+    args = Namespace(out=tmp_path, model="qwen35_a17b_fp8", checks="", mode="pr")
+    job = run_model.Run(Namespace(**vars(args), pr=root, cache=tmp_path))
+    monkeypatch.setenv("QWEN35_FP8_MODEL_PATH", str(link))
+    paths = []
+    for revision in "abb":
+        link.unlink(missing_ok=True)
+        link.symlink_to(tmp_path / revision)
+        paths.append(job.monokernel_off_ref_path("gsm8k"))
+    assert paths[0] != paths[1] == paths[2]
+
+
 def test_a_blocked_model_only_warns(tmp_path, monkeypatch):
     got = run(tmp_path, monkeypatch, "kimi_k3_quark", "nightly", [])
     assert got["server-startup"] == got["server-tests"] == "warn"

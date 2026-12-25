@@ -102,8 +102,11 @@ for repo in sys.argv[1:]:
         try:
             # by commit: without the Hub, snapshot_download would return a partial
             # cached snapshot instead of failing
-            sha = HfApi().model_info(repo).sha
+            info = HfApi().model_info(repo, files_metadata=True)
+            sha = info.sha
             snap = snapshot_download(repo, revision=sha, cache_dir="/hf-models/hub", max_workers=16)
+            if any(os.path.getsize(f"{snap}/{f.rfilename}") != f.size for f in info.siblings):
+                raise OSError("incomplete snapshot")
             break
         except Exception as e:
             print(f"[mono-ci-job] cannot download {repo}: {type(e).__name__}: {e}", flush=True)

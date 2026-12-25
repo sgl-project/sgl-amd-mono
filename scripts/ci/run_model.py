@@ -699,12 +699,16 @@ class Run:
         model and server recipe: the latest weekly run's off-side result. The
         weekly run writes it, the PR test and the nightly read it. None on a trial
         run (MONO_CI_NUM_EXAMPLES): its few examples neither read nor write it.
+        The checkpoints' revisions are part of the key (ready/<repo> links to one).
         For a benchmark the model has ``eval_args`` for, all of the benchmark's
         sgl-eval arguments are part of the key: a reference measured with others
         is not read."""
         if NUM_EXAMPLES:
             return None
-        key = self.recipe()
+        key = [
+            self.recipe(),
+            [os.path.realpath(os.environ[k]) for k in self.m["paths"]],
+        ]
         if self.m.get("eval_args", {}).get(name):
             key = [key, eval_args(self.m, name)]
         recipe = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
