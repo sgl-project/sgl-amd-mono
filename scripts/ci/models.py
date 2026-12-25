@@ -509,6 +509,7 @@ MODELS = {
             "gemm/mxfp8_n50016_k6144",
             "gemm/n200064_k256",
             "moe/h6144_i768_e128_top4",
+            "norm/allreduce_gemma_bf16_h6144",
         ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
         "microbench": [],
