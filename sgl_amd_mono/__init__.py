@@ -27,7 +27,13 @@ SPECS = {
         "DeepseekV4ForCausalLMDSpark",
         "deepseek_v41",
     ): "sgl_amd_mono.deepseek_v41.draft:SPEC",
+    (
+        "DeepseekV4ForCausalLMDSpark",
+        "deepseek_v4",
+    ): "sgl_amd_mono.deepseek_v4.draft:SPEC",
     ("Glm5NextForConditionalGeneration", None): "sgl_amd_mono.glm53_flash.spec:SPEC",
+    ("ErgoForCausalLM", None): "sgl_amd_mono.ergo.spec:SPEC",
+    ("DSparkDraftModel", "qwen3"): "sgl_amd_mono.ergo.draft:SPEC",
     ("GlmMoeDsaForCausalLM", None): "sgl_amd_mono.glm53.spec:SPEC",
     ("GlmMoeDsaForCausalLMNextN", None): "sgl_amd_mono.glm53.draft:SPEC",
     # MiniMax-M3.1-Flash, under the MiniMax-M3 architecture
@@ -57,7 +63,14 @@ SPECS = {
 # a bare ``--enable-amd-monokernel`` the spec in SPECS (the model's default). An
 # implementation lists its draft spec too where it has one; without it the draft
 # runs SGLang's forward. Names are lowercase letters, digits and underscores.
-IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {}
+IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {
+    "tlx": {
+        (
+            "MuseSparkForConditionalGeneration",
+            None,
+        ): "sgl_amd_mono.muse_spark.muse_tlx.spec:SPEC",
+    },
+}
 
 
 def backend_of(implementation: Any) -> str:

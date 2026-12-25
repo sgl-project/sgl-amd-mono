@@ -84,7 +84,7 @@ fi
 # the node's model cache before any PR code runs. The test container mounts that
 # cache read-only, so a PR cannot change the weights a later job loads. Only a job
 # that starts a server needs them. ready/<repo> links to a snapshot once all its
-# files are in; run_model.py serves that path and reports a repo without one.
+# files are in; run_model.py serves that path and fails the server checks without one.
 MODEL_CACHE="$CI_NODE_SCRATCH/hf-models"
 mkdir -p "$MODEL_CACHE"
 repos="$(python3 "$WS/harness/scripts/ci/models.py" paths "$CI_MODEL")"
@@ -94,17 +94,21 @@ if [[ -n "$repos" && "${CI_CHECKS:-}" == *server* ]]; then
     docker run --rm --name "$NAME-dl" --network host -v "$MODEL_CACHE:/hf-models" \
         --env-file <(printf 'HF_TOKEN=%s\n' "$(tr -d '[:space:]' < "$HF_TOKEN_FILE" 2>/dev/null)") \
         "$CI_IMAGE" python3 -c '
-import os, sys
+import os, sys, time
 from huggingface_hub import HfApi, snapshot_download
 for repo in sys.argv[1:]:
     ready = f"/hf-models/ready/{repo}"
-    try:
-        # by commit: without the Hub, snapshot_download would return a partial
-        # cached snapshot instead of failing
-        sha = HfApi().model_info(repo).sha
-        snap = snapshot_download(repo, revision=sha, cache_dir="/hf-models/hub", max_workers=16)
-    except Exception as e:
-        print(f"[mono-ci-job] cannot download {repo}: {type(e).__name__}: {e}")
+    for wait in 30, 120, 0:
+        try:
+            # by commit: without the Hub, snapshot_download would return a partial
+            # cached snapshot instead of failing
+            sha = HfApi().model_info(repo).sha
+            snap = snapshot_download(repo, revision=sha, cache_dir="/hf-models/hub", max_workers=16)
+            break
+        except Exception as e:
+            print(f"[mono-ci-job] cannot download {repo}: {type(e).__name__}: {e}", flush=True)
+            time.sleep(wait)
+    else:
         continue
     os.makedirs(os.path.dirname(ready), exist_ok=True)
     if os.path.lexists(ready + ".tmp"):
