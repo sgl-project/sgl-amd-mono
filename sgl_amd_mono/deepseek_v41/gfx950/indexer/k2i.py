@@ -12,11 +12,10 @@ first) or a REINDEX layer's candidate table (an entry one virtual page, ``ishift
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common.epoch import kernel_symbol
-from sgl_amd_mono.common.ops import rsrc, sfresh64, uniform
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources
 
 from . import index_plan as ip
@@ -31,38 +30,9 @@ MAX_ROWS = 48  # a step's rows at most (8 DSpark requests of 6)
 
 @fx.struct
 class RowsLds:
-    """The K2i scorer's LDS rows region (14,624 B): a host kernel can union this in."""
+    """The K2i scorer's LDS rows region (14,624 B)."""
 
     rows: fx.Array[fx.Int32, ROWS_LDS_WORDS, 16]
-
-
-def score_stage(c, args, bid, rows_lds, s, single, trow_lead):
-    """Run one FULL K2i scoring phase inside a host kernel's resident CTAs (no launch).
-
-    Interface for hosting K2i in K2's tail (arch requests 6198/38e8): ``c`` supplies
-    ``tid``/``lane``/``wave``, ``args`` the 16 K2i kernel arguments by name (64-bit
-    pointers iq, iqs, iw, plane, pscale, iplan, itab, ibatch, ibound, ilog; 32-bit
-    itab_stride, itab_len, ishift, lstride, reindex, per_req), ``rows_lds`` the
-    ``RowsLds.rows.ptr`` region unioned into the host kernel's LDS.  ``single`` and
-    ``trow_lead`` are the K2i build's compile-time flags.  Writes ``args["ilog"]``.
-    """
-    cc = {
-        "tid": c["tid"],
-        "lane": c["lane"],
-        "wave": c["wave"],
-        "args": args,
-        "rows_lds": rows_lds,
-        "trow_lead": trow_lead,
-    }
-    if single:
-        args["iplan"] = 0  # one piece: the split comes from the bounds
-        if trow_lead:
-            args["ibatch"] = 0
-            args["per_req"] = 0
-        run_full_single4(cc, s, bid)
-    else:
-        args["reindex"] = 0
-        run_full4(cc, s, bid)
 
 
 def build_k2i(
@@ -159,123 +129,3 @@ def build_k2i(
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     return launch
-
-
-def score_plan_row(c, args, rows_lds, s, row):
-    """Run one walk-plan row (``iplan[row]``) in a host kernel's CTA (no launch)."""
-    run_scores4(
-        {
-            "tid": c["tid"],
-            "lane": c["lane"],
-            "wave": c["wave"],
-            "args": args,
-            "rows_lds": rows_lds,
-        },
-        s,
-        row,
-    )
-
-
-def score_hosted_single(c, args, rows_lds, s, cta_idx, n_ctas):
-    """Score a one-request piece's steps in a host kernel's CTA (no launch).
-
-    ``args`` is mutated to the single-request codegen (``iplan`` 0, owners table unused
-    for one request) before ``ratio2.hosted_single`` traces it."""
-    from . import ratio2
-
-    args["iplan"] = 0
-    args["ibatch"] = 0
-    ratio2.hosted_single(
-        {"tid": c["tid"], "lane": c["lane"], "wave": c["wave"]},
-        args,
-        rows_lds,
-        s,
-        cta_idx,
-        n_ctas,
-    )
-
-
-def score_hosted_tail(c, args, rows_lds, s, bid):
-    """One-request FULL scoring in the host K2's CTA tail (after ``run_ffn``).
-
-    The K2 grid's CTAs retire over a spread; each takes one arrival-order ticket
-    from ``full_score._single_queue4`` and the rest skip, so the scorer hides in the
-    retirement skew instead of delaying the MoE.  The lean argument mapping omits
-    ``itab_stride`` (and the unused REINDEX / owners / plan words), which is what
-    selects ``_single_queue4`` in ``full_score.stage_single4``; ``score_stage`` sets
-    the single-request codegen.
-
-    ``itab_len`` is capped at ``BLOCKS * 8`` = 2048 pages so every ticket is 8 steps
-    (one a wave): h6's 2050-page table would take the wide 16-step ticket, which
-    doubled a CTA's tail work (measured h6 110.52 vs 113.32 us, receipt
-    20261223T021134Z vs 20261223T015958Z).  The 256 narrow tickets cover steps
-    0..2047; CTA 255 scores the single tail step 2048 (columns 131072..131135) when
-    the bound passes 131072 (h6; h5's 65664-column bound never takes that branch).
-    """
-    lean = (
-        "iq",
-        "iqs",
-        "iw",
-        "plane",
-        "pscale",
-        "itab",
-        "ibound",
-        "ilog",
-        "itab_len",
-        "lstride",
-    )
-    a = {k: args[k] for k in lean}
-    a["itab_len"] = fx.min(a["itab_len"], fx.Int32(BLOCKS * 8))
-    score_stage(c, a, bid, rows_lds, s, True, True)
-    _tail_if_last(c, args, rows_lds, s, bid)
-
-
-@flyc.jit
-def _tail_if_last(c, args, rows_lds, s, bid):
-    """CTA 255 scores the queue's one tail step (the branch is CTA-uniform)."""
-    if bid == fx.Int32(BLOCKS - 1):
-        _single_tail(c, args, rows_lds, s)
-
-
-@flyc.jit
-def _single_tail(c, args, rows_lds, s):
-    """Step ``BLOCKS * 8`` (the first 64-key step past the 8-step ticket queue's range)
-    on CTA 255: h6's 131072-column context needs columns 131072..131135, which the 256
-    narrow tickets (steps 0..2047) do not cover.  Wave 0 scores the step on the CTA's
-    staged rows; a bound at or below 131072 (h5) takes the branch out."""
-    from . import full_score as fs
-    from . import index_plan as ip
-    from . import score_fp4 as sf
-
-    a = dict(args)
-    a["iplan"] = 0
-    a["ibatch"] = 0
-    a["per_req"] = 0
-    cc = {
-        "tid": c["tid"],
-        "lane": c["lane"],
-        "wave": c["wave"],
-        "args": a,
-        "rows_lds": rows_lds,
-        "trow_lead": True,
-    }
-    bs = [fs._bound(a, r) for r in range_constexpr(s)]
-    max_bound = bs[0]
-    for r in range_constexpr(1, s):
-        max_bound = fx.max(max_bound, bs[r])
-    n_valid = ip.sel(ip.scored(max_bound), (max_bound + 63) >> 6, fx.Int32(0))
-    st = fx.Int32(BLOCKS * 8)
-    if st < n_valid:
-        entry = sf._page_entry_row(cc, a["itab"], st)
-        kv, kvs = sf._keys(cc, sfresh64(fx.Int64(entry)), True)
-        # the queue's steps still read the rows region on the other waves
-        sf._lds_barrier()
-        sf._stage_rows(cc, fx.Int32(0), fx.Int32(s), None, tuple(bs))
-        sf._lds_barrier()
-        if uniform(c["wave"]) == 0:
-            ilog = rsrc(a["ilog"], 1 << 30)
-            row_off = [
-                fx.Int64(r) * fx.Int64(a["lstride"]) for r in range(ip.WALK_ROWS)
-            ]
-            rws = sf._rows(cc, ip.WALK_ROWS)
-            sf._step(cc, rws, ilog, row_off, kv, kvs, st, lambda: None)

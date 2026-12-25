@@ -23,7 +23,6 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     xshfl,
 )
-from sgl_amd_mono.common.plan import first_task
 from sgl_amd_mono.common.stamps import stamp
 from sgl_amd_mono.common.sync import (
     POLL_MAX,
@@ -34,6 +33,7 @@ from sgl_amd_mono.common.sync import (
     Space,
     preg,
 )
+from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_f32,
     lds_row,

@@ -38,9 +38,9 @@ from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
     WAVES,
-    first_task,
 )
 from sgl_amd_mono.common.stamps import stamp
+from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_f32,
     lds_row,

@@ -281,9 +281,8 @@ def _warm_tables(c, s, bid):
     # CTAs and the page-table rows 4 ceil(s / pr); the bounds (1), scales (ceil(s / 8))
     # and weights (ceil(s / 32)) extents are all inside them.  The drain stays in the
     # same CTA-uniform block as the loads it waits for: a CTA that issues no prefetch
-    # has no untracked VGPR in flight and must not pay a vmcnt(0) (which would also
-    # wait on whatever K2's stages left in flight).  The plan load (scalar) is issued
-    # before this block, so the waits still overlap.
+    # has no untracked VGPR in flight and must not pay a vmcnt(0).  The plan load
+    # (scalar) is issued before this block, so the waits still overlap.
     if (fx.Int32(bid) < fx.Int32(s)) | ((fx.Int32(bid) >> 2) * pr < fx.Int32(s)):
         row = (fx.Int32(bid) >> 2) * pr
         col = ((fx.Int32(bid) & 3) << 9) + tid
@@ -325,139 +324,11 @@ def run_full4(c, s, bid):
         stage_full4(c, task[0], task[1], task[2], task[3], ip.WALK_ROWS)
 
 
-#: The fused K2 tail's one-request step-claim queue.  The fused K2 host runs this FULL
-#: phase after ``run_ffn`` in every CTA, so a static step->CTA map makes every CTA pay the
-#: whole K2i phase after its own FFN; the K2 CTAs retire over a ~7.6/8.6 us spread (h5/h6),
-#: so the last CTA's phase is exposed.  A self-resetting counter in the spare words past
-#: the logits (``ilog`` is ``MAX_ROWS * bound_max`` floats plus 64 spare, and a build
-#: writes rows ``r * lstride`` for ``r < MAX_ROWS`` with ``key < lstride``, so word
-#: ``MAX_ROWS * lstride`` is never written: it is clear of every build, including the
-#: 48-row walk that shares this runner) hands one ticket to each CTA in arrival order:
-#: the earliest 129 (h5, 8-step ticket: one step a wave) / 65 (h6, 16-step ticket: two
-#: steps a wave) arrivals do all the scoring; the rest find the queue empty and skip the
-#: rows' staging, page entries, keys and steps.  The ticket size comes from ``itab_len``
-#: (already an SGPR, no cold load): a table of at most ``WAVES * BLOCKS`` = 2048 pages
-#: needs at most 2048 64-key steps (a one-step-a-wave ticket), and a wider one up to the
-#: single build's 4096-step limit (``2 * WAVES``).  Every CTA takes exactly one atomic,
-#: so the CTA drawing the last ticket (``add * (BLOCKS - 1)``) resets the counter for the
-#: next replay (every graph replay starts at zero, no host reset).
-_Q_AT_ROW = 48  # MAX_ROWS: the counter sits past every logits row, at 48 * lstride
-_Q_AT = sf.ROWS_LDS_WORDS  # the RowsLds struct's spare 16 B-aligned tail word
-_Q_NARROW, _Q_WIDE = WAVES, 2 * WAVES  # steps a claim: 1 or 2 64-key steps a wave
-assert _Q_AT + 1 <= -(-sf.ROWS_LDS_WORDS // 4) * 4, "RowsLds has no spare ticket word"
-
-
-@flyc.jit
-def _single_queue4(c, s, wave):
-    """One-request FULL scoring on the fused K2's tail: one arrival-order ticket a CTA.
-
-    The ticket width is a launch-uniform scalar (``itab_len``, already an SGPR): a narrow
-    table (``<= WAVES * BLOCKS`` pages, h5's 1025) hands out 8 steps, one a wave, so the
-    wave's single step is gated only by its own ``s0 < n_valid`` and its five key loads
-    go out straight-line with no second step's dead page-0 loads; a wider table (h6's
-    2050) hands out 16 steps, two adjacent page-table words a wave, both key buffers
-    straight-line (page 0 when dead) so the staging stores' waitcnt stays sized for the
-    row loads alone."""
-    a, tid, lds = c["args"], c["tid"], c["rows_lds"]
-    # the rows' bounds and the ticket claim go out together (both are cold round trips)
-    bs = [_bound(a, r) for r in range_constexpr(s)]
-    wide = a["itab_len"] > fx.Int32(WAVES * BLOCKS)
-    add = wide.select(fx.Int32(_Q_WIDE), fx.Int32(_Q_NARROW))
-    qptr = fx.inttoptr(
-        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4),
-        a["ilog"] + fx.Int64(_Q_AT_ROW) * fx.Int64(a["lstride"]) * 4,
-    )
-    if tid == 0:
-        t = fx.llvm.atomic_add(qptr, add, syncscope="agent")
-        fx.ptr_store(fx.max(t, fx.Int32(0)), lds + _Q_AT)
-        # the CTA whose claim fills the counter resets it for the next replay
-        if t == add * fx.Int32(BLOCKS - 1):
-            fx.ptr_store(fx.Int32(0), qptr)
-    sf._lds_barrier()
-    # a wild counter word must never index the page table
-    t0 = fx.max(fx.ptr_load(lds + _Q_AT), fx.Int32(0))
-    max_bound = bs[0]
-    for r in range_constexpr(1, s):
-        max_bound = fx.max(max_bound, bs[r])
-    n_valid = ip.sel(ip.scored(max_bound), (max_bound + 63) >> 6, fx.Int32(0))
-    undef4 = fx.Vector(llvm.mlir_undef(fx.Vector.make_type(4, fx.Int32)))
-    # a CTA is live while its ticket's first step is below n_valid (CTA-uniform), so a
-    # dead CTA skips the rows' staging, the page entries, the keys and the steps
-    if t0 < n_valid:
-        ilog = rsrc(a["ilog"], 1 << 30)
-        row_off = [fx.Int64(r) * fx.Int64(a["lstride"]) for r in range(ip.WALK_ROWS)]
-        if wide:
-            # 16-step ticket: wave w takes t0 + 2 w and its successor (two adjacent
-            # page-table words, one line)
-            s0 = t0 + fx.Int32(2) * wave
-            s1 = s0 + fx.Int32(1)
-            if const_expr(_PAGE_ENTRY_ROW):
-                entry0 = sf._page_entry_row(c, a["itab"], s0)
-                entry1 = sf._page_entry_row(c, a["itab"], s1)
-            else:
-                entry0 = sf._page_entry(c, fx.Int32(0), s0, True)
-                entry1 = sf._page_entry(c, fx.Int32(0), s1, True)
-
-            def keys_w():
-                l0 = s0 < n_valid
-                l1 = (s1 < n_valid) & (s1 < a["itab_len"])
-                e0 = l0.select(entry0, fx.Int32(0))
-                e1 = l1.select(entry1, fx.Int32(0))
-                kv0, kvs0 = sf._keys(c, sfresh64(fx.Int64(e0)), True)
-                kv1, kvs1 = sf._keys(c, sfresh64(fx.Int64(e1)), True)
-                return list(kv0) + [kvs0] + list(kv1) + [kvs1] + [n_valid, fx.Int32(0)]
-
-            init = sf._stage_rows(c, fx.Int32(0), fx.Int32(s), keys_w, tuple(bs))
-            k0, q0, k1, q1 = init[0:4], init[4], init[5:9], init[9]
-            live0 = s0 < n_valid
-            live1 = (s1 < n_valid) & (s1 < a["itab_len"])
-            sf._lds_barrier()
-            if live0 | live1:
-                rws = sf._rows(c, ip.WALK_ROWS)
-                if live0:
-                    sf._step(c, rws, ilog, row_off, k0, q0, s0, lambda: None)
-                if live1:
-                    sf._step(c, rws, ilog, row_off, k1, q1, s1, lambda: None)
-        else:
-            # 8-step ticket: wave w takes t0 + w (one step a wave)
-            s0 = t0 + wave
-            if const_expr(_PAGE_ENTRY_ROW):
-                entry0 = sf._page_entry_row(c, a["itab"], s0)
-            else:
-                entry0 = sf._page_entry(c, fx.Int32(0), s0, True)
-
-            def keys_n():
-                l0 = s0 < n_valid
-                e0 = l0.select(entry0, fx.Int32(0))
-                kv0, kvs0 = sf._keys(c, sfresh64(fx.Int64(e0)), True)
-                return (
-                    list(kv0)
-                    + [kvs0]
-                    + [undef4] * 4
-                    + [fx.Int32(0)]
-                    + [n_valid, fx.Int32(0)]
-                )
-
-            init = sf._stage_rows(c, fx.Int32(0), fx.Int32(s), keys_n, tuple(bs))
-            k0, q0 = init[0:4], init[4]
-            sf._lds_barrier()
-            if s0 < n_valid:
-                rws = sf._rows(c, ip.WALK_ROWS)
-                sf._step(c, rws, ilog, row_off, k0, q0, s0, lambda: None)
-
-
 @flyc.jit
 def stage_single4(c, s, bid):
-    """A one-request FULL layer's scoring.  The fused K2 build (``k2i.score_stage``,
-    whose lean args carry no ``itab_stride``) hands the steps out in arrival order from
-    ``_single_queue4``; the standalone (select) build keeps the static ``_single_map4``
-    map byte-identically."""
-    a = c["args"]
+    """A one-request FULL layer's scoring on the static step map (``_single_map4``)."""
     wave = uniform(c["wave"])
-    if const_expr(_STAGE_BOUNDS and "itab_stride" not in a):
-        _single_queue4(c, s, wave)
-    else:
-        _single_map4(c, s, bid, wave)
+    _single_map4(c, s, bid, wave)
 
 
 @flyc.jit

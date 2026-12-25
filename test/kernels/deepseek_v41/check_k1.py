@@ -3,8 +3,7 @@
 Variants: the owed post folded in, a settled residual (after an Engram write), the first layer
 (copy 0 of the broadcast embedding) and an index source (normed input, qr, index query); each
 also token parallel where the width allows (the seam's outputs on this rank's rows, the rest
-whole). ``--kt``: every variant also writes K2's key table (a consumer layer's K1, and an
-index source's with SGLANG_AMD_MONO_DSV41_KT_HANDOFF), bit for bit against check_k2's."""
+whole)."""
 
 import argparse
 import math
@@ -161,7 +160,6 @@ def main():
     )
     # K1 reads wqkv and wq_b in aiter's (16, 16) preshuffle; the references keep row-major
     ap.add_argument("--shuffled", action="store_true")
-    ap.add_argument("--kt", action="store_true", help="K1 also writes K2's key table")
     args = ap.parse_args()
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(rank)
@@ -257,9 +255,6 @@ def main():
         slot = torch.cat([edges, perm[~torch.isin(perm, edges)]])[:M].int()
         return res, x, post, comb, pre, pos, slot
 
-    if args.kt:
-        from check_k2 import key_lists, source_keys
-
     fails = []
     widths = [int(v) for v in args.widths.split(",")]
     variants_at = {int(v) for v in args.variants_at.split(",")}
@@ -281,18 +276,11 @@ def main():
         iq = index and iq_fused(M, tok_par)
         k1 = build_mono_k1(
             MonoBuild(
-                M, tp, kt=args.kt, fold=fold, index=index, timeline=tl, tok_par=tok_par,
-                iq=iq, shuffled=args.shuffled,
+                M, tp, fold=fold, index=index, timeline=tl, tok_par=tok_par, iq=iq,
+                shuffled=args.shuffled,
                 **route,
             )
         )  # fmt: skip
-        # the table's sources (every row live, as K1's slots are) and check_k2's table
-        tab = (0,) * 6
-        if args.kt:
-            gk = torch.Generator().manual_seed(2000 + M)
-            kt_ref, klen_ref, lists = key_lists(M, gk, dev)
-            _, keys = source_keys(M, lists, dev)
-            tab = (*(t.data_ptr() for t in keys), r.kt.data_ptr(), r.klen.data_ptr())
         # the seam's rows this rank computes: its own, token parallel
         n = M // tp if tok_par else M
         own = slice(rank * n, (rank + 1) * n) if tok_par else slice(0, M)
@@ -323,7 +311,7 @@ def main():
                 r.res_mid.data_ptr(), aux.data_ptr(), aux.stride(0), r.post_a.data_ptr(), r.comb_a.data_ptr(),
                 r.pre_a.data_ptr(), kw["wqkv"].data_ptr(), a["wqkv_s"].data_ptr(), a["q_norm"].data_ptr(), a["kv_norm"].data_ptr(),
                 kw["wqb"].data_ptr(), a["wqb_s"].data_ptr(), cos_sin.data_ptr(), pos.data_ptr(),
-                slot.data_ptr(), 1, swa.data_ptr(), swa.stride(0), BLOCK, *tab, r.q.data_ptr(),
+                slot.data_ptr(), 1, swa.data_ptr(), swa.stride(0), BLOCK, 0, 0, 0, 0, 0, 0, r.q.data_ptr(),
                 r.normed.data_ptr(), r.qr.data_ptr(), kw["iq_w"].data_ptr(), iq_ws.data_ptr(),
                 iw_w.data_ptr(), iw_bits, cos_sin.shape[0], r.iq.data_ptr(),
                 r.iqs.data_ptr(), r.iw.data_ptr(), sc.data_ptr(),
@@ -347,21 +335,13 @@ def main():
         )
         if iq:
             diff |= dict(iq=0, iqs=0, iw=0)
-        if args.kt:
-            diff |= dict(kt=0)
         mix, q_cos, q_rel, qr_rel = 0.0, 1.0, 0.0, 0.0
         for _ in range(args.trials):
             for t, v in zip(static, inputs(M)):
                 t.copy_(v)
             swa.fill_(255)
-            if args.kt:
-                r.kt.fill_(-7)
-                r.klen.fill_(-7)
             launch()
             torch.cuda.synchronize()
-            if args.kt:
-                diff["kt"] += int((r.kt[: kt_ref.numel()] != kt_ref.reshape(-1)).sum())
-                diff["kt"] += int((r.klen[: 2 * M] != klen_ref).sum())
             o = lay["x8"][0]
             x8 = sc[o : o + n * HIDDEN].clone()
             o = lay["x8s"][0]

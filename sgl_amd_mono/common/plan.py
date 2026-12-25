@@ -28,11 +28,6 @@ WAVES = THREADS // WAVE
 
 def first_task(bid, base):
     """Return CTA ``bid``'s first task of a stage placed from CTA ``base``."""
-    if BLOCKS & (BLOCKS - 1) == 0:
-        # A power-of-two grid: the wrap is the low bits.  A signed ``% BLOCKS`` lowers
-        # to a multi-instruction sign-correct sequence that every stage loop runs on
-        # the scalar pipe; ``base`` is a build-time int at every call site.
-        return (bid - (base & (BLOCKS - 1))) & (BLOCKS - 1)
     return (bid - base % BLOCKS + BLOCKS) % BLOCKS
 
 

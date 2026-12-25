@@ -43,7 +43,6 @@ from sgl_amd_mono.common.ops import (
     hw_rcp,
     lane_gather,
     lanes_below,
-    lds_barrier,
     popcount,
     row_sum,
     rsrc,
@@ -55,7 +54,6 @@ from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
     WAVES,
-    first_task,
     pair_layout,
 )
 from sgl_amd_mono.common.stamps import stamp
@@ -66,6 +64,7 @@ from sgl_amd_mono.common.sync import (
     publish,
     sreg,
 )
+from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task, lds_barrier
 from sgl_amd_mono.deepseek_v41.gfx950.stages import moe_plan as mplan
 from sgl_amd_mono.deepseek_v41.gfx950.stages.dims import UG_PART
 

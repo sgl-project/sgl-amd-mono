@@ -48,10 +48,6 @@ PLANE_CHUNK_BYTES = PLANE_ROWS * 16
 PLANE_PAGE_BYTES = PLANE_ROWS * ip.DIM // 2
 PLANE_PAGE_SCALES = PLANE_ROWS * ip.DIM // 32
 M_TILES = ip.HEADS // 16
-#: Weight convention of the `rows` tuple that `_rows` returns and `_step` consumes: 1.0 means
-#: bf16 weights widened to f32 as-is (`_step` applies one ReLU, not base's 2*ReLU that a 0.5
-#: weight scale cancelled).  Direct row builders (ratio2.py) read this to match.
-W_SCALE = 1.0
 # LDS (words): each row's E2M1 query and E8M0 scales, then the paired weights, then the
 # rows' bounds
 Q_WORDS, QS_WORDS = ip.HEADS * ip.DIM // 8, ip.HEADS * 2

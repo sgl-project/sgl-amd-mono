@@ -20,9 +20,7 @@ processor, with SGLang's own modules where SGLang owns the state.
   launches SGLang's ``forward_low_ratio_sources`` runs a KV source's compressor on
   them, as SGLang does before the attention; K2i (``gfx950/indexer``) scores the index
   keys and SGLang's top-k kernels write the top-512 into SGLang's sparse indices as
-  its decode indexer decides (``_select``); K2 builds the key table from them. With
-  ``SGLANG_AMD_MONO_DSV41_KT_HANDOFF=1`` an index source without an indexer, whose keys
-  SGLang does not rewrite between the launches, has K1 build the table instead.
+  its decode indexer decides (``_select``); K2 builds the key table from them.
 - A window-only layer (ratio 0) reads no compressed cache.
 - DSpark's target layers: K1 also writes the mean of the residual it rebuilds, the
   residual SGLang's loop captures.
@@ -46,8 +44,6 @@ the reserved dummy slot, as the normal path does.
 from __future__ import annotations
 
 import importlib.util
-import logging
-import os
 import re
 from typing import Any
 
@@ -79,10 +75,6 @@ from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.deepseek_v41 import CANDIDATES, HF_CONFIG, fused
 
 MAX_ROWS = 48  # the rows a launch takes at most (``layer.MAX_TOKENS``)
-# "1": an index source with no indexer (a KV source, whose keys nothing rewrites between
-# K1 and K2) has K1 build its key table and K2 read it, as a consumer layer's
-KT_HANDOFF = "SGLANG_AMD_MONO_DSV41_KT_HANDOFF"
-_LOGGER = logging.getLogger(__name__)
 
 _SHARED = ("gate_proj", "up_proj", "down_proj")
 # the checkpoint's shared expert tensors, as the model loader reads them
@@ -575,8 +567,6 @@ class _Layer(msgspec.Struct):
     ratio: int = 0  # the compress ratio: which sparse key table K1 reads (0: none)
     # an index source: SGLang's compressor and indexer run between K1 and K2
     index: bool = False
-    # KT_HANDOFF on an index source without an indexer: K1 builds its key table
-    kt: bool = False
     swa: Any = None  # the SWA cache, uint8 [pages, page bytes]
     swa_block: int = 0
     comp: Any = None  # the compressed cache, the same layout
@@ -775,18 +765,17 @@ def _launch(
     runner.k1(
         L.k1, x, residual, post, comb, prev_pre, pos, slot, L.swa, L.swa_block,
         keys, index=L.index, tok_par=tok_par,
-        aux=None if capture is None else capture(L, M), kt=L.kt,
+        aux=None if capture is None else capture(L, M),
     )  # fmt: skip
     if L.index:
         _select(
             runner=runner, L=L, plan=plan, backend=backend, positions=positions,
             pos=pos, forward_batch=forward_batch, M=M,
         )  # fmt: skip
-    # K2 reads K1's outputs from the runner's buffers; an index source's K2 builds the
-    # key table from ``keys`` unless its K1 did (``L.kt``)
+    # K2 reads K1's outputs from the runner's buffers
     return runner.k2(
         L.k2, L.ffn, M, pos, L.swa, L.swa_block, L.comp, L.comp_block,
-        slot=slot, keys=keys, index=L.index and not L.kt, tok_par=tok_par,
+        slot=slot, keys=keys, index=L.index, tok_par=tok_par,
     )  # fmt: skip
 
 
@@ -1255,21 +1244,13 @@ def _build(model, hf_config, ctx) -> _Built:
     if k2i:
         # the indexer's buffers, sized here: before SGLang sizes the KV cache
         runner.enable_k2i(_longest_context(hf_config))
-    if os.environ.get(KT_HANDOFF) == "1":
-        # SGLang's _select runs only the compressor there: nothing rewrites its keys
-        for L in layers.values():
-            L.kt = L.index and L.module.self_attn.indexer is None
-        handed = [L.i for L in layers.values() if L.kt]
-        _LOGGER.info(
-            "DSV4.1 %s: K1 builds the key table of layers %s", KT_HANDOFF, handed
-        )
     # K1 with and without an owed post (none on the first layer and after an Engram write)
     k1 = {
-        (fold, L.index, L.k1.iq_w is not None, L.kt)
+        (fold, L.index, L.k1.iq_w is not None)
         for L in layers.values()
         for fold in (True, False)
     }
-    k2 = {(L.ratio > 0, L.index and not L.kt) for L in layers.values()}
+    k2 = {(L.ratio > 0, L.index) for L in layers.values()}
     # ranks share FlyDSL's disk cache (a lock per kernel), so each starts at its own slice
     widths = list(ctx.widths)
     start = len(widths) * p.tp_rank // p.tp_size

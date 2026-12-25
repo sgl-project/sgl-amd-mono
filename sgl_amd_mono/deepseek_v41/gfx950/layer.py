@@ -26,15 +26,12 @@ from sgl_amd_mono.common.ops import (
     bf16_pair,
     butterfly,
     fp8_pack4,
-    lds_barrier,
-    peer_bases,
     rsrc,
     uniform,
 )
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
-    first_task,
     kernel_sources,
     key_tuple,
 )
@@ -59,6 +56,7 @@ from .attention.plan import (
     front_scratch,
     wqkv_split,
 )
+from .ops import first_task, lds_barrier, peer_bases
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
 from .stages.gemv import plus

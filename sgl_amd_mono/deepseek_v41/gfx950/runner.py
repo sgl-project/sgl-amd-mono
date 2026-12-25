@@ -469,23 +469,20 @@ class DSV41MonoRunner:
         fold: bool = True,
         index: bool = False,
         iq: bool = False,
-        kt: bool = False,
         tok_par: bool = False,
     ):
         """K1 at this width; it writes K2's key table unless the layer is an index
         source (whose top-k comes after K1). ``iq``: the index query too, where
-        ``iq_fused``. ``kt``: an index source's K1 writes the table too, for keys
-        final before K1 (its K2 then runs as ``index=False``)."""
+        ``iq_fused``."""
         iq = iq and self.iq_fused(tokens, tok_par)
-        kt = kt or not index
-        key = (tokens, "k1", fold, index, iq, kt, tok_par)
+        key = (tokens, "k1", fold, index, iq, tok_par)
         if key not in self._kernels:
             no_capture(f"K1 width {tokens}")
             self._kernels[key] = build_mono_k1(
                 MonoBuild(
                     tokens,
                     self.tp,
-                    kt=kt,
+                    kt=not index,
                     fold=fold,
                     index=index,
                     shuffled=self.shuffled,
@@ -510,15 +507,16 @@ class DSV41MonoRunner:
     ) -> None:
         """Allocate this width's scratch and compile its launches without running them.
 
-        K1 for each (fold, index, iq[, kt]) in ``k1``, K2 for each (compressed,
-        index) in ``k2``, the FFN launch, and K2i (``enable_k2i`` first)."""
+        K1 for each (fold, index, iq) in ``k1``, K2 for each (compressed, index) in
+        ``k2``, the FFN launch, and every K2i build the width can launch
+        (``K2iRunner.builds``; ``enable_k2i`` first)."""
         self.scratch(tokens)
         kernels = [self.k1_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k1)]
         kernels += [self.k2_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k2)]
         if ffn:
             kernels.append(self.ffn_kernel(tokens))
         if k2i:
-            kernels.append(self.k2i.kernel(tokens))
+            kernels += [self.k2i.kernel(tokens, **f) for f in self.k2i.builds(tokens)]
         for launch in kernels:
             compile_only(launch)
 
@@ -668,7 +666,6 @@ class DSV41MonoRunner:
         index: bool = False,
         tok_par: bool = False,
         aux: torch.Tensor | None = None,  # [>= M, 5120] bf16, any row stride: a capture
-        kt: bool = False,
     ):
         """Run K1: the pending post, this layer's attention seam and the attention front.
 
@@ -676,9 +673,7 @@ class DSV41MonoRunner:
         post, comb, pre) as views of the runner's buffers. ``x`` None: the residual
         arrives settled, with no post to fold in (the first layer, after an Engram
         write). ``index``: an index source, whose top-k comes after K1, so K1 writes
-        ``normed`` and ``qr`` for the indexer and leaves the key table to K2; with
-        ``kt`` its keys are final before K1 (nothing rewrites them before K2), so K1
-        writes the table too and K2 runs as ``index=False``.
+        ``normed`` and ``qr`` for the indexer and leaves the key table to K2.
         ``tok_par`` (``token_par``): the residual, post, comb and pre rows in and out
         are this rank's alone. ``aux`` receives the residual streams' mean for DSpark."""
         M = residual.shape[0]
@@ -745,7 +740,7 @@ class DSV41MonoRunner:
         )
         iw_bits = struct.unpack("<i", struct.pack("<f", w.iw_scale))[0]
         _run_compiled(
-            self.k1_kernel(M, fold, index, iq, kt, tok_par),
+            self.k1_kernel(M, fold, index, iq, tok_par),
             residual.data_ptr(),
             x.data_ptr(),
             post.data_ptr(),
