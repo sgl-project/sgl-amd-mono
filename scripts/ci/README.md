@@ -450,7 +450,10 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   (`$CI_NODE_SCRATCH/hf-models`, local disk; files already there are not fetched
   again), before any PR code runs, and links `ready/<repo ID>` to the snapshot once
   it is complete. The test container mounts the cache read-only and serves that
-  path. If a repo cannot be downloaded, the server checks fail.
+  path. If a repo cannot be downloaded, the server checks fail. The weekly run
+  downloads every model's repos to every node ahead of the tests; after adding a
+  model, or for a new or wiped node, run
+  `gh workflow run nightly-amd.yml -f download=true`.
 - GPQA is a gated dataset: the job fills its cache with the token in
   `~/.sgl_amd_mono_ci/hf_token` on the runner account, before any PR code runs.
 

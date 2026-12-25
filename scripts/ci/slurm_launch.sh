@@ -11,6 +11,8 @@
 #
 # Usage: slurm_launch.sh MODEL CHECKS   (CHECKS: the job's checks, comma-separated;
 #        see run_model.py --checks)
+#        CI_NODE=<node> slurm_launch.sh all download   downloads every model's
+#        checkpoints to that node, and runs no check
 #
 # Runner environment (its .env):
 #   SLURM_PARTITION, SLURM_ACCOUNT, SLURM_QOS
@@ -56,7 +58,7 @@ SLURM_EXCLUDE=crsuse2-m2m-v3-025,crsuse2-m2m-v3-090
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The workflow's cleanup step cancels by this name.
-JOB_NAME="sgl-amd-mono-ci-${GITHUB_RUN_ID:-0}-${MODEL}"
+JOB_NAME="sgl-amd-mono-ci-${GITHUB_RUN_ID:-0}-${MODEL}${CI_NODE:+-$CI_NODE}"
 RUN_DIR="${CI_SHARED_DIR:-$HOME/.sgl_amd_mono_ci}/runs/${JOB_NAME}-${GITHUB_RUN_ATTEMPT:-1}"
 rm -rf "$RUN_DIR"
 mkdir -p "$RUN_DIR"
@@ -123,7 +125,7 @@ for attempt in $(seq 1 "$SUBMIT_ATTEMPTS"); do
     : > "$LOG"
     rm -f "$CI_EXIT_FILE"
     JOB_ID="$(sbatch --parsable -p "$SLURM_PARTITION" -A "$SLURM_ACCOUNT" -q "$SLURM_QOS" \
-        -N1 --exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE" -t "$TIME_LIMIT" \
+        -N1 --exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE" ${CI_NODE:+-w "$CI_NODE"} -t "$TIME_LIMIT" \
         -J "$JOB_NAME" --output "$LOG" "$CI_HARNESS/slurm_job.sh")"
     JOB_ID="${JOB_ID%%;*}"
     echo "Submitted job $JOB_ID (attempt $attempt/$SUBMIT_ATTEMPTS): model=$MODEL checks=$CHECKS image=$CI_IMAGE"

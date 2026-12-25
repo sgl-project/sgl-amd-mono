@@ -863,7 +863,8 @@ class Run:
             # A PR test stops at its first failed check: a PR whose server does not
             # start fails in minutes, not after its kernel tests and the base side.
             # The nightly and weekly run every check.
-            if state == FAIL and a.mode == "pr":
+            # (a missing checkpoint is not the PR's: its kernel tests still run)
+            if state == FAIL and a.mode == "pr" and not self.missing:
                 failed = name
         self.image_baked_fixed_on_main()
         self.save()

@@ -41,10 +41,8 @@ def run(tmp_path, monkeypatch, model, mode, downloaded):
 @pytest.mark.parametrize("mode", ["pr", "nightly"])
 def test_a_missing_checkpoint_fails_the_server_checks(tmp_path, monkeypatch, mode):
     got = run(tmp_path, monkeypatch, "ergo", mode, ["Amazon-FMR/Ergo"])
-    assert got["server-startup"] == "fail"
-    if mode == "nightly":
-        assert got["server-tests"] == "fail"
-        assert "fail" not in (got["kernel-tests"], got["kernel-speed"])
+    assert got["server-startup"] == got["server-tests"] == "fail"
+    assert got["kernel-tests"] == got["kernel-speed"] == "warn"
 
 
 def test_a_downloaded_checkpoint_is_served(tmp_path, monkeypatch):

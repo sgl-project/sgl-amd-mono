@@ -636,12 +636,15 @@ MODELS = {
 if __name__ == "__main__":
     import sys
 
-    # `python3 models.py paths MODEL`: the checkpoints (Hugging Face repo IDs) of a
-    # model the CI nodes can serve
+    # `python3 models.py paths MODEL|all`: the checkpoints (Hugging Face repo IDs) of a
+    # model, or of every model, that the CI nodes can serve
     if len(sys.argv) == 3 and sys.argv[1] == "paths":
-        m = MODELS.get(sys.argv[2], {})
-        if not m.get("blocked") and GPU in m.get("gpus", [GPU]):
-            print(" ".join(m.get("paths", {}).values()))
+        repos = {}  # a dict for its order
+        for k, m in MODELS.items():
+            if sys.argv[2] in (k, "all") and not m.get("blocked"):
+                if GPU in m.get("gpus", [GPU]):
+                    repos |= dict.fromkeys(m.get("paths", {}).values())
+        print(" ".join(repos))
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
     # run's matrix, as JSON: [{model, checks}], the checks comma-separated. Without
     # --models: `common`, the models marked ``nightly`` and, in the weekly run,
@@ -671,5 +674,5 @@ if __name__ == "__main__":
         print(json.dumps(matrix))
     else:
         sys.exit(
-            "usage: models.py paths MODEL | nightly|weekly [--models a,b] [--speed]"
+            "usage: models.py paths MODEL|all | nightly|weekly [--models a,b] [--speed]"
         )
