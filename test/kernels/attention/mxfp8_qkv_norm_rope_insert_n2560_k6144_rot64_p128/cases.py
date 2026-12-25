@@ -7,9 +7,7 @@ CASES = {"odd_pair": 129, "verify_60": 480, "verify_68": 544}
 def check(rows):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128.m31_wr3_kernel import (
-        run_writer,
-    )
+    from sgl_amd_mono.minimax_m31.ops.attention_qkv_wr3_kernel import run_writer
 
     from .reference import reference
 

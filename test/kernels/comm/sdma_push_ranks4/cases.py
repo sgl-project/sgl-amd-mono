@@ -9,10 +9,7 @@ def check(case):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops.comm.sdma_push_ranks4.transport import (
-        RING,
-        SdmaPush,
-    )
+    from sgl_amd_mono.minimax_m31.ops.comm_sdma import RING, SdmaPush
 
     from .reference import expected
 

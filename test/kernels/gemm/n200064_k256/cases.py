@@ -13,7 +13,7 @@ CASES = {
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm import n200064_k256 as op
+    from sgl_amd_mono.minimax_m31.ops import gemm_vocab as op
 
     from .reference import K, N, bf16_gemm_reference, pack_rows_reference
 

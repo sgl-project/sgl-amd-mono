@@ -9,7 +9,8 @@ def check(case):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops.gemm.concat_n1536_k30720 import comm, host
+    from sgl_amd_mono.minimax_m31.ops import comm_concat as comm
+    from sgl_amd_mono.minimax_m31.ops import gemm_concat as host
 
     from .reference import project
 

@@ -4,9 +4,7 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import comm, draft_prefix
-from sgl_amd_mono.minimax_m31.ops.attention import api as attention
-from sgl_amd_mono.minimax_m31.ops.gemm import api as gemm
+from sgl_amd_mono.minimax_m31.ops import attention, attention_draft, comm, gemm, moe
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
@@ -31,26 +29,24 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
         att_lse=None,
         max_splits=8,
     )
-    assert not draft_prefix.try_verify(**(args | {"k_scale": 0.5}))
+    assert not attention.try_verify(**(args | {"k_scale": 0.5}))
     assert torch.all(output == -1)
 
     def partial_write(**kwargs):
         output.zero_()
         raise RuntimeError("launch failed")
 
-    monkeypatch.setattr(draft_prefix.prefix, "draft_prefix_stage1", partial_write)
+    monkeypatch.setattr(attention_draft, "draft_prefix_stage1", partial_write)
     with pytest.raises(RuntimeError, match="launch failed"):
-        draft_prefix.try_verify(**args)
+        attention.try_verify(**args)
 
 
 def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
-    from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode_gqa16_d128_p128_top16 import (
-        plan,
-    )
-
-    monkeypatch.setattr(plan.fused, "alloc_fused_scratch", lambda *args: object())
+    monkeypatch.setattr(attention.fused, "alloc_fused_scratch", lambda *args: object())
     monkeypatch.setattr(
-        plan.fused, "flash_decode_nvfp4_fused", lambda *args, **kw: kw["scratch_bufs"]
+        attention.fused,
+        "flash_decode_nvfp4_fused",
+        lambda *args, **kw: kw["scratch_bufs"],
     )
     q = torch.empty(8, 16, 128)
     first, second = attention.SparseDecodePlan(8), attention.SparseDecodePlan(8)
@@ -66,7 +62,13 @@ def test_local_projection_is_independent_of_peer_support(size):
     assert (6144, 2048) in gemm.linear.tuned_shapes()
     with pytest.raises(ImportError, match=f"{size} ranks"):
         comm.for_world_size(size)
-    assert comm.for_world_size(4).gather_tokens is not None
+
+
+def test_oversized_gather_declines_before_packing_or_peer_access():
+    codes = torch.empty((8193, 3072), dtype=torch.uint8, device="meta")
+    local = moe.MoeInput(codes, codes, codes, codes, codes, codes)
+    with pytest.raises(ValueError, match="8192 rows"):
+        comm.for_world_size(4).gather_mxfp4_moe(local, None)
 
 
 def test_uncovered_local_shape_preserves_checkpoint_bytes():

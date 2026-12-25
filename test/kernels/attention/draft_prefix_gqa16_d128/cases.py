@@ -7,7 +7,7 @@ CASES = {"short": (1, 63), "uneven": (5, 515), "window": (1, 4095)}
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention import draft_prefix_gqa16_d128 as op
+    from sgl_amd_mono.minimax_m31.ops import attention_draft as op
 
     from .reference import mean_values
 

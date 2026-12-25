@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reference shape, tail, and alias invariants for the TP4 indexer."""
 
-from sgl_amd_mono.minimax_m31.ops.indexer.d128_p128_top16.constants import score_width
-from sgl_amd_mono.minimax_m31.ops.indexer.d128_p128_top16.split4 import host
+from sgl_amd_mono.minimax_m31.ops import comm_index as host
+from sgl_amd_mono.minimax_m31.ops.attention_index_constants import score_width
 
 
 def test_score_strip_width_includes_every_page():

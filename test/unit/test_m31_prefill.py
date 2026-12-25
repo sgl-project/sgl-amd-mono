@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve the query tile boundaries of the gfx950 dispatch table."""
 
-from sgl_amd_mono.minimax_m31.ops.attention.sparse_prefill_gqa16_d128_p128_top16 import (
-    host,
-)
+from sgl_amd_mono.minimax_m31.ops import attention_prefill as host
 
 
 def test_prefill_tile_boundaries():
