@@ -20,7 +20,7 @@
 # Job environment (the workflow): CI_IMAGE, CI_PR, CI_PR_SHA, CI_BASE_SHA (the PR's
 #   merge-base), CI_RESULTS (where to unpack the results; default
 #   $GITHUB_WORKSPACE/results/MODEL), CI_MODE (pr, the default; nightly or weekly:
-#   CI_PR_SHA = CI_BASE_SHA = main)
+#   CI_PR_SHA = CI_BASE_SHA = main), CI_TESTS (test files that the PR adds to the model's)
 # Optional: TIME_LIMIT (default 16:00:00), CI_SHARED_DIR (default ~/.sgl_amd_mono_ci),
 #           SUBMIT_ATTEMPTS (default 3)
 #

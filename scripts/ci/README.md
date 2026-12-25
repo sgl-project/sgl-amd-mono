@@ -155,7 +155,7 @@ while its test fails with an error of the same words; what did not run, or only 
 keeps what it had. Each scheduled run hands them on in its `nightly-state` artifact.
 
 Top to bottom: the verdict; one table of every check item (a row a job, then the
-PR's own checks: CODEOWNERS, Doc, New model); **Env**, once and folded; each job's
+PR's own checks: CODEOWNERS, Doc, New model, Tests); **Env**, once and folded; each job's
 checks. A failed job's row names its first failed check, the first failed file
 and the first error. Env is what the run ran on, read once by each job at its start
 (`result.json["versions"]`; `?` for what it cannot read) and printed in its log: the
@@ -334,11 +334,26 @@ judge on. With the monokernels on, `server-accuracy` sends no more requests at
 once than the launches cover (`gate_concurrency`): a wider step takes SGLang's own
 path, and its score would not be the kernels'.
 
-The CI's scripts and `models.py` come from the base branch, so a model package
-that `models.py` there does not list (a model new in the PR) is not run: the
-report warns ("New model") and the author gives its results by hand until its
-entry merges. A model whose entry merged before its package has no base package:
-its `server-speed` is compared against the off side.
+The CI's scripts and `models.py` come from the base branch. A PR test also runs what the
+PR's own `models.py` adds to that:
+
+- a test file it adds to a model's `kernel_tests` or `e2e_tests` runs in that model's job,
+  which the PR gets for it if it changes nothing else of the model (a server test does not
+  if the PR also adds a checkpoint to the entry: the nodes do not have it). What the PR
+  changes or drops there does not count: a test it drops from the list still runs;
+- a model it adds, with a name of `[a-z0-9_]`, is a job of its own with every check and the
+  PR's entry, for two models at most (a dispatch with `models` runs any). No checkpoint is
+  downloaded for it: its server checks run if the checkpoint is there already, and
+  warn if it is not.
+
+The plan job parses that file and runs nothing of it. It runs in the container alone, for a
+new model, like the PR's tests and recipes, and like them only after a maintainer's
+`run-ci`. The report warns of a new model, a new model package or a new GPU test file that
+this run does not run, and of a test file that the CI runs and the PR removes ("New model",
+"Tests").
+
+A model without a package on the base branch has its `server-speed` compared against the
+off side.
 
 ## The gate
 
@@ -442,7 +457,7 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   streams its log and collects its results; `slurm_job.sh` (on the node) fetches
   the PR and base commits onto node-local disk, starts the SGLang ROCm container
   and runs `run_model.py` in it. The CI scripts come from the base branch; only
-  the package and its tests come from the PR.
+  the package, its tests and what its `models.py` adds come from the PR.
 - Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, unless the run pins one.
 - Checkpoints: Hugging Face repos (`paths` in `models.py`), on each node's local disk
   (`$CI_NODE_SCRATCH/hf-models`). The weekly run downloads every model's to every
