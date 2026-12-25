@@ -41,7 +41,7 @@ echo "[mono-ci-job] start on $(hostname) job=$JOB_ID model=$CI_MODEL gpus=$CI_GP
 
 finish() {
     local rc=$?
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    timeout 20 docker rm -f "$NAME" >/dev/null 2>&1 || true  # a hung GPU can block it
     docker network rm "$NAME" >/dev/null 2>&1 || true
     # Files only: the PR writes out/, and a link in it could name a file of the runner
     # host, where this is unpacked and uploaded.
@@ -156,6 +156,9 @@ sys.exit(missing)
 ' $repos
 fi
 [[ "$CI_CHECKS" == download ]] && exit 0
+# The job's own copy of the links: another job on the node can move them to a newer snapshot.
+mkdir -p "$MODEL_CACHE/ready"
+cp -a "$MODEL_CACHE/ready" "$WS/ready"
 
 # (a network of its own: on the default bridge other jobs' containers could reach it)
 docker network create "$NAME" >/dev/null
@@ -164,7 +167,7 @@ docker run -d --name "$NAME" --hostname "$(hostname)" --network "$NAME" \
     --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
     --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 \
     -v "$WS:/ci" -v "$CACHE:/cache" -v "$MONOKERNEL_OFF_REF_SHARED:/cache/monokernel_off_ref:$MONOKERNEL_OFF_REF_MOUNT" \
-    -v "$MODEL_CACHE:/hf-models:ro" \
+    -v "$MODEL_CACHE:/hf-models:ro" -v "$WS/ready:/hf-models/ready:ro" \
     -e HF_HOME=/cache/hf -e PIP_CACHE_DIR=/cache/pip \
     -e CI_IMAGE="$CI_IMAGE" -e CI_PR_SHA="$CI_PR_SHA" -e CI_BASE_SHA="$CI_BASE_SHA" \
     -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA \

@@ -318,6 +318,7 @@ class Run:
         }
         if args.speed == "only":
             self.result = json.loads((self.out / "result.json").read_text())
+            self.result["node"] = os.uname().nodename  # as the versions
             self.result.pop("finished", None)
         self.speed_later = False
         self.installed = None  # the checkout install() last installed
