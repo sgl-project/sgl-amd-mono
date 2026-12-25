@@ -89,12 +89,6 @@ IMAGE_BAKED_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
-# What nanobind prints as each rank of a timing script exits: about 30 lines, more than
-# the report shows. A rank's last line has no newline, so another's output can follow it.
-NANOBIND_LEAKS = re.compile(
-    r"(nanobind: leaked \d| - leaked |nanobind: this is likely caused by a reference"
-    r"| - \.\.\. skipped).*\n?|See https://nanobind\S*?\.html\n?"
-)
 
 
 def per_question(run_dir):
@@ -684,7 +678,9 @@ class Run:
             name = f"kernel-speed-{side}-{i}"
             rc = self.sh(cmd, name, cwd=src, timeout=3600)
             log = (self.logs / f"{name}.log").read_text(errors="replace")
-            tail = NANOBIND_LEAKS.sub("", log)[-4000:]
+            # nanobind's leak report at each rank's exit is longer than what is shown
+            tail = re.sub(r"nanobind: leaked .*?refleaks\.html\n?", "", log, flags=re.S)
+            tail = tail[-4000:]
             self.result["kernel_speed"].setdefault(side, []).append(
                 {"cmd": cmd, "rc": rc, "tail": tail}
             )

@@ -445,8 +445,7 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   the PR and base commits onto node-local disk, starts the SGLang ROCm container
   and runs `run_model.py` in it. The CI scripts come from the base branch; only
   the package and its tests come from the PR.
-- Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, by its digest when the run
-  starts, so every job of a run tests the same one, unless the run pins one.
+- Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, unless the run pins one.
 - Checkpoints: under `$CI_MODEL_ROOT` on shared storage (`paths` in `models.py`).
   Shared storage reads too slowly to load servers from, so a job first mirrors its
   model's checkpoints to the node's local disk (once; again when the source's
