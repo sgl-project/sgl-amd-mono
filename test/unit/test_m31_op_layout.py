@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reconstruct logical MFMA operands from the byte addresses used by a wave."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -9,7 +11,7 @@ from sgl_amd_mono.minimax_m31.ops.common_shuffle import (
     shuffle_scale_a16w4,
     shuffle_weight,
 )
-from sgl_amd_mono.minimax_m31.ops.common_warm_up import _build, _spec
+from sgl_amd_mono.minimax_m31.ops.common_warm_up import _build, _run_workers, _spec
 
 
 def test_mxfp8_weight_tile_bytes():
@@ -56,3 +58,15 @@ def test_worker_placeholder_keeps_noncontiguous_layout():
     b = _build(_spec(a))
     assert b.device.type == "cpu"
     assert b.dtype == a.dtype and b.shape == a.shape and b.stride() == a.stride()
+
+
+def test_warmup_worker_imports_from_outside_checkout(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(gcnArchName="gfx950"),
+    )
+    assert _run_workers([], 1, lambda done: None, set()) == []

@@ -403,6 +403,9 @@ def _run_workers(items, workers, on_progress, failed) -> list:
     import subprocess
     import sys
     import tempfile
+    from pathlib import Path
+
+    import sgl_amd_mono
 
     dev = torch.cuda.current_device()
     env = dict(os.environ, COMPILE_ONLY="1")
@@ -428,16 +431,16 @@ def _run_workers(items, workers, on_progress, failed) -> list:
     )
     if var and os.environ.get(other) == os.environ[var]:
         env[other] = sel
-    from pathlib import Path
 
-    root = str(Path(__file__).resolve().parents[2])
+    # A fresh interpreter needs the directory containing the package.
+    root = str(Path(sgl_amd_mono.__file__).resolve().parent.parent)
     env["PYTHONPATH"] = os.pathsep.join(
         [root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
     )
     cmd = [
         sys.executable,
         "-c",
-        "from sgl_amd_mono.minimax_m31.ops.common_warm_up import _worker_main; _worker_main()",
+        f"from {__name__} import _worker_main; _worker_main()",
     ]
     errors, done = [], set()
     try:
