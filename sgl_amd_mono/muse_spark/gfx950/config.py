@@ -39,15 +39,14 @@ LAYERS = 62
 LAYER_SLOTS = 128  # mailbox tags: step * LAYER_SLOTS + layer + 1
 MAX_TOKENS = 64  # C8 x 8 draft tokens
 # The verify widths the monokernels serve (rows = 8 draft tokens x running requests).
-# Default: 8 and 16 rows (C1 and C2 verify steps). With the 10-22 layer changes 16
-# rows beat SGLang's own path (95k, 机器2: 11.88 vs 12.26 ms a step at n = 2); 32 and
-# 64 rows are under test (the expert bytes grow with the rows while the hand-offs
-# stay). SGLANG_AMD_MONO_MUSE_WIDTHS="8,16,32,64" serves them all, "8" only C1. The
-# draft's kernels take 16 rows at most (``draft.DRAFT_WIDTHS``).
+# All 16 widths through 64 requests (512 rows) are enabled by default; builds that
+# lack the preshuffled wide layouts fall back to 8 and 16 rows at build time.
+DEFAULT_WIDTHS = "8,16,24,32,40,48,56,64,96,128,192,256,320,384,448,512"
 WIDTHS = tuple(
-    int(x) for x in os.environ.get("SGLANG_AMD_MONO_MUSE_WIDTHS", "8,16").split(",")
+    int(x)
+    for x in os.environ.get("SGLANG_AMD_MONO_MUSE_WIDTHS", DEFAULT_WIDTHS).split(",")
 )
 # (the gfx1250 build also serves plain decode steps, every width of 1 to 16 rows; this module is imported there
 # for the model constants)
-_ROWS = (*range(1, 17), 32, 64) if GFX1250 else (8, 16, 32, 64)
+_ROWS = (*range(1, 17), 32, 64) if GFX1250 else tuple(range(8, 520, 8))
 assert all(w in _ROWS for w in WIDTHS) and WIDTHS, WIDTHS

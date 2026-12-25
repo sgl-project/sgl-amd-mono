@@ -68,6 +68,7 @@ from sgl_amd_mono.muse_spark.gfx950.config import (
     HEAD_DIM,
     LOCAL_KV_HEADS,
     LOG2E,
+    MAX_TOKENS,
     Q_K,
 )
 from sgl_amd_mono.muse_spark.gfx950.device import (
@@ -1377,8 +1378,14 @@ def run_kattn(c, o_flag=None, og=None):
             # poll the tagged rows once it is up, so their spin covers about the
             # stores' flight only
             if const_expr(og_tag):
-                if tid == 0:
-                    put(o_flag, o_flag_idx, fx.Int32(1))
+                copies = c.get("broadcast", 1)
+                assert copies * n_merge <= MAX_TOKENS * LOCAL_KV_HEADS * 4
+                if const_expr(copies > 1):
+                    if tid < copies:
+                        put(o_flag, o_flag_idx + tid * n_merge, fx.Int32(1))
+                else:
+                    if tid == 0:
+                        put(o_flag, o_flag_idx, fx.Int32(1))
 
         r_src = rsrc(part_w.value, part_floats * 4)
         row16 = (
