@@ -56,6 +56,7 @@ SPECS = {
     ("Qwen4ExpForConditionalGeneration", None): "sgl_amd_mono.qwen4_exp.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
+    ("DSparkDraftModel", None): "sgl_amd_mono.kimi_k31.draft:SPEC",
 }
 
 # The other implementations of a model's monokernels (another kernel language, e.g.
@@ -280,6 +281,8 @@ def register_specs() -> None:
     skip = set()
     if os.environ.get("SGLANG_AMD_MONO_MUSE_DRAFT", "1") == "0":
         skip.add("sgl_amd_mono.muse_spark.draft:SPEC")
+    if os.environ.get("SGLANG_AMD_MONO_K31_DRAFT", "1") == "0":
+        skip.add("sgl_amd_mono.kimi_k31.draft:SPEC")
     tables = [(BACKEND, SPECS)] + [
         (backend_of(name), specs) for name, specs in IMPLEMENTATIONS.items()
     ]
