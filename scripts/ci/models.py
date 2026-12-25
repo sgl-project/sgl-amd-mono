@@ -246,7 +246,12 @@ MODELS = {
         "pr": False,
         "packages": ["deepseek_v4"],
         "tp": 8,
-        "paths": {"DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro"},
+        "paths": {
+            "DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro",
+            # the checkpoint the serving tests' servers take the DSpark draft from:
+            # the target's has none (the `args` below serve no draft)
+            "DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro-DSpark",
+        },
         # SGLang's two-pool fp8 unified KV
         "model_env": "DEEPSEEK_V4_PRO_MODEL_PATH",
         "env": {
@@ -270,8 +275,28 @@ MODELS = {
             "--max-running-requests",
             "16",
         ],
-        "kernel_tests": ["test/kernels/test_deepseek_v4_compile.py"],
-        "e2e_tests": [],
+        "kernel_tests": [
+            "test/kernels/test_deepseek_v4_compile.py",
+            "test/kernels/test_deepseek_v4_kernels.py",
+            "test/kernels/test_deepseek_v4_draft_kernels.py",
+            "test/kernels/test_deepseek_v4_attention_kernels.py",
+            "test/kernels/test_deepseek_v4_span_kernels.py",
+            "test/kernels/test_deepseek_v4_cross_layer_kernels.py",
+            "test/kernels/test_deepseek_v4_span_guard.py",
+        ],
+        # The DSpark verify steps' serving tests. The file launches its own servers,
+        # one after the other, on the recipe of test/e2e/deepseek_v4_server.py (DSpark,
+        # the shared expert fused; not the `args` above, which the other server
+        # checks serve): the span launches, the check hook, a stalled rank. That
+        # recipe hands its servers the draft of DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH.
+        # Without the variable it names no draft checkpoint: the target's has to
+        # hold the draft, as deepseek-ai/DeepSeek-V4-Pro-0813 does; where it does
+        # not, SGLang refuses the first server as it reads its arguments.
+        "e2e_tests": ["test/e2e/test_deepseek_v4_server.py"],
+        # A healthy run of the whole file from cold caches took 39 minutes (the three
+        # servers' launches and their requests); three hours leave room for three
+        # launches that load the checkpoint slowly
+        "server_tests_timeout": 180 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # decode steps of up to 8 rows
@@ -448,6 +473,7 @@ MODELS = {
             "test/kernels/test_kimi_k31_k1_ring.py",
             "test/kernels/test_kimi_k3_k1.py",
             "test/kernels/test_kimi_k3_kernels.py",
+            "test/kernels/test_kimi_k3_mla_pre.py",
             "test/kernels/test_kimi_k3_wide_fp8.py",
         ],
         "e2e_tests": ["test/e2e/test_kimi_k31_server.py"],
