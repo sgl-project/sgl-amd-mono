@@ -12,7 +12,7 @@ device's truncation agree. A token's ``bound`` is the columns its scorer may rea
 
 import numpy as np
 
-from sgl_amd_mono.common.plan import BLOCKS, cdiv, sel
+from sgl_amd_mono.common.plan import cdiv, sel
 
 CHUNK = 128  # columns a score task: 16 tiles of 8 rows
 CHUNK_SHIFT = 7  # CHUNK == 1 << CHUNK_SHIFT
@@ -23,7 +23,6 @@ STEP = 64  # keys an FP4 walk step: a wave's 4 MFMA tiles, 8 pages
 WALK_ROWS = 6  # query rows an FP4 walk scores off each key load
 HEADS = 32  # the indexer's heads (``index_n_heads``)
 DIM = 128  # an index head's dims (``index_head_dim``)
-BLOCKS_SHIFT = BLOCKS.bit_length() - 1 if BLOCKS & (BLOCKS - 1) == 0 else None
 
 
 def scored(bound):
@@ -40,16 +39,6 @@ def score_chunks(bound):
     so the ceiling division by the power-of-two CHUNK is a shift; ``scored`` masks the
     unscored case."""
     return sel(scored(bound), (bound + CHUNK - 1) >> CHUNK_SHIFT, 0)
-
-
-def block_chunk(index, need, ctas=BLOCKS):
-    """Chunk boundary ``index * need // ctas`` for non-negative ``index``, ``need``.
-
-    ``ctas`` is a power of two on gfx950, where the exact shift avoids the signed
-    floor division's sign fixup (the CPU test and other block counts keep ``//``)."""
-    if BLOCKS_SHIFT is not None and ctas == BLOCKS:
-        return (index * need) >> BLOCKS_SHIFT
-    return index * need // ctas
 
 
 def fill_walk_plan(*, bounds, owners, plan):

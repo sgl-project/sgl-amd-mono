@@ -33,7 +33,7 @@ from sgl_amd_mono.common.sync import (
     Space,
     preg,
 )
-from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task
+from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task, lds_barrier
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_f32,
     lds_row,
@@ -148,19 +148,6 @@ class Mailbox:
         return self._mb.poll_wait([(_addr(b), i, n) for b, i, n in specs], first)
 
 
-def lds_barrier():
-    """A workgroup barrier for an LDS hand-off only.
-
-    ``gpu.barrier()`` lowers to a device-scope release/acquire fence around the
-    barrier, and that release fence drains the wave's outstanding global loads and
-    stores (``s_waitcnt vmcnt(0)``): in-flight wq_b weight streams, QX8 loads and
-    peer pushes would be waited on there.  A workgroup-scoped fence orders the LDS
-    hand-off and nothing else."""
-    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
-    rocdl.s_barrier()
-    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
-
-
 @flyc.jit
 def publish(c, region, i):
     """This CTA's stores visible device-wide, then the flag pair (region, i)."""
@@ -173,10 +160,10 @@ def publish(c, region, i):
 def ld_i32_s(ptr, i):
     """A wave-uniform i32 load (``s.buffer.load``): the row's pos/slot are CTA-uniform
     (one token a CTA), and issued before the wave branches the scalar load keeps the
-    SWA record's buffer descriptor uniform.  A vector slot load made
-    ``rsrc(swa + sblock * stride)`` divergent and LLVM wrapped each fp8_ds_mla store
-    in a waterfall loop (3 per K1 s6 kernel: the record word, the pad scale byte and
-    the 64-dim leader scale byte; 2 in the tok-par build incl. the KG push)."""
+    SWA record's buffer descriptor uniform.  A vector slot load makes
+    ``rsrc(swa + sblock * stride)`` divergent, and LLVM wraps each fp8_ds_mla store
+    (the record word, the pad scale byte, the 64-dim leader scale byte) in a
+    waterfall loop."""
     return fx.Int32(
         bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.i32, is_scalar=True)
     )
@@ -190,8 +177,8 @@ def await_flags(c, region, n, index, stride=1):
     tid = c["tid"]
     if tid < n:
         c["mb"].poll([(region, index(fx.min(tid, n - 1)) * stride, 1)])
-    # CTA sync only: the polled flags are device-scope loads, and a device-scope
-    # fence here would also drain any weight/record loads still in flight.
+    # CTA sync only: the caller reads the flagged data with device-scope loads
+    # (x8_dma, qx8_regs), so no fence drains the weight loads still in flight
     lds_barrier()
 
 
@@ -338,8 +325,8 @@ def stage_qkv(c, t):
     # The row's pos / slot: CTA-uniform scalar (SGPR) loads issued before the wave
     # branches.  Defined outside every divergent branch, so LLVM keeps the SWA
     # record's buffer descriptor (``rsrc(swa + sblock * stride)``) uniform: a value
-    # control-dependent on ``tid >= 256`` made the descriptor divergent and wrapped
-    # each fp8_ds_mla store in a waterfall loop (3 per K1 s6 kernel).
+    # control-dependent on ``tid >= 256`` makes the descriptor divergent and wraps
+    # each fp8_ds_mla store in a waterfall loop.
     pos_kv = ld_i32_s(a["pos"], 2 * tg)
     slot_kv = ld_i32_s(a["slot"], a["slot_words"] * tg)
     # values carried across the reduction barrier
@@ -877,7 +864,8 @@ def qx8_regs(c, t0, n):
     """Issue loads of the q latent's MXFP8 rows t0 .. t0 + n as 16 B items: exactly
     n * (QX_WORDS / 4) word items and n * (Q_RANK / 32 / 4) code items. ``rows_loads``
     reads 32 KB for a 16-row tile (its clamped rows over-read row n - 1) where 22.5 KB
-    is live; a thread past the items re-reads the last item, one address a wave."""
+    is live; a thread past the items re-reads the last item, one address a wave.
+    Device scope: the qkv CTAs wrote the rows behind the qrdy flags polled before."""
     tid = c["tid"]
     out = []
     for base, width in ((c["qx8"], QX_WORDS), (c["qx8s"], Q_RANK // 32)):
@@ -894,6 +882,7 @@ def qx8_regs(c, t0, n):
                         (t0 + u // w4) * width + 4 * (u % w4),
                         vec_width=4,
                         dtype=T.i32,
+                        cache_modifier=CM_DEV,
                     )
                 )
             )
@@ -973,7 +962,8 @@ def x8_dma(c, t0, n):
     contiguous 16 B items at a wave-uniform 1 KiB-aligned LDS base, so the whole copy is
     one instruction a 16 B item (the LDS item index is ``u = 512 i + tid``), with no
     VGPR data path and no separate LDS store.  An ``xl`` row is 321 items (1284 words),
-    an ``xsl`` row 41 (164 words)."""
+    an ``xsl`` row 41 (164 words).  The copy reads at device scope (``CM_DEV``): the
+    seam's norm CTAs wrote the rows behind the xrdy flags polled before."""
     tid = c["tid"]
     for base, r, width, lrow in (
         (c["xl"], rsrc(c["x8"]), X_WORDS, lds_row(X_WORDS)),
@@ -993,8 +983,9 @@ def x8_dma(c, t0, n):
             rel = u - row * items
             if u < n * items:
                 p = fx.min(rel, wq - 1)
-                rocdl.buffer_load_to_lds(
-                    r, lds_p, 4 * ((t0 + row) * width + 4 * p), size_bytes=16
+                # rocdl.buffer_load_to_lds fixes aux (the cache policy) at 0
+                rocdl.raw_ptr_buffer_load_lds(
+                    r, lds_p, 16, 4 * ((t0 + row) * width + 4 * p), 0, 0, aux=CM_DEV
                 )
 
 
@@ -1167,18 +1158,18 @@ def run_front(
         before_wqb()
     # an index source's index query (``index_query``): a wq_b task a CTA, on wq_b's q rows.
     # Its weight loads go out after the q/kv norms: ``stage_qkv``'s qrdy publish drains
-    # the wave's vector memory ops, so an earlier issue made the q hand-off wait for them
-    # (they still stream through the gate / q wait and the first copy).
+    # the wave's vector memory ops, so an earlier issue would make the q hand-off wait
+    # for them (they still stream through the gate / q wait and the first copy).
     chains = c.get("iq_chains")
     iq_ops = None
     # index sources that pack the FP4 query in stage_iq (a 32-column quant group a
-    # CTA: no bf16 IQ round trip, no iqrdy, no run_iquant)
+    # CTA, no run_iquant)
     iq_fused = const_expr(index_query.fused_quant(s, c.get("tok_par", False)))
     # this CTA's fused index group (-1: none).  Non-token-parallel builds run the
     # 128 groups on the CTAs with no wqkv unit and no qkv norm (the 48 slice CTAs,
-    # the norms/gates/iw and the free pool): they reach the qrdy wait by ~8.5 us so
+    # the norms/gates/iw and the free pool): they reach the qrdy wait early, so
     # their 40 KB/CTA weight burst streams under it, while the qkv CTAs publish
-    # qrdy last (~12.5 us) and would expose their whole burst after it.
+    # qrdy last and would expose their whole burst after it.
     iq_task = bid
     if const_expr(chains is not None and iq_fused):
         lo1, hi1 = WQKV_TASKS, QKV0
@@ -1193,7 +1184,6 @@ def run_front(
         else:
             iq_task = bid - index_query.IQ_GROUPS
     if const_expr(chains is not None):
-        assert index_query.IQ_TASKS == BLOCKS
         iq_load = index_query.iq_weights(
             c, a["iq_w"], a["iq_ws"], iq_task, chains, iq_fused
         )
@@ -1201,22 +1191,19 @@ def run_front(
         def iq_batch(b0):
             return iq_ops[b0 // index_query.IQ_BATCH]
 
-    def index_tile(ti, t0, n, last):
+    def index_tile(t0, n):
         if const_expr(chains is not None):
+            # a token-parallel build reduces its LDS partials in run_iquant after the
+            # tile loop; a fused build packs the FP4 query here
             index_query.stage_iq(
-                c, iq_task, chains, iq_batch, c["qxl"], c["qxsl"], c["iq"], t0, n,
-                iq_fused,
-            )  # fmt: skip
-            # no iqrdy publish: a token-parallel build reduces its LDS partials and
-            # exchanges its half-amaxes in run_iquant after the tile loop; a fused
-            # build packs the FP4 query in stage_iq and never had one
+                c, iq_task, chains, iq_batch, c["qxl"], c["qxsl"], t0, n, iq_fused
+            )
 
     if const_expr(c.get("tok_par", False)):
         if const_expr(chains is not None):
             # the index query's weight stream overlaps the QG/QGS hand-off wait: the
-            # peer rows land about 3 us after the first poll, so the 20 KB/CTA burst
-            # streams into registers under that wait instead of after it (its loads are
-            # older than the copy's flag load, and the flag is not current until later)
+            # 20 KB/CTA burst streams into registers under that wait instead of after
+            # it (its loads are older than the copy's flag load)
             iq_ops = [
                 iq_load(b0) for b0 in range(0, len(chains[0]), index_query.IQ_BATCH)
             ]
@@ -1231,8 +1218,8 @@ def run_front(
             copy_qg_tile(c, t0, n)
             if const_expr(k == 0):
                 stamp(c, 38)
-            # wq_b consumes the weight stream before the index query's iqrdy publish
-            # (its vmcnt(0) would otherwise wait on the whole wq_b weight burst)
+            # wq_b before the index query: its weights were issued first, and loads
+            # retire in issue order
             stage_wqb(
                 c,
                 wqb_task,
@@ -1242,7 +1229,7 @@ def run_front(
                 ropes[ti],
                 last=(k + 1 == T) and chains is None,
             )
-            index_tile(ti, t0, n, k + 1 == T)
+            index_tile(t0, n)
 
         if c["rank"] == 0:
             for k in range_constexpr(T):
@@ -1254,8 +1241,8 @@ def run_front(
         if const_expr(chains is not None):
             # the index query's weight stream needs only iq_w (no xrdy-gated row): issue
             # it at the CTA's own earliest point, ahead of the qrdy poll's re-read, so
-            # the free pool's iq_w fills the slice/norm HBM window and the late CTAs of
-            # h5/h6 do not pay a contended xrdy poll RTT on the 37->38 path
+            # the free pool's iq_w fills the slice/norm HBM window and the late CTAs do
+            # not pay a contended xrdy poll round trip between stamps 37 and 38
             tid = c["tid"]
             qspecs = [(c["qrdy"], fx.min(tid, s - 1) * 16, 1)]
             first = fx.Vector.filled(2, 0, fx.Int32)
@@ -1279,8 +1266,8 @@ def run_front(
             qx8_store(c, regs, n)
             if const_expr(ti + 1 < len(tiles)):
                 regs = qx8_regs(c, *tiles[ti + 1])
-            # wq_b consumes the weight stream before the index query's iqrdy publish
-            # (its vmcnt(0) would otherwise wait on the whole wq_b weight burst)
+            # wq_b before the index query: its weights were issued first, and loads
+            # retire in issue order
             stage_wqb(
                 c,
                 wqb_task,
@@ -1290,7 +1277,7 @@ def run_front(
                 ropes[ti],
                 last=(ti + 1 == len(tiles)) and chains is None,
             )
-            index_tile(ti, t0, n, ti + 1 == len(tiles))
+            index_tile(t0, n)
     if const_expr(chains is not None and not iq_fused):
         index_query.run_iquant(c, a, s)
     stamp(c, 39)

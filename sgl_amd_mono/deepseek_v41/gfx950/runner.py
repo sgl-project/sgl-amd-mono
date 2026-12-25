@@ -125,10 +125,12 @@ def no_capture(what: str) -> None:
         )
 
 
-def _shuffle_16x16(w: torch.Tensor) -> torch.Tensor:
+def preshuffle(w: torch.Tensor) -> torch.Tensor:
     """aiter's (16, 16) preshuffle of an e4m3 [N, K] weight (``attention/gemv.py::
     w_offset``): [N / 16, K / 32, 2, 16 rows, 16 B], a fresh contiguous copy (the
-    caller's row-major tensor is untouched)."""
+    caller's row-major tensor is untouched). K1 and K2 read wqkv, wq_b, the index
+    query's wq_b and wo_b in this layout only; a row-major checkpoint's are copied
+    into it once, at build (``spec._weights``)."""
     n, k = w.shape
     if n % 16 or k % 32:
         raise RuntimeError(f"preshuffle: {tuple(w.shape)} is not [16a, 32b]")
@@ -140,20 +142,6 @@ def _shuffle_16x16(w: torch.Tensor) -> torch.Tensor:
         .view(n, k)
         .view(w.dtype)
     )
-
-
-def _preshuffled(w: torch.Tensor | None) -> torch.Tensor | None:
-    """The (16, 16)-shuffled copy of ``w``, cached on the tensor: a ``shuffled=False``
-    runner preshuffles its row-major holders once, at the first (eager) call, and
-    re-shuffles if the holder was updated in place (its version changed)."""
-    if w is None:
-        return None
-    out = getattr(w, "_mono_shuffled", None)
-    if out is None or getattr(w, "_mono_shuffled_v", None) != w._version:
-        out = _shuffle_16x16(w)
-        w._mono_shuffled = out
-        w._mono_shuffled_v = w._version
-    return out
 
 
 class FFNWeights(msgspec.Struct):
@@ -204,15 +192,15 @@ class K1Weights(msgspec.Struct):
     hc_scale: torch.Tensor  # [3] f32
     hc_base: torch.Tensor  # [24] f32
     norm: torch.Tensor  # [5120] input_layernorm
-    wqkv: torch.Tensor  # [1792, 5120] e4m3, row-major: wq_a then wkv_a
+    wqkv: torch.Tensor  # [1792, 5120] e4m3, (16, 16) preshuffle: wq_a then wkv_a
     wqkv_s: torch.Tensor  # [56, 160] E8M0 (32 x 32 blocks)
     q_norm: torch.Tensor  # [1280] bf16
     kv_norm: torch.Tensor  # [512] bf16
-    wqb: torch.Tensor  # [heads * 512, 1280] e4m3, row-major
+    wqb: torch.Tensor  # [heads * 512, 1280] e4m3, (16, 16) preshuffle
     wqb_s: torch.Tensor  # [heads * 16, 40] E8M0
     cos_sin: torch.Tensor  # [positions, 64] f32: 32 cos, then 32 sin
     # an index source's indexer (replicated), for K1's index query; None without one
-    iq_w: torch.Tensor | None = None  # wq_b [4096, 1280] e4m3
+    iq_w: torch.Tensor | None = None  # wq_b [4096, 1280] e4m3, (16, 16) preshuffle
     iq_ws: torch.Tensor | None = None  # its E8M0 blocks [128, 40]
     iw_w: torch.Tensor | None = None  # weights_proj [32, 5120] bf16
     iw_scale: float = 0.0
@@ -266,7 +254,7 @@ class K2Weights(msgspec.Struct):
 
     woa: torch.Tensor  # [G * 1024, 4096] e4m3, row-major
     woa_s: torch.Tensor  # [G * 32, 128] E8M0 (32 x 32 blocks)
-    wob: torch.Tensor  # [5120, G * 1024] e4m3, row-major
+    wob: torch.Tensor  # [5120, G * 1024] e4m3, (16, 16) preshuffle
     wob_s: torch.Tensor  # [160, G * 32] E8M0
     sink: torch.Tensor  # [heads] f32, this rank's
     cos_sin: torch.Tensor  # [positions, 64] f32: 32 cos, then 32 sin
@@ -291,8 +279,8 @@ class DSV41MonoRunner:
     """The mono decode runner of one TP rank (``group``: gloo, for the peer handle exchange).
 
     The route and window are the target's by default; the DSpark draft's runner has its
-    own (128 experts, top-3, a FP4 group an ug task, and a window of 128 plus the block's
-    keys)."""
+    own (128 experts, top-3, a FP4 group an ug task below ``FINE_UG_ROWS`` rows, and a
+    window of 128 plus the block's keys)."""
 
     def __init__(
         self,
@@ -319,13 +307,13 @@ class DSV41MonoRunner:
         self.ug_groups = ug_groups
         self.timeline_on = os.environ.get("SGLANG_AMD_MONO_TIMELINE") == "1"
         # kernel checks only: TP2 K2 builds that leave the consumed wo_b partials readable
-        self.attn_dump_on = os.environ.get("SGLANG_AMD_MONO_ATTN_DUMP") == "1"
+        self.attn_dump_on = os.environ.get("SGLANG_AMD_MONO_DSV41_ATTN_DUMP") == "1"
         self.token_par_on = os.environ.get("SGLANG_AMD_MONO_TOKEN_PAR", "1") == "1"
-        # K1 / K2 read wqkv, wq_b and wo_b in aiter's (16, 16) preshuffle: a holder
-        # that arrives row-major (``shuffled=False``) is preshuffled once, on its first
-        # call, into a copy the launches read; the kernels are built for that layout
+        # K1 and K2 are built for aiter's (16, 16) preshuffle of wqkv, wq_b, the index
+        # query's wq_b and wo_b, the layout K1Weights / K2Weights hold them in (a
+        # row-major checkpoint's as copies made at build, ``preshuffle``); ``shuffled``,
+        # the checkpoint's layout, changes no launch
         self.shuffled = True
-        self._preshuffle = not shuffled
         self.d = Dims(tp)
         dev = torch.device(device)
         if dev.index is None:
@@ -376,11 +364,14 @@ class DSV41MonoRunner:
         self.peer = PeerBuffer(2 * half + guard.FLAG_BYTES, group, rank, tp, dev)
         self.peer.bytes.zero_()
         if tp == 2:
-            # TP2 K2's attention TP-sum partials are plain 4 B sentinel words: start SENT
-            atts_off, atts_n = peer_layout(MAX_TOKENS, tp)["atts"]
-            for par in (0, 1):
-                lo = par * half + atts_off
-                self.peer.bytes[lo : lo + atts_n].fill_(0xFF)
+            # TP2's attention TP-sum and MoE down partials are plain 4 B sentinel words
+            # their readers re-arm: start SENT
+            lay = peer_layout(MAX_TOKENS, tp)
+            for region in ("atts", "ffs"):
+                off, n = lay[region]
+                for par in (0, 1):
+                    lo = par * half + off
+                    self.peer.bytes[lo : lo + n].fill_(0xFF)
         self._kernels: dict = {}
         # the index sources' indexer (``enable_k2i``): the target's runner only
         self.k2i = None
@@ -424,15 +415,15 @@ class DSV41MonoRunner:
         """The route every launch and the scratch of this width share.
 
         Below ``FINE_UG_ROWS`` rows an ug task takes one FP4 group, so twice the tasks
-        end closer together (ROCm/ATOM's fine ug); the draft fixes its own."""
+        end closer together (ROCm/ATOM's fine ug); the draft fixes its own there."""
         ug = self.ug_groups
         if ug is None:
             ug = 1 if tokens < FINE_UG_ROWS else 2
-        # dispatch (budgets-dispatch): from FINE_UG_ROWS rows on an ug task takes two
-        # FP4 groups. One group halved the task's bytes but doubled the per-task route
-        # lookup, x8 gather and epilogue, which cost the 128-expert draft 4-6% of its
-        # layer (h8, measured 224.3 -> 210.4 us vs the stock); it is a partition of the
-        # same math, so every S >= FINE_UG_ROWS build takes the faster two-group task.
+        # from FINE_UG_ROWS rows every route (the draft's too) takes two FP4 groups an ug
+        # task: a task's route lookup, x8 gather and epilogue do not shrink with its
+        # weight bytes, so one group a task would run them twice as often for the same
+        # weights. The groups change the task's K slices (``RouteShape.ug_k_slices``),
+        # so the ug sums' order, not their products.
         if tokens >= FINE_UG_ROWS:
             ug = 2
         return {**self.route, "ug_groups": ug}
@@ -727,14 +718,9 @@ class DSV41MonoRunner:
                     + ("None" if t is None else f"{tuple(t.shape)} {t.dtype}")
                 )
         swa_idx, swa_lens, topk, topk_lens = (t.data_ptr() for t in keys)
-        wqkv, wqb, iq_w = (
-            (_preshuffled(w.wqkv), _preshuffled(w.wqb), _preshuffled(w.iq_w))
-            if self._preshuffle
-            else (w.wqkv, w.wqb, w.iq_w)
-        )
         iq = w.iq_w is not None and self.iq_fused(M, tok_par)
         iqa = (
-            (iq_w.data_ptr(), w.iq_ws.data_ptr(), w.iw_w.data_ptr())
+            (w.iq_w.data_ptr(), w.iq_ws.data_ptr(), w.iw_w.data_ptr())
             if iq
             else (0, 0, 0)
         )
@@ -756,11 +742,11 @@ class DSV41MonoRunner:
             self.post_a.data_ptr(),
             self.comb_a.data_ptr(),
             self.pre_a.data_ptr(),
-            wqkv.data_ptr(),
+            w.wqkv.data_ptr(),
             w.wqkv_s.data_ptr(),
             w.q_norm.data_ptr(),
             w.kv_norm.data_ptr(),
-            wqb.data_ptr(),
+            w.wqb.data_ptr(),
             w.wqb_s.data_ptr(),
             w.cos_sin.data_ptr(),
             pos.data_ptr(),
@@ -841,8 +827,6 @@ class DSV41MonoRunner:
             },
         )
         check_cache("K2 SWA cache", swa, swa_block)
-        # K2 reads wo_b preshuffled and wo_a row-major (its bf16 GEMV) in either layout
-        wob = _preshuffled(aw.wob) if self._preshuffle else aw.wob
         compressed = comp is not None
         if compressed:
             check_cache("K2 compressed cache", comp, comp_block)
@@ -877,7 +861,7 @@ class DSV41MonoRunner:
             aw.cos_sin.data_ptr(),
             aw.woa.data_ptr(),
             aw.woa_s.data_ptr(),
-            wob.data_ptr(),
+            aw.wob.data_ptr(),
             aw.wob_s.data_ptr(),
             self.zero_rec.data_ptr(),
             residual.data_ptr(),

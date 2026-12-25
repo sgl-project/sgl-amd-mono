@@ -46,6 +46,7 @@ from sgl_amd_mono.common.sync import (
     rearm_sent,
     sent_ix,
 )
+from sgl_amd_mono.deepseek_v41.gfx950.ops import lds_barrier
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -72,15 +73,6 @@ KT = HC * COLS  # projection columns a slice task
 RL_ROW = KT + 4
 PART = MIX + 1  # a slice's partials a token: the mixes, then the sum of squares
 GATE_BLOCK = 8  # slices a gate thread sums
-
-
-def lds_barrier():
-    """A workgroup-scope barrier for a hand-off whose data is LDS only: a device-scope
-    release fence (``gpu.barrier()``) also waits on the res_out/lin/pmix global stores
-    the CTA has in flight."""
-    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
-    rocdl.s_barrier()
-    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
 
 
 def scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
@@ -180,8 +172,9 @@ def slice_input(c, task, idx):
 
 def slice_vec(s):
     """Columns an item of ``stage_slice`` loads: 8 (16 B of bf16) at s >= 32, 4 (8 B)
-    at s >= 16, else 1 (the scalar per-column path: at s=6 the 192 items of vec 4 leave
-    two thirds of the CTA's threads idle, measured 1.5% slower on h1/h5/h6)."""
+    at s >= 16, else 1 (the scalar per-column path). A wider item is taken only where
+    the task's items still fill the CTA (s HC COLS / vec >= THREADS): at s=6 the 192
+    items of vec 4 would leave 320 of its 512 threads idle."""
     return 8 if s >= 32 else (4 if s >= 16 else 1)
 
 
@@ -492,7 +485,7 @@ def stage_gate(c, t):
         cv = fma(cv, hw_rcp(_row_sum(cv)), fx.Float32(HC_EPS))
         cv = cv * hw_rcp(_col_sum(cv) + fx.Float32(HC_EPS))
         # The 19 Sinkhorn rounds are a serial dependency chain: a runtime loop keeps
-        # ~300 instructions out of the cold K1/K2 code with no extra registers.
+        # the unrolled rounds out of the cold K1/K2 code with no extra registers.
         it = fx.Int32(0)
         while it < fx.Int32(SINKHORN - 1):
             cv = cv * hw_rcp(_row_sum(cv) + fx.Float32(HC_EPS))

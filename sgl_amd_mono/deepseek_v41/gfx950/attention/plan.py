@@ -112,17 +112,6 @@ def wqkv_order(s):
     return 5, True, (0, 4, 1, 2, 3)
 
 
-def wqkv_split(s, own):
-    """Whether K1 runs each wqkv row tile's chains on two CTAs (measured off).
-
-    A split row tile (2 CTAs of 40 KB weights, K half each) measured a *slower* wqkv phase
-    than one CTA of 80 KB (s100w: profile K1 marks 34 -> 36 h1 4.1 vs 2.8 us, h5 4.2 vs
-    2.6 us; the 224 CTAs issuing their wq_b / index-query weights after the GEMV leave
-    the qrdy poll waiting behind them; h5/h6 K1 26.4/26.8 -> 20.6/20.2 us without the
-    split, h1 ties at 16.1 us)."""
-    return False
-
-
 def token_tiles(s):
     """Balanced token tiles: the fewest tiles of at most ``TILE`` tokens, split evenly.
 
@@ -163,8 +152,6 @@ def split_geom(d: "Dims", s: int, ratio: int):
     split runs on twice the CTAs; the combine folds ``nchunk`` partials either way."""
     keys = 192 if ratio == 0 else KEYS  # a window-only layer sees at most 192 keys
     if ratio == 0:
-        # 3 x 64-key chunks fit the grid at S=25 but measured 2.7% slower on h8
-        # (combine 2 -> 3 chunks); 2 x 96 keeps 2 chunks and 25% fewer keys a unit.
         nchunk = cdiv(keys, 96)
         ngrp = 2 if d.head_tiles == 2 and 2 * s * nchunk <= BLOCKS else 1
         return 96, nchunk, ngrp
@@ -202,9 +189,9 @@ def front_scratch(s: int, d: Dims) -> dict:
             ("qx8", s * Q_RANK),  # e4m3 words
             ("qx8s", s * Q_RANK // 32 * 4),  # an i32 code a group
             ("qrdy", s * 16 * PAIR),  # 16 pairs (128 B) a flag: one cache line each
-            # an index source's ``index_query``: bf16 IQ, a flag a (token tile, 16-column task)
+            # an index source's ``index_query``: token parallel, the partner CTAs'
+            # half-amax pairs (``run_iquant``)
             ("iq", s * 4096 * 2),
-            ("iqrdy", cdiv(s, 16) * 256 * PAIR),
             # the head weights' K splits: [tile][head tile][split][16 rows][16 heads] f32
             # and a flag a split
             ("iwp", cdiv(s, 16) * 2 * 10 * 16 * 16 * 4),

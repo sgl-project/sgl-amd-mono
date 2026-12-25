@@ -1,11 +1,14 @@
 """K2i, the index sources' FP4 scorer (RFC #43949), against SGLang's indexer ops on one gfx950.
 
 On synthetic FP4 planes in SGLang's layout: the device walk plan against the host plan, the
-logits against SGLang's and fp64, a candidate consumer's selection against SGLang's top-k within
-the same candidate blocks, the two-level pipeline against SGLang's by per-row overlap, and a
-graph replay against eager runs.
+logits against SGLang's and fp64 (the walk-plan builds, and the one-request builds a 64k and a
+128k server launch), a candidate consumer's selection against SGLang's top-k within the same
+candidate blocks, the two-level pipeline against SGLang's by per-row overlap, and a graph
+replay against eager runs.
 
 Adapted from sgl-project/sglang#43984's test_dsv41_k2a_indexer.py."""
+
+import os
 
 import numpy as np
 import pytest
@@ -23,20 +26,32 @@ pytestmark = pytest.mark.skipif(
     reason="needs a gfx950 GPU",
 )
 
-BOUND_MAX = 1 << 19  # every case's longest context
+BOUND_MAX = 1 << 19  # every walk-plan case's longest context
 PER_REQ = 6  # DSpark verify: 6 rows a request
 # per-row Jaccard against SGLang's pipeline: rounding can flip a near-tie at the 512th row
 JACCARD_MEDIAN, JACCARD_P1 = 1.0, 0.99
+# The bound_max of a 64k- and a 128k-context server (``spec._longest_context``: context_len
+# + 128) -> whether its one-request build keeps the second step pass (``K2iRunner.full_build``:
+# ``single`` up to 2048 * CHUNK columns, ``two_pass`` past BLOCKS * WAVES * STEP).
+SINGLE_BOUNDS = {65664: False, 131200: True}
+# The PR test (MONO_CI_QUICK_KERNELS=1) takes a one-request step's widths at both edges.
+SINGLE_ROWS = (
+    (1, ip.WALK_ROWS)
+    if os.environ.get("MONO_CI_QUICK_KERNELS")
+    else tuple(range(1, ip.WALK_ROWS + 1))
+)
 
-_RUNNER = []
+_RUNNERS = {}
 
 
-def _k2i():
+def _k2i(bound_max=BOUND_MAX):
     from sgl_amd_mono.deepseek_v41.gfx950.indexer.runner import K2iRunner
 
-    if not _RUNNER:
-        _RUNNER.append(K2iRunner(device=torch.device("cuda"), bound_max=BOUND_MAX))
-    return _RUNNER[0]
+    if bound_max not in _RUNNERS:
+        _RUNNERS[bound_max] = K2iRunner(
+            device=torch.device("cuda"), bound_max=bound_max
+        )
+    return _RUNNERS[bound_max]
 
 
 # ---------------------------------------------------------------- the walk plan
@@ -261,21 +276,8 @@ def _jaccard(*, got, want):
     return out
 
 
-# ---------------------------------------------------------------- the launch
-
-
-@pytest.mark.parametrize(
-    "ctxs", [[8192], [300, 8192], [131072], [524288]], ids=["8k", "mix", "128k", "512k"]
-)
-def test_logits(ctxs):
-    """K2i's FULL logits of every scored row stay within ``k2i.logits.rel`` of SGLang's and fp64."""
-    k2i = _k2i()
-    case = fp4_case(ctxs=ctxs, seed=len(ctxs) + max(ctxs))
-    k2i.walk_plan(
-        ratio=1, bounds=case["bounds"], rows=case["q"].shape[0], per_req=PER_REQ
-    )
-    got = k2i.score(ratio=1, **_inputs(case))
-    torch.cuda.synchronize()
+def _check_logits(*, got, case):
+    """``got``'s logits of every scored row within ``k2i.logits.rel`` of SGLang's and fp64."""
     want = sglang_logits(case)
     bound = dsv41.NUMERICS.bound("k2i.logits.rel")
     g = torch.Generator(device="cuda").manual_seed(1)
@@ -294,6 +296,44 @@ def test_logits(ctxs):
         ref = ref_logits(case=case, t=t, cols=cols)
         err64 = float((a[cols.long()].double() - ref).abs().max() / ref.abs().max())
         assert err64 <= bound, (t, err64)
+
+
+# ---------------------------------------------------------------- the launch
+
+
+@pytest.mark.parametrize(
+    "ctxs", [[8192], [300, 8192], [131072], [524288]], ids=["8k", "mix", "128k", "512k"]
+)
+def test_logits(ctxs):
+    """K2i's FULL logits of every scored row stay within ``k2i.logits.rel`` of SGLang's and fp64."""
+    k2i = _k2i()
+    case = fp4_case(ctxs=ctxs, seed=len(ctxs) + max(ctxs))
+    k2i.walk_plan(
+        ratio=1, bounds=case["bounds"], rows=case["q"].shape[0], per_req=PER_REQ
+    )
+    got = k2i.score(ratio=1, **_inputs(case))
+    torch.cuda.synchronize()
+    _check_logits(got=got, case=case)
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("rows", SINGLE_ROWS)
+@pytest.mark.parametrize("bound_max", sorted(SINGLE_BOUNDS), ids=["64k", "128k"])
+def test_one_request_logits(bound_max, rows, ratio):
+    """A one-request step of ``rows`` rows on a 64k or 128k server runs the ``single``
+    build (one step pass at 64k, two at 128k); its FULL logits stay within
+    ``k2i.logits.rel`` of SGLang's and fp64 up to the longest context a ratio-``ratio``
+    source sees there (at 128k, ratio 1 reaches the second pass)."""
+    k2i = _k2i(bound_max)
+    flags = k2i.full_build(rows, rows, ratio)
+    assert flags["single"] and flags["two_pass"] == SINGLE_BOUNDS[bound_max], flags
+    case = fp4_case(
+        ctxs=[bound_max // ratio], per_req=rows, seed=bound_max + 10 * rows + ratio
+    )
+    k2i.walk_plan(ratio=ratio, bounds=case["bounds"], rows=rows, per_req=rows)
+    got = k2i.score(ratio=ratio, **_inputs(case))
+    torch.cuda.synchronize()
+    _check_logits(got=got, case=case)
 
 
 @pytest.mark.parametrize("ctxs", [[20000, 9000], [131072]], ids=["20k9k", "128k"])

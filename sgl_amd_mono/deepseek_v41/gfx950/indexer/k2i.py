@@ -54,7 +54,8 @@ def build_k2i(
     # ``two_pass``: a one-request build whose bound (``K2iRunner.bound_max``) fits the
     # first pass (``BLOCKS * WAVES`` 64-key steps = 131072 columns) folds the second
     # pass out: no second page-table word, no second step copy, no second-pass branch.
-    # h5 (ratio 2: 65664 columns) always fits; h6 (ratio 1: 131200) keeps both passes.
+    # A 64k-context server's bound (65664 columns) fits; a 128k one's (131200) keeps
+    # both passes.
     name = kernel_symbol(
         "dsv41_mono_k2i",
         s=tokens,
@@ -79,9 +80,9 @@ def build_k2i(
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2i(
         # all 64-bit args first, then the 32-bit ones: the backend merges adjacent kernel-arg
-        # loads, and an i32 pair packed between i64 args made it emit an x8 that overlapped
-        # the separate x2 load of those i32s (a WAW wait between them: two serial arg RTs
-        # before the plan load in the h7 build).  i64s first -> 3 x8 loads, one lgkmcnt wait.
+        # loads, and an i32 pair packed between i64 args makes it emit an x8 that overlaps
+        # the separate x2 load of those i32s (a WAW wait between them: two serial arg round
+        # trips before the plan load).  i64s first -> 3 x8 loads, one lgkmcnt wait.
         iq: Int64, iqs: Int64, iw: Int64, plane: Int64, pscale: Int64, iplan: Int64, itab: Int64,
         ibatch: Int64, ibound: Int64, ilog: Int64,
         itab_stride: Int32, itab_len: Int32, ishift: Int32, lstride: Int32, reindex: Int32, per_req: Int32,
@@ -98,7 +99,7 @@ def build_k2i(
         c = {
             "tid": tid, "lane": tid % 64, "wave": tid // 64, "args": args,
             "rows_lds": lds.rows.ptr, "trow_lead": trow_lead,
-            "two_pass": two_pass,
+            "two_pass": two_pass, "single": single,
         }  # fmt: skip
         if const_expr(full):
             args["reindex"] = 0  # the FULL build never reads it
@@ -108,7 +109,8 @@ def build_k2i(
                 args["ibatch"] = 0
                 args["per_req"] = 0
             if const_expr(single):
-                args["iplan"] = 0  # one piece: the split comes from the bounds
+                # one piece: the split comes from the bounds, and the plan is not read
+                args["iplan"] = 0
                 run_full_single4(c, tokens, fx.block_idx.x)
             else:
                 run_full4(c, tokens, fx.block_idx.x)

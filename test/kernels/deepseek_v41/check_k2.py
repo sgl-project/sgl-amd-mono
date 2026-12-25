@@ -1,10 +1,12 @@
 """Check K2, the attention back fused into the FFN launch, stage by stage (torchrun, TP2 or TP4).
 
-XO against a torch attention, X8B and the pushed wo_b partial against wo_a / wo_b of K2's own
-XO / X8B, the output bit for bit against the FFN launch fed that partial; the index-source,
-window-only and token-parallel (this rank's rows) K2 bit for bit against the K2 of the same keys
-(a window-only build that chunks the window's keys its own way: its XO within the XO bounds
-instead); then a graph replay."""
+The serving builds: XO against a torch attention, X8B and the pushed wo_b partial against
+wo_a / wo_b of K2's own XO / X8B, the output bit for bit against the FFN launch fed that
+partial; the index-source and token-parallel (this rank's rows) K2 bit for bit against the K2
+of the same keys; the window-only K2, which chunks the window's keys its own way, on the same
+path (its XO within the XO bounds of the window's attention, then its X8B, partial and output
+as above); then a graph replay. A TP2 K2 consumes the partials it sums: they are read from an
+attn_dump build (``ATTN_DUMP``), whose outputs must equal the serving build's bit for bit."""
 
 import argparse
 import os
@@ -35,6 +37,8 @@ SWA_BLOCK, COMP_BLOCK = 64, 128
 SWA_PAGES, COMP_PAGES = 48, 32
 POSITIONS = 4096
 WIDTHS = SPEC.devices["gfx950"].widths
+# the test hook: TP2 K2 builds that also leave the wo_b partials their TP sum consumed
+ATTN_DUMP = "SGLANG_AMD_MONO_DSV41_ATTN_DUMP"
 
 
 def page_bytes(block):
@@ -138,6 +142,21 @@ def attention_xo(q, swa_keys, comp_keys, lists, sink, pos, cos_sin):
     return torch.cat([o[..., :NOPE], r], -1).reshape(M, H * HEAD_DIM).bfloat16().float()
 
 
+def load_step(r, M, q, res, post, comb, pre, kt, klen):
+    """A step's K1 outputs and key table into runner ``r``'s buffers, where K2 reads them."""
+    r.q[:M] = q
+    r.res_mid[:M], r.post_a[:M] = res, post
+    r.comb_a[:M], r.pre_a[:M] = comb, pre
+    r.kt[: M * (WINDOW + TOPK)] = kt.reshape(-1)
+    r.klen[: 2 * M] = klen
+
+
+def wo_a_ref(xo, wa, groups):
+    """X8B's reference: wo_a ([groups, 1024, K] f32) of K2's own XO, bf16, then MXFP8."""
+    ya = torch.einsum("tgk,grk->tgr", xo.view(xo.shape[0], groups, -1), wa)
+    return mxfp8_qdq(ya.bfloat16().float().reshape(xo.shape[0], -1), "vllm")
+
+
 def read_xo(scratch, layout, rows, cols):
     """K2's bf16 XO [rows, cols] in f32."""
     o = layout["xo"][0]
@@ -159,7 +178,7 @@ def pushed_partials(runner, rows, tp):
     """[tp, rows, 5120] bf16: every rank's wo_b partial as the last K2 pushed it into this
     rank's ATTN region (bf16 pairs next to their tags, ``seam.attn_region_pair``). A K2
     whose TP sum consumes sentinel words (TP2) leaves them there only in an attn_dump
-    build (SGLANG_AMD_MONO_ATTN_DUMP=1, set in ``main``)."""
+    build (``ATTN_DUMP``: ``main``'s ``dump`` runner)."""
     from sgl_amd_mono.deepseek_v41.gfx950.layer import (
         peer_half_bytes,
     )
@@ -213,7 +232,9 @@ def main():
         "--timeline", action="store_true", help="print each width's stage timeline"
     )
     ap.add_argument("--widths", default="", help="comma-separated widths to run")
-    # K2 reads wo_b in aiter's (16, 16) preshuffle; the references keep row-major
+    # K2 reads wo_b in aiter's (16, 16) preshuffle: aiter's own shuffle (as SGLang's MXFP8
+    # aiter route leaves it), else the copy the spec makes of a row-major checkpoint's
+    # (``preshuffle``); the references keep row-major
     ap.add_argument("--shuffled", action="store_true")
     args = ap.parse_args()
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
@@ -230,6 +251,7 @@ def main():
     from sgl_amd_mono.deepseek_v41.gfx950.runner import (
         DSV41MonoRunner,
         K2Weights,
+        preshuffle,
     )
     from sgl_amd_mono.deepseek_v41.gfx950.token_par import token_par
 
@@ -239,9 +261,16 @@ def main():
     mw.check(tp)
     if args.timeline:  # the runner builds its launches with stage marks
         os.environ["SGLANG_AMD_MONO_TIMELINE"] = "1"
-    # K2 builds that leave a TP2 TP sum's consumed wo_b partials readable (pushed_partials)
-    os.environ["SGLANG_AMD_MONO_ATTN_DUMP"] = "1"
-    runner = DSV41MonoRunner(tp, rank, cpu, dev, shuffled=args.shuffled)
+    # the serving builds, whatever the caller's environment holds
+    os.environ.pop(ATTN_DUMP, None)
+    runner = DSV41MonoRunner(tp, rank, cpu, dev)
+    # a TP2 K2 sums its wo_b partials as sentinel words it consumes: a second runner's
+    # attn_dump builds also leave them in the tagged ATTN region (``pushed_partials``)
+    dump = None
+    if tp == 2:
+        os.environ[ATTN_DUMP] = "1"
+        dump = DSV41MonoRunner(tp, rank, cpu, dev)
+        del os.environ[ATTN_DUMP]
 
     # the KV caches are alike on every rank; the heads, wo_a and wo_b are this rank's
     gc = torch.Generator(device=dev).manual_seed(5)
@@ -267,15 +296,31 @@ def main():
     )
     cos_sin = torch.cat([freqs.cos(), freqs.sin()], -1).contiguous()
     sink = torch.randn(d.heads, generator=gr, device=dev)
-    wob_k = wob[0]
     if args.shuffled:
         from aiter.ops.shuffle import shuffle_weight
 
         wob_k = shuffle_weight(wob[0], (16, 16))
+    else:
+        wob_k = preshuffle(wob[0])
     aw = K2Weights(
         woa=woa[0], woa_s=woa[1], wob=wob_k, wob_s=wob[1], sink=sink, cos_sin=cos_sin
     )
     aw.check(d)
+    wa = deq_fp8_block(*woa).reshape(d.groups, O_RANK, -1)
+    wb = deq_fp8_block(*wob)
+
+    def consumed(k1_out, pos, kt, klen, comp, outs):
+        """Every rank's wo_b partial the step's K2 summed ([tp, M, 5120] bf16), and whether
+        the attn_dump build's outputs of the step equal the serving build's ``outs`` (None
+        at TP4, whose serving K2 leaves its pushes readable: run right after that K2)."""
+        M = k1_out[0]
+        if dump is None:
+            return pushed_partials(runner, M, tp), None
+        load_step(dump, *k1_out, kt, klen)
+        got = dump.k2(aw, mw, M, pos, swa_raw, SWA_BLOCK, comp, COMP_BLOCK)
+        torch.cuda.synchronize()
+        same = all(torch.equal(a, b) for a, b in zip(got, outs))
+        return pushed_partials(dump, M, tp), same
 
     fails, steps = [], []
     widths = tuple(int(w) for w in args.widths.split(",")) if args.widths else WIDTHS
@@ -289,14 +334,10 @@ def main():
         q = (
             torch.randn(M, d.heads, HEAD_DIM, generator=gr, device=dev) * 0.05
         ).bfloat16()
-        runner.q[:M] = q
-        runner.res_mid[:M], runner.post_a[:M] = res, post
-        runner.comb_a[:M], runner.pre_a[:M] = comb, pre
-        runner.kt[: M * (WINDOW + TOPK)] = kt.reshape(-1)
-        runner.klen[: 2 * M] = klen
-        out, res_o, post_o, comb_o, pre_o = runner.k2(
-            aw, mw, M, pos, swa_raw, SWA_BLOCK, comp_raw, COMP_BLOCK
-        )
+        k1_out = (M, q, res, post, comb, pre)
+        load_step(runner, *k1_out, kt, klen)
+        outs = runner.k2(aw, mw, M, pos, swa_raw, SWA_BLOCK, comp_raw, COMP_BLOCK)
+        out, res_o, post_o, comb_o, pre_o = outs
         torch.cuda.synchronize()
         if args.timeline:
             for _ in range(5):
@@ -313,21 +354,17 @@ def main():
         row_cos = F.cosine_similarity(xo[live], xo_ref[live], dim=1)
         # X8B: wo_a of K2's own XO
         x8b = mx_region(sc, lay, "x8b", M, o_rows)
-        wa = deq_fp8_block(*woa).reshape(d.groups, O_RANK, -1)
-        ya = torch.einsum("tgk,grk->tgr", xo.view(M, d.groups, -1), wa)
-        x8b_ref = mxfp8_qdq(ya.bfloat16().float().reshape(M, -1), "vllm")
+        x8b_ref = wo_a_ref(xo, wa, d.groups)
         # wo_b: the partial K2 pushed (before the FFN launch below overwrites the region)
-        pushed = pushed_partials(runner, M, tp)
+        pushed, dump_same = consumed(k1_out, pos, kt, klen, comp_raw, outs)
         own = pushed[rank]
-        part_ref = (x8b @ deq_fp8_block(*wob).T).bfloat16()
+        part_ref = (x8b @ wb.T).bfloat16()
         part_ulps, part_share = bf16_ulps(own[live], part_ref[live])
         gathered = [torch.empty_like(own) for _ in range(tp)]
         dist.all_gather(gathered, own.contiguous())
         # the output: bit for bit the FFN launch fed K2's own partial
         ref = runner.ffn(mw, own.contiguous(), res, post, comb, pre)
-        same = all(
-            torch.equal(a, b) for a, b in zip(ref, (out, res_o, post_o, comb_o, pre_o))
-        )
+        same = all(torch.equal(a, b) for a, b in zip(ref, outs))
         checks = {
             "finite": all(
                 torch.isfinite(x).all().item()
@@ -347,7 +384,9 @@ def main():
             ),
             "ffn stages": same,
         }
-        outs = (out, res_o, post_o, comb_o, pre_o)
+        if dump_same is not None:
+            # the attn_dump build adds the consumed partials' stores, nothing else
+            checks["attn_dump build"] = dump_same
         # an index source's K2 builds the table from K1's slots and top-k: same table and outputs
         slot, keys = source_keys(M, lists, dev)
         runner.kt.fill_(-7)
@@ -362,9 +401,14 @@ def main():
             and torch.equal(runner.kt[: M * (WINDOW + TOPK)], kt.reshape(-1))
             and torch.equal(runner.klen[: 2 * M], klen)
         )
-        # a window-only K2 (no compressed cache) against the full K2 on a window-keys-only table:
-        # bit for bit, or (a window-only build that chunks the keys its own way, so its bf16
-        # partials round apart) both builds' XO within the XO bounds of the window's attention
+        # a window-only K2 (no compressed cache) and the full K2 on a window-keys-only table.
+        # The window-only build chunks the keys its own way (two 96-key chunks), so its bf16
+        # partials round apart from the full build's: both builds' XO within the XO bounds of
+        # the window's attention, pad rows zero. Downstream of XO the builds run the same
+        # wo_a, wo_b and FFN stages, so the window-only build's go the main build's path with
+        # its bounds: X8B within k2.wo_a.rel of wo_a of its own XO, the wo_b partial within
+        # k2.wo_b.rel (at most 2% of the elements apart) of wo_b of its own X8B, the output
+        # bit for bit the FFN launch fed that partial.
         kt0, klen0 = window_only(M, lists, dev)
         pair, win_xo = [], []
         for comp in (comp_raw, None):
@@ -376,10 +420,31 @@ def main():
         win_same = all(torch.equal(a, b) for a, b in zip(*pair))
         win_lists = [(swa, []) for swa, _ in lists]
         win_ref = attention_xo(q, swa_keys, comp_keys, win_lists, sink, pos, cos_sin)
-        checks["window only"] = win_same or (
+        checks["window only"] = (
             all(xo_close(x, win_ref, live) for x in win_xo)
+            and all(bool((x[~live] == 0).all()) for x in win_xo)
             and all(torch.isfinite(t).all().item() for p in pair for t in p)
         )
+        # the window-only launch ran last: its X8B is in the scratch, its pushes in the region
+        win_x8b = mx_region(sc, lay, "x8b", M, o_rows)
+        win_x8b_ref = wo_a_ref(win_xo[1], wa, d.groups)
+        win_pushed, win_dump_same = consumed(k1_out, pos, kt0, klen0, None, pair[1])
+        win_own = win_pushed[rank]
+        win_part_ref = (win_x8b @ wb.T).bfloat16()
+        _, win_share = bf16_ulps(win_own[live], win_part_ref[live])
+        win_ffn = runner.ffn(mw, win_own.contiguous(), res, post, comb, pre)
+        checks["window only x8b"] = rel(win_x8b, win_x8b_ref) < NUMERICS.bound(
+            "k2.wo_a.rel"
+        )
+        checks["window only wo_b partial"] = (
+            rel(win_own[live], win_part_ref[live]) < NUMERICS.bound("k2.wo_b.rel")
+            and win_share <= 0.02
+        )
+        checks["window only ffn stages"] = all(
+            torch.equal(a, b) for a, b in zip(win_ffn, pair[1])
+        )
+        if win_dump_same is not None:
+            checks["window only attn_dump build"] = win_dump_same
         if token_par(M, tp):
             # token parallel: this rank's rows of every output, bit for bit
             n = M // tp
@@ -407,7 +472,10 @@ def main():
                 f"min-row {row_cos.min().item():.5f} | x8b rel {rel(x8b, x8b_ref):.5f} | "
                 f"wo_b partial rel {rel(own[live], part_ref[live]):.2e}, {100 * part_share:.3f}% differ "
                 f"(max {part_ulps:.0f} ulp) | "
-                f"ffn stages bit for bit {same} | window only bit for bit {win_same}",
+                f"ffn stages bit for bit {same} | window only bit for bit {win_same}, "
+                f"xo cos {cos(win_xo[1][live], win_ref[live]):.6f}, "
+                f"x8b rel {rel(win_x8b, win_x8b_ref):.5f}, wo_b partial rel "
+                f"{rel(win_own[live], win_part_ref[live]):.2e} ({100 * win_share:.3f}% differ)",
                 flush=True,
             )
         fails += [f"M={M} {k}" for k in bad]

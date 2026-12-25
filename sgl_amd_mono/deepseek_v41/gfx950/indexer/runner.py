@@ -17,8 +17,9 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (
     topk_transform_paged_hip,
 )
 
+from sgl_amd_mono.common.plan import BLOCKS, WAVES
+
 from . import index_plan as ip
-from . import score_fp4 as sf
 from .candidate_table import PLANE_ROWS, map_compact_selection, reindex_table
 from .k2i import MAX_ROWS, build_k2i
 from .walk_plan import fill_walk_plan_device, new_plan
@@ -230,9 +231,9 @@ class K2iRunner:
                 and self.bound_max <= 2048 * ip.CHUNK
             ),
             # a one-request build needs its second step pass only when the visible bound
-            # can reach past BLOCKS * WAVES 64-key steps (131072 columns): ratio-2 h5
-            # (65664) folds it out, ratio-1 h6 (131200) keeps it
-            two_pass=self.bound_max > ip.BLOCKS * sf.WAVES * ip.STEP,
+            # can reach past BLOCKS * WAVES 64-key steps (131072 columns): a 64k-context
+            # server (65664) folds it out, a 128k one (131200) keeps it
+            two_pass=self.bound_max > BLOCKS * WAVES * ip.STEP,
         )
 
     def builds(self, rows: int) -> list:

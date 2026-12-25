@@ -40,7 +40,7 @@ from sgl_amd_mono.common.plan import (
     WAVES,
 )
 from sgl_amd_mono.common.stamps import stamp
-from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task
+from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task, lds_barrier
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_f32,
     lds_row,
@@ -86,8 +86,7 @@ LOG2E = 1.4426950408889634
 # a raw record row in LDS, bytes: 576 data bytes + 7 f32 dim-group scales,
 # padded to 158 i32 words: the QK raw store stays conflict-free (4 words/lane,
 # 16 rows) and an 8-key PV32 group (two g lanes 8 rows apart) shifts by 16 banks,
-# so the fp8 PV raw loads hit distinct banks in each 32-lane half-wave; the PV
-# no longer unpacks a byte + pow2 per key and key-tile.
+# so the fp8 PV raw loads hit distinct banks in each 32-lane half-wave.
 REC = DATA + 56
 # a q row in LDS, i32 words: 512 bf16 + 16 B of pad, so rows do not alias banks
 Q_ROW = HEAD_DIM // 2 + 4
@@ -106,11 +105,6 @@ class BackBuild(msgspec.Struct, frozen=True):
 
 def plus(t0, v):
     return v if isinstance(t0, int) and t0 == 0 else v + t0
-
-
-def split_groups(d: Dims, s: int, ratio: int) -> int:
-    """Head groups a (token, chunk) is split over (see ``split_geom``)."""
-    return split_geom(d, s, ratio)[2]
 
 
 def chunk_keys(d: Dims, s: int) -> int:
@@ -138,18 +132,14 @@ def publish(c, region, i, stride=None):
 
 
 @flyc.jit
-def await_flags(c, region, n, index, first=None):
+def await_flags(c, region, n, index):
     """Thread u < n polls flag ``index(u)``; then the CTA proceeds."""
     tid = c["tid"]
     if tid < n:
-        i = index(fx.min(tid, n - 1))
-        if const_expr(first is None):
-            c["mb"].poll([(region, i, 1)])
-        else:
-            c["mb"].poll_tag_wait(region, i, first)
-    # CTA sync only: the polled flags are device-scope loads, and the data they
-    # publish is read past a first-touch L1 miss; a device-scope fence here would
-    # also drain the weight streams in flight
+        c["mb"].poll([(region, index(fx.min(tid, n - 1)), 1)])
+    # CTA sync only: the caller reads the flagged data with device-scope loads
+    # (kt_entry, combine_dims, words_loads), so no fence drains the weight streams
+    # in flight
     lds_barrier()
 
 
@@ -161,19 +151,8 @@ def await_pairs(c, region, npairs, index):
     n = npairs // 2
     if tid < n:
         c["mb"].poll([(region, index(fx.min(tid, n - 1)), 2)])
+    # the caller reads the flagged rows with device-scope loads (rows_loads)
     lds_barrier()
-
-
-def lds_barrier():
-    """A barrier for an LDS hand-off only.
-
-    ``gpu.barrier()`` lowers to a device-scope release/acquire fence around the
-    barrier and so drains the wave's outstanding global loads and stores
-    (``s_waitcnt vmcnt(0)``): a wo weight stream in flight would be waited on
-    there.  A workgroup-scoped fence orders the LDS hand-off and nothing else."""
-    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
-    rocdl.s_barrier()
-    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
 
 
 # ---------------------------------------------------------------- keys
@@ -221,17 +200,6 @@ def key_rec(c, t, k, val=None):
 
 def _scale_byte(scw, blk64):
     return (scw[blk64 // 4] >> (blk64 % 4 * 8)) & 0xFF
-
-
-def _fp8_pair_f32(word, scale, hi):
-    v = rocdl.cvt_scalef32_pk_f32_fp8(
-        fx.Vector.make_type(2, fx.Float32),
-        as_ir_value(fx.Int32(word)),
-        as_ir_value(fx.Float32(scale)),
-        hi,
-    )
-    v = fx.Vector(v)
-    return [v[0], v[1]]
 
 
 def _fp8x4_bf16(word, scale):
@@ -402,9 +370,9 @@ def stage_split(c, unit):
     # the key table entry gates the record loads; a chunk past kv_len holds -1
     # entries, which read the zero record (scores masked to NEG, values zero).
     # The table load goes out ahead of the Q burst (a table this launch wrote, krdy,
-    # is waited for first): loads retire in issue order, so waiting on the entry no
-    # longer drains the Q loads, and the record burst follows the table math while
-    # the Q rows are still in flight.
+    # is waited for first): loads retire in issue order, so waiting on the entry does
+    # not drain the Q loads, and the record burst follows the table math while the Q
+    # rows are still in flight.
     key = k0 + kt * 16 + r16
     kval = None if const_expr("krdy" in c) else kt_entry(c, t, key)
     qv = []
@@ -556,9 +524,9 @@ def stage_split(c, unit):
     else:
         pv_accs = pv_fp8(c, nkt, nht, dbase, wave, g, r16, prow)
     stamp(c, 6)
-    # the (max, sum) reduction after the PV: wave 0 no longer delays every wave's
-    # PV start behind its 16/32-thread st/lst reduction; the publish waitcnt below
-    # drains this store with the partials
+    # the (max, sum) reduction after the PV, so no wave's PV start waits behind
+    # wave 0's 16/32-thread st/lst reduction; the publish waitcnt below drains this
+    # store with the partials
     if tid < nht * HEAD_TILE:
         hts = tid // HEAD_TILE
         hr = tid % HEAD_TILE
@@ -786,9 +754,9 @@ def stage_split_ck(c, unit, ck):
     else:
         pv_accs = pv_fp8(c, nkt, nht, dbase, wave, g, r16, prow)
     stamp(c, 6)
-    # the (max, sum) reduction after the PV: wave 0 no longer delays every wave's
-    # PV start behind its 16/32-thread st/lst reduction; the publish waitcnt below
-    # drains this store with the partials
+    # the (max, sum) reduction after the PV, so no wave's PV start waits behind
+    # wave 0's 16/32-thread st/lst reduction; the publish waitcnt below drains this
+    # store with the partials
     if tid < nht * HEAD_TILE:
         hts = tid // HEAD_TILE
         hr = tid % HEAD_TILE
@@ -837,8 +805,6 @@ def stage_split_ck(c, unit, ck):
 
 # ---------------------------------------------------------------- combine
 
-COMB_HEADS = WAVES  # heads a combine unit when the 4-head split does not fit
-
 
 @flyc.jit
 def combine_dims(c, t, h, d0, pos, sink, cs, sn, nchunk, nd):
@@ -851,7 +817,9 @@ def combine_dims(c, t, h, d0, pos, sink, cs, sn, nchunk, nd):
     array, so the loads are not split into batches by register pressure.
 
     ``nd`` = 8 (a 64-lane wave covers 512 dims; 4 RoPE pairs), 4 (two waves a
-    head, each 256 dims; 2 pairs) or 2 (four waves a head, each 128 dims; 1 pair)."""
+    head, each 256 dims; 2 pairs) or 2 (four waves a head, each 128 dims; 1 pair).
+    The partials and stats are read at device scope: split CTAs wrote them behind
+    the srdy flags polled before."""
     d = c["d"]
     nw = nd // 2  # i32 words a lane (bf16 pairs)
     stvs, pvs = [], []
@@ -863,6 +831,7 @@ def combine_dims(c, t, h, d0, pos, sink, cs, sn, nchunk, nd):
                     ((t * nchunk + cc) * d.heads + h) * 2,
                     vec_width=2,
                     dtype=T.f32,
+                    cache_modifier=CM_DEV,
                 )
             )
         )
@@ -871,6 +840,7 @@ def combine_dims(c, t, h, d0, pos, sink, cs, sn, nchunk, nd):
             (((t * nchunk + cc) * d.heads + h) * HEAD_DIM + d0) // 2,
             vec_width=nw,
             dtype=T.i32,
+            cache_modifier=CM_DEV,
         )
         pvs.append([fx.Int32(pv)] if nw == 1 else fx.Vector(pv))
     m = fx.Float32(NEG)
@@ -1072,7 +1042,7 @@ def back_plan(key):
     """(nchunk, n_split, n_comb, COMB0, WOA0, WOB0, early_wob) of a build."""
     s, d = key.tokens, Dims(key.tp)
     # a window-only build (ratio 0) sees at most 192 keys (the draft's window; the
-    # target's is 128); split_geom covers it with 128- or 64-key chunks
+    # target's is 128); split_geom covers it with two 96-key chunks
     _, nchunk, ngrp = split_geom(d, s, key.ratio)
     n_split = s * nchunk * ngrp
     n_comb = s * (d.heads // comb_heads(d, s))
@@ -1098,11 +1068,10 @@ def back_plan(key):
     )
     # A single-token-tile build whose wo_b burst goes early puts its two-task wo_b
     # slots on the wo_a CTAs (units 0 .. 63 of WOA0), not on the split+combine band:
-    # those CTAs are idle from K2 start and their wo_a+wo_b burst already drains before
-    # the combine publishes crdy (the crdy poll still returns at the publish), while
-    # the split+combine CTAs' burst (issued at the end of their combine) sat on the
-    # wo_a X8B store acks and pushed the ardy publish out by ~2 us (h1 profile: wo_a
-    # published 26.53 -> 28.53, gather 2.0 us).
+    # those CTAs are idle from K2 start and their wo_a+wo_b burst drains before the
+    # combine publishes crdy (the crdy poll still returns at the publish), while a
+    # split+combine CTA's burst (issued at the end of its combine) would sit in front
+    # of the wo_a X8B store acks and delay the ardy publish.
     WOB0 = WOA0 if len(token_tiles(s)) == 1 and early_wob else (WOA0 + woa_n) % BLOCKS
     return nchunk, n_split, n_comb, COMB0, WOA0, WOB0, early_wob
 

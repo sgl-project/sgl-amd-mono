@@ -4,17 +4,19 @@
 # atom/models/deepseek_v41/mono/kernels/index_score_fp4.py, by way of
 # sgl-project/sglang#43984 at 134919476c (``_keys`` reads SGLang's page-64 FP4 index
 # plane through virtual 8-row pages)
-"""K2a's indexer logits on SGLang's FP4 index plane, bit for bit with aiter's row-group kernel.
+"""K2a's indexer logits on SGLang's FP4 index plane, in aiter's row-group kernel's order.
 
     kv  SGLang's [pages64, 4 (K chunk), 64 (key), 16 B] E2M1, read as virtual 8-row pages
     ks  SGLang's [pages64, 4 (K chunk), 64 (key % 16 * 4 + key // 16)] E8M0, one per 32 dims
     iq  [S, HEADS, DIM / 2] E2M1, iqs [S, 4 (K chunk), 16 (head % 16), 4 (head // 16, padded)]
         E8M0, iw [S, HEADS] bf16 (widening to f32 is exact)
 
-Lane (g, l) of tile nt holds key 4 l + nt, so a step's page is one lookup and its four tiles'
-scales one dword. The logits match aiter ``pa_mqa_logits_fp4_rowgroup`` only in its arithmetic
-order: relu as x + |x| against half the weight, the lane's heads in one fma chain, then the
-permlane swaps that leave lane (g, l) key 4 l + g's logit.
+Lane (g, l) of tile nt holds key 4 l + nt of a REINDEX step (16 nt + l of a FULL one), so a
+step's page is one lookup and its four tiles' scales one dword. The logits follow aiter ``pa_mqa_logits_fp4_rowgroup``'s arithmetic order:
+relu against the weight (``max(x, 0) w``, the product of its x + |x| against half the weight),
+a row's heads in one fma chain, then the permlane swaps that leave lane (g, l) key 4 l + g's
+logit.  A one-row (REINDEX) step sums its heads in two chains, even and odd elements, then
+adds them.
 """
 
 import flydsl.compiler as flyc
@@ -36,6 +38,7 @@ from sgl_amd_mono.common.ops import (
     uniform64,
 )
 from sgl_amd_mono.common.plan import BLOCKS, WAVES
+from sgl_amd_mono.deepseek_v41.gfx950.ops import lds_barrier
 
 from . import index_plan as ip
 
@@ -160,14 +163,6 @@ def _swap_add2(off, x, y):
     )
 
 
-def _lds_barrier():
-    """A barrier for an LDS hand-off only: ``gpu.barrier`` would also wait on
-    the walk's first reads, issued ahead of it to overlap it."""
-    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
-    rocdl.s_barrier()
-    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
-
-
 @flyc.jit
 def _stage_rows(c, lead, span, first_keys=None, bounds=None):
     """Stage the piece's rows and bounds (0 past the span) into LDS, once a CTA, from ROW_WAVES.
@@ -200,7 +195,7 @@ def _stage_rows(c, lead, span, first_keys=None, bounds=None):
     got = (undef4,) * ip.WALK_ROWS
     # the one-request single build stages with exactly STAGE_UNITS threads (tid = unit):
     # the 40 extra threads of wave 2 otherwise duplicate unit 151's six loads and stores
-    single_stage = const_expr(isinstance(c["args"]["iplan"], int))
+    single_stage = const_expr(c["single"])
     stage_n = STAGE_UNITS if single_stage else ROW_WAVES * 64
     if tid < stage_n:
         u = tid if single_stage else fx.min(tid, STAGE_UNITS - 1)
@@ -290,7 +285,7 @@ def _rows(c, rows):
         q_off = [q0u * 4, _vadd_i32(q0u, 64) * 4]
     # the one-request single build folds the bound into a per-lane store mask (not a scalar
     # rsrc), so its LDS broadcast bound can stay in a VGPR instead of moving to an SGPR
-    single = isinstance(c["args"]["iplan"], int)
+    single = c["single"]
     out = [
         [None, None, None, [[None] * 4 for _ in range(M_TILES)]] for _ in range(rows)
     ]
@@ -333,20 +328,11 @@ def _rows(c, rows):
     return [tuple(r) for r in out]
 
 
-def _page_entry(c, trow, st, full):
-    """The page table's word of step ``st`` (64 keys), kept raw until the step that expands it.
-
-    A FULL step is one 64-row plane page, so every lane reads the same word, clamped to the
-    table's length; a REINDEX token's word is its virtual 8-row page (``ishift`` 0), composed
-    here."""
+def _page_entry(c, trow, st):
+    """A REINDEX token's page-table word of step ``st`` (64 keys), kept raw until the
+    step that expands it: lane l's virtual 8-row page (``ishift`` 0), composed here.
+    A FULL step's word is ``_page_entry_row`` / ``_page_entry_trow``'s."""
     a, l = c["args"], c["lane"] % 16
-    if const_expr(full):
-        # FULL: every caller passes a non-negative step index (a clamped table word is
-        # always inside the row); hoist the row base so the 4 prologue entries in
-        # stage_full4 / the 2 in stage_single4 share it and zero-extend the index byte
-        # offset (an i32 needs no sign fill).
-        row = a["itab"] + fx.Int64(trow * a["itab_stride"]) * 4
-        return _page_entry_row(c, row, st)
     shift = a["ishift"]
     blk = fx.max(
         fx.min(st * (ip.STEP // PAGE) + l // 2, (a["itab_len"] << shift) - 1), 0
@@ -385,11 +371,6 @@ def _page_entry_trow(c, trow, st):
     row = trow * a["itab_stride"]
     idx = fx.min(row + st, row + fx.max(a["itab_len"] - 1, 0))
     return _sload_i32_off(a["itab"], fx.Uint32(idx) << 2)
-
-
-def _u64(v):
-    """Zero-extend a non-negative page or step index to 64 bits (an i32 needs no sign fill)."""
-    return fx.Int64(fx.Uint32(v)) if isinstance(v, fx.Int32) else fx.Int64(v)
 
 
 #: FULL page / chunk / scale sizes in 32-bit words (the plane and scale pools are well
@@ -480,24 +461,22 @@ def _first_keys(c, entries, full):
 @flyc.jit
 def _step(c, rows, ilog, row_off, kv, kvs, st, after_mfmas):
     """Step st's logits of every row; ``after_mfmas()`` after each tile's MFMAs for a
-    per-tile FULL refill, else once after tile 0's MFMAs (main's short-path contract).
+    per-tile FULL refill, else once after tile 0's MFMAs.
 
     Two rows share each f32x2 accumulator, with the weights paired across the rows, so the
     weighted head sum has no intra-pair fold: the combine's three adds are one packed add
-    per row pair (33 fewer VALU instructions a step than folding each row's pair)."""
+    per row pair."""
     lane = c["lane"]
     l, g = lane & 15, lane >> 4
     zero = fx.Vector.filled(4, 0.0, fx.Float32)
     n_pairs = len(rows) // 2
     odd = len(rows) % 2 == 1
-    # The one-request single build (k2i sets iplan=0 at trace time) is latency-bound
-    # (1-2 steps a wave): leaving its MFMA bursts to LLVM lets tile nt+1's MFMAs overlap
-    # tile nt's epilogue (18-w3: +0.5..1% h5/h6 over the sched_barrier form).  The h7
-    # walk loop needs s_setprio (25.5 vs 25.9 us) and plan-tail/REINDEX keep their
-    # barriers (identical SASS to main).
-    single = isinstance(c["args"]["iplan"], int)
-    # only the per-tile walk loop needs the burst priority boost (w3: h7 25.5 vs 25.9 us
-    # with sched_barrier)
+    # The one-request single build is latency-bound (1-2 steps a wave): leaving its MFMA
+    # bursts to LLVM lets tile nt+1's MFMAs overlap tile nt's epilogue.  The walk loop
+    # raises the wave's priority over each burst instead, and the plan tail and REINDEX
+    # fence each burst with sched_barriers.
+    single = c["single"]
+    # only the per-tile walk loop needs the burst priority boost
     use_prio = _per_tile_cb(after_mfmas)
     per_tile = []
     for nt in range_constexpr(4):
@@ -569,11 +548,10 @@ def _step(c, rows, ilog, row_off, kv, kvs, st, after_mfmas):
         per_tile.append((totals, odd_total))
     # a FULL piece's tile g is keys 16 g + l (contiguous runs); a REINDEX token's 4 l + g
     key = st * ip.STEP + (lane if const_expr(len(rows) > 1) else l * 4 + g)
-    # The one-request single build (k2i sets iplan=0 at trace time) runs a step per wave:
-    # its caller's 1 GiB descriptor + store mask is fewer instructions (s6 1469 vs 1483,
-    # SGPR 40 vs 45) than six per-row descriptors.  The walk/REINDEX builds keep per-row
-    # descriptors, whose hardware bound removes the 18 masked-store VALU instructions from
-    # the h7 loop (863 -> 823 instr/2 steps).
+    # The one-request single build runs a step per wave: its caller's 1 GiB descriptor
+    # and a store mask take fewer instructions and SGPRs than six per-row descriptors.
+    # The walk/REINDEX builds keep per-row descriptors, whose hardware bound drops a
+    # store past the row with no masked-store VALU instructions in the loop.
     if const_expr(single):
         # the row base is the store's scalar soffset (bytes), so the per-lane offset is
         # just key*4 and the per-row v_add_lshl_u32 disappears (one 1 GiB descriptor).
@@ -708,7 +686,7 @@ def _walk(c, lead, trow, count, step_of, init, rows_n):
                     page = (k + DEPTH < count).select(entries[i], fx.Int32(0))
                     kv, kvs = _keys(c, page, full)
                     bufs.append(
-                        kv + [kvs, _page_entry(c, trow, step_of(k + 2 * DEPTH), full)]
+                        kv + [kvs, _page_entry(c, trow, step_of(k + 2 * DEPTH))]
                     )
 
                 mine = [state[i * N_KV + e] for e in range(N_KV)]
@@ -730,11 +708,9 @@ def _walk(c, lead, trow, count, step_of, init, rows_n):
 
 
 @flyc.jit
-def stage_iscore4(c, lead, span, ch0, ch1, rows):
-    """Chunks [ch0, ch1) of the piece of ``span`` tokens from ``lead``, a wave holding ``rows``.
-
-    A WALK_ROWS piece issues its first keys after the rows' barrier, since before it each SIMD
-    pair's younger wave waits behind the older one's; a REINDEX token (``rows`` 1) issues before."""
+def stage_iscore4(c, lead, span, ch0, ch1):
+    """Chunks [ch0, ch1) of REINDEX token ``lead`` (``span`` 1): its first keys go out with
+    the row's staging, before the LDS barrier."""
     wave = uniform(c["wave"])
     s_lo = ch0 * (ip.CHUNK // ip.STEP)
 
@@ -748,21 +724,11 @@ def stage_iscore4(c, lead, span, ch0, ch1, rows):
     def step_of(k):
         return s_lo + pair + (first + k) * (WAVES // 2)
 
-    # the table row: a REINDEX token's own, a FULL piece's request's
-    if const_expr(rows > 1):
-        trow = fx.max(_sload_i32(c["args"]["ibatch"] + fx.Int64(lead) * 4), 0)
-    else:
-        trow = lead
-    entries = [
-        _page_entry(c, trow, step_of(fx.Int32(k)), rows > 1) for k in range(2 * DEPTH)
-    ]
-    if const_expr(rows > 1):
-        _stage_rows(c, lead, span)
-        _lds_barrier()
-        init = _first_keys(c, entries, True)
-    else:
-        init = _stage_rows(c, lead, span, lambda: _first_keys(c, entries, False))
-        _lds_barrier()
+    # the table row: the token's own
+    trow = lead
+    entries = [_page_entry(c, trow, step_of(fx.Int32(k))) for k in range(2 * DEPTH)]
+    init = _stage_rows(c, lead, span, lambda: _first_keys(c, entries, False))
+    lds_barrier()
     lds = c["rows_lds"]
     bounds = [fx.ptr_load(lds + (BOUNDS_AT + r)) for r in range(ip.WALK_ROWS)]
     # steps up to the rows' last scored chunk: the first reads went out on the chunks alone
@@ -773,24 +739,17 @@ def stage_iscore4(c, lead, span, ch0, ch1, rows):
     steps = (rem > 0).select((rem + WAVES // 2 - 1) // (WAVES // 2), fx.Int32(0))
     count = older.select(fx.min(split, steps), fx.max(steps - split, 0))
     if count > 0:
-        _walk(c, lead, trow, count, step_of, init, rows)
+        _walk(c, lead, trow, count, step_of, init, 1)
 
 
 @flyc.jit
 def run_scores4(c, s, bid):
-    """The FP4 score stage: this CTA's task, if any.
-
-    A FULL layer's is its ``iplan`` row (lead, span, ch0, ch1; span 0 for none); a REINDEX
-    layer's comes from the CTA index alone (``index_plan.reindex_split``) and stops at the
-    token's bound, read with the first keys."""
+    """The REINDEX build's score stage: this CTA's task, if any, from the CTA index alone
+    (``index_plan.reindex_split``); it stops at the token's bound, read with the first
+    keys.  FULL layers run ``full_score``'s builds."""
     a = c["args"]
     _read_all(a.values())
-    if a["reindex"] != 0:
-        per = ip.reindex_split(s, BLOCKS, REINDEX_TASK_CHUNKS)
-        if bid < s * per:
-            ch0, ch1 = ip.reindex_chunks(bid % per, per)
-            stage_iscore4(c, bid // per, fx.Int32(1), ch0, ch1, 1)
-    else:
-        task = _sload4(a["iplan"] + fx.Int64(bid) * 16)
-        if task[1] > 0:
-            stage_iscore4(c, task[0], task[1], task[2], task[3], ip.WALK_ROWS)
+    per = ip.reindex_split(s, BLOCKS, REINDEX_TASK_CHUNKS)
+    if bid < s * per:
+        ch0, ch1 = ip.reindex_chunks(bid % per, per)
+        stage_iscore4(c, bid // per, fx.Int32(1), ch0, ch1)

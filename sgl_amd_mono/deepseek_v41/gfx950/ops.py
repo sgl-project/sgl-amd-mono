@@ -18,12 +18,10 @@ from sgl_amd_mono.common.plan import BLOCKS
 def lds_barrier():
     """A workgroup barrier for an LDS hand-off only.
 
-    ``gpu.barrier()`` lowers to a device-scope release/acquire fence around the
-    barrier, and the release fence drains the wave's outstanding global stores and
-    loads (``s_waitcnt vmcnt(0)``): every ``res_out``/``lin``/``pmix`` store issued
-    before the hand-off was waited on there.  The seam's hand-offs inside a CTA are
-    LDS only (the cross-CTA ones are tagged mailbox pairs, already uncached); a
-    workgroup-scoped fence orders the LDS and nothing else."""
+    Its workgroup-scope fences order the CTA's LDS accesses around ``s_barrier`` and
+    wait on no vector memory access, so loads and stores in flight stay in flight.  It
+    acquires nothing another CTA published: read such data with device-scope
+    (``CM_DEV``) loads issued after the flag poll that guards it."""
     fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
     rocdl.s_barrier()
     fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")

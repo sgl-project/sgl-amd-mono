@@ -14,7 +14,6 @@ from sgl_amd_mono.common.ops import mfma_bf16, rsrc
 from sgl_amd_mono.common.plan import THREADS, WAVES
 
 HIDDEN = 5120
-ROWS = 16  # a tile's rows: the MFMA's M
 PARTS = 4  # contiguous K parts of a tile, summed in order
 
 
@@ -81,7 +80,8 @@ def router_stage_store(vs, rows, tid, lds):
 
 
 def router_lds_mfma(w_base, x_base, j0, n, lane, wave, red):
-    """A tile's MFMAs from the staged rows, same K order as ``router_tile_mfma``."""
+    """A tile's MFMAs from the staged rows: wave w runs the part's K steps w, w + WAVES,
+    .. in order into ``red[wave][lane]``."""
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     w_at = w_base + (lane % 16) * LDS_ROW + (lane // 16) * LANE_STEP
     x_at = x_base + (j0 + fx.min(lane % 16, n - 1)) * LDS_ROW + (lane // 16) * LANE_STEP
@@ -97,10 +97,10 @@ def router_lds_mfma_m2(w_base, x_base, n, lane, wave, red0, red1):
     """Two 16-row gate tiles against one staged x tile (``n`` tokens), one x read a K step.
 
     ``w_base`` holds 32 staged gate rows (tile 0 rows 0..15, tile 1 rows 16..31);
-    ``x_base`` the group's staged x rows.  The accumulators land in ``red0`` / ``red1``.
-    The next K step's three LDS operands go out before this step's MFMAs, so their
-    latency overlaps the MFMA chain (the per-step form waited lgkmcnt(1)/lgkmcnt(0)
-    on every step)."""
+    ``x_base`` the group's staged x rows.  The accumulators land in ``red0`` / ``red1``,
+    each tile's K steps in ``router_lds_mfma``'s order.  The next K step's three LDS
+    operands go out before this step's MFMAs, so their latency overlaps the MFMA chain
+    rather than an lgkmcnt wait every step."""
     acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
     acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
     w0_at = w_base + (lane % 16) * LDS_ROW + (lane // 16) * LANE_STEP
@@ -124,43 +124,3 @@ def router_lds_mfma_m2(w_base, x_base, n, lane, wave, red0, red1):
             xv, wv0, wv1 = xn, w0n, w1n
     fx.ptr_store(acc0, red0 + (wave * 64 + lane) * 4)
     fx.ptr_store(acc1, red1 + (wave * 64 + lane) * 4)
-
-
-def _offsets(base, lane, part, wave):
-    """This lane's 5 dword offsets: one buffer descriptor, constant K-step strides.
-
-    Load i is at ``base + (part*PER_WAVE*WAVES + wave)*K_STEP + i*WAVES*K_STEP
-    + (lane//16)*LANE_STEP``; the per-i term is a compile-time constant so the
-    buffer instruction folds it into its immediate offset."""
-    at = base + (part * (PER_WAVE * WAVES) + wave) * K_STEP + (lane // 16) * LANE_STEP
-    return [at + (WAVES * K_STEP) * i for i in range(PER_WAVE)]
-
-
-def router_weight_loads(w, task, part, lane, wave, w_cm=0):
-    """Issue a router tile's weight loads (``w_cm``: their cache policy)."""
-    row = task * ROWS + lane % 16
-    r = rsrc(w)
-    return [
-        fx.Vector(bo.buffer_load(r, at, vec_width=4, dtype=T.i32, cache_modifier=w_cm))
-        for at in _offsets(row * (HIDDEN // 2), lane, part, wave)
-    ]
-
-
-def router_x_loads(x, part, s, lane, wave, x_cm=0, t0=0):
-    """Load a router tile's x operands for s tokens from ``t0`` (``x_cm``: their cache policy)."""
-    tok = fx.min(lane % 16, s - 1)
-    if const_expr(not isinstance(t0, int) or t0 != 0):
-        tok = tok + t0
-    r = rsrc(x)
-    return [
-        fx.Vector(bo.buffer_load(r, at, vec_width=4, dtype=T.i32, cache_modifier=x_cm))
-        for at in _offsets(tok * (HIDDEN // 2), lane, part, wave)
-    ]
-
-
-def router_tile_mfma(wvs, xvs, lane, wave, red):
-    """Run a router tile's MFMAs, K steps in order -> ``red[wave][lane]``."""
-    acc = fx.Vector.filled(4, 0.0, fx.Float32)
-    for i in range_constexpr(len(wvs)):
-        acc = mfma_bf16(wvs[i].bitcast(fx.BFloat16), xvs[i].bitcast(fx.BFloat16), acc)
-    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)

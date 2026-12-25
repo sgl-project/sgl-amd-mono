@@ -35,10 +35,12 @@ kernels read SGLang's weights in place except the copies logged at startup: this
 rank's shard of each covered layer's FP8 shared expert
 (``--enforce-shared-experts-fusion`` converts SGLang's to MXFP4), the E8M0 codes of
 the f32 block scales, the f32 router bias, this rank's f32 attention sinks, one RoPE
-table per distinct table (layers 0 and 1 have their own), and wo_a as MXFP8 where
-SGLang dequantized it to bf16 (K2 widens it back to bf16 in registers and keeps the
-attention output in bf16, as the normal path's wo_a does). Pad rows write KV slot 0,
-the reserved dummy slot, as the normal path does.
+table per distinct table (layers 0 and 1 have their own), wqkv_a, wq_b, the indexer's
+wq_b and wo_b in aiter's (16, 16) preshuffle where SGLang keeps them row-major (K1 and
+K2 read only that layout), and wo_a as MXFP8 where SGLang dequantized it to bf16 (K2
+widens it back to bf16 in registers and keeps the attention output in bf16, as the
+normal path's wo_a does). Pad rows write KV slot 0, the reserved dummy slot, as the
+normal path does.
 """
 
 from __future__ import annotations
@@ -331,31 +333,43 @@ SGLANG_READS = {
     "srt/utils/common.py": ("get_bool_env_var",),
 }
 
-# each launch's output against the normal path on the same GPU (the kernel tests)
+# each launch's output against the normal path on the same GPU (the kernel tests); the
+# comments say how a stage differs from the stock op it replaces: reduction order (the
+# same products summed in another order) or arithmetic (changed on purpose)
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
         # K1: the seam's mixes and the SWA KV records as the normal path writes them
         "k1.kv.max_abs": 0.0,
         "k1.mix.max_abs": 1e-6,
-        # wq_b summed in another order; bf16 rounding flips only
+        # wq_b summed in another order (each wave a contiguous K range); bf16 rounding
+        # flips only
         "k1.q.cosine": 0.99999,
         "k1.q.rel": 5e-3,
         # an index source's normed input as the normal path's norm writes it
         "k1.normed.max_abs": 0.0,
         # its qr: q_norm's sum of squares in another order, so bf16 flips
         "k1.qr.rel": 4e-3,
-        # K2: the attention core output, wo_a's MXFP8 output and wo_b's partial
+        # K2: the attention core output (reduction order: QK in two chains, PV in 32-key
+        # MFMAs, the chunk sizes, a window-only layer's own two 96-key chunks;
+        # arithmetic: the softmax sum's hardware reciprocal), wo_a's MXFP8 output and
+        # wo_b's partial
         "k2.attn_out.cosine": 0.9998,
         "k2.wo_a.rel": 5e-3,
         "k2.wo_b.rel": 1e-3,
-        # the FFN launch (K2 runs the same stages)
+        # the FFN launch (K2 runs the same stages). Reduction order: the ug GEMV's K
+        # slices and the shared down's single-tile slack path. Arithmetic: the route
+        # (hardware sqrt and reciprocal, the weights' total by butterfly, near-ties within
+        # about 2^-14 relative to the lower expert id) and TP2's top-k combine (f32 FMAs,
+        # one bf16 rounding). The shared expert reads the routed experts' MXFP8 input:
+        # the same codes wherever a 32-group's amax is at least 1e-10
         "ffn.mix.rel": 1e-4,
         "ffn.normed.cosine": 0.9999,
         "ffn.normed.rel": 0.012,
         "ffn.moe.cosine": 0.9999,
         "ffn.moe.rel": 0.015,
-        # K2i: a row's max difference over its max logit vs aiter's FP4 (FMA order differs)
+        # K2i: a row's max difference over its max logit vs aiter's FP4 (FMA order
+        # differs; REINDEX's one-row path sums its heads in two chains)
         "k2i.logits.rel": 1e-5,
         # a candidate consumer's top-512 as a set: SGLang's top-k in the candidate blocks
         "k2i.sel.max_abs": 0.0,
@@ -455,9 +469,9 @@ def _qkv_linears(attn) -> list:
 
 
 def attn_layout_reasons(where: str, attn) -> list[str]:
-    """K1 and K2 read wo_a row-major, and wqkv / wq_b / wo_b row-major or in the
-    (16, 16) preshuffle of SGLang's MXFP8 aiter route; any other in-place reorder
-    of an attention weight is unsupported."""
+    """K1 and K2 read wo_a row-major, and wqkv / wq_b / wo_b in the (16, 16)
+    preshuffle of SGLang's MXFP8 aiter route (a row-major checkpoint's as copies made
+    at build); any other in-place reorder of an attention weight is unsupported."""
     linears = _qkv_linears(attn) + [attn.wq_b, attn.wo_a, attn.wo_b]
     if any(
         getattr(lin, "aiter_bpreshuffled", False)
@@ -602,6 +616,7 @@ def _weights(copies: dict, tables: list, layer, i: int) -> _Layer:
         FFNWeights,
         K1Weights,
         K2Weights,
+        preshuffle,
     )
     from sgl_amd_mono.deepseek_v41.gfx950.weights import (
         mxfp8_exact,
@@ -611,6 +626,16 @@ def _weights(copies: dict, tables: list, layer, i: int) -> _Layer:
     p, a, moe = get_parallel(), layer.self_attn, layer.mlp
     d, e, u8, e4m3 = Dims(p.tp_size), moe.experts, torch.uint8, torch.float8_e4m3fn
     n = moe.gate.weight.shape[0]  # the routed experts, before a fused shared one
+    # K1 and K2 read wqkv, wq_b, the index query's wq_b and wo_b in aiter's (16, 16)
+    # preshuffle: in place where SGLang preshuffled them, else as copies made here
+    shuffled = shuffled_layout([a])
+    if shuffled is None:
+        raise RuntimeError(f"layer {i}: wqkv / wq_b / wo_b mix layouts")
+
+    def preshuffled(t, name):
+        if shuffled:
+            return t
+        return _keep(copies, preshuffle(t), "e4m3 (16, 16) preshuffle", i, name)
 
     def gate_up(kind):
         parts = [copies.pop(("shared expert fp8", i, q, kind)) for q in _SHARED[:2]]
@@ -640,10 +665,12 @@ def _weights(copies: dict, tables: list, layer, i: int) -> _Layer:
     ffn.check(p.tp_size, n)
     L = _Layer(i, layer, ffn)
     if a.fuse_wqa_wkv:
-        wqkv, wqkv_s = a.wqkv_a.weight, _codes(copies, i, "wqkv_a", a.wqkv_a)
-    else:  # the DSpark draft's wq_a and wkv as K1's one weight (a copy)
+        wqkv = preshuffled(a.wqkv_a.weight, "wqkv_a")
+        wqkv_s = _codes(copies, i, "wqkv_a", a.wqkv_a)
+    else:  # the DSpark draft's wq_a and wkv as K1's one weight (a copy, in K1's layout)
         u8 = [lin.weight.view(torch.uint8) for lin in (a.wq_a, a.wkv)]
-        wqkv = _keep(copies, torch.cat(u8).view(a.wq_a.weight.dtype), "wqkv fp8", i)
+        wqkv = torch.cat(u8).view(a.wq_a.weight.dtype)
+        wqkv = _keep(copies, wqkv if shuffled else preshuffle(wqkv), "wqkv fp8", i)
         wqkv_s = _keep(
             copies,
             torch.cat(
@@ -666,13 +693,13 @@ def _weights(copies: dict, tables: list, layer, i: int) -> _Layer:
         wqkv_s=wqkv_s,
         q_norm=a.q_norm.weight,
         kv_norm=a.kv_norm.weight,
-        wqb=a.wq_b.weight,
+        wqb=preshuffled(a.wq_b.weight, "wq_b"),
         wqb_s=_codes(copies, i, "wq_b", a.wq_b),
         cos_sin=cos_sin,
     )
     ix = getattr(a, "indexer", None)
     if ix is not None and _iq_readable(a):
-        L.k1.iq_w = ix.wq_b.weight
+        L.k1.iq_w = preshuffled(ix.wq_b.weight, "index wq_b")
         L.k1.iq_ws = _codes(copies, i, "index wq_b", ix.wq_b)
         L.k1.iw_w = ix.weights_proj.weight
         L.k1.iw_scale = float(ix.head_weight_scale)
@@ -689,7 +716,7 @@ def _weights(copies: dict, tables: list, layer, i: int) -> _Layer:
     L.k2 = K2Weights(
         woa=woa,
         woa_s=woa_s,
-        wob=a.wo_b.weight,
+        wob=preshuffled(a.wo_b.weight, "wo_b"),
         wob_s=_codes(copies, i, "wo_b", a.wo_b),
         sink=_keep(copies, sink.float().contiguous(), "f32 attention sinks", i),
         cos_sin=cos_sin,
@@ -1237,7 +1264,6 @@ def _build(model, hf_config, ctx) -> _Built:
         p.tp_rank,
         p.tp_group.cpu_group,
         device,
-        shuffled=bool(shuffled_layout(L.module.self_attn for L in layers.values())),
     )
     runner.set_deadline(ctx.deadline_s)
     k2i = any(L.module.self_attn.indexer is not None for L in layers.values())
@@ -1278,7 +1304,7 @@ SPEC = MonoSpec(
         server_args={
             "kv_cache_dtype": frozenset({"fp8_e4m3"}),
             "moe_runner_backend": frozenset({"auto", "aiter"}),
-            # other backends reorder wqkv_a, wq_b, wo_b in place; K1 and K2 read them row-major
+            # other backends reorder wqkv_a, wq_b, wo_b in place into layouts K1 / K2 do not read
             "fp8_gemm_runner_backend": frozenset({"aiter"}),
             # DSpark's target steps are uniform verify steps; other drafts differ
             "speculative_algorithm": frozenset({None, "DSPARK"}),

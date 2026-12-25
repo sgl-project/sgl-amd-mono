@@ -59,9 +59,11 @@ from sgl_amd_mono.common.plan import (
 from sgl_amd_mono.common.stamps import stamp
 from sgl_amd_mono.common.sync import (
     MASK_OOB,
+    SENT,
     _spin,
     preg,
     publish,
+    sent_word,
     sreg,
 )
 from sgl_amd_mono.deepseek_v41.gfx950.ops import first_task, lds_barrier
@@ -96,17 +98,14 @@ from sgl_amd_mono.deepseek_v41.gfx950.stages.router import (
     router_lds_mfma_m2,
     router_stage_loads,
     router_stage_store,
-    router_tile_mfma,
-    router_weight_loads,
-    router_x_loads,
 )
 from sgl_amd_mono.deepseek_v41.gfx950.stages.seam import (
     HIDDEN,
     SLICES,
 )
-from sgl_amd_mono.deepseek_v41.gfx950.token_par import peer_offsets
+from sgl_amd_mono.deepseek_v41.gfx950.token_par import peer_layout, peer_offsets
 
-# a pick tile is a token tile's MFMA N: ``gather_x8r`` fills one from the other
+# a pick tile is a token tile's MFMA N: ``copy_x8_rows`` fills one from the other
 assert mplan.TILE == TILE
 SCALE = 1.5
 LIMIT = 10.0  # swiglu_limit
@@ -130,7 +129,7 @@ RED_TASKS = HIDDEN // RED_COLS
 # CTA b polls route copy b % ROUTE_COPIES, so CTAs do not serialize on one region
 ROUTE_COPIES = 8
 X8_WORDS = HIDDEN // 4
-TAGS = 256  # the ug queue's / down count's slots, a word each: ``c["tag"]`` picks one
+TAGS = 256  # the down count's slots, a word each: ``c["tag"]`` picks one
 
 XQ0 = 0
 DOWN0 = 0
@@ -159,12 +158,10 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
     tokens, experts, topk = key.tokens, rs.experts, rs.topk
     d = rs.dims
     pairs = {
-        # the routed experts' and the shared expert's MXFP8 x: their amax floors differ
+        # the MXFP8 x the routed and the shared experts read
         "x8r": tokens * X8_WORDS // 2,
         "x8rs": tokens * HIDDEN // 32 // 2,
-        "x8": tokens * X8_WORDS // 2,
-        "x8s": tokens * HIDDEN // 32 // 2,
-        # a token's four MXFP8 regions written (plain words): ``stage_xq``
+        # a token's X8R / X8RS written (plain words): ``stage_xq``
         "x8rdy": tokens,
         "logit": tokens * experts * ROUTER_PARTS,
         "route": ROUTE_COPIES * tokens * 2 * topk,
@@ -177,8 +174,6 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         "mids": rs.picks * d.inter // 32,
         # an ug task's done flag (``stage_ug``)
         "ugf": (rs.max_tiles if rs.multi else rs.max_u) * rs.ug_parts,
-        # the ug task queue: tagged words, counting up from the step's clear
-        "ugq": TAGS // 2,
         # the down stage's arrival count, a word a tag (``take_down_rank``)
         "dq": TAGS // 2,
     }
@@ -198,7 +193,7 @@ def region_pair(src, t, s, col):
 # ---------------------------------------------------------------- xq
 @flyc.jit
 def stage_xq(c, t):
-    """Quantize token t's x into X8R and X8, a group of 32 a thread."""
+    """Quantize token t's x into X8R / X8RS, a group of 32 a thread."""
     tid = c["tid"]
     a = c["args"]
     # thread g < 160 owns the 32 values of group g; the rest mirror thread 159
@@ -261,31 +256,10 @@ def vllm_mx_code(amax):
     return fx.min(fx.max(e, fx.Int32(0)), fx.Int32(254))
 
 
-def put_mxfp8_group_vllm(c, words_mb, codes_mb, t, g, v, amax):
-    """``put_mxfp8_group`` with vLLM's scale rule (``vllm_mx_code``)."""
-    code = vllm_mx_code(amax)
-    inv = ((254 - code) << 23).bitcast(fx.Float32)
-    words = []
-    for w4 in range_constexpr(4):
-        ws = [
-            fp8_pack4(*[clamp_fp8(v[8 * w4 + 4 * h + i] * inv) for i in range(4)])
-            for h in range(2)
-        ]
-        words.append(ws)
-    for h in range_constexpr(2):
-        st_dev(
-            fx.Vector.from_elements(words[2 * h] + words[2 * h + 1], fx.Int32),
-            c[words_mb],
-            t * X8_WORDS + g * 8 + 4 * h,
-        )
-    st_dev(code, c[codes_mb], t * (HIDDEN // 32) + g)
-
-
 # ---------------------------------------------------------------- router
-ROUTER_EARLY_FROM = 12  # rows from which the router loads its gate rows early
-# a router task's gate rows on the LDS-staged path: two 16-row MFMA M tiles
+# a wide router task's gate rows: two 16-row MFMA M tiles
 ROUTER_ROWS = 2 * ROWS
-# 32-row tasks at least: below it the 16-row grid is faster (more CTAs in flight)
+# 32-row tasks at least: with fewer the 16-row grid keeps more CTAs in flight
 ROUTER_MIN_TASKS = 64
 
 
@@ -305,39 +279,21 @@ def router_lds_fits(s, rs, rows):
 
 
 def router_plan(s, rs):
-    """Return ``(tasks, rows, lds)``: the router's task count, gate rows a task and
-    whether the LDS-staged path runs.
+    """Return ``(tasks, rows)``: the router's task count and gate rows a task, both
+    staged in LDS with the group's x rows.
 
     A 32-row task (two 16-row MFMA M tiles, ``router_lds_mfma_m2``) reads its token
     group's x rows once for both tiles; a 16-row task (``router_lds_mfma``) halves the
-    gate rows a CTA loads where the 32-row staging does not fit the arena (the S=6
-    build).  Without the arena room (a narrow rank) the old direct path runs."""
+    gate rows a CTA stages."""
     groups, _ = router_groups(s, rs)
     wide = groups * (rs.experts // ROUTER_ROWS) * ROUTER_PARTS
-    # too few 32-row tasks leave most CTAs idle (48 at S=6, 32 for the draft): the
-    # 16-row grid halves the bytes a CTA stages and doubles the memory parallelism
+    # too few 32-row tasks leave most CTAs idle (one token group of 384 experts, every
+    # 128-expert build): the 16-row grid halves the bytes a CTA stages and doubles the
+    # memory parallelism
     if wide >= ROUTER_MIN_TASKS and router_lds_fits(s, rs, ROUTER_ROWS):
-        return wide, ROUTER_ROWS, True
-    if router_lds_fits(s, rs, ROWS):
-        return groups * (rs.experts // ROWS) * ROUTER_PARTS, ROWS, True
-    if router_lds_fits(s, rs, ROUTER_ROWS):
-        return wide, ROUTER_ROWS, True
-    return rs.router_tasks, ROWS, False
-
-
-def row_sum_m2(red, r, tl, halfw):
-    """Row ``r`` (0..31) of the two 16-row accumulators, summed over waves.
-
-    All waves' partials go out in one LDS batch, then the sum runs in wave order (the
-    old per-wave load-add serialized four ds_read2st64 round trips)."""
-    off = (r >= ROWS).select(fx.Int32(halfw), fx.Int32(0))
-    rr = r % ROWS
-    at = red + off + ((16 * (rr // 4) + tl) * 4 + rr % 4)
-    vs = [fx.ptr_load(at + w * 256) for w in range_constexpr(WAVES)]
-    tot = vs[0]
-    for v in vs[1:]:
-        tot = tot + v
-    return tot
+        return wide, ROUTER_ROWS
+    assert router_lds_fits(s, rs, ROWS), "the stage LDS holds a 16-row router task"
+    return groups * (rs.experts // ROWS) * ROUTER_PARTS, ROWS
 
 
 def router_sum_coords(tid):
@@ -345,8 +301,8 @@ def router_sum_coords(tid):
 
     A warp's 32 lanes hit 32 distinct LDS banks: the accumulator layout's bank is
     ``4 * token + row % 4`` (mod 32), so a mapping with ``l % 8`` a token offset and
-    ``l // 8`` the row's ``% 4`` covers every bank once (the row-major tid mapping had
-    eight lanes a bank: an 8-way conflict on all eight wave loads)."""
+    ``l // 8`` the row's ``% 4`` covers every bank once (a row-major tid mapping puts
+    eight lanes on a bank: an 8-way conflict on all eight wave loads)."""
     w = tid // 32
     l = tid % 32
     return l // 8 + 4 * (w // 2), l % 8 + 8 * (w % 2)
@@ -362,13 +318,6 @@ def router_row_sum(red, r, tl, half):
     for v in vs[1:]:
         tot = tot + v
     return tot
-
-
-def router_weights(c, task):
-    """The router task's gate rows, loaded (``stage_router`` takes them early)."""
-    per_group = c["rs"].experts // ROWS * ROUTER_PARTS
-    tile, part = task % per_group // ROUTER_PARTS, task % ROUTER_PARTS
-    return router_weight_loads(c["args"]["gate_w"], tile, part, c["lane"], c["wave"], 0)
 
 
 def router_stage_weights(c, task):
@@ -428,78 +377,40 @@ def router_gate_and_ready(c, task, t0, n):
 
 
 @flyc.jit
-def stage_router(c, task, wvs=None):
+def stage_router(c, task):
     """Router task: K part ``part`` of gate rows ``rows`` ``tile`` .. times the
-    group's tokens -> f32 sum.  On the LDS-staged path the gate rows were already
-    stored (``run_moe``, before the xrdy wait) and one token tile is the group."""
+    group's tokens -> f32 sum.  The gate rows were already stored (``run_moe``,
+    before the xrdy wait) and one token tile is the group."""
     s, tid, red, lane, wave = c["S"], c["tid"], c["red"], c["lane"], c["wave"]
     a = c["args"]
     experts = c["rs"].experts
     rows = c["router_rows"]
     half = WAVES * 64 * 4
-    if const_expr(c["router_lds"]):
-        groups, per = router_groups(s, c["rs"])
-        per_group = experts // rows * ROUTER_PARTS
-        tile, part = task % per_group // ROUTER_PARTS, task % ROUTER_PARTS
-        g0 = 0 if groups == 1 else task // per_group * per
-        n = s if groups == 1 else fx.min(fx.Int32(per), s - g0)
-        xb = c["x8l"] + rows * LDS_ROW
-        xvs = router_stage_loads(a["x"], g0, per, s, part, tid, CM_DEV)
-        router_stage_store(xvs, per, tid, xb)
-        lds_barrier()
-        if const_expr(rows == ROUTER_ROWS):
-            router_lds_mfma_m2(c["x8l"], xb, n, lane, wave, red, red + half)
-        else:
-            router_lds_mfma(c["x8l"], xb, 0, n, lane, wave, red)
-        lds_barrier()
-        if tid < rows * 16:
-            r, tl = router_sum_coords(tid)
-            if tl < n:
-                v = router_row_sum(red, r, tl, half)
-                c["put"](
-                    c["logit"],
-                    ((part // 2 * s + plus(g0, tl)) * experts + tile * rows + r) * 2
-                    + part % 2,
-                    v,
-                )
-        lds_barrier()
+    groups, per = router_groups(s, c["rs"])
+    per_group = experts // rows * ROUTER_PARTS
+    tile, part = task % per_group // ROUTER_PARTS, task % ROUTER_PARTS
+    g0 = 0 if groups == 1 else task // per_group * per
+    n = s if groups == 1 else fx.min(fx.Int32(per), s - g0)
+    xb = c["x8l"] + rows * LDS_ROW
+    xvs = router_stage_loads(a["x"], g0, per, s, part, tid, CM_DEV)
+    router_stage_store(xvs, per, tid, xb)
+    lds_barrier()
+    if const_expr(rows == ROUTER_ROWS):
+        router_lds_mfma_m2(c["x8l"], xb, n, lane, wave, red, red + half)
     else:
-        groups, per = c["rs"].router_groups
-        per_group = experts // ROWS * ROUTER_PARTS
-        tile, part = task % per_group // ROUTER_PARTS, task % ROUTER_PARTS
-        g0 = 0 if groups == 1 else task // per_group * per
-        tiles = [
-            (
-                plus(g0, j0),
-                min(TILE, s - j0)
-                if groups == 1
-                else fx.min(fx.Int32(min(TILE, per - j0)), s - plus(g0, j0)),
+        router_lds_mfma(c["x8l"], xb, 0, n, lane, wave, red)
+    lds_barrier()
+    if tid < rows * 16:
+        r, tl = router_sum_coords(tid)
+        if tl < n:
+            v = router_row_sum(red, r, tl, half)
+            c["put"](
+                c["logit"],
+                ((part // 2 * s + plus(g0, tl)) * experts + tile * rows + r) * 2
+                + part % 2,
+                v,
             )
-            for j0 in range(0, per, TILE)
-        ]
-        assert len(tiles) <= 2
-        if const_expr(wvs is None):
-            wvs = router_weights(c, task)
-        xs = [
-            router_x_loads(a["x"], part, n, lane, wave, CM_DEV, t0) for t0, n in tiles
-        ]
-        rocdl.sched_barrier(0)
-        for jj in range_constexpr(len(tiles)):
-            router_tile_mfma(wvs, xs[jj], lane, wave, red + jj * half)
-        lds_barrier()
-        for jj in range_constexpr(len(tiles)):
-            t0, n = tiles[jj]
-            if tid < ROWS * n:
-                r = tid % ROWS
-                tl = tid // ROWS
-                v = row_sum(red + jj * half, r, tl)
-                c["put"](
-                    c["logit"],
-                    ((part // 2 * s + plus(t0, tl)) * experts + tile * ROWS + r) * 2
-                    + part % 2,
-                    v,
-                )
-        lds_barrier()
+    lds_barrier()
 
 
 # ---------------------------------------------------------------- route
@@ -514,15 +425,16 @@ def _score(x):
         )
         * fx.Float32(LN2),
     )
-    # the routing margin is 0.1 in score space vs ~1e-6 f32 error: hardware v_sqrt_f32
+    # hardware v_sqrt_f32 (1 ulp), not the IEEE sqrt: a declared numerics change
     return fx.Float32(rocdl.sqrt(T.f32, sp.ir_value()))
 
 
 # the route key is a monotonic signed int (f32 bits with the negative half flipped) whose
 # low 9 bits carry the expert id (experts <= 512): one i32 per expert.  The ids make the
 # keys unique, so the max of the lanes' heads is exactly one lane's head (no ballot /
-# cttz / readlane in the extraction loop); the id only perturbs a key by ~2^-14, far
-# below the planted router's k/k+1 margin, and breaks equal keys by lower id first.
+# cttz / readlane in the extraction loop).  The id replaces the key's low 9 bits, so
+# two scores within about 2^-14 relative of each other rank by expert id, the lower
+# first: a declared numerics change.
 ID_BITS = 9
 ID_MASK = (1 << ID_BITS) - 1
 ROUTE_SENTINEL = -1e30  # finite: its -inf bits would be a NaN float max
@@ -593,8 +505,9 @@ def stage_route(c, t):
             fx.Float32
         )
         mine_w = (lane < topk).select(orig, fx.Float32(0.0))
+        # the top-k weights' total as a lane tree, scaled by the hardware reciprocal
+        # (1 ulp): declared numerics changes from a sum in top-k order and a division
         total = butterfly(mine_w, (1, 2, 4))
-        # the routing weights carry ~1e-7 scale error: hardware reciprocal
         scale = fx.Float32(SCALE) * hw_rcp(fx.max(total, fx.Float32(1e-20)))
         if lane < topk:
             w = mine_w * scale
@@ -606,13 +519,21 @@ def stage_route(c, t):
 
 
 @flyc.jit
-def load_route(c, tab):
-    """Load every token's (ids, weights) into LDS ``tab`` and build the union U and its pick order."""
+def load_route(c, tab, x8_rows=0):
+    """Load every token's (ids, weights) into LDS ``tab`` and build the union U and its pick order.
+
+    ``x8_rows``: thread t < x8_rows also waits on token t's X8RDY, its flag load issued
+    ahead of the route copies' poll; the table's first barrier orders the wait before
+    every thread's later X8R copy (``copy_x8_rows``)."""
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     rs = c["rs"]
     topk, max_u, experts = rs.topk, rs.max_u, rs.experts
     n = s * topk
     assert s <= 32 * MASK_WORDS
+    if const_expr(x8_rows > 0):
+        rdy = fx.Vector.from_elements([fx.Int32(0)] * 2, fx.Int32)
+        if tid < x8_rows:
+            rdy = c["poll_issue"]([(c["x8rdy"], tid, 1)])
     # a thread's route words in one poll batch: only the threads that store a word poll
     # it (the rest clamped onto the copy's last word, putting every idle warp of the grid
     # on that one line while the route copies are being written)
@@ -627,6 +548,9 @@ def load_route(c, tab):
         for i in range_constexpr(len(idxs)):
             if idxs[i] < 2 * n:
                 fx.ptr_store(got[i][0], tab + idxs[i])
+    if const_expr(x8_rows > 0):
+        if tid < x8_rows:
+            c["poll_wait"]([(c["x8rdy"], tid, 1)], rdy)
     for pas in range_constexpr(0, MASK_WORDS * experts, THREADS):
         idx = plus(pas, tid)
         if idx < MASK_WORDS * experts:
@@ -865,7 +789,7 @@ def load_shared_x8(c, words_mb, codes_mb, xl, xsl, t0, n, first=None):
     lds_barrier()
     tokens = c["rs"].tokens
     rows = min(n, TILE) if isinstance(n, int) else TILE
-    # x8 and x8s copies: every load of both regions out before the first LDS store
+    # words and codes: every load of both regions out before the first LDS store
     tiles, vs = [], []
     for mb, width, dst in ((words_mb, X8_WORDS, xl), (codes_mb, HIDDEN // 32, xsl)):
         quads = width // 4
@@ -1112,11 +1036,10 @@ def fp4_pair_mfma(c, k, xl, xsl, st0, n, avs, sas, accs, col):
     x_row = lds_row(k // 4)
     s_row = lds_row(k // 32)
     j = lane // 16
-    # past one token tile the 4-group task's waves run 5 full 8-step rounds: the
-    # scale-byte extraction is half the GEMV instructions and spills 10 VGPRs on
-    # s24/s42/s48; read the raw E8M0 dword (one a K-step pair) and use opselA.
-    # Single-tile keeps the byte path (its 2-group task is HBM-latency bound and
-    # the dword path measured 3% slower there).
+    # past one token tile a task's waves run full 8-step rounds, where extracting each
+    # scale byte would be half the GEMV's instructions: read the raw E8M0 dword (one a
+    # K-step pair) and select the byte with opselA.  The single-tile task, bound by
+    # HBM latency rather than issue, keeps the byte path.
     multi = c["rs"].multi
     if const_expr(multi):
         sl = c["wsl"] + c["wave"] * wsl_words(c["d"])
@@ -1165,18 +1088,6 @@ def down_lds_words(n):
 def st_dev(v, region, i):
     """Store v at word i of scratch ``region`` at device scope."""
     bo.buffer_store(v, rsrc(region.value), i, cache_modifier=CM_DEV)
-
-
-@flyc.jit
-def take_ug_task(c):
-    """Take this CTA's next ug task from the launch queue."""
-    if c["tid"] == 0:
-        at = c["ugq"].value + fx.Int64(c["tag"] * 4)
-        ptr = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), at)
-        task = fx.llvm.atomic_add(ptr, fx.Int32(1), syncscope="agent")
-        fx.ptr_store(task, c["tab"] + c["rs"].queue0)
-    gpu.barrier()
-    return fx.ptr_load(c["tab"] + c["rs"].queue0)
 
 
 @flyc.jit
@@ -1229,34 +1140,6 @@ def ug_tile_task(c, task):
 
 
 @flyc.jit
-def stage_ug_tile(c, task, total):
-    """Run ug task ``task`` of ``total`` for one pick tile, then the next queued task."""
-    tid, lane = c["tid"], c["lane"]
-    e, part0, first, count = ug_tile_task(c, task)
-    gather_x8r(c, first, count)
-    ug_pass(c, e, part0, first, count, fx.min(lane % 16, count - 1))
-    nxt = (total > BLOCKS).select(take_ug_task(c) + BLOCKS, total)
-    # the epilogue's MID stores done before the flag
-    rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
-    if tid == 0:
-        c["put"](c["ugf"], task, 1)
-    return nxt
-
-
-@flyc.jit
-def ug_rank(c):
-    """Return this CTA's arrival rank at the ug stage (0 the earliest)."""
-    if c["tid"] == 0:
-        at = c["ugq"].value + fx.Int64(c["tag"] * 4)
-        ptr = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), at)
-        rank = fx.llvm.atomic_add(ptr, fx.Int32(1), syncscope="agent")
-        fx.ptr_store(rank, c["tab"] + c["rs"].queue0)
-    gpu.barrier()
-    return fx.ptr_load(c["tab"] + c["rs"].queue0)
-
-
-@flyc.jit
 def ug_plan(c, total, own_n):
     """Return this CTA's ``(first task, one past its last)`` for the multi-tile plan.
 
@@ -1276,26 +1159,12 @@ def ug_plan(c, total, own_n):
     return p, p + n * BLOCKS
 
 
-@flyc.jit
-def stage_ug_tile_static(c, task):
-    """Run ug task ``task`` for one pick tile (static arrival-rank plan), publish its UGF."""
-    tid, lane = c["tid"], c["lane"]
-    e, part0, first, count = ug_tile_task(c, task)
-    gather_x8r(c, first, count)
-    ug_pass(c, e, part0, first, count, fx.min(lane % 16, count - 1))
-    # the epilogue's MID stores done before the flag
-    rocdl.s_waitcnt(vmcnt=0)
-    gpu.barrier()
-    if tid == 0:
-        c["put"](c["ugf"], task, 1)
-
-
 def ug_prefetch_round0(c, e, part0):
     """Issue this wave's round-0 weight/scale loads for multi ug task group ``part0``.
 
     The flat list (the scale dwordx4, then tile 0's and tile 1's 8 weight operands)
-    is carried across the previous task's epilogue and handed to the GEMV, so its 17
-    VMEM ops stay in flight through the task close and gather.
+    is handed to the task's GEMV (``ug_gemv_prefetched``), so its loads stay in flight
+    through the previous task's close.
     """
     a, d, rs = c["args"], c["d"], c["rs"]
     _, rg0, ks, _ = ug_wave_pair(c, part0)
@@ -1370,14 +1239,15 @@ def ug_gemv_prefetched(c, e, part0, col, op0):
 
 @flyc.jit
 def stage_ug_pipe(c, first_task, end_task):
-    """Run this CTA's multi ug tasks with cross-task round-0 prefetch (V2 pipeline).
+    """Run this CTA's multi-tile ug tasks, each task's round-0 weights loaded during
+    the task before.
 
-    Prologue: gather task 0's X8R rows, then prefetch its round-0 weight/scale ops.
-    Per task: GEMV from the prefetched ops (RED + barrier); decode and gather the
-    next task; run the current epilogue; issue the next task's round-0 prefetch AFTER
-    the epilogue's MID/MIDS stores and ``s_waitcnt(vmcnt=17)`` (the 17 newest ops,
-    the next weights, stay in flight through the barrier, the UGF store and the next
-    decode/gather instead of the old vmcnt(0) draining them every task).
+    Prologue: copy task 0's X8R rows, then issue its round-0 weight / scale loads.  A
+    task: the GEMV from those loads (RED, barrier); the epilogue's MID / MIDS stores;
+    the next task's decode and X8R copy, whose loads overlap the stores' round trip;
+    ``vmcnt(0)``; the next task's round-0 loads; the barrier and the UGF publish.  The
+    prefetched loads stay in flight through the barrier, the UGF store and the next
+    GEMV's first rounds.
     """
     tid, lane = c["tid"], c["lane"]
     rs = c["rs"]
@@ -1389,25 +1259,23 @@ def stage_ug_pipe(c, first_task, end_task):
         nxt = task + BLOCKS
         more = nxt < end_task
         ug_gemv_prefetched(c, e, part0, fx.min(lane % 16, count - 1), op0)
+        n_live = rs.ug_groups * count * UG_PART
+        for pas in range_constexpr(0, rs.ug_groups * rs.tile_picks * UG_PART, THREADS):
+            if pas + tid < n_live:
+                ug_epilogue(c, part0, pas + tid, first, count)
         n_e, n_part0, n_first, n_count = e, part0, first, count
         if more:
             n_e, n_part0, n_first, n_count = ug_tile_task(c, nxt)
             # the publish barrier below orders these LDS stores before the next GEMV
             gather_x8r_ready(c, n_first, n_count, False)
-        n_live = rs.ug_groups * count * UG_PART
-        for pas in range_constexpr(0, rs.ug_groups * rs.tile_picks * UG_PART, THREADS):
-            if pas + tid < n_live:
-                ug_epilogue(c, part0, pas + tid, first, count)
+        # every VMEM op of this wave done, the MID / MIDS stores the UGF publishes among
+        # them, before the next task's loads issue: the wait counts no instructions
+        rocdl.s_waitcnt(vmcnt=0)
         n_op0 = op0
         if more:
-            # the epilogue's MID/MIDS stores are the FIFO-oldest ops: wait for them
-            # but leave the next task's 17 prefetched loads in flight
             rocdl.sched_barrier(0)
             n_op0 = ug_prefetch_round0(c, n_e, n_part0)
             rocdl.sched_barrier(0)
-            rocdl.s_waitcnt(vmcnt=len(n_op0))
-        else:
-            rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if tid == 0:
             c["put"](c["ugf"], task, 1)
@@ -1453,50 +1321,13 @@ def ug_pass(c, e, part0, first, count, col):
 
 
 @flyc.jit
-def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live):
-    """Wait on each token's X8RDY, then load its MXFP8 row into LDS."""
-    tid = c["tid"]
-    if tid < TILE:
-        c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
-    gpu.barrier()
-    for mb, width, dst in ((words_mb, X8_WORDS, xl), (codes_mb, HIDDEN // 32, xsl)):
-        quads = width // 4
-        for i in range_constexpr(-(-TILE * quads // THREADS)):
-            q = tid + THREADS * i
-            row = q // quads
-            if (q < TILE * quads) & (row < live):
-                v = fx.Vector(
-                    bo.buffer_load(
-                        rsrc(c[mb].value),
-                        token_of(row) * width + q % quads * 4,
-                        vec_width=4,
-                        dtype=T.i32,
-                        cache_modifier=CM_DEV,
-                    )
-                )
-                fx.ptr_store(v, dst + (row * lds_row(width) + q % quads * 4))
-    gpu.barrier()
-
-
-def gather_x8r(c, first, count):
-    """Load the X8R rows of the slot's picks first .. first + min(count, 16) into LDS."""
-    tab, topk = c["tab"], c["rs"].topk
-
-    def token(j):
-        return c["rs"].pick_at(tab, first + fx.min(j, count - 1)) // topk
-
-    load_x8_rows(c, "x8r", "x8rs", c["x8rl"], c["x8rsl"], token, fx.min(count, TILE))
-
-
-@flyc.jit
 def copy_x8_rows(c, token_of, live, barrier=True):
-    """Copy ``live`` tokens' X8R rows (words + E8M0 codes) into LDS without polling.
+    """Copy ``live`` tokens' X8R rows (words + E8M0 codes) into LDS.
 
-    load_route only completes after every token's route copy is current, and a token's
-    route copy is written after its router group polled X8RDY; every token's X8R row is
-    therefore published before this CTA enters its ug tasks.  A 32-lane group copies one
-    row: all its weight quads and E8M0 code quads are issued before the LDS stores, and
-    rows past ``live`` issue nothing.
+    The caller waited on their X8RDY ahead of a CTA barrier (``load_x8_all``, or
+    ``load_route``'s ``x8_rows`` wait before the multi-tile ug stage).  A 32-lane group
+    copies one row: all its weight quads and E8M0 code quads are issued before the LDS
+    stores, and rows past ``live`` issue nothing.
     """
     tid = c["tid"]
     row, lane = tid // 32, tid % 32
@@ -1530,7 +1361,8 @@ def copy_x8_rows(c, token_of, live, barrier=True):
 
 @flyc.jit
 def gather_x8r_ready(c, first, count, barrier=True):
-    """Copy the X8R rows of picks first .. first + min(count, 16) into LDS without polling."""
+    """Copy the X8R rows of picks first .. first + min(count, 16) into LDS (their X8RDY
+    waited on in ``load_route``)."""
     tab, topk = c["tab"], c["rs"].topk
     copy_x8_rows(
         c,
@@ -1542,11 +1374,8 @@ def gather_x8r_ready(c, first, count, barrier=True):
 
 @flyc.jit
 def load_x8_all(c, live):
-    """Wait on every token's X8RDY, then copy tokens 0 .. live-1's rows in one batch.
-
-    Same order as ``load_x8_rows`` (the poll, then the copy, then the route table) so
-    the copy still overlaps the routing, but all 10 X8R quads and 2 code quads of a
-    row are issued before any LDS store instead of one waited round trip a pass."""
+    """Wait on every token's X8RDY, then copy tokens 0 .. live-1's rows in one batch
+    (``copy_x8_rows``), ahead of the route table so the copy overlaps the routing."""
     tid = c["tid"]
     if tid < TILE:
         c["poll"]([(c["x8rdy"], fx.min(tid, live - 1), 1)])
@@ -1723,20 +1552,21 @@ def down_round(c, tasks, n, slots, us, ucs, scs, avs, firsts, counts, nu):
 # ---------------------------------------------------------------- TP2 sum
 # The TP2 exchange is self-matched: the CTA that computed a down task sums it, so
 # its own partial stays in registers (no self push, no self poll, no cross-CTA wait)
-# and only the peer's copy crosses XGMI.  Each rank's ffn region holds the peer's
+# and only the peer's copy crosses XGMI.  Each rank's FFS peer region holds the peer's
 # partials, task-major with every task span padded to whole 128 B lines:
 #   word = task * stride + row * 8 + OCT_WORDS * g          (row < rows)
 # where rows is s (or the rank's own rows in token parallel), stride =
 # ceil(rows * 8 / 32) * 32 words and an oct (8 rows = 4 bf16-pair words = 16 B) is
 # one push store, one poll load and one out store a thread (n <= 2 tasks x s <= 48
-# tokens x 2 octs <= 192 active threads, one pass).  Zero is the unwritten sentinel;
-# a zero payload word is pushed as (-0, -0) = 0x80008000, an additive identity, so
-# the reader sums the encoded words with no decode.  ``_zinit`` zeroes this launch's
-# span at the top of ``run_moe``, the whole FFN front before either down push.
+# tokens x 2 octs <= 192 active threads, one pass).  The words are sentinel words
+# (``common.sync.SENT``, ``sent_word``): the region starts SENT (the runner fills it at
+# init) and the reader re-arms an oct as soon as it has read it.  The region's half
+# alternates with the epoch parity, so the peer's next push to an oct is two launches
+# later, and the peer gets there only after the launch between, whose exchange waits on
+# this rank's pushes, which this rank issues after this launch, re-arms included, ended.
 OCT = 8  # rows a thread
 OCT_WORDS = OCT // 2  # bf16-pair words (i32) an oct: 4
 OCT_PER = ROWS // OCT  # octs a 16-row task: 2
-ZERO_NEG = -2147450880  # 0x80008000: bf16 (-0, -0)
 
 
 def tp2_stride(rows):
@@ -1749,16 +1579,11 @@ def tp2_word(task, row, g, stride):
     return task * stride + row * (OCT_PER * OCT_WORDS) + OCT_WORDS * g
 
 
-def _zenc(w):
-    """Zero-sentinel encode: an all-zero bf16 pair becomes (-0, -0) (nonzero, exact)."""
-    return (w == fx.Int32(0)).select(fx.Int32(ZERO_NEG), w)
+def _vec4(ws):
+    return fx.Vector.from_elements([fx.Int32(w) for w in ws], fx.Int32)
 
 
-def _zvec4(zs):
-    return fx.Vector.from_elements([fx.Int32(z) for z in zs], fx.Int32)
-
-
-def _zload(addr, i):
+def _oct_load(addr, i):
     """Issue one 16 B CM_SYS load of an oct (not waited on); ``MASK_OOB`` bounds the
     resource so an inactive or token-parallel non-owner thread's ``MASK_OOB // 4``
     offset makes no memory traffic."""
@@ -1773,40 +1598,25 @@ def _zload(addr, i):
     )
 
 
-def _zpending(v):
-    """Whether any of an oct's four zero-sentinel words is still unwritten.
-
-    Unsigned min over the four words is 0 iff some word is 0 (the zero sentinel is the
-    smallest u32; ``_zenc`` never stores an all-zero word for a real value)."""
-    m = fx.Uint32(v[0])
+def _oct_pending(v):
+    """Whether any of an oct's four words is still SENT (not pushed yet)."""
+    bad = v[0] == fx.Int32(SENT)
     for e in range_constexpr(1, OCT_WORDS):
-        m = fx.min(m, fx.Uint32(v[e]))
-    return m == fx.Uint32(0)
+        bad = bad | (v[e] == fx.Int32(SENT))
+    return bad
 
 
 @flyc.jit
-def _zwait(addr, i, first):
+def _oct_wait(addr, i, first):
     """Wait for the four words of oct ``i`` of ``addr``; ``first``: a load issued earlier."""
-    return _spin(lambda: _zload(addr, i), _zpending, first=first)
+    return _spin(lambda: _oct_load(addr, i), _oct_pending, first=first)
 
 
-@flyc.jit
-def _zinit(c):
-    """Zero this launch's TP2 exchange span: 16 B a thread over disjoint slices of the
-    BLOCKS CTAs (the span is 32 words a task, so the slices cover ``[0, words)`` exactly)."""
-    s, bid, tid = c["S"], c["bid"], c["tid"]
-    own = c["own"]
-    rows = s if const_expr(own is None) else own
-    chunks = DOWN_TASKS * tp2_stride(rows) // OCT_WORDS
-    per_cta = (chunks + BLOCKS - 1) // BLOCKS
-    q = bid * per_cta + tid
-    if (tid < per_cta) & (q < chunks):
-        bo.buffer_store(
-            _zvec4([0] * OCT_WORDS),
-            rsrc(c["sym"] + fx.Int64(c["ffn_off"])),
-            fx.Int32(q * OCT_WORDS),
-            cache_modifier=CM_SYS,
-        )
+def _oct_rearm(addr, i):
+    """Re-arm oct ``i`` of this rank's region (SENT, system scope as the pushes)."""
+    bo.buffer_store(
+        _vec4([SENT] * OCT_WORDS), rsrc(addr), fx.Int32(i), cache_modifier=CM_SYS
+    )
 
 
 @flyc.jit
@@ -1826,7 +1636,7 @@ def tp2_oct_index(c, task, t, g):
     """The local exchange word index of oct ``g`` of ``task`` at token ``t`` that this
     rank polls for the peer's partial.  Token parallel: only the row's owner reads it;
     a non-owner gets ``MASK_OOB // 4``, which the ``rsrc(addr, MASK_OOB)`` descriptor
-    bounds to no memory traffic (zero words, never waited on)."""
+    bounds to no memory traffic (never waited on)."""
     s, own, rank = c["S"], c["own"], c["rank"]
     rows = s if const_expr(own is None) else own
     stride = tp2_stride(rows)
@@ -1840,8 +1650,9 @@ def tp2_oct_index(c, task, t, g):
 
 def _own_oct(c, task, j, t, r0, gsh):
     """This rank's routed + shared partial for ``task``, token ``t``, rows r0 .. r0+7:
-    four zero-sentinel-encoded bf16-pair words (f32 accumulation over the top-k, one
-    bf16 rounding, exact same rows/order as ``down_combine``), and the peer poll load.
+    four ``sent_word``-encoded bf16-pair words, and the peer poll load.  The routed
+    sum runs in top-k order as FMAs in f32 and is rounded to bf16 once, with the shared
+    sum (``down_combine`` rounds at every add): a declared numerics change.
 
     ``gsh``: the multi-tile shared-down producer split (mode 1) wrote this task's shared
     sums to global ``sh_out`` (L2) as bf16 rows; read them straight from there (no LDS
@@ -1895,7 +1706,7 @@ def _own_oct(c, task, j, t, r0, gsh):
                     )
                 )
             )
-    zp = _zload(
+    zp = _oct_load(
         c["sym"] + fx.Int64(c["ffn_off"]),
         tp2_oct_index(c, task, t, r0 // OCT),
     )
@@ -1927,19 +1738,18 @@ def _own_oct(c, task, j, t, r0, gsh):
         )
     a0, a1, b0, b1 = wds
     out = [sw.select(b0, a0), sw.select(b1, a1), sw.select(a0, b0), sw.select(a1, b1)]
-    return [_zenc(w) for w in out], zp
+    return [sent_word(w) for w in out], zp
 
 
 def _sum_oct_store(c, a, t, col, own_w, peer_w):
-    """Sum an oct's four TP2 bf16-pair words and store 16 B to ``out``.
-
-    fp32 addition of two finite bf16 operands is commutative (signed zeros included), so
-    both ranks compute the same bits without a rank select; every partial is encoded by
-    ``_zenc`` as an exact value (a zero payload is (-0,-0), the additive identity)."""
+    """Sum an oct's four TP2 bf16-pair words in rank order (fp32, as ``sum_partials``)
+    and store 16 B to ``out``: both ranks add the same two ``sent_word``-encoded words
+    in the same order, so they store the same bits (NaN payloads included)."""
+    r0 = c["rank"] == 0
     wds = []
     for e in range_constexpr(OCT_WORDS):
-        l0, l1 = bf2_f32(own_w[e])
-        h0, h1 = bf2_f32(peer_w[e])
+        l0, l1 = bf2_f32(r0.select(own_w[e], peer_w[e]))
+        h0, h1 = bf2_f32(r0.select(peer_w[e], own_w[e]))
         wds.append(bf16_pair(l0 + h0, l1 + h1))
     bo.buffer_store(
         fx.Vector.from_elements(wds, fx.Float32),
@@ -1950,13 +1760,13 @@ def _sum_oct_store(c, a, t, col, own_w, peer_w):
 
 @flyc.jit
 def tp2_sum_tail(c, tasks, gsh=False):
-    """TP2 down tail: this rank's combine + peer push, then the peer wait and the sum
-    into ``out``, closing stamps 25 (down) and 26 (sum) at their boundaries.
+    """TP2 down tail: this rank's combine + peer push, then the peer wait, the re-arm
+    and the sum into ``out``, closing stamps 25 (down) and 26 (sum) at their boundaries.
 
     The push and the wait live in one block, so no polled word crosses a join/phi
     between them: the peer poll load, issued right after the one 16 B ``sh_out`` load,
     is left in flight by the compiler's ``vmcnt(1)`` wait for ``sh_out`` over the LDS
-    top-k chain and the push, and is only waited on in ``_zwait`` after the push (at
+    top-k chain and the push, and is only waited on in ``_oct_wait`` after the push (at
     240 VGPRs a returned poll word would be copied through a phi register before the
     push, waiting out its round trip ahead of it).  Token parallel: only the row's owner
     sums it; every rank pushes the peer's rows to their owner's region."""
@@ -1967,6 +1777,7 @@ def tp2_sum_tail(c, tasks, gsh=False):
     total = n * per
     rows = s if const_expr(own is None) else own
     stride = tp2_stride(rows)
+    assert DOWN_TASKS * stride * 4 <= peer_layout(s, 2)["ffs"][1]
     a = c["args"]
     own_addr = c["sym"] + fx.Int64(c["ffn_off"])
     pdst = (rank == 0).select(c["peer_addr"](1), c["peer_addr"](0)) + fx.Int64(
@@ -1976,11 +1787,11 @@ def tp2_sum_tail(c, tasks, gsh=False):
         j, t, g = _tp2_map(tid, n, per)
         task = tasks[0] if const_expr(n == 1) else (j == 1).select(tasks[1], tasks[0])
         wds, zp = _own_oct(c, task, j, t, OCT * g, gsh)
-        # zero-sentinel push: this rank's partial oct to the peer (token parallel: only
-        # the rows the peer owns)
+        # sentinel push: this rank's partial oct to the peer (token parallel: only the
+        # rows the peer owns)
         if const_expr(own is None):
             bo.buffer_store(
-                _zvec4(wds),
+                _vec4(wds),
                 rsrc(pdst),
                 tp2_word(task, t, g, stride),
                 cache_modifier=CM_SYS,
@@ -1988,7 +1799,7 @@ def tp2_sum_tail(c, tasks, gsh=False):
         else:
             if (t >= own) != (rank == 1):
                 bo.buffer_store(
-                    _zvec4(wds),
+                    _vec4(wds),
                     rsrc(pdst),
                     tp2_word(task, t - (1 - rank) * own, g, stride),
                     cache_modifier=CM_SYS,
@@ -1998,17 +1809,20 @@ def tp2_sum_tail(c, tasks, gsh=False):
         col = task * ROWS + OCT * g
         own_w = [wds[0], wds[1], wds[2], wds[3]]
         # Opaque moves after the push: the compiler otherwise hoists the polled words'
-        # zero-sentinel check (and with it their vmcnt wait) ahead of the push store,
+        # sentinel check (and with it their vmcnt wait) ahead of the push store,
         # holding the peer's partial back for the poll's round trip.  The move forces
         # the wait to land here, after the push has been issued.
-        first = _zvec4([fresh(zp[e]) for e in range(OCT_WORDS)])
+        first = _vec4([fresh(zp[e]) for e in range(OCT_WORDS)])
         if const_expr(own is None):
-            zr = _zwait(own_addr, tp2_word(task, t, g, stride), first)
+            at = tp2_word(task, t, g, stride)
+            zr = _oct_wait(own_addr, at, first)
+            _oct_rearm(own_addr, at)
             _sum_oct_store(c, a, t, col, own_w, [zr[e] for e in range(OCT_WORDS)])
         else:
             if (t >= own) == (rank == 1):
-                row = t - rank * own
-                zm = _zwait(own_addr, tp2_word(task, row, g, stride), first)
+                atm = tp2_word(task, t - rank * own, g, stride)
+                zm = _oct_wait(own_addr, atm, first)
+                _oct_rearm(own_addr, atm)
                 _sum_oct_store(c, a, t, col, own_w, [zm[e] for e in range(OCT_WORDS)])
         stamp(c, 26)
 
@@ -2027,8 +1841,8 @@ def stage_down(c, tasks, mode=0, rank=0):
     s, wave, tab, d = c["S"], c["wave"], c["tab"], c["d"]
     n = len(tasks)
     # the down stage's own LDS layout depends on the CTA's task count n: the n=1 CTAs
-    # (the down critical path) need one task's contrib, so their freed words buy a
-    # 4th staged MID row at s42/s48 (s6/h2/h8 keep their rows; n=2 keeps its layout)
+    # (the down critical path) hold one task's contrib, and the words that frees can
+    # stage more MID rows
     cd = down_context(c, n)
     nu = cd["rs"].n_union(tab, s)
     # slots of U a round: the loads of a round stay the same
@@ -2039,7 +1853,7 @@ def stage_down(c, tasks, mode=0, rank=0):
     # waves take fewer slots in the partial last round).  One shared task is 16x1152 B
     # = 18.4 KB = two 16-row routed task units: n=1 needs two slots of slack on wave 7
     # (rem 2..14), n=2 one slot on each of waves 6/7 (rem <= 6).  Otherwise the CTA
-    # runs the existing all-wave ``down_shared`` (e.g. U=15 draft, U=32).
+    # runs the all-wave ``down_shared``.
     single_owned = not cd["rs"].multi
     if const_expr(single_owned):
         rem_last = nu - (rounds - 1) * per_round
@@ -2094,8 +1908,7 @@ def stage_down(c, tasks, mode=0, rank=0):
         publish(cd["put"], cd["shf"], task_sh, 1, cd["tid"] == 0)
     # one wave's slots are adjacent U slots, so in the last round the valid ones pack at
     # the front: a wave whose first slot is past U skips the whole round (loads and MFMAs
-    # included; the old wave-strided mapping clamped every invalid slot to nu - 1 and
-    # re-issued its whole weight/scale/MID fetch)
+    # included)
     if us0[0] < nu:
         down_round(cd, tasks, n, slots, us0, ucs0, scs0, avs0, firsts0, counts0, nu)
     for rnd in range(1, rounds, 1):
@@ -2464,15 +2277,13 @@ def _down_ug_flag(c, ucs, f, per_slot):
 
 
 def down_shared_loads(c, w, ws, k, rg):
-    """This wave's shared-expert down weight loads (row-major FP8, K = ``k``).
+    """This wave's shared-expert down weight loads (row-major FP8, K = ``k``), in
+    ``gemv_fp8_mfmas``' step order.
 
-    ``gemv_fp8_loads`` clamps the ragged last K step of the 8-wave split onto every
-    wave, so waves past ``steps`` issued a dead CM_NT load of that step (16.1 KB per
-    task at TP2: 5.2 MB a layer per rank, across the 7 dead waves).  Mask the dead
-    step's loads past the descriptor instead (``rsrc(..., MASK_OOB)`` with the
-    ``MASK_OOB // 4`` dword offset, the ``mid_stage_loads`` idiom): no memory request,
-    and ``gemv_fp8_mfmas`` still zeroes the step's MFMA through its own ``live`` mask.
-    The live steps' addresses are identical to ``gemv_fp8_loads(row_major=True)``."""
+    A wave past the ragged last K step of the 8-wave split masks that step's loads past
+    the descriptor (``rsrc(..., MASK_OOB)`` with the ``MASK_OOB // 4`` dword offset, the
+    ``mid_stage_loads`` idiom): no memory request, and ``gemv_fp8_mfmas`` zeroes the
+    step's MFMA through its own ``live`` mask."""
     lane, wave = c["lane"], c["wave"]
     j = lane // 16
     kg = k // 32
@@ -2552,7 +2363,9 @@ def down_shared_wave(c, tasks, n, rows):
 
     The single-tile form of ``down_shared``: owner wave ``WAVES - 1 - j`` computes
     task ``j``'s full K, with no K split across waves, no cross-wave ``row_sum`` and
-    no CTA barrier.  Lane L holds token L % 16 and rows 4 * (L // 16) .. +3 of the
+    no CTA barrier.  Its K steps run on two MFMA chains (even and odd steps) added at
+    the end, not the waves' K split summed in wave order: a declared numerics change
+    (reduction order).  Lane L holds token L % 16 and rows 4 * (L // 16) .. +3 of the
     16-row task, so its four rounded values store as one 16 B vector at
     ``sdl[j][token][4 * (L // 16)]`` (the layout ``_own_oct``/``down_combine`` read)."""
     wave = c["wave"]
@@ -2925,7 +2738,8 @@ def moe_context(s, rs, lds, mb, bases, layout, scratch, args, rank, sym):
         "peer_addr": lambda p: bases[p],
         "rank": rank,
         "sym": sym,
-        "ffn_off": peer_offsets(s, rs.tp)["ffn"],
+        # the down partials' peer region: TP2's sentinel words, else tagged pairs
+        "ffn_off": peer_offsets(s, rs.tp)["ffs" if rs.tp == 2 else "ffn"],
         # token parallel: the down sums to each row's owner, ``own`` rows a rank
         "own": None,
         "rs": rs,
@@ -2944,12 +2758,8 @@ def run_moe(c, key, bid, before_ug=None):
     """The MoE stages, in order (``before_ug``: work for this CTA once its shared
     expert's unit is done, off the routing's path)."""
     s, tid = key.tokens, c["tid"]
-    if const_expr(c["d"].tp == 2):
-        # zero this launch's TP2 exchange span long before either rank's down push
-        _zinit(c)
-    router_tasks, router_rows, router_lds = router_plan(s, c["rs"])
+    router_tasks, router_rows = router_plan(s, c["rs"])
     c["router_rows"] = router_rows
-    c["router_lds"] = router_lds
     router0 = c["rs"].router0
     # the base route placement keeps route off the shared-unit CTAs where the grid has
     # room: a route CTA runs its shared unit after the route, so the shared stage's tail
@@ -2965,29 +2775,16 @@ def run_moe(c, key, bid, before_ug=None):
     stamp(c, 19)
     multi = len(token_tiles(s)) > 1
     own_n = s if c["own"] is None else c["own"]
-    if const_expr(router_lds):
-        groups, per = router_groups(s, c["rs"])
-        per_group = c["rs"].experts // router_rows * ROUTER_PARTS
-        for task in range(first_task(bid, router0), router_tasks, BLOCKS):
-            g0 = 0 if groups == 1 else task // per_group * per
-            n = s if groups == 1 else fx.min(fx.Int32(per), s - g0)
-            # the gate rows go out before x's wait (hostile to the memory queue when
-            # late) and are staged before it, freeing their VGPRs for the x rows; the
-            # xrdy flag loads are issued between the gate loads and their LDS stores
-            router_gate_and_ready(c, task, g0, n)
-            stage_router(c, task)
-    else:
-        groups, per = c["rs"].router_groups
-        per_group = c["rs"].experts // ROWS * ROUTER_PARTS
-        for task in range(first_task(bid, router0), router_tasks, BLOCKS):
-            # wide, the gate rows go out before x's wait (narrower it is slower: ROCm/ATOM)
-            wvs = (
-                router_weights(c, task) if const_expr(s >= ROUTER_EARLY_FROM) else None
-            )
-            g0 = 0 if groups == 1 else task // per_group * per
-            n = s if groups == 1 else fx.min(fx.Int32(per), s - g0)
-            await_x_group(c, g0, n)
-            stage_router(c, task, wvs)
+    groups, per = router_groups(s, c["rs"])
+    per_group = c["rs"].experts // router_rows * ROUTER_PARTS
+    for task in range(first_task(bid, router0), router_tasks, BLOCKS):
+        g0 = 0 if groups == 1 else task // per_group * per
+        n = s if groups == 1 else fx.min(fx.Int32(per), s - g0)
+        # the gate rows go out before x's wait (hostile to the memory queue when
+        # late) and are staged before it, freeing their VGPRs for the x rows; the
+        # xrdy flag loads are issued between the gate loads and their LDS stores
+        router_gate_and_ready(c, task, g0, n)
+        stage_router(c, task)
     stamp(c, 20)
     for t in range(first_task(bid, route0), s, BLOCKS):
         stage_route(c, t)
@@ -3025,8 +2822,9 @@ def run_moe(c, key, bid, before_ug=None):
         before_ug()
     c["xl"], c["xsl"] = c["x8rl"], c["x8rsl"]
     if const_expr(multi):
-        # past one token tile: the first round is placed, the rest come from the queue
-        load_route(c, c["tab"])
+        # past one token tile: this CTA's static share of the tasks (``ug_plan``); every
+        # token's X8RDY waited on with the route table, before any task copies a row
+        load_route(c, c["tab"], s)
         n_tiles = c["rs"].tile_first(c["tab"], c["rs"].n_union(c["tab"], s))
         ug_total = mplan.ug_tasks(n_tiles, c["rs"].ug_parts)
         task, end = ug_plan(c, ug_total, own_n)
@@ -3034,9 +2832,7 @@ def run_moe(c, key, bid, before_ug=None):
             stage_ug_pipe(c, task, end)
     else:
         # one token tile: every task placed over every CTA (stride BLOCKS); a shared-unit
-        # CTA reaches ug after its shared unit and takes its share then (the 72 shared
-        # CTAs were idle for the whole ug stage: 468/486 tasks over 184 CTAs is 3 a CTA,
-        # over all 256 is 2)
+        # CTA reaches ug after its shared unit and takes its share then
         loaded = fx.Int32(0)
         at = first_task(bid, c["rs"].ug0)
         for task in range(at, (at < BLOCKS).select(fx.Int32(ug_tasks), at), BLOCKS):
@@ -3069,8 +2865,9 @@ def run_moe(c, key, bid, before_ug=None):
         stage_down(c, [2 * rank, 2 * rank + 1])
     else:
         stage_down(c, [DOWN_TASKS - BLOCKS + rank])
-    # TP2: stage_down's tail owns the exchange (push -> stamp 25 -> wait -> sum -> stamp
-    # 26); TP4/TP8 keep the tagged-pair down_combine and the ``stage_reduce`` below
+    # TP2: stage_down's tail owns the exchange (push -> stamp 25 -> wait, re-arm ->
+    # sum -> stamp 26); TP4/TP8 keep the tagged-pair down_combine and the
+    # ``stage_reduce`` below
     if const_expr(c["d"].tp != 2):
         stamp(c, 25)
         # token parallel: this rank's rows' sums alone, ``out`` from its first row
@@ -3083,31 +2880,6 @@ def run_moe(c, key, bid, before_ug=None):
 def await_x(c, tokens):
     """Wait for the FFN seam's normed rows of ``tokens``."""
     c["poll"]([(c["xrdy"], t, 1) for t in tokens])
-
-
-@flyc.jit
-def await_x_group(c, t0, n):
-    """Wait for the FFN seam's normed rows t0 .. t0 + n - 1: a thread a pair of flags
-    (16 B), one round trip.  A router task reads only its own token group, so a group
-    whose rows this rank normed itself wakes before the peer's rows cross XGMI.  Every
-    router CTA of a group polls the same few lines, so two flags a load halves the
-    requests a CTA issues (and the serialization on them)."""
-    tid = c["tid"]
-    if const_expr(isinstance(n, int)):
-        pairs = n // 2
-        if tid < pairs:
-            c["poll"]([(c["xrdy"], t0 + 2 * tid, 2)])
-        if const_expr(n % 2 == 1):
-            if tid == pairs:
-                c["poll"]([(c["xrdy"], t0 + n - 1, 1)])
-    else:
-        pairs = n >> 1
-        if tid < pairs:
-            c["poll"]([(c["xrdy"], t0 + 2 * tid, 2)])
-        if (n & 1) == 1:
-            if tid == pairs:
-                c["poll"]([(c["xrdy"], t0 + n - 1, 1)])
-    lds_barrier()
 
 
 def moe_args(*values) -> dict:

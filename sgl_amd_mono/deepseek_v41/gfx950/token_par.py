@@ -19,8 +19,8 @@ from .stages.seam import HC, HIDDEN
 
 # below this many rows the gathers' extra hop costs more than a rank's few rows save (ROCm/ATOM)
 TOKEN_PAR_FROM = 12
-# the step's widest build (layer.MAX_TOKENS): the TP2 attention TP-sum sentinel region is
-# sized by it, so its offset is 0 at every width
+# the step's widest build (layer.MAX_TOKENS): the TP2 sentinel regions are sized by it,
+# so their offsets are the same at every width
 MAX_TOKENS = 48
 QX_WORDS = Q_RANK // 4  # the q latent's e4m3 words
 QX_GROUPS = Q_RANK // 32
@@ -60,23 +60,28 @@ def token_par(s: int, tp: int) -> bool:
 def peer_layout(s: int, tp: int) -> dict[str, tuple[int, int]]:
     """Return the peer buffer's regions -> (byte offset, bytes), 8 B a (word, tag) pair.
 
-    ATTN and FFN hold the sublayers' partials ``[source rank][row][hidden / 2]``; the
-    token-parallel gathers follow, ``[row][..]`` each: XG the MoE input rows, QG / QGS
-    the q latent's MXFP8 words / codes, KG the window records, NBG and QRG an index
-    source's normed rows and qr, and IWG its index head weights (bf16 pairs)."""
+    ATTN and FFN hold the sublayers' partials ``[source rank][row][hidden / 2]`` (TP2's
+    MoE partials are in FFS instead); the token-parallel gathers follow, ``[row][..]``
+    each: XG the MoE input rows, QG / QGS the q latent's MXFP8 words / codes, KG the
+    window records, NBG and QRG an index source's normed rows and qr, and IWG its index
+    head weights (bf16 pairs)."""
     row = s * HIDDEN // 2
     # gathered rows are plain bf16 words (HIDDEN // 2 words a row, no per-pair tag) with one
     # tagged flag a row: a tag a pair doubled every peer read of them (FFN norms, index normed)
     plain = s * HIDDEN // 4  # in 8 B units
+    # TP2's sublayer partials are plain 4 B sentinel words (common.sync.SENT), each
+    # region sized for the widest step so its offset is the same at every width (no
+    # cross-width aliasing with the tagged regions that follow): ATTS the attention's TP
+    # sum (common.sync.sent_ix: [src][16-col wo_b task][token][8 pairs]) and FFS the
+    # peer's MoE down partials (moe.tp2_word: [task][token][8 pairs])
+    sent = [("atts", MAX_TOKENS * HIDDEN // 2)]
+    if tp == 2:
+        sent.append(("ffs", MAX_TOKENS * HIDDEN // 4))
     return pair_layout(
         [
-            # TP2 K2's attention TP-sum partials are plain 4 B sentinel words
-            # (common.sync.sent_ix): [src][16-col wo_b task][token][8 pairs], sized for
-            # the widest step so the region's offset is 0 at every width (no cross-width
-            # aliasing with the tagged regions that follow)
-            ("atts", MAX_TOKENS * HIDDEN // 2),
+            *sent,
             ("attn", tp * row),
-            ("ffn", tp * row),
+            *([] if tp == 2 else [("ffn", tp * row)]),
             ("xg", plain),
             ("xgr", s),
             ("qg", s * QX_WORDS),

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """An index source's indexer query in K1, bit for bit SGLang's decode chain.
 
 It replaces the four launches of ``spec._index_query``: qr's MXFP8 quant and
@@ -28,16 +29,16 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     uniform,
 )
+from sgl_amd_mono.deepseek_v41.gfx950.ops import lds_barrier
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import ld_f32, plus
 
 from .device import BLOCKS, WAVES, ld_i32
 from .gemv import _step_mfma
-from .plan import HIDDEN, Q_RANK, ROPE, ROWS, TILE, WQKV_TASKS, wqkv_split
+from .plan import HIDDEN, Q_RANK, ROPE, ROWS, TILE, WQKV_TASKS
 
 HEADS = 32
 DIM = 128
 IQ_ROWS = HEADS * DIM  # 4096
-IQ_TASKS = IQ_ROWS // ROWS  # 256: 16 output columns a task (the iqrdy flag space)
 IQ_GROUPS = IQ_ROWS // 32  # 128: one FP4 quant group (32 columns) a task
 IQ_STEPS = Q_RANK // 128  # 10
 IQ_BATCH = 5  # a chain's weight steps in flight together (registers)
@@ -46,23 +47,11 @@ IW_SPLITS = HIDDEN // IW_SPLIT  # 10: 16 32-K steps a split
 IW_SLOT = 16 * 16  # a split partial's f32 [row][head]
 FP4_AMAX_FLOOR = 6 * 2.0**-126
 INV6 = float(np.float32(1.0 / 6.0))  # Triton's fp32 constant
-E2M1_EDGES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 QS_ROW = 4 * 16 * 4  # a token's q_scale bytes: [1, 4, 16, 4]
 
 # token-parallel index query: one token tile's per-wave MFMA partials live in the
 # free X8 LDS (``xl``): three token tiles' worth at most (48 rows)
 IQ_PART_WORDS = WAVES * 64 * 4  # 2048 i32 words a token tile
-
-
-def lds_barrier():
-    """A workgroup barrier for an LDS hand-off only.
-
-    ``gpu.barrier()`` lowers to a device-scope release/acquire fence around the
-    barrier, which drains the wave's outstanding global loads and stores; an LDS
-    hand-off inside a CTA is ordered by a workgroup-scoped fence alone."""
-    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
-    rocdl.s_barrier()
-    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
 
 
 def iq_chains(s: int):
@@ -87,9 +76,9 @@ def fused(s: int, tok_par: bool = False) -> bool:
 
 def fused_quant(s: int, tok_par: bool = False) -> bool:
     """Whether the index query packs its FP4 query straight out of ``stage_iq`` (a
-    32-column quant group a CTA, no bf16 IQ round trip, no iqrdy/iquant).  Token
-    parallel keeps the 256-task path: its 3 token tiles re-read the weights per
-    CTA, so the wider per-CTA load measured slower there."""
+    32-column quant group a CTA, no ``run_iquant``).  Token parallel keeps the
+    256-task path, a 16-column task a CTA: its token tiles re-read the weights per
+    CTA."""
     return iq_chains(s) is not None and not tok_par
 
 
@@ -133,8 +122,7 @@ def iw_pool(s: int, tp: int, tok_par: bool, iw0: int):
     16-head tile) task falls back to the whole grid."""
     own = s // tp if tok_par else s
     tiles = -(-own // 16)
-    split = wqkv_split(s, own)
-    norm0 = 2 * WQKV_TASKS if split else HIDDEN // 32
+    norm0 = HIDDEN // 32
     gate0 = norm0 + own
     iw = 2 * tiles
     iw_plan = (gate0 + own) % BLOCKS
@@ -152,8 +140,7 @@ def iw_pool(s: int, tp: int, tok_par: bool, iw0: int):
     busy |= set(range(qkv0, min(BLOCKS, qkv0 + own)))  # the q / kv norms
     # the wqkv units, as run_front assigns them
     if tiles == 1:
-        units = 2 * WQKV_TASKS if split else WQKV_TASKS
-        busy |= set(range(min(BLOCKS, units)))
+        busy |= set(range(min(BLOCKS, WQKV_TASKS)))
     else:
         for b in range(BLOCKS):
             task, group = b % WQKV_TASKS, b // WQKV_TASKS
@@ -196,18 +183,6 @@ def iw_publish2(c, region, i0, i1, valid1):
         c["mb"].put(region, i0, fx.Int32(1))
         if valid1:
             c["mb"].put(region, i1, fx.Int32(1))
-
-
-@flyc.jit
-def iq_publish(c, n_tiles, task):
-    """This CTA's IQ stores visible device-wide, then its ``n_tiles`` iqrdy flags
-    (one vmcnt/barrier for all the step's token tiles).  A fused build packs the FP4
-    query in ``stage_iq`` and never calls this."""
-    rocdl.s_waitcnt(vmcnt=0)
-    lds_barrier()  # the stores are drained; this barrier syncs the CTA before the flags
-    if c["tid"] == 0:
-        for ti in range_constexpr(n_tiles):
-            c["mb"].put(c["iqrdy"], ti * IQ_TASKS + task, fx.Int32(1))
 
 
 def _iw_chain(c, x, w, iwp, t0, n, ht, sp, slot):
@@ -402,13 +377,12 @@ def iq_weights(c, w, ws, task, chains, fused=False):
 
 
 @flyc.jit
-def stage_iq(c, task, chains, batch, xl, xsl, iq, t0, n, fused=False):
-    """Index wq_b rows 16 task .. for tokens t0 .. t0 + n (MXFP8 rows in LDS) ->
-    bf16 IQ [T][IQ_ROWS]: the chains of ``chains`` (a wave each, ``_iq_wave``)
-    summed in chain order.  A ``fused`` build packs a 32-column quant group's FP4
-    query straight to ``iq_out`` / ``iqs_out`` (two 16-row MFMA tiles, RoPE,
-    fake-quant, E2M1) and skips the bf16 IQ round trip, ``iqrdy`` and
-    ``run_iquant``."""
+def stage_iq(c, task, chains, batch, xl, xsl, t0, n, fused=False):
+    """Index wq_b rows 16 task .. for tokens t0 .. t0 + n (MXFP8 rows in LDS): the
+    chains of ``chains`` (a wave each, ``_iq_wave``) summed in chain order.  A
+    ``fused`` build packs a 32-column quant group's FP4 query straight to ``iq_out`` /
+    ``iqs_out`` (two 16-row MFMA tiles, RoPE, fake-quant, E2M1); a token-parallel
+    build leaves each chain's partial in LDS for ``run_iquant``."""
     if const_expr(fused):
         gg = task
         if gg >= 0:
@@ -532,8 +506,7 @@ def stage_iq(c, task, chains, batch, xl, xsl, iq, t0, n, fused=False):
     else:
         # token-parallel index query: each tile's per-wave MFMA partials go to the free
         # X8 LDS (``xl``) at the tile's logical index; ``run_iquant`` sums all tiles and
-        # FP4-packs them once after the tile loop (no bf16 IQ round trip, no public
-        # iqrdy)
+        # FP4-packs them once after the tile loop
         lane = c["lane"]
         wave = uniform(c["wave"])  # one K-chain a wave: an SGPR, not a VGPR descriptor
         steps = len(chains[0])
@@ -581,74 +554,6 @@ def _e2m1_code(x):
 def _pow2_bits(e):
     """2^(e - 127) for a biased exponent e in [1, 254]."""
     return (e << 23).bitcast(fx.Float32)
-
-
-@flyc.jit
-def stage_iquant(c, a, iq, t, h, cs, sn):
-    """Token t, head h on this wave: lane l takes elements 2l, 2l + 1.
-
-    ``cs`` / ``sn`` are this lane's RoPE cos/sin for token t, loaded by
-    ``run_iquant`` before its iqrdy wait (the same for every head of the token)."""
-    lane = c["lane"]
-    w = fx.Int32(
-        bo.buffer_load(
-            rsrc(iq), (t * IQ_ROWS + h * DIM) // 2 + lane, vec_width=1, dtype=T.i32,
-            cache_modifier=CM_DEV,
-        )
-    )  # fmt: skip
-    v0 = (w << 16).bitcast(fx.Float32)
-    v1 = (w & fx.Int32(-65536)).bitcast(fx.Float32)
-    # RoPE (GPT-J pairs) on dims 64 ..
-    tail = lane >= DIM // 4
-    # separate products and sums, as the Triton kernel compiles
-    re = bf16_round(v0 * cs - v1 * sn)
-    im = bf16_round(v0 * sn + v1 * cs)
-    v0 = tail.select(re, v0)
-    v1 = tail.select(im, v1)
-    # rope_tail_fake_quant_fp4_row: a 32-group = 16 lanes
-    amax = butterfly(fx.max(abs(v0), abs(v1)), (1, 2, 4, 8), fx.max)
-    a6 = fx.max(amax, fx.Float32(FP4_AMAX_FLOOR)) * fx.Float32(INV6)
-    bits = a6.bitcast(fx.Int32)
-    e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).select(
-        fx.Int32(1), fx.Int32(0)
-    )
-    scale, inv = _pow2_bits(e), _pow2_bits(254 - e)
-
-    def fake(v):
-        s = fx.min(fx.max(v * inv, fx.Float32(-6.0)), fx.Float32(6.0))
-        mag = abs(s)
-        step = (mag < 2.0).select(
-            fx.Float32(0.5), (mag < 4.0).select(fx.Float32(1.0), fx.Float32(2.0))
-        )
-        istep = (mag < 2.0).select(
-            fx.Float32(2.0), (mag < 4.0).select(fx.Float32(1.0), fx.Float32(0.5))
-        )
-        sgn = (s > 0.0).select(
-            fx.Float32(1.0), (s < 0.0).select(fx.Float32(-1.0), fx.Float32(0.0))
-        )
-        q = fx.Float32(fmath.roundeven(mag * istep)) * step * sgn
-        return bf16_round(q * scale)
-
-    v0, v1 = fake(v0), fake(v1)
-    # quantize_fp4_indexer_row (RNE)
-    amax = butterfly(fx.max(abs(v0), abs(v1)), (1, 2, 4, 8), fx.max)
-    sf = fx.max(div_rn(amax, fx.Float32(6.0), fx.Float32(INV6)), fx.Float32(1.0e-4))
-    sbits = sf.bitcast(fx.Int32)
-    se = ((sbits >> 23) & 0xFF) + ((sbits & 0x7FFFFF) != 0).select(
-        fx.Int32(1), fx.Int32(0)
-    )
-    se = fx.min(fx.max(se, fx.Int32(1)), fx.Int32(254))
-    sinv = _pow2_bits(254 - se)
-    byte = _e2m1_code(v0 * sinv) | (_e2m1_code(v1 * sinv) << 4)
-    bo.buffer_store(
-        fx.Int8(byte), rsrc(a["iq_out"]), (t * HEADS + h) * (DIM // 2) + lane
-    )
-    # the scale byte of 32-group g at [t, 0, g, h % 16, h // 16]; the pad bytes
-    # 2..3 of the dword stay zero from the buffer's allocation
-    if lane % 16 == 0:
-        g = lane // 16
-        at = t * QS_ROW + g * 64 + (h % 16) * 4
-        bo.buffer_store(fx.Int8(se), rsrc(a["iqs_out"]), at + h // 16)
 
 
 # ---------------------------------------------------------------- drivers
@@ -734,8 +639,8 @@ def run_iquant(c, a, s):
     computes its 16-dim half-amax, exchanges that one float through a tagged pair
     in the K1-internal ``iq`` region, and derives the group's post-fake-quant amax
     analytically from the group amax (the fake-quant grid is monotone in |v|), so
-    one exchange replaces ``iq_publish`` plus ``run_iquant``'s iqrdy poll and load."""
-    tid, lane = c["tid"], c["lane"]
+    one exchange gives both partners the group's scale."""
+    lane = c["lane"]
     xl = c["xl"]
     nch = len(iq_chains(s))
     task = c["bid"]
@@ -754,8 +659,7 @@ def run_iquant(c, a, s):
     cs = ld_f32(a["cos_sin"], pos * ROPE + j)
     sn = ld_f32(a["cos_sin"], pos * ROPE + ROPE // 2 + j)
     # 8 lanes a token (2 columns each), 8 tokens a wave: sum the chain partials of
-    # this lane's two columns in chain order -> bf16 (the old row_sum + bf16 IQ
-    # store/load, with no second barrier and no LDS staging)
+    # this lane's two columns in chain order -> bf16
     lds_barrier()
     if t < s:
         ti = t // TILE

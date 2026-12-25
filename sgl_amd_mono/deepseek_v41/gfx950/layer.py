@@ -3,6 +3,8 @@
 """Build K1 (attention seam and front), K2 (attention back, seam, MoE and TP
 all-reduces) and the FFN launch (seam, MoE and TP all-reduce)."""
 
+import inspect
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
@@ -50,11 +52,9 @@ from .attention import front as mb_front
 from .attention import index_query
 from .attention.plan import (
     WINDOW,
-    WQKV_TASKS,
     Dims,
     back_scratch,
     front_scratch,
-    wqkv_split,
 )
 from .ops import first_task, lds_barrier, peer_bases
 from .stages import moe, seam
@@ -75,10 +75,8 @@ HIDDEN = seam.HIDDEN
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
 SLICES = seam.SLICES
-# K1 and the MoE share the MXFP8 x region (plain words in both); other names get one region each
-SHARED_REGIONS = ("x8", "x8s")
-COUNTER_WORDS = 2 * 256  # the MoE's ug queue and down counts, a word a slot
-COUNTERS = ("ugq", "dq")
+COUNTER_WORDS = 256  # the MoE's down counts, a word a slot
+COUNTERS = ("dq",)
 # epoch buffer words: the epoch, one mark per CTA, then the MoE counters on their own lines
 EPOCH_COUNTERS = -(-(EPOCH_MARKS + BLOCKS) // 64) * 64
 EPOCH_WORDS = EPOCH_COUNTERS + COUNTER_WORDS
@@ -110,7 +108,7 @@ class MonoBuild(msgspec.Struct, frozen=True):
     iq: bool = False
     # wqkv, wq_b and wo_b in SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE's (16, 16) layout; wo_a row-major
     shuffled: bool = False
-    # SGLANG_AMD_MONO_ATTN_DUMP (kernel checks only): a TP2 K2 also leaves the wo_b partials
+    # SGLANG_AMD_MONO_DSV41_ATTN_DUMP (kernel checks only): a TP2 K2 also leaves the wo_b partials
     # its TP sum consumed in the tagged ATTN region, as a TP4 K2 leaves its pushes there
     attn_dump: bool = False
 
@@ -163,7 +161,7 @@ def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
         nonlocal off
         base = off
         for name, (o, n) in regions.items():
-            assert name not in out or name in SHARED_REGIONS, name
+            assert name not in out, name
             out[name] = (base + o, n)
         off = max(off, base + max(o + n for o, n in regions.values()))
         off = -(-off // 256) * 256
@@ -286,8 +284,8 @@ def k1_plan(key: MonoBuild):
     s, tp = key.tokens, key.tp
     # token parallel: the seam, wqkv and qkv on this rank's rows
     own_n = s // tp if key.tok_par else s
-    # the norms past the slices' CTAs (the wqkv waits on them), and past a split wqkv's
-    NORM0 = 2 * WQKV_TASKS if wqkv_split(s, own_n) else SLICES
+    # the norms past the slices' CTAs (the wqkv waits on them)
+    NORM0 = SLICES
     # the gate band past the norms (index_query.iw_pool mirrors this formula)
     GATE_TAIL = NORM0 + own_n
     assert GATE_TAIL + own_n <= BLOCKS
@@ -402,7 +400,7 @@ def build_mono_k1(key: MonoBuild):
             bid = fx.block_idx.x
             lds = fx.SharedAllocator().allocate(K1Lds)
             sl = lds.seam.peek()
-            # the epoch load is issued here unwatied; seam_slice resolves it after its
+            # the epoch load is issued here unwaited; seam_slice resolves it after its
             # prefetched slice loads are in flight (no entry stall before the first load)
             ep_raw = _epoch_raw(epoch)
             tag = fx.Int32(0)  # placeholder; resolved in seam_slice before any use
@@ -900,20 +898,19 @@ def gather_row(c, src, flag, t, dst):
             )
 
 
-def ffn_plan(s: int, own_n: int, tok_par: bool):
-    """The FFN seam's CTAs: the first task of the gates, the norms and (token parallel) the gathers."""
+def ffn_plan(own_n: int):
+    """The FFN seam's CTAs: the first task of the gates and of the norms."""
     GATE0 = SLICES
     NORM0 = SLICES + own_n
-    GATHER0 = NORM0 + own_n  # the other ranks' MoE input rows (token parallel)
-    assert not tok_par or GATHER0 + s <= BLOCKS
-    return GATE0, NORM0, GATHER0
+    return GATE0, NORM0
 
 
-# The K2 launch signature in order (name, bytes); ``KernArgs`` re-reads any argument from
-# the kernarg segment at the point of use. The FFN/MoE pointers (res_in .. epoch) are
-# otherwise preloaded at the K2 entry and stay live in SGPRs across run_back (the whole
-# attention) into run_ffn; ``ffn_args`` re-reads them at run_ffn's start, taking that
-# live range out of the attention.
+# K2's kernel parameters in signature order, (name, kernarg bytes): ``k2_kernargs``
+# checks the kernel against it where K2 is built.  ``KernArgs`` re-reads any argument
+# from the kernarg segment at the point of use. The FFN/MoE pointers (res_in .. epoch)
+# are otherwise preloaded at the K2 entry and stay live in SGPRs across run_back (the
+# whole attention) into run_ffn; ``ffn_args`` re-reads them at run_ffn's start, taking
+# that live range out of the attention.
 K2_PARAMS = (
     ("q", 8),
     ("swa", 8),
@@ -970,6 +967,23 @@ K2_PARAMS = (
 )
 K2_KA = KernArgs(K2_PARAMS)
 
+
+def k2_kernargs(fn):
+    """Return K2's kernel function ``fn`` once its parameters are ``K2_PARAMS`` (an
+    Int64 8 bytes, an Int32 4): ``K2_KA`` lays the kernarg segment out from that
+    table."""
+
+    def nbytes(t):
+        return 8 if t is Int64 else 4 if t is Int32 else None
+
+    got = tuple(
+        (p.name, nbytes(p.annotation))
+        for p in inspect.signature(fn).parameters.values()
+    )
+    assert got == K2_PARAMS, f"K2_PARAMS is not K2's signature {got}"
+    return fn
+
+
 FFN_ARG_NAMES = (
     "res_in",
     "post_in",
@@ -1005,10 +1019,6 @@ def ffn_args() -> dict:
     ``KernArgs`` makes an opaque per-call copy of the segment pointer, so the loads are
     neither merged with nor hoisted to the K2 entry's own uses: the FFN pointers' live
     range no longer spans the attention."""
-    assert len(K2_PARAMS) == 52 and K2_KA.offs["epoch"] == (0x198, 8)
-    assert K2_KA.offs["res_in"] == (0xC0, 8) and K2_KA.offs["w2"] == (0x140, 8)
-    assert K2_KA.offs["sgu"] == (0x150, 8) and K2_KA.offs["out"] == (0x170, 8)
-    assert K2_KA.offs["scratch"] == (0x178, 8)
     return vars(K2_KA(*FFN_ARG_NAMES))
 
 
@@ -1016,7 +1026,7 @@ def ffn_args() -> dict:
 def run_ffn(
     key: MonoBuild,
     lds,
-    a: dict,
+    a: dict | None,
     amb,
     bases,
     own,
@@ -1028,6 +1038,7 @@ def run_ffn(
 ):
     """Run the FFN seam, the MoE, its all-reduce into ``a["out"]``, and the epoch update.
 
+    ``a`` None (K2): the FFN launch arguments are re-read here (``ffn_args``).
     ``bases`` None (K2): the peer bases are read here, after ``run_back``, and their
     scalar load's wait lands on the first FFN use (the norm push / the MoE), not in
     the K1->K2 gap where a K2-entry load paid a cold HBM round trip before the first
@@ -1044,7 +1055,7 @@ def run_ffn(
     rs = route_shape(mkey)
     # token parallel: the seam, norm and gates on this rank's rows
     own_n = s // tp if const_expr(key.tok_par) else s
-    GATE0, NORM0, GATHER0 = ffn_plan(s, own_n, key.tok_par)
+    GATE0, NORM0 = ffn_plan(own_n)
     bid = fx.block_idx.x
     tid = fx.thread_idx.x
     sl = lds.seam.peek()
@@ -1397,6 +1408,7 @@ def build_mono_k2(key: MonoBuild):
     keyed = key_tuple(key, SOURCES)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    @k2_kernargs
     def k2(
         q: Int64,
         swa: Int64,
@@ -1548,37 +1560,11 @@ def build_mono_k2(key: MonoBuild):
             # lands on the first mailbox use inside stage_split, behind the attention's
             # first loads. Every CTA still marks before epoch_end (run_ffn's tail).
             epoch_begin({"bid": bid, "tid": fx.thread_idx.x}, epoch, ep)
-            # the LDS union hand-off only (run_back's split/gemv -> run_ffn's seam):
-            # the wo_b partials are tagged mailbox pairs that stage_reduce polls itself
+            # the LDS union hand-off only (run_back's split/gemv -> run_ffn's seam): the
+            # wo_b partials are mailbox pairs or sentinel words that stage_reduce polls
             lds_barrier()
-            a = dict(
-                res_in=res_in,
-                post_in=post_in,
-                comb_in=comb_in,
-                pre_in=pre_in,
-                hc_fn=hc_fn,
-                hc_scale=hc_scale,
-                hc_base=hc_base,
-                ffn_w=ffn_w,
-                res_out=res_out,
-                post_out=post_out,
-                comb_out=comb_out,
-                pre_out=pre_out,
-                gate_w=gate_w,
-                bias=bias,
-                w13=w13,
-                w13_s=w13_s,
-                w2=w2,
-                w2_s=w2_s,
-                sgu=sgu,
-                sgu_s=sgu_s,
-                sw2=sw2,
-                sw2_s=sw2_s,
-                out=out,
-                scratch=scratch,
-                epoch=epoch,
-            )
-            run_ffn(key, lds, a, amb, None, own, rank, ep, peers=peers, par=par)
+            # run_ffn re-reads the FFN arguments (``ffn_args``)
+            run_ffn(key, lds, None, amb, None, own, rank, ep, peers=peers, par=par)
 
     @flyc.jit
     def launch(
