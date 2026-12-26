@@ -84,6 +84,11 @@ class RouteShape(msgspec.Struct, frozen=True):
         return self.tokens * self.topk
 
     @property
+    def mask_words(self) -> int:
+        """An expert's token bitmap words: one for the narrow steps, two at 33-64 rows."""
+        return 1 if self.tokens <= 32 else MASK_WORDS
+
+    @property
     def max_u(self) -> int:
         return min(self.picks, self.experts)
 
@@ -105,6 +110,25 @@ class RouteShape(msgspec.Struct, frozen=True):
     def router0(self) -> int:
         """Past the xq tasks (a token each from CTA 0)."""
         return max(ROUTER0, self.tokens)
+
+    @property
+    def router_split(self) -> bool:
+        """The six-row build splits each 16-expert tile over two CTAs, 8 rows each."""
+        return (
+            self.tokens <= TILE
+            and self.experts == EXPERTS
+            and self.router_groups[0] == 1
+        )
+
+    @property
+    def router_work(self) -> int:
+        """Router tasks to run: 22 split tiles x 4 parts x 2 halves + 2 unsplit tiles x 4."""
+        return 184 if self.router_split else self.router_tasks
+
+    @property
+    def router_place(self) -> int:
+        """The CTA base of the router run: 184 keeps the 72 shared-unit CTAs free."""
+        return 184 if self.router_split else self.router0
 
     @property
     def route0(self) -> int:
@@ -160,7 +184,7 @@ class RouteShape(msgspec.Struct, frozen=True):
     @property
     def queue0(self) -> int:
         """The ug task this CTA took from the queue (``take_ug_task``)."""
-        return self.mask0 + MASK_WORDS * self.experts
+        return self.mask0 + self.mask_words * self.experts
 
     @property
     def expert_slot0(self) -> int:
