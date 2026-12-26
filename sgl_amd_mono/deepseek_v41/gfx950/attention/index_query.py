@@ -31,7 +31,7 @@ from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import ld_f32, plus
 
 from .device import BLOCKS, WAVES, ld_i32
 from .gemv import _step_load, _step_mfma
-from .plan import HIDDEN, Q_RANK, ROPE, ROWS
+from .plan import HIDDEN, Q_RANK, ROPE, ROWS, flag_copy, on_copy
 
 HEADS = 32
 DIM = 128
@@ -315,11 +315,15 @@ def run_iw(c, a, rows, iw0, lds, row0=0, push=None):
     once its rows' norms published them (``xrdy``: two flags a row, at its local
     index)."""
     tiles = -(-rows // 16)
+    # a tuned build's XRDY copy (``plan.flag_copy``)
+    xcopy = flag_copy(c, c["bid"], c["xrdy_stride"])
     for task in range(first_task(c["bid"], iw0), 2 * tiles, BLOCKS):
         t0 = (task // 2) * 16
         n = fx.min(fx.Int32(16), rows - t0)
         if c["tid"] < 2 * n:
-            c["mb"].poll([(c["xrdy"], 2 * t0 + fx.min(c["tid"], 2 * n - 1), 1)])
+            c["mb"].poll(
+                [(c["xrdy"], on_copy(xcopy, 2 * t0 + fx.min(c["tid"], 2 * n - 1)), 1)]
+            )
         gpu.barrier()
         stage_iw(
             c, a["normed_out"], a["iw_w"], a["iw_out"], a["iw_scale"], plus(row0, t0),
