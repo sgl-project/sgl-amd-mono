@@ -19,6 +19,7 @@ from flydsl.expr.typing import T, as_ir_value
 from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_NT,
     bf16_round,
     bf_hi,
     bf_lo,
@@ -58,6 +59,7 @@ from .gemv import (
     words_store,
 )
 from .plan import (
+    COPIES,
     DATA,
     HALF,
     HEAD_DIM,
@@ -69,6 +71,9 @@ from .plan import (
     WOA_ROWS,
     Dims,
     cdiv,
+    flag_copy,
+    flag_stride,
+    on_copy,
     tile_rows,
     token_tiles,
 )
@@ -90,6 +95,7 @@ class BackBuild(msgspec.Struct, frozen=True):
     ratio: int  # 0: window only; 1 / 2: top-k over a compressed cache
     timeline: bool = False
     shuffled: bool = False  # wo_b in aiter's (16, 16) preshuffle (wo_a stays row-major)
+    tuned: bool = False  # a tuned build's paths (``layer.MonoBuild.tuned``)
 
 
 def plus(t0, v):
@@ -114,12 +120,18 @@ def p_row(d: Dims, s: int) -> int:
 
 
 @flyc.jit
-def publish(c, region, i):
-    """This CTA's stores visible device-wide, then the flag pair (region, i)."""
+def publish(c, region, i, stride=0):
+    """This CTA's stores visible device-wide, then the flag pair (region, i); a tuned
+    build with ``stride``: each of its copies, ``stride`` pairs apart (``plan.COPIES``;
+    thread j stores copy j)."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] == 0:
-        c["mb"].put(region, i, fx.Int32(1))
+    if const_expr(c.get("tuned", False) and stride):
+        if c["tid"] < COPIES:
+            c["mb"].put(region, c["tid"] * stride + i, fx.Int32(1))
+    else:
+        if c["tid"] == 0:
+            c["mb"].put(region, i, fx.Int32(1))
 
 
 @flyc.jit
@@ -396,16 +408,43 @@ def stage_split(c, unit):
                 )
                 w2 = v4.to(fx.BFloat16).bitcast(fx.Int32)
                 words += [w2[0], w2[1]]
-            off = (((t * nchunk + ch) * d.heads + hh) * HEAD_DIM + dbase + 16 * g) // 2
-            for hlf in range_constexpr(2):
-                bo.buffer_store(
-                    fx.Vector.from_elements(words[4 * hlf : 4 * hlf + 4], fx.Int32),
-                    rsrc(c["part"]),
-                    off + 4 * hlf,
-                    cache_modifier=CM_DEV,
-                )
+            if const_expr(c["tuned"]):
+                store_part_sectors(c, words, ((t * nchunk + ch) * d.heads + hh), dbase)
+            else:
+                off = (
+                    ((t * nchunk + ch) * d.heads + hh) * HEAD_DIM + dbase + 16 * g
+                ) // 2
+                for hlf in range_constexpr(2):
+                    bo.buffer_store(
+                        fx.Vector.from_elements(words[4 * hlf : 4 * hlf + 4], fx.Int32),
+                        rsrc(c["part"]),
+                        off + 4 * hlf,
+                        cache_modifier=CM_DEV,
+                    )
         publish(c, c["srdy"], t * nchunk + ch)
         stamp(c, 7)
+
+
+def store_part_sectors(c, words, head_row, dbase):
+    """A tuned build's split partial stores (``stage_split``): the same bytes in whole
+    64 B sectors. Store j of lane (r16, g) takes dims 32 j + 8 g .. of head row
+    ``head_row`` from lane 2 j + g // 2 of its row (its words 4 (g % 2) ..)."""
+    lane = c["lane"]
+    g, r16 = lane // 16, lane % 16
+    odd = (g % 2) == 1
+    row = head_row * HEAD_DIM + dbase
+    for j in range_constexpr(2):
+        src = r16 + 16 * (2 * j + g // 2)
+        out = [
+            odd.select(lane_gather(words[4 + e], src), lane_gather(words[e], src))
+            for e in range(4)
+        ]
+        bo.buffer_store(
+            fx.Vector.from_elements(out, fx.Int32),
+            rsrc(c["part"]),
+            (row + 32 * j + 8 * g) // 2,
+            cache_modifier=CM_DEV,
+        )
 
 
 # ---------------------------------------------------------------- combine
@@ -502,7 +541,7 @@ def stage_combine(c, unit):
         t * (d.q_rows // 2) + (h * HEAD_DIM + d0) // 2,
         cache_modifier=CM_DEV,
     )
-    publish(c, c["crdy"], t * hg_n + hg)
+    publish(c, c["crdy"], t * hg_n + hg, c["crdy_stride"])
 
 
 # ---------------------------------------------------------------- wo_a / wo_b
@@ -686,6 +725,13 @@ def back_context(key, lds, args: dict, scratch, tag, layout: dict) -> dict:
         "d": d,
         "ratio": key.ratio,
         "shuffled": key.shuffled,
+        "tuned": key.tuned,
+        # wo_a / wo_b past one token tile: every tile's CTAs read the same rows, so a tuned
+        # build keeps them cached (default policy, not NT)
+        "w_cm": 0 if key.tuned and len(token_tiles(s)) > 1 else CM_NT,
+        # a tuned build's flag copies, this many pairs apart (``plan.flag_stride``)
+        "crdy_stride": flag_stride(s * d.heads // 8),
+        "ardy_stride": flag_stride(d.woa_tasks * cdiv(s, ROWS)),
         "mb": Mailbox(tag),
         "nchunk": back_plan(key)[0],
         "sl": {"q": spl.q.ptr, "raw": spl.raw.ptr, "p": spl.p.ptr, "st": spl.st.ptr},
@@ -758,11 +804,12 @@ def run_back(c, key, bid):
         # wo_a on token tile ``ti`` (its first ``n_tokens`` rows' flags awaited)
         t0, n = tiles[ti]
         grp = woa_t // (woa_tasks // groups)
+        ccopy = flag_copy(c, bid, c["crdy_stride"])
         await_flags(
             c,
             c["crdy"],
             n_tokens,
-            lambda u: (t0 + u) * (heads // COMB_HEADS) + grp,
+            lambda u: on_copy(ccopy, (t0 + u) * (heads // COMB_HEADS) + grp),
         )
         stamp(c, 9)
         # the group's XO rows a K half at a time, the next half's loads in flight
@@ -784,22 +831,25 @@ def run_back(c, key, bid):
                 if woa_unit // woa_tasks == ti:
                     woa_tile(ti, tiles[ti][1])
             stamp(c, 10)
-            publish(c, c["ardy"], woa_unit)
+            publish(c, c["ardy"], woa_unit, c["ardy_stride"])
         else:
             # every token tile in turn, the first waiting on every row's flags
             for ti in range_constexpr(nt):
                 woa_tile(ti, s if ti == 0 else 0)
             stamp(c, 10)
-            publish(c, c["ardy"], woa_t)
+            publish(c, c["ardy"], woa_t, c["ardy_stride"])
     stamp(c, 3)
     if const_expr(not early_wob):
         wops = wob_weights()
     stamp(c, 11)
+    acopy = flag_copy(c, bid, c["ardy_stride"])
     if const_expr(woa_spread):
         # this tile's wo_a units
-        await_flags(c, c["ardy"], woa_tasks, lambda u: wob_tile * woa_tasks + u)
+        await_flags(
+            c, c["ardy"], woa_tasks, lambda u: on_copy(acopy, wob_tile * woa_tasks + u)
+        )
     else:
-        await_flags(c, c["ardy"], woa_tasks, lambda u: u)
+        await_flags(c, c["ardy"], woa_tasks, lambda u: on_copy(acopy, u))
     stamp(c, 12)
     x8b = (
         c["x8b"],

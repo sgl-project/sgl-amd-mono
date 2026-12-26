@@ -37,6 +37,13 @@ def ld_bf(ptr, i):
     )
 
 
+def ld_vec(ptr, i, n, f32=False, cm=0):
+    """``n`` 32-bit elements (i32, or ``f32``) of ``ptr`` from element ``i``."""
+    dtype = T.f32 if f32 else T.i32
+    v = bo.buffer_load(rsrc(ptr), i, vec_width=n, dtype=dtype, cache_modifier=cm)
+    return fx.Vector(v) if n > 1 else v
+
+
 def token_tiles(s):
     """Return a step's token passes [(first token, tokens)]."""
     return [(t0, min(TILE, s - t0)) for t0 in range(0, s, TILE)]
@@ -71,8 +78,9 @@ def plus(t0, v):
 
 
 # ---------------------------------------------------------------- GEMV
-def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False):
-    """Load K step st's weight chunks of rows 16 rg .. and the raw scale word."""
+def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False, cm=CM_NT):
+    """Load K step st's weight chunks of rows 16 rg .. and the raw scale word (``cm``: the
+    weight chunks' cache policy)."""
     lane = c["lane"]
     j = lane // 16
     kg = k // 32
@@ -82,10 +90,10 @@ def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False):
         lo_at = row * (k // 4) + st * 32 + j * 4
         hi_at = row * (k // 4) + fx.min(2 * st + 1, k // 64 - 1) * 16 + j * 4
         lo = fx.Vector(
-            bo.buffer_load(r_w, lo_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+            bo.buffer_load(r_w, lo_at, vec_width=4, dtype=T.i32, cache_modifier=cm)
         )
         hi = fx.Vector(
-            bo.buffer_load(r_w, hi_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+            bo.buffer_load(r_w, hi_at, vec_width=4, dtype=T.i32, cache_modifier=cm)
         )
         wsi = (rg // 2) * kg + fx.min(st * 4 + j, kg - 1)
         word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
@@ -95,14 +103,14 @@ def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False):
     else:
         lo_at = rg * (k * 4) + fx.min(4 * st + lane // 32, kg - 1) * 128 + lane % 32 * 4
     lo = fx.Vector(
-        bo.buffer_load(r_w, lo_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+        bo.buffer_load(r_w, lo_at, vec_width=4, dtype=T.i32, cache_modifier=cm)
     )
     if const_expr(k % 64 == 0):
         hi_at = (rg * (k // 64) + fx.min(2 * st + 1, k // 64 - 1)) * 256 + lane * 4
     else:
         hi_at = rg * (k * 4) + fx.min(2 * st + 1, k // 64 - 1) * 256 + lane * 4
     hi = fx.Vector(
-        bo.buffer_load(r_w, hi_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+        bo.buffer_load(r_w, hi_at, vec_width=4, dtype=T.i32, cache_modifier=cm)
     )
     wsi = (rg // 2) * kg + fx.min(st * 4 + j, kg - 1)
     word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
@@ -175,8 +183,9 @@ def _gemv_steps(c, k, split, tiled=False):
     return [(part * per + i, None) for i in range(per)]
 
 
-def gemv_fp8_loads(c, w, ws, k, rg, split=None, tiled=False, row_major=False):
-    """Issue this wave's weight loads of FP8 GEMV rows 16 ``rg`` .. for ``gemv_fp8_mfmas``."""
+def gemv_fp8_loads(c, w, ws, k, rg, split=None, tiled=False, row_major=False, cm=CM_NT):
+    """Issue this wave's weight loads of FP8 GEMV rows 16 ``rg`` .. for ``gemv_fp8_mfmas``
+    (``cm``: the weights' cache policy)."""
     steps = (k + 127) // 128
     r_w, r_ws = rsrc(w), rsrc(ws)
     if const_expr(tiled):
@@ -191,6 +200,7 @@ def gemv_fp8_loads(c, w, ws, k, rg, split=None, tiled=False, row_major=False):
             rg,
             st if live is None else fx.min(st, steps - 1),
             row_major,
+            cm,
         )
         for st, live in _gemv_steps(c, k, split, tiled)
     ]
