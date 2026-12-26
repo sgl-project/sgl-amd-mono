@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3-Flash on gfx950: the monokernel spec and its forward (RFC
+"""GLM-5.3-Flash on gfx950 and gfx942: the monokernel spec and its forward (RFC
 sgl-project/sglang#43949).
 
-Every layer is one launch for the whole decoder layer (``gfx950/kernel.py``); the
-dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. It serves the Quark
-checkpoint (MXFP4 experts) or the block-FP8 one (FP8 experts with 128 x 128 scales);
-the rest of the layer is block FP8 in both. Layer 0 takes the
+Every layer is one launch for the whole decoder layer (``<isa>/kernel.py``: the
+package's ``__init__`` picks the ISA directory once, for the process); the
+dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. On gfx950 it serves
+the Quark checkpoint (MXFP4 experts) or the block-FP8 one (FP8 experts with 128 x 128
+scales); the rest of the layer is block FP8 in both. Layer 0 takes the
 step's tokens (SGLang's embedding is not run) and writes the step's tables. Between
 layers the forward hands on ``_Owed`` (x, residual, post, comb): the kernel owes
 each layer's FFN post to the next layer's seam. After the last layer the tail launch
@@ -27,6 +28,16 @@ A server with ``--enable-linear-replayssm-spec`` runs the wide launch instead
 (``wide_spec``): its MTP verify steps of more than 16 rows, on SGLang's ReplaySSM
 ring, which the launches above exclude (their verify scratch). The spec takes both
 launches' widths; the one a server does not run hands its steps to SGLang's forward.
+The wide launch is built for gfx950 only.
+
+On gfx942 (MI300X) the launches serve what ``gfx942/admission.py`` states: the
+block-FP8 checkpoint, whose FP8 SGLang holds as E4M3FNUZ there, on four cards with
+expert parallel across them (a card's own 72 whole routed experts and its slice of
+the shared one), and MTP verify steps of 6 rows a request, of as many requests as
+the widest launch holds (two). There a step is mixed: the dense layers 0 to 2, the
+31 KDA layers and the tail run as launches, and the 11 sparse-attention layers (3,
+7, 11, 15, 19, 23, 27, 31, 35, 39 and 43) run SGLang's own layer, each between two
+launches (``gfx942/forward.py``).
 """
 
 from __future__ import annotations
@@ -58,26 +69,31 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import (
+    ISA,
     checkpoint_reasons,
+    isa_module,
     state_dtypes,
     state_reasons,
     wide,
     wide_spec,
 )
 
-# kernel widths; a step of fewer rows runs at the next width, the rest pad rows
-# (12: two MTP5 or three MTP3 requests)
-WIDTHS = (2, 4, 8, 12, 16)
-# above this width the MoE runs expert-major (``FlashBuild.grouped``)
-GROUPED_FROM = 9
-ROWS = tuple(range(1, max(WIDTHS) + 1))
-TP_SIZES = (2, 4, 8)
-# the rows a step runs on the kernels at most at this TP size: at TP2 a sparse-
-# attention launch of 8 rows does not fit the LDS, so wider steps run the model's
-# forward
-TP_MAX_ROWS = {2: 4}
+# what this process's launches serve, as its ISA's directory states it
+# (``<isa>/admission.py``): the kernel widths (a step of fewer rows runs at the next
+# width, the rest pad rows), the width from which the MoE runs expert-major
+# (``FlashBuild.grouped``), a step's rows and the TP sizes the launches take, the
+# rows a step runs on the kernels at most at a TP size, and the layer kinds
+# (``_Layer.kind``) that run as launches
+admission = isa_module("admission")
+WIDTHS, GROUPED_FROM = admission.WIDTHS, admission.GROUPED_FROM
+ROWS, TP_SIZES, TP_MAX_ROWS = admission.ROWS, admission.TP_SIZES, admission.TP_MAX_ROWS
+LAUNCHED = admission.LAUNCHED
 # SGLang's DSA cache: 256-token KV pages (an index page holds 64 kpool pools)
 PAGE_SIZE = 256
+# the SGLang features the launches take part in
+FEATURES = frozenset({Feature.SPECULATIVE_DECODING})
+if admission.EXPERT_PARALLEL:
+    FEATURES |= {Feature.EXPERT_PARALLEL}
 
 
 def _width(rows: int) -> int:
@@ -102,7 +118,6 @@ SGLANG_READS = {
         "enable_hisparse",
         "expert_distribution_recorder_mode",
         "watchdog_timeout",
-        "kv_cache_dtype",
     ),
     "srt/configs/glm5_next.py": (
         "num_hidden_layers",
@@ -224,6 +239,15 @@ SGLANG_READS = {
 # 3x the largest difference this check measured in serving (TP2, TP4, TP8): on layers
 # 0 to 2 the streams are the embedding's, small, so SGLang's FP8-activation MLP sets
 # the streams difference. The tail's are 3x the largest over 270 real inputs.
+#
+# That is gfx950. gfx942's launches serve verify steps only: the check runs on those
+# and logs its values without judging them (no bound here was measured there). What
+# an expert reads as FP8 they quantize as SGLang does there: the
+# layer input and a routed expert's intermediate by AITER's per_1x128 (one f32 scale
+# a 128-wide block, its largest magnitude x f32(1 / 240)), the shared expert's
+# intermediate as AITER's fused clamp + SiLU + multiply makes it (the f32 product,
+# the scale its block's largest magnitude / 240). Their dense MLP runs on bf16
+# activations, as gfx950's (``gfx942/kernel.py``).
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
@@ -272,20 +296,16 @@ def _dense(config, i: int) -> bool:
 
 def _replayssm_spec() -> bool:
     """Whether this server's MTP verifies on SGLang's ReplaySSM ring, which the wide
-    launch serves and the narrow launches exclude."""
+    launch serves and the narrow launches exclude. Never on gfx942: the wide launch
+    is gfx950's, and ``_config_disable_reasons`` refuses that server there."""
     from sglang.srt.runtime_context import get_exec
 
-    return bool(get_exec().mamba.enable_linear_replayssm_spec)
+    return admission.WIDE and bool(get_exec().mamba.enable_linear_replayssm_spec)
 
 
-# The narrow launches' server args (the wide launch does not need them)
-_NARROW_ARGS = {
-    "kv_cache_dtype": ("auto", "bfloat16", "fp8_e4m3"),
-    # the launch updates the KDA state in place; ReplaySSM defers it to a ring
-    "enable_linear_replayssm": (False,),
-    # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
-    "enable_hisparse": (False,),
-}
+# The narrow launches' server args (the wide launch does not need them), as the
+# ISA's directory states them
+_NARROW_ARGS = admission.NARROW_ARGS
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -294,6 +314,8 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     )
 
     if cfg.enable_linear_replayssm_spec:
+        if not admission.WIDE:
+            return [admission.NO_WIDE]
         return wide_spec.config_disable_reasons(cfg, hf_config)
     reasons = checkpoint_reasons(hf_config)
     reasons += [
@@ -336,25 +358,9 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "needs the index cache in AITER's preshuffled layout, which the kernels "
             "write; without AITER's preshuffle paged MQA, SGLang keeps it row-major"
         )
-    qc = getattr(hf_config, "quantization_config", None) or {}
-    quant = qc.get("quant_method")
-    block = qc.get("weight_block_size")
-    if quant == "fp8" and (
-        block is None
-        or list(block) != [128, 128]
-        or qc.get("fmt", "e4m3") != "e4m3"
-        or qc.get("activation_scheme", "dynamic") != "dynamic"
-    ):
-        reasons.append(
-            f"needs a block-FP8 checkpoint with 128 x 128 E4M3 blocks and dynamic "
-            f"activations, got weight_block_size {block!r}, fmt {qc.get('fmt')!r}, "
-            f"activation_scheme {qc.get('activation_scheme')!r}"
-        )
-    elif quant not in ("quark", "fp8"):
-        reasons.append(
-            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention) or a "
-            f"block-FP8 one (128 x 128), got {quant!r}"
-        )
+    # the checkpoint (and, where the launches are built for one, the parallelism) the
+    # ISA's launches serve
+    reasons += admission.config_reasons(cfg, hf_config)
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
     return reasons
@@ -363,16 +369,11 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_amd_mono.glm53_flash.gfx950.weights import (
-        dense_weights,
-        embed_weights,
-        experts_reason,
-        head_weights,
-    )
-
     if _replayssm_spec():
         return wide_spec.model_disable_reasons(model, hf_config, copies)
-    tp = get_parallel().tp_size
+    weights = isa_module("weights")
+    p = get_parallel()
+    tp = p.tp_size
     reasons = []
     if model.is_mrope_enabled:
         reasons.append("multimodal rotary positions: the kernels take one per row")
@@ -394,20 +395,26 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     ):
         if value:
             reasons.append(f"the tail does not apply the logits processor's {name}")
-    for name, weights in (("LM head", head_weights), ("embedding", embed_weights)):
+    for name, view in (
+        ("LM head", weights.head_weights),
+        ("embedding", weights.embed_weights),
+    ):
         try:
-            weights(model, tp)
+            view(model, tp)
         except ValueError as e:
             reasons.append(f"{name}: {e}")
     for i in _covered_layers(hf_config):
         layer = model.model.layers[i]
+        if "dsa" not in LAUNCHED and not (_dense(hf_config, i) or layer.is_linear_attn):
+            continue  # gfx942: SGLang's own layer runs it, whatever it holds
         if _dense(hf_config, i):
             try:
-                dense_weights(layer, i, tp, {})
+                weights.dense_weights(layer, i, tp, {})
             except ValueError as e:
                 reasons.append(f"layer {i}: {e}")
         else:
-            why = experts_reason(layer)
+            # (under expert parallel, of the experts this card holds)
+            why = admission.experts_reason(weights, layer, p)
             if why is not None:
                 reasons.append(f"layer {i}: {why}")
         attn = layer.self_attn
@@ -485,14 +492,9 @@ class _Built:
         verify: int = 1,
         max_position: int = 0,
     ):
-        from sgl_amd_mono.glm53_flash.gfx950.config import (
-            HC_MULT,
-            HIDDEN,
-        )
-        from sgl_amd_mono.glm53_flash.gfx950.layout import (
-            ROW_BT,
-            ROW_WORDS,
-        )
+        config, layout = isa_module("config"), isa_module("layout")
+        HC_MULT, HIDDEN = config.HC_MULT, config.HIDDEN
+        ROW_BT, ROW_WORDS = layout.ROW_BT, layout.ROW_WORDS
 
         self.lm, self.model = lm, lm.model
         self._layers, self.runtimes, self.heads = layers, runtimes, heads
@@ -500,9 +502,11 @@ class _Built:
         self.max_rows = TP_MAX_ROWS.get(tp, max(WIDTHS))
         # a step's rows a request: the verify step's draft tokens with MTP, else 1
         self.verify, self.max_position = verify, max_position
-        # the launch checks run SGLang's decode layer: decode steps only
-        self.check_layers = (
-            os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and verify == 1
+        # the launch checks run SGLang's layer next to each launch: on decode steps,
+        # and on verify steps where the ISA's launches serve those only
+        # (``admission.CHECK_VERIFY``)
+        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and (
+            verify == 1 or admission.CHECK_VERIFY
         )
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
@@ -670,7 +674,17 @@ class _Built:
             streams = _written(L.module, *(t[:S] for t in ins)) if checking else None
         if checking:
             hidden = self.model.embed_tokens(input_ids[:S]) if L.i == 0 else streams
-            ref = check.reference(L, positions, hidden, forward_batch, S, idx[:S])
+            ref = check.reference(
+                L,
+                positions,
+                hidden,
+                forward_batch,
+                S,
+                idx[:S],
+                verify=V,
+                model=self.model,
+                layers=len(self._layers),
+            )
         if L.kda:
             self._bind_kda(L, backend.linear_attn_backend, V)
             out = op.launch(*ins, state=L.state, state_idx=idx, step=step)
@@ -687,16 +701,16 @@ class _Built:
             written = _written(L.module, *(t[:S] for t in out))
             if L.i == self.last:
                 written = check.contract(written)
-            check.compare(L, ref, written, out, positions, forward_batch, S, idx[:S])
+            check.compare(
+                L, ref, written, out, positions, forward_batch, S, idx[:S], verify=V
+            )
         return _Owed(*out)
 
     @staticmethod
     def _bind_kda(L: _Layer, kda, verify: int) -> None:
         """The layer's KDA state, and with MTP (``verify`` rows a request) its
         verify scratch."""
-        from sgl_amd_mono.glm53_flash.gfx950.runner import (
-            FlashKdaState,
-        )
+        FlashKdaState = isa_module("runner").FlashKdaState
 
         cache = kda.state_layer_cache(L.i)
         conv, rec = cache.conv[0], cache.temporal
@@ -758,10 +772,11 @@ class _Built:
     def _bind_dsa(L: _Layer, verify: int, kv_fp8: bool) -> None:
         from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
-        from sgl_amd_mono.glm53_flash.gfx950.runner import (
-            INDEX_BLOCK_POOLS,
-            FlashDsaCaches,
-        )
+        # (an ISA without a sparse-attention launch has neither name and never
+        # comes here)
+        runner = isa_module("runner")
+        INDEX_BLOCK_POOLS = runner.INDEX_BLOCK_POOLS
+        FlashDsaCaches = runner.FlashDsaCaches
 
         pool = get_token_to_kv_pool()
         kv = pool.get_key_buffer(L.i)
@@ -848,55 +863,47 @@ def _build(model, hf_config, ctx) -> _Built:
     )
 
     from sgl_amd_mono.common import guard
-    from sgl_amd_mono.glm53_flash.gfx950.config import (
-        GLOBAL_INTER,
-        KPOOL,
-    )
-    from sgl_amd_mono.glm53_flash.gfx950.kernel import (
-        FlashBuild,
-    )
-    from sgl_amd_mono.glm53_flash.gfx950.layout import (
-        POOLS_PER_TASK,
-    )
-    from sgl_amd_mono.glm53_flash.gfx950.runner import (
-        FlashHeadOp,
-        FlashLayerOp,
-        FlashRuntime,
-    )
-    from sgl_amd_mono.glm53_flash.gfx950.weights import (
-        dense_weights,
-        dsa_weights,
-        embed_weights,
-        head_weights,
-        kda_weights,
-        layer_weights,
-    )
 
     if _replayssm_spec():
         return wide_spec.build(model, hf_config, ctx)
+    config, layout = isa_module("config"), isa_module("layout")
+    runner, views = isa_module("runner"), isa_module("weights")
+    FlashBuild = isa_module("kernel").FlashBuild
+    KPOOL, POOLS_PER_TASK = config.KPOOL, layout.POOLS_PER_TASK
     p = get_parallel()
     tp, rank = p.tp_size, p.tp_rank
-    inter = GLOBAL_INTER // tp
+    # the MoE side of this rank's build, as the ISA's directory states it: the launch
+    # key's fields, what ``layer_weights`` takes for the experts, and the key's KDA
+    # split
+    moe, moe_weights, split = admission.moe_build(config, tp, rank)
     device = model.model.layers[0].input_layernorm.weight.device
     copies = ctx.copies
     layers, weights = {}, {}
     for i in _covered_layers(hf_config):
         module = model.model.layers[i]
+        if "dsa" not in LAUNCHED and not (
+            _dense(hf_config, i) or module.is_linear_attn
+        ):
+            # gfx942: SGLang's own layer runs it between the launches
+            # (``gfx942/forward.py``): no weights to bind, no launch to build
+            layers[i] = _Layer(i, module, "dsa", None)
+            continue
         if _dense(hf_config, i):
-            kind, ffn = "dense", dense_weights(module, i, tp, copies)
+            kind, ffn = "dense", views.dense_weights(module, i, tp, copies)
         else:
             kind = "kda" if module.is_linear_attn else "dsa"
-            ffn = layer_weights(module, i, inter, copies)
+            ffn = views.layer_weights(module, i, *moe_weights, copies)
         if module.is_linear_attn:
-            attn = kda_weights(module, i, tp, copies)
+            attn = views.kda_weights(module, i, tp, copies)
         else:
-            attn = dsa_weights(module, i, tp, copies)
+            attn = views.dsa_weights(module, i, tp, copies)
         layers[i] = _Layer(i, module, kind, attn)
         weights[i] = (ffn, attn)
-    embedding, head = embed_weights(model, tp), head_weights(model, tp)
+    embedding = views.embed_weights(model, tp)
+    head = views.head_weights(model, tp)
     dsa_formats = {
         (weights[i][1].fp8, weights[i][1].shuffled)
-        for i in layers
+        for i in weights
         if layers[i].kind == "dsa"
     }
     if len(dsa_formats) > 1:
@@ -908,14 +915,14 @@ def _build(model, hf_config, ctx) -> _Built:
         dsa_formats.pop() if dsa_formats else ((True, True, True), (False,) * 3)
     )
     dense_formats = {
-        weights[i][0].shuffled for i in layers if layers[i].kind == "dense"
+        weights[i][0].shuffled for i in weights if layers[i].kind == "dense"
     }
     if len(dense_formats) > 1:
         raise ValueError(
             "GLM-5.3-Flash monokernel: the dense MLPs' FP8 layouts differ between layers"
         )
     dense_sh = dense_formats.pop() if dense_formats else False
-    expert_formats = {weights[i][0].fp8 for i in layers if layers[i].kind != "dense"}
+    expert_formats = {weights[i][0].fp8 for i in weights if layers[i].kind != "dense"}
     if len(expert_formats) > 1:
         raise ValueError(
             "GLM-5.3-Flash monokernel: the routed experts are FP8 in some layers and "
@@ -925,7 +932,7 @@ def _build(model, hf_config, ctx) -> _Built:
     # layer 0 (from the tokens) has its own runtime; the other dense layers share one
     kinds = {"embed": [0]}
     for kind in ("dense", "kda", "dsa"):
-        kinds[kind] = sorted(i for i in layers if layers[i].kind == kind and i != 0)
+        kinds[kind] = sorted(i for i in weights if layers[i].kind == kind and i != 0)
     if layers[0].kind != "dense":
         raise ValueError("GLM-5.3-Flash monokernel: layer 0 must be a dense layer")
     fault_site, fault_after = guard.fault_injection(rank) or (0, 0)
@@ -942,7 +949,9 @@ def _build(model, hf_config, ctx) -> _Built:
         else 1
     )
     state_bf16 = state_dtypes().temporal == torch.bfloat16
-    kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
+    # the MLA cache's type, where a sparse-attention launch reads the cache: an ISA
+    # whose sparse-attention layers run SGLang's own layer does not ask for it
+    kv_fp8 = "dsa" in LAUNCHED and get_model().kv_cache_dtype == "fp8_e4m3"
     runtimes, heads = {}, {}
     cap = TP_MAX_ROWS.get(tp, max(WIDTHS))
     widths = sorted({_width(r) for r in ctx.widths if r <= cap})
@@ -953,7 +962,7 @@ def _build(model, hf_config, ctx) -> _Built:
         )
 
     def runtime(key):
-        rt = FlashRuntime(key, rank, p.tp_group.cpu_group, device)
+        rt = runner.FlashRuntime(key, rank, p.tp_group.cpu_group, device)
         # at most the guard's longest deadline, in whole seconds
         rt.set_deadline(
             _deadline(key, ctx.deadline_s, guard.MAX_DEADLINE_TICKS // guard.CLOCK_HZ)
@@ -969,7 +978,8 @@ def _build(model, hf_config, ctx) -> _Built:
                 rows=w,
                 tp=tp,
                 launches_per_step=len(ids),
-                inter=inter,
+                **moe,
+                **split,
                 kda=kind != "dsa",
                 state_bf16=state_bf16 and kind != "dsa",
                 dsa=kind == "dsa",
@@ -993,7 +1003,7 @@ def _build(model, hf_config, ctx) -> _Built:
             runtimes[w, kind] = rt = runtime(key)
             for n, i in enumerate(ids):
                 ffn, attn = weights[i]
-                layers[i].ops[w] = FlashLayerOp(
+                layers[i].ops[w] = runner.FlashLayerOp(
                     rt,
                     ffn,
                     n,
@@ -1005,13 +1015,13 @@ def _build(model, hf_config, ctx) -> _Built:
             rows=w,
             tp=tp,
             launches_per_step=1,
-            inter=inter,
+            **moe,
             head=True,
             fault_site=fault_site,
             fault_after=fault_after,
         )
         runtimes[w, "head"] = rt = runtime(key)
-        heads[w] = FlashHeadOp(rt, head)
+        heads[w] = runner.FlashHeadOp(rt, head)
     # Every rank builds every width. FlyDSL's disk cache hands a rank the kernels
     # another rank built (a lock per kernel), so each rank starts at its own share.
     start = len(widths) * rank // tp
@@ -1019,26 +1029,37 @@ def _build(model, hf_config, ctx) -> _Built:
         for (rw, _), rt in runtimes.items():
             if rw == w:
                 rt.precompile()
-    return _Built(model, layers, runtimes, heads, tp, device, verify, context_len - 1)
+    # an ISA with a forward of its own (``admission.FORWARD``: SGLang's own layer
+    # where a layer has no launch) builds that one
+    built = isa_module(admission.FORWARD).Built if admission.FORWARD else _Built
+    return built(model, layers, runtimes, heads, tp, device, verify, context_len - 1)
 
 
 SPEC = MonoSpec(
     name="glm53_flash_hip",
+    # the ISA this process's launches are built for, and only it; the wide launch's
+    # widths are gfx950's
     devices={
-        "gfx950": DeviceLimits(
-            widths=ROWS + wide.widths(wide.SUPPORTED_L[0]),
+        ISA: DeviceLimits(
+            widths=ROWS + wide.widths(wide.SUPPORTED_L[0]) if admission.WIDE else ROWS,
             tp_sizes=TP_SIZES,
             resident_blocks=BLOCKS,
         )
     },
     # decode steps, or the target's verify steps of MTP (the NextN draft runs
-    # SGLang's forward)
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    # SGLang's forward); on gfx942 with expert parallel
+    features=FEATURES,
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),
         server_args={
-            "kv_cache_dtype": frozenset({"auto", "bfloat16", "fp8_e4m3"}),
+            # the MLA cache's type, where a launch reads the cache (``_NARROW_ARGS``
+            # has no such entry on an ISA whose launches read none)
+            **{
+                arg: frozenset(ok)
+                for arg, ok in _NARROW_ARGS.items()
+                if arg == "kv_cache_dtype"
+            },
             "moe_runner_backend": frozenset({"auto", "aiter"}),
             # MTP: the NextN draft's verify steps (NEXTN resolves to EAGLE)
             "speculative_algorithm": frozenset({None, "EAGLE"}),

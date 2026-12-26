@@ -36,6 +36,10 @@ proposal, greedy or sampled, is SGLang's on them. A speculative token map, no MT
 index share or another seed width leave the whole draft on SGLang's path, as the
 startup log says. Check mode (``SGLANG_AMD_MONO_CHECK``, eager) compares each routed
 step with SGLang's NextN on the same inputs (``check.draft``).
+
+On gfx942 the launches take the target's decode and verify steps alone. The whole
+draft keeps SGLang's path there (``_standard_reasons``), and no NextN launch is
+built.
 """
 
 from __future__ import annotations
@@ -64,10 +68,11 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.glm53 import ISA, isa
 from sgl_amd_mono.glm53 import spec as target
-from sgl_amd_mono.glm53.gfx950.config import HIDDEN
 
 logger = logging.getLogger(__name__)
+HIDDEN = isa("config").HIDDEN
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -168,6 +173,12 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 def _standard_reasons(model, hf_config) -> list[str]:
     """Why the draft stays on SGLang's path."""
+    if ISA != "gfx950":
+        # the NextN launches are gfx950's
+        return [
+            f"on {ISA} the launches take the target's decode and verify steps, and "
+            "the NextN draft's steps run SGLang's forward"
+        ]
     from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
     from sglang.srt.runtime_context import get_parallel, get_spec
 
@@ -518,6 +529,17 @@ def _build(model, hf_config, ctx):
     from sglang.srt.runtime_context import get_model, get_parallel, process_model_config
 
     from sgl_amd_mono.common import guard
+
+    reasons = _standard_reasons(model, hf_config)
+    if reasons:
+        logger.warning(
+            "monokernel %s: the MTP draft runs SGLang's path: %s",
+            SPEC.name,
+            "; ".join(reasons),
+        )
+        return _Standard(model)
+    # gfx950's modules, past the return above: a process that builds for another ISA
+    # keeps the draft on SGLang's path and imports none of them
     from sgl_amd_mono.glm53.gfx950.layout import INDEX_KEYS_PER_TASK
     from sgl_amd_mono.glm53.gfx950.runner import (
         Glm53Build,
@@ -534,14 +556,6 @@ def _build(model, hf_config, ctx):
         rope_tables,
     )
 
-    reasons = _standard_reasons(model, hf_config)
-    if reasons:
-        logger.warning(
-            "monokernel %s: the MTP draft runs SGLang's path: %s",
-            SPEC.name,
-            "; ".join(reasons),
-        )
-        return _Standard(model)
     p = get_parallel()
     tp, rank = p.tp_size, p.tp_rank
     m = model.model
@@ -671,8 +685,10 @@ def _build(model, hf_config, ctx):
 
 SPEC = MonoSpec(
     name="glm53_nextn_hip",
+    # the target's device and rows: SGLang looks a draft's spec up as the target's,
+    # and refuses a start whose draft has a spec without the server's device
     devices={
-        "gfx950": DeviceLimits(
+        ISA: DeviceLimits(
             widths=target.ROWS, tp_sizes=target.TP_SIZES, resident_blocks=BLOCKS
         )
     },

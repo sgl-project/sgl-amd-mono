@@ -360,6 +360,33 @@ MODELS = {
         "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 4],
     },
+    # The same package's gfx942 launches: MI300X at TP8, the FP8 checkpoint, decode
+    # and MTP verify steps of up to 8 rows.
+    "glm53_mi300x": {
+        "name": "GLM-5.3 (MI300X)",
+        # the weekly run (Saturdays): its unit tests and, of its kernel tests, the
+        # card-less gfx942 compile (the on-card ones skip on the CI's MI355X nodes
+        # and are run by hand on MI300X)
+        "weekly": True,
+        "packages": ["glm53"],
+        "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
+        "tp": 8,
+        # the launches cover MI300X only; the CI nodes are MI355X
+        "gpus": ["mi300x"],
+        "paths": {},
+        "kernel_tests": [
+            "test/kernels/test_glm53_gfx942_compile.py",
+            "test/kernels/test_glm53_gfx942_isa.py",
+            "test/kernels/test_glm53_gfx942_kernels.py",
+        ],
+        # the MI300X recipe (test/e2e/glm53_mi300x_server.py); run by hand on MI300X,
+        # as the kernel tests are
+        "e2e_tests": ["test/e2e/test_glm53_mi300x_server.py"],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
+    },
     "glm53_flash": {
         "name": "GLM-5.3-Flash",
         # the weekly run (Saturdays) only: the PR test covers every change to it
@@ -385,6 +412,37 @@ MODELS = {
         "evals": TEXT_EVALS,
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
+    },
+    # The same package's gfx942 launches: MI300X at TP4 with expert parallel across
+    # the cards, the block-FP8 checkpoint, MTP verify steps of 6 rows a request. A
+    # step is mixed there: the 11 sparse-attention layers (3, 7, ..., 43) run SGLang's
+    # own layers between the launches.
+    "glm53_flash_mi300x": {
+        "name": "GLM-5.3-Flash (MI300X)",
+        # the weekly run (Saturdays): its unit tests and, of its kernel tests, the
+        # card-less gfx942 compile (the on-card ones skip on the CI's MI355X nodes
+        # and are run by hand on MI300X)
+        "weekly": True,
+        "packages": ["glm53_flash"],
+        "archs": [
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        ],
+        "tp": 4,
+        # the launches cover MI300X only; the CI nodes are MI355X
+        "gpus": ["mi300x"],
+        "paths": {},
+        "kernel_tests": [
+            "test/kernels/test_glm53_flash_gfx942_compile.py",
+            "test/kernels/test_glm53_flash_gfx942_kernels.py",
+        ],
+        # InferenceX's MI300X recipe (test/e2e/glm53_flash_mi300x_server.py); run by
+        # hand on MI300X, as the kernel tests are
+        "e2e_tests": ["test/e2e/test_glm53_flash_mi300x_server.py"],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
     },
     "kimi_k3": {
         "name": "Kimi-K3",

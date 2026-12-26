@@ -19,6 +19,13 @@ TEXT = SimpleNamespace(**HF_CONFIG, linear_attn_config=dict(LINEAR_ATTN_CONFIG))
 FLASH = SimpleNamespace(text_config=TEXT)
 ARCH = ("Glm5NextForConditionalGeneration", None)
 
+# the wide launch is gfx950's: a process that builds for gfx942 (on MI300X, or with
+# SGLANG_AMD_MONO_ARCH=gfx942) holds that ISA's spec, which refuses its server argument
+pytestmark = pytest.mark.skipif(
+    flash.ISA != "gfx950",
+    reason="the gfx950 wide launch; this process builds for gfx942",
+)
+
 
 def test_one_spec_serves_both_launches():
     assert sgl_amd_mono.SPECS[ARCH] == "sgl_amd_mono.glm53_flash.spec:SPEC"

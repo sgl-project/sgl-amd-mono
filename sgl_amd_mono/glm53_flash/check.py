@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from sgl-project/sgl-amd-mono#268 at 53ef802e1f (Apache-2.0):
+# test/kernels/glm53_flash/check_layer.py (``moe_slots``)
 """SGLANG_AMD_MONO_CHECK=1 (eager only): each layer's launch also runs the normal
 layer on its input (layer 0: SGLang's embedding of the step's tokens), on the caches
 as they were, and checks the kernel's outputs against it: the written streams (the
@@ -6,7 +8,35 @@ last layer's contracted), and the state or cache rows the layer writes; a dense
 layer's MLP output also against an f32 MLP on the launch's own FFN input. The tail's
 logits are checked against SGLang's final norm and logits, and against an f32 tail.
 Each value against its ``spec.NUMERICS`` bound. Every check is logged; a miss is
-logged as a violation."""
+logged as a violation.
+
+gfx942's launches serve MTP verify steps only, and there the check runs on those:
+the normal layer is called as the model's loop calls it, and a KDA layer writes
+SGLang's verify scratch (a row a request). SGLang's own verify step also rolls its
+draft tokens into the committed conv state, which its commit after the step writes
+again from the scratch; a launch leaves the committed state alone. So the committed
+state is put back after the normal layer, the launch reads it as that layer found
+it, and the launch is held to leaving it as it was, to the bit. The values are
+logged and not judged (the bounds are gfx950's), with a second line a layer of each
+row's distances and each stream's. Besides the distances, the share of values that
+differ as bf16 (``bf16_diff``) of the written streams. The layer's FFN output after
+the ranks' sum is not compared: SGLang's layer hands it to its own write-back with
+no module in between, and the check reads a layer only through what its modules
+are called with and return. Two values of a verify step's layer say where its FFN
+output parts from SGLang's: the launch's FFN input rows against the rows SGLang's
+MLP or MoE is called with (``mlp_in``), and, of a MoE, the experts the launch
+routes each row to against the ones SGLang's router picks (``route``): one expert
+of a row's 8 swapped moves the row's FFN output by that expert's share of it, where
+the same 8 leave what the two sides' FP8 activations make of the difference in
+their input rows. SGLang's layer routes its own FFN input rows, which are not the
+launch's to the bit, so ``route`` cannot tell a launch that routes by another rule
+from one that routes other rows. A third value does: ``route_same_input``, the
+launch's experts against what SGLang's own gate and top-k give for the LAUNCH's FFN
+input rows (the layer's MoE called a second time, routing only: ``gate_and_topk``),
+which is 0 rows for a launch that routes as SGLang does. With both comes the
+distance between the 8th and the 9th key of a row (``gap89``): a row routed
+elsewhere with a wide gap is a rule that differs, one with a narrow gap an input
+that does."""
 
 from __future__ import annotations
 
@@ -14,6 +44,8 @@ import logging
 
 import torch
 import torch.nn.functional as F
+
+from sgl_amd_mono.glm53_flash import isa_module
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +63,44 @@ SGLANG_READS = {
         "set_written",
     ),
     "srt/layers/logits_processor.py": ("LogitsMetadata", "from_forward_batch"),
+    # what the MoE's top-k returns: the experts of each row and their route weights,
+    # the logits it routed; what would make a second call leave a trace (the expert
+    # distribution recorder's hooks, a waterfill balancer)
+    "srt/layers/moe/topk.py": (
+        "topk_ids",
+        "topk_weights",
+        "router_logits",
+        "select_experts_hooks_enabled",
+        "topk_config",
+        "waterfill_balancer",
+    ),
     "srt/layers/layernorm.py": ("variance_epsilon",),
-    "srt/models/glm5_next.py": ("model", "norm", "lm_head"),
+    # the two allocators Glm5NextModel.forward hands each layer
+    # (test_glm53_flash_forward_drift.py)
+    "srt/models/glm5_next.py": (
+        "model",
+        "norm",
+        "lm_head",
+        "gemm_output_zero_allocator_size",
+        "mlp",
+    ),
+    # the MoE (``Glm5NextMoE`` is ``DeepseekV2MoE``): its top-k, its routing as its
+    # forward calls it, its gate's f32 selection bias
+    "srt/models/deepseek_v2.py": (
+        "topk",
+        "gate",
+        "gate_and_topk",
+        "DeepseekV2MoE.gate_and_topk(hidden_states)",
+        "DeepseekV2MoE.gate_and_topk(gemm_output_zero_allocator)",
+        "DeepseekV2MoE.gate_and_topk(input_ids_global)",
+        "DeepseekV2MoE.gate_and_topk(use_vision_topk)",
+        "e_score_correction_bias",
+    ),
     "srt/mem_cache/memory_pool.py": (
         "conv",
         "temporal",
+        "intermediate_ssm",
+        "intermediate_conv_window",
         "get_key_buffer",
         "get_index_k_with_scale_buffer",
         "get_compress_tail_buffers",
@@ -80,6 +145,15 @@ def _metrics(a: torch.Tensor, b: torch.Tensor) -> dict[str, float]:
     }
 
 
+def _bf16_differ(a: torch.Tensor, b: torch.Tensor, rows: int = 1) -> list:
+    """The share of values that differ once both are rounded to bf16, of each of
+    ``rows`` rows (``a`` and ``b`` as [rows, -1])."""
+    a, b = (t.to(torch.bfloat16).reshape(rows, -1) for t in (a, b))
+    if a.shape[1] == 0:
+        return [0.0] * rows
+    return (a != b).float().mean(dim=1).tolist()
+
+
 def _outputs(name: str, a: torch.Tensor, b: torch.Tensor) -> dict[str, dict]:
     if name != "index":
         return {name: _metrics(a, b)}
@@ -88,8 +162,11 @@ def _outputs(name: str, a: torch.Tensor, b: torch.Tensor) -> dict[str, dict]:
     return {"index": _metrics(_index_keys(a), _index_keys(b))}
 
 
-def _regions(L, forward_batch, S: int, state_idx) -> dict:
-    """The cache entries the layer writes this step: name -> (tensor, index)."""
+def _regions(L, forward_batch, S: int, state_idx, verify: int = 1) -> dict:
+    """The cache entries the layer writes this step: name -> (tensor, index). A KDA
+    layer's verify step (``verify`` rows a request) writes SGLang's verify scratch,
+    a row a request at its position in the step: the recurrent state and the conv
+    window after each of the request's draft tokens."""
     from sglang.srt.model_executor.forward_context import (
         get_attn_backend,
         get_token_to_kv_pool,
@@ -97,6 +174,12 @@ def _regions(L, forward_batch, S: int, state_idx) -> dict:
 
     if L.kda:
         cache = get_attn_backend().linear_attn_backend.state_layer_cache(L.i)
+        if verify > 1:
+            rows = torch.arange(S // verify, device=state_idx.device)
+            return {
+                "inter_rec": (cache.intermediate_ssm, rows),
+                "inter_conv": (cache.intermediate_conv_window[0], rows),
+            }
         sel = state_idx[state_idx > 0].long()
         return {"conv": (cache.conv[0], sel), "state": (cache.temporal, sel)}
     pool = get_token_to_kv_pool()
@@ -117,9 +200,82 @@ def _regions(L, forward_batch, S: int, state_idx) -> dict:
     }
 
 
-def reference(L, positions, hidden_in, forward_batch, S: int, state_idx) -> dict:
+def _committed(L, state_idx) -> list:
+    """A KDA layer's committed state of the step's requests, which a verify step
+    starts from: (tensor, slots, a copy of those rows) for the conv state and the
+    recurrent state."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    cache = get_attn_backend().linear_attn_backend.state_layer_cache(L.i)
+    sel = state_idx[state_idx > 0].long().unique()
+    return [(t, sel, t[sel].clone()) for t in (cache.conv[0], cache.temporal)]
+
+
+def _moved(held: list) -> float:
+    """How far the committed rows are from the copies taken of them: 0 when every
+    bit is as it was, else the largest difference (inf where only bits differ: a
+    zero's sign, a NaN's payload)."""
+    worst = 0.0
+    for t, sel, was in held:
+        now = t[sel]
+        if torch.equal(now.view(torch.uint8), was.view(torch.uint8)):
+            continue
+        d = (now.float() - was.float()).abs().max().item()
+        worst = max(worst, d if d > 0 else float("inf"))
+    return worst
+
+
+def _allocators(model, layers: int, device) -> tuple:
+    """The two allocators ``Glm5NextModel.forward`` makes a step and hands each of
+    its layers, as ``gfx942/forward.py`` makes them for the layers SGLang runs."""
+    from sglang.srt.utils.common import BumpAllocator
+
+    zero = BumpAllocator(buffer_size=2 * layers, dtype=torch.float32, device=device)
+    size = getattr(model, "gemm_output_zero_allocator_size", 0)
+    if size > 0:
+        return zero, BumpAllocator(buffer_size=size, dtype=torch.float32, device=device)
+    return zero, None
+
+
+def _picks(seen: list):
+    """A forward hook (with kwargs) for a MoE's top-k: each call leaves the experts it
+    picked a row, their route weights, the logits it routed (None where the output
+    has none) and the names of the keyword arguments it was called with in ``seen``
+    (an output without picks, a packed or bypassed one, is not recorded)."""
+
+    def hook(module, args, kwargs, output):
+        ids = getattr(output, "topk_ids", None)
+        weights = getattr(output, "topk_weights", None)
+        if ids is not None and weights is not None:
+            logits = getattr(output, "router_logits", None)
+            seen.append(
+                (
+                    ids.clone(),
+                    weights.clone(),
+                    None if logits is None else logits.clone(),
+                    tuple(sorted(kwargs)),
+                )
+            )
+
+    return hook
+
+
+def reference(
+    L,
+    positions,
+    hidden_in,
+    forward_batch,
+    S: int,
+    state_idx,
+    verify: int = 1,
+    model=None,
+    layers: int = 0,
+) -> dict:
     """The normal layer's outputs on ``hidden_in`` (the written streams, or layer 0's
-    embedded tokens); the caches are restored after."""
+    embedded tokens); the caches are restored after. A verify step's (``verify``
+    rows a request) layer is called as ``model``'s loop over its ``layers`` layers
+    calls it, and the committed state of a KDA layer is restored with its scratch:
+    SGLang's verify step rolls the draft tokens into the conv state."""
     from sglang.srt.layers.layer_boundary.residual.batch import (
         set_written,
         start,
@@ -127,33 +283,55 @@ def reference(L, positions, hidden_in, forward_batch, S: int, state_idx) -> dict
     )
     from sglang.srt.utils.common import BumpAllocator
 
-    regions = _regions(L, forward_batch, S, state_idx)
+    regions = _regions(L, forward_batch, S, state_idx, verify)
     saved = {name: t[idx].clone() for name, (t, idx) in regions.items()}
+    held = _committed(L, state_idx) if verify > 1 and L.kda else None
     if L.i == 0:
         start(forward_batch)
         hidden = hidden_in
     else:
         hidden = set_written(hidden_in, forward_batch)
-    zero = BumpAllocator(buffer_size=4, dtype=torch.float32, device=hidden_in.device)
-    mlp_in = []
-    hook = None
-    if L.kind == "dense":
-        hook = L.module.mlp.register_forward_pre_hook(
-            lambda module, args: mlp_in.append(args[0].clone())
+    device = hidden_in.device
+    if verify > 1:
+        zero, gemm_out = _allocators(model, layers, device)
+    else:
+        zero = BumpAllocator(buffer_size=4, dtype=torch.float32, device=device)
+        gemm_out = None
+    mlp_in, picked, hooks = [], [], []
+    mlp = getattr(L.module, "mlp", None)
+    if mlp is not None and (L.kind == "dense" or verify > 1):
+        hooks.append(
+            mlp.register_forward_pre_hook(
+                lambda module, args: mlp_in.append(args[0].clone())
+            )
         )
+        topk = getattr(mlp, "topk", None)
+        if verify > 1 and hasattr(topk, "register_forward_hook"):
+            hooks.append(topk.register_forward_hook(_picks(picked), with_kwargs=True))
     try:
         out, _ = L.module(
-            positions, hidden, forward_batch, zero, None, prev_topk_indices=None
+            positions, hidden, forward_batch, zero, gemm_out, prev_topk_indices=None
         )
     finally:
-        if hook is not None:
+        for hook in hooks:
             hook.remove()
     ref = {"streams": take_output(out, forward_batch).clone()}
     if mlp_in:
         ref["mlp_in"] = mlp_in[0][:S]
+    if picked:
+        ids, weights, logits, called_with = picked[0]
+        ref["route"] = (ids[:S], weights[:S])
+        ref["route_logits"] = None if logits is None else logits[:S]
+        # how the layer called its top-k: a plain call takes no keyword argument
+        ref["route_called_with"] = called_with
     for name, (t, idx) in regions.items():
         ref[name] = t[idx].clone()
         t[idx] = saved[name]
+    if held is not None:
+        # the launch reads this state next: it gets what SGLang's layer got
+        ref["committed"], ref["rolled"] = held, _moved(held)
+        for t, sel, was in held:
+            t[sel] = was
     return ref
 
 
@@ -161,9 +339,7 @@ def contract(streams: torch.Tensor) -> torch.Tensor:
     """The mean of the four streams, as the last layer's FFN exit hands it on."""
     from sglang.kernels.ops.layernorm.mhc import hc_contract
 
-    from sgl_amd_mono.glm53_flash.gfx950.config import HC_MULT
-
-    return hc_contract(streams, HC_MULT)
+    return hc_contract(streams, isa_module("config").HC_MULT)
 
 
 def _all_reduce(t: torch.Tensor) -> torch.Tensor:
@@ -174,28 +350,145 @@ def _all_reduce(t: torch.Tensor) -> torch.Tensor:
 
 
 def _dequant(w: torch.Tensor, s: torch.Tensor, shuffled: bool) -> torch.Tensor:
-    """A block-FP8 weight (row-major or AITER (16, 16)-shuffled) in f32."""
+    """A block-FP8 weight (row-major or AITER (16, 16)-shuffled) in f32. Its bytes
+    are the FP8 type SGLang holds it in on this ISA: E4M3FN, or on gfx942 E4M3FNUZ,
+    whose block scales SGLang doubled for it."""
     n, k = w.shape
     if shuffled:
+        fp8 = w.dtype
         w = w.view(torch.uint8).reshape(n // 16, k // 32, 2, 16, 16)
-        w = w.permute(0, 3, 1, 2, 4).reshape(n, k).view(torch.float8_e4m3fn)
+        w = w.permute(0, 3, 1, 2, 4).reshape(n, k).view(fp8)
     scale = s.repeat_interleave(128, 0).repeat_interleave(128, 1)
     return w.float() * scale
 
 
 def ffn_input(L, W: int, S: int) -> torch.Tensor:
     """The launch's RMSNorm'd FFN input rows (bf16), from its scratch."""
-    from sgl_amd_mono.glm53_flash.gfx950.config import HIDDEN
+    HIDDEN = isa_module("config").HIDDEN
 
     rt = L.ops[W].rt
     a = rt.scratch[rt.sc["a"] :].view(torch.int32)[: S * HIDDEN : 2]
     return a.contiguous().view(torch.bfloat16).view(S, HIDDEN)
 
 
+def moe_slots(L, W: int, S: int) -> tuple:
+    """The experts the launch routed each of its rows to and their route weights
+    ([S, 8] ids and f32), from its scratch: a row's slots are the shared expert,
+    then its picks in order (tagged pairs: every other word is a value)."""
+    SLOTS = isa_module("config").MOE_SLOTS
+
+    rt = L.ops[W].rt
+
+    def words(name):
+        w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * S * SLOTS : 2]
+        return w.contiguous().view(S, SLOTS)[:, 1:]
+
+    return words("sel"), words("prob").contiguous().view(torch.float32)
+
+
+def _route(mine: tuple, theirs: tuple) -> tuple:
+    """The launch's routing of each row (``moe_slots``) against the experts SGLang's
+    router picked and their route weights, a row's 8 as a set: (the step's values,
+    each row's). ``differ``: the share of rows whose 8 are not SGLang's; over the
+    rows that pick alike, the route weights' distance. By row: how many of SGLang's
+    8 the launch left out, and the share of SGLang's route weight on those."""
+    ids, weights = (t.reshape(t.shape[0], -1) for t in mine)
+    ref_ids, ref_weights = (t.reshape(t.shape[0], -1) for t in theirs)
+    ids, order = ids.long().sort(dim=1)
+    weights = weights.float().gather(1, order)
+    ref_ids, order = ref_ids.long().sort(dim=1)
+    ref_weights = ref_weights.float().gather(1, order)
+    kept = (ref_ids[:, :, None] == ids[:, None, :]).any(dim=2)
+    missed = (~kept).sum(dim=1)
+    total = ref_weights.sum(dim=1).clamp_min(1e-30)
+    share = (ref_weights * ~kept).sum(dim=1) / total
+    alike = missed == 0
+    values = {"differ": 1 - alike.float().mean().item()}
+    if alike.any():
+        m = _metrics(weights[alike], ref_weights[alike])
+        values.update(rel=m["rel"], max_abs=m["max_abs"])
+    return values, {
+        "route.missed": missed.tolist(),
+        "route.missed_weight": share.tolist(),
+    }
+
+
+def _gap89(L, logits: torch.Tensor) -> tuple:
+    """The 8th and the 9th of each row's keys, sigmoid(logits) + the gate's selection
+    bias in f32, largest first: (8th - 9th, 8th, 9th, the 8th's expert, the 9th's).
+    The formula is written here to READ how close a row's boundary is (it is SGLang's
+    scoring of this model); nothing is compared against it."""
+    bias = L.module.mlp.gate.e_score_correction_bias
+    key = torch.sigmoid(logits.float()) + bias.float().to(logits.device)
+    top = key.topk(9, dim=1)
+    v, e = top.values, top.indices
+    return (v[:, 7] - v[:, 8]).tolist(), v[:, 7], v[:, 8], e[:, 7], e[:, 8]
+
+
+_NOT_AGAIN = (
+    set()
+)  # the reasons SGLang's router was not called a second time, logged once
+
+
+def _route_again(L, fed: torch.Tensor, ref: dict):
+    """SGLang's own router on the launch's FFN input rows ``fed``: the layer's MoE
+    gate and top-k as its forward calls them (``gate_and_topk``), a second time this
+    step, routing only: (ids, route weights, logits). A verify step is no extend step
+    with image inputs, so the forward's own call takes the text top-k (no vision
+    top-k) and, for a MoE that is not hash-routed, no ids. None, with the reason
+    logged once, where a second call would not be the forward's own or would leave a
+    trace: the layer's own call had keyword arguments (hash ids, split-K partials),
+    a waterfill balancer expands the picks, or the expert distribution recorder's
+    hooks would count the rows twice. The hooks of ``reference`` are off by now. A
+    call that raises is logged as an error once and leaves the step's other checks
+    as they are: this comparison is the only one that calls into SGLang after the
+    launch."""
+    mlp = L.module.mlp
+    topk = getattr(mlp, "topk", None)
+    why = None
+    if not callable(getattr(mlp, "gate_and_topk", None)):
+        why = "the MoE has no gate_and_topk"
+    elif ref.get("route_called_with"):
+        why = f"the layer called its top-k with {', '.join(ref['route_called_with'])}"
+    elif getattr(topk, "waterfill_balancer", None) is not None:
+        why = "a waterfill balancer expands the picks"
+    else:
+        from sglang.srt.layers.moe.topk import select_experts_hooks_enabled
+
+        if select_experts_hooks_enabled(topk.topk_config):
+            why = "the expert distribution recorder would count the rows twice"
+    if why is not None:
+        if why not in _NOT_AGAIN:
+            _NOT_AGAIN.add(why)
+            logger.info(
+                "monokernel check: SGLang's router is not run on the launch's FFN "
+                "input rows (route_same_input): %s",
+                why,
+            )
+        return None
+    try:
+        out = mlp.gate_and_topk(fed, None, None, False)
+    except Exception as exc:  # noqa: BLE001 (whatever SGLang's router raises)
+        why = f"its call raised {type(exc).__name__}: {str(exc)[:200]}"
+        if why not in _NOT_AGAIN:
+            _NOT_AGAIN.add(why)
+            logger.error(
+                "monokernel check: SGLang's router could not be run on the launch's "
+                "FFN input rows (route_same_input): %s",
+                why,
+            )
+        return None
+    ids = getattr(out, "topk_ids", None)
+    weights = getattr(out, "topk_weights", None)
+    if ids is None or weights is None:
+        return None
+    return ids, weights, getattr(out, "router_logits", None)
+
+
 def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
     """The dense MLP in f32 on dequantized weights, on the launch's own FFN input,
     summed over the ranks (collective)."""
-    from sgl_amd_mono.glm53_flash.gfx950.config import SWIGLU_LIMIT
+    SWIGLU_LIMIT = isa_module("config").SWIGLU_LIMIT
 
     w = L.ops[W].w
     a = ffn_input(L, W, S).float()
@@ -212,14 +505,46 @@ def dense_mlp_fp32(L, W: int, S: int) -> torch.Tensor:
     return _all_reduce(x)
 
 
-# the outputs each kind's check reports (``<kind>.<output>.<metric>``)
+# the outputs each kind's check reports (``<kind>.<output>.<metric>``); a verify
+# step's KDA state: the verify scratch (``inter_rec``, ``inter_conv``) and how far
+# the launch moved the committed state (``committed``, which must be 0)
 REPORTED = {
-    "kda": ("streams", "conv", "state"),
-    "dense": ("streams", "conv", "state", "x_vs_fp32", "mlp_in"),
-    "dsa": ("streams", "kv", "index", "tail_k", "tail_g"),
+    "kda": (
+        "streams",
+        "conv",
+        "state",
+        "inter_rec",
+        "inter_conv",
+        "committed",
+        "mlp_in",
+        "route",
+        "route_same_input",
+    ),
+    "dense": (
+        "streams",
+        "conv",
+        "state",
+        "inter_rec",
+        "inter_conv",
+        "committed",
+        "x_vs_fp32",
+        "mlp_in",
+    ),
+    "dsa": (
+        "streams",
+        "kv",
+        "index",
+        "tail_k",
+        "tail_g",
+        "mlp_in",
+        "route",
+        "route_same_input",
+    ),
     "head": ("logits", "logits_vs_fp32"),
 }
-METRICS = ("cosine", "rel", "max_abs")
+# ``bf16_diff``: the share of values that differ as bf16; ``differ``: the share of
+# rows a MoE routes to other experts than SGLang's
+METRICS = ("cosine", "rel", "max_abs", "bf16_diff", "differ")
 
 
 def _report(what: str, values: dict) -> None:
@@ -235,6 +560,9 @@ def _report(what: str, values: dict) -> None:
         what,
         " ".join(f"{k}={v:.6g}" for k, v in values.items()),
     )
+    if not isa_module("admission").CHECK_JUDGED:
+        # the bounds are gfx950's: gfx942's values are reported, not judged
+        return
     for name, bound in NUMERICS.bounds.items():
         v = values.get(name)
         if v is None:
@@ -250,6 +578,62 @@ def _report(what: str, values: dict) -> None:
             )
 
 
+def _by_row(a: torch.Tensor, b: torch.Tensor, rows: int) -> list:
+    """Each row's relative distance, ``a`` against ``b``, both as [rows, -1]."""
+    a, b = a.float().reshape(rows, -1), b.float().reshape(rows, -1)
+    return ((a - b).norm(dim=1) / b.norm(dim=1).clamp_min(1e-30)).tolist()
+
+
+def _report_rows(
+    L,
+    S: int,
+    verify: int,
+    streams,
+    ref: dict,
+    regions: dict,
+    more: dict,
+) -> None:
+    """A verify step's distances by row (a request's rows are its draft tokens, in
+    order), one line a layer: the written streams of each row, each of the four
+    streams over the step's rows (the last layer's are contracted to one), the
+    verify scratch after each row, and what SGLang's layer did to the committed
+    state (which the check put back). The streams' distances come with the share
+    of values that differ as bf16. ``more``: the layer's other values by row (its
+    FFN input, its routing), as they are."""
+    config = isa_module("config")
+    HC, HIDDEN = config.HC_MULT, config.HIDDEN
+    a, b = streams.float().reshape(S, -1), ref["streams"].float().reshape(S, -1)
+    detail = {
+        "streams.rel": _by_row(a, b, S),
+        "streams.bf16_diff": _bf16_differ(streams, ref["streams"], S),
+    }
+    if a.shape[1] == HC * HIDDEN:
+        a, b = a.reshape(S, HC, HIDDEN), b.reshape(S, HC, HIDDEN)
+        each = [_metrics(a[:, j], b[:, j]) for j in range(HC)]
+        detail["stream.rel"] = [m["rel"] for m in each]
+        detail["stream.cosine"] = [m["cosine"] for m in each]
+        detail["stream.bf16_diff"] = [
+            _bf16_differ(a[:, j], b[:, j])[0] for j in range(HC)
+        ]
+    for name, (t, idx) in regions.items():
+        detail[f"{name}.rel"] = _by_row(t[idx], ref[name], S)
+    detail.update(more)
+    if "rolled" in ref:
+        # how far SGLang's layer left the committed state from where it found it
+        detail["committed_by_sglang.max_abs"] = [ref["rolled"]]
+    logger.info(
+        "monokernel check layer %d by row (%s, %d rows of %d a request): %s",
+        L.i,
+        L.kind,
+        S,
+        verify,
+        " ".join(
+            f"{name}={','.join(f'{v:.6g}' for v in values)}"
+            for name, values in detail.items()
+        ),
+    )
+
+
 def compare(
     L,
     ref: dict,
@@ -259,18 +643,76 @@ def compare(
     forward_batch,
     S: int,
     state_idx,
+    verify: int = 1,
 ) -> None:
     from sglang.srt.runtime_context import get_parallel
 
     x32 = dense_mlp_fp32(L, out[0].shape[0], S) if L.kind == "dense" else None
+    moved = None
+    if "committed" in ref:
+        # each rank's own state: a verify launch reads it and writes the scratch
+        moved = _moved(ref["committed"])
+        if moved:
+            logger.error(
+                "monokernel check: layer %d: the launch changed the committed KDA "
+                "state in a verify step (max_abs %.6g)",
+                L.i,
+                moved,
+            )
     if get_parallel().tp_rank != 0:
         return
     outputs = _outputs("streams", streams, ref["streams"])
-    for name, (t, idx) in _regions(L, forward_batch, S, state_idx).items():
+    outputs["streams"]["bf16_diff"] = _bf16_differ(streams, ref["streams"])[0]
+    regions = _regions(L, forward_batch, S, state_idx, verify)
+    for name, (t, idx) in regions.items():
         outputs.update(_outputs(name, t[idx], ref[name]))
+    if moved is not None:
+        outputs["committed"] = {"max_abs": moved}
+    more = {}
+    fed = None
     if x32 is not None:
         outputs["x_vs_fp32"] = _metrics(out[0][:S], x32)
-        outputs["mlp_in"] = _metrics(ffn_input(L, out[0].shape[0], S), ref["mlp_in"])
+    if "mlp_in" in ref:
+        # the launch's FFN input rows against the rows SGLang's MLP or MoE got
+        fed = ffn_input(L, out[0].shape[0], S)
+        outputs["mlp_in"] = _metrics(fed, ref["mlp_in"])
+        if verify > 1:
+            outputs["mlp_in"]["bf16_diff"] = _bf16_differ(fed, ref["mlp_in"])[0]
+            more["mlp_in.rel"] = _by_row(fed, ref["mlp_in"], S)
+            more["mlp_in.bf16_diff"] = _bf16_differ(fed, ref["mlp_in"], S)
+    if "route" in ref:
+        mine = moe_slots(L, out[0].shape[0], S)
+        # against SGLang's layer's own picks, made on ITS FFN input rows
+        outputs["route"], rows = _route(mine, ref["route"])
+        more.update(rows)
+        if ref.get("route_logits") is not None:
+            more["route.gap89"] = _gap89(L, ref["route_logits"])[0]
+        # against SGLang's router on the LAUNCH's FFN input rows
+        again = None if fed is None else _route_again(L, fed, ref)
+        if again is not None:
+            outputs["route_same_input"], rows = _route(mine, again[:2])
+            for name, values in rows.items():
+                more[name.replace("route.", "route_same_input.", 1)] = values
+            if again[2] is not None:
+                gap, k8, k9, e8, e9 = _gap89(L, again[2])
+                more["route_same_input.gap89"] = gap
+                theirs = again[0].long().sort(dim=1).values
+                ours = mine[0].long().sort(dim=1).values
+                for s, missed in enumerate(rows["route.missed"]):
+                    if missed:
+                        logger.info(
+                            "monokernel check layer %d row %d: on its own FFN input the "
+                            "launch routes to %s, SGLang's router to %s; SGLang's keys "
+                            "at the boundary: 8th %.9g (expert %d), 9th %.9g (expert %d)",
+                            L.i,
+                            s,
+                            ours[s].tolist(),
+                            theirs[s].tolist(),
+                            k8[s].item(),
+                            e8[s].item(),
+                            k9[s].item(),
+                            e9[s].item(),
+                        )
     values = {
         f"{L.kind}.{out}.{metric}": v
         for out, ms in outputs.items()
@@ -282,6 +724,8 @@ def compare(
         f"{pos.max().item()})",
         values,
     )
+    if verify > 1:
+        _report_rows(L, S, verify, streams, ref, regions, more)
 
 
 def tail_fp32(owed, g_norm, eps: float, w_head) -> torch.Tensor:

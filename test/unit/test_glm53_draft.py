@@ -26,10 +26,18 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.glm53 import check
+from sgl_amd_mono.glm53 import ISA, check
 from sgl_amd_mono.glm53 import draft as mtp
 from sgl_amd_mono.glm53 import spec as glm53
 from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+
+# The draft spec lists the ISA its process builds for alone: these are gfx950's
+# tests (gfx942's are in test_glm53_gfx942_serve.py)
+pytestmark = pytest.mark.skipif(
+    ISA != "gfx950",
+    reason=f"the gfx950 draft spec's tests, and this process builds for {ISA} "
+    "(SGLANG_AMD_MONO_ARCH=gfx950 runs them on any host)",
+)
 
 DRAFT = "GlmMoeDsaForCausalLMNextN"
 TOPK = glm53.TOPK
