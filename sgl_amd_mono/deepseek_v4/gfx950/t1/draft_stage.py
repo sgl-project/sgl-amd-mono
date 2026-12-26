@@ -206,7 +206,7 @@ class DraftTail:
             o.data_ptr(), wob.data_ptr(), wob_s.data_ptr(), mb.peer.local, mb.peer.addresses.data_ptr(), mb.rank,
             residual.data_ptr(), post.data_ptr(), comb.data_ptr(), fn.data_ptr(), sc.data_ptr(), ba.data_ptr(),
             nw.data_ptr(), ro.data_ptr(), xo.data_ptr(), po.data_ptr(), co.data_ptr(), ao.data_ptr(),
-            mb.mbox.data_ptr(), mb.epoch.data_ptr(), mb.stamps.data_ptr(), mb.xrow.data_ptr(),
+            mb.mbox.data_ptr(), mb.epoch.data_ptr(), mb.stamps.data_ptr(),
             stream=torch.cuda.current_stream(),
         )  # fmt: skip
 

@@ -468,7 +468,7 @@ def down3_lds_fields(S=ROWS):
     ]
 
 
-DOWN3_OPTS = {"v2": 1, "lt": 1}
+DOWN3_OPTS = {"lt": 1}
 
 
 def down3_kc(
@@ -505,15 +505,11 @@ def down3_kc(
         "es": 1,
         "rd": False,
         "ps": 0,
-        "v2": 1,
-        "agd": True,
-        "xrow": 0,
         "own_o": own_o,
         "sep": 0,
         "pb": 0,
         "sb": 0,
         "lr": 0,
-        "arw": 1,
         "tag": (ep << 1) | 1,
         "ep": ep,
         "cta": bid,
@@ -522,7 +518,6 @@ def down3_kc(
         "stamps": 0,
         "mbox": mbox,
         "epoch": kmerr,
-        "part": 0,
         "rank": rank,
         "tp": 8,
         "peer": [],

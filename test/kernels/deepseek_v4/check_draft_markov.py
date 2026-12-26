@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the DeepSeek-V4-Pro draft's sampled Markov block launch (``gfx950/t1/draft_markov.py``:
-the six steps of one request's draft block in one launch) on gfx950 at TP8, against SGLang's
-own steps.
+the six steps of one request's draft block in one launch; ``--batch 2``:
+``gfx950/t2/draft_markov.py``, two requests' blocks in one launch) on gfx950 at TP8, against
+SGLang's own steps.
 
 The launch is built and called as the draft's sampler entry does (``draft_sampler._Sampler``: a
 ``MarkovRunner`` with its launch compiled once, the anchor a strided view of the block's ids),
-at the batch the spec declares (one request a block), on tensors made here: the two Markov
-tables in the shapes SGLang loads them (w1 [vocab, 512] bf16 on every rank, w2's shard
-[vocab / 8, 512] bf16 a rank), a block's base logits (this rank's columns), its anchor token,
-its temperature, the noise key and counter.
+at a batch the draft's sampler serves (``--batch``: one request a block, or two), on tensors
+made here: the two Markov tables in the shapes SGLang loads them (w1 [vocab, 512] bf16 on every
+rank, w2's shard [vocab / 8, 512] bf16 a rank), a block's base logits (this rank's columns), a
+request's anchor token and temperature, the noise key and counter. At two requests the
+requests of a regular block have temperatures of their own (one of them greedy in half the
+blocks).
 
 The reference is SGLang's step as ``draft_markov_block`` runs it with the TP-sharded w2 and the
 accept kept on the shards: latent = embedding(previous token, w1); bias = linear(latent, w2's
@@ -45,8 +48,8 @@ one bit of a step logit, or the counter changed, each of which it must fail.
 
 Exit 0: all pass; 1: a check failed.
 
-    torchrun --nproc-per-node 8 test/kernels/deepseek_v4/check_draft_markov.py [--blocks 12] [--replays 30]
-    python3 test/kernels/deepseek_v4/check_draft_markov.py --dry
+    torchrun --nproc-per-node 8 test/kernels/deepseek_v4/check_draft_markov.py [--batch 2] [--blocks 12] [--replays 30]
+    python3 test/kernels/deepseek_v4/check_draft_markov.py --dry [--batch 2]
 """
 
 import argparse
@@ -67,9 +70,8 @@ GAMMA, DIM = 6, 512  # ``draft_markov.GAMMA`` / ``DIM``: checked before a launch
 assert NUMERICS.bound("markov.tokens.max_abs") == 0.0
 assert NUMERICS.bound("markov.step_logits.max_abs") == 0.0
 VOCAB = 129280  # config.vocab_size
-BATCH = (
-    1  # requests a block: the batch the draft spec's sampler serves (``TEMPLATE_OF``)
-)
+# requests a block (``--batch``): a batch the draft's sampler serves (``TEMPLATE_OF``)
+BATCH = 1
 KEY = 0x2D2A9C317E44B1F3 ^ 12345  # a noise key (64 bits)
 KINDS = ("plain", "peaked", "ties")
 TEMPERATURES = (0.0, 1.0, 0.7, 1.3)  # 0: greedy
@@ -105,10 +107,12 @@ def make_tables(dev, width: int, start: int) -> tuple:
 
 
 def make_blocks(count: int, dev, width: int, start: int) -> list:
-    """``count`` draft blocks of one request and the ``EXTRA`` ones after them, the same on
-    every rank: the base logits (bf16 [GAMMA, width]: this rank's columns of rows ~ N(0, 3)),
-    the anchor token, the temperature and the noise counter. Block n of the first ``count``
-    is of kind ``KINDS[n % 3]`` at ``TEMPERATURES[n % 4]``."""
+    """``count`` draft blocks of ``BATCH`` requests and the ``EXTRA`` ones after them, the same
+    on every rank: the base logits (bf16 [BATCH * GAMMA, width]: this rank's columns of rows ~
+    N(0, 3)), a request's anchor token and temperature, the noise counter. Block n of the first
+    ``count`` is of kind ``KINDS[n % 3]``, its request r at ``TEMPERATURES[(n + r) % 4]``; the
+    requests of an ``EXTRA`` block share its temperature (what it is made for is read off
+    every row)."""
     g = torch.Generator(device=dev).manual_seed(1007)
     blocks = []
     plan = [
@@ -130,16 +134,25 @@ def make_blocks(count: int, dev, width: int, start: int) -> list:
             full[:, list(NAN_AT)] = float("nan")
         anchor = torch.randint(0, VOCAB, (BATCH,), generator=g, device=dev)
         offset = torch.randint(0, 1 << 40, (1,), generator=g, device=dev)
+        temps = [temp] * BATCH
+        if kind in KINDS:  # a regular block: each request at a temperature of its own
+            at = TEMPERATURES.index(temp)
+            temps = [TEMPERATURES[(at + r) % len(TEMPERATURES)] for r in range(BATCH)]
         blocks.append(
             {
                 "kind": kind,
                 "base": full[:, start : start + width].contiguous(),
                 "anchor": anchor,
-                "temps": torch.full((BATCH,), temp, dtype=torch.float32, device=dev),
+                "temps": torch.tensor(temps, dtype=torch.float32, device=dev),
                 "offset": offset.to(torch.int64),
             }
         )
     return blocks
+
+
+def temperatures(block: dict) -> str:
+    """A block's temperatures for a report line: one a request."""
+    return " / ".join(f"{t:g}" for t in block["temps"].tolist())
 
 
 def sglang_block(block: dict, w1, w2, start: int, gather, step) -> dict:
@@ -278,7 +291,7 @@ def dry(args) -> int:
     for n, block in enumerate(make_blocks(max(1, args.blocks), dev, width, start)):
         name = (
             f"draft markov (dry) block {n} ({block['kind']}, temperature "
-            f"{float(block['temps'][0]):g})"
+            f"{temperatures(block)})"
         )
         offset0 = int(block["offset"].item())
         want = sglang_block(block, w1, w2, start, None, MarkovSampleStep.torch)
@@ -318,7 +331,15 @@ def flip_a_bit(logits: torch.Tensor) -> torch.Tensor:
 
 
 def main() -> int:
+    global BATCH
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--batch",
+        type=int,
+        default=1,
+        choices=(1, 2),
+        help="requests a block: the batch's template (t1: one request, t2: two)",
+    )
     ap.add_argument("--blocks", type=int, default=12, help="draft blocks")
     ap.add_argument("--replays", type=int, default=30)
     ap.add_argument("--deadline", type=float, default=20.0, help="the guard's, seconds")
@@ -335,6 +356,7 @@ def main() -> int:
         "a block against itself and against changed ones",
     )
     args = ap.parse_args()
+    BATCH = args.batch
     if args.dry:
         return dry(args)
     if "RANK" not in os.environ:
@@ -389,7 +411,10 @@ def main() -> int:
 
     width = VOCAB // world
     start = rank * width
-    say("draft markov: making the tables and the blocks")
+    say(
+        f"draft markov: {BATCH} request(s) a block, the template {template}'s launch; "
+        "making the tables and the blocks"
+    )
     w1, w2 = make_tables(dev, width, start)
     blocks = make_blocks(max(1, args.blocks), dev, width, start)
     say("draft markov: building the launch (MarkovRunner), every rank in one order")
@@ -439,7 +464,7 @@ def main() -> int:
     def named(n, block):
         return (
             f"draft markov block {n} ({block['kind']}, temperature "
-            f"{float(block['temps'][0]):g})"
+            f"{temperatures(block)})"
         )
 
     judged = list(enumerate(blocks))
@@ -557,7 +582,10 @@ def main() -> int:
     if int(flag.item()):
         say(f"draft markov FAILED ({int(flag.item())} failures over the ranks)")
         return 1
-    say(f"draft markov ALL PASS ({len(blocks)} blocks, {world} ranks)")
+    say(
+        f"draft markov ALL PASS ({len(blocks)} blocks of {BATCH} request(s), "
+        f"{world} ranks)"
+    )
     return 0
 
 

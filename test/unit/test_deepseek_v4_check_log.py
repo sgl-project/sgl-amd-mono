@@ -203,9 +203,15 @@ def test_a_figure_is_the_whole_tensors_and_a_line_is_one_requests(cl, text):
     assert whole in first
     line = cl.parse(first.replace(whole, "measured: "))[0]
     assert line["ffn"] is None and line["residual"] == (0.999998, 0.0021, 0)
-    # a check line of a step of two requests is not one of these
-    assert cl.parse(first.replace(", 1 x 7 rows: ", ", 2 x 7 rows: ")) == []
-    assert len(cl.parse(first)) == 1
+    # a check line says how many requests its step held, and the lines of each count
+    # are kept apart
+    (one,) = cl.parse(first)
+    (two,) = cl.parse(first.replace(", 1 x 7 rows: ", ", 2 x 7 rows: "))
+    assert (one["requests"], two["requests"]) == (1, 2)
+    assert {k: v for k, v in two.items() if k != "requests"} == {
+        k: v for k, v in one.items() if k != "requests"
+    }
+    assert cl.by_requests([one, two, dict(one)]) == {1: [one, one], 2: [two]}
 
 
 def test_the_routes_gaps_are_read_where_the_line_carries_them(cl, text):
@@ -807,6 +813,85 @@ def test_the_residuals_bulk_is_where_it_was(cl, eight):
         for line in call(lines, 57, k):
             line["residual"] = (0.9999, high, 0)
     assert refused(cl, lines) == set()
+
+
+# ------------------------------------------------- steps of another request count
+def two_requests(lines):
+    """The lines as those of steps of two requests: the layers that serve such a step
+    (every layer but the model's first)."""
+    return [dict(ln, requests=2) for ln in lines if ln["layer"] != 0]
+
+
+def test_the_guards_of_two_request_steps_are_counted_and_not_held(cl, eight):
+    served = [la for la in LAYERS if la != 0]
+    lines = two_requests(quiet(eight))
+    bad, facts = cl.judge(lines, BOUNDS, served, RANKS, TOKEN_ROUTED, guards=False)
+    assert bad == [] and facts["guards_not_held"] == [] and facts["calls"] == 150
+    # what the guards of one-request steps would refuse: said in the facts, not held
+    for line in lines:
+        line["post"] = 0.009
+        line["residual"] = (0.99999, over(cl, "residual_median", 1.05), 0)
+    for k in range(20):
+        other_route(lines, 34, k, rank=k % 8)
+        for line in call(lines, 34, k):
+            line["ok"], line["why"] = False, ROWS_OFF
+    held = cl.judge(lines, BOUNDS, served, RANKS, TOKEN_ROUTED)[0]
+    assert {b.split(":")[0] for b in held} == {"S3", "S4", "S9"}
+    bad, facts = cl.judge(lines, BOUNDS, served, RANKS, TOKEN_ROUTED, guards=False)
+    assert bad == [] and facts["guards_not_held"] == held
+    assert facts["post_high"] == 150 and facts["disagree"] == 20
+    # the hard tiers are held as at one request: the residual, x_out of a call
+    # routed alike, the route, a layer that is not there
+    call(lines, 57, 3)[2]["residual"] = (0.9989, 0.01, 0)
+    call(lines, 3, 4)[5]["x"] = OUTSIDE
+    call(lines, 34, 30)[1]["gap"][2] = 0.021
+    bad, facts = cl.judge(lines, BOUNDS, served, RANKS, TOKEN_ROUTED, guards=False)
+    assert [b.split(":")[0] for b in bad] == ["R", "T1", "T2"]
+    assert facts["guards_not_held"] == held
+    bad, _ = cl.judge(lines, BOUNDS, LAYERS, RANKS, TOKEN_ROUTED, guards=False)
+    assert [b.split(":")[0] for b in bad] == ["A"] and "[0] without a line" in bad[0]
+
+
+def test_why_the_lines_of_a_request_count_are_not_there(cl, eight):
+    served = [la for la in LAYERS if la != 0]
+    lines = two_requests(quiet(eight, 2))
+    decode = "".join(
+        f"[2026-12-17 06:00:0{n}] Decode batch [{n}], #running-req: {n % 2 + 1}, "
+        "#token: 1024, token usage: 0.01\n"
+        for n in range(5)
+    )
+    assert cl.decoded(decode) == {1: 3, 2: 2} and cl.decoded("no such line\n") is None
+    # every served layer has its lines of every rank: nothing to say
+    assert cl.not_checked(2, lines, served, RANKS, decode) == []
+    # a rank's lines of a layer are missing: the steps ran and were not routed
+    short = [ln for ln in lines if (ln["layer"], ln["rank"]) != (34, 5)]
+    (said,) = cl.not_checked(2, short, served, RANKS, decode)
+    assert said.startswith(
+        "A STEP OF 2 REQUEST(S) WAS NOT ROUTED TO THE LAUNCHES: SGLang ran 2 decode "
+        "batches of 2 running requests (by request count: {1: 3, 2: 2}); "
+    )
+    assert "none of layer(s) [34]" in said and "the log also says" not in said
+    # ... with what the log says of a fall-back, and of a build without launches
+    log = (
+        decode + "a routed step of 2 requests has no launches built\nown forward ran\n"
+    )
+    (said,) = cl.not_checked(2, [], served, RANKS, log, ("own forward ran", "not said"))
+    assert "0 check line(s) of 2 x 7 rows, none of layer(s) [3, 34, 57]" in said
+    assert said.endswith(
+        "; the build has no launches for that step; the log also says: "
+        "['own forward ran']"
+    )
+    # the harness made no step of two requests: nothing says the launches are wrong
+    ones = decode.replace("#running-req: 2", "#running-req: 1")
+    (said,) = cl.not_checked(2, [], served, RANKS, ones)
+    assert said.startswith(
+        "THE HARNESS MADE NO STEP OF 2 REQUEST(S): SGLang's decode batches by running "
+        "requests {1: 5} (its 'Decode batch' lines); "
+    )
+    assert said.endswith("Nothing here says the launches are wrong")
+    # SGLang's log has no line of its decode batches: not known
+    (said,) = cl.not_checked(2, [], served, RANKS, "nothing\n")
+    assert "SGLang's log has no 'Decode batch' line" in said and "not known" in said
 
 
 # ------------------------------------------------------------ what is not a check line

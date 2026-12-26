@@ -1119,6 +1119,88 @@ def test_a_step_of_a_batch_that_is_not_built_runs_sglangs_forward(
     assert caplog.text.count("a routed step of 2 requests has no launches built") == 1
 
 
+def test_a_two_request_step_without_launches_is_sglangs_forward_itself(
+    world, monkeypatch, caplog
+):
+    """A server on the span launches routes two requests' verify step as well (the
+    rows 7 and 14). At a batch no launch is built for, the routed step is SGLang's
+    forward and nothing else: the call's own argument objects, its result itself, no
+    layer switched and no launch made; the log says so once."""
+    monkeypatch.setattr(ll, "TEMPLATE_OF", {1: ll.TEMPLATE_OF[1]})  # none of 2
+    lm, built, made, hosts = _build(monkeypatch, check="off", widths=(7, 14))
+    assert sorted(built._switches) == [1] and {k.batch for k in hosts} == {1}
+    seen, result = [], object()
+
+    def forward(*args, **kwargs):
+        _unswitched(lm)
+        seen.append((args, kwargs))
+        return result
+
+    built._sglang_forward = forward
+    ids, positions, batch, embeds, extra, named = (object() for _ in range(6))
+    plan = NS(key=NS(batch_size=2))
+    with caplog.at_level(logging.WARNING):
+        # the first is SGLang's call: the embeds left to their default
+        for args, kwargs in (
+            ((ids, positions, batch), {}),
+            ((ids, positions, batch, embeds), {}),
+            ((ids, positions), {"forward_batch": batch, "input_embeds": embeds}),
+            ((ids, positions, batch, embeds, extra), {"more": named}),
+        ):
+            seen.clear()
+            assert built.forward(plan, *args, **kwargs) is result
+            ((got, got_named),) = seen
+            want = (
+                ids,
+                positions,
+                batch,
+                embeds if len(args) + len(kwargs) > 3 else None,
+            )
+            assert all(a is b for a, b in zip(got[:4], want)) and len(got) >= 4
+            assert got[4:] == args[4:] and got_named == {
+                k: v for k, v in kwargs.items() if k == "more"
+            }
+    assert not made and built._stats[1].launches == {}
+    assert caplog.text.count("a routed step of 2 requests has no launches built") == 1
+    _unswitched(lm)
+
+
+@pytest.fixture
+def two_requests(monkeypatch):
+    """Two requests a step: the stand-in step has 14 rows."""
+    monkeypatch.setattr(sys.modules[__name__], "ROWS", 2 * ll.TOKENS)
+
+
+def test_two_requests_a_step_run_every_layer_but_the_first_on_its_launches(
+    world, monkeypatch, caplog, two_requests
+):
+    """The template of two requests a step builds a layer's pre and post launches, no
+    launch of the model's first layer and none with the next layer's pre. Neither is
+    asked for: layer 0 runs SGLang's own layer forward inside the routed step, the
+    others their two launches, and the build says so without a warning."""
+    want = _reference()
+    with caplog.at_level(logging.INFO):
+        lm, built, made, hosts = _build(monkeypatch, check="off", widths=(7, 14))
+    assert sorted({k.batch for k in hosts}) == [1, 2]
+    assert not [k for k in hosts if k.batch == 2 and (k.first or k.next_pre)]
+    assert _served(built, 1) == [0, 1, 2, 3] and _served(built, 2) == [1, 2, 3]
+    assert (
+        "verify steps of 2 x 7 rows: pre and post launches in layers 1-3 (3 of 4)"
+        in caplog.text
+    )
+    assert (
+        "verify steps of 2 x 7 rows by design: the model's first layer runs SGLang's "
+        "own layer forward (the template builds no launch of it); no post launch runs "
+        "the next layer's pre (the template builds none)" in caplog.text
+    )
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not [m for m in warned if "2 x 7 rows" in m], warned
+    _same(_step(lm, built, batch=2), want)
+    assert sorted(set(made)) == [(i, p) for i in (1, 2, 3) for p in ("post", "pre")]
+    assert built._stats[2].launches == {"pre": 3, "post": 3}
+    _unswitched(lm)
+
+
 def test_a_step_that_fails_leaves_nothing_switched(world, monkeypatch):
     lm, built, made, _ = _build(monkeypatch, check="off")
 
@@ -1850,6 +1932,13 @@ def test_a_failing_launch_is_a_disagreement(world, monkeypatch, caplog):
         _same(_step(lm, built), want)
     assert "RuntimeError: a launch that fails" in caplog.text
     assert not any(built._stats[1].agreed.values())
+    # as any disagreement (a binder that refuses a step raises from the launch's run too): said for each
+    # layer, and the layers are on SGLang's own forward from here on
+    assert caplog.text.count("the layer keeps SGLang's own forward") == 4
+    made.clear()
+    _same(_step(lm, built), want)
+    assert not made
+    assert built._stats[1].declined["the first-step check disagreed"] == 4
 
 
 def test_a_family_whose_launch_check_fails_is_off_for_every_layer(
@@ -2239,6 +2328,58 @@ def test_every_call_check_says_when_it_did_not_see_both_routers_picks(
     _unswitched(lm)
 
 
+def test_the_serving_tests_judgement_reads_a_checked_step_of_two_requests(
+    world, monkeypatch, caplog, two_requests
+):
+    """A checked step of two requests: the model's first layer runs its own forward
+    there, and the other layers' lines say the request count and carry a figure a
+    row of the step's 14, which the serving test's judgement reads and holds apart
+    from the lines of one request a step."""
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "e2e/deepseek_v4_check_log.py"
+    spec = spec_from_file_location("deepseek_v4_check_log", path)
+    cl = module_from_spec(spec)
+    spec.loader.exec_module(cl)
+    want = _reference()
+    lm, built, made, _ = _build(
+        monkeypatch, check="every", widths=(7, 14), hosts={"other_route": (1, 9)}
+    )
+    with caplog.at_level(logging.INFO):
+        _same(_step(lm, built, batch=2), want)
+    _unswitched(lm)
+    lines = cl.parse(
+        "".join(
+            f"[2026-12-17 06:50:00 TP0 PID1] {r.getMessage()}\n"
+            for r in caplog.records
+            if "first-step check" in r.getMessage()
+        )
+    )
+    assert [(ln["layer"], ln["requests"]) for ln in lines] == [(1, 2), (2, 2), (3, 2)]
+    for ln in lines:
+        assert ln["ok"] and (ln["routed"], ln["rows"]) == (2, 14)
+        assert ln["other"] == [1, 9]
+        assert [len(v) for v in ln["ffn_rows"] + ln["x_rows"]] == [14] * 4
+    assert [ln["gap_none"] for ln in lines] == [True, False, False]
+    for ln in lines[1:]:
+        assert [len(ln[k]) for k in ("gap", "gap_ref", "gap_bound")] == [14] * 3
+        assert ln["picks"] is True
+    assert sorted(cl.by_requests(lines)) == [2]
+    # judged as eight ranks' lines of the layers that serve such a step: the hard
+    # tiers are held, the guards' sentences are returned and not held
+    bad, facts = cl.judge(
+        [dict(ln, rank=r) for ln in lines for r in range(8)],
+        {"cos": 0.999, "rel": 0.05},
+        range(1, 4),
+        8,
+        (0, 1),
+        guards=False,
+    )
+    assert {b.split(":")[0] for b in bad} == {"D"} and facts["calls"] == 3
+    assert {b.split(":")[0] for b in facts["guards_not_held"]} == {"S6", "S7"}
+
+
 def test_the_serving_tests_judgement_reads_the_every_call_checks_lines(
     world, monkeypatch, caplog
 ):
@@ -2288,6 +2429,7 @@ def test_the_serving_tests_judgement_reads_the_every_call_checks_lines(
             row in (1, 4) for row in range(7)
         ]
         assert min(ln["ffn_rows"][0]) > 0.9999 and min(ln["x_rows"][0]) > 0.99
+    assert {ln["requests"] for ln in lines} == {1}
     # the route held to SGLang's rule: a layer routed by the token id says it has no
     # scores, a layer the gate routes carries each row's gaps, bound and picks
     assert [ln["gap_none"] for ln in lines] == [True, True, False, False]

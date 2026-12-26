@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check the DeepSeek-V4-Pro draft's launch chain at its declared width (one request's block of
-6 rows, TP8) on gfx950: the embedding launch, then for each of the three stages boundary A, the
-attention core, the tail (wo_b + TP8 sum + boundary B) and the FFN's two launches, then SGLang's
-final ``post`` -- built and called as a served draft step does (``gfx950/t1/draft_stage.py``:
-``DraftStages`` and its ``forward``), on a made-up, non-zero model and steps.
+"""Check the DeepSeek-V4-Pro draft's launch chain at a width it serves (one request's block of
+6 rows; ``--batch 2``: two requests' blocks, 12 rows; TP8) on gfx950: the embedding launch, then
+for each of the three stages boundary A, the attention core, the tail (wo_b + TP8 sum + boundary
+B) and the FFN's launches (two at one request, one at two), then SGLang's final ``post`` -- built
+and called as a served draft step does (``gfx950/t1/draft_stage.py``, or ``t2``'s at two
+requests: ``DraftStages`` and its ``forward``), on a made-up, non-zero model and steps.
 
 ``check_draft_ffn.py`` checks the FFN's launches alone. This one checks what leaves every launch
 of the chain, against SGLang's ops on the launch's own inputs (so that a launch is held to its own
@@ -43,7 +44,10 @@ bound and an error is reported where it starts), and the chain's end against a r
 The steps (``STEPS``) are a request's ring as served -- 134 rows, so that the streams wrap --
 with three blocks of one request in a row (the later ones read the rows the earlier wrote; the
 third is written across the ring's end), a request's first positions, a window that fills
-inside the block, and a graph capture's warm-up (the positions argument zeros).
+inside the block, and a graph capture's warm-up (the positions argument zeros). At two requests
+a step is both requests' blocks: the second request's rows after the first's, ``SECOND``
+positions on (it is written across its ring's end at another step than the first) and on a
+ring slot of its own, each row's stream out of its own request's ring.
 
 Every bound is derived from where the two sides round (``BOUNDS``), not taken from a run, and
 every comparison prints its measured value next to its bound, also when it passes. Where an
@@ -89,8 +93,8 @@ streams are against a sublayer's output, the further the chain drifts.
 
 Exit 0: all pass; 1: a check failed.
 
-    torchrun --nproc-per-node 8 test/kernels/deepseek_v4/check_draft_chain.py [--steps 6] [--replays 30]
-    python3 test/kernels/deepseek_v4/check_draft_chain.py --dry
+    torchrun --nproc-per-node 8 test/kernels/deepseek_v4/check_draft_chain.py [--batch 2] [--steps 6] [--replays 30]
+    python3 test/kernels/deepseek_v4/check_draft_chain.py --dry [--batch 2]
     python3 test/kernels/deepseek_v4/check_draft_chain.py --drift [--stream-rms 0.3]
 """
 
@@ -123,16 +127,21 @@ import torch.distributed as dist  # noqa: E402
 from sgl_amd_mono.deepseek_v4 import draft as spec  # noqa: E402
 
 F32, F64, BF16 = ref.F32, ref.F64, ref.BF16
-ROWS = (
-    6  # a draft block's rows a request (``draft_stage.ROWS``: checked before a launch)
-)
+BLOCK = 6  # a request's draft block: its rows a step
+# the requests a step and the step's rows (``--batch``: 1, the template t1; 2, t2); the
+# template's ``draft_stage.ROWS`` is checked before a launch
+BATCH, ROWS = 1, BLOCK
 STAGES = 3
 HC = cs.HC
 SHARD = 64  # a rank's rows of the made-up vocab
 VOCAB = ref.TP * SHARD
 WINDOW = 128  # the sliding window (``draft_attn.WIN``)
-RING = WINDOW + ROWS  # a request's ring rows as served: the window and a block (134)
-SLOTS, SLOT = 3, 1  # the request slots made, the request's
+RING = WINDOW + BLOCK  # a request's ring rows as served: the window and a block (134)
+SLOTS, SLOT = 3, 1  # the request slots made; request r's is SLOT + r
+# two requests: the second's block starts so many positions after the first's. 12: its first
+# block is written across its ring's end (positions 1069 to 1074: ring rows 131 to 133, then 0
+# to 2), two steps before the first request's is; its first positions are 15 to 20
+SECOND = 12
 LAYER0 = 43  # the KV layer id of the draft's first stage (any: the made pool indexes from it)
 POSITIONS = 4096  # RoPE table rows made
 # The made sublayers' outputs against the residual streams (rms 1): the first gfx950 run of
@@ -240,7 +249,7 @@ STEP8 = 0.09  # an E4M3 step against its value: 2^-4 to 2^-3 of it
 # one value of its row the other way once in 30 such rows), or with ONE group's scale
 # moved by its largest value's bf16 step (``quant_judged``); a row that none of these
 # explains fails. Such a row is 0.3% of the rows: at most QUANT_ROWS of a comparison's 6
-# (three once in 3e6).
+# (three once in 3e6; of two requests' 12, held to the same two: three once in 2e5).
 # ROWS -- the ring rows from the stage's input: wkv (FP8), then the norm, a rounding, the
 # RoPE of the last 64 values, a rounding. A kv value that is off stays about as far off
 # behind the norm (whose own rounding adds a sixth to its square), and the values that
@@ -447,26 +456,30 @@ def make_model(rank: int, dev, experts: bool = True, stream_rms: float = 1.0) ->
 
 
 def make_steps(count: int, dev) -> list:
-    """The first ``count`` of ``STEPS``, the same on every rank: the block's token ids (a
+    """The first ``count`` of ``STEPS``, the same on every rank: the blocks' token ids (a
     shard's first and last row and the vocab's last among them), the positions argument, the
-    SWA metadata the dsv4 backend hands a step (each row's stream: the ring rows of the last
-    ``WINDOW`` positions up to its own; the rows this step writes) and, where the step does
-    not continue the one before, each stage's ring before it (rows of a served ring's scale;
-    the request's slot is ``SLOT``)."""
+    SWA metadata the dsv4 backend hands a step (each row's stream: its request's ring rows of
+    the last ``WINDOW`` positions up to its own; the rows this step writes) and, where the
+    step does not continue the one before, each stage's ring before it (rows of a served
+    ring's scale). A step's rows are ``BATCH`` requests' blocks, one after the other: request
+    r's block starts ``SECOND`` r positions after the step's first, in the slot ``SLOT`` + r."""
     steps = []
     for n, made in enumerate(STEPS[:count]):
         g = torch.Generator(device=dev).manual_seed(6100 + 17 * n)
         first, continues = made["first"], bool(made.get("continues"))
-        at = first + torch.arange(ROWS, device=dev, dtype=torch.int64)
+        firsts = [first + SECOND * r for r in range(BATCH)]
+        block = torch.arange(BLOCK, device=dev, dtype=torch.int64)
+        at = torch.cat([f + block for f in firsts])
+        slot = SLOT + torch.arange(BATCH, device=dev).repeat_interleave(BLOCK)
         ids = torch.randint(0, VOCAB, (ROWS,), generator=g, device=dev)
         ids[:4] = torch.tensor([0, SHARD - 1, SHARD, VOCAB - 1], device=dev)
         idx = torch.zeros(ROWS * WINDOW, dtype=torch.int32, device=dev)
         ptr = torch.zeros(ROWS + 1, dtype=torch.int32, device=dev)
         end = 0
         for t in range(ROWS):
-            p = first + t
+            p, own = int(at[t]), int(slot[t])
             keys = torch.arange(max(0, p + 1 - WINDOW), p + 1, device=dev)
-            idx[end : end + len(keys)] = (SLOT * RING + keys % RING).to(torch.int32)
+            idx[end : end + len(keys)] = (own * RING + keys % RING).to(torch.int32)
             end += len(keys)
             ptr[t + 1] = end
         rings = None
@@ -481,14 +494,14 @@ def make_steps(count: int, dev) -> list:
         steps.append(
             {
                 "n": n,
-                "first": first,
+                "first": " / ".join(str(f) for f in firsts),
                 "what": made["what"],
                 "continues": continues,
                 "ids": ids.to(torch.int64).contiguous(),
                 "positions": (torch.zeros_like(at) if made.get("warmup") else at),
                 "idx": idx,
                 "ptr": ptr,
-                "loc": (SLOT * RING + at % RING).to(torch.int32).contiguous(),
+                "loc": (slot * RING + at % RING).to(torch.int32).contiguous(),
                 "rings": rings,
             }
         )
@@ -2225,13 +2238,19 @@ class Tapped:
         return out
 
 
+def ffn_outs(ds) -> list:
+    """The stages' FFN outputs: the chain's own buffers at one request, the FFN launch's
+    runtime's at two (``t2/draft_ffn.DraftFfn.out``)."""
+    return ds.f if BATCH == 1 else ds.ffn.out
+
+
 def outputs(ds, backend, x4) -> dict:
     """What a step's launches leave behind, by the chain's names (the launches' own buffers)."""
     out = {"x4": x4, "embed.x4": ds.embed.x4}
     for i in range(STAGES):
         out.update(zip((f"s{i}.{k}" for k in A_KEYS), ds.st[i]["hb"].outs["A"]))
         out.update(zip((f"s{i}.{k}" for k in B_KEYS + ("attn_out",)), ds.B[i]))
-        out[f"s{i}.ffn"] = ds.f[i]
+        out[f"s{i}.ffn"] = ffn_outs(ds)[i]
         out[f"s{i}.ring"] = backend.rings[i]
     return out
 
@@ -2239,7 +2258,7 @@ def outputs(ds, backend, x4) -> dict:
 def poison(ds) -> None:
     """Every output buffer of the chain filled with one byte: what an earlier step left cannot
     stand in for a value this one did not write."""
-    bufs = [ds.embed.x4, ds.qlora, ds.kv, ds.q, ds.o, ds.woa, *ds.f]
+    bufs = [ds.embed.x4, ds.qlora, ds.kv, ds.q, ds.o, ds.woa, *ffn_outs(ds)]
     for i in range(STAGES):
         bufs += [*ds.B[i], *ds.st[i]["hb"].outs["A"]]
     for t in bufs:
@@ -2272,7 +2291,15 @@ class Watch:
 
 
 def main() -> int:
+    global BATCH, ROWS
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--batch",
+        type=int,
+        default=1,
+        choices=(1, 2),
+        help="requests a step (x 6 rows): the batch's template (t1: one request, t2: two)",
+    )
     ap.add_argument(
         "--steps",
         type=int,
@@ -2311,6 +2338,10 @@ def main() -> int:
         help="seconds without progress after which a rank says where it is and exits",
     )
     args = ap.parse_args()
+    BATCH, ROWS = args.batch, args.batch * BLOCK
+    if BATCH == 2:
+        # the FFN launch of two requests reads a bf16 gate bias alone (check_draft_ffn.py)
+        cdf.BIASES = (BF16,) * len(cdf.BIASES)
     if args.dry:
         return dry(args)
     if args.drift:
@@ -2327,11 +2358,15 @@ def main() -> int:
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.deepseek_v4 import layer_state
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import draft_stage
 
+    template = spec.TEMPLATE_OF[BATCH]
+    draft_stage = importlib.import_module(
+        f"sgl_amd_mono.deepseek_v4.gfx950.{template}.draft_stage"
+    )
     if draft_stage.ROWS != ROWS:
         sys.exit(
-            f"check_draft_chain: a draft block of {draft_stage.ROWS} rows, not {ROWS}"
+            f"check_draft_chain: {template}'s draft step is {draft_stage.ROWS} rows, "
+            f"not {ROWS}"
         )
     cf.serve_like_sglang()
     mhc_calls = noted(count_mhc_calls)
@@ -2348,7 +2383,10 @@ def main() -> int:
         if rank == 0:
             print(text, flush=True)
 
-    say("draft chain: making the draft and the steps")
+    say(
+        f"draft chain: {BATCH} request(s) a step ({ROWS} rows), the template {template}'s "
+        "launches; making the draft and the steps"
+    )
     model = make_model(rank, dev)
     steps = make_steps(args.steps, dev)
     backend = Backend(steps[0], dev)
@@ -2376,7 +2414,20 @@ def main() -> int:
     torch.cuda.synchronize()
     dist.barrier(group=group)
     core, routes = [], []
-    da, run_ffn = ds.da, ds.ffn.run_ffn
+    # the FFN's call and its route, by template: one request's two launches behind
+    # ``run_ffn`` (the route read back with ``last_route``), two requests' one launch behind
+    # ``DraftFfn.run`` (the route in the launch's own outputs)
+    ffn_call = "run_ffn" if BATCH == 1 else "run"
+    da, run_ffn = ds.da, getattr(ds.ffn, ffn_call)
+
+    def last_route():
+        if BATCH == 1:
+            return ds.ffn.last_route(dev)
+        return ds.ffn.ids, ds.ffn.w
+
+    def tap(on: bool) -> None:
+        ds.da = Tapped(da, keep_core) if on else da
+        setattr(ds.ffn, ffn_call, tapped_ffn if on else run_ffn)
 
     def keep_core():
         core.append(
@@ -2395,7 +2446,7 @@ def main() -> int:
     def tapped_ffn(*a, **kw):
         out = run_ffn(*a, **kw)
         torch.cuda.synchronize()
-        routes.append(tuple(t.clone() for t in ds.ffn.last_route(dev)))
+        routes.append(tuple(t.clone() for t in last_route()))
         return out
 
     fails, eager, worst, notes = [], [], {}, []
@@ -2407,7 +2458,7 @@ def main() -> int:
             say(f"{head}: the launches")
             core.clear()
             routes.clear()
-            ds.da, ds.ffn.run_ffn = Tapped(da, keep_core), tapped_ffn
+            tap(True)
             # the rings before the step: its own, or what the launches' last step left (the
             # reference chain's: what its own last step left)
             backend.load(step, None if step["continues"] else step["rings"])
@@ -2419,7 +2470,7 @@ def main() -> int:
             dist.barrier(group=group)  # the ranks enter the launches together
             x4 = ds.forward(backend.ids, backend.positions, None)
             torch.cuda.synchronize()
-            ds.da, ds.ffn.run_ffn = da, run_ffn
+            tap(False)
             live = outputs(ds, backend, x4)
             mine = ref.snapshot(live)
             eager.append(mine)
@@ -2471,7 +2522,7 @@ def main() -> int:
                         if "FAIL" in line:
                             print(line, flush=True)
         except Exception as e:  # noqa: BLE001 (said with its place, then the verdict)
-            ds.da, ds.ffn.run_ffn = da, run_ffn
+            tap(False)
             fails.append(f"{head} (rank {rank}): {type(e).__name__}: {e}")
             print(
                 f"{head} rank {rank}, at {watch.where!r}: {type(e).__name__}: {e}\n"
@@ -2585,7 +2636,10 @@ def main() -> int:
     if int(flag.item()):
         say(f"draft chain FAILED ({int(flag.item())} failures over the ranks)")
         return 1
-    say(f"draft chain ALL PASS ({len(steps)} steps, {STAGES} stages, {world} ranks)")
+    say(
+        f"draft chain ALL PASS ({len(steps)} steps of {BATCH} request(s), {STAGES} stages, "
+        f"{world} ranks)"
+    )
     return 0
 
 

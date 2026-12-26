@@ -78,12 +78,19 @@ class TestMonoDeepseekV4Kernels(CustomTestCase):
     def test_draft_ffn(self):
         self._check("check_draft_ffn", "--replays", "100")
 
+    def test_draft_ffn_of_two_requests(self):
+        # the draft's FFN at two requests a step: one launch (the template t2)
+        self._check("check_draft_ffn", "--batch", "2", "--replays", "100")
+
 
 class TestMonoDeepseekV4DraftRouteCheck(CustomTestCase):
     def test_the_route_check_sees_a_changed_route_without_a_gpu(self):
-        cmd = [sys.executable, str(CHECKS / "check_draft_ffn.py"), "--dry"]
-        result = subprocess.run(cmd, timeout=600)
-        self.assertEqual(result.returncode, 0, "check_draft_ffn --dry")
+        for batch in ("1", "2"):
+            cmd = [sys.executable, str(CHECKS / "check_draft_ffn.py"), "--dry"]
+            result = subprocess.run(cmd + ["--batch", batch], timeout=600)
+            self.assertEqual(
+                result.returncode, 0, f"check_draft_ffn --dry --batch {batch}"
+            )
 
 
 if __name__ == "__main__":

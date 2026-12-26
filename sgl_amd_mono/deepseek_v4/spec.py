@@ -29,6 +29,14 @@ SGLang's own forward with each decoder layer in two span launches that read
 SGLang's weights in place (``layer_launch.py``); nothing is packed for it. Every
 other server -- a plain decode, another verify width, PD disaggregation, ... --
 runs the one-launch layer described above.
+
+Which of the two it is, is decided in the spec's model check, on every rank of a
+load, before SGLang reads the spec's widths (``_decision_then_reasons``). A rank
+decided for the span launches also routes two requests' verify step, 14 rows
+(``_Dsv4MonoSpec.widths``): there every layer but the model's first runs its two
+launches, and the first runs SGLang's own layer forward. The launcher, which reads
+the widths in a process that checked no
+model, and every other server see the one-launch layer's widths.
 """
 
 from __future__ import annotations
@@ -76,6 +84,7 @@ SGLANG_READS = {
         "DeviceLimits",
         "Feature",
         "MonoSpec",
+        "MonoSpec.widths(isa)",
         "Numerics",
         "NumericsKind",
         "Requirements",
@@ -480,12 +489,14 @@ def _build(model, hf_config, ctx):
     from sgl_amd_mono.deepseek_v4.gfx950.weights import Checkpoint
 
     log = logging.getLogger(__name__)
-    serves, why = layer_launch.serves(model, hf_config)
+    serves, why = layer_launch.decided(model, hf_config)
     if serves:
-        # one request's DSpark verify of 7 rows: each layer in two span launches
+        # DSpark verify steps of 7 rows a request: each layer in two span launches
         return layer_launch.build(model, hf_config, ctx)
     if _tokens_per_request() > 1:
-        log.info(
+        # a condition that could not be read is how a change in SGLang shows
+        log.log(
+            logging.WARNING if layer_launch.unread(why) else logging.INFO,
             "DeepSeek-V4 monokernels: the verify steps run the one-launch layer (%s)",
             "; ".join(why),
         )
@@ -523,7 +534,29 @@ def _build(model, hf_config, ctx):
     return _Built(model, runner)
 
 
-SPEC = MonoSpec(
+def _decision_then_reasons(model, hf_config, copies: dict) -> list[str]:
+    """The model check, as SGLang runs it on every rank of a load before it reads the
+    spec's widths: the ranks' decision which forward this server's verify steps run
+    (``layer_launch.serves``: it is no reason and adds none), then the load's
+    refusals as they were."""
+    layer_launch.serves(model, hf_config)
+    return _model_disable_reasons(model, hf_config, copies)
+
+
+class _Dsv4MonoSpec(MonoSpec, frozen=True):
+    """The spec's widths on the server at hand. ``devices`` declares the one-launch
+    layer's widths, which every server routes. A server whose verify steps were
+    decided for the span launches (in the model check, before SGLang reads the
+    widths) also routes the two-request verify step. Wherever no such decision
+    stands -- the launcher, which sizes the decode graphs' capture list from the
+    widths; a tool; any other server -- the widths are ``devices``' own."""
+
+    def widths(self, isa: str) -> tuple[int, ...]:
+        widths = super().widths(isa)
+        return widths + tuple(w for w in layer_launch.more_widths() if w not in widths)
+
+
+SPEC = _Dsv4MonoSpec(
     name="deepseek_v4_hip",
     devices={
         "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(8,), resident_blocks=BLOCKS)
@@ -562,7 +595,7 @@ SPEC = MonoSpec(
         },
     ),
     numerics=NUMERICS,
-    model_disable_reasons=_model_disable_reasons,
+    model_disable_reasons=_decision_then_reasons,
     build=_build,
     api_version=1,  # SGLang's MONOKERNEL_API_VERSION
     config_disable_reasons=_config_disable_reasons,

@@ -9,11 +9,18 @@ starts, refuses and builds as it did
 before ``layer_launch.py``, and ``CASES`` says what that is, server by server: what
 the launcher refuses, the steps SGLang routes, the runner the build makes.
 
+On that one server a rank also routes the two-request verify step (14 rows): the
+spec's widths hold it once the rank's model check decided for the span launches, and
+nowhere else -- not in the launcher, which sizes the decode graphs' capture list from
+the widths, and not on any other server (``TWO``).
+
 The cases are written in terms a tree without ``layer_launch.py`` has too. Run there,
 this file is the comparison: every assertion holds but those of the one server on the
-span launches, which that tree builds as any other (``SPANS``).
+span launches, which that tree builds as any other (``SPANS``). Run on a tree before
+the two-request step, every assertion holds but those of that step.
 """
 
+import logging
 import sys
 import types
 from dataclasses import dataclass
@@ -36,6 +43,12 @@ try:
     from sgl_amd_mono.deepseek_v4 import layer_state as ls
 except ImportError:  # a tree before the span launches
     ll = ls = None
+try:
+    from sgl_amd_mono.deepseek_v4 import draft as dr
+except ImportError:  # a tree before the draft's spec
+    dr = None
+# a tree whose one server on the span launches routes the two-request verify step too
+TWO = getattr(ll, "more_widths", None) is not None
 
 TP, LAYERS = 8, 61
 # DeepSeek-V4-Pro-0813's config.json, as SGLang holds it
@@ -264,8 +277,10 @@ def _table(layer, table, ratio=None):
 
 
 def _model(case):
-    """The target model as the build reads it: each layer's attention and MoE."""
+    """The target model as the build reads it: each layer's attention and MoE (and
+    what the spec's own model check reads: the mHC scheme and a layer's RoPE table)."""
     layers = []
+    rope = torch.empty((dsv4._max_seq(PRO), 32), dtype=torch.complex64, device="meta")
     for i in range(LAYERS):
         ratio = PRO.compress_ratios[i]
         hashed = i < 3  # the first layers route by the token id
@@ -296,8 +311,12 @@ def _model(case):
         )
         layer = NS(self_attn=attn, mlp=mlp, use_fused_mhc_post_pre=True)
         _tensors(layer, ratio, hashed)
+        attn.freqs_cis = rope  # every position of the context (no storage)
         layers.append(layer)
-    return NS(model=NS(layers=layers), forward=lambda *a, **k: "sglang's forward")
+    return NS(
+        model=NS(layers=layers, hc_pre_from_prev_sublayer=False, hc_head_fn=object()),
+        forward=lambda *a, **k: "sglang's forward",
+    )
 
 
 @pytest.fixture
@@ -308,8 +327,10 @@ def server(monkeypatch):
     import sglang.srt.runtime_context as rc
 
     def stand(case):
-        if ll is not None:  # no target was decided in this process yet
-            monkeypatch.setattr(ll, "_DECIDED", None, raising=False)
+        for module in (ll, dr):  # no model was decided in this process yet
+            if module is not None:
+                monkeypatch.setattr(module, "_DECIDED", None, raising=False)
+                monkeypatch.setattr(module, "_WHY", [], raising=False)
         monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", "0")
         monkeypatch.setenv("SGLANG_USE_AITER", "1")
         monkeypatch.delenv("AITER_FORCE_A8W4", raising=False)
@@ -389,12 +410,304 @@ def test_the_launcher_refuses_what_it_refused(server, case):
 
 @pytest.mark.parametrize("case", CASES, ids=_id)
 def test_sglang_routes_the_steps_it_routed(server, case):
+    """The widths as the launcher reads them, in a process that checked no model: the
+    list it sizes the decode graphs' capture list from."""
     server(case)
     assert dsv4.SPEC.widths("gfx950") == (1, 2, 4, 7, 8)
     assert _routed(dsv4.SPEC, case.tokens or 1) == case.steps
     if case.tokens and not case.refused:
         # a verify step of two or more requests is past every width: SGLang's forward
         assert not [requests for requests, _ in case.steps if requests > 1]
+
+
+# ---------------------------------------------------------------------------------
+# a rank's load, as SGLang makes it: the spec's model check, its widths, its build
+# ---------------------------------------------------------------------------------
+TWO_REQUESTS = ((1, 7), (2, 7))  # the one server's verify steps of 7 rows a request
+GRAPHS = (1, 2, 3, 4, 5, 6, 7, 8)  # the decode graphs' batch sizes of these servers
+
+
+def _sglang_load(monkeypatch, model, hf_config=PRO, graphs=GRAPHS):
+    """SGLang's own load of ``model`` on this rank (the pinned SGLang's
+    ``install_monokernel_forward``): the spec found for its architecture, the spec's
+    model check, its widths, its build on them and the dispatch installed on the
+    model. The GPU, the other ranks (which say what this one says) and the server's
+    published configuration are stood in for; of the spec, its expert bank's bytes.
+    Returns (the context the build was handed, the steps the dispatch routes)."""
+    import sglang.srt.runtime_context as rc
+
+    binding = pytest.importorskip("sglang.srt.kernel_plugins.amd.binding")
+    sgl_amd_mono.register_specs()
+    monkeypatch.setattr(binding, "_backend", lambda: sgl_amd_mono.BACKEND)
+    # (SGLang hands the backend to it since the XPU monokernels; earlier it took none)
+    monkeypatch.setattr(binding, "device_isa", lambda backend=None: "gfx950")
+    monkeypatch.setattr(binding, "_gather_tp", lambda said: [said])
+    monkeypatch.setattr(binding, "get_spec", lambda: rc.get_spec())
+    decode = NS(backend="full" if graphs else binding.Backend.DISABLED, bs=graphs)
+    graph = NS(cuda_graph_config=NS(decode=decode))
+    monkeypatch.setattr(binding, "get_exec", lambda: NS(graph=graph))
+    monkeypatch.setattr(binding, "get_device", lambda: NS(watchdog_timeout=300.0))
+    # the attention backend a routed step runs on, which the dispatch reads at the first
+    backend = NS(decode_attention_backend_str="dsv4")
+    monkeypatch.setattr(binding, "attention_backends", lambda: (None, "dsv4"))
+    monkeypatch.setattr(binding, "get_attn_backend", lambda: backend)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    gpu = NS(multi_processor_count=256)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: gpu)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a: 0)
+    monkeypatch.setattr(dsv4, "_expert_reasons", lambda *a: [])
+    handed, make = [], binding.BuildContext
+
+    def context(**kw):
+        handed.append(make(**kw))
+        return handed[-1]
+
+    monkeypatch.setattr(binding, "BuildContext", context)
+    binding.install_monokernel_forward(
+        model=model, hf_config=hf_config, capture_tail_hooks=[]
+    )
+    served, _ = vars(model)["_monokernel_unread_metadata"]
+    (ctx,) = handed
+    return ctx, tuple(sorted((k.batch_size, k.tokens_per_request) for k in served))
+
+
+def _step(model, requests, tokens):
+    """The model's forward, as SGLang left it after the load, on a verify step of
+    that many requests (a decode step at 1 token a request)."""
+    mode = NS(is_decode=lambda: tokens == 1, is_target_verify=lambda: tokens > 1)
+    ids = torch.empty(requests * tokens, dtype=torch.int64, device="meta")
+    batch = NS(forward_mode=mode, batch_size=requests, input_ids=ids)
+    return model.forward(ids, "positions", batch)
+
+
+def _spans_built(monkeypatch):
+    """``layer_launch.build`` recorded: the (model, config, context) of each call."""
+    spans = []
+
+    def build(*args):
+        spans.append(args)
+        return NS(forward=lambda plan, *a, **k: "the span launches' forward")
+
+    monkeypatch.setattr(ll, "build", build)
+    return spans
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if not c.refused], ids=_id)
+def test_a_ranks_load_routes_the_steps_it_routed(server, monkeypatch, case):
+    """What SGLang's own load routes on each server the launcher starts: the steps it
+    routed, built for those rows -- and on the one server on the span launches, the
+    two-request verify step beside the one-request one."""
+    server(case)
+    spans = _spans_built(monkeypatch) if ll is not None else []
+    model = _model(case)
+    theirs = model.forward
+    if not case.steps:
+        # no width holds whole requests of 5 or 6 rows: SGLang refuses the load
+        with pytest.raises(ValueError, match="has no width for this server's steps"):
+            _sglang_load(monkeypatch, model)
+        assert model.forward is theirs and spans == [] and Runner.made == []
+        return
+    ctx, routed = _sglang_load(monkeypatch, model)
+    steps = TWO_REQUESTS if case in SPANS and TWO else case.steps
+    assert routed == steps
+    assert ctx.widths == tuple(requests * tokens for requests, tokens in steps)
+    if case in SPANS:
+        assert [(a[0] is model, a[2] is ctx) for a in spans] == [(True, True)]
+        assert Runner.made == []
+        assert _step(model, 1, 7) == "the span launches' forward"
+    else:
+        # the one-launch layer, built at the rows it was: no span launch
+        (runner,) = Runner.made
+        assert runner.built == list(ctx.widths) and spans == []
+        assert max(ctx.widths) <= 8
+    if case.tokens:
+        # SGLang's dispatch on the model: a verify step of two requests is the model's
+        # own forward but on the one server, where it is the build's; three are its own
+        two = (
+            "the span launches' forward"
+            if case in SPANS and TWO
+            else "sglang's forward"
+        )
+        assert _step(model, 2, case.tokens) == two
+        assert _step(model, 3, case.tokens) == "sglang's forward"
+    # the launcher's widths are not this rank's: a process that checked no model
+    # reads the spec's own (the decision is this process's alone)
+    if ll is not None:
+        monkeypatch.setattr(ll, "_DECIDED", None, raising=False)
+    assert dsv4.SPEC.widths("gfx950") == (1, 2, 4, 7, 8)
+
+
+@pytest.mark.skipif(not TWO, reason="a tree before the two-request verify step")
+@pytest.mark.parametrize("graphs", [(1,), (1, 3, 4), ()], ids=str)
+def test_the_one_servers_load_routes_two_requests_where_a_graph_holds_them(
+    server, monkeypatch, graphs
+):
+    """SGLang routes a width a captured decode graph has (every width without
+    graphs): a server whose graphs have no batch of two requests routes one request's
+    step alone, as before the two-request step."""
+    (case,) = SPANS
+    server(case)
+    spans = _spans_built(monkeypatch)
+    ctx, routed = _sglang_load(monkeypatch, _model(case), graphs=graphs)
+    assert routed == (TWO_REQUESTS if not graphs else ONE)
+    assert ctx.widths == ((7, 14) if not graphs else (7,)) and len(spans) == 1
+
+
+@pytest.mark.skipif(not TWO, reason="a tree before the two-request verify step")
+def test_a_verify_step_of_three_or_four_requests_is_never_built_or_routed(
+    server, monkeypatch
+):
+    """Two requests a step is the widest verify step the launches take. On the one
+    server a rank's load is handed the widths of one and of two requests alone: 21
+    and 28 rows -- three and four requests -- are in no list, no template stands
+    for them, and SGLang's dispatch leaves such a step on the model's own forward."""
+    from sgl_amd_mono.deepseek_v4 import draft, draft_sampler
+
+    (case,) = SPANS
+    server(case)
+    spans = _spans_built(monkeypatch)
+    model = _model(case)
+    ctx, routed = _sglang_load(monkeypatch, model)
+    assert ll.serving() and routed == TWO_REQUESTS and ctx.widths == (7, 14)
+    assert len(spans) == 1  # one build, handed those two widths
+    assert not {21, 28} & set(dsv4.SPEC.widths("gfx950"))
+    assert ll.STEP_WIDTHS == (7, 14) and draft.STEP_WIDTHS == (6, 12)
+    for module in (ll, draft, draft_sampler):
+        assert sorted(module.TEMPLATE_OF) == [1, 2]
+    for requests in (3, 4):
+        assert _step(model, requests, 7) == "sglang's forward"
+
+
+@pytest.mark.skipif(not TWO, reason="a tree before the two-request verify step")
+@pytest.mark.parametrize("case", [c for c in CASES if not c.refused], ids=_id)
+def test_the_model_check_decides_and_refuses_nothing_of_its_own(
+    server, monkeypatch, case
+):
+    """The spec's model check is the load's refusals as they were -- the list itself,
+    of the arguments SGLang handed it -- on every server; the decision it makes first
+    is no reason. A check that raises still raises, after the decision."""
+    server(case)
+    refusals, seen = ["the load's refusal"], []
+    monkeypatch.setattr(
+        dsv4, "_model_disable_reasons", lambda *a: seen.append(a) or refusals
+    )
+    votes = []
+    agree = ll._agree
+    monkeypatch.setattr(
+        ll, "_agree", lambda ok, group: votes.append(ok) or agree(ok, group)
+    )
+    model, copies = _model(case), {"a": "copy"}
+    assert dsv4.SPEC.model_disable_reasons(model, PRO, copies) is refusals
+    ((a, b, c),) = seen
+    assert a is model and b is PRO and c is copies and copies == {"a": "copy"}
+    # a DSpark server's rank votes once, whatever it found (a plain decode server's
+    # never); the one server alone is decided for
+    voted = [case in SPANS] if case.tokens else []
+    assert votes == voted and ll.serving() is (case in SPANS)
+    assert dsv4.SPEC.widths("gfx950") == (1, 2, 4, 7, 8) + (
+        (14,) if ll.serving() else ()
+    )
+
+    def raises(*a):
+        raise RuntimeError("the checkpoint cannot be read")
+
+    monkeypatch.setattr(dsv4, "_model_disable_reasons", raises)
+    with pytest.raises(RuntimeError, match="the checkpoint cannot be read"):
+        dsv4.SPEC.model_disable_reasons(model, PRO, copies)
+    assert votes == voted * 2
+
+
+@pytest.mark.skipif(not TWO, reason="a tree before the two-request verify step")
+@pytest.mark.parametrize(
+    "broken, said",
+    [
+        ("model_blockers", "the model's conditions cannot be read: KeyError: 'wq_b'"),
+        (
+            "server_blockers",
+            "the server's configuration cannot be read: KeyError: 'wq_b'",
+        ),
+    ],
+)
+def test_a_condition_that_cannot_be_read_is_decided_no_and_refuses_nothing(
+    server, monkeypatch, broken, said
+):
+    """A condition of the server or of the model that raises does not pass: the rank
+    votes no, SGLang's load goes on, and the one-launch layer is built for one
+    request's step, as on a server the span launches do not take."""
+    (case,) = SPANS
+    server(case)
+    votes = []
+    monkeypatch.setattr(ll, "_agree", lambda ok, group: votes.append(ok) or ok)
+
+    def raises(*a):
+        raise KeyError("wq_b")
+
+    monkeypatch.setattr(ll, broken, raises)
+    model = _model(case)
+    ctx, routed = _sglang_load(monkeypatch, model)
+    assert ll.decided(model, PRO) == (False, [said])
+    assert routed == ONE and ctx.widths == (7,) and len(Runner.made) == 1
+    assert votes == [False]  # one vote a load: the build made none
+
+
+@pytest.mark.skipif(not TWO, reason="a tree before the two-request verify step")
+def test_a_process_without_its_tp_group_raises_and_decides_nothing(server, monkeypatch):
+    """The TP group is read unguarded: a process that is no rank of a server (a
+    tool) raises there and makes no vote, and no decision stands for the widths
+    or for the build (a rank that answered "no" without the vote would leave a
+    server's other ranks waiting in it)."""
+    import sglang.srt.runtime_context as rc
+
+    (case,) = SPANS
+    server(case)
+    monkeypatch.setattr(ll, "_agree", lambda ok, group: pytest.fail("a vote was made"))
+    parallel = rc.get_parallel()
+    monkeypatch.setattr(
+        rc, "get_parallel", lambda: NS(tp_size=TP, tp_rank=0, attn_dp_size=1)
+    )
+    with pytest.raises(AttributeError, match="tp_group"):
+        ll.serves(_model(case), PRO)
+    assert ll._DECIDED is None and not ll.serving()
+    assert dsv4.SPEC.widths("gfx950") == (1, 2, 4, 7, 8)
+    monkeypatch.setattr(rc, "get_parallel", lambda: parallel)
+
+
+@pytest.mark.skipif(not TWO, reason="a tree before the two-request verify step")
+def test_a_build_that_was_not_validated_first_is_the_one_request_servers(
+    server, monkeypatch
+):
+    """SGLang validates a load, reads the widths, then builds. Were the widths read
+    before the model check, they are the spec's own: the rank routes one request's
+    step, and its build -- which then decides -- is the one before the two-request
+    step. Nothing is refused."""
+    (case,) = SPANS
+    server(case)
+    spans = _spans_built(monkeypatch)
+    votes = []
+    monkeypatch.setattr(ll, "_agree", lambda ok, group: votes.append(ok) or ok)
+    # the widths first: no decision stands
+    assert dsv4.SPEC.widths("gfx950") == (1, 2, 4, 7, 8)
+    assert _routed(dsv4.SPEC, 7) == ONE
+    model = _model(case)
+    ctx = NS(widths=(7,), copies={}, deadline_s=60.0, isa="gfx950")
+    built = dsv4._build(model, PRO, ctx)
+    assert votes == [True] and [a[2] for a in spans] == [ctx] and Runner.made == []
+    assert built.forward(None) == "the span launches' forward"
+    # and the model check after it finds the same and refuses nothing more
+    monkeypatch.setattr(dsv4, "_model_disable_reasons", lambda *a: [])
+    assert dsv4.SPEC.model_disable_reasons(model, PRO, {}) == []
+    assert votes == [True, True] and ll.serving()
+
+
+@pytest.mark.skipif(not TWO, reason="a tree before the two-request verify step")
+def test_the_spec_is_monospec_but_for_its_widths():
+    """The spec's class overrides ``widths`` and nothing else of SGLang's MonoSpec:
+    SGLang finds, validates and builds it as any spec."""
+    cls = type(dsv4.SPEC)
+    assert issubclass(cls, registry.MonoSpec) and cls is not registry.MonoSpec
+    assert [name for name in vars(cls) if not name.startswith("__")] == ["widths"]
+    assert cls.__struct_fields__ == registry.MonoSpec.__struct_fields__
+    assert dsv4.SPEC.devices["gfx950"].widths == (1, 2, 4, 7, 8)
 
 
 # ---------------------------------------------------------------------------------
@@ -585,6 +898,26 @@ def test_a_server_condition_that_cannot_be_read_does_not_pass(server, monkeypatc
 
 
 @pytest.mark.skipif(ll is None, reason="a tree before the span launches")
+def test_a_reason_that_could_not_be_read_is_told_from_one_that_was_read():
+    """``layer_launch.unread`` picks the reasons of a condition SGLang did not answer
+    -- each text the decisions give for one -- and no reason that was read."""
+    for reason in (
+        "the attention DP size cannot be read",
+        "the MoE all-to-all backend cannot be read",
+        "the experts' placement cannot be read",
+        "layers 0-60: the compress state ring's write pad cannot be read",
+        "the server's configuration cannot be read: KeyError: 'wq_b'",
+        "the model's conditions cannot be read: KeyError: 'wq_b'",
+        "the draft's conditions cannot be read: KeyError: 'stages'",
+    ):
+        assert ll.unread([reason]) and ll.unread([LOCATION, reason])
+    for reason in (LOCATION, DISPATCH.format("static"), REDUNDANT.format(2)):
+        assert not ll.unread([reason])
+    assert not ll.unread([])
+    assert not ll.unread(["another rank does not take the span launches"])
+
+
+@pytest.mark.skipif(ll is None, reason="a tree before the span launches")
 @pytest.mark.parametrize(
     "broken, said",
     [
@@ -596,11 +929,12 @@ def test_a_server_condition_that_cannot_be_read_does_not_pass(server, monkeypatc
     ],
 )
 def test_a_condition_that_raises_is_a_reason_not_a_failed_start(
-    server, monkeypatch, broken, said
+    server, monkeypatch, caplog, broken, said
 ):
     """A condition of the server or of the model that raises does not pass and does
     not end the build: the rank votes no and builds the one-launch layer, as on a
-    server the span launches do not take."""
+    server the span launches do not take -- and says so at WARNING, where a
+    condition that was read is said at INFO."""
     (case,) = SPANS
     server(case)
     votes = []
@@ -613,11 +947,15 @@ def test_a_condition_that_raises_is_a_reason_not_a_failed_start(
     monkeypatch.setattr(ll, broken, raises)
     model = _model(case)
     ctx = NS(widths=(7,), copies={}, deadline_s=60.0, isa="gfx950")
-    built = dsv4._build(model, PRO, ctx)
+    with caplog.at_level(logging.INFO):
+        built = dsv4._build(model, PRO, ctx)
     (runner,) = Runner.made
     assert type(built) is dsv4._Built and built.runner is runner
     assert votes == [False] and ll.serving() is False
     assert ll.serves(model, PRO) == (False, [said])
+    # the kind of reason a change in SGLang gives: the build's line is a WARNING
+    (line,) = [r for r in caplog.records if "one-launch layer" in r.getMessage()]
+    assert line.levelname == "WARNING" and said in line.getMessage()
 
 
 @pytest.mark.skipif(ll is None, reason="a tree before the span launches")
@@ -659,7 +997,9 @@ def test_the_servers_step_is_read_as_the_spec_reads_it(server, monkeypatch):
     getattr(ls, "layout_blockers", None) is None,
     reason="a tree before the layout of the launches' tensors",
 )
-def test_a_model_loaded_another_way_keeps_the_one_launch_layer(server, monkeypatch):
+def test_a_model_loaded_another_way_keeps_the_one_launch_layer(
+    server, monkeypatch, caplog
+):
     """The one server's model in another layout, or on another code path of SGLang's
     layer, is not the model the launches were built on."""
     (case,) = SPANS
@@ -672,13 +1012,18 @@ def test_a_model_loaded_another_way_keeps_the_one_launch_layer(server, monkeypat
         model = _model(case)
         change(model.model.layers)
         ok, why = ll.serves(model, PRO)
-        built = dsv4._build(model, PRO, ctx)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            built = dsv4._build(model, PRO, ctx)
         assert (
             ok is False
             and spans == []
             and Runner.made.pop().kw["tokens_per_request"] == 7
         )
         assert built is not None
+        # a condition that was read: the build says why at INFO
+        (line,) = [r for r in caplog.records if "one-launch layer" in r.getMessage()]
+        assert line.levelname == "INFO" and "; ".join(why) in line.getMessage()
         return why
 
     # one layer's wq_b in its rows' order, where the launch reads aiter's shuffle
@@ -826,6 +1171,41 @@ def test_the_one_servers_draft_builds_its_kernels(server, monkeypatch, meta, cas
     assert asked == [1] and built.hosts == {1: "host"}
     # and routes the draft steps' metadata launch: its own, not the verify steps'
     assert meta.drafts == [True]
+
+
+@pytest.mark.parametrize(
+    "case", [c for c in CASES if c.tokens and c.steps and not c.refused], ids=_id
+)
+def test_a_ranks_load_of_the_draft_routes_the_steps_it_routed(
+    server, monkeypatch, meta, case
+):
+    """SGLang loads a target, then its draft. What its own load routes of the draft's
+    steps on each DSpark server the launcher starts: one request's block -- and on
+    the one server on the span launches, two requests' blocks beside it. A host is
+    asked for on that server alone, for each batch it routes."""
+    spec = _draft_spec()
+    if spec is None:
+        pytest.skip("a tree without a spec for the draft: its forward is not touched")
+    server(case)
+    _spans_built(monkeypatch)
+    asked = []
+    host = NS(build=lambda model, hf_config, ctx, batch: asked.append(batch) or "host")
+    monkeypatch.setattr(dr, "_host_module", lambda batch: host)
+    _sglang_load(monkeypatch, _model(case))  # the target, as SGLang loads it first
+    model, config = _draft(case), NS(**{**vars(PRO), **DRAFT})
+    ctx, routed = _sglang_load(monkeypatch, model, hf_config=config)
+    rows = case.tokens - 1
+    two = case in SPANS and TWO
+    assert routed == (((1, rows), (2, rows)) if two else ((1, rows),))
+    assert ctx.widths == tuple(requests * rows for requests, rows in routed)
+    # a host a routed batch: one request's block, and on a tree with the template of
+    # two requests, two requests' blocks
+    assert asked == ([1, 2] if two else [1] if case in SPANS else [])
+    assert meta.drafts == ([True] if case in SPANS else [])
+    # the launcher's widths are not this rank's
+    for module in (ll, dr):
+        monkeypatch.setattr(module, "_DECIDED", None, raising=False)
+    assert spec.widths("gfx950") == tuple(range(1, 9))
 
 
 # ---------------------------------------------------------------------------------

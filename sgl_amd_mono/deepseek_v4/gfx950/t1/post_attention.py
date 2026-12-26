@@ -10,7 +10,7 @@ epoch's move) so that a layer launch can run it as one of its stages:
     ``dsv4_attn_back_a_mx_s7``).
 ``tail`` (224 + S tasks, all resident)
     wo_b of ``o`` on slice u < 224 (columns 32 u .. 32 u + 31), the TP8 two-shot sum of the slice's block
-    (the boundary's sentinel protocol, the ``agd`` all-gather kept for the row tasks), boundary B's slice stage; row
+    (the boundary's sentinel protocol, the all-gather kept for the row tasks), boundary B's slice stage; row
     task 224 + t: boundary B's row stage of row t (``stages/attn_back_mhc.py``; the stage launches:
     ``dsv4_attn_back_mhc_s7_g1_*``) -> B.residual, B.x, B.post, B.comb (+ attn_out).
 
@@ -191,10 +191,8 @@ TAIL_ARGS = (
 
 
 def tail_opts(S: int, opts=None):
-    """``build_wob_mhc``'s option resolution (the v2 / agd / arw path, red2 up to 14 rows, rd from 21)."""
+    """``build_wob_mhc``'s option resolution (red2 up to 14 rows, rd from 21)."""
     opts = dict(opts or {})
-    opts.setdefault("v2", 1)
-    assert int(opts["v2"]) == 1 and not int(opts.get("xr", 0)), "the v2 / agd path only"
     opts["dist"] = 0
     rd = MA.rd_of(S, opts)
     opts["rd"] = int(rd)
@@ -248,7 +246,6 @@ def tail_ctx(
     o_cm=0,
     region_off=0,
     stamps=0,
-    xrow=0,
     grid=None,
     in_cm=0,
     out_cm=0,
@@ -296,15 +293,11 @@ def tail_ctx(
         "es": 0 if rd else int(opts.get("es", 1)),
         "rd": rd,
         "ps": int(opts.get("ps", 0)),
-        "v2": 1,
-        "agd": True,
-        "xrow": xrow,
         "own_o": own_o,
         "sep": int(opts.get("sep", 0)),
         "pb": 0,
         "sb": 0,
         "lr": int(opts.get("lr", 0)),
-        "arw": 1,
         "tag": (ep << 1) | 1,
         "ep": ep,
         "cta": bid,
@@ -313,7 +306,6 @@ def tail_ctx(
         "stamps": stamps,
         "mbox": a["mbox"],
         "epoch": a.get("epoch", 0),
-        "part": 0,
         "rank": rank,
         "tp": tp,
         "peer": peer,
@@ -401,8 +393,7 @@ def stage_slice_wob(c, b):
     inputs / outputs with ``c["in_cm"]`` / ``c["out_cm"]`` (``boundary_stages``)."""
     wave = c["wave"]
     cw = c["wob"]
-    if const_expr(c["agd"]):
-        MA.rearm_other(c, b)
+    MA.rearm_other(c, b)
     # wo_b's loads first (o of every row, the 32 wo_b rows), then the boundary slice's (loads complete in order)
     xs = b_x_loads_cm(cw)
     AB.pin()
@@ -434,8 +425,7 @@ def slice_wob_weights(c, b):
     re-arm of the other parity half's words and the slice's 32 wo_b rows (two tiles) -- nothing of this launch's -- so
     they are in flight while the slice waits for o; ``slice_wob_rest`` then loads o and the boundary's inputs."""
     cw = c["wob"]
-    if c["agd"]:
-        MA.rearm_other(c, b)
+    MA.rearm_other(c, b)
     wts = [AB.b_w_loads(cw, n) for n in (2 * b, 2 * b + 1)]
     AB.pin()
     return wts

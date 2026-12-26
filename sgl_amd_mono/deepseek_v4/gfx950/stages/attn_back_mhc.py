@@ -9,13 +9,14 @@
             slice CTAs 0..223 gather their block of attn_out and run the slice stage; row CTAs 224 .. 224 + S - 1
             run the row stage) -> B.residual, B.x, B.post, B.comb (+ attn_out)
 
-``build_wob_mhc`` builds the launch. The draft's tail runs it on the draft's wo_a output (``t1/draft_stage.py``);
-the layer launches run the same stages as groups of their own (``t1/post_attention.py``).
+``build_wob_mhc`` builds the launch. The draft's tail runs it on the draft's wo_a output (``t1/draft_stage.py``,
+``t2/draft_stage.py``); the layer launches run the same stages as groups of their own (``t1/post_attention.py``,
+``t2/post_attention.py``).
 
 stock: per1x128, CK wo_b, aiter CustomAllreduce, mhc_post_pre (5 launches: mhc_post_pre is two).
 
-The sum's steps and the row stage are ``mhc_boundary_ar``'s (the ``v2`` / ``agd`` / ``arw`` path); the slice
-stage is here: its partial octs come from this launch's wo_b.
+The sum's steps and the row stage are ``mhc_boundary_ar``'s; the slice stage is here: its partial octs come from
+this launch's wo_b.
 """
 
 import hashlib
@@ -51,8 +52,7 @@ def stage_slice_wob(c, b):
     then the boundary's slice stage on the gathered x."""
     wave = c["wave"]
     cw = c["wob"]
-    if const_expr(c["agd"]):
-        MA.rearm_other(c, b)
+    MA.rearm_other(c, b)
     # wo_b's loads first (o of every row, the 32 wo_b rows), then the boundary slice's (loads complete in order)
     xs = AB.b_x_loads(cw)
     AB.pin()
@@ -91,10 +91,8 @@ def run_wob(c, bid, ep, ncta):
 
 def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
     """launch(o, wob, wob_s, sym, peers, rank, res_in, post_in, comb_in, fn, scale, base, norm_w, res_out, x_out,
-    post_out, comb_out, attn_out, mbox, epoch, stamps, xrow)."""
+    post_out, comb_out, attn_out, mbox, epoch, stamps)."""
     opts = dict(opts or {})
-    opts.setdefault("v2", 1)
-    assert int(opts["v2"]) == 1 and not int(opts.get("xr", 0)), "the v2 / agd path only"
     opts["dist"] = 0
     rd = MA.rd_of(S, opts)
     opts["rd"] = int(rd)
@@ -162,7 +160,6 @@ def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
         mbox: Int64,
         epoch: Int64,
         stamps: Int64,
-        xrow: Int64,
     ):
         _ = keyed
         KM._set_lt(
@@ -205,7 +202,6 @@ def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
                 mbox,
                 epoch,
                 stamps,
-                xrow,
             )
 
     def _kwm_body(
@@ -230,7 +226,6 @@ def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
         mbox,
         epoch,
         stamps,
-        xrow,
     ):
         lds = fx.SharedAllocator().allocate(Lds).peek()
         tid = fx.Int32(fx.thread_idx.x)
@@ -264,15 +259,11 @@ def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
             "es": 0 if rd else int(opts.get("es", 1)),
             "rd": rd,
             "ps": int(opts.get("ps", 0)),
-            "v2": 1,
-            "agd": True,
-            "xrow": xrow,
             "own_o": sym + (fx.Int64((ep + 1) & 1) * fx.Int64(half)),
             "sep": int(opts.get("sep", 0)),
             "pb": 0,
             "sb": 0,
             "lr": int(opts.get("lr", 0)),
-            "arw": 1,
             "tag": (ep << 1) | 1,
             "ep": ep,
             "cta": bid,
@@ -281,7 +272,6 @@ def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
             "stamps": stamps,
             "mbox": mbox,
             "epoch": epoch,
-            "part": 0,
             "rank": rank,
             "tp": tp,
             "peer": peer,
@@ -340,7 +330,6 @@ def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
         mbox: Int64,
         epoch: Int64,
         stamps: Int64,
-        xrow: Int64,
         stream: fx.Stream = fx.Stream(None),
     ):
         _ = keyed
@@ -366,7 +355,6 @@ def build_wob_mhc(S: int, tp: int, half: int, opts: dict | None = None):
             mbox,
             epoch,
             stamps,
-            xrow,
         ).launch(grid=(grid,), block=(KM.THREADS,), stream=stream)
 
     return launch

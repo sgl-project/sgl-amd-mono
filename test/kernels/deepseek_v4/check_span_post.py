@@ -37,14 +37,22 @@ request a step) of made-up, non-zero steps:
    counts the same on every rank and no guard error word;
 2. the launch in a device graph, captured on a side stream as SGLang captures its decode
    graphs and replayed on the other steps through the same buffers, bit for bit against the
-   eager launches on those steps.
+   eager launches on those steps;
+3. at two requests a step (``--batch 2``), a request's rows against the other request's: the
+   first step's first request and the second step's second one launched in one step, where
+   each one's rows of every output must be the bytes of its own step on every rank; then
+   the two in each other's place, where the same bytes are held too: a request's rows
+   depend neither on the other request nor on the slot it is in.
 
 The layers and the steps are made here from the makers of the other checks
 (``check_cross_layer.make_layer`` / ``make_post_step``): no served model, no captured step.
 
 ``--dry``: no GPU, one process: the host built, prepared and bound on CPU (the launch replaced
 by a recorder), the steps made, and this file's own comparisons run on a route and a tuple made
-by the rule (they must pass) and on changed ones (they must fail). No reference op, no launch.
+by the rule (they must pass) and on changed ones (they must fail); at two requests a step
+also the splice of two steps' requests and the comparison of a request's rows, on tensors
+made here (the same rows pass, a changed row of the request is caught, a changed row of the
+other request is not). No reference op, no launch.
 
 Exit 0: all pass; 1: a check failed; 3: the tree has no ``post`` span (the reason is printed).
 
@@ -82,8 +90,14 @@ X_OUT_COS = spec.NUMERICS.bound("layer.x_out.cosine")
 X_OUT_REL = spec.NUMERICS.bound("layer.x_out.rel")
 
 
+# the requests a step and its rows (``--batch``: 1, the template t1; 2, t2)
+BATCH, ROWS = 1, ref.TOKENS
+
+
 def post_key(ratio: int, hashed: bool):
-    return ll.SpanKey(batch=1, preset=PRESET, ratio=ratio, hash_route=hashed, tp=ref.TP)
+    return ll.SpanKey(
+        batch=BATCH, preset=PRESET, ratio=ratio, hash_route=hashed, tp=ref.TP
+    )
 
 
 def mlp_of(state: dict) -> dict:
@@ -214,6 +228,44 @@ def judge(mine: dict, want: dict) -> dict:
     return res
 
 
+# ------------------------------------------------- two requests a step: each one's rows
+def request_rows(i: int) -> slice:
+    """The rows of a step's request ``i``: the first request's 7, then the second's."""
+    return slice(i * ref.TOKENS, (i + 1) * ref.TOKENS)
+
+
+def by_row(d: dict) -> list:
+    """The tensors of a step or of a launch's outputs that hold a row a token."""
+    return sorted(k for k, t in cl.tensors(d).items() if t.shape[:1] == (ROWS,))
+
+
+def spliced(first: dict, second: dict, swap: bool = False) -> dict:
+    """A step of two requests made of two steps: ``first``'s first request beside
+    ``second``'s second one (``swap``: behind it, as the step's second request). What is
+    not a tensor of the step's rows is ``first``'s."""
+    a, b = request_rows(0), request_rows(1)
+    step = dict(first)
+    for k in by_row(first):
+        parts = (second[k][b], first[k][a]) if swap else (first[k][a], second[k][b])
+        step[k] = torch.cat(parts).contiguous()
+    return step
+
+
+def request_differs(outs: dict, base: dict, rows: slice, base_rows: slice) -> dict:
+    """{an output whose rows ``rows`` are not, byte for byte, ``base``'s ``base_rows``:
+    how many of their elements differ and by how much at most}."""
+    found = {}
+    for k in by_row(base):
+        mine, want = outs[k][rows], base[k][base_rows]
+        if not ref.same_bytes(mine, want):
+            gap = mine.double() - want.double()
+            found[k] = (
+                f"{int((gap != 0).sum())} of {gap.numel()} elements, at most "
+                f"{float(gap.abs().max()):.3e} apart"
+            )
+    return found
+
+
 # ---------------------------------------------------------------- the launch
 def dry_layer(ratio: int, hashed: bool, rank: int, dev, seed: int) -> tuple:
     """The layer of a ``--dry`` run: ``check_cross_layer.make_layer``'s, with the experts' bank
@@ -272,7 +324,7 @@ def make_variant(
         "hashed": hashed,
         "state": state,
         "handle": host.prepare(state, meta),
-        "steps": [cl.make_post_step(g, ref.TOKENS, dev) for _ in range(max(1, trials))],
+        "steps": [cl.make_post_step(g, ROWS, dev) for _ in range(max(1, trials))],
     }
 
 
@@ -309,7 +361,19 @@ def dry(args) -> int:
             ),
             errors=lambda: [0, 0, 0],
         )
-        if not isinstance(host.built, cl.Recorder):
+        if hasattr(host, "launch"):
+            # the launch written by hand (two requests a step): its positional arguments
+            # recorded, on a runtime of plain tensors
+            z = torch.zeros(4, dtype=torch.int32)
+            host.rt = SimpleNamespace(
+                epoch=z, scratch=z, sym=1, peers=2, rank=args.rank
+            )
+
+            def record(*values, stream=None, seen=seen):
+                seen.update(enumerate(values))
+
+            host.launch = record
+        elif not isinstance(host.built, cl.Recorder):
             host.built = cl.Recorder(host.built, seen)
         else:  # a host two variants share
             host.built._into = seen
@@ -321,7 +385,7 @@ def dry(args) -> int:
             # one with a pick or a weight changed does not; a tuple against itself passes,
             # against one with a row off does not
             g = torch.Generator(device=dev).manual_seed(31 + n)
-            x = torch.randn(ref.TOKENS, ref.HIDDEN, generator=g).to(ref.BF16)
+            x = torch.randn(ROWS, ref.HIDDEN, generator=g).to(ref.BF16)
             ids_in = step["in.input_ids"]
             if v["hashed"]:
                 ids, w = table_route(mlp, x, ids_in)
@@ -339,11 +403,11 @@ def dry(args) -> int:
             ]
             tup = {
                 "ffn_out": x,
-                "B.residual": torch.randn(
-                    ref.TOKENS, cs.HC, ref.HIDDEN, generator=g
-                ).to(ref.BF16),
-                "B.post": torch.rand(ref.TOKENS, cs.HC, generator=g),
-                "B.comb": torch.rand(ref.TOKENS, cs.HC, cs.HC, generator=g),
+                "B.residual": torch.randn(ROWS, cs.HC, ref.HIDDEN, generator=g).to(
+                    ref.BF16
+                ),
+                "B.post": torch.rand(ROWS, cs.HC, generator=g),
+                "B.comb": torch.rand(ROWS, cs.HC, cs.HC, generator=g),
             }
             off = dict(tup)
             off["ffn_out"] = (x.float() * 1.3).to(ref.BF16)
@@ -359,12 +423,63 @@ def dry(args) -> int:
                 flush=True,
             )
             bad += not ok
+        if BATCH == 2 and len(v["steps"]) > 1:
+            # the comparisons of two requests a step, on the steps and on tensors made
+            # here: a splice holds each request's rows; the same rows pass; a change in
+            # the other request's rows passes; one in the request's own rows is caught
+            a, b = request_rows(0), request_rows(1)
+            one, two = v["steps"][0], v["steps"][1]
+            rowed = by_row(one)
+            unrowed = sorted(set(cl.tensors(one)) - set(rowed))
+            beside, behind = spliced(one, two), spliced(one, two, swap=True)
+            held = all(
+                ref.same_bytes(beside[k][a], one[k][a])
+                and ref.same_bytes(beside[k][b], two[k][b])
+                and ref.same_bytes(behind[k][b], one[k][a])
+                and ref.same_bytes(behind[k][a], two[k][b])
+                for k in rowed
+            )
+            g = torch.Generator(device=dev).manual_seed(47)
+            outs = {
+                "ffn_out": torch.randn(ROWS, ref.HIDDEN, generator=g).to(ref.BF16),
+                "B.post": torch.rand(ROWS, cs.HC, generator=g),
+                "route.ids": torch.randint(0, cf.ROUTED, (ROWS, cf.PICKS), generator=g),
+            }
+            other = {k: t.clone() for k, t in outs.items()}
+            other["ffn_out"][b.start + 2, 5] += 1.0
+            own = {k: t.clone() for k, t in outs.items()}
+            own["route.ids"][a.start + 3, 1] += 1
+            moved = {k: torch.cat((t[b], t[a])) for k, t in outs.items()}
+            same = not request_differs(outs, outs, a, a)
+            apart = not request_differs(other, outs, a, a)
+            caught = request_differs(own, outs, a, a)
+            placed = not request_differs(moved, outs, b, a)
+            checks = (rowed, not unrowed, held, same, apart, placed)
+            ok = all(checks) and list(caught) == ["route.ids"]
+            print(
+                f"{v['name']} two requests (dry): {len(rowed)} step tensors by row, "
+                f"others {unrowed}; a spliced step holds each request's rows: {held}; "
+                f"the same rows pass: {same}; a change in the other request's rows "
+                f"passes: {apart}; a change in the request's own rows is caught: "
+                f"{caught}; the request's rows are found in the other's place: "
+                f"{placed}",
+                flush=True,
+            )
+            bad += not ok
     print(f"span {PRESET} DRY {'OK' if not bad else 'FAILED'}", flush=True)
     return 1 if bad else 0
 
 
 def main() -> int:
+    global BATCH, ROWS
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--batch",
+        type=int,
+        default=1,
+        choices=(1, 2),
+        help="requests a step (x 7 rows): the batch's template (t1: one request, t2: two)",
+    )
     ap.add_argument(
         "--variants",
         default=",".join(VARIANTS),
@@ -385,6 +500,7 @@ def main() -> int:
         "tuples; no reference op, no launch",
     )
     args = ap.parse_args()
+    BATCH, ROWS = args.batch, args.batch * ref.TOKENS
     if args.dry:
         return dry(args)
     if "RANK" not in os.environ:
@@ -484,7 +600,7 @@ def main() -> int:
                 + "; ".join(
                     f"{k}: {ref.brief(res[k + ' vs SGLang'])}" for k in BOUNDARY
                 )
-                + f"; picks the rule's on {route.get('exact', 0)} of {ref.TOKENS} rows, "
+                + f"; picks the rule's on {route.get('exact', 0)} of {ROWS} rows, "
                 f"weights {route.get('weights', 0):.2e} off the rule"
                 + "".join(f"; {k}: {checks[k][:6]}" for k in bad)
             )
@@ -497,9 +613,57 @@ def main() -> int:
             worst["rel"] = max(worst["rel"], x.get("rel", float("inf")))
             worst["moe_cos"] = min(worst["moe_cos"], m.get("cos", 0.0))
             worst["moe_rel"] = max(worst["moe_rel"], m.get("rel", float("inf")))
-            worst["rows"] += ref.TOKENS
+            worst["rows"] += ROWS
             worst["exact"] += route.get("exact", 0)
             eager.append(got)
+
+        if BATCH == 2 and len(eager) == len(v["steps"]) > 1:
+            # a request's rows are its own: the first step's first request and the
+            # second step's second one launched in one step, each in its place (beside
+            # a request it was not launched with), then each in the other's place; a
+            # request's rows of every output against its rows in its own step's eager
+            # launch, byte for byte either way
+            a, b = request_rows(0), request_rows(1)
+            rowed, found = by_row(eager[0]), {}
+            for what, swap in (("in place", False), ("moved", True)):
+                step = spliced(v["steps"][0], v["steps"][1], swap)
+                cl.poison(handle)
+                dist.barrier(group=group)
+                outs = ref.snapshot(cl.tensors(host.run(PRESET, handle, step, {})))
+                torch.cuda.synchronize()
+                pairs = (
+                    (eager[0], b if swap else a, a),
+                    (eager[1], a if swap else b, b),
+                )
+                found[what] = {
+                    f"{k} of request {i}": d
+                    for i, (base, rows, base_rows) in enumerate(pairs)
+                    for k, d in request_differs(outs, base, rows, base_rows).items()
+                }
+            errors = host.verify(group)
+            ranks = [None] * world
+            dist.all_gather_object(ranks, found, group=group)
+            over = {
+                what: {k: d for e in reversed(ranks) for k, d in e[what].items()}
+                for what in found
+            }
+            lack = [k for k in TUPLE + ROUTE if k not in rowed]
+            say(
+                f"{name} requests apart: the first step's first request (0) and the "
+                f"second step's second one (1) launched in one step, {len(rowed)} "
+                f"outputs by row against each one's own step; each in its place, the "
+                f"outputs not the same bytes on some rank: {over['in place']}; each in "
+                f"the other's place: {over['moved']}; launch counts or errors across "
+                f"the ranks: {errors}" + (f"; NOT BY ROW {lack}" if lack else "")
+            )
+            if lack or found["in place"] or found["moved"] or errors:
+                fails.append(
+                    f"{name} (rank {rank}): a request's rows change with the other "
+                    f"request's: {found['in place']}; with its slot: {found['moved']}; "
+                    f"{errors}" + (f"; not by row: {lack}" if lack else "")
+                )
+        elif BATCH == 2:
+            say(f"{name} requests apart: not checked (it takes two steps that passed)")
 
         if args.replays and len(eager) == len(v["steps"]):
             # the launch in one graph: the other steps through the same input buffers

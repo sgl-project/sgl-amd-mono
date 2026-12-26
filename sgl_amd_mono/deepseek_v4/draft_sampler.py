@@ -5,7 +5,8 @@ offered through SGLang's draft sampler entry (the ``draft_sampler`` factory SGLa
 ``bind_dspark_draft_strategy`` asks the draft's built object for).
 
 Batch templates (a template is a directory of its own with its own runner: peer buffer, scratch, epoch): batch 1
-runs ``t1/draft_markov.py``'s launch; a block of two or more requests keeps SGLang's block.
+runs ``t1/draft_markov.py``'s launch, batch 2 ``t2/draft_markov.py``'s (``TEMPLATE_OF``); a block of three or more
+requests keeps SGLang's block.
 
 The factory runs on every rank while SGLang builds the draft graph's tail. It keeps
 SGLang's block (``lambda bs: None``) unless every rank agrees on all of: the draft is
@@ -36,7 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 
 GAMMA, DIM, TP = 6, 512, 8
 # batch -> the template whose launch serves it; any other batch: SGLang's block
-TEMPLATE_OF = {1: "t1"}
+TEMPLATE_OF = {1: "t1", 2: "t2"}
 BMAX = max(TEMPLATE_OF)
 COLS = 64  # draft_markov.COLS
 

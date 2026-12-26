@@ -263,16 +263,17 @@ MODELS = {
         # The DSpark verify steps' serving tests. The file launches its own servers,
         # one after the other, on the recipe of test/e2e/deepseek_v4_server.py (DSpark,
         # the shared expert fused; not the `args` above, which the other server
-        # checks serve): the span launches, the check hook, a stalled rank. That
-        # recipe hands its servers the draft of DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH.
+        # checks serve): the span launches, the check hook, a stalled rank at a step
+        # of one request and at a step of two. That recipe hands its servers the
+        # draft of DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH.
         # Without the variable it names no draft checkpoint: the target's has to
         # hold the draft, as deepseek-ai/DeepSeek-V4-Pro-0813 does; where it does
         # not, SGLang refuses the first server as it reads its arguments.
         "e2e_tests": ["test/e2e/test_deepseek_v4_server.py"],
-        # A healthy run of the whole file from cold caches took 39 minutes (the three
-        # servers' launches and their requests); three hours leave room for three
-        # launches that load the checkpoint slowly
-        "server_tests_timeout": 180 * 60,
+        # Healthy runs of the whole file took 30 to 43 minutes (the four servers'
+        # launches and their requests); four hours leave room for four launches that
+        # load the checkpoint slowly
+        "server_tests_timeout": 240 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # decode steps of up to 8 rows

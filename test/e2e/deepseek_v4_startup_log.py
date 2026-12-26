@@ -13,21 +13,47 @@ kinds of lines are held:
   draft's (``META_CAPTURED``), and the sampled Markov block's launch (``MARKOV``,
   which rank 0 says for the ranks).
 
-All of it at the covered width, a step of one request. A graph of more requests is
-SGLang's by design and says so in lines that are no failure here: the metadata build
-of a larger batch, a Markov block that stays SGLang's at larger batch sizes.
+All of it at the covered widths (``BATCHES``): a step of one request and a step of
+two, which differ in what a rank serves (``SERVES``) and in the launches a step makes
+(``LAUNCHES``). A graph of more requests is SGLang's by design and says so in lines
+that are no failure here: the metadata build of a larger batch, a Markov block that
+stays SGLang's at larger batch sizes.
 
-``failures(log)`` is a function of the log's text, so
-``test/unit/test_deepseek_v4_startup_log.py`` tries it on a server's own startup
-lines: whole, with each line it requires taken out, and with each fallback put in.
+``failures(log, batches)`` is a function of the log's text, so
+``test/unit/test_deepseek_v4_startup_log.py`` tries it on two servers' own startup
+lines, one that runs the launches at one request a step and one at both widths:
+whole, with each line it requires taken out, and with each fallback put in.
 """
 
 import re
 
 TOKENS = 7  # a verify step's rows a request (a DSpark block of 6 and the anchor)
-BATCHES = (1,)  # the requests a covered verify step holds
+BATCHES = (1, 2)  # the requests a covered verify step holds
 LAYERS = 61
 RANKS = 8
+
+
+def serves(layers: int = LAYERS) -> dict:
+    """What a rank serves at each batch (``layer_launch.served_line``): (the layers on
+    their two launches, how many; the layers whose second launch runs the next layer's
+    first half, how many). Two requests a step: every layer but the model's first,
+    which the build says is by design (``BY_DESIGN``), and no such launch."""
+    return {
+        1: (f"0-{layers - 1}", layers, f"0-{layers - 2}", layers - 1),
+        2: (f"1-{layers - 1}", layers - 1, "none", 0),
+    }
+
+
+def launches(layers: int = LAYERS) -> dict:
+    """The launches a step of each batch makes, by kind
+    (``layer_launch.Built._report``)."""
+    return {
+        1: {"nextPre": layers - 1, "post": layers, "pre": 1},
+        2: {"post": layers - 1, "pre": layers - 1},
+    }
+
+
+SERVES, LAUNCHES = serves(), launches()
 # every rank's startup lines: SGLang's on the routed steps, then the build's
 # (layer_launch.served_line) and each batch's first eager and first captured step
 RUNS = "monokernel deepseek_v4_hip on gfx950 runs target_verify steps of batch size "
@@ -41,10 +67,18 @@ SPAN = re.compile(
     r"(\d+) x 7 rows made span launches (.*)"
 )
 KIND = re.compile(r"(\w+) (\d+) of (\d+)")
-DRAFT_BUILT = "monokernel deepseek_v4_dspark_draft_hip: draft kernels at batches [1]"
+# the build's own word where a batch's template leaves the model's first layer to
+# SGLang's layer forward (two requests a step): nothing failed
+BY_DESIGN = (
+    "verify steps of {batch} x 7 rows by design: the model's first layer runs "
+    "SGLang's own layer forward"
+)
+DRAFT_BUILT = (
+    "monokernel deepseek_v4_dspark_draft_hip: draft kernels at batches {batches}"
+)
 DRAFT_RUNS = (
     "monokernel deepseek_v4_dspark_draft_hip on gfx950: draft steps of "
-    "batch size 1 x 6 tokens in a captured graph run the draft kernels"
+    "batch size {batch} x 6 tokens in a captured graph run the draft kernels"
 )
 META_ROUTING = "DSV4 verify metadata: routing"
 # verify_meta/glue.py, at a model's captured graph: the fused build was captured, or
@@ -111,44 +145,64 @@ def failures(log: str, batches=BATCHES, layers: int = LAYERS) -> list:
     )
     for said in FELL_BACK:
         hold(said not in log, f"a fallback's line: {said!r}")
-    # what each rank serves: every layer in its two launches, each layer's second
-    # launch but the last one's with the next layer's first half; this recipe sets
-    # none of the repository's hooks (the line lists those three alone: a harness's
-    # own variables of the package, its kernel cache's directory, are not said)
+    # what each rank serves at each covered batch (SERVES): at one request every layer
+    # in its two launches, each layer's second launch but the last one's with the next
+    # layer's first half; at two requests every layer but the first, which the build
+    # says is by design. This recipe sets none of the repository's hooks (the line
+    # lists those three alone: a harness's own variables of the package, its kernel
+    # cache's directory, are not said)
     served = SERVED.findall(log)
-    ranks = len(served)
+    ranks = len([line for line in served if int(line[0]) == batches[0]])
     hold(ranks >= RANKS, f"{ranks} rank(s) said what they serve (need {RANKS})")
-    want = (
-        "1",
-        f"0-{layers - 1}",
-        str(layers),
-        str(layers),
-        f"0-{layers - 2}",
-        str(layers - 1),
-        "first",
-        "none",
+    hold(
+        len(served) == ranks * len(batches),
+        f"{len(served)} lines of what the ranks serve, not {ranks} at each of "
+        f"{list(batches)} requests a step",
     )
+    serve = serves(layers)
     for line in served:
+        batch = int(line[0])
+        if batch not in batches:
+            # a step of another batch is not routed: no rank serves it
+            hold(False, f"a rank serves steps of {batch} requests: {line}")
+            continue
+        on, n, pairs, m = serve[batch]
+        want = (line[0], on, str(n), str(layers), pairs, str(m), "first", "none")
         hold(line == want, f"a rank serves {line}, not {want}")
+    for batch in batches:
+        if serve[batch][1] == layers:
+            continue
+        said = log.count(BY_DESIGN.format(batch=batch))
+        hold(
+            said == ranks,
+            f"{said} of {ranks} rank(s) said that at {batch} requests the model's "
+            "first layer is SGLang's by design",
+        )
     # the step's in-graph attention metadata in one launch, and the draft's kernels
     hold(META_ROUTING in log, "no rank said that the verify metadata's build is routed")
-    built = log.count(DRAFT_BUILT)
-    hold(built == ranks, f"{built} of {ranks} rank(s) built the draft's kernels")
-    # they run in the captured graphs (a draft step of one request that the kernels'
-    # entry declined would say "the draft's own forward": FELL_BACK)
-    runs = log.count(DRAFT_RUNS)
+    built = log.count(DRAFT_BUILT.format(batches=list(batches)))
     hold(
-        runs == ranks,
-        f"{runs} of {ranks} rank(s) said that the draft's steps of one request run "
-        "the draft kernels in a captured graph",
+        built == ranks,
+        f"{built} of {ranks} rank(s) built the draft's kernels at batches "
+        f"{list(batches)}",
     )
-    # each rank's first eager and first captured step of one request: every launch of
-    # the step, none handed back to SGLang's own layer, no pair left out. A captured
-    # step holds exactly its launches; the eager first step is the first-step check,
-    # which also makes the two launches each paired launch stands in for
-    steps = {}
+    # they run in the captured graphs, at each covered batch (a draft step that the
+    # kernels' entry declined would say "the draft's own forward": FELL_BACK)
+    for batch in batches:
+        runs = log.count(DRAFT_RUNS.format(batch=batch))
+        hold(
+            runs == ranks,
+            f"{runs} of {ranks} rank(s) said that the draft's steps of {batch} "
+            "request(s) run the draft kernels in a captured graph",
+        )
+    # each rank's first eager and first captured step of each covered batch: every
+    # launch of the step (LAUNCHES), none handed back to SGLang's own layer, no pair
+    # left out. A captured step holds exactly its launches; the eager first step is the
+    # first-step check, which also makes the two launches each paired launch stands in
+    # for
+    made, steps = launches(layers), {}
     for how, batch, rest in SPAN.findall(log):
-        # a step of two or more requests is not routed: it never reports launches
+        # a step of another batch is not routed: it never reports launches
         hold(
             int(batch) in batches,
             f"the first {how} step of {batch} requests made span launches",
@@ -160,7 +214,7 @@ def failures(log: str, batches=BATCHES, layers: int = LAYERS) -> list:
         kinds = {kind: (int(did), int(of)) for kind, did, of in KIND.findall(rest)}
         hold(
             {kind: of for kind, (_, of) in kinds.items()}
-            == {"nextPre": layers - 1, "post": layers, "pre": 1},
+            == made.get(int(batch), made[batches[0]]),
             f"the first {how} step's launches: {rest}",
         )
         for kind, (did, of) in kinds.items():
@@ -169,10 +223,15 @@ def failures(log: str, batches=BATCHES, layers: int = LAYERS) -> list:
                 did == of if exact else did >= of,
                 f"{kind} launches of the first {how} step: {did} of {of}",
             )
-        steps.setdefault(how, []).append(kinds)
+        steps.setdefault((how, int(batch)), []).append(kinds)
     for how in ("eager", "captured in a graph"):
-        said = len(steps.get(how, ()))
-        hold(said == ranks, f"{said} of {ranks} rank(s) said their first {how} step")
+        for batch in batches:
+            said = len(steps.get((how, batch), ()))
+            hold(
+                said == ranks,
+                f"{said} of {ranks} rank(s) said their first {how} step of {batch} "
+                "request(s)",
+            )
     # the verify metadata's one launch in both models' captured graphs, on every rank
     # (a rank whose graph holds SGLang's build says why: by design at another batch
     # size, which is no failure; at a covered one, a fallback)

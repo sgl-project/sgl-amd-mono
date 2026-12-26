@@ -1,30 +1,36 @@
 """DeepSeek-V4-Pro with --enable-amd-monokernel on MI355X, TP8, with DSpark.
 
-Verify steps of one request (7 rows) run SGLang's forward with each decoder layer
-switched to two span launches (``sgl_amd_mono/deepseek_v4/layer_launch.py``), a
-layer's second launch running the next layer's first half as well; a step of two or
-more requests is not routed and runs the normal path. The startup log is checked
-first (``deepseek_v4_startup_log.py``): every layer is on its launches on every rank,
-the first eager and the first captured step made all of them, the draft's kernels,
-the verify metadata's launch in both captured graphs and the sampled Markov block's
-launch took the steps of one request, nothing fell back and no step of another batch
-was routed, because without that every other test could pass on the normal path alone.
+Verify steps of one request (7 rows) and of two (14 rows) run SGLang's forward with
+each decoder layer switched to two span launches
+(``sgl_amd_mono/deepseek_v4/layer_launch.py``): at one request a layer's second
+launch runs the next layer's first half as well; at two requests the model's first
+layer runs SGLang's own layer forward. A step of three or more requests is not routed
+and runs the normal path. The startup log is checked first
+(``deepseek_v4_startup_log.py``): every layer a batch has launches for is on them on
+every rank, the first eager and the first captured step of each batch made all of
+them, the draft's kernels, the verify metadata's launch in both captured graphs and
+the sampled Markov block's launch took the steps of each covered batch, nothing fell
+back and no step of another batch was routed, because without that every other test
+could pass on the normal path alone.
 Then the tokens of covered steps are scored again by the normal prefill path (KL),
-at one request a step, at two (past the covered width) and on long prompts; a
-passkey planted in a long prompt is found; and GSM8K steps past the covered width
-and back.
+at one request a step, at two and on long prompts; a passkey planted in a long
+prompt is found; and GSM8K steps past the covered widths and back.
 
-Two more servers, each launched by its own test. ``TestMonokernelCheck``: the
+Three more servers, each launched by its own test. ``TestMonokernelCheck``: the
 repository's check hook without decode graphs, where every verify step of one
-request runs each layer's launches and then the layer's own forward on the same
-rows; every layer must be checked on every rank, and what the ranks' lines say is
-held to ``deepseek_v4_check_log.py``: where every rank's two routers picked the same
-experts for every row, no check may disagree and the residual streams a layer hands
-on (the spec's ``layer.x_out``) must be within the spec's bounds; the other calls,
-and how many there are, are bounded. This is the one run that compares the launches'
+request and of two runs each served layer's launches and then the layer's own forward
+on the same rows; at each request count every served layer must be checked on every
+rank, and what the ranks' lines say is held to ``deepseek_v4_check_log.py``, the
+lines of each count apart: the residual of every call, and the residual streams a
+layer hands on (the spec's ``layer.x_out``) where every rank's two routers picked the
+same experts for every row, within the spec's bounds; every row's route a best six
+by SGLang's rule; at one request a step the rest counted against the rates of the
+check runs so far, at two -- of which no whole run gives a rate yet -- counted and
+printed. This is the one run that compares the launches'
 values with SGLang's on served rows: a server with graphs checks its first step on
-a capture's all-zero warm-up. ``TestMonokernelFault``: a rank that stalls in a
-launch's wait stops every rank, and no token of the failed step reaches the client.
+a capture's all-zero warm-up. ``TestMonokernelFault``, a server a test: a rank that
+stalls in a launch's wait stops every rank, and no token of the failed step reaches
+the client, at a step of one request and at a step of two.
 
 ``DEEPSEEK_V4_PRO_MODEL_PATH`` names the checkpoint, and
 ``DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH`` the checkpoint the servers take the DSpark
@@ -34,10 +40,10 @@ deepseek-ai/DeepSeek-V4-Pro-0813 does: SGLang refuses a DSpark server without a
 draft as it reads its arguments, before it loads anything, and the failed launch's
 report holds what it said (SGLang's launcher hands a server's output to the test
 process as well).
-Loading the checkpoint takes about twenty minutes a server.
+In healthy runs a server was ready three to eleven minutes after its launch.
 ``DEEPSEEK_V4_PRO_SERVER_URL`` runs ``TestMonokernelVerify`` against a server that
 is already up (the recipe of ``deepseek_v4_server.py`` with
-``--enable-amd-monokernel``) instead of launching one, and skips the two tests that
+``--enable-amd-monokernel``) instead of launching one, and skips the two classes that
 launch their own; ``DEEPSEEK_V4_PRO_SERVER_LOG`` is that server's log file, for the
 startup check. ``DEEPSEEK_V4_PRO_CHECK_LOG`` names a file ``TestMonokernelCheck``
 leaves its server's log in and, next to it, ``<that file>.requests.json``: where each
@@ -56,11 +62,21 @@ from types import SimpleNamespace
 
 import requests
 import torch
-from deepseek_v4_check_log import TIERS, judge, log_failures, parse, tiered
+from deepseek_v4_check_log import (
+    TIERS,
+    by_requests,
+    judge,
+    log_failures,
+    not_checked,
+    parse,
+    tiered,
+)
 from deepseek_v4_check_requests import (
     check_requests,
     kind,
+    length,
     long_prompts,
+    several,
     sha256,
     tier,
 )
@@ -68,7 +84,15 @@ from deepseek_v4_server import ARGS, ENV, MODEL
 from deepseek_v4_stagger import checked_alone
 from deepseek_v4_stagger import facts as stagger_facts
 from deepseek_v4_stagger import shape, staggered
-from deepseek_v4_startup_log import BATCHES, LAYERS, RUNS, SERVED, TOKENS
+from deepseek_v4_startup_log import (
+    BATCHES,
+    FELL_BACK,
+    LAYERS,
+    RUNS,
+    SERVED,
+    SERVES,
+    TOKENS,
+)
 from deepseek_v4_startup_log import failures as startup_failures
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import compare_kl_divergence, get_input_ids
@@ -88,9 +112,8 @@ VRAM_USED = "/sys/class/drm/card*/device/mem_info_vram_used"
 VRAM_FREE, VRAM_WAIT = 4, 60
 URL = os.environ.get("DEEPSEEK_V4_PRO_SERVER_URL") or DEFAULT_URL_FOR_TEST
 LOG = os.environ.get("DEEPSEEK_V4_PRO_SERVER_LOG")
-# decode against prefill: the calls made at each step batch (4 prompts each). Two
-# requests a step are past the covered width: SGLang's own path, on the cache rows
-# covered steps wrote before
+# decode against prefill: the calls made at each step batch (4 prompts each), both
+# covered: one request a step, and two
 GROUPS = {1: 4, 2: 2}
 # 8-shot GSM8K, 200 questions, 6 at a time, on 8x MI355X; the monokernels off (five
 # calls on one server) / on (31 runs, each on its own server): 0.975 to 0.985 /
@@ -105,9 +128,10 @@ LONG_PROMPT_TOKENS = (18000, 21000, 24000, 27000)
 # the mean KL of two long prompts, as test_deepseek_v41_server.py holds the mean of its
 # four: one long prompt alone follows the text it ends in, and reads another value at
 # each send. A bound for gross failures: the launches' values are held call by call by
-# TestMonokernelCheck. On these prompts, the monokernels off (three sends) / on (five):
-# 0.0035 to 0.0047 / 0.0028 to 0.0086 for the two sent one a step, 0.0023 to 0.0049 /
-# 0.0012 to 0.0062 for the two sent together
+# TestMonokernelCheck. On these prompts, the monokernels off (six sends) / on:
+# 0.0030 to 0.0078 / 0.0028 to 0.0086 (nine sends) for the two sent one a step,
+# 0.0013 to 0.0049 / 0.0012 to 0.0042 (four sends, through the two-request launches)
+# for the two sent together
 LONG_KL_BOUND = 0.06
 # The KL test's prompts are cut at a random length a machine (kl_test_utils.get_input_ids:
 # 3000 * random.uniform(0.5, 1.5) tokens, unseeded, when a machine first builds its
@@ -125,8 +149,9 @@ PASSKEY = "4861372950"
 # the check server's staggered pair (deepseek_v4_stagger.py): the two requests' new
 # tokens; the tokens the first decodes before the second is sent, and those the second
 # has to decode after the first ended -- a 128-token compress block and a step more, so
-# a block that SGLang's steps began is closed by the launches. (Measured on 48 pairs of
-# these prompts: while the first request decodes its last 32 tokens the second decodes
+# a block that the steps of two requests began is closed by the one-request launches.
+# (Measured on 48 pairs of these prompts on SGLang's path: while the first request
+# decodes its last 32 tokens the second decodes
 # 12 to 58, which leaves it 142 or more. The pair sent here had decoded 15 to 23 when
 # its first request ended, in six runs -- five at this length, one of the two prompts
 # whole at 4,500 tokens --, which leaves it 177 or more.)
@@ -280,10 +305,10 @@ def _cut_steps(lines, layers, ranks: int) -> str:
     "needs 8 gfx950 GPUs",
 )
 class TestMonokernelVerify(CustomTestCase):
-    """DSpark verify steps: one request a step on the launches, two or more requests
-    a step on the normal path."""
+    """DSpark verify steps: one request a step and two on the launches, three or more
+    requests a step on the normal path."""
 
-    PARALLEL = 6  # GSM8K: steps past the covered width as the batch fills, and back
+    PARALLEL = 6  # GSM8K: steps past the covered widths as the batch fills, and back
 
     @classmethod
     def setUpClass(cls):
@@ -312,17 +337,17 @@ class TestMonokernelVerify(CustomTestCase):
     def test_the_covered_batches_run_the_launches(self):
         # routing is fixed at startup; without this the other tests could pass on the
         # normal path. What the log has to say on every rank, and what it must not
-        # say, is deepseek_v4_startup_log.py's: the span launches of every layer, the
-        # draft's kernels, the verify metadata's launch in the target's and the
-        # draft's captured graph, the sampled Markov block's launch, and none of a
-        # fallback's lines
+        # say, is deepseek_v4_startup_log.py's, at each covered batch: the span
+        # launches of every layer the batch has launches for, the draft's kernels, the
+        # verify metadata's launch in the target's and the draft's captured graph, the
+        # sampled Markov block's launch, and none of a fallback's lines
         self.assertEqual(startup_failures(self._log(), BATCHES, LAYERS), [])
 
     def test_covered_steps_match_prefill(self):
-        # b prompts of one call decode in steps of b requests: the covered width,
-        # then one past it (the normal path between covered steps); the re-scoring
-        # prefill is the normal path. A prompt now and then has a heavy tail on
-        # either path: a batch's bound is on the mean over several calls' prompts
+        # b prompts of one call decode in steps of b requests: the two covered
+        # widths; the re-scoring prefill is the normal path. A prompt now and then has
+        # a heavy tail on either path: a batch's bound is on the mean over several
+        # calls' prompts
         prompts, at = _prompts(), 0
         for batch, calls in GROUPS.items():
             inputs, outputs = [], []
@@ -352,7 +377,7 @@ class TestMonokernelVerify(CustomTestCase):
             model_name=MODEL,
             test_name="two long prompts, one a step",
         )
-        # then two long requests a step (past the covered width: the normal path)
+        # then two long requests a step (the other covered width)
         inputs, outputs = _decode_against_prefill(prompts[2:4], max_new_tokens=128)
         compare_kl_divergence(
             input_logprobs=inputs,
@@ -427,7 +452,14 @@ class TestMonokernelCheck(CustomTestCase):
             # without decode graphs every verify step is eager, and checked; each
             # step then runs every layer twice
             process = _launch(
-                ["--disable-decode-cuda-graph", "--watchdog-timeout", "1200"],
+                [
+                    "--disable-decode-cuda-graph",
+                    "--watchdog-timeout",
+                    "1200",
+                    # SGLang's line a decode step: how many requests it held
+                    "--decode-log-interval",
+                    "1",
+                ],
                 {"SGLANG_AMD_MONO_CHECK": "1"},
                 (out, err),
             )
@@ -451,8 +483,9 @@ class TestMonokernelCheck(CustomTestCase):
                 # natural text, each cut at a fixed length (CHECK_PROMPT_TOKENS):
                 # single prefixes, then prefixes joined end to end past the indexer's
                 # selection, the last of them the long prompt past the compressors'
-                # blocks as well. A mark after each: the log between two marks is
-                # one request's
+                # blocks as well. Then one call that carries two prompts, which decode
+                # together: verify steps of two requests. A mark after each: the log
+                # between two marks is one call's
                 for _, prompt, new_tokens in singly:
                     r = requests.post(
                         URL + "/generate",
@@ -471,9 +504,9 @@ class TestMonokernelCheck(CustomTestCase):
                     at.append([os.path.getsize(f.name) for f in (err, out)])
                 # then two requests whose arrivals are staggered: the second arrives
                 # while the first decodes, the first ends, and the second's next steps
-                # are the launches' -- another request slot than the first request's,
-                # cache rows and half-filled compress blocks that SGLang's steps of two
-                # requests wrote -- checked like every other step
+                # are the one-request launches' -- another request slot than the first
+                # request's, cache rows and half-filled compress blocks that the steps
+                # of two requests wrote -- checked like every other step
                 # (the log's length when the first request ended: the steps after
                 # it are the second request's alone)
                 marks = {}
@@ -510,7 +543,7 @@ class TestMonokernelCheck(CustomTestCase):
                     "name": name,
                     "kind": kind(name),
                     "tier": tier(prompt),
-                    "prompt_tokens": len(prompt),
+                    "prompt_tokens": length(prompt),
                     "max_new_tokens": new_tokens,
                     "sha256": sha256(prompt),
                 }
@@ -528,7 +561,7 @@ class TestMonokernelCheck(CustomTestCase):
         # (for the record, and for the node to hold against the reference list)
         print(
             "the check server's requests, by the sha256 of their token ids: "
-            f"{[(name, len(ids), new, sha256(ids)) for name, ids, new in sent]}"
+            f"{[(name, length(ids), new, sha256(ids)) for name, ids, new in sent]}"
         )
         if os.environ.get("DEEPSEEK_V4_PRO_CHECK_LOG"):
             # (the files' bytes as the server wrote them, so that the marks are
@@ -560,11 +593,11 @@ class TestMonokernelCheck(CustomTestCase):
         # the server this test means: every rank on the span launches, every call
         # checked, the decode steps eager
         served = SERVED.findall(log)
-        ranks = len(served)
+        ranks = len([line for line in served if line[0] == "1"])
         hold(ranks >= 8, f"{ranks} rank(s) said what they serve (need 8)")
         for line in served:
             hold(
-                line[2:4] == (str(LAYERS), str(LAYERS))
+                line[2:4] == (str(SERVES[int(line[0])][1]), str(LAYERS))
                 and line[6:] == ("every", "SGLANG_AMD_MONO_CHECK=1"),
                 f"a rank does not serve every layer with every call checked: {line}",
             )
@@ -576,18 +609,27 @@ class TestMonokernelCheck(CustomTestCase):
         # every layer on every rank wrote the same number of check lines, and at least
         # one. (The pair's two stretches are cut while a request runs: held below, as
         # the steps after the first request ended)
-        for segment in segments[1 : 1 + len(singly)]:
-            said = _cut_steps(
+        # (the call of two prompts decodes in steps of two requests, which every layer
+        # but the model's first serves; where one of the two ends first, the other's
+        # last steps are steps of one request)
+        two = range(LAYERS - SERVES[2][1], LAYERS)
+        for segment, (_, prompt, _) in zip(segments[1 : 1 + len(singly)], singly):
+            stretch = by_requests(
                 parse(
                     "".join(
                         b[i:j].decode(errors="replace")
                         for b, i, j in zip(files, segment["begin"], segment["end"])
                     )
-                ),
-                range(LAYERS),
-                ranks,
+                )
             )
-            hold(not said, f"the log between the marks of '{segment['name']}': {said}")
+            for held, layers in ((1, range(LAYERS)), (2, two)):
+                if held in stretch or held == (2 if several(prompt) else 1):
+                    said = _cut_steps(stretch.get(held, []), layers, ranks)
+                    hold(
+                        not said,
+                        f"the log between the marks of '{segment['name']}', steps of "
+                        f"{held} request(s): {said}",
+                    )
         # every layer checked on every rank. Values are held where the reference is
         # defined -- the residual, and x_out of a call every rank's two routers routed
         # alike -- to the spec's bounds; a row routed differently is held by its route
@@ -596,20 +638,46 @@ class TestMonokernelCheck(CustomTestCase):
         # (deepseek_v4_check_log.py says what the lines must show, and why)
         # (the lines with the segment and the tier of the request that wrote them: the
         # levels are read a tier at a time, and both tiers have to have calls)
-        lines = tiered(
+        tagged = tiered(
             b"".join(files), {"err_bytes": len(files[0]), "segments": segments}
         )
         hold(
-            len(lines) == len(parse(log)),
-            f"the log's segments hold {len(lines)} check lines and the log "
+            len(tagged) == len(parse(log)),
+            f"the log's segments hold {len(tagged)} check lines and the log "
             f"{len(parse(log))}: a mark cut a line",
         )
+        # The lines are judged by the requests their step held, each count apart
+        lines = by_requests(tagged)
+        other = {n: len(v) for n, v in lines.items() if n not in BATCHES}
+        hold(not other, f"checked calls of other request counts, by count: {other}")
         failures, facts = judge(
-            lines, bounds, range(LAYERS), ranks, _token_routed_layers(), tiers=TIERS
+            lines.get(1, []),
+            bounds,
+            range(LAYERS),
+            ranks,
+            _token_routed_layers(),
+            tiers=TIERS,
         )
         # (for the record: the judgement's rates are recomputed from these numbers)
         print(f"the check server's lines against the spec's {bounds}: {facts}")
         problems += failures
+        # two requests a step: every layer but the model's first, which runs SGLang's
+        # own forward there. A failure says which of three things it is: the harness
+        # made no such step, such steps were not routed to the launches (both:
+        # not_checked), or the routed steps' lines do not hold (the judgement).
+        # The hard tiers are held as at one request; the guards' counts and medians
+        # are printed and not held -- no whole run of such steps gives a rate yet
+        absent = not_checked(2, lines.get(2, []), two, ranks, log, FELL_BACK)
+        problems += absent
+        if not absent:
+            failures, facts2 = judge(
+                lines[2], bounds, two, ranks, _token_routed_layers(), guards=False
+            )
+            print(f"the check server's lines of two requests a step: {facts2}")
+            problems += [
+                f"THE CHECKED CALLS OF 2 REQUESTS A STEP DO NOT HOLD: {said}"
+                for said in failures
+            ]
         # ... every cross-layer launch was its two launches bit for bit, and no call
         # fell back: no rank said that the launches did not take a call they are
         # built for, that a post launch ran without the next layer's pre, or that a
@@ -633,7 +701,7 @@ class TestMonokernelCheck(CustomTestCase):
         # ended
         hold(len(marks) == 2, "the first request's end was not marked in the log")
         problems += checked_alone(
-            parse(after_first),
+            by_requests(parse(after_first)).get(1, []),
             tokens["second_steps_after_first_ended"],
             range(LAYERS),
             ranks,
@@ -682,7 +750,10 @@ class TestMonokernelCheck(CustomTestCase):
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 
-    def test_a_stalled_rank_stops_the_server_without_tokens(self):
+    def _stalled(self, text) -> str:
+        """The server started with rank 1's launches stalled, asked for ``text`` (a prompt,
+        or the prompts of one call: a step of that many requests): no token of it reaches
+        the client and the server stops; its log."""
         # once 5000 launches of a family that sums the ranks have run (the start-up's
         # checks and captures are a few hundred), rank 1 stalls at that launch's first
         # wait; at half the watchdog every rank stops
@@ -706,7 +777,7 @@ class TestMonokernelFault(CustomTestCase):
                     r = requests.post(
                         URL + "/generate",
                         json={
-                            "text": "Write a long essay about lighthouses.",
+                            "text": text,
                             "sampling_params": {
                                 "max_new_tokens": 2048,
                                 "temperature": 0,
@@ -715,7 +786,10 @@ class TestMonokernelFault(CustomTestCase):
                         },
                         timeout=600,
                     )
-                    ok = r.status_code == 200 and r.json().get("text")
+                    # a prompt's answer, or one a prompt of the call
+                    body = r.json() if r.status_code == 200 else []
+                    answers = body if isinstance(body, list) else [body]
+                    ok = any(answer.get("text") for answer in answers)
                 except requests.RequestException:
                     ok = False
                 self.assertFalse(ok, "a failed step's tokens reached the client")
@@ -740,8 +814,37 @@ class TestMonokernelFault(CustomTestCase):
                     self.assertIn(
                         "an illegal memory access was encountered", log, log[-2000:]
                     )
+                return log
             finally:
                 _stop(process)
+
+    def test_a_stalled_rank_stops_the_server_without_tokens(self):
+        self._stalled("Write a long essay about lighthouses.")
+
+    def test_a_rank_stalled_at_a_step_of_two_requests_stops_the_server(self):
+        # two prompts of one call decode together from their first step, so the launches
+        # that reach 5000 are those of two requests a step (one request's ran at start-up
+        # alone). Which launch stopped is read from the log, not assumed: ROCm names the
+        # kernel of each rank's fault, and a fault-injection build's name says so
+        log = self._stalled(
+            [
+                "Write a long essay about lighthouses.",
+                "Write a long essay about harbours.",
+            ]
+        )
+        stopped = sorted(set(re.findall(r"kernel: (dsv4_\w+)\]", log)))
+        self.assertTrue(
+            stopped, "the log names no kernel at the faults: which launch stopped?"
+        )
+        for name in stopped:
+            self.assertIn("_fault1_1_5000", name, stopped)
+            # a kernel of the two-request template: a step of one request stopped none
+            self.assertTrue(name.startswith("dsv4_t2_"), stopped)
+        # and the post launch of two requests (the one written by hand) among them: the
+        # stalled rank's own, or the one its peers stop in, waiting for its sums
+        self.assertTrue(
+            any(n.startswith("dsv4_t2_post2_s14_") for n in stopped), stopped
+        )
 
 
 if __name__ == "__main__":

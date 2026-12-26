@@ -8,13 +8,18 @@ it, by the server:
 | --- | --- | --- |
 | plain decode (no speculative decoding) | 1, 2, 4, 7 or 8 rows | one launch a decoder layer (`gfx950/kernels/`, `gfx950/runner.py`) |
 | DSpark at 8 tokens a request | 8 rows: one request's verify | the one-launch layer |
-| DSpark at 7 tokens a request (a block of 6), [the server the span launches stand in for](#which-server-runs-the-span-launches) | 7 rows: one request's verify | SGLang's forward with each decoder layer in two span launches (`layer_launch.py`: [Span launches](#span-launches-of-a-dspark-verify-step)) |
+| DSpark at 7 tokens a request (a block of 6), [the server the span launches stand in for](#which-server-runs-the-span-launches) | 7 rows: one request's verify; 14 rows: two requests' | SGLang's forward with each decoder layer in two span launches (`layer_launch.py`: [Span launches](#span-launches-of-a-dspark-verify-step)); at two requests the model's first layer runs SGLang's own layer forward |
 | DSpark at 7 tokens a request, any other server | 7 rows: one request's verify | the one-launch layer |
 
-Every other step of the target model runs SGLang's own code: prefill, and a verify step of two or more requests.
-Beside the span launches the DSpark draft model's steps of one request run the draft's kernels, in captured
-graphs alone ([The DSpark draft](#the-dspark-draft)); on every other server, and at an eager step, the draft runs
-its own forward.
+Every other step of the target model runs SGLang's own code: prefill, and a verify step of more requests than
+the table says (two or more on the one-launch layer, three or more on the span launches).
+Beside the span launches the DSpark draft model's steps of one request and of two run the draft's kernels, in
+captured graphs alone ([The DSpark draft](#the-dspark-draft)); on every other server, and at an eager step, the
+draft runs its own forward.
+
+A step's request count has its template, a directory of kernels of its own (`TEMPLATE_OF`): `gfx950/t1/` for one
+request a step, `gfx950/t2/` for two. What follows describes a launch at one request; where two requests differ it
+says so, and [Two requests a step](#two-requests-a-step) lists the differences together.
 
 ## Span launches of a DSpark verify step
 
@@ -38,15 +43,16 @@ The embedding, the indexer's scoring and top-k, the sparse attention, the head, 
 captures stay SGLang's code on SGLang's state. A CUDA graph records the launches the switched layers make, so a
 replay runs no Python. A step SGLang does not route here never enters this forward.
 
-On a server on the span launches, a step that is no replay -- every step of a server without decode graphs, a
-graph's warm-up and capture, a first-step check -- calls each of these launches through one compiled dispatch.
-FlyDSL traces a plain `@flyc.jit` call again on every call: a span's launcher is compiled at its first launch and
-its `CompiledFunction` called from then on (`gfx950/t1/assembler.py`), and the launches a host calls by themselves
--- the draft's boundary, tail and FFN launches, the Markov block, the step's metadata -- go through AITER's
-`_run_compiled` the same way (`compiled.py`). What a trace costs has been measured on a build host's CPU alone, in
-FlyDSL's compile-only mode: 0.06 to 0.55 s for each of those six; on the device, `check_draft_ffn.py` prints the
-host's time in a stage's two launches at the first step and after it. The one-launch layer that every other server
-builds (`gfx950/runner.py`, unchanged here) still calls its launcher plainly.
+On a server on the span launches, a step that is no replay -- every step of a server without decode graphs, a graph's
+warm-up and capture, a first-step check -- calls each of these launches through one compiled dispatch. FlyDSL traces a
+plain `@flyc.jit` call again on every call: a span's launcher is compiled at its first launch and its
+`CompiledFunction` called from then on (`gfx950/t1/assembler.py`, and `t2`'s copy), and the launches a host calls by
+themselves -- the draft's boundary, tail and FFN launches, the Markov block, the step's metadata, and two requests'
+hand-written `post` -- go through AITER's `_run_compiled` the same way (`compiled.py`). What a trace costs has been
+measured on a build host's CPU alone, in FlyDSL's compile-only mode: 0.06 to 0.55 s for each of the six launches of
+one request a step (two requests' launches were not timed; a one-request `post` span traces in about a second there);
+on the device, `check_draft_ffn.py` prints the host's time in a stage's launches at the first step and after it. The
+one-launch layer that every other server builds (`gfx950/runner.py`, unchanged here) still calls its launcher plainly.
 
 The launches read SGLang's weights in place (`layer_state.py` hands a launch's `prepare` the layer's parameters and
 buffers by their names in SGLang's module). A weight a launch reads in another layout is copied once at `prepare`
@@ -68,14 +74,22 @@ layer's `pre`, bit for bit: the layer's 4-tuple, the pre's outputs and the cache
 
 ### Which server runs the span launches
 
-`layer_launch.serves` decides it at the build, alike on every rank: from the server's configuration, which every
-rank reads the same, and from what each rank finds of its model, agreed over the TP group. A plain decode server
-is not such a server, and no rank of one makes a collective for the decision. On a DSpark server every rank makes
-the decision's one CPU vote whatever it found -- a reason of the server, a reason of its model, or a condition that
-raised while it was read, which does not pass -- so the ranks make the same collectives. A condition that cannot be
-read is a reason, never a failed start: the server builds the one-launch layer. Two reads are not conditions and are
-made unguarded: the server's step, which says whether there is a vote at all (as `spec.py` reads it), and the TP
-group the vote is made over.
+`layer_launch.serves` decides it, alike on every rank: from the server's configuration, which every rank reads the
+same, and from what each rank finds of its model, agreed over the TP group. The decision is made in the spec's model
+check, which SGLang runs on every rank at a load before it reads the spec's widths and builds (`spec.py`); the build
+reads it (`layer_launch.decided`). A plain decode server is not such a server, and no rank of one makes a collective
+for the decision. On a DSpark server every rank makes the decision's one CPU vote whatever it found -- a reason of
+the server, a reason of its model, or a condition that raised while it was read, which does not pass -- so the ranks
+make the same collectives. A condition that cannot be read is a reason, never a failed start: the server builds the
+one-launch layer. Two reads are not conditions and are made unguarded: the server's step, which says whether there is
+a vote at all (as `spec.py` reads it), and the TP group the vote is made over. The check itself returns the load's
+refusals as they were: the decision is no reason and refuses no server.
+
+The spec's widths follow the decision (`spec.py`'s `widths`, as `kimi_k3/spec.py`'s do its server): the one-launch
+layer's (1, 2, 4, 7, 8) everywhere, and 14 -- two requests' verify step -- on a rank whose model check decided for
+the span launches. The launcher reads the widths in a process that checked no model, so the decode graphs' capture
+list it resolves is what it was on every server; a build that SGLang did not validate first decides at the build,
+with the widths it was handed (one request's step alone).
 
 | what | the span launches are built for |
 | --- | --- |
@@ -89,11 +103,15 @@ group the vote is made over.
 | every tensor a launch reads in place | the layout that server loads it in: shape, dtype and the loader's marks -- aiter's preshuffled FP8 weights, the format of a scale (`layer_state.TENSORS`, `layer_state.layout_blockers`) |
 | SGLang's cache pools | each one contiguous buffer a layer, read and written in place at base + row x row width: the unified KV pool and its rope pool, the compressors' state rings, a CSA layer's index-K buffers. Which rows is the step's metadata's to say (the request's slot, the tokens' slots); the launches keep no state of a request. They do not ask whether `--enable-unified-memory` is set, which would replace these pools with one buffer split dynamically: SGLang refuses that flag for DeepSeek-V4 at startup |
 
-A DSpark server that is not this one builds the one-launch layer and says why at INFO (`the verify steps run the
-one-launch layer (...)`: the condition, and for a model's the layers it holds for). What the launcher and the load
-refuse is the spec's, the same for both forwards. Four conditions are read through an accessor of SGLang's, and
-where the accessor does not answer the condition does not pass: the attention DP size, the MoE all-to-all backend,
-the experts' placement, a layer's compress state ring's write pad. Such a server keeps the one-launch layer. The
+A DSpark server that is not this one builds the one-launch layer and says why (`the verify steps run the one-launch
+layer (...)`: the condition, and for a model's the layers it holds for): at INFO for a condition that was read, at
+WARNING for one that could not be read (`layer_launch.unread`), the kind of reason a change in SGLang gives. SGLang's
+default log format prints no level, so the two read alike in a default log; the level keeps the line in a log of
+`--log-level warning` and marks it under a logging configuration that prints levels (`SGLANG_LOGGING_CONFIG_PATH`).
+What the launcher and the load refuse is the spec's, the same for both forwards. Four conditions are read through
+an accessor of SGLang's, and where the accessor does not answer the condition does not pass: the attention DP size,
+the MoE all-to-all backend, the experts' placement, a layer's compress state ring's write pad. A condition that
+raises does not pass either. Such a server keeps the one-launch layer. The
 other conditions read attributes of SGLang's modules; an attribute a module does not have is read as that option
 being absent, and `test/unit/test_contract.py` holds SGLang's source to each name.
 
@@ -173,8 +191,9 @@ What is fail-stop, and not survived:
   (`peer_setup.py`, `ExchangeFailed`). What a rank does by itself for those launches comes before the set-ups and is
   voted there: the embedding's, the tail's and the FFN's launches built and compiled (the FFN's down launch on the
   geometry its peer buffer will have, which the row class and the TP size give; its set-up holds the buffer to it), the
-  other launches' compile, the buffers and weight copies, the Markov weights' layout. A handshake the peer buffer
-  itself refuses is every rank's refusal;
+  other launches' compile, the buffers and weight copies, the Markov weights' layout. (The FFN of two requests a step
+  is one launch, built and compiled with the rank's own work; its runtime allocates its scratch and its outputs
+  inside its set-up.) A handshake the peer buffer itself refuses is every rank's refusal;
 - at start-up, an exception inside the sampler's check of its launch against SGLang's block: the check's launches
   exchange between the ranks, so a rank cannot leave it for the others to agree on;
 - at start-up, the two reads the decision makes unguarded: the server's step (`verify_tokens`, read as `spec.py`
@@ -242,31 +261,34 @@ with decode CUDA graphs compares nothing ...`).
 
 ## The DSpark draft
 
-`draft.py` is the spec of the draft model (`DeepseekV4ForCausalLMDSpark`). Where its decision holds (below) it
-builds the draft's kernels for a step of one request, a block of 6 rows (`gfx950/t1/draft_host.py`): the embedding in
-one launch, each of the draft's three stages in five launches (`draft_stage.py`), and the sampled Markov block in one
-launch (`draft_sampler.py`, which SGLang's draft strategy asks the built draft for). Each rank logs `draft kernels
-at batches [1]`.
+`draft.py` is the spec of the draft model (`DeepseekV4ForCausalLMDSpark`). Where its decision holds (below) it builds
+the draft's kernels for a step of one request, a block of 6 rows (`gfx950/t1/draft_host.py`), and for a step of two
+(`gfx950/t2/draft_host.py`): the embedding in one launch, each of the draft's three stages in five launches (four at
+two requests, whose FFN is one launch: `draft_stage.py`), and the sampled Markov block in one launch
+(`draft_sampler.py`, which SGLang's draft strategy asks the built draft for). Each rank logs `draft kernels at batches
+[1, 2]`.
 
 The draft's kernels run in captured graphs alone; an eager draft step is the draft's own forward:
 
 - **The recipe's server (decode CUDA graphs).** The draft's kernels run in the captured graphs; each rank logs, at a
-  step's first capture, `draft steps of batch size 1 x 6 tokens in a captured graph run the draft kernels`. The first
-  routed step is the graph capture's warm-up. The ranks first agree on the embedding, which SGLang attaches to the
-  draft after the build: each rank reads the layout of its own shard, and a vocabulary that one rank's shard holds
-  padded (129,279 tokens at TP 8: the last rank's alone) is SGLang's embedding on every rank, said once a rank (`draft
-  embedding: SGLang's runs on every rank ...`); the answer is kept for the capture. Then the step runs the draft's own
-  forward and the kernels on the same rows;
-  the ranks agree, or the draft runs its own forward for the life of the process. The warm-up's batch says that no row
-  is a real token and SGLang's sums over the ranks return zeros on it, so no value is compared there -- the check
-  holds that every value the kernels wrote is finite and that no launch set a guard word, and its line says `values
-  not compared`. The sampler checks itself against SGLang's block bit for bit on every rank before the graphs are
-  captured, and keeps SGLang's where it differs. A draft step that is neither a capture nor a capture's warm-up -- an
-  eager step of real tokens; none is expected at one request a step -- runs the draft's own forward, and each rank
-  says so, each reason at its first step: WARNING `draft steps of batch size 1 x 6 tokens run the draft's own forward
-  (<the reason>); said at this rank's first such step`. The reason is the call's arguments (SGLang's eager path passes
-  `pp_proxy_tensors`, and the kernels' entry takes a graph capture's call alone) or the step (`an eager step of real
-  tokens: the draft's kernels run in captured graphs alone`).
+  step's first capture, `draft steps of batch size 1 x 6 tokens in a captured graph run the draft kernels` (`2 x 6`
+  for a step of two requests, whose host is checked by itself). The first routed step is the graph capture's warm-up.
+  The ranks first agree on the embedding, which SGLang attaches to the draft after the build: each rank reads the
+  layout of its own shard, and a vocabulary that one rank's shard holds padded (129,279 tokens at TP 8: the last
+  rank's alone) is SGLang's embedding on every rank, said once a rank (`draft embedding: SGLang's runs on every rank
+  ...`); the answer is kept for the capture, and each host takes the vote for its own launch. Then the step runs the
+  draft's own forward and the kernels on the same rows; the ranks agree, or the draft runs its own forward for the
+  life of the process. The
+  warm-up's batch says that no row is a real token and SGLang's sums over the ranks return zeros on it, so no value is
+  compared there -- the check holds that every value the kernels wrote is finite and that no launch set a guard word,
+  and its line says `values not compared`. The sampler checks itself against SGLang's block bit for bit on every rank
+  before the graphs are captured, and keeps SGLang's where it differs. A draft step that is neither a capture nor a
+  capture's warm-up -- an eager step of real tokens; none is expected on a server that captures its decode steps --
+  runs the draft's own forward, and each rank says so, each reason at its first step: WARNING `draft steps of batch
+  size 1 x 6 tokens run the draft's own forward (<the reason>); said at this rank's first such step` (`2 x 6` at two
+  requests). The reason is the call's arguments (SGLang's eager path passes `pp_proxy_tensors`, and the kernels' entry
+  takes a graph capture's call alone) or the step (`an eager step of real tokens: the draft's kernels run in captured
+  graphs alone`).
 - **A server without decode CUDA graphs.** No draft kernel is built. The draft's build decides it from the server's
   configuration, alike on every rank, and each rank logs `the draft's own forward (the server captures no decode
   CUDA graph: the draft's kernels run in captured graphs alone, and an eager draft step is the draft's own
@@ -281,13 +303,15 @@ What holds the values of the draft's kernels:
 
 - kernel tests, each launch against the SGLang operator it stands in for, on the launch's own inputs.
   `test/kernels/test_deepseek_v4_draft_kernels.py` with `deepseek_v4/check_draft_chain.py` builds and calls the chain
-  of a draft step as `DraftStages` does, on a made-up draft at the declared width (a block of 6 rows, TP8), and holds
+  of a draft step as `DraftStages` does, on a made-up draft at the widths the draft serves (a block of 6 rows and,
+  with `--batch 2`, two requests' blocks: 12 rows, the two-request template's launches; TP8), and holds
   what leaves each launch: the embedding bit for bit; a stage's boundaries against SGLang's fused mHC boundary and
   against the unfused steps SGLang's draft stage runs there; the attention core step by step against a float64
   transcription of `DSparkAttention.forward`; the tail's sum over the ranks; the FFN's route against SGLang's rule and
   its output against `aiter.fused_moe`; then the step in a graph replay, bit for bit. With
   `deepseek_v4/check_draft_markov.py`: the sampled Markov block against SGLang's sampling steps, tokens and step
-  logits bit for bit, blocks with ties and with NaN logits among them. The FFN launches also in
+  logits bit for bit, blocks with ties and with NaN logits among them, at one request a block and at two. The FFN
+  launches also in
   `test/kernels/test_deepseek_v4_kernels.py` with `deepseek_v4/check_draft_ffn.py` (eager and in a graph replay) and
   `deepseek_v4/check_ffn.py` (the experts' bodies). Each bound is derived from where the two sides round and is
   printed beside its reading; the bounds of the launches' outputs are the draft spec's `Numerics`, which the tests read;
@@ -323,11 +347,12 @@ rests on two more premises -- the ranks' draft tokens are the same and within th
 above zero a token is the one drawn from the step logits and the noise stream that are kept -- which its
 bit-for-bit self-check against SGLang's block at bind holds on every rank.
 
-`draft.serves` decides it at the draft's build, alike on every rank (one CPU vote a rank beside the span launches,
-whatever the rank found of its draft; a condition that cannot be read does not pass and is no failed start). The
-draft's kernels are built beside the
-target's span launches alone: SGLang builds a target before its draft, and the draft's build asks what the target of
-its process was decided for (`layer_launch.serving`), not the target model itself.
+`draft.serves` decides it in the draft spec's model check, alike on every rank (one CPU vote a rank beside the span
+launches, whatever the rank found of its draft; a condition that cannot be read does not pass and is no failed
+start), and the draft's build reads it (`draft.decided`); a draft decided for its kernels also routes two requests'
+blocks (12 rows). The draft's kernels are built beside the target's span launches alone:
+SGLang loads a target before its draft, and the draft's decision asks what the target of its process was decided
+for (`layer_launch.serving`), not the target model itself.
 
 | what | the draft's kernels are built for |
 | --- | --- |
@@ -339,7 +364,8 @@ its process was decided for (`layer_launch.serving`), not the target model itsel
 | the draft's attention backend | `dsv4`, whose unified KV the launches read: the server's, unless `--speculative-draft-attention-backend` names another, which keeps the draft on its own forward. The draft runner's backend is read again at the first routed step; another one there keeps the draft's own forward for the life of the process (WARNING `the draft's stages stay SGLang's at batch 1 (...)`). The draft's spec asks no backend of the launcher or of SGLang's binding, so no server is refused for it |
 
 On any other server, and for any other draft, the spec builds no kernel and every draft step is the draft's own
-forward; each rank logs `the draft's own forward (<the reasons, a stage's with its stages>)`.
+forward; each rank logs `the draft's own forward (<the reasons, a stage's with its stages>)`, at WARNING where a
+condition of the draft could not be read and at INFO otherwise.
 
 The table of a stage's layouts states what the draft's launches read; unlike the target's, it has not been held
 against a served draft's recorded state yet. Under `SGLANG_AMD_MONO_CHECK=1` the build logs each stage as SGLang
@@ -352,8 +378,8 @@ check hook's server is one), and where the draft alone is not what its kernels w
 reverse cannot: a target on the one-launch layer never stands beside the draft's kernels. A draft step of two or
 more requests runs the draft's own forward and SGLang's sampler.
 
-`verify_meta/` writes the in-graph attention metadata of a verify step and of a draft step of one request in one
-launch each, in place of SGLang's about 60 small launches. The build of the span launches routes the verify steps to
+`verify_meta/` writes the in-graph attention metadata of a verify step and of a draft step, of one request or of
+two, in one launch each, in place of SGLang's about 60 small launches. The build of the span launches routes the verify steps to
 it, the build of the draft's kernels the draft steps. It must give SGLang's metadata bit for bit: the first eager
 call of each kind that hands raw metadata -- a graph capture's warm-up -- runs both builds and compares every
 tensor, and the ranks agree there, in one CPU collective that every rank makes whatever it found by itself (a
@@ -375,7 +401,7 @@ settings, change no launch and are not listed.
 | --- | --- | --- |
 | `SGLANG_AMD_MONO_CHECK` | unset | `1`: every eager call of a served layer is checked against the layer's own forward, logged and counted, and no layer is switched off; for a server with `--disable-decode-cuda-graph` (with decode graphs the only eager calls are a capture's warm-up, and the build warns that the hook compares nothing) |
 | `SGLANG_AMD_MONO_TIMELINE` | unset | `1`: the spans are built with their timeline stamps, which `span_host.dump_timelines` writes out; other kernels than the served ones |
-| `SGLANG_AMD_MONO_FAULT_INJECT` | unset | `rank:site:after`: the fail-stop tests' stall of that rank's `post` or cross-layer launch at the wait `site`, once `after` launches of the family have run. Read when the template is imported and built into every rank's kernel (a span's kernel is one build for all the ranks; it is armed by the launch's rank argument): other kernels than the served ones |
+| `SGLANG_AMD_MONO_FAULT_INJECT` | unset | `rank:site:after`: the fail-stop tests' stall of that rank's launch at the wait `site`, once `after` launches of its family have run: the span launches of one request a step and of two, and of two requests the draft's FFN launch. Read when the template is imported and built into every rank's kernel (a span's kernel is one build for all the ranks; it is armed by the launch's rank argument): other kernels than the served ones, by key and by name (`..._fault<rank>_<site>_<after>`) |
 
 The new code reads no other variable of its own. Which server runs the span launches is decided from the server's
 configuration, three of SGLang's switches among it, read through SGLang's `envs`: `SGLANG_USE_AITER`,
@@ -391,21 +417,61 @@ configuration, three of SGLang's switches among it, read through SGLang's `envs`
 | `span_host.py` | a span's launch behind the host protocol `layer_launch.py` drives: the template's assembler, the family runtime, the groups' binders |
 | `compiled.py` | a launch a host calls by itself at a step, compiled once (AITER's `_run_compiled`) |
 | `peer_setup.py` | a set-up that exchanges with the other ranks: what a rank does by itself comes before it and is voted; a rank's failure inside it is raised and stops the server |
-| `gfx950/entry.py` | the template of a step batch (`t1`: one request) |
+| `gfx950/entry.py` | the entry of a layer's stage launches (one request a step) |
 | `gfx950/t1/layer_host.py`, `assembler.py`, `span_plan.py`, `span_runtime.py` | the span hosts of one request a step and the layer assembler: the segment table, the groups placed on the resident grid, the family runtime |
 | `gfx950/t1/pre_boundary.py`, `pre_front.py`, `pre_compressor.py`, `pre_binders.py`, `post_attention.py`, `post_ffn.py`, `post_groups.py`, `post_binders.py`, `boundary_stages.py`, `experts_early_exit.py` | the groups of the `pre` and `post` spans and their binders |
 | `gfx950/t1/__init__.py`, `experts.py`, `experts_6rows.py` | the experts' launches at one request (the router with the experts' up and gate; down), at 7 rows and at the draft's 6 |
 | `gfx950/t1/cross_layer_host.py`, `cross_layer_groups.py`, `cross_layer_binders.py` | the cross-layer launch: a layer's `post` and the next layer's `pre` in one |
 | `gfx950/stages/` | the stage functions the spans' groups and the draft's launches are built from: the attention's front, compressor and back, the mHC boundaries, the router, the sum over the ranks, a launch's epoch read once a workgroup |
 | `draft.py`, `draft_sampler.py`, `gfx950/t1/draft_*.py` | the DSpark draft: its spec, the sampled Markov block, the draft host and its launches |
+| `gfx950/t2/layer_host.py`, `assembler.py`, `span_plan.py`, `span_runtime.py`, `pre_*.py`, `binders.py` | two requests a step: the span hosts, the template's own copy of the layer assembler, and the `pre` span's groups and binders |
+| `gfx950/t2/post_launch.py`, `post_ffn.py`, `post_attention.py`, `boundary_stages.py`, `experts.py`, `fault.py` | two requests a step: the `post` launch, written by hand (wo_a, wo_b with the attention's sum and boundary B, the router, the experts and their sum); `fault.py`: the test fault injection for the two launches written by hand (`post` and the draft's FFN) |
+| `gfx950/t2/draft_*.py` | two requests a step: the draft host and its launches (the FFN in one launch, `draft_ffn.py`) |
 | `verify_meta/` | the DSpark step metadata launch, checked against SGLang's build at a graph capture's warm-up |
 | `gfx950/kernels/`, `runner.py`, `weights.py`, `layout.py`, `packing.py`, `config.py` | the one-launch layer |
 
 `t1` is the template of one request a step: its kernels are sized for that step's 7 rows (the draft's for 6) and
 placed on the grid at that count, so another request count is another directory with kernels of its own and no import
-from this one. `TEMPLATE_OF` (`layer_launch.py`, `draft.py`, `draft_sampler.py`; `gfx950/entry.py`'s `template_of`)
-maps a step's request count to its template and holds the one this package has. `gfx950/stages/` is apart from
+from this one: `t2`, two requests a step (14 rows, the draft's 12). `TEMPLATE_OF` (`layer_launch.py`, `draft.py`,
+`draft_sampler.py`) maps a step's request count to its template. `gfx950/stages/` is apart from
 `gfx950/kernels/stages/`, the one-launch layer's stages: neither imports the other.
+
+### Two requests a step
+
+What `t2` is, against `t1`:
+
+| | one request (`t1`) | two requests (`t2`) |
+| --- | --- | --- |
+| a layer's `pre` | assembled from the pre groups | assembled likewise, from `t2`'s own groups (another task order at 14 rows) by `t2`'s copy of the assembler |
+| a layer's `post` | assembled from the post groups | one launch written by hand (`post_launch.py`) |
+| the model's first layer | its own `pre` (boundary A is hc_pre alone) | no launch: SGLang's own layer forward inside the routed step (the build says so, at INFO) |
+| `post` with the next layer's `pre` | the cross-layer launch | none: every layer makes its plain `post` |
+| a timeline build (`SGLANG_AMD_MONO_TIMELINE`) | yes | none: under the hook two-request steps run SGLang's layers |
+| the draft's FFN | two launches (the experts at 6 rows) | one launch (`draft_ffn.py`), for a gate bias in bf16 |
+| the first-step check, the family checks, the fall-backs | [as described](#what-a-server-logs-and-when-a-launch-is-not-served) | the same code, a (layer, request count) at a time |
+
+The glue reads what a template does not build from its own table (`layer_launch.NO_FIRST_LAYER`, `NO_NEXT_PRE`,
+held to the templates' modules by a unit test) and does not ask for it. The spec routes the two-request step on the
+server on the span launches alone ([which server](#which-server-runs-the-span-launches)). A verify step of three or
+more requests is in no width and has no template: it runs SGLang's own forward on SGLang's path, as every step of
+two or more requests does without `t2`.
+
+The kernels of two requests a step, by the name a GPU fault or a log line gives:
+
+| kernel | name |
+| --- | --- |
+| a layer's `pre` (an HCA or a CSA layer, routed by its gate or by the token id: 4) | `dsv4_t2_pre_<8 hex>`, the assembler's: the name ends in the launch's variant id |
+| a layer's `post` (routed by its gate, by the token id: 2) | `dsv4_t2_post2_s14_h0_b1`, `dsv4_t2_post2_s14_h1_b0`: fixed |
+| the draft's embedding and attention core | `dsv4_draft_embed_t2_r12_<8 hex>`, `dsv4_draft_attn_t2_r12_st0_<8 hex>` (the assembler's) |
+| the draft's boundary A and tail | `dsv4_mhc_boundary_s12_r0_g1_<8 hex>`, `dsv4_attn_back_mhc_s12_g1_<8 hex>`: the stage kernels at 12 rows, the name ends in the build's variant |
+| the draft's FFN | `dsv4_t2_dffn_s12_h0_b1`: fixed |
+| the Markov block | `dsv4_draft_markov_t2_b2_w<columns>_tp8`: fixed |
+| the step metadata of a verify step and of a draft step | `dsv4_verify_meta_b2_d7_c<...>`, `dsv4_draft_meta_b2_d6_c<...>`: fixed |
+
+A fixed name states the build's parameters and nothing of the sources. Its launcher's cache key carries the
+module's sources digest and every build parameter, as every launcher's of the package does (`SOURCES =
+kernel_sources(__name__)` and the `keyed` it closes over; `test/unit/test_source_digest.py` holds each of them to
+it, the nine under `gfx950/t2/` included), so a changed source is another cache entry under the same name.
 
 Tests:
 
@@ -466,14 +532,21 @@ Tests:
   `test_deepseek_v4_span_host.py`, `test_deepseek_v4_span_stack.py`,
   `test_deepseek_v4_span_bindings.py`, `test_deepseek_v4_span_fault.py` and `test_deepseek_v4_cross_layer_stack.py`: the
   spans the tree assembles, built, prepared and bound with the launch replaced by a recorder, and the tensors their
-  `prepare` uses against the guard's table (they need FlyDSL and AITER to import, nothing is compiled).
+  `prepare` uses against the guard's table (they need FlyDSL and AITER to import, nothing is compiled);
+  `test_deepseek_v4_span_stack_two_requests.py`: the same of the two-request template's `pre` and `post` hosts, and
+  what that template refuses to build. `test_deepseek_v4_two_request_hosts.py` (the kernel modules stood in for, so
+  it runs without AITER): what the two-request `post` host and the draft's FFN launch refuse, and their hand-over to
+  the test fault injection. `test_deepseek_v4_template_copies.py`: the two-request template's assembler, plan and
+  runtime are the one-request template's files (two byte for byte, the assembler but for the template's name).
   `test_deepseek_v4_check_collectives.py`: two ranks in lock step -- the first-step check's CPU collectives in one order
-  on both whatever one rank's launch does; the draft stages' and the draft host's build, where what one rank fails at
-  by itself (a check, a launch's compile, a weight copy) is every rank's refusal before a peer set-up and a failure
-  inside a set-up is raised without a vote; the Markov block's factory likewise.
+  on both whatever one rank's launch does, the decision's vote (one a rank on a DSpark server, none on a plain decode
+  server); the draft stages' and the draft host's build, where what one rank fails at by itself (a check, a
+  launch's compile, a weight copy) is every rank's refusal before a peer set-up and a failure inside a set-up is
+  raised without a vote; the Markov block's factory likewise.
   `test_deepseek_v4_draft_host.py`: which steps the draft's launches take -- a graph capture's and its warm-up's,
   never an eager step of real tokens --, the check at the warm-up with the ranks' agreement on the embedding before
-  it, SGLang's batch left unwritten, a draft runner on another attention backend.
+  it, SGLang's batch left unwritten, a draft runner on another attention backend;
+  `test_deepseek_v4_draft_host_two_requests.py` runs it on the two-request host.
   `test_deepseek_v4_draft_embed_ranks.py`: that agreement on a TP group's eight ranks with SGLang's own shards -- of
   129,280 tokens every rank launches, of 129,279 every rank runs SGLang's embedding, one vote either way.
   `test_deepseek_v4_spec.py`,
@@ -481,18 +554,20 @@ Tests:
   `test_deepseek_v4_verify_meta_ranks.py`: that routing on two ranks in lock step -- every rank makes the first
   call's agreement once, whatever one rank found by itself, and no rank makes it again at the capture.
   `test_deepseek_v4_compiled.py`: each launch a host calls by itself at a step -- the draft's boundary, tail and FFN
-  launches, the Markov block, the step's metadata -- is held behind the compiled dispatch and never called plainly.
+  launches, the Markov block, the step's metadata, two requests' `post` and draft FFN -- is held behind the compiled
+  dispatch and never called plainly.
 - `test/kernels/test_deepseek_v4_kernels.py` with `test/kernels/deepseek_v4/check_ffn.py` (8 GPUs: a process a rank
   under torchrun; `check_ffn.py --rank N` runs one rank's check on one GPU): the experts' launch, whose bodies the
   `post` span and the draft's FFN launch run, against `aiter.fused_moe` on steps recorded from a server or made up,
   eager and in a graph replay. With `deepseek_v4/check_draft_ffn.py` (8 GPUs under torchrun; `--dry`: no GPU, the route
-  check alone, on routes it must pass and must fail): the draft's FFN launches at 6 rows, built and called as the
-  draft's stages do -- the route against SGLang's rule, the output against `aiter.fused_moe` on that route summed over
-  the ranks, the same bytes on every rank -- eager and in a graph replay. `test/kernels/test_deepseek_v4_compile.py` covers the
-  one-launch layer.
+  check alone, on routes it must pass and must fail): the draft's FFN launches at 6 rows and, with `--batch 2`, the
+  one launch of two requests at 12, built and called as the draft's stages do -- the route against SGLang's rule, the
+  output against `aiter.fused_moe` on that route summed over the ranks, the same bytes on every rank -- eager and in a
+  graph replay. `test/kernels/test_deepseek_v4_compile.py` covers the one-launch layer.
 - `test/kernels/test_deepseek_v4_draft_kernels.py` with `deepseek_v4/check_draft_chain.py` and
-  `deepseek_v4/check_draft_markov.py` (8 GPUs under torchrun; `--dry`: no GPU): the draft's launches at the width its
-  spec declares (a block of 6 rows, TP8) on a made-up, non-zero draft. The chain of a draft step, built and called as
+  `deepseek_v4/check_draft_markov.py` (8 GPUs under torchrun; `--dry`: no GPU): the draft's launches at the widths it
+  serves (a block of 6 rows; `--batch 2`: two requests' blocks, 12 rows, the second request 12 positions on and on a
+  ring slot of its own; TP8) on a made-up, non-zero draft. The chain of a draft step, built and called as
   `DraftStages` does -- the embedding, then a stage's boundary A, attention core, tail and FFN, three times, then
   SGLang's `post` -- with what leaves each launch held against SGLang's op on the launch's own inputs: the embedding
   bit for bit; the boundaries against the fused mHC boundary and against the unfused `hc_post`, `hc_pre` and norm that
@@ -513,21 +588,28 @@ Tests:
   launches, whose bodies the span launches run, each against a plain-torch reference within the bounds of
   `deepseek_v4/attn_ref.py`, the rows it stores and nothing else changed in the pools (the block tails byte for byte
   SGLang's own compress), then a graph replay, bit for bit against eager. With `deepseek_v4/check_verify_meta.py`
-  (one GPU): the verify and the draft steps' metadata launch, every tensor bit for bit SGLang's own build and a
-  plain-torch build of the same layout (`verify_meta_ref.py`); then both models' steps routed as on a server: the
+  (one GPU): the verify and the draft steps' metadata launch at every batch it serves (one request a step and
+  two), every tensor bit for bit SGLang's own build and a plain-torch build of the same layout
+  (`verify_meta_ref.py`); then both models' steps routed as on a server: the
   first-call agreement, a graph that has to capture the launch, and its replay on other steps against SGLang's eager
   build.
 - `test/kernels/test_deepseek_v4_span_kernels.py` with `deepseek_v4/check_span.py` (one GPU; `--dry`: no GPU, the span
-  built, prepared and bound on CPU): the `pre` span -- boundary A against SGLang's fused boundary within the bounds of
-  `attn_ref.py`, the rest against the attention stages' launches of the same segments byte for byte, outputs and pools,
-  then a graph replay, bit for bit against eager. With `deepseek_v4/check_span_post.py` (8 GPUs: a process a rank under
+  built, prepared and bound on CPU; `--batch 2`: the launches of two requests a step, as for `check_span_post.py`):
+  the `pre` span -- boundary A against SGLang's fused boundary within the bounds of
+  `attn_ref.py`, the rest against the attention stages' launches of the same segments byte for byte, outputs and pools
+  (the stage launches exist for one request a step: at two they are run a request at a time, on each request's rows
+  and on SGLang's plans made again for that request), then a graph replay, bit for bit against eager. With
+  `deepseek_v4/check_span_post.py` (8 GPUs: a process a rank under
   torchrun; `--dry`: no GPU, and the check's own comparisons on routes and tuples they must pass and must fail): the
   `post` span on a layer routed by its gate and one routed by the token id, each before an HCA and a CSA layer, on
   made-up, non-zero steps against a chain of SGLang's ops -- wo_a and wo_b in float64 summed over the ranks, SGLang's
   fused mHC boundary with the FFN sublayer's parameters (`B.residual`, `B.post`, `B.comb` within the bounds of
   `attn_ref.py`), the route against SGLang's rule on that boundary's rows, `aiter.fused_moe` on those rows and that
   route summed over the ranks -- the MoE's output and the residual streams the layer hands on within the target spec's
-  `layer.x_out` bounds, the summed outputs the same bytes on every rank, then a graph replay, bit for bit against eager.
+  `layer.x_out` bounds, the summed outputs the same bytes on every rank, then a graph replay, bit for bit against eager;
+  at two requests a step also a request's rows against the other request's: two requests of two steps launched in one
+  step, each one's rows of every output the bytes of its own step on every rank, with the two in their places and in
+  each other's.
 - `test/kernels/test_deepseek_v4_cross_layer_kernels.py` with `deepseek_v4/check_cross_layer.py` (8 GPUs: a process a
   rank under torchrun; `--dry`: no GPU): the cross-layer launch's four kernels against the two launches it stands in
   for, the plain `post` and then the next layer's `pre`, on made-up steps -- every output and every pool of the next
@@ -536,73 +618,82 @@ Tests:
   (`deepseek_v4/cross_layer_control.py`: the launch without the front groups' wait for the next layer's boundary
   output; the package builds no such launch and no key asks for one), which it must fail.
 - `test/kernels/test_deepseek_v4_span_guard.py` with `deepseek_v4/check_span_guard.py` (8 GPUs, one process a rank): the
-  fail-stop of the span launches that sum the ranks, under `SGLANG_AMD_MONO_FAULT_INJECT`: every rank must stop within
-  one more deadline.
+  fail-stop of the launches that sum the ranks, under `SGLANG_AMD_MONO_FAULT_INJECT`: every rank must stop within
+  one more deadline. One request a step: the cross-layer launch and `post`; two requests: `post` and the draft's FFN
+  launch (each rank says which kernel it runs, and the test holds that it is the one of two requests).
 - `test/e2e/test_deepseek_v4_server.py` on the recipe `test/e2e/deepseek_v4_server.py` (8 GPUs and the checkpoint
   `DEEPSEEK_V4_PRO_MODEL_PATH` names, the DSpark draft in it or in the one `DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH` names;
   in the CI, the `server-tests` of a run dispatched with `models=deepseek_v4`,
   which `test/unit/test_deepseek_v4_ci.py` holds to the file's three classes): the startup log
-  (`test/e2e/deepseek_v4_startup_log.py`: on every rank the lines that say the span launches of every layer, the
-  draft's kernels, the metadata launch in the target's and the draft's captured graph and the sampled Markov block's
-  launch took the steps of one request, and none of a fallback's lines; `test/unit/test_deepseek_v4_startup_log.py`
-  tries it on a server's own startup lines, whole and with each of those lines taken out), decode against prefill at
-  one request a step, at two (past the routed width) and on long prompts, a passkey, GSM8K (`TestMonokernelVerify`;
-  `DEEPSEEK_V4_PRO_SERVER_URL` and `DEEPSEEK_V4_PRO_SERVER_LOG` run it against a server that is already up).
-  `TestMonokernelCheck` starts the recipe's
-  server with `SGLANG_AMD_MONO_CHECK=1` and `--disable-decode-cuda-graph` and holds what its log says
-  (`test/e2e/deepseek_v4_check_log.py`; `test/unit/test_deepseek_v4_check_log.py` tries that judgement on a check
-  server's own lines), in three tiers. Hard, with no number to tune: every layer checked on every rank at every step,
-  every line with all its figures, every figure finite; no row routed differently in the layers the model routes by
-  the token id; a check that disagrees gives one of two reasons, rows of the MoE's output or `post` / `comb` over the
-  first-step threshold; on every row of every call of a layer the gate routes, the launch's route within 0.02 of a
-  best six by SGLang's rule on the launch's own router rows, its picks six different routed experts and the shared
-  slot; every cross-layer launch its two launches bit for bit, a line for every pair of layers, step and rank; none of
-  the fall-back lines. Hard, the declared bounds where SGLang's forward is a reference: the residual of every call,
-  and `x_out` of every call whose rows every rank's two routers routed alike, within the target spec's `layer.x_out`
-  bounds. Guards, against the check runs so far: a count is capped at the 1e-4 point of a count with the pooled rate
-  at the run's own size, widened by what the runs' counts differ by among themselves and by what the pooled rate, a
-  count itself, is uncertain by. Of the rows every rank routed alike, those whose MoE output is outside the first-step
-  bounds and those whose `x_out` is over a relative error of 0.02; of all calls, those with `post` over 0.008; of the
-  calls with a row some rank routed differently, those whose check disagrees or whose `x_out` is outside the bounds --
-  what the two routers' differences show; a rank's share of rows routed differently; the share of calls routed alike,
-  with one in every layer. And five levels: the median of the MoE's output over the calls routed alike and its largest
-  layer's, the median of `post`, the median and the 99th percentile of the residual. The levels are read in two tiers,
-  the steps up to 4,096 tokens of context and the steps past it, each tier against its own figures and each with
-  checked calls: past 4,096 tokens the indexer of the layers with the ratio-4 compressor selects 1,024 of the
-  compressed positions, and the levels step up there ([Numerics](#numerics)); the counts and the two shares are over
-  the whole run. The guards are regression guards and bound no numerics; their figures are in one table of that file,
-  are of the eight whole runs of the test's own requests there were (MI355X, TP8: 410 to 427 checked steps and 25,010
-  to 26,047 calls a run, 3,172 to 3,416 of them past 4,096 tokens) and are recomputed, from whole runs alone, as runs
-  are added. In those runs a count read at most 0.78 of its cap, and a level stands 6 to 46 % over the runs' mean.
-  Beside the judgement: no draft kernel built, with the reason on every rank, and each rank's line that the verify
-  steps' metadata is SGLang's build by design; the draft's three stages recorded. The test holds all of this before
-  it fails for any of it.
-  Its requests are a function of the KL test's cached prompts alone (`test/e2e/deepseek_v4_check_requests.py`;
-  `test/unit/test_deepseek_v4_check_requests.py` pins the list): every one is made of the first 1,500 tokens of
-  cached prompts, the same token ids on every machine (a machine cuts its cache at a length it draws once, 1,500 to
-  4,500 tokens). Sixteen such prefixes, a request each; three requests of prefixes joined end to end to 4,500, 9,000
-  and 13,500 tokens, past the indexer's selection; and the long prompt, twelve prefixes joined to 18,000 tokens, the
-  first of `TestMonokernelVerify`'s long prompts (four windows of 18,000 to 27,000 tokens of the same prefixes joined
-  end to end, `long_prompts` of the same file) -- each asked for 40 new tokens and sent one at a time. After each the
-  test notes how long the log's two files are: the log between two marks is one request's, and the test holds that
-  the marks fell between steps (in each such stretch every layer on every rank wrote the same number of check lines,
-  and at least one) and that the stretches hold every check line of the log. `DEEPSEEK_V4_PRO_CHECK_LOG` keeps the
-  log as the bytes the server wrote, and beside it `<that path>.requests.json`: each stretch with its request's name,
-  length, sha256 and tier, so a kept log is judged again as the test judged it (`deepseek_v4_check_log.tiered`). Then
-  two more prefixes are sent as a pair whose arrivals are staggered
-  (`test/e2e/deepseek_v4_stagger.py`): the second arrives while the first decodes -- steps of two requests, SGLang's
-  own -- and after the first has ended its steps are the launches', on another request slot than the first request's
-  and on cache rows and half-filled compress blocks that SGLang's steps wrote, for 135 tokens or more: past the end of
-  a 128-token block that those steps began (unless the second request's first step by itself falls on a multiple of
-  128 positions, one case in 128, which the test does not ask about; one in 4 for the 4-token blocks). The test holds
-  that the pair had that shape and that after the first request ended every layer on every rank wrote a check line for
-  each of the second request's steps -- a chunk of its stream is a step, and the two at the seam are not asked for; a
-  step the launches decline together writes none -- and the judgement holds those steps like the others. What the
-  launches write there is not read back by a later step of this server: the layer's own forward runs after them and
-  its rows stand (`test/unit/test_deepseek_v4_stagger.py` tries the pair against a small server of its own).
-  [Numerics](#numerics) has why values are held where they are, what the runs measured, and what this test cannot see.
-  `TestMonokernelFault` starts it with a rank's launch stalled (`SGLANG_AMD_MONO_FAULT_INJECT`): the server must stop
-  on the kernel's guard without a token.
+  (`test/e2e/deepseek_v4_startup_log.py`: on every rank the lines that say what it serves at one request a step and
+  at two, that the span launches of every layer a batch has launches for, the draft's kernels, the metadata launch in
+  the target's and the draft's captured graph and the sampled Markov block's launch took the steps of each, and none
+  of a fallback's lines; `test/unit/test_deepseek_v4_startup_log.py` tries it on two servers' own startup lines, one
+  request a step and both widths, whole and with each of those lines taken out), decode against prefill at one request
+  a step, at two
+  and on long prompts, a passkey, GSM8K past the routed widths (`TestMonokernelVerify`; `DEEPSEEK_V4_PRO_SERVER_URL`
+  and `DEEPSEEK_V4_PRO_SERVER_LOG` run it against a server that is already up). `TestMonokernelCheck` starts the
+  recipe's server with `SGLANG_AMD_MONO_CHECK=1` and
+  `--disable-decode-cuda-graph` and holds what its log says (`test/e2e/deepseek_v4_check_log.py`;
+  `test/unit/test_deepseek_v4_check_log.py` tries that judgement on a check server's own lines), the lines of steps of
+  one request and of two apart. One request a step, in three tiers. Hard, with no number to tune: every layer checked on
+  every rank at every step, every line with all its figures, every figure finite; no row routed differently in the
+  layers the model routes by the token id; a check that disagrees gives one of two reasons, rows of the MoE's output or
+  `post` / `comb` over the first-step threshold; on every row of every call of a layer the gate routes, the launch's
+  route within 0.02 of a best six by SGLang's rule on the launch's own router rows, its picks six different routed
+  experts and the shared slot; every cross-layer launch its two launches bit for bit, a line for every pair of layers,
+  step and rank; none of the fall-back lines. Hard, the declared bounds where SGLang's forward is a reference: the
+  residual of every call, and `x_out` of every call whose rows every rank's two routers routed alike, within the target
+  spec's `layer.x_out` bounds. Guards, against the check runs so far: a count is capped at the 1e-4 point of a count
+  with the pooled rate at the run's own size, widened by what the runs' counts differ by among themselves and by what
+  the pooled rate, a count itself, is uncertain by. Of the rows every rank routed alike, those whose MoE output is
+  outside the first-step bounds and those whose `x_out` is over a relative error of 0.02; of all calls, those with
+  `post` over 0.008; of the calls with a row some rank routed differently, those whose check disagrees or whose `x_out`
+  is outside the bounds -- what the two routers' differences show; a rank's share of rows routed differently; the share
+  of calls routed alike, with one in every layer. And five levels: the median of the MoE's output over the calls routed
+  alike and its largest layer's, the median of `post`, the median and the 99th percentile of the residual. The levels
+  are read in two tiers, the steps up to 4,096 tokens of context and the steps past it, each tier against its own
+  figures and each with checked calls: past 4,096 tokens the indexer of the layers with the ratio-4 compressor selects
+  1,024 of the compressed positions, and the levels step up there ([Numerics](#numerics)); the counts and the two shares
+  are over the whole run. The guards are regression guards and bound no numerics; their figures are in one table of that
+  file, are of the eight whole runs of the test's own requests there were (MI355X, TP8: 410 to 427 checked steps and
+  25,010 to 26,047 calls a run, 3,172 to 3,416 of them past 4,096 tokens) and are recomputed, from whole runs alone, as
+  runs are added. In those runs a count read at most 0.78 of its cap, and a level stands 6 to 46 % over the runs' mean.
+  Two requests a step: the layers that serve such a step (every layer but the model's first) checked on every rank, and
+  the two hard tiers as they are. The guards' counts and medians are printed and not held: their rates are of runs of
+  one request a step, and no whole run of two-request steps gives a rate yet. Where the lines of two-request steps are
+  not there the test says which it is: the harness made no step of two requests (SGLang's own line a decode batch, at
+  `--decode-log-interval 1`), or SGLang ran such steps and they did not reach the launches. Beside the judgement: no
+  draft kernel built, with the reason on every rank, and each rank's line that the verify steps' metadata is SGLang's
+  build by design; the draft's three stages recorded. The test holds all of this before it fails for any of it. Its
+  requests are a function of the KL test's cached prompts alone (`test/e2e/deepseek_v4_check_requests.py`;
+  `test/unit/test_deepseek_v4_check_requests.py` pins the list): every one is made of the first 1,500 tokens of cached
+  prompts, the same token ids on every machine (a machine cuts its cache at a length it draws once, 1,500 to 4,500
+  tokens). Sixteen such prefixes, a request each; three requests of prefixes joined end to end to 4,500, 9,000 and
+  13,500 tokens, past the indexer's selection; and the long prompt, twelve prefixes joined to 18,000 tokens, the first
+  of `TestMonokernelVerify`'s long prompts (four windows of 18,000 to 27,000 tokens of the same prefixes joined end to
+  end, `long_prompts` of the same file) -- each asked for 40 new tokens and sent one at a time; then one call that
+  carries two more prefixes, which decode together in steps of two requests. After each call the test notes how long the
+  log's two files are: the log between two marks is one call's, and the test holds that the marks fell between steps (in
+  each such stretch every layer that serves the step wrote the same number of check lines on every rank, and at least
+  one, the steps of one request and of two apart) and that the stretches hold every check line of the log.
+  `DEEPSEEK_V4_PRO_CHECK_LOG` keeps the log as the bytes the server wrote, and beside it `<that path>.requests.json`:
+  each stretch with its request's name, length, sha256 and tier, so a kept log is judged again as the test judged it
+  (`deepseek_v4_check_log.tiered`). Then two more prefixes are sent as a pair whose arrivals are staggered
+  (`test/e2e/deepseek_v4_stagger.py`): the second arrives while the first decodes -- steps of two requests, on the
+  two-request launches -- and after the first has ended its steps are the one-request launches', on another request slot
+  than the first request's and on cache rows and half-filled compress blocks that the steps of two requests wrote, for
+  135 tokens or more: past the end of a 128-token block that those steps began (unless the second request's first step
+  by itself falls on a multiple of 128 positions, one case in 128, which the test does not ask about; one in 4 for the
+  4-token blocks). The test holds that the pair had that shape and that after the first request ended every layer on
+  every rank wrote a check line for each of the second request's steps -- a chunk of its stream is a step, and the two
+  at the seam are not asked for; a step the launches decline together writes none -- and the judgement holds those steps
+  like the others. What the launches write there is not read back by a later step of this server: the layer's own
+  forward runs after them and its rows stand (`test/unit/test_deepseek_v4_stagger.py` tries the pair against a small
+  server of its own). [Numerics](#numerics) has why values are held where they are, what the runs measured, and what
+  this test cannot see. `TestMonokernelFault` starts it with a rank's launch stalled (`SGLANG_AMD_MONO_FAULT_INJECT`):
+  the server must stop on the kernel's guard without a token, at a step of one request and at a step of two (there the
+  kernels the log names at the faults must be those of two requests a step).
 
 ## Server
 
@@ -664,23 +755,23 @@ rows: the pair's check holds it to them byte for byte. Either check holds what t
 capture's warm-up that is not the values (see
 [What each first-step check compares](#what-each-first-step-check-compares)).
 
-What the span launches measure in the target spec's metric on a served model is in the check hook's log. On a
-server with `SGLANG_AMD_MONO_CHECK=1` and `--disable-decode-cuda-graph` every verify step of one request is checked
-layer by layer against the layer's own forward, and each rank logs what it measured: the tensors of the layer's
-tuple and the residual streams the tuple stands for (`x_out`, the spec's `layer.x_out`), a call that disagrees too.
-The line then says the rows whose experts the launch's router and SGLang's picked differently
-(`route rows differ <n>/<rows>`; SGLang's picks are the ids its MoE hands its experts in that forward) and the MoE's
-output and `x_out` apart on the rows the two routed alike and on the rows they did not (`..._same_route`,
-`..._other_route`), or `route not seen (<why>)` where it did not see both. It ends with which rows those are on that
-rank (`rows routed differently 1,4`, or `none`) and the two tensors row by row, every row's cosine and then every
-row's relative error (`ffn_out_rows cos <7 figures> rel <7 figures>`, `x_out_rows ...`). The tensors are summed over
-the ranks and a rank's routers are its own, so the rows that no rank's line names are the rows every rank routed
-alike, and their figures are in any rank's line. Of a layer the gate routes the line then holds each row's route to
-SGLang's rule in float64 -- every expert's choice is sqrt(softplus(x . W^T)) plus the gate's bias -- as a gap: the
-best choice among the routed experts a route leaves out, less the worst among those it takes, at most 0 where the
-picks are the exact best six (`route_gap_rows ours <7 figures> ref <7 figures> bound <7 figures>; route_picks ours
+What the span launches measure in the target spec's metric on a served model is in the check hook's log. On a server
+with `SGLANG_AMD_MONO_CHECK=1` and `--disable-decode-cuda-graph` every verify step of one request and of two is
+checked layer by layer against the layer's own forward (at two requests every layer but the model's first), and each
+rank logs what it measured: the tensors of the layer's tuple and the residual streams the tuple stands for (`x_out`,
+the spec's `layer.x_out`), a call that disagrees too. The line then says the rows whose experts the launch's router
+and SGLang's picked differently (`route rows differ <n>/<rows>`; SGLang's picks are the ids its MoE hands its experts
+in that forward) and the MoE's output and `x_out` apart on the rows the two routed alike and on the rows they did not
+(`..._same_route`, `..._other_route`), or `route not seen (<why>)` where it did not see both. It ends with which rows
+those are on that rank (`rows routed differently 1,4`, or `none`) and the two tensors row by row, every row's cosine
+and then every row's relative error (`ffn_out_rows cos <7 figures> rel <7 figures>`, `x_out_rows ...`). The tensors
+are summed over the ranks and a rank's routers are its own, so the rows that no rank's line names are the rows every
+rank routed alike, and their figures are in any rank's line. Of a layer the gate routes the line then holds each row's
+route to SGLang's rule in float64 -- every expert's choice is sqrt(softplus(x . W^T)) plus the gate's bias -- as a
+gap: the best choice among the routed experts a route leaves out, less the worst among those it takes, at most 0 where
+the picks are the exact best six (`route_gap_rows ours <7 figures> ref <7 figures> bound <7 figures>; route_picks ours
 ok`). `ours` is the launch's picks on the rows its router read (the post launch's `B.x`), `ref` this rank's SGLang
-picks on the rows its gate read, `bound` what the launch's arithmetic can move the two scores at the cut by (half a
+picks on the rows its gate read, `bound` a model of the launch's rounding of the two scores at the cut (half a
 bf16 step of each logit times the rule's slope there, and 1e-4); `route_picks` says whether the launch's picks are
 six different routed experts and then the shared expert's slot. A layer routed by the token id says that it has no
 scores. Over the eight whole runs of the serving test's requests on MI355X, the runs its guards' figures are of (410
@@ -688,9 +779,12 @@ to 427 checked steps a run; 23,780 to 24,766 calls of the layers the gate routes
 every rank), the launch's gap is over 0 on 1.8 to 1.9 % of the rows, 0.0093 at the most and on no row over its bound
 (0.97 of it at the most); a rank's SGLang gap is over 0 on 3.0 to 3.3 % of its rows and 0.0216 at the most. The
 largest gaps of every run are one request's, the fifth of the single requests: 0.0061 to 0.0093 there, where a row's
-own bound reaches 0.0111, and at most 0.0025 to 0.0038 in every other request. Under the hook a call's verdict holds the
-MoE's output row by row (every row at cosine 0.9 or more, at least 4 of the 7 within the bounds); a call outside
-that says `DISAGREES`, logged only.
+own bound reaches 0.0111, and at most 0.0025 to 0.0038 in every other request. The bound is a model of the launch's
+rounding and the test does not hold it (it holds the gap to 0.02): a later run of the same requests printed gaps of
+0.00014 and 0.00015 against a bound of 0.00011, 1.36 of it at the most, on one row of one step in two layers. That
+bound is the 1e-4 and little else, the two experts at the row's cut are close to a tie, and every rank's SGLang
+route has the same gap on that row. Under the hook a call's verdict holds the MoE's output row by row (every row at
+cosine 0.9 or more, at least 4 of the 7 within the bounds); a call outside that says `DISAGREES`, logged only.
 
 **The spec's `layer.x_out` bounds are for a call whose rows the launch's router and every rank's SGLang router route
 alike**, and the comment above the declaration says so. A rank's line counts the rows on which its SGLang router and
@@ -903,21 +997,28 @@ and the kernel tests hold them on one input); an error of the experts under abou
 outside the first-step bounds (a rate 1.5 times the pooled one is seen in about four runs of five, twice it in every
 run), or one that moves the median of the MoE's output by less than about a tenth in the steps up to 4,096 tokens of
 context and a third past it; the route's weights, which the kernel tests hold to 3 % of the rule; and whatever shows
-only on a server with decode graphs, where no check runs. A value at the serving level is held against a reference
-that moves by itself -- by 0.2 to 1.5 % of the residual in the layers with the ratio-4 compressor and the indexer,
-and by a row's whole MoE output where its routers flip -- which is why the test holds values where the routers
-agree, holds the route where they do not, and counts the rest.
+only on a server with decode graphs, where no check runs. At two requests a step the guards are not held yet: there a
+shift of the bulk, or a higher rate of rows outside the first-step bounds, shows in the printed figures alone. A value
+at the serving level is held against a reference that moves by itself -- by 0.2 to 1.5 % of the residual in the layers
+with the ratio-4 compressor and the indexer, and by a row's whole MoE output where its routers flip -- which is why the
+test holds values where the routers agree, holds the route where they do not, and counts the rest.
 
 ## Limits
 
 - Outputs are not bit-identical to SGLang's path, and on a served step a value is compared only where SGLang's own
   forward is a fixed reference: a row whose routers differ is held by its route, not by its value
   ([Numerics](#numerics), in short at its head).
-- The span launches and the draft's kernels serve DSpark steps of one request at 7 tokens a request, on the server
-  described above; a step of two or more requests runs SGLang's forward (it is not among the spec's widths, so
-  nothing of this package runs in it: neither a layer launch nor the metadata launch).
+- The span launches and the draft's kernels serve DSpark steps of one request and of two at 7 tokens a request, on
+  the server described above. A step of three or more requests is not among the spec's widths, so nothing of this
+  package runs in it: neither a layer launch nor the metadata launch.
+- At two requests a step the model's first layer runs SGLang's own layer forward, and no launch runs the next
+  layer's `pre`.
 - The draft's kernels run in captured graphs alone: a server without decode CUDA graphs, and an eager draft step on
   any server, runs the draft's own forward.
+- Whether a model takes the span launches, and whether its draft takes its kernels, is decided once a process
+  (`layer_launch.decided`, `draft.decided`: the spec's model check, which SGLang runs before it builds a model), not
+  once a model. A server loads one model, so it is not affected; a tool or a test that builds a second model in the
+  same process without that check is handed the first model's decision.
 - The cross-layer launch pairs a layer with the next one; the model's last layer makes a plain `post`.
 - The indexer's score and top-k and the sparse attention are SGLang's launches.
 - The launches read a step's control words as they read its hidden states, with plain loads of what a kernel that

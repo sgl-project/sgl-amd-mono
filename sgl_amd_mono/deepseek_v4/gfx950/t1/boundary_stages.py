@@ -319,25 +319,18 @@ def stage_row_ar_v2_cm(c, t):
         KM.rocdl.s_waitcnt(vmcnt=0)
         KM.stamp(c, 7)
     o0 = (k % 2) * 2
-    if const_expr(c["agd"]):
-        # agd: row t of every tile straight from this rank's AG region (thread k: tile k // 2, octs o0, o0 + 1)
-        ag = c["own"] + fx.Int64(MA.sent_bytes(c["S"], c["tp"]) // 2)
-        tile = k // 2
-        xv = MA.poll_octs_keep(
-            c,
-            ag,
-            [
-                MA.s2_word(tile // MA.SCHUNKS, tile % MA.SCHUNKS, t, c["S"], o0 + h)
-                for h in range(2)
-            ],
-            tid < KM.ROW_THREADS,
-            label="ag (row CTA)",
-        )
-    else:
-        xv = MA.poll_xrow(
-            c,
-            [MA.xrow_word(t, k // 2, o0), MA.xrow_word(t, k // 2, o0 + 1)],
-            tid < KM.ROW_THREADS,
-        )
+    # row t of every tile straight from this rank's AG region (thread k: tile k // 2, octs o0, o0 + 1)
+    ag = c["own"] + fx.Int64(MA.sent_bytes(c["S"], c["tp"]) // 2)
+    tile = k // 2
+    xv = MA.poll_octs_keep(
+        c,
+        ag,
+        [
+            MA.s2_word(tile // MA.SCHUNKS, tile % MA.SCHUNKS, t, c["S"], o0 + h)
+            for h in range(2)
+        ],
+        tid < KM.ROW_THREADS,
+        label="ag (row CTA)",
+    )
     KM.stamp(c, 6)
     stage_row_cm(c, t, pre=(rr, xv, pv, cv, wv))

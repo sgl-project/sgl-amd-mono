@@ -1,7 +1,11 @@
 """DeepSeek-V4-Pro's draft host (``gfx950/t1/draft_host.py``) on CPU: which steps the
 stages' launches take -- a graph capture's and its warm-up's, never an eager step of real
 tokens -- and the first routed step's check at the warm-up, with the launches and the
-ring rows stood in for."""
+ring rows stood in for.
+
+The host of two requests a step (``gfx950/t2/draft_host.py``) is this host's code at
+2 x 6 rows: test_deepseek_v4_draft_host_two_requests.py runs these tests on it
+(``TEMPLATE`` / ``REQUESTS``, set before this module's code runs)."""
 
 import importlib.util
 import logging
@@ -13,12 +17,18 @@ import torch
 
 import sgl_amd_mono
 
+# the template whose host is tested, and the requests a step it serves
+TEMPLATE = globals().get("TEMPLATE", "t1")
+REQUESTS = globals().get("REQUESTS", 1)
+
 
 def _host_module():
-    """``gfx950/t1/draft_host.py`` by its file: the module itself needs no kernel
+    """The template's ``draft_host.py`` by its file: the module itself needs no kernel
     (its package's ``__init__`` imports AITER, which a CPU job does not have)."""
-    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/t1/draft_host.py"
-    spec = importlib.util.spec_from_file_location("deepseek_v4_t1_draft_host", path)
+    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950"
+    path = path / TEMPLATE / "draft_host.py"
+    name = f"deepseek_v4_{TEMPLATE}_draft_host"
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -26,7 +36,7 @@ def _host_module():
 
 dh = _host_module()
 ROWS, H = dh.ROWS, 16
-KEY = NS(batch_size=1, tokens_per_request=ROWS)
+KEY = NS(batch_size=REQUESTS, tokens_per_request=ROWS // REQUESTS)
 GUARD = {"attn_core": [0, 0, 0], "embed": [0, 0, 0], "boundary": 0, "tail": 0, "ffn": 0}
 
 
@@ -55,7 +65,7 @@ def _batch(real=ROWS, cpu=ROWS):
     """A draft step's batch: its counts of real rows on the device and on the host."""
     return NS(
         forward_mode=NS(name="TARGET_VERIFY"),
-        batch_size=1,
+        batch_size=REQUESTS,
         num_token_non_padded=torch.tensor(real, dtype=torch.int32),
         global_num_token_non_padded=torch.tensor(real, dtype=torch.int32),
         global_num_token_non_padded_cpu=cpu,
@@ -185,8 +195,8 @@ def test_a_capture_with_no_warm_up_before_it_keeps_the_drafts_own_forward(
     (line,) = [r.getMessage() for r in caplog.records]
     assert line == (
         "monokernel deepseek_v4_dspark_draft_hip: the draft's stages stay SGLang's at "
-        "batch 1 (first step on this or another rank: no eager step before the graph "
-        "capture)"
+        f"batch {REQUESTS} (first step on this or another rank: no eager step before "
+        "the graph capture)"
     )
     _capturing(monkeypatch, on=False)
     ids, pos = torch.arange(ROWS), torch.arange(ROWS, dtype=torch.int64)
@@ -217,12 +227,12 @@ def test_a_graph_captures_warm_up_holds_no_value_and_says_so(host, caplog, real,
     (line,) = [r.getMessage() for r in caplog.records]
     assert line.startswith(
         "monokernel deepseek_v4_dspark_draft_hip: the draft's stages run their launches "
-        "at batch 1 (first step: values not compared: the batch says that rows of the "
+        f"at batch {REQUESTS} (first step: values not compared: the batch says that rows of the "
         "step are no real tokens (a graph capture's warm-up), which SGLang's forward "
         "skips; finite True; guard {"
     )
     assert " cos " not in line and " rel " not in line
-    assert "|ours| 29.4, |SGLang's| 0)" in line
+    assert f"|ours| {float(ours.norm()):.3g}, |SGLang's| 0)" in line
     _unwritten(batch, before)
 
 
@@ -237,9 +247,35 @@ def test_a_warm_up_whose_launches_fail_keeps_the_drafts_own_forward(host, caplog
     h = host(torch.zeros(ROWS, H), ours, errors)
     with caplog.at_level(logging.INFO):
         assert _step(h, _batch(0, 0)) is None
-    assert "the draft's stages stay SGLang's at batch 1" in caplog.text
+    assert f"the draft's stages stay SGLang's at batch {REQUESTS}" in caplog.text
     assert "values not compared" in caplog.text
     assert ("finite False" in caplog.text) == (what != "a guard word")
+
+
+@pytest.mark.parametrize("mine", [True, False], ids=["passed here", "failed here"])
+def test_the_ranks_vote_ends_the_first_step_whatever_this_rank_found(
+    host, monkeypatch, caplog, mine
+):
+    """The first routed step ends in one vote of the ranks (``_agree``), which a rank
+    makes with its own verdict whatever that is, and whose answer it takes. Where this
+    rank's launches passed and another rank's did not, the stages are dropped here
+    too: a rank that kept them would wait in the launches' sums for one that left."""
+    asked = []
+
+    def another_rank_says_no(ok):
+        asked.append(ok)
+        return False
+
+    ours = torch.full((ROWS, H), 3.0)
+    h = host(torch.zeros(ROWS, H), ours, None if mine else {**GUARD, "tail": 4})
+    monkeypatch.setattr(dh, "_agree", another_rank_says_no)
+    with caplog.at_level(logging.INFO):
+        assert _step(h, _batch(0, 0)) is None
+    assert asked == [mine]  # one vote, made with this rank's own verdict
+    assert h.stages is None  # dropped for the server's life, as on the other rank
+    assert f"the draft's stages stay SGLang's at batch {REQUESTS}" in caplog.text
+    # ... and no later step asks the ranks again
+    assert _step(h, _batch(0, 0)) is None and asked == [mine]
 
 
 def test_a_launch_that_raises_is_a_disagreement(host, caplog):
@@ -289,12 +325,14 @@ def test_any_other_call_is_the_drafts_own(host):
     # calls is the call itself (an eager step of real tokens is declined whatever it is)
     warm = _batch(0, 0)
     assert h.why_not(NS(key=KEY), ids, pos, None, warm) is None
-    two = NS(key=NS(batch_size=2, tokens_per_request=ROWS))
+    # a step of another number of requests is not this host's
+    per = ROWS // REQUESTS
+    other = NS(key=NS(batch_size=REQUESTS + 1, tokens_per_request=per))
     assert (
-        h.why_not(two, ids, pos, None, warm)
-        == f"2 x {ROWS} rows (built for 1 x {ROWS})"
+        h.why_not(other, ids, pos, None, warm)
+        == f"{REQUESTS + 1} x {per} rows (built for {REQUESTS} x {per})"
     )
-    assert h.forward(two, ids, pos, warm) is None
+    assert h.forward(other, ids, pos, warm) is None
     assert h.why_not(NS(key=KEY), ids, pos, ids, warm) == "input_embeds given"
     assert h.forward(NS(key=KEY), ids, pos, warm, input_embeds=ids) is None
     assert h.why_not(NS(key=KEY), ids[:3], pos[:3], None, warm).startswith(
@@ -330,7 +368,7 @@ def test_a_draft_runner_on_another_attention_backend_keeps_its_own_forward(
     lines = [r.getMessage() for r in caplog.records]
     assert lines == [
         "monokernel deepseek_v4_dspark_draft_hip: the draft's stages stay SGLang's at "
-        f"batch 1 ({why})"
+        f"batch {REQUESTS} ({why})"
     ]
 
 

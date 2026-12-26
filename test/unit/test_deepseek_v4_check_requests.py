@@ -26,7 +26,10 @@ def _cache(prompts=48, tokens=1600):
 
 def _prefixes(ids, cut=1500):
     """The prompts a request is built from, in order -- each has to be there as its
-    first ``cut`` ids."""
+    first ``cut`` ids. (Of a call of several prompts: each one's, in the call's
+    order.)"""
+    if ids and isinstance(ids[0], list):
+        return [i for prompt in ids for i in _prefixes(prompt, cut)]
     pieces = [ids[at : at + cut] for at in range(0, len(ids), cut)]
     built = [piece[0] // 10_000 for piece in pieces]
     assert pieces == [[10_000 * i + at for at in range(cut)] for i in built]
@@ -41,48 +44,55 @@ def test_the_requests_are_the_same_prefixes_in_the_same_order(cr):
         "past 2",
         "past 3",
         "long",
+        "two together",
         "pair first",
         "pair second",
     ]
     # which cached prompts each request is made of: sixteen singles, three requests
-    # of 3, 6 and 9 prefixes, the long prompt's twelve, the pair's two
+    # of 3, 6 and 9 prefixes, the long prompt's twelve, the two of the call that
+    # carries two prompts, the pair's two
     assert [_prefixes(ids) for _, ids, _ in sent] == [
         *([i] for i in (0, 1, 2, *range(5, 18))),
         [18, 19, 20],
         list(range(21, 27)),
         list(range(27, 36)),
         list(range(12)),
+        [36, 37],
         [3],
         [4],
     ]
-    assert [len(ids) for _, ids, _ in sent] == [
+    assert [cr.length(ids) for _, ids, _ in sent] == [
         *[1500] * 16,
         4500,
         9000,
         13500,
         18000,
+        [1500, 1500],
         1500,
         1500,
     ]
-    # the new tokens: 40 each one at a time, the pair's 48 and 200 -- 1,048 in all
-    assert [new for _, _, new in sent] == [*[40] * 20, 48, 200]
+    # the new tokens a prompt: 40 each call, the pair's 48 and 200
+    assert [new for _, _, new in sent] == [*[40] * 21, 48, 200]
     # a request's kind is in its name; the tier is the side of the indexer's
     # selection its prompt is on
     assert [cr.kind(name) for name, _, _ in sent] == [
         *["single"] * 16,
         *["past"] * 3,
         "long",
+        "two together",
         "pair first",
         "pair second",
     ]
     assert [cr.tier(ids) for _, ids, _ in sent] == [
         *["up to 4,096"] * 16,
         *["past 4,096"] * 4,
-        *["up to 4,096"] * 2,
+        *["up to 4,096"] * 3,
     ]
     # a prefix is used once, but for the long prompt's twelve
     used = [i for name, ids, _ in sent if name != "long" for i in _prefixes(ids)]
-    assert sorted(used) == list(range(36))
+    assert sorted(used) == list(range(38))
+    # the call of two prompts is the one request whose ids are several lists
+    assert [name for name, ids, _ in sent if cr.several(ids)] == ["two together"]
 
 
 def test_the_list_is_the_prefixes_whatever_follows_them(cr):
@@ -132,3 +142,7 @@ def test_a_requests_hash_is_of_its_ids_in_decimal(cr):
     )
     # the order of the ids is in it
     assert cr.sha256([1, 2]) != cr.sha256([2, 1]) != cr.sha256([21])
+    # a call of several prompts: each prompt's hash, and its tier the longest one's
+    assert cr.sha256([[5, 17], [100264]]) == [cr.sha256([5, 17]), cr.sha256([100264])]
+    assert cr.tier([[1] * 4096, [1] * 9]) == "up to 4,096"
+    assert cr.tier([[1] * 9, [1] * 4097]) == "past 4,096"

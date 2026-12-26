@@ -7,7 +7,8 @@ stages' own launches of the same segments.
 and input norm: SGLang's ``apply_mhc_post_pre_boundary``), front A / B (``attn_front``: the
 query and the step's KV rows), and the compressor's projections with its state rows and block
 tails (``attn_comp`` built with both tails), on one TP8 rank. One GPU, one process; for an HCA
-and a CSA layer and 7 rows (one request a step):
+and a CSA layer and 7 rows (one request a step), or 14 (``--batch 2``: the stage launches exist
+for one request a step, so there they are run a request at a time, on each request's rows):
 
 1. the launch as the glue builds and calls it: ``layer_launch.host_build`` (the batch's
    template, ``gfx950/t1/layer_host.build`` -> ``span_host.SpanHost`` over the group modules' groups and
@@ -207,6 +208,109 @@ def stages(kernels: dict, step: dict, x: torch.Tensor, pools: dict) -> dict:
     return {"attn_front": f, "attn_comp": c}
 
 
+def request_steps(step: dict, ratio: int) -> list:
+    """A step of several requests as each request's own step of ``TOKENS`` rows: its rows of
+    the step's row tensors, and SGLang's plans made again for its positions in its slot of
+    the state pools (``check_attn_comp.make_plans``; on a CSA layer the FP4 K write's
+    positions and slots). What ``stages`` reads of a step, and nothing else."""
+    rows = step["positions"].numel()
+    ring = cc.RING_PAGES[ratio] * ratio
+    write = step[f"plan_w.c{ratio}"].cpu().view(torch.int32).reshape(rows, 2)
+    dev, out = step["positions"].device, []
+    for at in range(0, rows, ref.TOKENS):
+        mine = slice(at, at + ref.TOKENS)
+        positions = step["positions"][mine].contiguous()
+        slot = int(write[at, 1]) // ring
+        plan_w, plan_c, ends = cc.make_plans(positions, [slot], ratio)
+        sub = {
+            "positions": positions,
+            "swa_loc": step["swa_loc"][mine].contiguous(),
+            f"plan_w.c{ratio}": plan_w,
+            f"plan_c.c{ratio}": plan_c,
+            f"out_loc.c{ratio}": step[f"out_loc.c{ratio}"][mine].contiguous(),
+            "_ends": len(ends),
+        }
+        if ratio == 4:
+            from sglang.kernels.ops.attention.dsv4.compress import CompressorPrefillPlan
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
+                prepare_fp4_k_write_metadata,
+            )
+
+            k = prepare_fp4_k_write_metadata(
+                CompressorPrefillPlan(ratio, plan_c, plan_w, None),
+                step["_idx_out_loc"][mine].contiguous(),
+                ref.ROPE_POSITIONS,
+            )
+            sub["idx.k_pos"], sub["idx.k_slot"] = k.positions.to(dev), k.slots.to(dev)
+        out.append(sub)
+    return out
+
+
+def split_fails(step: dict, ratio: int) -> list:
+    """What says that the requests' own steps (``request_steps``) are not the step: a
+    request's write plan is the step's rows of it with the row numbered in the request, and
+    the requests' block ends -- the compress plan's entries and, on a CSA layer, the FP4 K
+    write's positions and slots -- are the step's, request after request."""
+    rows, fails = step["positions"].numel(), []
+    subs = request_steps(step, ratio)
+    whole = step[f"plan_w.c{ratio}"].cpu().view(torch.int32).reshape(rows, 2)
+    for r, sub in enumerate(subs):
+        at = r * ref.TOKENS
+        mine = sub[f"plan_w.c{ratio}"].cpu().view(torch.int32).reshape(ref.TOKENS, 2)
+        want = whole[at : at + ref.TOKENS].clone()
+        want[:, 0] -= at
+        if not torch.equal(mine, want):
+            fails.append(f"request {r}: its write plan is not the step's rows of it")
+    if sum(sub["_ends"] for sub in subs) != step["_ends"]:
+        fails.append("the requests' block ends are not the step's")
+    # the compress plan packs the step's block ends ahead of its empty entries: the
+    # requests' entries one after another, their rows numbered in the step, are the step's
+    packed = []
+    for r, sub in enumerate(subs):
+        entries = sub[f"plan_c.c{ratio}"].cpu().view(torch.int32).reshape(ref.TOKENS, 4)
+        entries = entries[entries[:, 0] != cc.EMPTY].clone()
+        entries[:, 1] += r * ref.TOKENS  # (the row is the entry's low 16 bits)
+        packed.append(entries)
+    whole = step[f"plan_c.c{ratio}"].cpu().view(torch.int32).reshape(rows, 4)
+    if not torch.equal(torch.cat(packed), whole[whole[:, 0] != cc.EMPTY]):
+        fails.append(
+            "the requests' compress plans, one after another, are not the step's"
+        )
+    # ... and so does the FP4 K write of a CSA layer: positions and slots, a block end each
+    if ratio == 4:
+        written = step["idx.k_slot"] >= 0
+        for name in ("idx.k_pos", "idx.k_slot"):
+            mine = torch.cat([sub[name][sub["idx.k_slot"] >= 0] for sub in subs])
+            if not torch.equal(mine, step[name][written]):
+                fails.append(
+                    f"{name}: the requests' entries, one after another, are not the "
+                    "step's"
+                )
+    return fails
+
+
+def stages_by_request(
+    kernels: dict, step: dict, x: torch.Tensor, pools: dict, ratio: int
+) -> dict:
+    """``stages`` a request at a time (the stage launches are built for one request a
+    step), on the same pools: each output is the requests' rows one after another."""
+    outs = [
+        stages(
+            kernels,
+            sub,
+            x[r * ref.TOKENS : (r + 1) * ref.TOKENS].contiguous(),
+            pools,
+        )
+        for r, sub in enumerate(request_steps(step, ratio))
+    ]
+    return {
+        stage: {
+            name: torch.cat([o[stage][name] for o in outs]) for name in outs[0][stage]
+        }
+        for stage in outs[0]
+    }
+
+
 def same_flat(a: torch.Tensor, b: torch.Tensor) -> dict:
     """Byte for byte, whatever the two launches' shapes of the same tensor."""
     x, y = ref.as_bytes(a).reshape(-1), ref.as_bytes(b).reshape(-1)
@@ -307,13 +411,17 @@ def dry(args) -> int:
             pools = cc.typed(cc.make_pools(g, ratio, gate_rows, True, dev))
             outs = host.run(PRESET, handle, span_inputs(step, ratio), pools)
             lack = [k for k in BOUNDARY + ("q_out", "q_rope") if k not in outs]
+            # (the stage launches are run a request at a time: the requests' steps put
+            # together have to be this step)
+            split = split_fails(step, ratio) if args.batch > 1 else []
             print(
                 f"{PRESET} ratio {ratio} step {n} (dry): {len(seen)} parameters bound, "
                 f"{step['_ends']} block ends, outputs {sorted(outs)}"
-                + (f"; MISSING {lack}" if lack else ""),
+                + (f"; MISSING {lack}" if lack else "")
+                + (f"; THE REQUESTS' STEPS ARE NOT THE STEP: {split}" if split else ""),
                 flush=True,
             )
-            bad += bool(lack)
+            bad += bool(lack) + bool(split)
     print(f"span {PRESET} DRY {'OK' if not bad else 'FAILED'}", flush=True)
     return 1 if bad else 0
 
@@ -325,8 +433,8 @@ def main() -> int:
         "--batch",
         type=int,
         default=1,
-        choices=(1,),
-        help="requests (x 7 rows): the batch's template (one request a step)",
+        choices=(1, 2),
+        help="requests a step (x 7 rows): the batch's template (t1: one request, t2: two)",
     )
     ap.add_argument("--trials", type=int, default=3, help="steps a layer")
     ap.add_argument("--replays", type=int, default=30)
@@ -376,9 +484,10 @@ def main() -> int:
         switches = {
             ref.TAILS[t][0]: True for t in (("attn", "idx") if csa else ("attn",))
         }
+        # (built for one request a step: at two requests, run a request at a time)
         kernels = {
-            "attn_front": ref.stage_kernel("attn_front", rows, ratio),
-            "attn_comp": ref.stage_kernel("attn_comp", rows, ratio, switches),
+            "attn_front": ref.stage_kernel("attn_front", ref.TOKENS, ratio),
+            "attn_comp": ref.stage_kernel("attn_comp", ref.TOKENS, ratio, switches),
         }
         kernels = {k: (v, v.prepare(state, meta)) for k, v in kernels.items()}
         steps = [
@@ -406,7 +515,11 @@ def main() -> int:
             want_b = sglang_boundary(state, step)
             theirs = {k: v.clone() for k, v in before.items()}
             x = outs["A.x"].view(ref.BF16) if "A.x" in outs else want_b["A.x"]
-            st = stages(kernels, step, x, cc.typed(theirs))
+            st = (
+                stages(kernels, step, x, cc.typed(theirs))
+                if args.batch == 1
+                else stages_by_request(kernels, step, x, cc.typed(theirs), ratio)
+            )
             torch.cuda.synchronize()
             res = compare(outs, want_b, st, args.numerics)
             for k in pools:

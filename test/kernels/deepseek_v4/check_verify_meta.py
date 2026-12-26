@@ -5,8 +5,9 @@ SGLang's ``DeepseekV4HipRadixBackend.init_forward_metadata_in_graph`` runs on a 
 ``__init__`` (the attributes the in-graph path reads, set from the serving recipe), on synthetic steps:
 
 1. bitwise: every tensor of the fused build equals SGLang's wherever SGLang writes (target and draft flavors,
-   batch 1-4, contexts from 1 token to the row width, across the 4 / 128 / 256 boundaries, req_to_token garbage
-   past each allocation, negative full_to_swa entries) -- and the torch reference (``verify_meta_ref.py``) likewise;
+   every batch the fused build serves -- 1 to ``glue.MAX_BATCH`` requests a step --, contexts from 1 token to the
+   row width, across the 4 / 128 / 256 boundaries, req_to_token garbage past each allocation, negative full_to_swa
+   entries) -- and the torch reference (``verify_meta_ref.py``) likewise;
 2. serving life: ``install()`` and ``install(draft=True)`` (the target's steps and the draft's routed, as on a
    server), a warmup eager call (the first-call agreement), capture into a CUDA graph on static raw buffers, then
    new steps copied into those buffers and replayed, each compared with SGLang's eager build on the same inputs.
@@ -264,7 +265,8 @@ def kernels(fn, be, fb, c):
     )
 
 
-BATCHES = (1,)  # requests a step the fused build serves (verify_meta/glue.py MAX_BATCH)
+# requests a step: every batch the fused build serves (``verify_meta/glue.py``: at most MAX_BATCH)
+BATCHES = tuple(range(1, glue.MAX_BATCH + 1))
 
 
 def main():

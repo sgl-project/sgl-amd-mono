@@ -18,7 +18,15 @@ PATH = "sgl_amd_mono.deepseek_v4.draft:SPEC"
 # the module of the steps' metadata launch, which a build that made a host routes the
 # draft steps to (the module itself imports AITER's kernels)
 META = "sgl_amd_mono.deepseek_v4.verify_meta"
-SERVES = ds.serves
+DECIDED = ds.decided
+
+
+@pytest.fixture(autouse=True)
+def undecided(monkeypatch):
+    """No model was decided in this process yet, and a test leaves none decided."""
+    for module in (ds, ds.layer_launch):
+        monkeypatch.setattr(module, "_DECIDED", None)
+        monkeypatch.setattr(module, "_WHY", [])
 
 
 @pytest.fixture
@@ -72,8 +80,6 @@ class _Host:
 @pytest.fixture
 def hosts(monkeypatch, meta):
     made = {}
-    name = "sgl_amd_mono.deepseek_v4.gfx950.test_t1.draft_host"
-    module = types.ModuleType(name)
 
     def build(model, hf_config, ctx, batch):
         if made.get("refuse"):
@@ -81,42 +87,51 @@ def hosts(monkeypatch, meta):
         made[batch] = _Host(batch)
         return made[batch]
 
-    module.build = build
-    monkeypatch.setitem(sys.modules, name, module)
+    for template in sorted(set(ds.TEMPLATE_OF.values())):  # a stand-in host a template
+        name = f"sgl_amd_mono.deepseek_v4.gfx950.test_{template}.draft_host"
+        module = types.ModuleType(name)
+        module.build = build
+        monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(
         ds, "HOST_MODULE", "sgl_amd_mono.deepseek_v4.gfx950.test_{template}.draft_host"
     )
     monkeypatch.setattr(ds, "_tokens_per_request", lambda model: 6)
     # the server and the draft are the ones the draft's kernels are built for
-    monkeypatch.setattr(ds, "serves", lambda model, hf_config: (True, []))
+    monkeypatch.setattr(ds, "decided", lambda model, hf_config: (True, []))
     return made
 
 
 def test_a_batch_runs_its_host_or_the_drafts_own_forward(hosts, meta, caplog):
     calls = []
     model = NS(forward=lambda *a, **k: calls.append(a) or "sglang")
-    ctx = NS(widths=(6, 12, 7), isa="gfx950", copies={}, deadline_s=1.0)
+    ctx = NS(widths=(6, 12, 7, 18), isa="gfx950", copies={}, deadline_s=1.0)
     with caplog.at_level(logging.INFO):
         draft = ds._build(model, NS(), ctx)
-    assert sorted(draft.hosts) == [1] and sorted(hosts) == [1]
-    assert "draft kernels at batches [1]" in caplog.text
+    # a host a batch that has a template: one request's block and two requests'
+    assert sorted(ds.TEMPLATE_OF) == [1, 2]
+    assert sorted(draft.hosts) == [1, 2] and sorted(hosts) == [1, 2]
+    assert "draft kernels at batches [1, 2]" in caplog.text
     # the build that made a host routes the draft steps' metadata launch, and no other
     assert meta.drafts == [True]
 
     def step(batch):
         return draft.forward(NS(key=Key(batch, 6)), "ids", "pos", "fb")
 
-    assert step(1) == ("kernel", 1)
-    assert step(2) == "sglang"  # two requests a step: no host, the draft's own forward
+    assert step(1) == ("kernel", 1) and step(2) == ("kernel", 2)
+    assert (
+        step(3) == "sglang"
+    )  # three requests a step: no host, the draft's own forward
     hosts[1].decline = True
     assert step(1) == "sglang" and draft.declined == {1: 1}  # the host declined
-    assert hosts[1].calls == 2 and len(calls) == 2
+    assert step(2) == ("kernel", 2)  # the other batch's host is its own
+    assert hosts[1].calls == 2 and hosts[2].calls == 2 and len(calls) == 2
     # a host that is not built: the draft's own forward at that batch, and the log says so
     hosts["refuse"] = "the stages are off"
     caplog.clear()
     with caplog.at_level(logging.INFO):
         draft = ds._build(model, NS(), ctx)
     assert draft.hosts == {} and "1: the stages are off" in caplog.text
+    assert "2: the stages are off" in caplog.text
     assert draft.forward(NS(key=Key(1, 6)), "ids", "pos", "fb") == "sglang"
     assert meta.drafts == [True]  # no host: nothing more routed
 
@@ -298,7 +313,7 @@ def test_a_server_without_decode_graphs_builds_no_draft_host(
     assert "captured graphs alone" in ds.NO_GRAPH
     # through the build: the spec's own decision, beside the target's span launches
     _server(monkeypatch, graphs=False)
-    monkeypatch.setattr(ds, "serves", SERVES)
+    monkeypatch.setattr(ds, "decided", DECIDED)  # the spec's own, not the fixture's
     monkeypatch.setattr(ds.layer_launch, "_DECIDED", True)
     calls = []
     model = NS(
@@ -352,7 +367,7 @@ def test_on_another_server_the_draft_builds_nothing(
     # the target of this process was decided for the one-launch layer (another verify
     # width, PD disaggregation, a layer loaded another way, ...), or no target was
     # asked: no host is asked for, every draft step is the draft's own
-    monkeypatch.setattr(ds, "serves", SERVES)  # the spec's own, not the fixture's
+    monkeypatch.setattr(ds, "decided", DECIDED)  # the spec's own, not the fixture's
     monkeypatch.setattr(ds.layer_launch, "_DECIDED", decided)
     calls = []
     model = NS(forward=lambda *a, **k: calls.append((a, k)) or "sglang")
@@ -361,11 +376,42 @@ def test_on_another_server_the_draft_builds_nothing(
         draft = ds._build(model, NS(), ctx)
     assert draft.hosts == {} and not hosts and meta.drafts == []
     assert f"the draft's own forward ({ds.BESIDE})" in caplog.text
+    (line,) = caplog.records  # a reason that was read: INFO
+    assert line.levelname == "INFO"
     for batch, tokens in ((1, 6), (1, 7), (1, 8)):
         out = draft.forward(NS(key=Key(batch, tokens)), "ids", "pos", "fb", None)
         assert out == "sglang"
     assert calls == [(("ids", "pos", "fb", None), {})] * 3
     assert ds._model_disable_reasons(model, NS(), {}) == []
+
+
+def test_a_draft_condition_that_cannot_be_read_is_said_at_warning(
+    hosts, meta, monkeypatch, caplog
+):
+    """Beside the target's span launches a condition of the draft that raises does not
+    pass and is no failed start: no host, the draft's own forward -- and the build's
+    line is a WARNING, as for any condition that could not be read."""
+    _server(monkeypatch, graphs=True)
+    monkeypatch.setattr(ds, "decided", DECIDED)  # the spec's own, not the fixture's
+    monkeypatch.setattr(ds.layer_launch, "_DECIDED", True)
+
+    def raises(model, hf_config):
+        raise KeyError("stages")
+
+    monkeypatch.setattr(ds, "model_blockers", raises)
+    model = NS(forward=lambda *a, **k: "sglang")
+    ctx = NS(widths=(6,), isa="gfx950", copies={}, deadline_s=1.0)
+    with caplog.at_level(logging.INFO):
+        draft = ds._build(model, NS(), ctx)
+    assert draft.hosts == {} and not hosts and meta.drafts == []
+    (line,) = caplog.records
+    assert line.levelname == "WARNING"
+    assert line.getMessage() == (
+        "monokernel deepseek_v4_dspark_draft_hip: the draft's own forward (the "
+        "draft's conditions cannot be read: KeyError: 'stages')"
+    )
+    out = draft.forward(NS(key=Key(1, 6)), "ids", "pos", "fb", None)
+    assert out == "sglang"
 
 
 def test_the_drafts_own_forward_gets_the_call_as_sglang_made_it(monkeypatch):
@@ -440,6 +486,63 @@ def test_every_draft_block_the_target_takes_has_a_width():
     for k in range(MAX_TOKENS // 2 + 1, MAX_TOKENS + 1):
         for rows in (k - 1, k):
             assert [w for w in widths if w % rows == 0], (k, rows)
+
+
+def test_a_draft_decided_for_its_kernels_routes_the_two_request_step(monkeypatch):
+    """The spec's widths are its own wherever no draft was decided for the kernels
+    (the launcher, any other server, any other draft); a draft that was also routes
+    two requests' blocks of 6 rows."""
+    own = ds.SPEC.devices["gfx950"].widths
+    for decided in (None, False):
+        monkeypatch.setattr(ds, "_DECIDED", decided)
+        assert ds.more_widths() == () and ds.SPEC.widths("gfx950") == own
+    monkeypatch.setattr(ds, "_DECIDED", True)
+    assert ds.serving() and ds.more_widths() == (6, 12)
+    assert ds.SPEC.widths("gfx950") == own + (12,)
+    # nothing else of the spec is the subclass's
+    assert [n for n in vars(type(ds.SPEC)) if not n.startswith("__")] == ["widths"]
+
+
+def test_the_model_check_decides_and_is_no_reason(monkeypatch):
+    """The draft's model check refuses nothing, whatever the draft and the server
+    are; it makes the draft's decision, which the build then reads."""
+    asked = []
+
+    def blockers(model, hf_config):
+        asked.append(model)
+        if getattr(model, "raises", False):
+            raise KeyError("stages")
+        return list(getattr(model, "why", []))
+
+    monkeypatch.setattr(ds, "model_blockers", blockers)
+    votes = []
+    monkeypatch.setattr(
+        ds.layer_launch, "_agree", lambda ok, group: votes.append(ok) or ok
+    )
+    from sglang.srt import runtime_context
+
+    parallel = NS(tp_rank=0, tp_size=8, tp_group=NS(cpu_group=None))
+    monkeypatch.setattr(runtime_context, "get_parallel", lambda: parallel)
+    # beside a target that is not on the span launches (or not decided): no vote
+    for target in (None, False):
+        monkeypatch.setattr(ds.layer_launch, "_DECIDED", target)
+        assert ds._model_disable_reasons(NS(), NS(), {}) == []
+        assert ds.decided(NS(), NS()) == (False, [ds.BESIDE])
+    assert asked == [] and votes == []
+    # beside the span launches: the draft itself, agreed in one vote whatever it is
+    monkeypatch.setattr(ds.layer_launch, "_DECIDED", True)
+    for model, want in (
+        (NS(), (True, [])),
+        (NS(why=["a V4.1 draft"]), (False, ["a V4.1 draft"])),
+        (
+            NS(raises=True),
+            (False, ["the draft's conditions cannot be read: KeyError: 'stages'"]),
+        ),
+    ):
+        votes.clear()
+        assert ds._model_disable_reasons(model, NS(), {}) == []
+        assert ds.decided(model, NS()) == want and votes == [want[0]]
+        assert ds.SPEC.widths("gfx950")[-1] == (12 if want[0] else 8)
 
 
 # ---------------------------------------------------------------------------------

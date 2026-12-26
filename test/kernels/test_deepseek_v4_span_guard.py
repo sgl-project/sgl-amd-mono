@@ -6,8 +6,10 @@ deadline rank 1 stops and flags its peers, so each rank must stop within one mor
 without finishing the run, and no token of the step can be sent. The launches, at TP8: the
 cross-layer launch (a layer's back half and the next layer's front half in one launch) at its
 first wait on another workgroup and at the hand-off between the two layers, and the ``post``
-span alone. The harness spawns and waits for each rank itself: a torchrun-style launcher tears
-the group down when a rank dies, which would hide whether each rank stopped on its own.
+span alone; and at two requests a step the two launches written by hand, each at its first
+wait: the ``post`` launch and the draft's FFN launch. The harness spawns and waits for each
+rank itself: a torchrun-style launcher tears the group down when a rank dies, which would hide
+whether each rank stopped on its own.
 
 The injected site waits with ``common.sync._spin``'s deadline path (the wait a fault-injection
 build puts at the site, in place of the one a served build has there): what this test holds is
@@ -39,6 +41,9 @@ WRONG_SITE = 4  # check_span_guard.py's exit code: the injected site is another 
 # the boundary output the down tasks write)
 FIRST = (1, "wob:wait o")
 HANDOFF = (23, "n_fronta:wait A.x")
+# two requests a step: the post launch's first wait is the same one (its sites are named by
+# ``gfx950/t2/fault.py``), the draft FFN's is the router's wait for the gate's partial sums
+DRAFT_FFN_FIRST = (1, "route:in-body")
 
 
 def _gfx950_gpus() -> int:
@@ -63,11 +68,12 @@ def _no_launch() -> str:
 
 @unittest.skipIf(_gfx950_gpus() < TP, f"needs {TP} gfx950 GPUs")
 class TestMonoDeepseekV4SpanGuard(CustomTestCase):
-    def _spawn(self, launch, variant, site, after, hard_timeout):
+    def _spawn(self, launch, variant, site, after, hard_timeout, batch=1):
         """Spawn one worker a rank and wait for each on its own; return per-rank dicts of the
         stop time in seconds from the spawn (absent for a rank killed at the hang limit), the
         return code and the completed launches. ``site``: (guard site, the wait it must be),
-        or None for a clean run."""
+        or None for a clean run. ``batch``: the requests a step. What each rank said it
+        launches is kept in ``self.launched`` (rank -> (kernel, requests a step, rows))."""
         if launch == "cross":
             why = _no_launch()
             if why:
@@ -85,7 +91,7 @@ class TestMonoDeepseekV4SpanGuard(CustomTestCase):
                 expect = ["--expect", site[1]]
             procs[r] = subprocess.Popen(
                 [sys.executable, str(CHECKS / "check_span_guard.py"),
-                 "--launch", launch, "--variant", variant,
+                 "--launch", launch, "--variant", variant, "--batch", str(batch),
                  "--rank", str(r), "--world-size", str(TP),
                  "--init-file", str(progress / "init"), "--launches", str(LAUNCHES),
                  "--progress-dir", str(progress), *expect],
@@ -108,7 +114,26 @@ class TestMonoDeepseekV4SpanGuard(CustomTestCase):
             f = progress / f"rank{r}.log"
             done[r] = sum(1 for _ in open(f)) if f.exists() else 0
         rc = {r: procs[r].returncode for r in range(TP)}
+        self.launched = {}
+        for r in range(TP):
+            f = progress / f"rank{r}.launch"
+            if f.exists():
+                name, requests, rows = f.read_text().split()
+                self.launched[r] = (name, int(requests), int(rows))
         return stop, rc, done
+
+    def _assert_launched(self, kernel, requests, rows, fault, tag):
+        """Every rank ran the launch this test means: the kernel by the start of its name,
+        the requests a step and the rows; ``fault``: the injection in the kernel's name
+        (a fault build is a kernel of its own), or None for a served build."""
+        self.assertEqual(set(self.launched), set(range(TP)), f"{tag}: {self.launched}")
+        for r, (name, got_requests, got_rows) in self.launched.items():
+            self.assertTrue(name.startswith(kernel), f"{tag}: rank {r} ran {name}")
+            self.assertEqual((got_requests, got_rows), (requests, rows), f"{tag}: {r}")
+            if fault is None:
+                self.assertNotIn("_fault", name, f"{tag}: rank {r} ran {name}")
+            else:
+                self.assertIn(f"_fault{fault}", name, f"{tag}: rank {r} ran {name}")
 
     def _assert_fault(self, stop, rc, done, after, tag):
         self.assertFalse(
@@ -164,6 +189,34 @@ class TestMonoDeepseekV4SpanGuard(CustomTestCase):
     def test_fault_stops_every_rank_of_post(self):
         stop, rc, done = self._spawn("post", "128", FIRST, 3, 420)
         self._assert_fault(stop, rc, done, 3, "post/first/3")
+
+    # ---- two requests a step: the launches written by hand
+    def test_clean_run_finishes_every_rank_at_two_requests(self):
+        for launch, kernel, rows in (
+            ("post", "dsv4_t2_post2_s14_", 14),
+            ("dffn", "dsv4_t2_dffn_s12_", 12),
+        ):
+            stop, rc, done = self._spawn(launch, "128", None, 0, 900, batch=2)
+            self.assertEqual(set(stop), set(range(TP)), f"{launch}: a rank hung")
+            for r in range(TP):
+                self.assertEqual(rc[r], 0, f"{launch}: rank {r} clean exit {rc[r]}")
+                self.assertEqual(done[r], LAUNCHES, f"{launch}: rank {r} did {done[r]}")
+            self._assert_launched(kernel, 2, rows, None, f"{launch} at two requests")
+
+    def test_fault_stops_every_rank_of_post_at_two_requests(self):
+        # a layer routed by its gate, and one routed by the token id (another kernel)
+        for variant, after in (("128", 3), ("4h", 6)):
+            tag = f"post at two requests/{variant}/first/{after}"
+            stop, rc, done = self._spawn("post", variant, FIRST, after, 420, batch=2)
+            self._assert_fault(stop, rc, done, after, tag)
+            # the launch that stopped is the two-request one, with the injection built in
+            self._assert_launched("dsv4_t2_post2_s14_", 2, 14, f"1_1_{after}", tag)
+
+    def test_fault_stops_every_rank_of_the_draft_ffn_at_two_requests(self):
+        tag = "draft FFN at two requests/first/3"
+        stop, rc, done = self._spawn("dffn", "128", DRAFT_FFN_FIRST, 3, 420, batch=2)
+        self._assert_fault(stop, rc, done, 3, tag)
+        self._assert_launched("dsv4_t2_dffn_s12_", 2, 12, "1_1_3", tag)
 
 
 if __name__ == "__main__":

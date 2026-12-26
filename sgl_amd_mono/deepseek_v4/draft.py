@@ -5,7 +5,7 @@ draft's kernels.
 A routed draft step (a block of rows a request, run as a TARGET_VERIFY batch) runs
 ``_Draft.forward``, which takes and returns what ``DeepseekV4ForCausalLMDSpark.forward``
 does. Each batch's step comes from its template's draft host
-(``gfx950/t1/draft_host.py`` for one request, the one batch in the tree)::
+(``gfx950/t1/draft_host.py`` for one request, ``gfx950/t2/draft_host.py`` for two)::
 
     host = build(model, hf_config, ctx, batch)   # NotImplementedError: not built
     out = host.forward(plan, input_ids, positions, forward_batch, input_embeds)
@@ -32,10 +32,13 @@ for: DSpark at 7 tokens a request, a draft block of 6 rows, plain TP on aiter's 
 Then the draft itself (``model_blockers``: the server's decode graphs, the draft's
 scheme and block, and of each stage the code path SGLang's stage would take and the
 layout of every tensor a launch reads, ``layer_state.draft_blockers``), agreed over
-the TP ranks before any kernel is built. A host that is built checks what is known
-only later -- the embedding's shard at its first call, the sampler against SGLang's
-block, at a graph capture's warm-up that the stages' launches wrote finite values
-and set no guard word -- and declines or drops itself. On any other server, and
+the TP ranks before any kernel is built: in the spec's model check, which SGLang runs
+on every rank of a load before it reads the spec's widths. A draft decided for its
+kernels also routes two requests' blocks (``_DraftMonoSpec.widths``). A host that is
+built checks what is known only later -- the embedding's shard at its first call, the
+sampler against SGLang's block, at a graph capture's warm-up that the stages' launches
+wrote finite values and set no guard word -- and declines or drops itself. On any
+other server, and
 for any other draft, no kernel is built and every draft step is the draft's own
 forward, as without this spec. Nothing of the target model itself is read. Where a
 host is built, the build routes the draft step's in-graph attention metadata to its
@@ -78,7 +81,7 @@ from sgl_amd_mono.deepseek_v4.gfx950.config import MAX_TOKENS
 
 _LOGGER = logging.getLogger(__name__)
 
-TEMPLATE_OF = {1: "t1"}  # batch -> the draft template
+TEMPLATE_OF = {1: "t1", 2: "t2"}  # requests a step -> the draft template
 ROWS = (
     layer_launch.TOKENS - 1
 )  # a draft block's rows a request: the verify's less the anchor
@@ -170,6 +173,7 @@ SGLANG_READS = {
         "DeviceLimits",
         "Feature",
         "MonoSpec",
+        "MonoSpec.widths(isa)",
         "Numerics",
         "NumericsKind",
         "Requirements",
@@ -218,7 +222,10 @@ def _host_module(batch: int):
 
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     # the launcher refused what the target's spec does not cover; a server or a draft
-    # the draft's kernels are not built for runs the draft's own forward (``_build``)
+    # the draft's kernels are not built for runs the draft's own forward (``_build``).
+    # Which it is, is decided here: on every rank, before SGLang reads the spec's
+    # widths. It never is a reason
+    serves(model, hf_config)
     return []
 
 
@@ -392,20 +399,45 @@ def no_decode_graph() -> bool:
         return False
 
 
+# The draft's decision in this process, as its ranks agreed on it (``serves``): None
+# before a draft was asked, and this rank's reasons where it is no
+_DECIDED: bool | None = None
+_WHY: list = []
+# The rows of the draft steps the kernels take: one request's block and two
+# requests'. The spec declares a block's rows up to the target's verify, which hold
+# the first; the second is added where a draft was decided for the kernels
+STEP_WIDTHS = (ROWS, 2 * ROWS)
+
+
+def serving() -> bool:
+    """Whether this process's draft was decided for the draft's kernels."""
+    return _DECIDED is True
+
+
+def more_widths() -> tuple:
+    """The widths a draft decided for its kernels routes: () for any other draft, and
+    wherever no decision stands."""
+    return STEP_WIDTHS if serving() else ()
+
+
 def serves(model, hf_config) -> tuple[bool, list[str]]:
-    """(whether this server's draft steps run the draft's kernels, this rank's reasons
-    why not). Only beside the target's span launches: where this process's target
-    was decided for them (``layer_launch.serving``, the ranks' agreed answer: one on
-    every rank), which also says that the server's configuration is the one the
-    kernels are built for. Then what a rank finds of its draft -- a condition that
-    cannot be read included: it does not pass, and is never a failed start -- agreed
-    over the TP group in one CPU collective, which every rank of such a server makes
-    whatever it found, so that the ranks build alike. The TP group itself is read
-    unguarded (as ``layer_launch.serves`` reads it: a rank that answered without
-    the vote would leave the others waiting in it)."""
+    """Decide whether this server's draft steps run the draft's kernels: (the ranks'
+    answer, this rank's reasons why not), kept for this process (``serving``,
+    ``decided``). Only beside the target's span launches: where this process's
+    target was decided for them (``layer_launch.serving``, the ranks' agreed answer:
+    one on every rank), which also says that the server's configuration is the one
+    the kernels are built for. Then what a rank finds of its draft -- a condition
+    that cannot be read included, which does not pass -- agreed over the TP group in
+    one CPU collective, which every rank of such a server makes whatever it found.
+    It adds no refusal: nothing is raised but by that collective itself and by the
+    read of the TP group it is made over (unguarded, as ``layer_launch.serves``
+    reads it: a rank that answered without the vote would leave the others waiting
+    in it)."""
     from sglang.srt.runtime_context import get_parallel
 
+    global _DECIDED, _WHY
     if not layer_launch.serving():
+        _DECIDED, _WHY = False, [BESIDE]
         return False, [BESIDE]
     try:
         why = model_blockers(model, hf_config)
@@ -414,9 +446,22 @@ def serves(model, hf_config) -> tuple[bool, list[str]]:
         why = [text[:300]]
     p = get_parallel()
     group = p.tp_group.cpu_group if p.tp_size > 1 else None
-    if layer_launch._agree(not why, group):
-        return True, []
-    return False, why or ["another rank's draft does not take the draft's kernels"]
+    ok = layer_launch._agree(not why, group)
+    if ok:
+        why = []
+    elif not why:
+        why = ["another rank's draft does not take the draft's kernels"]
+    _DECIDED, _WHY = ok, why
+    return ok, list(why)
+
+
+def decided(model, hf_config) -> tuple[bool, list[str]]:
+    """This process's decision (``serves``), for the build: the one the spec's model
+    check made, or made here where none stands (a build that was not validated
+    first: the widths it was handed are the spec's own)."""
+    if _DECIDED is None:
+        return serves(model, hf_config)
+    return _DECIDED, list(_WHY)
 
 
 def _recorded(read):
@@ -486,10 +531,13 @@ def _log_stages(model) -> None:
 def _build(model, hf_config, ctx) -> _Draft:
     if layer_launch.check_mode() == "every":
         _log_stages(model)
-    serving, why = serves(model, hf_config)
-    if not serving:
-        _LOGGER.info(
-            "monokernel %s: the draft's own forward (%s)", SPEC.name, "; ".join(why)
+    ok, why = decided(model, hf_config)
+    if not ok:
+        _LOGGER.log(
+            logging.WARNING if layer_launch.unread(why) else logging.INFO,
+            "monokernel %s: the draft's own forward (%s)",
+            SPEC.name,
+            "; ".join(why),
         )
         return _Draft(model, model.forward, {}, ctx.isa)
     tokens = _tokens_per_request(model)
@@ -519,7 +567,17 @@ def _build(model, hf_config, ctx) -> _Draft:
     return _Draft(model, model.forward, hosts, ctx.isa)
 
 
-SPEC = MonoSpec(
+class _DraftMonoSpec(MonoSpec, frozen=True):
+    """The spec's widths for the draft at hand: ``devices``' own, and the two-request
+    draft step where this process's draft was decided for its kernels (in the model
+    check, before SGLang reads the widths)."""
+
+    def widths(self, isa: str) -> tuple[int, ...]:
+        widths = super().widths(isa)
+        return widths + tuple(w for w in more_widths() if w not in widths)
+
+
+SPEC = _DraftMonoSpec(
     name="deepseek_v4_dspark_draft_hip",
     devices={
         "gfx950": DeviceLimits(

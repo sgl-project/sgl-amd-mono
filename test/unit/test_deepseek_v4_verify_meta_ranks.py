@@ -211,7 +211,8 @@ def test_a_capture_before_any_eager_call_makes_no_collective(server):
 NOT_A_PIECES_CALL = {
     "an argument more": dict(args=("more",)),
     "finished metadata (an eager step)": dict(raw=object()),
-    "a step of two requests": dict(raw=Raw(2)),
+    # past the batches the fused build serves (``glue.MAX_BATCH``: two requests)
+    "a step of three requests": dict(raw=Raw(3)),
     "a model whose steps are not routed": dict(draft=True),
 }
 

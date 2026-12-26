@@ -159,7 +159,8 @@ def _first_check(orig, be, fb, raw):
     return "; ".join(bad[:3]) if bad else None
 
 
-MAX_BATCH = 1  # requests a step: one, the batch the monokernel forward serves (7 verify rows, 6 draft rows)
+MAX_BATCH = 2  # requests a step: those the span launches and the draft's kernels serve (7 verify rows, 6 draft
+# rows a request)
 
 
 def _by_itself(be, fb, raw, draft: bool):
@@ -172,7 +173,7 @@ def _by_itself(be, fb, raw, draft: bool):
         why = f"{type(e).__name__}: {e}"[:200]
     if why is None and not draft and not _served(be, fb):
         # the target's step must be one the monokernel forward serves; the draft's are routed only by the
-        # build that made the draft's kernels for a step of one request
+        # build that made the draft's kernels
         why = "step not served by the monokernel forward"
     return why
 

@@ -8,10 +8,11 @@ Every field of ``LayerKey`` is a compile-time constant of the build; ``batch``
 - ``t1`` (batch 1): one request, ``tokens`` rows (7 under DSpark). Tuned for
   latency: the rows share one request's context and ride one MFMA pass.
 
-A step of two or more requests has no template: it is not among the widths the
-spec routes (``BATCHES``) and runs SGLang's own forward. A template is a directory
-of its own beside ``t1/``; templates share the stage helpers under ``stages/`` and
-nothing else: each owns its task split, LDS layout and stage order.
+This entry builds a layer's stage launches, which exist for one request a step
+(``BATCHES``). A step of two requests has a template of its own, ``t2/``, built for
+the span launches alone (``layer_launch.host_build``). A template is a directory of
+its own; templates share the stage helpers under ``stages/`` and nothing else: each
+owns its task split, LDS layout and stage order.
 """
 
 from __future__ import annotations

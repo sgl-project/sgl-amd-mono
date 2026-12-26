@@ -1,6 +1,7 @@
 """The DeepSeek-V4-Pro draft's launches on gfx950 against SGLang's ops (RFC #43949), at the
-width the draft spec declares (one request's block of 6 rows, TP8), under torchrun, on a
-made-up, non-zero draft (no served model is needed).
+widths the draft serves (one request's block of 6 rows, and two requests' blocks: 12 rows, the
+two-request template's launches; TP8), under torchrun, on a made-up, non-zero draft (no served
+model is needed).
 
 The launch chain of a draft step (``deepseek_v4/check_draft_chain.py``):
 
@@ -20,13 +21,16 @@ The launch chain of a draft step (``deepseek_v4/check_draft_chain.py``):
   on every rank; then a graph replay on the other steps, bit for bit against eager;
 - on a request's ring as served (134 rows, wrapping), three blocks of one request in a row, a
   request's first positions, a window that fills inside the block and a graph capture's
-  warm-up; every bound derived from where the two sides round.
+  warm-up; every bound derived from where the two sides round;
+- at two requests a step (``--batch 2``) the same on both requests' rows: the second request's
+  block 12 positions on and on a ring slot of its own.
 
 The sampled Markov block's launch (``deepseek_v4/check_draft_markov.py``), built and called as
 the draft's sampler entry does, against SGLang's ``MarkovSampleStep`` steps on blocks at
 temperature 0 and above, plain, peaked and with ties: the tokens SGLang's and the same on
 every rank, the step logits SGLang's bits, the noise counter advanced once, then a graph
-replay on the other blocks, bit for bit against eager.
+replay on the other blocks, bit for bit against eager. At one request a block and at two
+(``--batch 2``: the two-request template's launch, the requests at temperatures of their own).
 
 Every comparison prints its measured value next to its bound. The comparisons themselves run
 without a GPU too (``--dry``): the chain's on the rules' own chain, which they must pass, and
@@ -59,7 +63,7 @@ def _gfx950_gpus() -> int:
 
 @unittest.skipIf(_gfx950_gpus() < TP, f"needs {TP} gfx950 GPUs")
 class TestMonoDeepseekV4DraftKernels(CustomTestCase):
-    def _check(self, module: str) -> None:
+    def _check(self, module: str, *args: str) -> None:
         cmd = [
             sys.executable,
             "-m",
@@ -69,28 +73,37 @@ class TestMonoDeepseekV4DraftKernels(CustomTestCase):
             str(CHECKS / f"{module}.py"),
             "--replays",
             REPLAYS,
+            *args,
         ]
         result = subprocess.run(cmd, timeout=1800)
-        self.assertEqual(result.returncode, 0, f"{module} at TP{TP}")
+        self.assertEqual(result.returncode, 0, f"{module} {' '.join(args)} at TP{TP}")
 
     def test_draft_chain(self):
         self._check("check_draft_chain")
 
+    def test_draft_chain_at_two_requests(self):
+        self._check("check_draft_chain", "--batch", "2")
+
     def test_draft_markov(self):
         self._check("check_draft_markov")
 
+    def test_draft_markov_at_two_requests(self):
+        self._check("check_draft_markov", "--batch", "2")
+
 
 class TestMonoDeepseekV4DraftComparisons(CustomTestCase):
-    def _dry(self, module: str) -> None:
-        cmd = [sys.executable, str(CHECKS / f"{module}.py"), "--dry"]
+    def _dry(self, module: str, *args: str) -> None:
+        cmd = [sys.executable, str(CHECKS / f"{module}.py"), "--dry", *args]
         result = subprocess.run(cmd, timeout=1200)
-        self.assertEqual(result.returncode, 0, f"{module} --dry")
+        self.assertEqual(result.returncode, 0, f"{module} --dry {' '.join(args)}")
 
     def test_the_chain_comparisons_see_a_changed_stage_without_a_gpu(self):
         self._dry("check_draft_chain")
+        self._dry("check_draft_chain", "--batch", "2")
 
     def test_the_markov_comparison_sees_a_changed_block_without_a_gpu(self):
         self._dry("check_draft_markov")
+        self._dry("check_draft_markov", "--batch", "2")
 
 
 if __name__ == "__main__":
