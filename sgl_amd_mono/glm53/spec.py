@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3 on gfx950: the monokernel spec and its forward (RFC
+"""GLM-5.3 on gfx950 and gfx942: the monokernel spec and its forward (RFC
 sgl-project/sglang#43949).
 
 Every covered layer is one launch for the whole decoder layer (``gfx950/kernel.py``):
@@ -26,6 +26,17 @@ The kernels read SGLang's weights in place, except the copies logged at startup:
 W_UK and W_UV packed from SGLang's per-tensor FP8 w_kc and w_vc, the router and the
 indexer's weights_proj packed for the MFMA tiles, the indexer's k LayerNorm in f32,
 one bf16 rotary table, and the dense layers' MLPs as expert-shaped slices.
+
+On gfx942 (MI300X) the launches run at TP8 on the FP8 checkpoint and up to 16 rows
+(``gfx942/admission.py``, ``mixed.py``). Every layer is a launch where a launch can
+share SGLang's index key cache: a step is the 78 launches, layer 0 from the step's
+tokens as above, and the tail. Where layer 0's launch cannot read the embedding it
+is a dense launch on the rows of SGLang's embedding, and where a launch cannot
+share the cache the 57 MoE layers that reuse the previous layer's top-k and the
+tail are launches and every other layer runs SGLang's layer forward. There a
+step's first launch is a dense layer's, or a layer's that reuses a top-k, and the
+runtime of that kind takes the first launch's long deadline for all its launches
+(the three dense layers', or the 57 layers').
 """
 
 from __future__ import annotations
@@ -58,15 +69,16 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53 import HF_CONFIG
+from sgl_amd_mono.glm53 import HF_CONFIG, ISA, isa
 
 logger = logging.getLogger(__name__)
 
-# kernel widths; a step of fewer rows runs at the next width, the rest pad rows (a
-# one-row launch never completes on gfx950)
-WIDTHS = (2, 4, 8, 12, 16)
-ROWS = tuple(range(1, max(WIDTHS) + 1))
-TP_SIZES = (2, 4, 8)
+# The kernel widths, the rows of a step the launches take and the TP sizes, as the
+# ISA's directory has them (``admission``; gfx942: fewer widths, TP8 alone). A step
+# of fewer rows runs at the next width, the rest pad rows
+WIDTHS = isa("admission").WIDTHS
+ROWS = isa("admission").ROWS
+TP_SIZES = isa("admission").TP_SIZES
 # At TP2 the indexer faults below width 4. Only the A4W4 target has wider launches
 # at TP2; the ordinary decode and NextN paths stay at width 4. At TP4 a 16-row
 # launch outgrows the LDS, so a step past 12 rows runs SGLang's path.
@@ -136,7 +148,6 @@ SGLANG_READS = {
         "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
     ),
     "srt/configs/model_config.py": ("context_len",),
-    "srt/layers/attention/dsa/dsa_indexer.py": ("use_gfx950_fused_indexer",),
     "srt/layers/attention/dsa_backend.py": ("forward_metadata", "real_page_table"),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
     "srt/layers/layer_boundary/adapters/attention.py": ("maybe_input_scattered",),
@@ -208,14 +219,19 @@ SGLANG_READS = {
 }
 
 # Each covered layer against SGLang's normal layer on the same input and caches
-# (SGLANG_AMD_MONO_CHECK): the stream it writes and the cache rows.
+# (SGLANG_AMD_MONO_CHECK): the stream it writes and the cache rows. The measurements
+# cited below are gfx950's; the README's "Numerics on gfx942" says which bounds gfx942
+# takes over and which wait for its own.
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
         "layer.streams.cosine": 0.95,
         "layer.kv.cosine": 0.995,
         "layer.index.cosine": 0.999,
-        # an indexer layer selects every key of a row's own draft chain SGLang selects
+        # an indexer layer selects every key of a row's own draft chain SGLang selects;
+        # on gfx942 (``admission.OWN_KEYS_FROM_SCORES``) the count is on its own scores
+        # instead: it scores those keys from its rows, none through the cached scale
+        # the check poisons
         "layer.topk_own.max_abs": 0.0,
         # and exactly the top-k of its own scores (score descending, then position)
         "layer.topk_exact.max_abs": 0.0,
@@ -242,6 +258,20 @@ NUMERICS = Numerics(
         "dense.mid.rel": 1.7e-4,
         "dense.x.rel": 2.8e-2,
         "dense.excess.rel": 0.11,
+        # the same ratio where the check reads SGLang's MLP output off the stream as it
+        # reads the launch's (gfx942, ``admission.STOCK_OFF_THE_STREAM``), held to
+        # ``dense.excess.rel``'s bound
+        "dense.excess_sym.rel": 0.11,
+        # The same on a step of one row, where the ratio is taken over that row alone.
+        # Its deviation follows one over the root of the rows where they differ (layer
+        # 0 on 8 x MI300X: 0.031 on one row, 0.019 on two, 0.016 on four, 0.011 on
+        # eight), so this is as many deviations on one row as 0.11 is on four; the rows
+        # of near-identical requests narrow it less (0.019 on eight in the server
+        # test's decode steps). Healthy one-row steps reach 0.113 (2,781 checks; 0.042
+        # in 1,053 of two to eight rows). On one row the dense layers' FP8 activations
+        # a mantissa bit short read 0.77, and a down or gate | up scale x2 on one rank
+        # 10 and 38.
+        "dense.excess_sym_1row.rel": 0.22,
         # The tail's logits against SGLang's final norm, LM head and all-gather on the
         # same rows (serving max 5.6e-4), and against an f32 tail (serving max 2.5e-3,
         # SGLang's own distance alike); 3x those. The final norm x1.01 gives 9.2e-3.
@@ -268,6 +298,8 @@ NUMERICS = Numerics(
         "nextn.streams.cosine": 0.89,
         "nextn.kv.cosine": 0.995,
         "nextn.index.cosine": 0.999,
+        # its reference runs after the launch, which scored on the scales as they
+        # were: the keys of the step SGLang selects that a row lacks
         "nextn.topk_own.max_abs": 0.0,
         "nextn.topk_exact.max_abs": 0.0,
     },
@@ -279,45 +311,19 @@ def _covered_layers(config) -> list[int]:
     return list(range(config.num_hidden_layers))
 
 
-def _deadline(key, deadline_s: float, longest_s: int) -> float:
+def _first_deadline(deadline_s: float, longest_s: int) -> float:
     """A step's first launch waits up to half the watchdog, at most ``longest_s``."""
     from sglang.srt.runtime_context import get_device
 
-    if not key.tokens:
-        return deadline_s
     return min(max(deadline_s, 0.5 * get_device().watchdog_timeout), longest_s)
 
 
-def _quant_reason(quant: dict) -> Optional[str]:
-    """Why the checkpoint's quantization is not one the kernels run, or None: the FP8
-    block-128 checkpoint, or the MXFP4 one (static FP4 weights, dynamic FP4
-    activations, an E8M0 a 32 values). Each layer's tensors are checked as loaded."""
-    method = quant.get("quant_method")
-    if method == "fp8" and list(quant.get("weight_block_size") or ()) == [128, 128]:
-        return None
-    if method == "quark":
-        g = quant.get("global_quant_config") or {}
-
-        def mx(spec: dict, dynamic: bool) -> bool:
-            return (
-                spec.get("dtype") == "fp4"
-                and spec.get("qscheme") == "per_group"
-                and spec.get("group_size") == 32
-                and spec.get("scale_format", "e8m0") == "e8m0"
-                and bool(spec.get("is_dynamic")) == dynamic
-            )
-
-        if mx(g.get("weight") or {}, False) and mx(g.get("input_tensors") or {}, True):
-            return None
-        return (
-            "needs the MXFP4 checkpoint (E2M1 a 32 with an E8M0, dynamic "
-            f"MXFP4 activations), got weight {g.get('weight')!r} input "
-            f"{g.get('input_tensors')!r}"
-        )
-    return (
-        "needs the FP8 block-128 or the MXFP4 checkpoint, got "
-        f"{method!r} {quant.get('weight_block_size')!r}"
-    )
+def _deadline(key, deadline_s: float, longest_s: int) -> float:
+    """The deadline of a launch's waits: a step's first launch, from its tokens,
+    takes the longer one."""
+    if not key.tokens:
+        return deadline_s
+    return _first_deadline(deadline_s, longest_s)
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -346,7 +352,8 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
     if (
-        cfg.speculative_algorithm is not None
+        2 in TP_SIZES  # where the ISA serves TP2
+        and cfg.speculative_algorithm is not None
         and cfg.tp_size == 2
         and (cfg.speculative_num_draft_tokens or 0) > TP2_DEFAULT_DRAFT_TOKENS
         and cfg.speculative_num_draft_tokens != TP2_WIDE_DRAFT_TOKENS
@@ -358,59 +365,25 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     # return; the other offloads are untested
     if cfg.enable_lmcache or cfg.enable_flexkv or cfg.disaggregation_decode_enable_offload_kvcache:  # fmt: skip
         reasons.append("KV offload other than HiCache")
-    why = _quant_reason(getattr(hf_config, "quantization_config", None) or {})
-    if why is not None:
-        reasons.append(why)
+    # the checkpoints the ISA's kernels run, and what else the ISA refuses
+    reasons += isa("admission").config_reasons(cfg, hf_config)
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
     return reasons
 
 
-def _where(ids: list) -> str:
-    return f"layer {ids[0]}" if len(ids) == 1 else f"{len(ids)} layers from {ids[0]}"
-
-
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_amd_mono.glm53.gfx950.weights import (
-        dense_reason,
-        embedding,
-        experts_reason,
-        head_weights,
-        is_dense,
-        unshuffled_projections,
-    )
-
+    admission, weights = isa("admission"), isa("weights")
     p = get_parallel()
-    reasons = []
-    covered = _covered_layers(hf_config)
-    row_major, unrotated = {}, []
-    for i in covered:
-        layer = model.model.layers[i]
-        if is_dense(layer):
-            why = dense_reason(layer, p.tp_size)
-        else:
-            why = experts_reason(layer.mlp)
-        if why is not None:
-            reasons.append(f"layer {i}: {why}")
-        for name in unshuffled_projections(layer):
-            row_major.setdefault(name, []).append(i)
-        indexer = layer.self_attn.indexer
-        if indexer is not None and not indexer.use_gfx950_fused_indexer:
-            unrotated.append(i)
-    reasons += [
-        f"{name} of {_where(ids)}: needs AITER's (16, 16) FP8 layout, which SGLang "
-        "applies for its AITER block-FP8 GEMM"
-        for name, ids in row_major.items()
-    ]
-    if unrotated:
-        reasons.append(
-            f"the indexer of {_where(unrotated)}: needs SGLang's gfx950 fused DSA "
-            "indexer, which caches rotated index keys"
-        )
-    if model.model.layers[covered[0]].self_attn.indexer is None:
-        reasons.append(f"layer {covered[0]} reuses a top-k no layer computed")
+    # why the launches cannot read the layers they run, as loaded
+    reasons = admission.model_reasons(model, hf_config, p.tp_size)
+    # the vocabulary shards the launches read: the tail's LM head and, where layer 0
+    # is a launch from the step's tokens, its embedding
+    shards = [("LM head", weights.head_weights)]
+    if admission.FROM_TOKENS:
+        shards.append(("embedding", weights.embedding))
     lp = model.logits_processor
     if (
         not lp.do_tensor_parallel_all_gather
@@ -429,9 +402,9 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     ):
         if value:
             reasons.append(f"the tail does not apply the logits processor's {name}")
-    for name, weights in (("LM head", head_weights), ("embedding", embedding)):
+    for name, shard in shards:
         try:
-            weights(model, p.tp_size, p.tp_rank)
+            shard(model, p.tp_size, p.tp_rank)
         except ValueError as e:
             reasons.append(f"{name}: {e}")
     return reasons
@@ -463,8 +436,7 @@ class _Built:
         context_len,
         epochs=None,
     ):
-        from sgl_amd_mono.glm53.gfx950.runner import Glm53Step
-
+        Glm53Step = isa("runner").Glm53Step
         self.lm, self.model = lm, lm.model
         self._layers, self.runtimes, self.heads = layers, runtimes, heads
         # per width, the guard blocks of its runtimes: a step advances them at once
@@ -587,12 +559,8 @@ class _Built:
     def _bind(L: _Layer, kv_dtype: torch.dtype) -> None:
         from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
-        from sgl_amd_mono.glm53.gfx950.runner import (
-            INDEX_PAGE_TOKENS,
-            KV_ROW,
-            Glm53Caches,
-        )
-
+        runner = isa("runner")
+        KV_ROW, INDEX_PAGE_TOKENS = runner.KV_ROW, runner.INDEX_PAGE_TOKENS
         pool = get_token_to_kv_pool()
         # every launch: the getter waits for HiCache's H2D load of the layer
         kv = pool.get_key_buffer(L.i)
@@ -615,7 +583,7 @@ class _Built:
                 f"GLM-5.3 monokernel: layer {L.i}: index cache {idx.dtype} "
                 f"{tuple(idx.shape)}; needs contiguous uint8"
             )
-        L.caches = Glm53Caches(
+        L.caches = runner.Glm53Caches(
             kv=kv.view(kv.shape[0], KV_ROW),
             idx=None if idx is None else idx.view(idx.shape[0], INDEX_PAGE_TOKENS, -1),
         )
@@ -650,33 +618,28 @@ class _Built:
         return plan.state["step"]
 
 
+def _fp8_layout(layers: dict) -> bool:
+    """Whether the layers' FP8 weights are in AITER's (16, 16) layout: all, or none."""
+    shuffled = {L.w.shuffled for L in layers.values()}
+    if len(shuffled) != 1:
+        raise ValueError("GLM-5.3 monokernel: the layers' FP8 layouts differ")
+    return shuffled.pop()
+
+
 def _build(model, hf_config, ctx) -> _Built:
-    from sglang.srt.runtime_context import (
-        get_model,
-        get_parallel,
-        get_spec,
-        process_model_config,
-    )
+    """The ISA's build (``admission.build``): every layer a launch from the step's
+    tokens (``_build_every_layer``), or gfx942's (``mixed.build``)."""
+    return isa("admission").build(model, hf_config, ctx)
 
-    from sgl_amd_mono.common import guard
-    from sgl_amd_mono.glm53.gfx950.layout import INDEX_KEYS_PER_TASK
-    from sgl_amd_mono.glm53.gfx950.runner import (
-        Glm53Build,
-        Glm53Epochs,
-        Glm53HeadOp,
-        Glm53LayerOp,
-        Glm53Runtime,
-    )
-    from sgl_amd_mono.glm53.gfx950.weights import (
-        embedding,
-        head_weights,
-        layer_weights,
-        rope_tables,
-    )
 
+def _build_every_layer(model, hf_config, ctx) -> _Built:
+    from sglang.srt.runtime_context import get_parallel, get_spec
+
+    weights = isa("weights")
+    embedding, head_weights = weights.embedding, weights.head_weights
+    layer_weights, rope_tables = weights.layer_weights, weights.rope_tables
     p = get_parallel()
     tp, rank = p.tp_size, p.tp_rank
-    device = model.model.layers[0].input_layernorm.weight.device
     copies = ctx.copies
     covered = _covered_layers(hf_config)
     layers = {
@@ -695,10 +658,7 @@ def _build(model, hf_config, ctx) -> _Built:
     # layer 0 reads its embedding rows where a layer reads its router
     layers[0].w = msgspec.structs.replace(layers[0].w, w_r=emb)
     cos, sin = rope_tables([model.model.layers[i] for i in covered], copies)
-    shuffled = {L.w.shuffled for L in layers.values()}
-    if len(shuffled) != 1:
-        raise ValueError("GLM-5.3 monokernel: the layers' FP8 layouts differ")
-    fp8_shuffled = shuffled.pop()
+    fp8_shuffled = _fp8_layout(layers)
     # Each kind's runtime takes its own layers' form, so the dense layers and the
     # MoE ones need not agree: GLM-5.2's MXFP4 checkpoint keeps its dense MLPs in
     # bf16 (copied as block FP8) next to MXFP4 experts. A dense MLP that is itself
@@ -738,6 +698,59 @@ def _build(model, hf_config, ctx) -> _Built:
         raise ValueError(
             "GLM-5.3 monokernel: needs the dense layers to run the indexer"
         )
+    return _launches(
+        _Built,
+        model,
+        layers,
+        kinds,
+        head,
+        cos,
+        sin,
+        ctx,
+        tp_widths(tp, native_fp4, a4w4=a4w4, draft_tokens=draft_tokens),
+        fp8_shuffled=fp8_shuffled,
+        vocab_rows=vocab_rows,
+        native_fp4=native_fp4,
+    )
+
+
+def _launches(
+    built,
+    model,
+    layers: dict,
+    kinds: dict,
+    head,
+    cos,
+    sin,
+    ctx,
+    allowed: tuple,
+    *,
+    fp8_shuffled: bool,
+    vocab_rows: int,
+    native_fp4: bool = False,
+    first: Optional[str] = None,
+) -> _Built:
+    """The launches of the layers in ``kinds`` (kind -> its layers, in step order) and
+    of the tail, at the widths of ``allowed`` this server routes, compiled: ``built``
+    (``_Built`` or a subclass of it) on them. ``first``: the kind of a step's first
+    launch where no layer starts from the tokens; its runtime takes that launch's
+    deadline."""
+    from sglang.srt.runtime_context import (
+        get_model,
+        get_parallel,
+        process_model_config,
+    )
+
+    from sgl_amd_mono.common import guard
+
+    runner = isa("runner")
+    INDEX_KEYS_PER_TASK = isa("layout").INDEX_KEYS_PER_TASK
+    Glm53Build, Glm53Epochs = runner.Glm53Build, runner.Glm53Epochs
+    Glm53HeadOp, Glm53LayerOp = runner.Glm53HeadOp, runner.Glm53LayerOp
+    Glm53Runtime = runner.Glm53Runtime
+    p = get_parallel()
+    tp, rank = p.tp_size, p.tp_rank
+    device = model.model.layers[0].input_layernorm.weight.device
     fault_site, fault_after = guard.fault_injection(rank) or (0, 0)
     kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
     context_len = process_model_config().context_len
@@ -750,7 +763,6 @@ def _build(model, hf_config, ctx) -> _Built:
     # the keys an indexer row scores at most: the served context's, in whole tasks
     tasks = -(-context_len // INDEX_KEYS_PER_TASK)
     max_seq = tasks * INDEX_KEYS_PER_TASK
-    allowed = tp_widths(tp, native_fp4, a4w4=a4w4, draft_tokens=draft_tokens)
     cap = max(allowed)
     widths = sorted({_width(r, allowed) for r in ctx.widths if r <= cap})
     if not widths:
@@ -761,12 +773,14 @@ def _build(model, hf_config, ctx) -> _Built:
     runtimes, heads = {}, {}
     epochs = {w: Glm53Epochs(len(kinds) + 1, device) for w in widths}
 
-    def runtime(key):
+    def runtime(key, kind=None):
         rt = Glm53Runtime(key, rank, p.tp_group.cpu_group, device, epochs[key.rows])
         # at most the guard's longest deadline, in whole seconds
-        rt.set_deadline(
-            _deadline(key, ctx.deadline_s, guard.MAX_DEADLINE_TICKS // guard.CLOCK_HZ)
-        )
+        longest = guard.MAX_DEADLINE_TICKS // guard.CLOCK_HZ
+        if first is not None and kind == first:
+            rt.set_deadline(_first_deadline(ctx.deadline_s, longest))
+        else:
+            rt.set_deadline(_deadline(key, ctx.deadline_s, longest))
         return rt
 
     # each runtime's peer handshake is collective: every rank builds them in one order
@@ -795,7 +809,7 @@ def _build(model, hf_config, ctx) -> _Built:
                 # path 106 us. The MXFP4 checkpoint's own MLPs run MXFP4 rows.
                 native_fp4=native_fp4 and layers[ids[0]].w.mxfp4,
             )
-            rt = runtime(key)
+            rt = runtime(key, kind)
             runtimes[w, kind] = rt
             for n, i in enumerate(ids):
                 layers[i].ops[w] = Glm53LayerOp(rt, layers[i].w, n)
@@ -834,7 +848,7 @@ def _build(model, hf_config, ctx) -> _Built:
         if fallback
         else "",
     )
-    return _Built(
+    return built(
         model,
         layers,
         runtimes,
@@ -849,9 +863,8 @@ def _build(model, hf_config, ctx) -> _Built:
 
 SPEC = MonoSpec(
     name="glm53_hip",
-    devices={
-        "gfx950": DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
-    },
+    # what this process's kernels are built for: the ISA of its devices alone
+    devices={ISA: DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)},
     features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),

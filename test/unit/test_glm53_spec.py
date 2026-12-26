@@ -26,9 +26,18 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.glm53 import HF_CONFIG, check
+from sgl_amd_mono.glm53 import HF_CONFIG, ISA, check, isa
 from sgl_amd_mono.glm53 import spec as glm53
 from sgl_amd_mono.glm53.gfx950.weights import rope_tables
+
+# The spec lists the ISA its process builds for alone, with that ISA's widths, TP
+# sizes and checkpoints: these are gfx950's (gfx942's are test_glm53_gfx942_*.py,
+# which take this file's stand-ins)
+pytestmark = pytest.mark.skipif(
+    ISA != "gfx950",
+    reason=f"the gfx950 spec's tests, and this process builds for {ISA} "
+    "(SGLANG_AMD_MONO_ARCH=gfx950 runs them on any host)",
+)
 
 # GLM-5.3's layer structure and quantization (its config.json)
 GLM53 = SimpleNamespace(
@@ -598,6 +607,153 @@ def test_the_layer_check_counts_the_own_chain_keys_a_row_drops():
     step = SimpleNamespace(indptr=torch.tensor([0, 3, 5, 5]), topk=topk)
     out = check._topk_outputs(ref, step, torch.tensor([100, 101, 0]), 3)
     assert out == {"topk": {"rel": 2 / 3}, "topk_own": {"max_abs": 1.0}}
+
+
+def _verify_step(scored=()):
+    """A step of two requests under 2,048 keys, on index pages of 64 tokens: rows 0
+    and 1 are request 0's drafts at positions 70 and 71 (its pages 3 and 4: slots
+    262 and 263), row 2 is request 1's row at position 5 (its page 7: slot 453), row
+    3 a pad row; every row has its page table row. Returns the step, the slots its
+    rows write, the launch's scores (``scored``: (row, position, score); 0.5
+    elsewhere) and SGLang's selection: as the launch's, every key a row attends."""
+    lists = [torch.arange(192, 263), torch.arange(192, 264), torch.arange(448, 454)]
+    step = SimpleNamespace(
+        req_ids=torch.tensor([0, 1, 2, 0]),
+        positions=torch.tensor([70, 71, 5, 0]),
+        page_table=torch.tensor([[3, 4], [3, 4], [7, 0]]),
+        indptr=torch.tensor([0, 71, 143, 149, 149]),
+        topk=torch.cat(lists + [torch.zeros(1, dtype=torch.int64)]).int(),
+    )
+    scores = torch.full((4, 128), 0.5)
+    for row, position, score in scored:
+        scores[row, position] = score
+    ref = torch.full((4, 2048), -1)
+    for s, keys in enumerate(lists):
+        ref[s, : keys.numel()] = keys
+    return step, torch.tensor([262, 263, 453, 0]), scores.view(torch.int32), ref
+
+
+@pytest.mark.parametrize(
+    "score, own",
+    [(0.25, 0.0), (0.25 * check.POISON_SCALE, 1.0), (-0.25 * check.POISON_SCALE, 1.0)],
+)
+def test_the_layer_check_counts_an_own_chain_key_scored_through_the_cache(score, own):
+    # row 1's score of its earlier draft's key (position 70): from its row, or the
+    # key's head-weighted sum, of either sign, through the poisoned cached scale
+    step, slots, scores, _ = _verify_step([(1, 70, score)])
+    assert check._own_outputs(step, slots, scores, 4) == {"topk_own": {"max_abs": own}}
+
+
+def test_the_layer_check_counts_only_the_keys_of_the_step_a_row_scores():
+    # scores of the poison's magnitude that are no key of the step read through the
+    # cache: row 0's at position 71 (a later draft's key, past its own position), row
+    # 1's at position 3 (a cached key) and at position 5 (request 1's key, which
+    # row 1's pages do not hold there), row 2's at position 70 and the pad row's
+    poison = check.POISON_SCALE
+    stray = [(0, 71, poison), (1, 3, poison), (1, 5, -poison), (2, 70, poison)]
+    stray += [(3, 0, poison)]
+    step, slots, scores, _ = _verify_step(stray)
+    assert check._own_outputs(step, slots, scores, 4) == {"topk_own": {"max_abs": 0.0}}
+    # the most of a row: row 1 its earlier draft's key and its own, row 2 its own
+    read = [(1, 70, poison), (1, 71, -poison), (2, 5, poison)]
+    step, slots, scores, _ = _verify_step(stray + read)
+    assert check._own_outputs(step, slots, scores, 4) == {"topk_own": {"max_abs": 2.0}}
+
+
+def test_the_layer_check_counts_a_key_read_through_the_cache_that_a_row_selects():
+    # under 2,048 keys both selections hold every key, so no key of the step is ever
+    # one SGLang selects and a row lacks: only row 1's score shows that it read its
+    # earlier draft's key through the poisoned scale
+    step, slots, scores, ref = _verify_step([(1, 70, -0.25 * check.POISON_SCALE)])
+    lacked = check._topk_outputs(ref, step, slots, 4)
+    assert lacked == {"topk": {"rel": 0.0}, "topk_own": {"max_abs": 0.0}}
+    assert check._own_outputs(step, slots, scores, 4) == {"topk_own": {"max_abs": 1.0}}
+
+
+def _compared(monkeypatch, caplog):
+    """``check.compare``'s log lines on one rank for the step above, where row 1 read
+    its earlier draft's key through the poisoned scale: a function of the check's name
+    and of whether the reference left the step's scales poisoned."""
+    import sglang.srt.runtime_context as runtime_context
+
+    monkeypatch.setattr(
+        runtime_context, "get_parallel", lambda: SimpleNamespace(tp_rank=0)
+    )
+    monkeypatch.setattr(check, "_regions", lambda L, forward_batch, S: {})
+    step, slots, scores, topk = _verify_step([(1, 70, -0.25 * check.POISON_SCALE)])
+    L = SimpleNamespace(i=6, w=SimpleNamespace(index=object(), dense=False))
+    fb = SimpleNamespace(out_cache_loc=slots)
+    x = torch.ones(4, 8)
+
+    def messages(name, poisoned):
+        ref = {"streams": x, "topk": topk, "poisoned": poisoned}
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=check.__name__):
+            check.compare(
+                L, ref, x, step.positions, fb, 4, step=step, scores=scores, check=name
+            )
+        return caplog.messages
+
+    return messages
+
+
+def test_the_layer_check_reports_the_scored_count_where_the_scales_were_poisoned(
+    monkeypatch, caplog
+):
+    # where the ISA's admission asks for the count on the launch's scores (gfx942's
+    # does): after a reference that left the step's scales poisoned (a target
+    # layer's) topk_own is that count; after one that restored them (the NextN
+    # layer's, run after the launch) it is the keys of the step SGLang selects that a
+    # row lacks
+    monkeypatch.setattr(isa("admission"), "OWN_KEYS_FROM_SCORES", True, raising=False)
+    messages = _compared(monkeypatch, caplog)
+    line, violation = messages("layer", True)
+    assert "layer.topk_own.max_abs=1" in line
+    assert "layer 6 layer.topk_own.max_abs = 1, bound 0" in violation
+    (line,) = messages("nextn", False)
+    assert "nextn.topk_own.max_abs=0" in line
+
+
+def test_the_layer_check_keeps_the_selected_count_where_the_isa_does_not_ask(
+    monkeypatch, caplog
+):
+    # an ISA whose admission does not ask for the count on the scores (gfx950's)
+    # keeps the keys of the step SGLang selects that a row lacks, also after a
+    # reference that left the scales poisoned: 0 on this step, whose rows attend
+    # under 2,048 keys
+    monkeypatch.setattr(isa("admission"), "OWN_KEYS_FROM_SCORES", False, raising=False)
+    messages = _compared(monkeypatch, caplog)
+    (line,) = messages("layer", True)
+    assert "layer.topk_own.max_abs=0" in line
+
+
+def test_the_reference_says_whether_it_left_the_step_s_scales_poisoned(monkeypatch):
+    # check.reference with SGLang's layer and its batch helpers stood in: before the
+    # launch it leaves the scales of the step's index keys poisoned and says so;
+    # after it (restore_index) it restores the pages
+    import sglang.srt.layers.layer_boundary.residual.batch as residual
+
+    for name in ("fold", "set_written", "take_output"):
+        monkeypatch.setattr(residual, name, lambda x, forward_batch: x)
+    pages = torch.randint(0, 120, (3, check.PAGE_TOKENS * 132), dtype=torch.uint8)
+    slots = torch.tensor([64 + 5, 0])
+    kv = torch.zeros(128, 4)
+    regions = {"kv": (kv, slots[:1]), "index": (pages, slots[:1] // 64)}
+    monkeypatch.setattr(check, "_regions", lambda L, forward_batch, S: regions)
+    L = SimpleNamespace(
+        w=SimpleNamespace(dense=False),
+        module=lambda *args, **kwargs: (torch.zeros(2, 8), None),
+    )
+    batch = SimpleNamespace(out_cache_loc=slots)
+    x, positions = torch.zeros(2, 8), torch.tensor([5, 0])
+    before = pages.clone()
+    ref = check.reference(
+        L, positions, x, batch, 2, None, f32_routing=False, restore_index=True
+    )
+    assert not ref["poisoned"] and torch.equal(pages, before)
+    ref = check.reference(L, positions, x, batch, 2, None, f32_routing=False)
+    assert ref["poisoned"]
+    assert check._index_keys(pages)[1][1, 5] == check.POISON_SCALE
 
 
 def test_the_layer_check_poisons_only_this_steps_index_scales():

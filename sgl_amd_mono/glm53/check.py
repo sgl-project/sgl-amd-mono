@@ -8,12 +8,26 @@ Every check is logged; a miss is logged as a violation.
 A dense layer's MLP is also checked against an f32 MLP on the launch's own FFN input
 (``dense``), and the tail's logits against SGLang's final norm, LM head and
 all-gather and against an f32 tail on the same rows (``tail``). SGLang's own
-distance to the f32 references is logged alongside.
+distance to the f32 references is logged alongside. A dense launch's MLP output is
+read off the stream its residual add rounds and SGLang's is its MLP's own:
+``dense.excess``, the launch's distance over SGLang's less one, carries that rounding
+on the launch's side alone. Where the ISA's admission sets ``STOCK_OFF_THE_STREAM``
+(gfx942) SGLang's output is read off that stream too, and the ratio to it is
+``dense.excess_sym`` instead: ``dense.excess_sym_1row`` on a step of one row, where
+it is taken over that row alone and has a bound of its own.
 
 On an indexer layer the index keys the step writes stay in the cache as SGLang
 writes them, with their scales set to POISON_SCALE. A launch must score those keys
-from its rows' pairs; one that reads the cache drops each of them that SGLang
-selects with a positive score from its top-k (``layer.topk_own``)."""
+from its rows' pairs; one that reads the cache scores each of them its head-weighted
+sum times POISON_SCALE, a magnitude no score of a cached key reaches, and drops each
+that SGLang selects with a positive score from its top-k. ``layer.topk_own`` counts
+the keys of the step SGLang selects that a row lacks. Where the ISA's admission sets
+``OWN_KEYS_FROM_SCORES`` (gfx942, where that count named keys at the threshold of the
+two selections that the launch had scored from its row) it counts instead the keys of
+its step a row scored at the poison's magnitude, selected or not. The NextN layer's
+check runs SGLang's layer after the launch, which has scored on the cache as it was:
+``nextn.topk_own`` is the count of the keys SGLang selects that a row lacks on either
+ISA."""
 
 from __future__ import annotations
 
@@ -21,6 +35,8 @@ import logging
 
 import torch
 import torch.nn.functional as F
+
+from sgl_amd_mono.glm53 import isa
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +73,10 @@ INDEX_VALUE_BYTES = PAGE_TOKENS * 128  # an index page's FP8 values; f32 scales 
 # the kernel scales a key's head-weighted ReLU sum: a positive sum then scores below
 # any top-k threshold; finite, so a zero sum scores 0, not NaN
 POISON_SCALE = -1e30
+# a score of this magnitude was scaled by POISON_SCALE (a sum of either sign, from
+# 1e-10 up): a cached scale is a power of two, and no score through one comes near.
+# A sum of 0 scores 0 through any scale and a NaN stays one: neither shows
+POISONED = 1e20
 SHARED_EXPERT = 256  # SGLang's id for the fused shared expert
 TOP_K, ROUTE_SCALE = 8, 2.5
 
@@ -72,13 +92,23 @@ def _metrics(a: torch.Tensor, b: torch.Tensor) -> dict[str, float]:
     }
 
 
+def _fp8():
+    """FP8 as this ISA's launches and SGLang read and write it there: (the torch
+    dtype, the maximum the launch's quantizers scale to). gfx950: OCP e4m3 and 448;
+    gfx942: FNUZ, whose bytes stand for half their OCP value, and 224 (the same
+    bytes, a scale twice as large; ``gfx942/config.py``)."""
+    config = isa("config")
+    dtype = getattr(config, "FP8_DTYPE", "float8_e4m3fn")
+    return getattr(torch, dtype), config.FP8_MAX
+
+
 def _index_keys(page: torch.Tensor):
     """An index page's keys as scored (FP8 values times their token's power-of-two
     scale) and its scales. A value byte b of the 16 x 16 tiles is token
     (b // 2048) * 16 + (b % 256) // 16."""
     b = torch.arange(INDEX_VALUE_BYTES, device=page.device)
     token = (b // 2048) * 16 + (b % 256) // 16
-    values = page[:, :INDEX_VALUE_BYTES].contiguous().view(torch.float8_e4m3fn).float()
+    values = page[:, :INDEX_VALUE_BYTES].contiguous().view(_fp8()[0]).float()
     scales = page[:, INDEX_VALUE_BYTES:].contiguous().view(torch.float32)
     return values * scales[:, token], scales
 
@@ -117,8 +147,7 @@ def _radix_keys(bits: torch.Tensor) -> torch.Tensor:
 def _exact_topk_outputs(step, scores: torch.Tensor, S: int) -> dict:
     """Per row past TOPK keys, how many keys of the exact top-k of the launch's own
     scores (score descending, then position) its selection (``step.topk``) misses."""
-    from sgl_amd_mono.glm53.gfx950.runner import TOPK
-
+    TOPK = isa("runner").TOPK
     bounds = step.indptr[: S + 1].tolist()
     picked = step.topk.tolist()
     missed = 0
@@ -134,10 +163,33 @@ def _exact_topk_outputs(step, scores: torch.Tensor, S: int) -> dict:
     return {"topk_exact": {"max_abs": float(missed)}}
 
 
+def _own_outputs(step, slots: torch.Tensor, scores: torch.Tensor, S: int) -> dict:
+    """Per live row (``slots``: the slot each row writes, 0 a pad row), how many keys
+    of the step among those it scores (the rows' keys its page table holds at their
+    positions, up to its own: a verify row's earlier drafts and itself) the launch
+    scored through the cache, where ``reference`` left their scales POISON_SCALE: the
+    scores of POISONED's magnitude among them (``scores``: ``launch_scores``),
+    whether the row selects the key or not. The most of a row."""
+    live = (slots[:S] != 0).nonzero().flatten()
+    positions = step.positions[:S][live].long()
+    written = slots[:S][live].long()
+    most = 0
+    for s in live.tolist():
+        mine = positions <= int(step.positions[s])
+        pos = positions[mine]
+        pages = step.page_table[int(step.req_ids[s]), pos // PAGE_TOKENS].long()
+        own = pos[pages * PAGE_TOKENS + pos % PAGE_TOKENS == written[mine]]
+        value = scores[s, own].view(torch.float32)
+        most = max(most, int((value.abs() >= POISONED).sum()))
+    return {"topk_own": {"max_abs": float(most)}}
+
+
 def _topk_outputs(ref_topk: torch.Tensor, step, slots: torch.Tensor, S: int) -> dict:
     """Per row, SGLang's selected KV slots against the kernel's (``step.topk`` at
     the row's ``indptr``): the largest share of SGLang's a row misses, and the most
-    of this step's own slots (a verify row's earlier drafts and itself) one misses."""
+    of this step's own slots (a verify row's earlier drafts and itself) one misses
+    (``topk_own``; ``compare`` reports ``_own_outputs``' count in its place where the
+    ISA's admission asks for that one and the launch scored on poisoned scales)."""
     bounds = step.indptr[: S + 1].tolist()
     picked = step.topk.tolist()
     own = set(slots[slots != 0].tolist())
@@ -211,8 +263,9 @@ def reference(
     """SGLang's layer on ``h_in`` [S, HIDDEN] (a copy), routed in f32 (or, without
     ``f32_routing``, as SGLang routes): its output stream, its top-k and the cache
     rows it writes. The KV cache is restored after; the index keys keep SGLang's
-    values with POISON_SCALE scales, or, with ``restore_index`` (a reference after
-    the launch), are restored too."""
+    values with POISON_SCALE scales (``poisoned``: the launch that follows scores on
+    them), or, with ``restore_index`` (a reference after the launch), are restored
+    too."""
     from sglang.srt.layers.layer_boundary.residual.batch import (
         fold,
         set_written,
@@ -257,6 +310,7 @@ def reference(
     ref = {
         "streams": take_output(fold(out, forward_batch), forward_batch).clone(),
         "topk": topk,
+        "poisoned": False,
     }
     if mlp_in:
         ref["mlp_in"], ref["o_proj"] = mlp_in[0][:S], o_proj[0][:S]
@@ -268,6 +322,7 @@ def reference(
         pages[page_ids] = saved_index
     elif "index" in regions:
         poison_new_index_scales(regions["index"][0], forward_batch.out_cache_loc[:S])
+        ref["poisoned"] = True
     return ref
 
 
@@ -298,6 +353,16 @@ def compare(
     if L.w.index is not None and ref["topk"] is not None:
         slots = forward_batch.out_cache_loc[:S]
         outputs.update(_topk_outputs(ref["topk"], step, slots, S))
+    # a launch that scored on the step's poisoned scales: where the ISA's admission
+    # asks for it (gfx942), its own scores say whether it read a key of the step
+    # through one, whatever either selection holds
+    if (
+        scores is not None
+        and ref["poisoned"]
+        and getattr(isa("admission"), "OWN_KEYS_FROM_SCORES", False)
+    ):
+        slots = forward_batch.out_cache_loc[:S]
+        outputs.update(_own_outputs(step, slots, scores, S))
     values = {
         f"{check}.{out}.{metric}": v
         for out, ms in outputs.items()
@@ -337,6 +402,9 @@ REPORTED = {
         "x_vs_fp32",
         "stock_vs_fp32",
         "excess",
+        "stock_r_vs_fp32",
+        "excess_sym",
+        "excess_sym_1row",
     ),
     "head": ("logits", "logits_vs_fp32", "stock_vs_fp32", "normed", "top1"),
     # the MTP draft's NextN layer (as ``layer``) and its entry, seed and tokens
@@ -391,6 +459,37 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
 
 
+def _off_the_stream(a: torch.Tensor, x: torch.Tensor, dtype) -> torch.Tensor:
+    """An MLP's output ``x`` as a reader of the residual stream has it: the stream
+    ``a + x`` rounded to ``dtype``, less the FFN input ``a``."""
+    return (a.float() + x.float()).to(dtype).float() - a.float()
+
+
+def dense_excess(
+    values: dict, a: torch.Tensor, stock: torch.Tensor, f32: torch.Tensor, dtype
+) -> None:
+    """Add to a dense check's ``values`` the launch's distance to the f32 MLP
+    (``dense.x_vs_fp32.rel``) over SGLang's, less one. The launch's output is read off
+    the stream its residual add rounds to ``dtype``; SGLang's ``stock`` is its MLP's
+    own, which no residual add has rounded (``dense.excess.rel``). Where the ISA's
+    admission sets ``STOCK_OFF_THE_STREAM`` SGLang's is read off that stream too, on
+    the launch's FFN input ``a`` (``dense.stock_r_vs_fp32.rel``), and the ratio is
+    taken to that (``dense.excess_sym.rel``). The two distances are norms over the
+    step's rows, and their ratio spreads as one over the root of the row count where
+    the rows differ (the rows of near-identical requests narrow it less): a step of
+    one row reports it as ``dense.excess_sym_1row.rel``, which has a wider bound."""
+    mine = values["dense.x_vs_fp32.rel"]
+    if getattr(isa("admission"), "STOCK_OFF_THE_STREAM", False):
+        read = _rel(_off_the_stream(a, stock, dtype), f32)
+        values["dense.stock_r_vs_fp32.rel"] = read
+        name = "excess_sym_1row" if len(a) == 1 else "excess_sym"
+        values[f"dense.{name}.rel"] = mine / max(read, 1e-30) - 1
+    else:
+        values["dense.excess.rel"] = (
+            mine / max(values["dense.stock_vs_fp32.rel"], 1e-30) - 1
+        )
+
+
 def unshuffle(w: torch.Tensor) -> torch.Tensor:
     """A [rows, K] byte weight (FP8, or MXFP4's packed pairs) from AITER's (16, 16)
     layout ([rows / 16, K / 32, 2, 16 rows, 16 bytes]) back to row-major."""
@@ -407,8 +506,7 @@ def _rms(x: torch.Tensor, g: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
 def ffn_input(runtime, rows: int) -> torch.Tensor:
     """The launch's FFN input (its residual after attention, mailbox ``a``), bf16
     [rows, HIDDEN]: the value words of the (packed bf16 pair, tag) pairs."""
-    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
-
+    HIDDEN = isa("config").HIDDEN
     at = runtime.sc["a"]
     pairs = runtime.scratch[at : at + rows * HIDDEN * 4].view(torch.int32)
     return pairs.view(-1, 2)[:, 0].contiguous().view(torch.bfloat16).view(rows, HIDDEN)
@@ -426,13 +524,14 @@ def _pairs_f32(runtime, name: str, n: int) -> torch.Tensor:
 
 
 def _q128(x: torch.Tensor) -> torch.Tensor:
-    """Per-128 FP8 E4M3 (amax / 448) of the last dimension, dequantized, as the
-    launch quantizes its MLP's mid."""
+    """Per-128 FP8 E4M3 (amax over the ISA's FP8 maximum: 448, or FNUZ's 224) of the
+    last dimension, dequantized, as the launch quantizes its MLP's mid."""
+    fp8, fp8_max = _fp8()
     shp = x.shape
     x = x.float().reshape(*shp[:-1], -1, 128)
-    sc = x.abs().amax(-1, keepdim=True) / 448.0
+    sc = x.abs().amax(-1, keepdim=True) / fp8_max
     sc = torch.where(sc > 0, sc, torch.ones_like(sc))
-    return ((x / sc).to(torch.float8_e4m3fn).float() * sc).reshape(shp)
+    return ((x / sc).to(fp8).float() * sc).reshape(shp)
 
 
 def slices_f32(w: torch.Tensor, s: torch.Tensor, shuffled: bool) -> torch.Tensor:
@@ -472,8 +571,7 @@ def dense_parts(runtime, w, S: int) -> dict:
     ``a``'s RMSNorm; its mid (``mid``, f32 SiLU(gate) * up) against an f32 gate | up on
     those activations; and the f32 down projection of its mid quantized per 128 as the
     launch does (``down``, to be summed over the ranks)."""
-    from sgl_amd_mono.glm53.gfx950.config import HIDDEN, MOE_SLOTS
-
+    HIDDEN, MOE_SLOTS = isa("config").HIDDEN, isa("config").MOE_SLOTS
     n, two_i = w.w_ug.shape[:2]
     inter = two_i // 2
     xq = _pairs_raw_f32(runtime, "xqd", S * HIDDEN).view(S, HIDDEN)
@@ -504,10 +602,8 @@ def launch_o_proj(op, S: int) -> torch.Tensor:
         tensor_model_parallel_all_reduce,
     )
 
-    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
-    from sgl_amd_mono.glm53.gfx950.layout import peer_two_shot
-    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
-
+    HIDDEN, ROW_TILE = isa("config").HIDDEN, isa("tiles").ROW_TILE
+    peer_two_shot = isa("layout").peer_two_shot
     rt = op.rt
     slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
     at = rt.sy["attn"] + slot * rt.sy["_part_stride"]
@@ -544,9 +640,10 @@ def dense(L, op, ref: dict, out: torch.Tensor, positions: torch.Tensor) -> None:
     (``dense.x.rel``), and both its output and SGLang's MLP on the same FFN input
     (a bf16 MLP: SGLang's FP8 MLP on the launch's copy) against an f32 MLP
     (``dense.x_vs_fp32.rel``, ``dense.stock_vs_fp32.rel``; their
-    ratio less one is ``dense.excess.rel``). Every rank its shard, summed over the TP
-    group. An MXFP4 MLP has no ``dense.mid`` or ``dense.x``: its MXFP4 input and mid
-    are SGLang's quantization bitwise (``check_mxfp4.py``)."""
+    ratio less one is ``dense.excess.rel``, or with SGLang's read off the stream as the
+    launch's is ``dense.excess_sym.rel``: ``dense_excess``). Every rank its shard,
+    summed over the TP group. An MXFP4 MLP has no ``dense.mid`` or ``dense.x``: its
+    MXFP4 input and mid are SGLang's quantization bitwise (``check_mxfp4.py``)."""
     from sglang.srt.distributed.communication_op import (
         tensor_model_parallel_all_reduce,
     )
@@ -602,10 +699,7 @@ def dense(L, op, ref: dict, out: torch.Tensor, positions: torch.Tensor) -> None:
     if parts is not None:
         values["dense.mid.rel"] = _rel(parts["mid"], parts["mid_ref"])
         values["dense.x.rel"] = _rel(mine, both[:S])
-    values["dense.excess.rel"] = (
-        values["dense.x_vs_fp32.rel"] / max(values["dense.stock_vs_fp32.rel"], 1e-30)
-        - 1
-    )
+    dense_excess(values, a, stock, f32, out.dtype)
     if get_parallel().tp_rank != 0:
         return
     logger.info(
@@ -692,8 +786,7 @@ def entry_rows(runtime, rows: int) -> torch.Tensor:
     """A NextN launch's layer input x (its entry's rows, as every rank gathered
     them), bf16 [rows, HIDDEN]: the value words of the (packed bf16 pair, tag) pairs
     of the launch's xin slot. Read after the launch and its epoch's advance."""
-    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
-
+    HIDDEN = isa("config").HIDDEN
     slot = (int(runtime.epoch[0]) - 1) & 1
     at = runtime.sy["xin"] + slot * runtime.sy["_xin_stride"]
     pairs = runtime.peer.bytes[at : at + rows * HIDDEN * 4].view(torch.int32)
