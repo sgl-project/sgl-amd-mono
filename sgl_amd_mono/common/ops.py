@@ -11,6 +11,11 @@
 # Copyright (c) 2025 FlyDSL Project Contributors
 # (``global_load`` and ``ld_i32`` from ATOM at 454d0e3023, by way of
 # sgl-project/sglang#43984)
+# Adapted from vllm-project/vllm#60731 at 5f0a1dd04d (Apache-2.0):
+# vllm/models/deepseek_v41/amd/mono/common/gfx942.py (the gfx942 forms of
+# ``mfma_bf16``, ``pair_i64``, ``mfma_fp8`` and ``fp8_to_bf16x8``)
+# vllm/models/deepseek_v41/amd/mono/common/ops.py (the gfx942 branches of
+# ``xred`` and ``mfma_bf16``)
 """Device primitives of the mono kernels: wave ops, hardware math, packing and buffer access."""
 
 import flydsl.compiler as flyc
@@ -23,7 +28,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
-from sgl_amd_mono.common.arch import GFX1250, WAVE
+from sgl_amd_mono.common.arch import ARCH, GFX942, GFX1250, WAVE
 from sgl_amd_mono.common.plan import THREADS, WAVES
 
 if GFX1250:
@@ -57,6 +62,14 @@ def wait_stores():
         rocdl.s_waitcnt(vmcnt=0)
 
 
+def not_on_gfx942(what):
+    """Stop the trace of a gfx942 kernel that asks for ``what``, which the target
+    lacks, with an error that names it: left to LLVM, some of these abort the process
+    and others are dropped from the code with no more than a printed error."""
+    if GFX942:
+        raise NotImplementedError(f"{ARCH} has no {what}")
+
+
 def rsrc(addr, nbytes=None):
     return bo.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
 
@@ -64,6 +77,7 @@ def rsrc(addr, nbytes=None):
 def permlane_swap(off, x, y):
     """v_permlane{32,16}_swap on registers (x, y); returns (x', y')."""
     assert off == 16 or WAVE == 64, off
+    not_on_gfx942("lane swap (v_permlane16_swap, v_permlane32_swap)")
     swap = rocdl.permlane32_swap if off == 32 else rocdl.permlane16_swap
     pr = swap(
         llvm.StructType.get_literal([T.i32, T.i32]),
@@ -202,8 +216,12 @@ def xshfl(v, off):
 
 
 def xred(v, off, op):
-    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap."""
-    if off < 16:
+    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap
+    (gfx942, which has no swap: the shuffle, as below 16). The swap gives both lanes of
+    a pair op(the lower lane's, the higher lane's) and the shuffle gives each lane
+    op(its own, the other's), so ``op`` has to commute bit for bit: a maximum of +0 and
+    -0 may not."""
+    if off < 16 or GFX942:
         return op(v, xshfl(v, off))
     is_f = isinstance(v, fx.Float32)
     x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
@@ -329,7 +347,55 @@ def batched_rounds(tid, n, load, use, batch=LOAD_BATCH, first=None):
 
 
 def mfma_bf16(a, b, c):
+    """c + the 16x16x32 bf16 product: a, b = 8 bf16 a lane (lane % 16 = M or N, K
+    8 (lane // 16) .. + 8), c = 4 fp32 a lane.
+
+    gfx942 has the K 16 MFMA only: two of them, on elements 0-3 and on 4-7 of every
+    lane, cover the 32 K, summed in another order than gfx950's one instruction."""
+    if GFX942:
+        a16 = fx.Vector(a).bitcast(fx.Int16)
+        b16 = fx.Vector(b).bitcast(fx.Int16)
+        for h in range(2):
+            ah = fx.Vector.from_elements([a16[4 * h + i] for i in range(4)], fx.Int16)
+            bh = fx.Vector.from_elements([b16[4 * h + i] for i in range(4)], fx.Int16)
+            c = fx.Vector(
+                rocdl.mfma_f32_16x16x16bf16_1k(T.vec(4, T.f32), [ah, bh, c, 0, 0, 0])
+            )
+        return c
     return fx.Vector(rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, b, c]))
+
+
+def pair_i64(lo, hi):
+    """Two dwords as the i64 operand of an FP8 MFMA, ``lo`` its low half."""
+    return fx.Vector.from_elements([fx.Int32(lo), fx.Int32(hi)], fx.Int32).bitcast(
+        fx.Int64
+    )[0]
+
+
+def mfma_fp8(a, b, c):
+    """c + the 16x16x32 FP8 x FP8 product (``v_mfma_f32_16x16x32_fp8_fp8``, gfx942 and
+    gfx950): a, b = a lane's 8 bytes as an i64 (``pair_i64``; lane % 16 = M or N, K
+    8 (lane // 16) .. + 8), c = 4 fp32 a lane. The bytes are the target's FP8: FNUZ on
+    gfx942."""
+    return fx.Vector(
+        rocdl.mfma_f32_16x16x32_fp8_fp8(T.vec(4, T.f32), [a, b, c, 0, 0, 0])
+    )
+
+
+def mfma_fp8_k128(a, b, c):
+    """c + the 16x16x128 FP8 x FP8 product without scales: a, b = a lane's 32 bytes
+    (8 dwords) in the K order of gfx950's scaled MFMA, which gives this sum with unit
+    scales (``mx.mfma_scaled``).
+
+    Four K 32 FP8 MFMAs, on the dword pairs (0, 1) .. (6, 7): every K meets itself
+    once, in another order than the one instruction. Each of the four spans all four
+    of the scaled MFMA's 32-wide K blocks, so block scales cannot be applied to them
+    afterwards."""
+    for j in range(4):
+        c = mfma_fp8(
+            pair_i64(a[2 * j], a[2 * j + 1]), pair_i64(b[2 * j], b[2 * j + 1]), c
+        )
+    return c
 
 
 def wmma_bf16(a, b, c):
@@ -412,8 +478,26 @@ def bf2_f32(w):
     return bf_lo(w), bf_hi(w)
 
 
+# gfx942's FP8 is FNUZ: a byte stands for half its OCP E4M3 value, 0x80 is NaN and
+# there is no -0. This is its largest value. The conversion from fp32 does not saturate
+# there: a value that rounds past it becomes the NaN byte.
+FNUZ_MAX = 240.0
+
+
+def fnuz_saturate(v):
+    """``v`` held to the FNUZ range: a value past it, an infinity too, becomes the
+    largest FNUZ value of its sign, and a NaN stays a NaN, as SGLang's
+    ``saturate_to_fp8_range`` holds a value before the cast. The saturation ahead of a
+    quantization whose scale does not bound the value; an MLA cache row has its own
+    convention for an infinity, which is not this one."""
+    past = fmath.absf(v) > FNUZ_MAX  # false for a NaN
+    edge = (v > 0.0).select(fx.Float32(FNUZ_MAX), fx.Float32(-FNUZ_MAX))
+    return past.select(edge, v)
+
+
 def fp8_pack4(a, b, c, d):
-    """Four f32 (already in range) -> one dword of four E4M3 bytes, RNE."""
+    """Four f32 (already in range) -> one dword of four E4M3 bytes, RNE. gfx942 writes
+    FNUZ bytes, and the NaN byte for a value that rounds past ``FNUZ_MAX``."""
     lo = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, a, b, fx.Int32(0), False))
     return fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, c, d, lo, True))
 
@@ -481,7 +565,7 @@ def clock():
 
 
 def fp8_roundtrip(lhs, rhs):
-    """Round an f32 pair through E4M3FN and return the f32 pair."""
+    """Round an f32 pair through E4M3FN (gfx942: FNUZ) and return the f32 pair."""
 
     word = rocdl.cvt_pk_fp8_f32(T.i32, lhs, rhs, fx.Int32(0), False)
     pair_type = fx.Vector.make_type(2, fx.Float32)
@@ -500,6 +584,28 @@ def fp8_to_bf16x8(word0, word1):
     if GFX1250:
         # no cvt_scalef32_pk_bf16_fp8 there: v_cvt_f32_fp8 a byte (exact), then bf16 (exact for E4M3)
         return fp8_words_to_bf16([word0, word1])
+    if GFX942:
+        # no cvt_scalef32_pk_bf16_fp8 and no bf16 conversion there: v_cvt_pk_f32_fp8 a
+        # byte pair (FNUZ, exact), then the top halves of the two f32, which are their
+        # bf16 (three mantissa bits)
+        words = []
+        for word in (word0, word1):
+            for half in range_constexpr(2):
+                pair = fx.Vector(
+                    rocdl.cvt_pk_f32_fp8(
+                        res=fx.Vector.make_type(2, fx.Float32),
+                        src=fx.Int32(word),
+                        word_sel=bool(half),
+                    )
+                )
+                words.append(
+                    rocdl.perm_b32(
+                        pair[1].bitcast(fx.Int32),
+                        pair[0].bitcast(fx.Int32),
+                        fx.Int32(0x07060302),
+                    )
+                )
+        return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
 
     one = as_ir_value(fx.Float32(1.0))
     parts = []
@@ -536,6 +642,7 @@ def fp8_words_to_bf16(words):
 
 def mxfp4_to_bf16x8(word, scale):
     """Convert one packed dword of eight scaled E2M1 values to BF16."""
+    not_on_gfx942("FP4 conversion (v_cvt_scalef32_pk_bf16_fp4)")
 
     parts = []
     for select in range_constexpr(4):
