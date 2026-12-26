@@ -14,6 +14,12 @@ expert in the checkpoint's own MXFP8: the load hook keeps this rank's shard, and
 build lays it out for the launch (``a16w8``). ``SGLANG_AMD_MONO_CHECK=1`` runs SGLang's
 layer on a copy of every sparse layer's input in eager steps and logs both outputs'
 differences on the live rows; the bounds in ``NUMERICS`` come from these runs.
+
+On gfx942 (MI300X) the process holds another spec, built from the ISA's own
+directory: what ``gfx942/admission.py`` states (the Quark MXFP4 export at TP4, DSpark
+verify steps of 8 rows a request, one to four requests), the weights as
+``gfx942/weights.py`` reads them and the forward of ``gfx942/forward.py``. Nothing of
+the gfx950 launch is imported there.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ try:
         Numerics,
         NumericsKind,
         Requirements,
+        register,
     )
 except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels.spec import (
@@ -42,15 +49,37 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Numerics,
         NumericsKind,
         Requirements,
+        register,
     )
 
-from sgl_amd_mono.minimax_m31 import ffn
+from sgl_amd_mono import BACKEND
+from sgl_amd_mono.common.arch import GFX942
 
 logger = logging.getLogger(__name__)
 
 TP = 4
-WIDTHS = tuple(range(1, ffn.MAX_TOKENS + 1))
 BLOCKS = 256
+# The model picks its ISA directory once, here: the gfx950 launch is the package's
+# flat files (``ffn.py``), gfx942's is ``gfx942/``, which imports none of them
+if GFX942:
+    from sgl_amd_mono.minimax_m31.gfx942 import admission as _gfx942
+
+    WIDTHS = _gfx942.WIDTHS
+    # The DSpark draft has launches on gfx942 only, so its spec is registered here
+    # and not in the package's table: every process registers the table before it
+    # knows its device, and SGLang refuses a server whose draft has a registered spec
+    # that does not cover the ISA, while a draft without one runs its own forward.
+    # This relies on the order of a server's load: SGLang looks the target's spec
+    # up, which imports this module, before it loads the draft model.
+    register(
+        backend=BACKEND,
+        architecture="DSparkMiniMaxDraftModel",
+        path="sgl_amd_mono.minimax_m31.gfx942.draft:SPEC",
+    )
+else:
+    from sgl_amd_mono.minimax_m31 import ffn
+
+    WIDTHS = tuple(range(1, ffn.MAX_TOKENS + 1))
 
 # The SGLang names this glue reads, by file under the sglang package
 SGLANG_READS = {
@@ -61,6 +90,7 @@ SGLANG_READS = {
         "Numerics",
         "NumericsKind",
         "Requirements",
+        "register",
     ),
     "srt/models/minimax_m3.py": (
         "is_layer_sparse",
@@ -462,27 +492,73 @@ NUMERICS = Numerics(
     },
 )
 
-SPEC = MonoSpec(
-    name="minimax_m31_ffn_hip",
-    devices={
-        "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS)
-    },
-    # each row's FFN is independent and reads no KV: any verify layout, any KV tier
-    features=frozenset(
-        {
-            Feature.SPECULATIVE_DECODING,
-            Feature.RAGGED_VERIFY,
-            Feature.EAGLE3_HIDDEN_STATES,
-            Feature.KV_OFFLOAD,
-        }
-    ),
-    requires=Requirements(
-        dtypes=frozenset({"bfloat16"}), env={"SGLANG_USE_AITER": True}
-    ),
-    numerics=NUMERICS,
-    model_disable_reasons=model_disable_reasons,
-    build=build,
-    api_version=1,  # the spec module's MONOKERNEL_API_VERSION
-    config_disable_reasons=config_disable_reasons,
-    load_tensor=load_tensor,
-)
+
+def _gfx942_spec() -> MonoSpec:
+    """MI300X's spec: the launches' own widths, refusals, weights and forward."""
+    from sgl_amd_mono.minimax_m31.gfx942 import forward
+
+    return MonoSpec(
+        name="minimax_m31_hip",
+        devices={
+            "gfx942": DeviceLimits(
+                widths=_gfx942.WIDTHS,
+                tp_sizes=_gfx942.TP_SIZES,
+                resident_blocks=_gfx942.RESIDENT_BLOCKS,
+            )
+        },
+        # the launches read SGLang's KV and index caches at the static verify layout
+        # (8 rows a request): no ragged verify, no other KV tier
+        features=frozenset({Feature.SPECULATIVE_DECODING}),
+        requires=Requirements(
+            dtypes=_gfx942.DTYPES,
+            attention_backends=_gfx942.ATTENTION_BACKENDS,
+            server_args=_gfx942.SERVER_ARGS,
+            env=_gfx942.ENV,
+        ),
+        # every launch gives SGLang's bits for the same inputs (the routed experts sum
+        # their products in the order of SGLang's kernels): none declares a bound, and
+        # the spec is bitwise whatever ``forward.LAUNCHES`` names (a launch that
+        # declared one would make it a tolerance). Where an input is not finite and
+        # SGLang's result is a NaN, the launch's is a NaN in the same place, with
+        # another payload after the inter-card sum (bf16 0x7fc0 for SGLang's 0x7fff)
+        numerics=(
+            Numerics(NumericsKind.TOLERANCE, forward.bounds())
+            if forward.bounds()
+            else Numerics(NumericsKind.BITWISE)
+        ),
+        model_disable_reasons=forward.model_reasons,
+        build=forward.build,
+        api_version=1,  # the spec module's MONOKERNEL_API_VERSION
+        config_disable_reasons=_gfx942.config_reasons,
+    )
+
+
+if GFX942:
+    SPEC = _gfx942_spec()
+else:
+    SPEC = MonoSpec(
+        name="minimax_m31_ffn_hip",
+        devices={
+            "gfx950": DeviceLimits(
+                widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS
+            )
+        },
+        # each row's FFN is independent and reads no KV: any verify layout, any KV tier
+        features=frozenset(
+            {
+                Feature.SPECULATIVE_DECODING,
+                Feature.RAGGED_VERIFY,
+                Feature.EAGLE3_HIDDEN_STATES,
+                Feature.KV_OFFLOAD,
+            }
+        ),
+        requires=Requirements(
+            dtypes=frozenset({"bfloat16"}), env={"SGLANG_USE_AITER": True}
+        ),
+        numerics=NUMERICS,
+        model_disable_reasons=model_disable_reasons,
+        build=build,
+        api_version=1,  # the spec module's MONOKERNEL_API_VERSION
+        config_disable_reasons=config_disable_reasons,
+        load_tensor=load_tensor,
+    )

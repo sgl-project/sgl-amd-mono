@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash monokernels (RFC #43949): the spec and its SGLang glue in
-``spec``, and the gfx950 kernel and host runner in ``gfx950``.
+``spec``, and the kernel and host runner of each ISA in its directory: ``gfx950``
+(MI355X) and ``gfx942`` (MI300X). A process runs one of them, picked here once
+(``ISA``).
 
 Adapted from vLLM's GLM-5.3-Flash MonoKernel decode (vllm-project/vllm at
 ca328e297b, Apache-2.0), whose kernel comes from ROCm/aiter#6173 at c39b56c36
@@ -9,8 +11,22 @@ ca328e297b, Apache-2.0), whose kernel comes from ROCm/aiter#6173 at c39b56c36
 origin.
 """
 
+import importlib
+
+from sgl_amd_mono.common.arch import GFX942
+
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {"srt/configs/mamba_utils.py": ("mamba2_state_dtype",)}
+
+# The ISA directory this process's launches come from. ``common/arch.py`` names the
+# target once at import (the device's, or SGLANG_AMD_MONO_ARCH for a build without it)
+ISA = "gfx942" if GFX942 else "gfx950"
+
+
+def isa_module(name: str):
+    """This process's ISA directory's module ``name`` (``gfx950/`` or ``gfx942/``)."""
+    return importlib.import_module(f"{__name__}.{ISA}.{name}")
+
 
 # GLM-5.3-Flash's text-model shapes, routing and activation, which the kernel builds in
 HF_CONFIG = dict(

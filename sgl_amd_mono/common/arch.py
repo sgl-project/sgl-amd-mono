@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The target the kernels build for, read once at import: its name, wave size and
-the resident grid (one CTA a compute unit).
+"""The target the kernels build for, read once at import: its name, wave size, LDS
+and the resident grid (one CTA a compute unit).
 
 ``SGLANG_AMD_MONO_ARCH`` / ``SGLANG_AMD_MONO_BLOCKS`` override what the device reports
 (a compile-only build on a host without the GPU); otherwise the arch comes from
 FlyDSL's compile target or the current device, and the grid from the device's
-compute unit count. gfx950 keeps its fixed grid of 256.
+compute unit count. gfx950 keeps its fixed grid of 256, and so does gfx942: the
+kernels place their tasks on a power-of-two grid, so an MI300X runs the 256 CTAs on
+256 of its 304 compute units.
 """
 
 import functools
 import os
 
-GFX950_BLOCKS = 256
+GFX950_BLOCKS = 256  # gfx942 too
 
 
 @functools.cache
@@ -37,7 +39,22 @@ def _arch() -> str:
 
 ARCH = _arch()
 GFX1250 = ARCH.startswith("gfx125")
+# MI300X: wave64 as gfx950, without its K 32 bf16 and scaled MFMAs, lane swaps and
+# scaled conversions (``ops`` holds what stands in for them); FP8 there is FNUZ
+GFX942 = ARCH.startswith("gfx94")
 WAVE = 32 if GFX1250 else 64
+# A workgroup's LDS in bytes. LLVM reports "local memory (N) exceeds limit" for a
+# kernel past it; FlyDSL up to 0.5.0 still hands the code back and 0.5.5 aborts the
+# process, so a builder checks its layout first (``check_lds``).
+LDS_BYTES = (320 << 10) if GFX1250 else (64 << 10) if GFX942 else (160 << 10)
+
+
+def check_lds(nbytes: int) -> None:
+    """Refuse a workgroup that needs ``nbytes`` of LDS when the target has less."""
+    if nbytes > LDS_BYTES:
+        raise ValueError(
+            f"{ARCH}: a workgroup needs {nbytes} bytes of LDS, the target has {LDS_BYTES}"
+        )
 
 
 def _no_retry() -> bool:

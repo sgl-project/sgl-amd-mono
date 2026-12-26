@@ -4,10 +4,17 @@ the shared-expert shard its load hook keeps for a TP rank."""
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 
 import sgl_amd_mono
 from sgl_amd_mono.minimax_m31 import spec as m31
+
+# the gfx950 spec's tests: a process that builds for gfx942 (on MI300X, or with
+# SGLANG_AMD_MONO_ARCH=gfx942) holds that ISA's spec (test_minimax_m31_gfx942_spec.py)
+pytestmark = pytest.mark.skipif(
+    m31.GFX942, reason="the gfx950 spec; this process builds for gfx942"
+)
 
 # MiniMax-M3.1-Flash's config.json: the quantization config sits at the top level
 M31 = SimpleNamespace(
