@@ -386,6 +386,37 @@ MODELS = {
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
     },
+    # The same package's gfx942 launches: MI300X at TP4 with expert parallel across
+    # the cards, the block-FP8 checkpoint, MTP verify steps of 6 rows a request. A
+    # step is mixed there: the 11 sparse-attention layers (3, 7, ..., 43) run SGLang's
+    # own layers between the launches.
+    "glm53_flash_mi300x": {
+        "name": "GLM-5.3-Flash (MI300X)",
+        # the weekly run (Saturdays): its unit tests and, of its kernel tests, the
+        # card-less gfx942 compile (the on-card ones skip on the CI's MI355X nodes
+        # and are run by hand on MI300X)
+        "weekly": True,
+        "packages": ["glm53_flash"],
+        "archs": [
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        ],
+        "tp": 4,
+        # the launches cover MI300X only; the CI nodes are MI355X
+        "gpus": ["mi300x"],
+        "paths": {},
+        "kernel_tests": [
+            "test/kernels/test_glm53_flash_gfx942_compile.py",
+            "test/kernels/test_glm53_flash_gfx942_kernels.py",
+        ],
+        # InferenceX's MI300X recipe (test/e2e/glm53_flash_mi300x_server.py); run by
+        # hand on MI300X, as the kernel tests are
+        "e2e_tests": ["test/e2e/test_glm53_flash_mi300x_server.py"],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
+    },
     "kimi_k3": {
         "name": "Kimi-K3",
         # Deprecated on InferenceX (Kimi-K3.1-Pro replaced it): not in the PR test

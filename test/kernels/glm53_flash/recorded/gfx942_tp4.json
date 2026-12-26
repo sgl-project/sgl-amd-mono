@@ -1,0 +1,208 @@
+{
+ "dense, 12 rows, verify 6, tp 4, experts tp": {
+  "outputs": [
+   "968d7b86a0b12f0a3c99ab5aa90e74a30791f245175c9e7a3f0e9eb9ae5ce977",
+   "e1d9ee526f66b06caf2ec83fa59aecfcf2660e63b64e2fc1aa032c0426d4190d",
+   "1cd34b12cd1c0e4b95741c6c127850b46c3a5344321aa366e9a264d399eb4854",
+   "5228eee52fe6eb12b8b200ebb3e3fe6ec87ec3baaf57adf95f0b26ae94acae01"
+  ],
+  "writes": [
+   [
+    "35b59e739e9ee2fab1ce9f4c3483a05110bc9149811aae29139e2b0096dd8a0b",
+    "4eaa5e54b93520889e4a9aa3c9b75a7b9f61d3d934f855d309a09a5c5a7969a5"
+   ],
+   [
+    "319eedfb700fa11605e8d1bf3a97efc559b0bee333f51e6bbcaa097c638d0a84",
+    "b4749667a17ce98985cbf2866cd604222b81c5054b13ffe21f411f4fd3993895"
+   ],
+   [
+    "156e1ba00cb9c858cbe4aa6bbfc5453736dd5ebf2facb4c20301568411cf4fb5",
+    "8f729b36a9615f983bd3bc5980c49fc134b35b2b4bcb34098f5d44709d9bcb46"
+   ],
+   [
+    "f30c7ab620e64370f1052395c41570ea52e98f1b7d034ebabe2d7bf17a44a97f",
+    "c41edde6fed0de553067b73510eca93c464d5f9013631b83de71718eb268af72"
+   ]
+  ]
+ },
+ "dense, 6 rows, verify 6, tp 4, experts tp": {
+  "outputs": [
+   "c9595b1eaec01d2d8d4481edf650a0411917e0728cf880aed1f73720ec5471a6",
+   "1fd4e3d5bb1bd45ad90f1022f8b7828bec31353d180ac53e60733370332708fa",
+   "d51e57137662cd9c5869cb24fd14b70bd4122eae19d9e0a77fe8549a03af532c",
+   "ddbc150870dad0898ac21b084d21c5a51c6331ce73f0050974c1793fd28ca8ed"
+  ],
+  "writes": [
+   [
+    "c2936cfd175e171a25c2e2b5c0f3e52d79741eaa59f4457c58afd7bd5a21d5d5",
+    "b74921d5d5fa9606250a910e6b8e71f88bbc13bfd7de7a3752f60b1bf7bdb6c2"
+   ],
+   [
+    "7f96afbe17af60aa16c6db3d64ac5a62a665cb69b3704c182490c1e3c097b328",
+    "68a0b8d893359fa7579c185c7f3e1a0a8ec4768ae73fd283e2d675218fecfeba"
+   ],
+   [
+    "2d728c740d27a5556c724aa6beb0aaf98a9d9ede07ba85dd0d935eaa32199e44",
+    "61652f3e6e45906f6639e6400709f2a86dc9658cb3f5078378a801b7026424f6"
+   ],
+   [
+    "3c07f056acf15c600b0dd7cad7d5d3e25de0209064eba54368cf62892e375753",
+    "5205984163168d59ce8d92c59951c77d54d9b69ccc6801066d3ed339b85646a6"
+   ]
+  ]
+ },
+ "ffn, 12 rows, verify 1, tp 4, experts expert parallel": {
+  "outputs": [
+   "1c1f2982aae5108394d173f1a480accb9f09ec1e371e031a1dd5cb21bbea3543",
+   "53f250b1a6c0c0c35cf13d57a3c2e1bb7363c8b71717e3c73caa4ce8c907a8a4",
+   "c95350c6669960301abf55076909dfd9e6c760e041699f516ac8edb6db262ed5",
+   "5823139b5991d466d3ecc0b888add041d417a37e71caae2b84c59e458e47874b"
+  ],
+  "writes": [
+   [],
+   [],
+   [],
+   []
+  ]
+ },
+ "ffn, 6 rows, verify 1, tp 4, experts expert parallel": {
+  "outputs": [
+   "b0e4dc568ae6ebfbcca8e4dbc7f2038fcc33d0a29d13c578beddd880358d84f6",
+   "330d76f0986fe8ce603f45ae5ac32e8464a0c77b79e3d75632c14c53a4d5e809",
+   "e235d4d487a5bebd997a486859a3b9f948ecd8f9d4c8c1c627f3a885b8fe843c",
+   "63b944c564e0202b8958d7d4c3bd4cda9f8a06bd5ab076b9bf54b199046c5925"
+  ],
+  "writes": [
+   [],
+   [],
+   [],
+   []
+  ]
+ },
+ "head, 12 rows, verify 1, tp 4, experts tp": {
+  "outputs": [
+   "8efa837c5bad6c830ce697bf0fecf59e6c6d21ffc74b5312b575d439df6f2bbc"
+  ],
+  "writes": [
+   [],
+   [],
+   [],
+   []
+  ]
+ },
+ "head, 6 rows, verify 1, tp 4, experts tp": {
+  "outputs": [
+   "df03dd8f5570b5ea7a367fcd96c9fc4b8c62b2a6c75e66fcf2d9177b074cfe1a"
+  ],
+  "writes": [
+   [],
+   [],
+   [],
+   []
+  ]
+ },
+ "kda, 12 rows, verify 1, tp 4, experts expert parallel": {
+  "outputs": [
+   "0a790fa2e5378565100e910d69960a2720b8e0c4c1edef04020f73ecef4ffcd4",
+   "8659940c97637e3e605becbcbc71d22549e0f833a2c8149c96f9487097fa8d39",
+   "6acf201b0afbf5e37bc62800c6695b610c221df3996a15c275e0fc80d8bc7296",
+   "a8d7ce5e52bcb9bf0a44f232ac763b3064a14ccf7d196b1aba5a42b3a019a7d1"
+  ],
+  "writes": [
+   [
+    "f8db7afeecac04f6a3b981ab448a791bcb23863cc7783a81aa156f2563b1fb06",
+    "0ec7eb3adb23d93a96c485b5a5af7b8c40370cf8cbeee9a6bb4893488651561c"
+   ],
+   [
+    "1ebc24e546f465a1401483d9d12a9a6a70c8a89fe0cee1a84a925ec5a57831c8",
+    "cc9b04ef28752be773087c665a2d942bdc4e874aa49e9662c582b76622e048e9"
+   ],
+   [
+    "550309eec0106e558b5c7da5931b2a90e589654602c54507cbdc5652ccf4f357",
+    "71781e9541e5bfe8ad1e3329d569ecad0e311d17d84b106ca80f766797c5ae28"
+   ],
+   [
+    "74b4ff451b0374dc8248a01802c8458660938c89a3f4ba6ee72448c497639109",
+    "07894b477a41c56846cb1af2d62fc7142ce9ab6cb3e62d8b7718d5733950e658"
+   ]
+  ]
+ },
+ "kda, 12 rows, verify 6, tp 4, experts expert parallel": {
+  "outputs": [
+   "a661cc133b3c8aaf1c1a0438e4824709ca8e9d43f92a3ed0874ae05178dcbd61",
+   "e1d9ee526f66b06caf2ec83fa59aecfcf2660e63b64e2fc1aa032c0426d4190d",
+   "4b93e5a56b6c173cd40c09dd719901a3d9c5aae0e9e9be38b0fdb488c18341be",
+   "2ab9ef7d31e8b8af6b1011ca80d8b728876adeb387a703bde696ff2be3ffa6ef"
+  ],
+  "writes": [
+   [
+    "35b59e739e9ee2fab1ce9f4c3483a05110bc9149811aae29139e2b0096dd8a0b",
+    "4eaa5e54b93520889e4a9aa3c9b75a7b9f61d3d934f855d309a09a5c5a7969a5"
+   ],
+   [
+    "319eedfb700fa11605e8d1bf3a97efc559b0bee333f51e6bbcaa097c638d0a84",
+    "b4749667a17ce98985cbf2866cd604222b81c5054b13ffe21f411f4fd3993895"
+   ],
+   [
+    "156e1ba00cb9c858cbe4aa6bbfc5453736dd5ebf2facb4c20301568411cf4fb5",
+    "8f729b36a9615f983bd3bc5980c49fc134b35b2b4bcb34098f5d44709d9bcb46"
+   ],
+   [
+    "f30c7ab620e64370f1052395c41570ea52e98f1b7d034ebabe2d7bf17a44a97f",
+    "c41edde6fed0de553067b73510eca93c464d5f9013631b83de71718eb268af72"
+   ]
+  ]
+ },
+ "kda, 6 rows, verify 1, tp 4, experts expert parallel": {
+  "outputs": [
+   "029ef8a458dff42bac8c9bb21efbc09787e07b01fbde86cf8f2daf40fdd9bbce",
+   "f153cf7345625bae5bf0ae8a15d0b791045dc927452d57c4e266df26a36104ae",
+   "57f0c55e6bff952ef6e0ff91b3573cdd04ecdd96da673597c89d26ea736d2f8e",
+   "b57150694ec4cec3118b9060e1a572430ea0251fba7e6f77394d25f772e49c2b"
+  ],
+  "writes": [
+   [
+    "c6f6de3e8e7d327f22fbb08e8d0b15f21f543ff6c204afbff42d07ccd83b912d",
+    "82c8456d42028c78a4eb3bab5fdd064769d9264dbfb5f1f78ddfcc478ee4e70b"
+   ],
+   [
+    "560b2990799a39c993da9fa3a572f1f7464146610d99d12759ee59775a4766f0",
+    "d39fa513454cdb130220ec2e90b8608e45cb3361537210722931b305a9bc7d57"
+   ],
+   [
+    "778fffc13059b53cfd9c1a5cd6b5cd1841a58fad40c5e69d48a8bc14b9875677",
+    "9766310fecc9e086ac8ea6c39d7780adcceeaed916614625e1ea75575ba79a38"
+   ],
+   [
+    "89784de773ab8164f3afe0d2599401ee432671b5c3dd97f19e305e40f45ac221",
+    "9e0f9ac079590b3e1e530a9cbc363aa74cc597c2e09bbf2ea0456cb9698110c6"
+   ]
+  ]
+ },
+ "kda, 6 rows, verify 6, tp 4, experts expert parallel": {
+  "outputs": [
+   "3b37ebda784c543f2e227632a401d500a5cb1cdbbf784559d30177ccfced611c",
+   "1fd4e3d5bb1bd45ad90f1022f8b7828bec31353d180ac53e60733370332708fa",
+   "727bb6063531fff471f0c74889e981d45bd95903010223cf78f5b3193324a25f",
+   "0e353a96a69dc1c377ee747a1b5457d63256004fc725376a8587fb6b1d66ee16"
+  ],
+  "writes": [
+   [
+    "c2936cfd175e171a25c2e2b5c0f3e52d79741eaa59f4457c58afd7bd5a21d5d5",
+    "b74921d5d5fa9606250a910e6b8e71f88bbc13bfd7de7a3752f60b1bf7bdb6c2"
+   ],
+   [
+    "7f96afbe17af60aa16c6db3d64ac5a62a665cb69b3704c182490c1e3c097b328",
+    "68a0b8d893359fa7579c185c7f3e1a0a8ec4768ae73fd283e2d675218fecfeba"
+   ],
+   [
+    "2d728c740d27a5556c724aa6beb0aaf98a9d9ede07ba85dd0d935eaa32199e44",
+    "61652f3e6e45906f6639e6400709f2a86dc9658cb3f5078378a801b7026424f6"
+   ],
+   [
+    "3c07f056acf15c600b0dd7cad7d5d3e25de0209064eba54368cf62892e375753",
+    "5205984163168d59ce8d92c59951c77d54d9b69ccc6801066d3ed339b85646a6"
+   ]
+  ]
+ }
+}

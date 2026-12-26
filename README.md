@@ -26,6 +26,7 @@ value.
 | Amazon Ergo (MXFP4) | MI355X | 4; 8 | DSpark target verify, 7, 9 or 14 rows | [ergo](sgl_amd_mono/ergo/README.md) |
 | DeepSeek-V4.1-Flash | MI350X, MI355X | 2; 4 | Decode, DSpark target verify and draft | [deepseek_v41](sgl_amd_mono/deepseek_v41/spec.py) |
 | GLM-5.3-Flash | MI355X | 2; 4; 8 | Decode and MTP target verify | [glm53_flash](sgl_amd_mono/glm53_flash/spec.py) |
+| GLM-5.3-Flash (block FP8) | MI300X | 4, with expert parallel (`--ep-size 4`) | MTP target verify of one or two requests, 6 rows each; the 11 sparse-attention layers (3, 7, 11, 15, 19, 23, 27, 31, 35, 39 and 43) run SGLang's own layers | [glm53_flash/gfx942](sgl_amd_mono/glm53_flash/gfx942/admission.py) |
 | GLM-5.3, GLM-5.2 (bf16 or MXFP4) | MI355X | 4; 8; 2 (MXFP4 only) | Decode, MTP target verify and NextN draft | [glm53](sgl_amd_mono/glm53/README.md) |
 | Kimi-K3.1 | MI350X, MI355X | 8 | DSpark and DFLASH target verify | [kimi_k31](sgl_amd_mono/kimi_k31/spec.py) |
 | MiniMax-M3.1-Flash | MI350X | 4 | Decode and DSpark target verify (o_proj and the FFN of the sparse layers) | [minimax_m31](sgl_amd_mono/minimax_m31/spec.py) |
@@ -36,10 +37,17 @@ value.
 | Muse Spark (MXFP4) | gfx950, gfx1250 | 8 | DFlash2 target verify and draft; no serving recipe yet | [muse_spark](sgl_amd_mono/muse_spark/spec.py) |
 | Muse Spark (MXFP4), opt-in TLX implementation (`--enable-amd-monokernel tlx`) | MI350X, MI355X | 8 | Decode of 1-16 requests; needs a Triton with TLX | [muse_tlx](sgl_amd_mono/muse_spark/muse_tlx/README.md) |
 
-MI350X and MI355X are gfx950. The details give the exact row widths, the launches
-and what each was validated on. DeepSeek-V4-Pro and Kimi-K3 are still in the
-tree but deprecated: their successors above replaced them, and CI runs them only
-on request.
+MI350X and MI355X are gfx950; MI300X is gfx942. The details give the exact row
+widths, the launches and what each was validated on. DeepSeek-V4-Pro and Kimi-K3
+are still in the tree but deprecated: their successors above replaced them, and CI
+runs them only on request.
+
+On MI300X a GLM-5.3-Flash step runs SGLang's own layers between its launches, and
+a launch that follows one waits at most 60 s for the other ranks. A first start on
+a cold kernel cache can therefore stop: a rank that is still compiling one of
+SGLang's own kernels keeps the other ranks' launch waiting past that limit.
+A server without `--enable-amd-monokernel` compiles those kernels as it starts and
+answers requests, with no launch waiting on them.
 
 ## Installation
 
