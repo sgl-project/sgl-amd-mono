@@ -274,6 +274,7 @@ class DSV41MonoRunner:
         ug_groups: int | None = None,
         swa_width: int = WINDOW,
         shuffled: bool = False,
+        generic: bool = False,
     ):
         _ensure_writable_flydsl_cache()
         from sgl_amd_mono.common.peer import PeerBuffer
@@ -288,6 +289,10 @@ class DSV41MonoRunner:
         self.ug_groups = ug_groups
         self.timeline_on = os.environ.get("SGLANG_AMD_MONO_TIMELINE") == "1"
         self.token_par_on = os.environ.get("SGLANG_AMD_MONO_TOKEN_PAR", "1") == "1"
+        # the builds ``MonoBuild.tuned`` admits take the tuned paths; ``generic``: every
+        # build generic (``MonoBuild.generic``), the kernel tests' bit-for-bit reference
+        self.generic = generic
+        self._tuned_flags: dict[int, bool] = {}
         # K1 / K2 read wqkv, wq_b and wo_b in aiter's (16, 16) preshuffle
         self.shuffled = shuffled
         self.d = Dims(tp)
@@ -295,7 +300,7 @@ class DSV41MonoRunner:
         if dev.index is None:
             dev = torch.device(dev.type, torch.cuda.current_device())
         self.device = dev
-        self._scratch: dict[int, torch.Tensor] = {}
+        self._scratch: dict[tuple[int, bool], torch.Tensor] = {}
         # [epoch, the guard block (deadline, error words), a mark per CTA, the MoE's counters]
         self.epoch = torch.zeros(EPOCH_WORDS, dtype=torch.int32, device=dev)
         self.fault_site, self.fault_after = guard.fault_injection(rank) or (0, 0)
@@ -359,20 +364,32 @@ class DSV41MonoRunner:
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
 
-    def scratch(self, tokens: int) -> torch.Tensor:
-        """Return this width's scratch, allocated before graph capture."""
-        buf = self._scratch.get(tokens)
+    def scratch(self, tokens: int, tuned: bool | None = None) -> torch.Tensor:
+        """Return this width's scratch, allocated before graph capture: a tuned build's
+        layout has memory of its own (``tuned`` None: this width's K1 / K2 builds')."""
+        if tuned is None:
+            tuned = self.tuned(tokens)
+        buf = self._scratch.get((tokens, tuned))
         if buf is None:
             no_capture(f"step width {tokens}")
             buf = torch.zeros(
                 scratch_bytes(
-                    tokens, self.tp, self.timeline_on, **self.route_at(tokens)
+                    tokens, self.tp, self.timeline_on, tuned, **self.route_at(tokens)
                 ),
                 dtype=torch.uint8,
                 device=self.device,
             )
-            self._scratch[tokens] = buf
+            self._scratch[(tokens, tuned)] = buf
         return buf
+
+    def tuned(self, tokens: int) -> bool:
+        """Whether this width's K1 / K2 builds are tuned (``MonoBuild.tuned``), cached:
+        ``forward`` asks on every step."""
+        if tokens not in self._tuned_flags:
+            self._tuned_flags[tokens] = MonoBuild(
+                tokens, self.tp, generic=self.generic, **self.route_at(tokens)
+            ).tuned
+        return self._tuned_flags[tokens]
 
     def route_at(self, tokens: int) -> dict:
         """The route every launch and the scratch of this width share.
@@ -384,15 +401,18 @@ class DSV41MonoRunner:
             ug = 1 if tokens < FINE_UG_ROWS else 2
         return {**self.route, "ug_groups": ug}
 
-    def timeline(self, tokens: int) -> torch.Tensor:
+    def timeline(self, tokens: int, tuned: bool | None = None) -> torch.Tensor:
         """The last launch's stage marks at this width: int64 [BLOCKS, TL_POINTS],
-        100 MHz ticks (SGLANG_AMD_MONO_TIMELINE=1 builds only)."""
+        100 MHz ticks (SGLANG_AMD_MONO_TIMELINE=1 builds only; ``tuned`` False: the
+        FFN launch's generic scratch, None: this width's K1 / K2 builds')."""
         from sgl_amd_mono.common.stamps import TL_POINTS
 
-        lay = scratch_layout(tokens, self.tp, True, **self.route_at(tokens))
+        if tuned is None:
+            tuned = self.tuned(tokens)
+        lay = scratch_layout(tokens, self.tp, True, tuned, **self.route_at(tokens))
         off, n = lay["timeline"]
         return (
-            self.scratch(tokens)[off : off + n]
+            self.scratch(tokens, tuned)[off : off + n]
             .view(torch.int64)
             .view(BLOCKS, TL_POINTS)
         )
@@ -438,6 +458,7 @@ class DSV41MonoRunner:
                     timeline=self.timeline_on,
                     tok_par=tok_par,
                     iq=iq,
+                    generic=self.generic,
                     **self.route_at(tokens),
                 )
             )
@@ -457,6 +478,8 @@ class DSV41MonoRunner:
         K1 for each (fold, index, iq) in ``k1``, K2 for each (compressed, index) in
         ``k2``, the FFN launch, and K2i (``enable_k2i`` first)."""
         self.scratch(tokens)
+        if ffn:
+            self.scratch(tokens, False)
         kernels = [self.k1_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k1)]
         kernels += [self.k2_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k2)]
         if ffn:
@@ -477,6 +500,8 @@ class DSV41MonoRunner:
                     fault_site=self.fault_site,
                     fault_after=self.fault_after,
                     timeline=self.timeline_on,
+                    generic=self.generic,
+                    ffn=True,
                     **self.route_at(tokens),
                 )
             )
@@ -500,6 +525,7 @@ class DSV41MonoRunner:
                     fault_after=self.fault_after,
                     timeline=self.timeline_on,
                     tok_par=tok_par,
+                    generic=self.generic,
                     **self.route_at(tokens),
                 )
             )
@@ -584,7 +610,7 @@ class DSV41MonoRunner:
             w.sw2.data_ptr(),
             w.sw2_s.data_ptr(),
             out.data_ptr(),
-            self.scratch(M).data_ptr(),
+            self.scratch(M, False).data_ptr(),
             self.peer.local,
             self.peer.addresses.data_ptr(),
             self.rank,
