@@ -30,6 +30,20 @@ DATA = 576
 PAIR = 8  # a mailbox (value, tag) pair
 KEYS = TOPK + WINDOW  # a token's attention keys at most
 
+# A polled flag region is published in COPIES copies, 128 B apart, and CTA b polls
+# copy b % COPIES: 256 CTAs spinning on one line serialize on the producer's store.
+COPIES = 8
+
+
+def flag_stride(n: int) -> int:
+    """Pairs a copy of an ``n``-flag region: whole 128 B lines."""
+    return -(-n // 16) * 16
+
+
+def flag_copy(bid, stride):
+    """The first pair of the flag copy CTA ``bid`` polls."""
+    return (bid % COPIES) * stride
+
 
 def cdiv(a, b):
     return -(-a // b)
@@ -126,11 +140,14 @@ def front_scratch(s: int, d: Dims) -> dict:
         [
             ("x8", s * HIDDEN),  # e4m3 words (S > 16: quantized once, shared)
             ("x8s", s * HIDDEN // 32 * 4),  # an i32 code a group
-            ("xrdy", WQKV_KPARTS * s * PAIR),  # a flag a (token, K half)
+            (
+                "xrdy",
+                COPIES * flag_stride(WQKV_KPARTS * s) * PAIR,
+            ),  # a flag a (token, K half), copied
             ("qkvp", WQKV_KPARTS * s * QKV_ROWS * PAIR),
             ("qx8", s * Q_RANK),  # e4m3 words
             ("qx8s", s * Q_RANK // 32 * 4),  # an i32 code a group
-            ("qrdy", s * PAIR),
+            ("qrdy", COPIES * flag_stride(s) * PAIR),
             # an index source's ``index_query``: bf16 IQ, a flag a (token tile, 16-column task)
             ("iq", s * 4096 * 2),
             ("iqrdy", cdiv(s, 16) * 256 * PAIR),
@@ -147,12 +164,15 @@ def back_scratch(s: int, d: Dims, start: int = 0) -> dict:
         [
             ("part", s * nchunk * d.heads * HEAD_DIM * 2),  # bf16 partials
             ("pstat", s * nchunk * d.heads * 8),  # (max, sum) f32
-            ("srdy", s * nchunk * PAIR),
+            ("srdy", COPIES * flag_stride(s * nchunk) * PAIR),
             ("xo", s * d.q_rows * 2),  # bf16: wo_a reads it unquantized
-            ("crdy", s * d.heads // 8 * PAIR),
+            ("crdy", COPIES * flag_stride(s * d.heads // 8) * PAIR),
             ("x8b", s * d.o_rows),
             ("x8bs", s * d.o_rows // 32 * 4),
-            ("ardy", d.woa_tasks * cdiv(s, ROWS) * PAIR),  # a flag a wo_a unit
+            (
+                "ardy",
+                COPIES * flag_stride(d.woa_tasks * cdiv(s, ROWS)) * PAIR,
+            ),  # a flag a wo_a unit, copied
         ],
         start=start,
     )
