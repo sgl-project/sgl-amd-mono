@@ -45,9 +45,9 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
         epilogue_groups: GEMM2 also skips each wave's wholly padded 16-row epilogue groups (``bm`` 256,
             ``gemm2_a4w4_bm256_epilogue_groups``).
     """
+    keyed = key_tuple(locals(), SOURCES)
     from .gemm1_a4w4_half_rows import compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1
 
-    keyed = key_tuple(locals(), SOURCES)
     if bm == 128:
         from .gemm2_a4w4_bm128 import compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2
 
