@@ -1,27 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""MiniMax-M3.1 QKV split-K reduce + norm/RoPE + NVFP4 insert, fused (gfx950).
+"""Reduce the deferred MXFP8 projection and insert NVFP4 K, V and index K.
 
-One launch in place of the MXFP8 GEMM's split-K reduce (``launch_splitk_reduce``)
-and the standalone ``norm_rope_nvfp4_insert`` (``qkv_nvfp4.py``): the QKV projection's fp32
-partial slab(s) ``[SK, n, ROW]`` are summed in the reduce's order (0 + s0 + s1 +
-...), rounded to bf16 exactly as the reduce's store (``.to(bf16)``), and fed to
-the standalone kernel's norm / RoPE / NVFP4-insert arithmetic unchanged — bit for bit the
-BASE chain ``mxfp8_gemm (bf16 out) -> norm_rope_nvfp4_insert`` for
-SK == 1 (the GEMM's out_slab fp32 store) and ``... -> launch_splitk_reduce ->
-insert`` for SK > 1. The bf16 QKV intermediate is never written.
-
-Wave / lane structure is the standalone kernel's (``qkv_nvfp4.py``): a wave covers one
-norm / RoPE slot (q / k / index-k / index-q head) of ``2 * tp`` tokens, 32 lanes
-of 4 dims each per token. V has workgroups of its own before the norm workgroups,
-8 tokens each: the rows of the 8 tokens and of the next 8 (halo) are summed,
-rounded and quantized once into LDS, and each octet run's first token packs the
-run's codes and scales from LDS with the run protocol's masks.
+One workgroup covers eight V rows. Separate waves handle Q, K, index Q
+and index K with the same reduction and BF16 rounding as the projection.
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import BFloat16, Float32, T
 from flydsl.expr.typing import Vector as Vec
@@ -32,25 +18,19 @@ from ...common import buffer_ops
 from ...common.device import _bits, _f32, _maxnum, _minnum, _pk_bf16
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
-from .qkv_cooperative import _lds_wait
 from .qkv_nvfp4 import (
     BLK,
     F448,
     F448N,
     D,
     _bf16x4,
-    _e4m3_value,
     _gptr,
     _iq_fp8,
-    _k_scale_off,
     _quant4,
     _rsq,
     _xor_lane,
     _xsum,
 )
-from .qkv_packing import _v_words
-from .qkv_quant import _quant4_table
-from .shared import _lds_ptr, _lds_rmw
 
 SOURCES = kernel_sources(__name__)
 
@@ -58,46 +38,18 @@ NW = 4  # slots (waves) per workgroup
 
 
 @launcher
-def compile_reduce_insert(tp: int, sk: int, sglang_layout: bool = False):
-    """``tp``: token pairs per norm / RoPE wave (1 for decode; prefill keeps more
-    loads in flight). ``sk``: the GEMM's split-K (1 = the out_slab fp32 store of
-    a no-split row). V runs in workgroups of its own, 8 tokens each: every V wave sums and quantizes its token
-    pair's rows and the pair 8 rows on (halo) once into LDS, and a run's first token packs the run from LDS
-    (instead of each V lane loading and quantizing the 8 rows a run can cover, as the standalone insert does:
-    -1.3..-1.8% on the chain at 65-256 rows, bitwise)."""
+def compile_reduce_insert(tp: int, sk: int):
+    """Each wave handles one or two token pairs across two or three splits."""
     keyed = key_tuple(locals(), SOURCES)
     nq, nkv, niq, rotary_dim = 16, 1, 1, 64
     assert tp in (1, 2) and sk in (2, 3)
-    assert 1 <= sk <= 8
     NR = nq + nkv + 1 + niq  # slots that norm + rope
     ROW = (nq + 2 * nkv + niq + 1) * D  # qkv row (elements)
     HALF = rotary_dim // 2
     SIDE = nkv * BLK * 72  # one side of a main page (bytes)
     TPW = 2 * tp  # tokens per wave
-    name = (
-        f"mxfp8_qkv_norm_rope_nvfp4_insert_reduce_d128_p128_q{nq}_kv{nkv}_iq{niq}"
-        f"_rot{rotary_dim}_pairs{tp}_s{sk}"
-    )
-    USE_TABLE = sk == 2
-    name += "_vlds_vfirst_vinit_vtranspose"
-    if USE_TABLE:
-        name += "_vtable_paired_rope"
-    # Whole four-head CTAs keep the sixteen q heads together and the three non-q heads together. The last
-    # head slot is padding: every load/store that depends on its row uses ``s < NR`` in ``lives`` below.
-    SN = 20  # norm / RoPE wave slots per 2 * tp tokens; V workgroups still come first
-    name += "_heads20"
-    if sk == 3:
-        name += "_vhalo_cta"
-    if sglang_layout:
-        name += "_sgl"
-
-    @fx.struct
-    class Shared:
-        vrow: fx.Array[
-            fx.Int32, 16 * 32 * 2
-        ]  # a V workgroup's 8 rows + 8 halo rows: (codes, scale byte) per lane
-        reciprocal: fx.Array[fx.Int32, 260 if USE_TABLE else 4, 16]
-        vcnt: fx.Array[fx.Int32, 4]  # V waves whose rows are in vrow
+    SN = 20  # 19 normalized heads and a padding slot.
+    name = f"m31_qkv_reduce_nvfp4_p{tp}_s{sk}"
 
     # the first loads' arguments lead: the first 56 bytes arrive preloaded in SGPRs
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
@@ -136,7 +88,6 @@ def compile_reduce_insert(tp: int, sk: int, sglang_layout: bool = False):
         dim0 = hl * 4
         toks = [(wid // SN) * TPW + t * 2 + lane // 32 for t in range_constexpr(tp)]
         lives = [(tk < i32_n) & (s < NR) for tk in toks]
-        smem = fx.SharedAllocator().allocate(Shared).peek()
 
         slab = buffer_ops.create_buffer_resource_from_addr(
             arg_slab, num_records_bytes=fx.Int64(i32_n) * (sk * ROW * 4)
@@ -393,18 +344,11 @@ def compile_reduce_insert(tp: int, sk: int, sglang_layout: bool = False):
                         arg_idx + fx.Int64(slot >> 7) * i64_idx_st,
                     )
                     d_off = is_k.select(h * (BLK * 64), fx.Int32(0)) + tp_ * 64 + hl * 2
-                    if const_expr(sglang_layout):
-                        s_off = is_k.select(
-                            nkv * BLK * 64 + h * (BLK * 8) + tp_ * 8 + grp,
-                            BLK * 64 + tp_ * 8 + grp,
-                        )
-                        min_slot = is_k.select(fx.Int32(1), fx.Int32(0))
-                    else:
-                        s_off = is_k.select(
-                            nkv * BLK * 64 + h * (BLK * 8) + _k_scale_off(tp_, grp),
-                            BLK * 64 + tp_ * 8 + grp,
-                        )
-                        min_slot = fx.Int32(0)
+                    s_off = is_k.select(
+                        nkv * BLK * 64 + h * (BLK * 8) + tp_ * 8 + grp,
+                        BLK * 64 + tp_ * 8 + grp,
+                    )
+                    min_slot = is_k.select(fx.Int32(1), fx.Int32(0))
                     d_ptr = _gptr(page + fx.Int64(d_off), T.i16, 2)
                     s_ptr = _gptr(page + fx.Int64(s_off), T.i8, 1)
                     packed = quants[t][0].to(fx.Int16)
@@ -414,176 +358,28 @@ def compile_reduce_insert(tp: int, sk: int, sglang_layout: bool = False):
                         if hl % 4 == 0:
                             s_ptr[0] = sf8
         else:
-            if const_expr(sglang_layout):
-                vbase = fx.Int32(bx) * 8
-                tok = vbase + wave * 2 + lane // 32
-                live = tok < i32_n
-                vcol = (nq + nkv) * D
-                vs = fx.Float32(_gptr(arg_vs, T.f32, 4)[0])
-                inv_vs = fx.Float32(1.0) / vs
-                fr_own = load4(tok, vcol, live)
-                slot = fx.Int32(
-                    buffer_ops.buffer_load(
-                        sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
-                    )
+            vbase = fx.Int32(bx) * 8
+            tok = vbase + wave * 2 + lane // 32
+            live = tok < i32_n
+            vcol = (nq + nkv) * D
+            vs = fx.Float32(_gptr(arg_vs, T.f32, 4)[0])
+            inv_vs = fx.Float32(1.0) / vs
+            fr_own = load4(tok, vcol, live)
+            slot = fx.Int32(
+                buffer_ops.buffer_load(
+                    sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
                 )
-                nib_o, sf_o = _quant4(sum4(fr_own), vs, inv_vs)
-                tp_ = slot & (BLK - 1)
-                grp = hl // 4
-                v_side = arg_kv + fx.Int64(slot >> 7) * i64_kv_st + fx.Int64(SIDE)
-                d_ptr = _gptr(v_side + fx.Int64(tp_ * 64 + hl * 2), T.i16, 2)
-                s_ptr = _gptr(
-                    v_side + fx.Int64(nkv * BLK * 64 + tp_ * 8 + grp), T.i8, 1
-                )
-                if live & (slot > 0):
-                    d_ptr[0] = nib_o.to(fx.Int16)
-                    if hl % 4 == 0:
-                        s_ptr[0] = sf_o.to(fx.Int8)
-            else:
-                # Only V workgroups exchange rows through LDS; norm workgroups need no CTA join.
-                if const_expr(USE_TABLE):
-                    if tx == 0:
-                        smem.vcnt.ptr[0] = fx.Int32(0)
-                vbase = fx.Int32(bx) * 8
-                tok = vbase + wave * 2 + lane // 32
-                live = tok < i32_n
-                vcol = (nq + nkv) * D  # the V head (TP4: one)
-                vs = fx.Float32(_gptr(arg_vs, T.f32, 4)[0])
-                inv_vs = fx.Float32(1.0) / vs
-                fr_own = load4(tok, vcol, live)
-                if const_expr(sk == 2):
-                    fr_halo = load4(tok + 8, vcol, tok + 8 < i32_n)
-                near_t = tok - 7 + hl
-                has_near = (hl < 16) & (near_t >= 0) & (near_t < i32_n)
-                near = has_near.select(
-                    fx.Int32(
-                        buffer_ops.buffer_load(
-                            sl_r, near_t * 2, vec_width=1, dtype=fx.Int32, mask=has_near
-                        )
-                    ),
-                    fx.Int32(-1),
-                )
-                if const_expr(sk == 3):
-                    boundary_lane = fx.Int32(14) - wave * 2
-                    boundary0 = fx.Int32(fx.rocdl.readlane(T.i32, near, boundary_lane))
-                    boundary1 = fx.Int32(
-                        fx.rocdl.readlane(T.i32, near, boundary_lane + 1)
-                    )
-                    use_halo = (
-                        (boundary0 >= 0)
-                        & (boundary1 >= 0)
-                        & ((boundary0 >> 3) == (boundary1 >> 3))
-                    )
-                    fr_halo = [Vec.filled(4, 0.0, Float32) for _ in range_constexpr(sk)]
-                    if use_halo:
-                        fr_halo = load4(tok + 8, vcol, tok + 8 < i32_n)
-                slot = fx.Int32(
-                    buffer_ops.buffer_load(
-                        sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
-                    )
-                )
-                has_prev = live & (tok > 0)
-                prev = has_prev.select(
-                    fx.Int32(
-                        buffer_ops.buffer_load(
-                            sl_r,
-                            tok * 2 - 2,
-                            vec_width=1,
-                            dtype=fx.Int32,
-                            mask=has_prev,
-                        )
-                    ),
-                    fx.Int32(-1),
-                )
-                base = slot - slot % 8
-                in_oct = (near >= base) & (near < base + 8)
-                votes = fx.Int64(fx.rocdl.ballot(T.i64, in_oct))
-                mine = (votes >> fx.Int64((lane // 32) * 32)).to(fx.Int32) & 0xFFFF
-                n_run = fx.Int32(fx.math.ctpop(mine))
-                run_first = (prev < 0) | ((prev >> 3) != (slot >> 3))
-                go = live & (slot >= 0) & run_first
-                wslot = go.select(slot, fx.Int32(0))
-                tp_ = wslot & (BLK - 1)
-                v_side = arg_kv + fx.Int64(wslot >> 7) * i64_kv_st + SIDE
-                v_data = v_side + fx.Int64((tp_ // 8) * (D * 4))
-                v_sf = v_side + fx.Int64(nkv * BLK * 64 + tp_ - tp_ % 8)
-                dp = _gptr(v_data + fx.Int64(dim0 * 4), T.i32, 4)
-                sp = _gptr(v_sf + fx.Int64((hl // 4) * BLK), T.i32, 4)
-                vold = [fx.Int32(dp[i]) for i in range_constexpr(4)]
-                vold_sc = [fx.Int32(sp[i]) for i in range_constexpr(2)]
-                vrow = fx.Int32(fx.ptrtoint(smem.vrow.ptr))
-                vcnt = fx.Int32(fx.ptrtoint(smem.vcnt.ptr))
-                if const_expr(USE_TABLE):
-                    sv = _e4m3_value(tx)
-                    rec = (sv != 0.0).select(
-                        fx.Float32(1.0) / (vs * sv), fx.Float32(0.0)
-                    )
-                    smem.reciprocal.ptr[tx] = rec.bitcast(fx.Int32)
-                    if tx == 0:
-                        smem.reciprocal.ptr[256] = inv_vs.bitcast(fx.Int32)
-                    fx.gpu.barrier()
-                for p in range_constexpr(2):
-                    tk = tok + p * 8
-                    fr = fr_own if p == 0 else fr_halo
-                    if const_expr(sk == 2):
-                        need = True
-                    else:
-                        need = (p == 0) or use_halo
-                    if need:
-                        if const_expr(USE_TABLE):
-                            nib_o, sf_o = _quant4_table(sum4(fr), smem.reciprocal.ptr)
-                        else:
-                            nib_o, sf_o = _quant4(sum4(fr), vs, inv_vs)
-                        _llvm.StoreOp(
-                            fx.as_ir_value(
-                                Vec.from_elements(
-                                    [fx.Int32(nib_o), fx.Int32(sf_o)], fx.Int32
-                                )
-                            ),
-                            _lds_ptr(vrow + ((tk - vbase) * 32 + hl) * 8),
-                            alignment=8,
-                        )
-                if const_expr(sk == 3):
-                    fx.gpu.barrier()
-                else:
-                    if lane == 0:
-                        _lds_rmw(vcnt, 1, _llvm.AtomicOrdering.release)
-                    _lds_wait(vcnt, NW)
-                for run_rows, take in ((4, go & (n_run <= 4)), (8, go & (n_run > 4))):
-                    if take:
-                        nibbles = []
-                        scales = fx.Uint64(0)
-                        for r in range_constexpr(run_rows):
-                            got = Vec(
-                                _llvm.load(
-                                    T.vec(2, T.i32),
-                                    _lds_ptr(vrow + ((tok + r - vbase) * 32 + hl) * 8),
-                                    alignment=8,
-                                )
-                            )
-                            ok = (tok + r < i32_n) & (r < n_run)
-                            nib = ok.select(got[0], fx.Int32(0))
-                            sf = ok.select(got[1], fx.Int32(0))
-                            nibbles.append(nib)
-                            scales = scales | (sf.to(fx.Uint64) << (8 * r))
-                        words = _v_words(nibbles)
-                        p0 = tp_ % 8
-                        mask = (fx.Uint32(0xFFFFFFFF) >> ((8 - n_run) * 4)) << (p0 * 4)
-                        for i in range_constexpr(4):
-                            dp[i] = (words[i] << (p0 * 4)) | (
-                                vold[i] & ~mask.to(fx.Int32)
-                            )
-                        smask = (
-                            fx.Uint64(0xFFFFFFFFFFFFFFFF) >> ((8 - n_run) * 8)
-                        ) << (p0 * 8)
-                        scales = scales << (p0 * 8)
-                        sc0 = scales.to(fx.Int32) | (vold_sc[0] & ~smask.to(fx.Int32))
-                        sc1 = (scales >> 32).to(fx.Int32) | (
-                            vold_sc[1] & ~(smask >> 32).to(fx.Int32)
-                        )
-                        if hl % 4 == 0:
-                            sp[0] = sc0
-                            sp[1] = sc1
+            )
+            nib_o, sf_o = _quant4(sum4(fr_own), vs, inv_vs)
+            tp_ = slot & (BLK - 1)
+            grp = hl // 4
+            v_side = arg_kv + fx.Int64(slot >> 7) * i64_kv_st + fx.Int64(SIDE)
+            d_ptr = _gptr(v_side + fx.Int64(tp_ * 64 + hl * 2), T.i16, 2)
+            s_ptr = _gptr(v_side + fx.Int64(nkv * BLK * 64 + tp_ * 8 + grp), T.i8, 1)
+            if live & (slot > 0):
+                d_ptr[0] = nib_o.to(fx.Int16)
+                if hl % 4 == 0:
+                    s_ptr[0] = sf_o.to(fx.Int8)
 
     @flyc.jit
     def launch_qkv_reduce_insert(

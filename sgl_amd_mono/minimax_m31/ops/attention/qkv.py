@@ -27,18 +27,18 @@ FUSED_MAX_ROWS = 64
 
 
 @functools.cache
-def _fused_launcher(pairs: int, sglang_layout: bool = False):
-    return _kernel.compile_qkv_insert(pairs, sglang_layout=sglang_layout)
+def _fused_launcher(pairs: int):
+    return _kernel.compile_qkv_insert(pairs)
 
 
 @functools.cache
-def _cooperative_launcher(rows: int, sglang_layout: bool = False):
-    return _cooperative.compile_qkv_cooperative(rows, sglang_layout=sglang_layout)
+def _cooperative_launcher(rows: int):
+    return _cooperative.compile_qkv_cooperative(rows)
 
 
 @functools.cache
-def _k_wave_launcher(rows: int, sglang_layout: bool = False):
-    return _k_waves.compile_qkv_k_waves(rows, sglang_layout=sglang_layout)
+def _k_wave_launcher(rows: int):
+    return _k_waves.compile_qkv_k_waves(rows)
 
 
 _COUNTER_SETS = 512  # eager streams and retained graph captures per device; each graph shares its set serially
@@ -147,8 +147,6 @@ def _fused(
     q_out,
     index_q_out,
     eps,
-    *,
-    sglang_layout: bool = False,
 ):
     slab = torch.empty(
         (2 if m >= 129 else _kernel.KS, m, N),
@@ -157,11 +155,11 @@ def _fused(
     )
     run_compiled(
         (
-            _fused_launcher(4 if m <= 8 else 8, sglang_layout)
+            _fused_launcher(4 if m <= 8 else 8)
             if m <= 16
-            else _cooperative_launcher((m + 15) // 16 * 16, sglang_layout)
+            else _cooperative_launcher((m + 15) // 16 * 16)
             if m <= 64
-            else _k_wave_launcher(144 if m <= 144 else 192, sglang_layout)
+            else _k_wave_launcher(144 if m <= 144 else 192)
         ),
         activation.data_ptr(),
         weight.data_ptr(),
@@ -195,11 +193,11 @@ def _fused(
 
 
 @functools.cache
-def _reduce_launcher(tp: int, sk: int, sglang_layout: bool = False):
-    return _reduce_insert.compile_reduce_insert(tp, sk, sglang_layout=sglang_layout)
+def _reduce_launcher(tp: int, sk: int):
+    return _reduce_insert.compile_reduce_insert(tp, sk)
 
 
-def _reduce(qkv, ins, eps, *, sglang_layout: bool = False):
+def _reduce(qkv, ins, eps):
     slab, sk = qkv.tmp, qkv.split_k
     (qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs, q, iq) = ins
     m = slab.shape[1]
@@ -207,7 +205,7 @@ def _reduce(qkv, ins, eps, *, sglang_layout: bool = False):
     # Split-2 retains one pair above 176, two at 129-176.
     tp = 1 if sk == 3 or m > 176 else 2
     run_compiled(
-        _reduce_launcher(tp, sk, sglang_layout),
+        _reduce_launcher(tp, sk),
         slab.data_ptr(),
         q.data_ptr(),
         iq.data_ptr(),
@@ -301,13 +299,13 @@ def warmup_sglang(device: torch.device) -> None:
     """Eagerly initialize counter pool and compile all SGLang row-major fused/reduce launchers."""
     _counters(device)
     for pairs in (4, 8):
-        _fused_launcher(pairs, True)
+        _fused_launcher(pairs)
     for rows in (32, 48, 64):
-        _cooperative_launcher(rows, True)
+        _cooperative_launcher(rows)
     for rows in (144, 192):
-        _k_wave_launcher(rows, True)
+        _k_wave_launcher(rows)
     for tp, sk in ((1, 3), (2, 2), (1, 2)):
-        _reduce_launcher(tp, sk, True)
+        _reduce_launcher(tp, sk)
     for cfg in ((2, 3, True), (3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
         _fused_large_launcher(*cfg)
 
@@ -336,7 +334,6 @@ def _try_insert(
             m,
             *ins,
             eps,
-            sglang_layout=True,
         )
         return True
     if m <= 288:
@@ -350,7 +347,7 @@ def _try_insert(
             defer_reduce=True,
         )
         if isinstance(qkv, _gemm.SkPartials):
-            _reduce(qkv, ins, eps, sglang_layout=True)
+            _reduce(qkv, ins, eps)
             return True
         return qkv
     cfg = _fused_large_cfg(m)

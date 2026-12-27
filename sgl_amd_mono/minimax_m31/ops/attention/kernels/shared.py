@@ -44,20 +44,6 @@ def _lds_ptr(addr):
     return _llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), fx.as_ir_value(fx.Int64(addr)))
 
 
-def _lds_rmw(addr, v, order):
-    """An LDS atomic add (workgroup scope) returning the old value."""
-    return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
-            _lds_ptr(addr),
-            fx.Int32(v).ir_value(),
-            order,
-            syncscope="workgroup",
-            alignment=4,
-        ).result
-    )
-
-
 def _maxf_nn(a, b):
     """v_max_f32 with nnan (no canonicalizing v_max x, x, x on the inputs)."""
     return fx.Float32(

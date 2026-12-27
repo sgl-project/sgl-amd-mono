@@ -1,54 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""One-launch QKV chain at 17-64 rows, with several workgroups reducing each head.
-
-Each of 240 five-wave workgroups computes a 32-column tile of the deferred split-3 GEMM in wave 0.
-The other waves preload the epilogue inputs. A head's 12 workgroups publish sc1 slabs, drain their stores,
-and increment its counter. The last 2 * RT roles wait for all 12, then each processes eight rows in four
-waves. Each V owner quantizes its eight rows into LDS and includes an eight-row halo when the boundary slots
-share an octet, so an octet run crossing an owner boundary still has one writer. All sums, bf16 rounding,
-norm / RoPE and quantization match the chain.
-
-Epoch counters: four split-0 arrivals add two, and the other eight add one. Owners wait for the full
-weighted epoch of 16; nobody tops up, counts completions or resets. Counters belong to a device and eager stream,
-or capture ID plus stream (host.py).
-The grid has 240 workgroups; polling owners never wait for an output consumer in another launch.
-"""
+"""Fused 17–64 row QKV. Each tail owner writes eight rows after all split producers arrive."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import BFloat16, Float32, T
+from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
-from ...common.device import _bits, _f32, _maxnum, _minnum, _pack8, _pk_bf16
+from ...common.device import _pack8
 from ...common.guards import wait_local
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
 from ...gemm.kernels.decode import W_CACHE_MOD
 from ...gemm.kernels.shared import _lookahead, _mfma, _pin_accumulators
+from .qkv_epilogue import tail_post, tail_pre
 from .qkv_nvfp4 import (
-    BLK,
-    F448,
-    F448N,
     D,
-    _bf16x4,
     _e4m3_value,
     _gptr,
-    _iq_fp8,
-    _k_scale_off,
-    _quant4,
-    _rsq,
-    _xor_lane,
-    _xsum,
 )
-from .qkv_packing import _v_expand, _v_expanded_words
-from .qkv_quant import _quant4_table
-from .shared import _atomic_add, _lds_ptr, _lds_rmw
+from .shared import _atomic_add
 
 SOURCES = kernel_sources(__name__)
 
@@ -66,21 +41,10 @@ SC1 = 0x10  # agent-scope (cross-XCD) stores / loads of the slabs
 CNT_STRIDE = 32  # one counter per head, each on its own 128-byte line
 EPOCH = 16  # what one call adds to each counter it uses (a power of 2 >= its producer count)
 NR = NQ + NKV + 1 + NIQ  # norm / RoPE slots: 19
-ROW = N
-HALF = ROT // 2
-SIDE = NKV * BLK * 72
-
-
-@flyc.jit
-def _lds_wait(addr, target):
-    """Spin until the LDS counter at ``addr`` reaches ``target`` (acquire: later LDS reads stay after it)."""
-    f = _lds_rmw(addr, 0, _llvm.AtomicOrdering.acquire)
-    while f < fx.Int32(target):
-        f = _lds_rmw(addr, 0, _llvm.AtomicOrdering.acquire)
 
 
 @launcher
-def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
+def compile_qkv_cooperative(n_tokens: int):
     """The measured 32 / 48 / 64-row GEMM tiles; the tail assigns eight rows per owner."""
     keyed = key_tuple(locals(), SOURCES)
     assert 17 <= n_tokens <= 64
@@ -88,7 +52,7 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
     OWNERS = 2 * RT
     ROWS_PER_OWNER = 8
     NWG, PW, pairs = 5, 1, 4
-    PRE_SCALES, PRE_WORDS = True, 12
+    PRE_SCALES, PRE_WORDS = True, 10
     # Same-process cold graph sweeps. Per-step scheduling barriers keep all variants under 192 VGPRs.
     law, laa = {2: (4, 6), 3: (3, 6), 4: (2, 8)}[RT]
     KSTEPS = K // 128
@@ -98,28 +62,12 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
     if law:
         LA_W, LA_A = law, laa
     NA = SW * RT
-    name = f"mxfp8_qkv_norm_rope_nvfp4_insert_n2560_k6144_rot64_p128_ks3_tp{pairs}_cooperative_rt{RT}_own{OWNERS}_la{LA_W}x{LA_A}_ep16"
-
-    USE_TABLE = (
-        True  # every tile stages the head scale; K / V / index-K share the exact helper
-    )
-    if USE_TABLE:
-        name += "_vtable"
-
-    name += "_vexpand_weighted_halo"
-
-    name += "_satomic"
-    if sglang_layout:
-        name += "_sgl"
+    USE_TABLE = True
+    name = f"m31_qkv_cooperative_r{RT}"
 
     @fx.struct
     class Shared:
-        ticket: fx.Array[fx.Int32, 4]
         pre: fx.Array[fx.Int32, (NWG - 1) * PW * PRE_WORDS * 64]
-        vrow: fx.Array[
-            fx.Int32, 16 * 32 * 2
-        ]  # the V head's rows quantized: (codes, scale byte) per token and lane
-        vcnt: fx.Array[fx.Int32, 4]  # V tail waves whose rows are in vrow
         reciprocal: fx.Array[fx.Int32, 260 if USE_TABLE else 4, 16]
 
     @flyc.kernel(name=name, known_block_size=[64 * NWG, 1, 1])
@@ -196,7 +144,6 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
 
             # A rows past m are the producer's padding: an output row reads only its own A row and rows past m are
             # never stored, so their loads are masked off (half of A's bytes at 8 rows)
-            a_live = l16 < i32_m
 
             def load_pair(rsrc, dw, s, nt, mi=0):
                 kw = dict(vec_width=4, dtype=fx.Int32)
@@ -286,471 +233,6 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
                         cache_modifier=SC1,
                     )
 
-        def tail_pre(s, pair):
-            """Every load of the reduce-insert wave (slot ``s``, one token pair) that does not read the slabs, issued
-            while wave 0 runs the GEMM (the same addresses and masks as the reduce-insert's)."""
-            L_i32_m = i32_m
-            L_i32_cs_rows = i32_cs_rows
-            L_arg_pos = arg_pos
-            L_arg_slot = arg_slot
-            L_arg_islot = arg_islot
-            L_arg_cs = arg_cs
-            L_arg_qw = arg_qw
-            L_arg_kw = arg_kw
-            L_arg_ks = arg_ks
-            L_arg_vs = arg_vs
-            L_arg_iqw = arg_iqw
-            L_arg_ikw = arg_ikw
-            L_lane = lane
-            hl = L_lane % 32
-            dim0 = hl * 4
-            tok = pair * 2 + L_lane // 32
-            live = tok < L_i32_m
-            is_n = s < NR
-            is_v = s >= NR
-            is_q = s < NQ
-            is_k = (s >= NQ) & (s < NQ + NKV)
-            is_ik = s == NQ + NKV
-            sl_r = buffer_ops.create_buffer_resource_from_addr(
-                L_arg_slot, num_records_bytes=fx.Int64(L_i32_m) * 8
-            )
-            pos_r = buffer_ops.create_buffer_resource_from_addr(
-                L_arg_pos, num_records_bytes=fx.Int64(L_i32_m) * 8
-            )
-            isl_r = buffer_ops.create_buffer_resource_from_addr(
-                L_arg_islot, num_records_bytes=fx.Int64(L_i32_m) * 8
-            )
-            cs_r = buffer_ops.create_buffer_resource_from_addr(
-                L_arg_cs, num_records_bytes=fx.Int64(L_i32_cs_rows) * (ROT * 2)
-            )
-            w_addr = is_q.select(
-                L_arg_qw, is_k.select(L_arg_kw, is_ik.select(L_arg_ikw, L_arg_iqw))
-            )
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                w_addr, num_records_bytes=D * 2
-            )
-            pos = fx.Int32(
-                buffer_ops.buffer_load(
-                    pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live & is_n
-                )
-            )
-            mslot = fx.Int32(
-                buffer_ops.buffer_load(
-                    sl_r,
-                    tok * 2,
-                    vec_width=1,
-                    dtype=fx.Int32,
-                    mask=live & (is_k | is_v),
-                )
-            )
-            islot = fx.Int32(
-                buffer_ops.buffer_load(
-                    isl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live & is_ik
-                )
-            )
-            wv = Vec(buffer_ops.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
-            first = dim0 < HALF
-            in_rope = dim0 < ROT
-            ib = first.select(dim0, dim0 - HALF)
-            cs_off = (pos * ROT + ib) // 2
-            cosv = Vec(
-                buffer_ops.buffer_load(
-                    cs_r,
-                    cs_off,
-                    vec_width=2,
-                    dtype=fx.Int32,
-                    mask=live & in_rope & is_n,
-                )
-            )
-            sinv = Vec(
-                buffer_ops.buffer_load(
-                    cs_r,
-                    cs_off + HALF // 2,
-                    vec_width=2,
-                    dtype=fx.Int32,
-                    mask=live & in_rope & is_n,
-                )
-            )
-            if const_expr(sglang_layout):
-                near = fx.Int32(-1)
-                prev = fx.Int32(-1)
-            else:
-                near_t = tok - 7 + hl
-                has_near = is_v & (hl < 16) & (near_t >= 0) & (near_t < L_i32_m)
-                near = has_near.select(
-                    fx.Int32(
-                        buffer_ops.buffer_load(
-                            sl_r, near_t * 2, vec_width=1, dtype=fx.Int32, mask=has_near
-                        )
-                    ),
-                    fx.Int32(-1),
-                )
-                has_prev = is_v & live & (tok > 0)
-                prev = has_prev.select(
-                    fx.Int32(
-                        buffer_ops.buffer_load(
-                            sl_r,
-                            tok * 2 - 2,
-                            vec_width=1,
-                            dtype=fx.Int32,
-                            mask=has_prev,
-                        )
-                    ),
-                    fx.Int32(-1),
-                )
-            if const_expr(
-                PRE_SCALES
-            ):  # the global K / V scales, so the tail's quantizers do not wait for them
-                ksb = fx.Float32(_gptr(L_arg_ks, T.f32, 4)[0]).bitcast(fx.Int32)
-                vsb = fx.Float32(_gptr(L_arg_vs, T.f32, 4)[0]).bitcast(fx.Int32)
-                return [mslot, islot, wv, cosv, sinv, near, prev, ksb, vsb]
-            return [mslot, islot, wv, cosv, sinv, near, prev]
-
-        def tail_post(s, pairs, pres):
-            """The reduce-insert wave's slab reads and arithmetic (slot ``s``) for this wave's token pairs (loads of
-            every pair first, then the arithmetic, then the stores), slabs at agent scope."""
-            L_i32_m = i32_m
-            L_i32_eps = i32_eps
-            L_i32_iq_st = i32_iq_st
-            L_i64_kv_st = i64_kv_st
-            L_i64_idx_st = i64_idx_st
-            L_arg_q = arg_q
-            L_arg_iq = arg_iq
-            L_arg_kv = arg_kv
-            L_arg_idx = arg_idx
-            L_arg_ks = arg_ks
-            L_arg_vs = arg_vs
-            L_slab = slab
-            L_lane = lane
-            L_wave = wave
-            L_row_base = row_base
-            L_vrow = fx.Int32(fx.ptrtoint(smem.vrow.ptr))
-            L_vcnt = fx.Int32(fx.ptrtoint(smem.vcnt.ptr))
-            hl = L_lane % 32
-            hi16 = (hl & 16) != 0
-            dim0 = hl * 4
-            toks = [pair * 2 + L_lane // 32 for pair in pairs]
-            lives = [tk < L_i32_m for tk in toks]
-            eps = L_i32_eps.bitcast(fx.Float32)
-            TP = len(pairs)
-
-            def load4(tok, col_elem, live):
-                return [
-                    Vec(
-                        buffer_ops.buffer_load(
-                            L_slab,
-                            (k * L_i32_m + tok) * ROW + col_elem + dim0,
-                            vec_width=4,
-                            dtype=Float32,
-                            mask=live,
-                            cache_modifier=SC1,
-                        )
-                    )
-                    for k in range_constexpr(KS)
-                ]
-
-            def sum4(frags):
-                acc = Vec.filled(4, 0.0, Float32)
-                for k in range_constexpr(KS):
-                    acc = acc + frags[k]
-                e = acc.to(BFloat16).to(Float32)
-                return [e[i] for i in range_constexpr(4)]
-
-            if s < NR:
-                is_q = s < NQ
-                is_k = (s >= NQ) & (s < NQ + NKV)
-                is_ik = s == NQ + NKV
-                is_kq = is_k | is_ik
-                col = (s <= NQ + NKV).select(
-                    is_ik.select(fx.Int32(NQ + 2 * NKV + NIQ), s),
-                    s - (NQ + NKV + 1) + (NQ + 2 * NKV),
-                )
-                frags = [load4(toks[t], col * D, lives[t]) for t in range_constexpr(TP)]
-                first = dim0 < HALF
-                in_rope = dim0 < ROT
-                qvs, slots = [], []
-                for t in range_constexpr(TP):
-                    mslot, islot, wv, cosv, sinv, near, prev = pres[t][:7]
-                    e = sum4(frags[t])
-                    slots.append(is_k.select(mslot, islot))
-                    w = _bf16x4(wv)
-                    cos, sin = _bf16x4(cosv), _bf16x4(sinv)
-                    ss = e[0] * e[0] + e[1] * e[1]
-                    ss = ss + e[2] * e[2]
-                    ss = ss + e[3] * e[3]
-                    for m in (16, 8, 4, 2, 1):
-                        ss = _xsum(ss, m)
-                    r = _rsq(fx.math.fma(ss, fx.Float32(0.0078125), eps))
-                    nrm = [
-                        (e[i] * r) * (fx.Float32(1.0) + w[i])
-                        for i in range_constexpr(4)
-                    ]
-                    out = []
-                    for i in range_constexpr(4):
-                        pr = _xor_lane(_bits(nrm[i]), HALF // 4, hi16).bitcast(
-                            fx.Float32
-                        )
-                        ps = pr * sin[i]
-                        roped = fx.math.fma(nrm[i], cos[i], first.select(-ps, ps))
-                        out.append(in_rope.select(roped, nrm[i]))
-                    lo, hi = _pk_bf16(out[0], out[1]), _pk_bf16(out[2], out[3])
-                    qvs.append(Vec.from_elements([lo, hi], fx.Int32))
-                if is_q:
-                    q_r = buffer_ops.create_buffer_resource_from_addr(
-                        L_arg_q, num_records_bytes=fx.Int64(L_i32_m) * (NQ * D * 2)
-                    )
-                    for t in range_constexpr(TP):
-                        buffer_ops.buffer_store(
-                            qvs[t],
-                            q_r,
-                            toks[t] * (NQ * D // 2) + s * (D // 2) + hl * 2,
-                            mask=lives[t],
-                        )
-                if s > NQ + NKV:
-                    iq_r = buffer_ops.create_buffer_resource_from_addr(
-                        L_arg_iq,
-                        num_records_bytes=fx.Int64(L_i32_m) * fx.Int64(L_i32_iq_st),
-                    )
-                    iq_col = (s - (NQ + NKV + 1)) * D
-                    for t in range_constexpr(TP):
-                        f = [
-                            _minnum(_maxnum(x, _f32(F448N)), _f32(F448))
-                            for x in _bf16x4(qvs[t])
-                        ]
-                        word = _iq_fp8(
-                            f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
-                        )
-                        buffer_ops.buffer_store(
-                            word,
-                            iq_r,
-                            toks[t] * L_i32_iq_st + iq_col + dim0,
-                            mask=lives[t],
-                            offset_is_bytes=True,
-                        )
-                if is_kq:
-                    if const_expr(PRE_SCALES):
-                        ks = pres[0][7].bitcast(fx.Float32)
-                    else:
-                        ks = fx.Float32(_gptr(L_arg_ks, T.f32, 4)[0])
-                    gs = is_k.select(ks, fx.Float32(1.0))
-                    inv_gs = fx.Float32(1.0) / gs
-                    quants = [
-                        _quant4_table(_bf16x4(qvs[t]), smem.reciprocal.ptr)
-                        for t in range_constexpr(TP)
-                    ]
-                    h = s - NQ
-                    grp = hl // 4
-                    for t in range_constexpr(TP):
-                        slot = slots[t]
-                        tp_ = slot & (BLK - 1)
-                        page = is_k.select(
-                            L_arg_kv + fx.Int64(slot >> 7) * L_i64_kv_st,
-                            L_arg_idx + fx.Int64(slot >> 7) * L_i64_idx_st,
-                        )
-                        d_off = (
-                            is_k.select(h * (BLK * 64), fx.Int32(0)) + tp_ * 64 + hl * 2
-                        )
-                        if const_expr(sglang_layout):
-                            s_off = is_k.select(
-                                NKV * BLK * 64 + h * (BLK * 8) + tp_ * 8 + grp,
-                                BLK * 64 + tp_ * 8 + grp,
-                            )
-                            min_slot = is_k.select(fx.Int32(1), fx.Int32(0))
-                        else:
-                            s_off = is_k.select(
-                                NKV * BLK * 64 + h * (BLK * 8) + _k_scale_off(tp_, grp),
-                                BLK * 64 + tp_ * 8 + grp,
-                            )
-                            min_slot = fx.Int32(0)
-                        d_ptr = _gptr(page + fx.Int64(d_off), T.i16, 2)
-                        s_ptr = _gptr(page + fx.Int64(s_off), T.i8, 1)
-                        packed = quants[t][0].to(fx.Int16)
-                        sf8 = quants[t][1].to(fx.Int8)
-                        if lives[t] & (slot >= min_slot):
-                            d_ptr[0] = packed
-                            if hl % 4 == 0:
-                                s_ptr[0] = sf8
-            else:
-                vh = 0
-                vcol = (NQ + NKV + vh) * D
-                if const_expr(PRE_SCALES):
-                    vs = pres[0][8].bitcast(fx.Float32)
-                else:
-                    vs = fx.Float32(_gptr(L_arg_vs, T.f32, 4)[0])
-                inv_vs = fx.Float32(1.0) / vs
-                if const_expr(sglang_layout):
-                    frags = [
-                        load4(toks[t], vcol, lives[t]) for t in range_constexpr(TP)
-                    ]
-                    quants = [
-                        (
-                            _quant4_table(sum4(frags[t]), smem.reciprocal.ptr)
-                            if USE_TABLE
-                            else _quant4(sum4(frags[t]), vs, inv_vs)
-                        )
-                        for t in range_constexpr(TP)
-                    ]
-                    grp = hl // 4
-                    for t in range_constexpr(TP):
-                        slot = pres[t][0]
-                        tp_ = slot & (BLK - 1)
-                        v_side = (
-                            L_arg_kv
-                            + fx.Int64(slot >> 7) * L_i64_kv_st
-                            + fx.Int64(SIDE)
-                        )
-                        d_ptr = _gptr(v_side + fx.Int64(tp_ * 64 + hl * 2), T.i16, 2)
-                        s_ptr = _gptr(
-                            v_side + fx.Int64(NKV * BLK * 64 + tp_ * 8 + grp), T.i8, 1
-                        )
-                        if lives[t] & (slot > 0):
-                            d_ptr[0] = quants[t][0].to(fx.Int16)
-                            if hl % 4 == 0:
-                                s_ptr[0] = quants[t][1].to(fx.Int8)
-                else:
-                    v_toks = toks + [toks[0] + ROWS_PER_OWNER]
-                    frags = [load4(tk, vcol, tk < L_i32_m) for tk in v_toks]
-                    _llvm.FenceOp(
-                        _llvm.AtomicOrdering.acq_rel, syncscope="singlethread"
-                    )
-                    runs = []
-                    for t in range_constexpr(TP):
-                        mslot, islot, wv, cosv, sinv, near, prev = pres[t][:7]
-                        slot = mslot
-                        base = slot - slot % 8
-                        in_oct = (near >= base) & (near < base + 8)
-                        votes = fx.Int64(fx.rocdl.ballot(T.i64, in_oct))
-                        mine = (votes >> fx.Int64((L_lane // 32) * 32)).to(
-                            fx.Int32
-                        ) & 0xFFFF
-                        n_run = fx.Int32(fx.math.ctpop(mine))
-                        run_first = (prev < 0) | ((prev >> 3) != (slot >> 3))
-                        go = lives[t] & (slot >= 0) & run_first
-                        wslot = go.select(slot, fx.Int32(0))
-                        tp_ = wslot & (BLK - 1)
-                        v_side = L_arg_kv + fx.Int64(wslot >> 7) * L_i64_kv_st + SIDE
-                        v_data = v_side + fx.Int64(
-                            vh * (BLK * 64) + (tp_ // 8) * (D * 4)
-                        )
-                        v_sf = v_side + fx.Int64(
-                            NKV * BLK * 64 + vh * (BLK * 8) + tp_ - tp_ % 8
-                        )
-                        dp = _gptr(v_data + fx.Int64(dim0 * 4), T.i32, 4)
-                        sp = _gptr(v_sf + fx.Int64((hl // 4) * BLK), T.i32, 4)
-                        old = [fx.Int32(dp[i]) for i in range_constexpr(4)] + [
-                            fx.Int32(sp[i]) for i in range_constexpr(2)
-                        ]
-                        runs.append((n_run, go, tp_, dp, sp, old))
-                    boundary_lane = fx.Int32(14) - 2 * (L_wave - 1)
-                    last_slot = fx.Int32(
-                        fx.rocdl.readlane(T.i32, pres[0][5], boundary_lane)
-                    )
-                    next_slot = fx.Int32(
-                        fx.rocdl.readlane(T.i32, pres[0][5], boundary_lane + 1)
-                    )
-                    use_halo = (
-                        (last_slot >= 0)
-                        & (next_slot >= 0)
-                        & ((last_slot >> 3) == (next_slot >> 3))
-                    )
-                    for t in range_constexpr(TP + 1):
-                        if const_expr(t < TP):
-                            if const_expr(USE_TABLE):
-                                nib_o, sf_o = _quant4_table(
-                                    sum4(frags[t]), smem.reciprocal.ptr
-                                )
-                            else:
-                                nib_o, sf_o = _quant4(sum4(frags[t]), vs, inv_vs)
-                            _llvm.StoreOp(
-                                fx.as_ir_value(
-                                    Vec.from_elements(
-                                        [_v_expand(fx.Int32(nib_o)), fx.Int32(sf_o)],
-                                        fx.Int32,
-                                    )
-                                ),
-                                _lds_ptr(
-                                    L_vrow + ((v_toks[t] - L_row_base) * 32 + hl) * 8
-                                ),
-                                alignment=8,
-                            )
-                        else:
-                            if use_halo:
-                                if const_expr(USE_TABLE):
-                                    nib_o, sf_o = _quant4_table(
-                                        sum4(frags[t]), smem.reciprocal.ptr
-                                    )
-                                else:
-                                    nib_o, sf_o = _quant4(sum4(frags[t]), vs, inv_vs)
-                                _llvm.StoreOp(
-                                    fx.as_ir_value(
-                                        Vec.from_elements(
-                                            [
-                                                _v_expand(fx.Int32(nib_o)),
-                                                fx.Int32(sf_o),
-                                            ],
-                                            fx.Int32,
-                                        )
-                                    ),
-                                    _lds_ptr(
-                                        L_vrow
-                                        + ((v_toks[t] - L_row_base) * 32 + hl) * 8
-                                    ),
-                                    alignment=8,
-                                )
-                    if L_lane == 0:
-                        _lds_rmw(L_vcnt, TP + 1, _llvm.AtomicOrdering.release)
-                    _lds_wait(L_vcnt, (NWG - 1) * (TP + 1))
-                    for t in range_constexpr(TP):
-                        tok = toks[t]
-                        n_run, go, tp_, dp, sp, oldv = runs[t]
-                        for run_rows, take in (
-                            (4, go & (n_run <= 4)),
-                            (8, go & (n_run > 4)),
-                        ):
-                            if take:
-                                old = oldv[:4]
-                                old_sc = oldv[4:6]
-                                nibbles = []
-                                scales = fx.Uint64(0)
-                                for r in range_constexpr(run_rows):
-                                    got = Vec(
-                                        _llvm.load(
-                                            T.vec(2, T.i32),
-                                            _lds_ptr(
-                                                L_vrow
-                                                + ((tok + r - L_row_base) * 32 + hl) * 8
-                                            ),
-                                            alignment=8,
-                                        )
-                                    )
-                                    ok = (tok + r < L_i32_m) & (r < n_run)
-                                    nib = ok.select(got[0], fx.Int32(0))
-                                    sf = ok.select(got[1], fx.Int32(0))
-                                    nibbles.append(nib)
-                                    scales = scales | (sf.to(fx.Uint64) << (8 * r))
-                                words = _v_expanded_words(nibbles)
-                                p0 = tp_ % 8
-                                mask = (fx.Uint32(0xFFFFFFFF) >> ((8 - n_run) * 4)) << (
-                                    p0 * 4
-                                )
-                                for i in range_constexpr(4):
-                                    dp[i] = (words[i] << (p0 * 4)) | (
-                                        old[i] & ~mask.to(fx.Int32)
-                                    )
-                                smask = (
-                                    fx.Uint64(0xFFFFFFFFFFFFFFFF) >> ((8 - n_run) * 8)
-                                ) << (p0 * 8)
-                                scales = scales << (p0 * 8)
-                                sc0 = scales.to(fx.Int32) | (
-                                    old_sc[0] & ~smask.to(fx.Int32)
-                                )
-                                sc1 = (scales >> 32).to(fx.Int32) | (
-                                    old_sc[1] & ~(smask >> 32).to(fx.Int32)
-                                )
-                                if hl % 4 == 0:
-                                    sp[0] = sc0
-                                    sp[1] = sc1
-
         # head -> the reduce-insert's slot: q h, k 16, v 19, index-q 18, index-k 17
         slot_s = (head <= NQ).select(
             head,
@@ -760,8 +242,6 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
             ),
         )
         cnt_addr = arg_cnt + fx.Int64(head) * (CNT_STRIDE * 4)
-        if tx == 64:
-            smem.vcnt.ptr[0] = fx.Int32(0)
         if wave == 0:
             gemm()
             # every slab store is acknowledged before the ticket is taken
@@ -769,7 +249,24 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
         else:
             # the tail's slab-independent loads while wave 0 runs the GEMM, parked in this wave's LDS slot
             for p in range_constexpr(PW):
-                pre0 = tail_pre(slot_s, row_base // 2 + (wave - 1) + p * (NWG - 1))
+                pre0 = tail_pre(
+                    i32_m,
+                    i32_cs_rows,
+                    arg_pos,
+                    arg_slot,
+                    arg_islot,
+                    arg_cs,
+                    arg_qw,
+                    arg_kw,
+                    arg_ks,
+                    arg_vs,
+                    arg_iqw,
+                    arg_ikw,
+                    lane,
+                    PRE_SCALES,
+                    slot_s,
+                    row_base // 2 + (wave - 1) + p * (NWG - 1),
+                )
                 words0 = [
                     pre0[0],
                     pre0[1],
@@ -786,9 +283,9 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
                 if (wave == 1) & ((head == NQ) | (head == NQ + 1) | (head == NQ + 3)):
                     if const_expr(PRE_SCALES):
                         gs = (head == NQ).select(
-                            fx.Int32(pre0[7]).bitcast(fx.Float32),
+                            fx.Int32(pre0[5]).bitcast(fx.Float32),
                             (head == NQ + 1).select(
-                                fx.Int32(pre0[8]).bitcast(fx.Float32), fx.Float32(1.0)
+                                fx.Int32(pre0[6]).bitcast(fx.Float32), fx.Float32(1.0)
                             ),
                         )
                     else:
@@ -844,6 +341,24 @@ def compile_qkv_cooperative(n_tokens: int, sglang_layout: bool = False):
                     ]
                 )
             tail_post(
+                i32_m,
+                i32_eps,
+                i32_iq_st,
+                i64_kv_st,
+                i64_idx_st,
+                arg_q,
+                arg_iq,
+                arg_kv,
+                arg_idx,
+                arg_ks,
+                arg_vs,
+                slab,
+                lane,
+                smem,
+                KS,
+                PRE_SCALES,
+                USE_TABLE,
+                i32_m,
                 slot_s,
                 [row_base // 2 + (wave - 1) + p * (NWG - 1) for p in range(PW)],
                 pres1,

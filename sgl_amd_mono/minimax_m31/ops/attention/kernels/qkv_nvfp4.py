@@ -157,10 +157,3 @@ def _gptr(addr, ty, align):
         fx.PointerType.get(ty, address_space=fx.AddressSpace.Global, alignment=align),
         fx.Int64(addr),
     )
-
-
-def _k_scale_off(tok, grp):
-    """Byte of (token, group) in a head's main-K scale region (NVFP4_LAYOUT_MAIN_K)."""
-    r = tok % 32
-    n = (r // 8) * 4 + r % 4
-    return ((((tok // 32) * 4 + grp // 2) * 16 + n) * 2 + (r % 8) // 4) * 2 + grp % 2
