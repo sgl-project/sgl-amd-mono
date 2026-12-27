@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""SP unpacking all-to-all whose scales land in the layout o_proj_full's GEMM reads
-(``mxfp8_gemm(..., activation_scale_preshuffled=True)``: AITER's e8m0 shuffle of
-``[rows, 256]``, ``gemm._preshuffle_activation_scale``), so the GEMM's own scale
-shuffle launch goes. Codes: codes[row, p d : (p + 1) d] from rank p's block (``reference.unpack_reference``).
+"""All-to-all unpack directly into the output projection layout.
+
+Each rank supplies 2048 consecutive E4M3 codes per row and their E8M0
+scales. Writing the scales in GEMM order avoids a separate shuffle.
 
 Scale layout (32-row groups m1, 32 groups k1 of 8 scales): byte
 ``((((m1 * 32 + k1) * 4 + klane) * 16 + mlane) * 2 + kpack) * 2 + mpack`` for row

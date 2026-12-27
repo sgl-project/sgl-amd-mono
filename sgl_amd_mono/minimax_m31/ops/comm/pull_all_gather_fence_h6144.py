@@ -20,7 +20,7 @@ class FencedAllGatherComm:
 
     def all_to_all_unpack_shuffled(self, coll: Collectives, packed: torch.Tensor):
         """Packed 2048-code / 64-scale attention rows ``[4 rows, 2112]`` -> o_proj_full's inputs: codes
-        ``[rows, 8192]`` and scales in its GEMM layout (``mxfp8_gemm(..., activation_scale_preshuffled=True)``)."""
+        ``[rows, 8192]`` and shuffled E8M0 scales."""
         from .kernels.pull_unpack_q2048_shuffled import all_to_all_unpack_q2048_shuffled
 
         return all_to_all_unpack_q2048_shuffled(coll, packed)

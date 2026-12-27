@@ -26,13 +26,13 @@ def _lds_ptr(byte_addr):
     return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(byte_addr)))
 
 
-def _lookahead(SW, RT, NI, RP, CP, vgpr_budget=None, a_vgprs=8, reserve=0, fold=1):
+def _lookahead(SW, RT, NI, RP, CP, a_vgprs=8, reserve=0, fold=1):
     """(W steps, A blocks) issued ahead of the MFMAs: the longest common horizon whose
     registers fit. Held at once: the operands in flight plus the one in use of each
     queue (8 VGPRs per 128-K operand), a scale dword per 32-row / 32-column group for
     every other W step, and the per-lane offset vector of every row / column tile.
     An A block is one (step, row tile) pair, or ``fold`` steps of the folded bf16 mode."""
-    budget = (vgpr_budget or VGPR_BUDGET) - (RT + NI) - reserve
+    budget = VGPR_BUDGET - (RT + NI) - reserve
     best = None
     for la_a in range(1, SW * RT // fold + 1):
         la_w = min(SW, -(-la_a * fold // RT))

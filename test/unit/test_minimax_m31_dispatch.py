@@ -185,7 +185,7 @@ def test_editing_one_input_table_changes_only_that_route(monkeypatch, edited):
     s = torch.empty(n, k // 32, dtype=torch.uint8)
     bf16 = torch.bfloat16
     gemm.mxfp8_linear(torch.empty(m, k, dtype=bf16), w, s)
-    gemm.mxfp8_gemm(codes, scales, w, s, bf16, activation_scale_preshuffled=True)
+    gemm.mxfp8_gemm(codes, scales, w, s, bf16)
     gemm.mxfp8_gemm_prequant(codes, scales, w, s, bf16, m)
     expected = ["candidate" if x == edited else "incumbent" for x in ("bf16", "row_major", "prequant")]  # fmt: skip
     assert launched == expected

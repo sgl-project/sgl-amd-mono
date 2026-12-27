@@ -325,22 +325,6 @@ def mxfp8_e4m3_quantize_shuffled(
     return quant, scale
 
 
-def _preshuffle_activation_scale(scale: torch.Tensor) -> torch.Tensor:
-    """Row-major e8m0 activation scales [M, K/32] -> AITER's shuffled layout, the rows padded
-    to 32 with 127 (no served caller brings row-major scales)."""
-    from ..common.shuffle import shuffle_scale_a16w4
-
-    m, scale_k = scale.shape
-    padded_m = (m + 31) // 32 * 32
-    if padded_m != m:
-        padded = torch.full(
-            (padded_m, scale_k), 127, dtype=scale.dtype, device=scale.device
-        )
-        padded[:m].copy_(scale)
-        scale = padded
-    return shuffle_scale_a16w4(scale, 1, False)
-
-
 def _validate_oproj_output(
     out, activation, weight, weight_scale, dtype, m, n, k, activation_scale=None
 ):
@@ -452,7 +436,6 @@ class _PreparedLinear:
             self.weight,
             self.scales,
             torch.bfloat16,
-            activation_scale_preshuffled=True,
         )
 
     def __call__(self, x, *, out=None):
@@ -561,7 +544,7 @@ def mxfp8_linear(
     activation, activation_scale = mxfp8_e4m3_quantize_aiter(x)
     return mxfp8_gemm(
         activation, activation_scale, weight, weight_scale, out_dtype,
-        activation_scale_preshuffled=True, config=config, out=out,
+        config=config, out=out,
     )  # fmt: skip
 
 
@@ -571,17 +554,15 @@ def mxfp8_gemm(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     out_dtype: torch.dtype,
-    activation_scale_preshuffled: bool = False,
     *,
     config: _Config | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``A @ W^T`` for a row-major MXFP8 activation (codes [M, K], scales [M, K/32] or
-    preshuffled) and a preshuffled weight. Row-major codes never take a decode row (those
-    read the (16, 16) layout: ``mxfp8_gemm_shuffled``, or ``mxfp8_linear`` from bf16).
-    ``out`` may supply a contiguous BF16 o_proj arena (N6144 K2048); the returned tensor is
-    that same object. ``config``: run this configuration instead of the table's (tests,
-    benchmarks)."""
+    """Multiply row-major E4M3 codes by the packed weight transpose.
+
+    Both producers supply shuffled E8M0 scales. Only the activation codes
+    are row-major. The decode tiles read shuffled codes instead.
+    """
     m, k = activation.shape
     n = weight.shape[0]
     if out_dtype not in (torch.bfloat16, torch.float16):
@@ -596,8 +577,6 @@ def mxfp8_gemm(
         raise ValueError(
             f"{config.kernel} rows read (16, 16) codes, not row-major ones"
         )
-    if not activation_scale_preshuffled:
-        activation_scale = _preshuffle_activation_scale(activation_scale)
     out = (
         torch.empty((m, n), dtype=out_dtype, device=activation.device)
         if out is None
@@ -744,7 +723,6 @@ def mxfp8_gemm_prequant(
         weight,
         weight_scale,
         out_dtype,
-        activation_scale_preshuffled=True,
         config=_select_prequant_config(m, n, k, out_dtype),
     )
 
@@ -920,7 +898,6 @@ def _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype) -> None:
             weight,
             weight_scale,
             out_dtype,
-            activation_scale_preshuffled=True,
         )
         # the layer path: the row's activation quantizer + the same kernel
         mxfp8_linear(

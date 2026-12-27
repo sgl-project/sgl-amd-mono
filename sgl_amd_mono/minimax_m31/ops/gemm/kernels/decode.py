@@ -140,16 +140,11 @@ def compile_mxfp8_gemm_decode(
     NI: int,
     KW: int,
     KS: int = 1,
-    vgpr_budget: int | None = None,
     sched_barriers: bool = True,
     LA: tuple[int, int] | None = None,
     A_BF16: bool = False,
     FOLD: int = 1,
     W_CM: int | None = None,
-    PARK_ALL: bool | None = None,
-    OWNER_READ: bool | None = None,
-    OUT_CM: int | None = None,
-    INTERLEAVE_PRIME: bool | None = None,
 ):
     """Kernel for one (N, K) weight, ``RT`` 16-row tiles per workgroup (M <= 16*RT per
     m-block), ``NI`` 16-column tiles per workgroup, ``KW`` K-waves. Grid =
@@ -173,35 +168,14 @@ def compile_mxfp8_gemm_decode(
     to MFMA row r with a DPP row shift right before the MFMA; MFMA rows beyond 16 / FOLD
     compute junk that the store masks.
 
-    ``LA`` = (W steps, A blocks) in flight ahead of the MFMAs, by default the deepest
-    pair that fits ``vgpr_budget`` VGPRs; ``sched_barriers`` keeps the loads where the
-    source issues them (off, the scheduler hoists them: a little faster while the
-    registers last). The tuned rows carry the values the sweep found clean and fastest.
-
-    ``INTERLEAVE_PRIME=False`` runs the preceding W-first burst prologue for A/B tests.
-    Measured rows otherwise alternate one W step and its A fragments (A first for o_proj).
-
-    ``OWNER_READ=False`` runs the preceding owner-copy epilogue for A/B tests.
-
-    ``OUT_CM`` is the output stores' cache modifier (default: non-temporal, 2, on the rows of
-    ``_NT_OUT_ROWS``, else 0 = the default policy); it changes no byte of the output.
-
-    ``PARK_ALL`` (default: the measured rows of ``_PARK_ALL_ROWS``) is the K-reduce form
-    with ``KW`` > 1: every K-wave parks every tile in LDS straight from its AGPRs, those of a
-    row tile right after the next row tile's MFMAs of the last step, and wave w then sums
-    tiles w, w + KW, ... from LDS in wave order (all LDS reads of a group of tiles before
-    its first store; the tile's part of the store offset in the scalar offset) -- the sums
-    of the owner form below, bit for bit, without its per-wave code copies and the
-    AGPR-to-VGPR copies of the owned tiles. ``False``: the owner form (the owner of tile
-    i = K-wave i % KW keeps its own partial in registers and adds the others' from LDS)."""
+    LA sets the number of W steps and A blocks in flight. Without an
+    explicit entry, fit the deepest pair in the register budget. Each
+    row also selects the load order, LDS reduction and store policy.
+    """
     keyed = key_tuple({**locals(), "LA": str(LA)}, SOURCES)
-    interleave_auto = (
-        (N, K, RT, NI, KW, KS) in _INTERLEAVED_PRIME_ROWS and not A_BF16 and LA is None
-    )
+    row = (N, K, RT, NI, KW, KS)
+    interleave_prime = row in _INTERLEAVED_PRIME_ROWS and not A_BF16 and LA is None
     a_first_prime = (N, K) == (6144, 2048)
-    interleave_prime = (
-        interleave_auto if INTERLEAVE_PRIME is None else bool(INTERLEAVE_PRIME)
-    )
     assert not interleave_prime or (not A_BF16 and FOLD == 1)
     w_cm = W_CACHE_MOD if W_CM is None else W_CM
     assert w_cm in (0, 1, 2), w_cm
@@ -223,7 +197,7 @@ def compile_mxfp8_gemm_decode(
     # NI is odd (a group can then straddle two workgroups: each tile shifts its half down)
     CP = NI if NI % 2 else NI // 2
     LA_W, LA_A = LA or _lookahead(
-        SW, RT, NI, RP, CP, vgpr_budget, a_vgprs=16 if A_BF16 else 8,
+        SW, RT, NI, RP, CP, a_vgprs=16 if A_BF16 else 8,
         reserve=(24 + (8 if FOLD > 1 else 0)) if A_BF16 else 0, fold=FOLD,
     )  # fmt: skip
     assert FOLD in (1, 2, 4) and (
@@ -233,23 +207,9 @@ def compile_mxfp8_gemm_decode(
     NA = SW * RT // FOLD  # A blocks per K-wave
     assert 1 <= LA_W <= SW and 1 <= LA_A <= NA, (LA_W, LA_A, SW, RT, FOLD)
     RED_SLOT = RT * NI * 64 * 16  # bytes parked per K-wave
-    # the measured rows (the module's _PARK_ALL_ROWS)
-    park_auto = (N, K, RT, NI, KW, KS) in _PARK_ALL_ROWS and KW * RED_SLOT <= 160 * 1024
-    park_all = park_auto if PARK_ALL is None else (bool(PARK_ALL) and KW > 1)
-    owner_auto = (
-        not A_BF16 and not park_all and (N, K, RT, NI, KW, KS) in _OWNER_READ_ROWS
-    )
-    owner_read = (
-        owner_auto
-        if OWNER_READ is None
-        else (bool(OWNER_READ) and KW > 1 and not park_all)
-    )
-    out_cm = (
-        (W_CACHE_MOD if (N, K, RT, NI, KW, KS) in _NT_OUT_ROWS else 0)
-        if OUT_CM is None
-        else OUT_CM
-    )
-    assert out_cm in (0, 1, 2, 16, 17, 18), out_cm
+    park_all = row in _PARK_ALL_ROWS and KW * RED_SLOT <= 160 * 1024
+    owner_read = not A_BF16 and not park_all and row in _OWNER_READ_ROWS
+    out_cm = W_CACHE_MOD if row in _NT_OUT_ROWS else 0
     out_kw = dict(cache_modifier=out_cm) if out_cm else {}
     LDS_BYTES = KW * RED_SLOT if park_all else max(16, (KW - 1) * RED_SLOT)
     assert LDS_BYTES <= 160 * 1024, "K-reduce scratch exceeds the LDS"
@@ -292,9 +252,8 @@ def compile_mxfp8_gemm_decode(
         + (f"_wcm{w_cm}" if w_cm != W_CACHE_MOD else "")
         + ("_g4" if grouped else "")
         + ("_ip" if interleave_prime else "")
-        + ({0: "", W_CACHE_MOD: "_ont"}.get(out_cm, f"_ocm{out_cm}"))
-        + ("_rk0" if park_auto and not park_all else "")
-        + ("_ownread" if owner_read else ("_ownread0" if owner_auto else ""))
+        + ("_ont" if out_cm else "")
+        + ("_ownread" if owner_read else "")
     )
 
     # addresses, not tensors (a tensor argument ends the preload): every argument

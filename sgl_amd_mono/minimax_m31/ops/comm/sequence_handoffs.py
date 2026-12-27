@@ -85,9 +85,7 @@ def _shard_compute(kind, x, scales=None, o_weight=None, o_scale=None, residual=N
 
     if kind == "input":
         return mxfp8_e4m3_quantize_aiter(x)
-    h = mxfp8_gemm(
-        x, scales, o_weight, o_scale, torch.bfloat16, activation_scale_preshuffled=True
-    )
+    h = mxfp8_gemm(x, scales, o_weight, o_scale, torch.bfloat16)
     if kind == "dense":
         return h
     from ..moe.api import prepare_mxfp4_moe

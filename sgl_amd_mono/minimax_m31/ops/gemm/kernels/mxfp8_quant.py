@@ -63,12 +63,11 @@ def compile_mxfp8_quant(
     K: int,
     waves: int = WAVES,
     tpw: int = TPW,
-    nt_store: bool = False,
     shuffled: bool = False,
     rpw: int = 32,
 ):
     """``waves`` per workgroup, ``tpw`` consecutive tiles per wave (their loads all in flight
-    together), ``nt_store``: non-temporal code stores; ``shuffled``: the codes in the weight's
+    together), ``shuffled``: the codes in the weight's
     (16, 16) preshuffled layout for the decode kernel (byte (m, k) at (m // 16) * 16K + (k // 64)
     * 1024 + ((k % 64) // 16) * 256 + (m % 16) * 16 + k % 16; the code buffer then holds the
     row count padded to the decode row's tile, and rows beyond M get zero codes).
@@ -84,7 +83,7 @@ def compile_mxfp8_quant(
     JP = rpw // 2  # row pairs per wave
     WPT = 32 // rpw  # waves per tile
     WAVES, TPW = (waves, tpw) if rpw == 32 else (WPT, 1)
-    name = (f"flydsl_mxfp8_quant_k{K}_w{WAVES}_t{TPW}" + ("_nt" if nt_store else "")
+    name = (f"flydsl_mxfp8_quant_k{K}_w{WAVES}_t{TPW}"
             + ("_sh" if shuffled else "") + (f"_r{rpw}" if rpw < 32 else ""))  # fmt: skip
 
     @fx.struct
@@ -148,7 +147,6 @@ def compile_mxfp8_quant(
                 ir.Type.parse("!llvm.ptr<3>"), _raw(fx.Int64(lds_base + byte_off))
             )
 
-        store_kw = dict(cache_modifier=W_CACHE_MOD) if nt_store else {}
         raw = [
             [
                 buffer_ops.buffer_load(
@@ -177,7 +175,6 @@ def compile_mxfp8_quant(
                     q_rsrc,
                     q_addr,
                     offset_is_bytes=True,
-                    **store_kw,
                 )
                 # row of the tile wrow + 2j + half -> mlane (.) % 16, mpack (.) // 16
                 m_row = wrow + 2 * j + half
