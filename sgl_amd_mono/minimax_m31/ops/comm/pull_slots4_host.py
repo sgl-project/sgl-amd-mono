@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Graph-safe MoE combine + reduce-scatter on four MI355X GPUs.
+"""Graph-safe MoE combine and reduce-scatter on four gfx950 GPUs.
 
 One communicator per stream/microbatch. Construct collectively and warm up
 before graph capture. Buffers and counters live for the process lifetime, as
@@ -43,14 +43,11 @@ def _slots4_kernels():
 
 
 class SlotsReduceScatterComm:
-    """Weighted slots + shared -> this rank's BF16 rows, fixed FP32 sum order.
+    """Reduce rows in rank order, using one communicator per stream.
 
-    The slot sum + shared stage overlaps the pull into staging (four reads per
-    chunk at every size). Supports total rows divisible by four, 4..32768. The
-    collective moves BF16; no quantized communication and no atomic output adds.
-    Calls on different ranks must use the same shape and order. Concurrent
-    streams need distinct communicators. Graph replays and eager calls may be
-    interleaved.
+    The last layer pulls BF16 partials. Intermediate MoE layers push INT8
+    partials and add the shared expert locally before normalization. All
+    ranks must use the same shapes and issue calls in the same order.
     """
 
     def __init__(self, rank, cpu_group, device, max_rows=MAX_ROWS):
