@@ -4,7 +4,12 @@
 
 Each workgroup covers four quadrants. The 48-column quadrant needs padding
 in the LDS store, while the full 64-column quadrant writes all lanes.
+For the 8192-wide projection, a small grid can split each output tile's
+K reduction in half. The first workgroup publishes FP32 partials on the
+same XCD. The second adds them before the single BF16 conversion.
 """
+
+from functools import partial
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -12,9 +17,11 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.minimax_m31 import atomics
 
 from ...common import buffer_ops
 from ...common.device import (
+    _acc_read,
     _ceildiv,
     _g2s_thunks,
     _global_swizzle,
@@ -41,16 +48,40 @@ from .four_wave import (
 )
 from .rectangular import ScaleGatherLDS, ScaleLoaderLDS
 from .rectangular import StoreCLds as PaddedStore
+from .shared import _addr
 
 SOURCES = kernel_sources(__name__)
 
 
-def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
+def _read_partial(values, index):
+    """Split-K holds the reduced tile in vector registers instead of accumulators."""
+    return fx.Float32(Vec(values)[index])
+
+
+def _spin_nonzero(addr):
+    from ...common.guards import wait_local
+
+    def load():
+        return atomics.load32(addr, 0, "agent")
+
+    def pending(value):
+        return value == fx.Int32(0)
+
+    wait_local(load, pending)
+    atomics.sync_acquire("agent")
+
+
+def compile_projection(
+    n: int, K: int, grid_max: int = 256, *, single=False, split_k=False
+):
     """The smaller dimension uses three 64-wide tiles, the other uses four."""
     keyed = key_tuple(locals(), SOURCES)
     assert (n, K) in ((2560, 6144), (6144, 8192), (6144, 2048))
     qkv = n == 2560
     Store = StoreCLds if qkv else PaddedStore
+    if split_k:
+        Store = partial(PaddedStore, read=_read_partial)
+    single = single or split_k
     assert not single or (n, K) == (6144, 8192)
     N_TILES_A, N_TILES_B = (3, 4) if qkv else (4, 3)
     BLOCK_M = 64 * N_TILES_A
@@ -58,7 +89,8 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
     LDS_BLOCK_M = BLOCK_M // 2
     LDS_BLOCK_N = BLOCK_N // 2
     assert K % 256 == 0
-    K_ITERS = K // BLOCK_K  # even
+    KOFF = K // 2 if split_k else 0
+    K_ITERS = (K - KOFF) // BLOCK_K
     KB = K // 256  # scale blocks
     UNROLL = 4 if (K_ITERS - 4) % 4 == 0 else 2
     assert (K_ITERS - 4) % UNROLL == 0, K_ITERS
@@ -74,7 +106,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
         "" if grid_max == 256 else f"_g{grid_max}"
     )
     if single:
-        name += "_single"
+        name += "_split2" if split_k else "_single"
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * 4
 
@@ -95,6 +127,8 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
         c_n: fx.Int32,
         tile_off: fx.Int32,
         n_work: fx.Int32,
+        scr_addr: fx.Int64,
+        flg_addr: fx.Int64,
     ):
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         _base_ptr = lds.all_lds.ptr
@@ -111,6 +145,13 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
         n_blocks = _ceildiv(c_n, BLOCK_N)
         grid = _min(fx.Int32(n_work), fx.Int32(GRID_MAX))
         wg = fx.Int32(fx.block_idx.x)
+        if const_expr(split_k):
+            # both K halves of a tile on one XCD (WG g runs on XCD g % 8)
+            _x8 = wg % fx.Int32(8)
+            _q8 = wg // fx.Int32(8)
+            split = _q8 % fx.Int32(2)
+            wg = (_q8 // fx.Int32(2)) * fx.Int32(8) + _x8
+            _sp64 = fx.Int64(split)
         my_tiles = (fx.Int32(n_work) - wg + grid - fx.Int32(1)) // grid
         wave_i = wave_id // 2
         wave_j = wave_id % 2
@@ -143,6 +184,21 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
             N_TILES_A,
             N_TILES_B,
         )
+        if const_expr(split_k):
+            _sa_rows = (c_m + fx.Int32(31)) // fx.Int32(32) * fx.Int32(32)
+            scale_gather.a_rsrc = fx.as_ir_value(
+                buffer_ops.create_buffer_resource_from_addr(
+                    _addr(A_scale) + _sp64 * fx.Int64(KOFF),
+                    num_records_bytes=_sa_rows * fx.Int32(K // 32)
+                    - split * fx.Int32(KOFF),
+                )
+            )
+            scale_gather.b_rsrc = fx.as_ir_value(
+                buffer_ops.create_buffer_resource_from_addr(
+                    _addr(B_scale) + _sp64 * fx.Int64(KOFF),
+                    num_records_bytes=c_n * fx.Int32(K // 32) - split * fx.Int32(KOFF),
+                )
+            )
         scale_gather.set_wave_base()
         # the two scale-slot LDS addresses (slot 0 / 1) precomputed once; the
         # gather's K-block offset rides the uniform soffset inside the K loop
@@ -164,12 +220,22 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
 
         gl_off_a = _global_swizzle(lane_id, wave_id, K, N_TILES_A, False)
         gl_off_b = _global_swizzle(lane_id, wave_id, K, N_TILES_B, True)
-        a_rsrc = buffer_ops.create_buffer_resource(
-            A, max_size=False, num_records_bytes=c_m * K
-        )
-        b_rsrc = buffer_ops.create_buffer_resource(
-            B_T, max_size=False, num_records_bytes=c_n * K
-        )
+        if const_expr(split_k):
+            a_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                _addr(A) + _sp64 * fx.Int64(KOFF),
+                num_records_bytes=c_m * fx.Int32(K) - split * fx.Int32(KOFF),
+            )
+            b_rsrc = buffer_ops.create_buffer_resource_from_addr(
+                _addr(B_T) + _sp64 * fx.Int64(16 * KOFF),
+                num_records_bytes=c_n * fx.Int32(K) - split * fx.Int32(16 * KOFF),
+            )
+        else:
+            a_rsrc = buffer_ops.create_buffer_resource(
+                A, max_size=False, num_records_bytes=c_m * K
+            )
+            b_rsrc = buffer_ops.create_buffer_resource(
+                B_T, max_size=False, num_records_bytes=c_n * K
+            )
         a_g2s = G2SLoaderAsm(a_rsrc, gl_off_a, N_TILES_A, wave_id)
         b_g2s = G2SLoaderAsm(b_rsrc, gl_off_b, N_TILES_B, wave_id)
         a_g2s.set_wave_base(_base_ptr)
@@ -619,10 +685,89 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
                 _g2s_bases(bases_n, 1),
                 None,
                 0,
-                extra=_last_extra,
+                extra=None if split_k else _last_extra,
                 load_next=not single,
                 read_next=not single,
             )
+            if const_expr(split_k):
+                # The first workgroup on each XCD publishes. The second reads
+                # the partial and re-arms the stream-local flag for reuse.
+                tid = fx.Int32(fx.thread_idx.x)
+                FRAG = 4 * N_ACCUMS * 256 * 16  # one WG's partial, bytes
+                flg1 = flg_addr + fx.Int64(wg * fx.Int32(32)) * fx.Int64(4)
+                is_prod = split == fx.Int32(0)
+                is_cons = split == fx.Int32(1)
+                my_base = wg * fx.Int32(FRAG) + tid * fx.Int32(16)
+
+                def _publish():
+                    for qd in range_constexpr(4):
+                        for i in range_constexpr(N_ACCUMS):
+                            v = accs[qd][i]
+                            f = [_acc_read(v, e) for e in range_constexpr(4)]
+                            # One aligned vector per lane, made available at agent scope.
+                            word = Vec.from_elements(f, fx.Float32).bitcast(fx.Int32)
+                            byte = my_base + fx.Int32((qd * N_ACCUMS + i) * 256 * 16)
+                            atomics.store128(scr_addr, byte // 4, word, "agent")
+
+                if is_prod:
+                    _publish()
+                fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+                fx.gpu.barrier()
+                if is_prod:
+                    if tid == fx.Int32(0):
+                        # Every producer wave has drained its stores. Publish once and
+                        # acquire once after a successful poll, as in minimax_m31.sync.
+                        atomics.sync_release("agent")
+                        atomics.store32(flg1, 0, 1, "agent")
+                if is_cons:
+                    if tid == fx.Int32(0):
+                        _spin_nonzero(flg1)
+                fx.gpu.barrier()
+
+                def _finish():
+                    def _ld(qd):
+                        return [
+                            atomics.load128(
+                                scr_addr,
+                                (my_base + fx.Int32((qd * N_ACCUMS + i) * 256 * 16))
+                                // 4,
+                                "agent",
+                            ).bitcast(fx.Float32)
+                            for i in range_constexpr(N_ACCUMS)
+                        ]
+
+                    def _sum(qd, part):
+                        out = []
+                        for i in range_constexpr(N_ACCUMS):
+                            v = accs[qd][i]
+                            own = Vec.from_elements(
+                                [_acc_read(v, e) for e in range_constexpr(4)],
+                                fx.Float32,
+                            )
+                            out.append(own + part[i])
+                        return out
+
+                    row0 = base_row
+                    row1 = base_row + LDS_BLOCK_M
+                    col0 = base_col
+                    col1 = base_col + LDS_BLOCK_N
+                    p0 = _ld(0)
+                    p1 = _ld(1)
+                    store_c.store(_sum(0, p0), row0, col0)
+                    p2 = _ld(2)
+                    store_c.store(_sum(1, p1), row0, col1)
+                    p3 = _ld(3)
+                    store_c.store(_sum(2, p2), row1, col0)
+                    store_c.store(_sum(3, p3), row1, col1)
+
+                if is_cons:
+                    _finish()
+                if is_cons:
+                    if tid == fx.Int32(0):
+                        # No same-launch reader observes the reset. The next use is
+                        # ordered by the kernel boundary on the owning stream.
+                        atomics.store32(flg1, 0, 0, "agent")
+
             new_tile_state = (
                 [_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
                 + [_R(x) for x in accs[2]] + [_R(x) for x in accs[3]] + [_R(t_next), _R(t_cur)]
@@ -637,18 +782,50 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
             for jt, tstate in range(0, my_tiles, 1, init=tile_state):
                 tstate = yield run_tile(tstate)
 
-        # ---- epilogue: the last tile's c10 / c11 ----
-        off = n_a + 2 * n_b + n_sc
-        c10_last = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        c11_last = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        t_last = fx.Int32(tstate[off + 1])
-        til, tjl = tile_coords(t_last)
-        last_row1 = til * BLOCK_M + wave_i * (N_TILES_A * 16) + LDS_BLOCK_M
-        last_col0 = tjl * BLOCK_N + wave_j * (N_TILES_B * 16)
-        store_c.store(c10_last, last_row1, last_col0)
-        store_c.store(c11_last, last_row1, last_col0 + LDS_BLOCK_N)
+        if const_expr(not split_k):
+            # ---- epilogue: the last tile's c10 / c11 ----
+            off = n_a + 2 * n_b + n_sc
+            c10_last = list(tstate[off : off + N_ACCUMS])
+            off += N_ACCUMS
+            c11_last = list(tstate[off : off + N_ACCUMS])
+            off += N_ACCUMS
+            t_last = fx.Int32(tstate[off + 1])
+            til, tjl = tile_coords(t_last)
+            last_row1 = til * BLOCK_M + wave_i * (N_TILES_A * 16) + LDS_BLOCK_M
+            last_col0 = tjl * BLOCK_N + wave_j * (N_TILES_B * 16)
+            store_c.store(c10_last, last_row1, last_col0)
+            store_c.store(c11_last, last_row1, last_col0 + LDS_BLOCK_N)
+
+    if split_k:
+
+        @flyc.jit
+        def launch_split(
+            A: fx.Tensor,
+            B_T: fx.Tensor,
+            C: fx.Tensor,
+            A_scale: fx.Tensor,
+            B_scale: fx.Tensor,
+            c_m: fx.Int32,
+            c_n: fx.Int32,
+            tile_off: fx.Int32,
+            n_work: fx.Int32,
+            SCR: fx.Tensor,
+            FLG: fx.Tensor,
+            stream: fx.Stream,
+        ):
+            """n_work = 2 x the 256x192 tiles (<= 256: both splits of every tile in one round);
+            SCR: n_work / 2 fp32 partials of 256 x 192, FLG: the zeroed ready words (one per tile,
+            32-word stride), re-armed by the kernel"""
+            _ = keyed
+            grid_x = _min(n_work, fx.Int32(GRID_MAX))
+            kernel_gemm(
+                A, B_T, C, A_scale, B_scale, c_m, c_n, tile_off, n_work,
+                _addr(SCR), _addr(FLG),
+                value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
+            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
+
+        launch_split.kernel_name = name
+        return launch_split
 
     @flyc.jit
     def launch(
@@ -668,6 +845,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
         grid_x = _min(n_work, fx.Int32(GRID_MAX))
         kernel_gemm(
             A, B_T, C, A_scale, B_scale, c_m, c_n, tile_off, n_work,
+            fx.Int64(0), fx.Int64(0),
             value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
 

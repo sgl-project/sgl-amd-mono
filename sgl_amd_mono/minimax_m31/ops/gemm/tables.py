@@ -18,7 +18,7 @@ from sgl_amd_mono.common.operators import Rows, gap
 from sgl_amd_mono.common.operators import lookup as lookup_rows
 
 if TYPE_CHECKING:
-    import torch
+    pass
 
 FOURWAVE_GRID_MAX = 256
 DECODE_KERNEL = "decode"
@@ -571,36 +571,6 @@ _PREFILL_N2560_K6144_192_KERNEL = "prefill_n2560_k6144_192x256"
 
 
 @functools.cache
-def _prefill_n2560_k6144_192_launcher():
-    from .kernels.projection import compile_projection
-
-    return compile_projection(2560, 6144)
-
-
-def _launch_prefill_n2560_k6144_192(
-    activation, activation_scale, weight, weight_scale, out
-):
-    import torch
-
-    from ..common.launch import run_compiled
-
-    m, n = out.shape
-    run_compiled(
-        _prefill_n2560_k6144_192_launcher(),
-        activation.view(torch.int8).view(-1),
-        weight.view(torch.int8).view(-1),
-        out.view(-1),
-        activation_scale.view(torch.uint8).view(-1),
-        weight_scale.view(torch.uint8).view(-1),
-        m,
-        n,
-        0,
-        ((m + 191) // 192) * (n // 256),
-        torch.cuda.current_stream(),
-    )
-
-
-@functools.cache
 def _projection_128(n, k):
     from .kernels.projection_128 import compile_tile
 
@@ -656,98 +626,58 @@ _PREFILL_N6144_K8192_192_SPLIT2_KERNEL = "prefill_n6144_k8192_256x192_split2"
 
 
 @functools.cache
-def _prefill_n6144_k8192_192_launcher(k, grid_max, single):
+def _projection(n, k, single, split_k):
     from .kernels.projection import compile_projection
 
-    return compile_projection(6144, k, grid_max, single=single)
+    return compile_projection(n, k, FOURWAVE_GRID_MAX, single=single, split_k=split_k)
 
 
-def _launch_prefill_n6144_k8192_192(
-    activation, activation_scale, weight, weight_scale, out, *, one_tile=False
-):
+def _split_flags(device):
     import torch
 
-    from ..common.launch import run_compiled
-
-    m, n = out.shape
-    n_work = ((m + 255) // 256) * (n // 192)
-    if one_tile and n_work > 256:
-        raise ValueError("one-tile prefill GEMM requires at most 256 workgroups")
-    k = activation.shape[1]
-    if one_tile and k != 8192:
-        raise ValueError("the one-tile 256x192 GEMM is compiled for K 8192 only")
-    grid_max = FOURWAVE_GRID_MAX
-    run_compiled(
-        _prefill_n6144_k8192_192_launcher(k, grid_max, one_tile),
-        activation.view(torch.int8).view(-1),
-        weight.view(torch.int8).view(-1),
-        out.view(-1),
-        activation_scale.view(torch.uint8).view(-1),
-        weight_scale.view(torch.uint8).view(-1),
-        m,
-        n,
-        0,
-        n_work,
-        torch.cuda.current_stream(),
-    )
+    # One flag per tile, spaced a cache line apart. The consumer re-arms each
+    # word before that stream can submit another split projection.
+    return torch.zeros(FOURWAVE_GRID_MAX * 32, dtype=torch.int32, device=device)
 
 
 @functools.cache
-def _prefill_n6144_k8192_192_split2_launcher(p_steps: int = 32):
-    from .kernels.output_full_prefill_256x192_split2 import (
-        compile_mxfp8_gemm_n6144_k8192_256x192_split2,
-    )
-
-    return compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps)
+def _stream_flags(device, stream_id):
+    return _split_flags(device)
 
 
-_SPLIT2_PARTIAL_FLOATS = 256 * 192  # one tile's fp32 partial
-_SPLIT2_WORD_STRIDE = 32  # one ready word per tile, each on its own 128-byte line
-
-
-_SPLIT2_WORDS: dict[tuple[torch.device, int], torch.Tensor] = {}
-
-
-def _split2_ready_words(device: torch.device) -> torch.Tensor:
-    import torch
-
-    """Eager calls reuse stream-local words; each captured call owns private words.
-
-    A graph may replay on any stream, beside another graph or an eager call. Never borrow
-    an eager stream's words during capture.
-    """
-    from .kernels.output_full_split2_ready import clear
-
-    if torch.cuda.is_current_stream_capturing():
-        words = torch.empty(256 * _SPLIT2_WORD_STRIDE, dtype=torch.int32, device=device)
-        clear(words)
-        return words
-    key = (device, torch.cuda.current_stream(device).cuda_stream)
-    if key not in _SPLIT2_WORDS:
-        words = torch.empty(256 * _SPLIT2_WORD_STRIDE, dtype=torch.int32, device=device)
-        clear(words)
-        _SPLIT2_WORDS[key] = words
-    return _SPLIT2_WORDS[key]
-
-
-def _launch_prefill_n6144_k8192_192_split2(
-    activation, activation_scale, weight, weight_scale, out
-):
+def _launch_projection(config, activation, activation_scale, weight, weight_scale, out):
     import torch
 
     from ..common.launch import run_compiled
 
     m, n = out.shape
-    tiles = ((m + 255) // 256) * (n // 192)
-    if 2 * tiles > 256:
+    k = activation.shape[1]
+    rows, cols = (192, 256) if n == 2560 else (256, 192)
+    tiles = ((m + rows - 1) // rows) * (n // cols)
+    split_k = config.kernel == _PREFILL_N6144_K8192_192_SPLIT2_KERNEL
+    single = config.kernel == _PREFILL_N6144_K8192_192_ONE_KERNEL
+    workgroups = tiles * (2 if split_k else 1)
+    if (single or split_k) and (k != 8192 or workgroups > FOURWAVE_GRID_MAX):
         raise ValueError(
-            "the split-2 prefill GEMM needs both splits of every tile in one round"
+            "single-round projection requires K=8192 and at most 256 workgroups"
         )
-    partials = torch.empty(
-        (tiles, _SPLIT2_PARTIAL_FLOATS), dtype=torch.float32, device=out.device
-    )
+
+    stream = torch.cuda.current_stream(out.device)
+    workspace = ()
+    if split_k:
+        # Captures can replay on any stream. Never borrow eager flags here.
+        flags = (
+            _split_flags(out.device)
+            if torch.cuda.is_current_stream_capturing()
+            else _stream_flags(out.device, stream.cuda_stream)
+        )
+        partials = torch.empty(
+            tiles * rows * cols, dtype=torch.float32, device=out.device
+        )
+        workspace = (partials, flags)
+
     run_compiled(
-        _prefill_n6144_k8192_192_split2_launcher(),
+        _projection(n, k, single, split_k),
         activation.view(torch.int8).view(-1),
         weight.view(torch.int8).view(-1),
         out.view(-1),
@@ -756,28 +686,19 @@ def _launch_prefill_n6144_k8192_192_split2(
         m,
         n,
         0,
-        2 * tiles,
-        partials.view(-1),
-        _split2_ready_words(out.device),
-        torch.cuda.current_stream(),
+        workgroups,
+        *workspace,
+        stream,
     )
 
 
 LAUNCHERS = {
-    _PREFILL_N2560_K6144_192_KERNEL: lambda config, a, sa, w, sw, out: (
-        _launch_prefill_n2560_k6144_192(a, sa, w, sw, out)
-    ),
+    _PREFILL_N2560_K6144_192_KERNEL: _launch_projection,
     _RECT_N2560_K6144_KERNEL: _launch_projection_128,
     _N6144_K2048_128_KERNEL: _launch_projection_128,
-    _PREFILL_N6144_K8192_192_KERNEL: lambda config, a, sa, w, sw, out: (
-        _launch_prefill_n6144_k8192_192(a, sa, w, sw, out)
-    ),
-    _PREFILL_N6144_K8192_192_ONE_KERNEL: lambda config, a, sa, w, sw, out: (
-        _launch_prefill_n6144_k8192_192(a, sa, w, sw, out, one_tile=True)
-    ),
-    _PREFILL_N6144_K8192_192_SPLIT2_KERNEL: lambda config, a, sa, w, sw, out: (
-        _launch_prefill_n6144_k8192_192_split2(a, sa, w, sw, out)
-    ),
+    _PREFILL_N6144_K8192_192_KERNEL: _launch_projection,
+    _PREFILL_N6144_K8192_192_ONE_KERNEL: _launch_projection,
+    _PREFILL_N6144_K8192_192_SPLIT2_KERNEL: _launch_projection,
 }
 
 DECODE_OVERRIDES = {(6144, 2048): _decode_output}
