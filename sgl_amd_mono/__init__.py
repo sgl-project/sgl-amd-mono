@@ -76,7 +76,7 @@ IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {
 # the ISAs its kernels are built for. SGLang imports the path when it first asks for it
 OPERATORS = {
     "minimax_m31.gemm.concat_linear": (
-        "sgl_amd_mono.minimax_m31.ops.gemm.concat_linear:prepare_concat_linear",
+        "sgl_amd_mono.minimax_m31.ops.concat_linear:prepare",
         ("gfx950",),
     ),
 }

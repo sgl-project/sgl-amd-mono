@@ -498,7 +498,7 @@ MODELS = {
         "paths": {},
         "kernel_tests": [
             "test/kernels/test_minimax_m31_ffn.py",
-            "test/kernels/test_minimax_m31_ops.py",
+            "test/kernels/test_minimax_m31_concat_linear.py",
         ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
         "microbench": [],

@@ -15,9 +15,9 @@ API = (3, 0)
 
 
 class Prepared:
-    """An operator bound to its packed weights, returned by a ``prepare_<op>``.
+    """An operator bound to its packed weights, returned by its module's ``prepare``.
 
-    ``prepare_<op>(weights)`` returns this handle, or a string saying why it cannot
+    ``prepare(weights)`` returns this handle, or a string saying why it cannot
     serve. When it refuses, it has not changed the weights.
     """
 

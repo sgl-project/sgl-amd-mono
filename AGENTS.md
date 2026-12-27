@@ -61,22 +61,20 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   this layout, and copy the nearest existing model rather than starting blank
   (`deepseek_v41/` splits a layer into two launches, `glm53/` and `glm53_flash/`
   run a whole layer as one).
-- A **standalone operator** replaces one SGLang op without the monokernel and lives in
-  `<model>/ops/<family>/`. `OPERATORS` in `sgl_amd_mono/__init__.py` registers its
-  `prepare_<op>` with SGLang, which holds the `Prepared` handle it returns
-  (`common/operators.py`) and never imports a kernel module. The operator's module holds
-  the schedule and picks the kernel from the call's shapes; `kernels/` beside it holds
-  the device code and is imported on the first launch.
-  - `prepare_<op>` refuses before it changes a weight. After packing, errors propagate:
+- A **standalone operator** replaces one SGLang op without the monokernel. It is one file,
+  `<model>/ops/<op>.py`: the schedule, the kernel builders, and `prepare`, which returns
+  the `Prepared` handle SGLang calls (`common/operators.py`). `OPERATORS` in
+  `sgl_amd_mono/__init__.py` registers it; SGLang imports the file when it asks for it.
+  - `prepare` refuses before it changes a weight. After packing, errors propagate:
     another backend would read the packed bytes wrongly.
   - Serve all row counts with one parameterized builder. Add a second builder only for a
     range where it measurably wins, and give the reason in that `Rows` entry.
   - Put a hot loop's body in `with written_order():` (`common/ops.py`). Otherwise LLVM
     picks the instruction order, and rewording an index or upgrading FlyDSL can cost 15%.
-  - Import buffer and wave helpers from `common/ops.py`, FlyDSL and AITER. Do not copy
-    them into the package.
-  - Its reference and cases go in `test/kernels/<model>/<family>/<op>/`. The reference is
-    plain PyTorch and does not import this package.
+  - Import buffer, wave and launch helpers from `common/ops.py`, FlyDSL and AITER. Do not
+    copy them into the package.
+  - Its test is one file, `test/kernels/test_<model>_<op>.py`, with a plain PyTorch
+    reference.
 - The HIP device runtime every model shares is `common/`: the guard
   (`guard.py`), epochs, the mailbox and synchronization (`sync.py`), peer memory
   (`peer.py`), the plan and kernel cache key (`plan.py`), timeline stamps.
