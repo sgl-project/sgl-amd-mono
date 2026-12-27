@@ -70,3 +70,19 @@ def test_warmup_worker_imports_from_outside_checkout(monkeypatch, tmp_path):
         lambda _: SimpleNamespace(gcnArchName="gfx950"),
     )
     assert _run_workers([], 1, lambda done: None, set()) == []
+
+
+def test_index_page_views_use_named_cache_fields():
+    from sgl_amd_mono.minimax_m31.ops.attention.pages import index_pages
+
+    slab = torch.empty((2, 9216), dtype=torch.uint8)
+    cache = SimpleNamespace(
+        payload=slab[:, :8192].view(2, 128, 64),
+        scales=slab[:, 8192:].view(2, 128, 8),
+    )
+    pages = index_pages(cache)
+    assert pages.data_ptr() == slab.data_ptr()
+    assert pages.shape == (2, 128, 72)
+    cache.scales = torch.empty_strided((2, 128, 8), (9216, 8, 1), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="index pages"):
+        index_pages(cache)

@@ -42,6 +42,7 @@ def index_pages(cache) -> torch.Tensor:
         and codes.shape[1:] == (128, 64)
         and scales.shape == (codes.size(0), 128, 8)
         and codes.device == scales.device
+        and scales.untyped_storage().data_ptr() == codes.untyped_storage().data_ptr()
         and scales.data_ptr() == codes.data_ptr() + 8192
     ):
         raise ValueError(

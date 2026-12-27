@@ -374,8 +374,6 @@ def _index_pages(index, main):
         index.payload.size(0) != main.size(0)
         or index.payload.device != main.device
         or index.payload.data_ptr() % 16
-        or index.payload.untyped_storage().data_ptr()
-        != index[1].untyped_storage().data_ptr()
     ):
         return None
     try:
