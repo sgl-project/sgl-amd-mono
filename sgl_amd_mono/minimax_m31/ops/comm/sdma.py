@@ -32,6 +32,8 @@ RING = 32  # pushes in flight per transport; a slot is reused only after its cop
 FLAG_STRIDE = 64  # bytes per (region, writer) flag word
 REGION_ALIGN = 4096
 PREFERRED_ENGINES = (2, 4, 6)
+_STREAM_TIMEOUT_S = 30.0
+_COPY_TIMEOUT_S = 2.5
 _SEQ_TABLE_LEN = (
     1 << 20
 )  # 8 MB shared per device (~17,000 full 32K prefills before fallback)
@@ -53,9 +55,13 @@ def _round_up(x: int, m: int) -> int:
     return (x + m - 1) // m * m
 
 
-def _wait_for_copy(wait, signal):
-    # Short bounded reads also distinguish a failed copy (negative value)
-    # from a completion. Never reuse a ring slot on an error.
+def _wait_for_copy(wait, signal, trigger=None):
+    """Reclaim only a completed copy. Give upstream stream work its own deadline.
+
+    A queued prefill can spend seconds restoring KV before HIP writes zero
+    to the trigger. Only inspect the trigger on a slow data wait. The flag
+    follows the completed data, so it always uses the copy deadline.
+    """
     deadline = None
     while True:
         status = wait(
@@ -65,10 +71,25 @@ def _wait_for_copy(wait, signal):
             return
         if status < 0:
             raise RuntimeError(f"SDMA copy failed with signal {status}")
+        if trigger is not None:
+            pending = wait(
+                trigger,
+                rt.HSA_SIGNAL_CONDITION_LT,
+                1,
+                1 << 20,
+                rt.HSA_WAIT_STATE_ACTIVE,
+            )
+            if pending < 0:
+                raise RuntimeError(f"SDMA trigger failed with signal {pending}")
+            if pending == 0:
+                trigger = None
+                deadline = None
         if deadline is None:
-            deadline = time.monotonic() + 2.5
+            timeout = _COPY_TIMEOUT_S if trigger is None else _STREAM_TIMEOUT_S
+            deadline = time.monotonic() + timeout
         elif time.monotonic() >= deadline:
-            raise TimeoutError("SDMA ring slot was not released within 2.5 s")
+            phase = "ring slot" if trigger is None else "stream trigger"
+            raise TimeoutError(f"SDMA {phase} was not released within {timeout:g} s")
 
 
 class _Slot:
@@ -99,7 +120,7 @@ class _Slot:
         for peer in self.used:
             signal = self.done[peer]
             try:
-                _wait_for_copy(signal_wait, signal)
+                _wait_for_copy(signal_wait, signal, self.trigger)
                 signal = self.fdone[peer]
                 _wait_for_copy(signal_wait, signal)
             except (TimeoutError, RuntimeError) as exc:
