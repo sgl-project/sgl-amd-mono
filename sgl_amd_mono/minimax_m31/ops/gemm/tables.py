@@ -656,19 +656,10 @@ _PREFILL_N6144_K8192_192_SPLIT2_KERNEL = "prefill_n6144_k8192_256x192_split2"
 
 
 @functools.cache
-def _prefill_n6144_k8192_192_launcher(k: int = 8192, grid_max: int = 256):
+def _prefill_n6144_k8192_192_launcher(k, grid_max, single):
     from .kernels.projection import compile_projection
 
-    return compile_projection(6144, k, grid_max)
-
-
-@functools.cache
-def _prefill_n6144_k8192_192_one_launcher():
-    from .kernels.output_full_prefill_256x192_one_tile import (
-        compile_mxfp8_gemm_n6144_k8192_256x192_one_tile,
-    )
-
-    return compile_mxfp8_gemm_n6144_k8192_256x192_one_tile()
+    return compile_projection(6144, k, grid_max, single=single)
 
 
 def _launch_prefill_n6144_k8192_192(
@@ -687,9 +678,7 @@ def _launch_prefill_n6144_k8192_192(
         raise ValueError("the one-tile 256x192 GEMM is compiled for K 8192 only")
     grid_max = FOURWAVE_GRID_MAX
     run_compiled(
-        _prefill_n6144_k8192_192_one_launcher()
-        if one_tile
-        else _prefill_n6144_k8192_192_launcher(k, grid_max),
+        _prefill_n6144_k8192_192_launcher(k, grid_max, one_tile),
         activation.view(torch.int8).view(-1),
         weight.view(torch.int8).view(-1),
         out.view(-1),

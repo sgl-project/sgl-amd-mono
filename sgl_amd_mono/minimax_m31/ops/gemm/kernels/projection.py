@@ -8,7 +8,7 @@ in the LDS store, while the full 64-column quadrant writes all lanes.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
@@ -16,7 +16,6 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops
 from ...common.device import (
     _ceildiv,
-    _divmod_nonneg,
     _g2s_thunks,
     _global_swizzle,
     _riffle,
@@ -46,20 +45,18 @@ from .rectangular import StoreCLds as PaddedStore
 SOURCES = kernel_sources(__name__)
 
 
-def compile_projection(n: int, K: int, grid_max: int = 256):
+def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
     """The smaller dimension uses three 64-wide tiles, the other uses four."""
     keyed = key_tuple(locals(), SOURCES)
     assert (n, K) in ((2560, 6144), (6144, 8192), (6144, 2048))
     qkv = n == 2560
     Store = StoreCLds if qkv else PaddedStore
-    MN, store_nt, use_xcd_remap = None, True, True
+    assert not single or (n, K) == (6144, 8192)
     N_TILES_A, N_TILES_B = (3, 4) if qkv else (4, 3)
     BLOCK_M = 64 * N_TILES_A
     BLOCK_N = 64 * N_TILES_B
     LDS_BLOCK_M = BLOCK_M // 2
     LDS_BLOCK_N = BLOCK_N // 2
-    PARENT_M, PARENT_N = BLOCK_M, BLOCK_N
-    SUB_M, SUB_N, SUB_SPLIT = 1, 1, 1
     assert K % 256 == 0
     K_ITERS = K // BLOCK_K  # even
     KB = K // 256  # scale blocks
@@ -76,6 +73,8 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
     name = f"flydsl_mxfp8_{BLOCK_M}x{BLOCK_N}_n{n}_k{K}_nt" + (
         "" if grid_max == 256 else f"_g{grid_max}"
     )
+    if single:
+        name += "_single"
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * 4
 
@@ -108,10 +107,8 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
 
         lane_id = fx.thread_idx.x % 64
         wave_id = fx.thread_idx.x // 64
-        if const_expr(MN is not None):
-            c_m, c_n = const_expr(MN[0]), const_expr(MN[1])
-        n_pid_m = _ceildiv(c_m, PARENT_M)  # the parent tiles' grid
-        n_blocks = _ceildiv(c_n, PARENT_N)
+        n_pid_m = _ceildiv(c_m, BLOCK_M)  # the parent tiles' grid
+        n_blocks = _ceildiv(c_n, BLOCK_N)
         grid = _min(fx.Int32(n_work), fx.Int32(GRID_MAX))
         wg = fx.Int32(fx.block_idx.x)
         my_tiles = (fx.Int32(n_work) - wg + grid - fx.Int32(1)) // grid
@@ -121,25 +118,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
         B_K_STEP = 2 * 1024  # preshuffled (16, 16): a 16-row block spans 2 KB per 128 K
 
         def tile_coords(t):
-            """work item -> (tile_i, tile_j) in units of this kernel's tile. The parent tiles
-            are indexed in the XCD order of ``_xcd_swizzle``; a sub-tile launch keeps a
-            workgroup on its XCD's parents: item ``t = 8 q + x`` is sub-tile ``q % SUB_SPLIT``
-            of parent ``tile_off + 8 (q / SUB_SPLIT) + x`` (``tile_off`` a multiple of 8). A
-            negative / out-of-range index lands beyond M so its stores are dropped by the
-            buffer bounds."""
-            if const_expr(use_xcd_remap and SUB_SPLIT > 1):
-                q, x = _divmod_nonneg(t, 8)
-                p_intra, sub = _divmod_nonneg(q, SUB_SPLIT)
-                parent = fx.Int32(tile_off) + p_intra * 8 + x
-            else:
-                parent, sub = _divmod_nonneg(t, SUB_SPLIT)
-                parent = fx.Int32(tile_off) + parent
-            if const_expr(use_xcd_remap):
-                pi, pj = _xcd_swizzle(n_pid_m, n_blocks, parent)
-            else:
-                pi, pj = parent // n_blocks, parent % n_blocks
-            si, sj = _divmod_nonneg(sub, SUB_N)
-            return pi * SUB_M + si, pj * SUB_N + sj
+            return _xcd_swizzle(n_pid_m, n_blocks, fx.Int32(tile_off) + t)
 
         def tile_bases(ti, tj):
             """the g2s bases of a tile (row-major A, preshuffled W) and its scale groups"""
@@ -206,7 +185,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
             wave_id,
             N_TILES_A,
             N_TILES_B,
-            nt=store_nt,
+            nt=True,
         )
 
         # a step issues [ac0 (n_a) | bc0 (n_b) | bc1 (n_b) | ac1 (n_a)] loads per wave: at a
@@ -253,6 +232,8 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
             read_block,
             zero_acc=False,
             extra=None,
+            load_next=True,
+            read_next=True,
         ):
             """One K-step: this step's 48 MFMAs with, interleaved, the LDS reads for the next
             step, the global loads ``load`` of the step after (the resolved (a0, a1, b0,
@@ -272,42 +253,60 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
             _b1n = [None] * N_TILES_B
             a0_off, a1_off, b0_off, b1_off = load
             _scn = [None, None, None, None]
-            _rd_scn = _read_scale_thunks(read_block, _scn) if parity == 1 else []
+            _rd_scn = (
+                _read_scale_thunks(read_block, _scn)
+                if parity == 1 and read_next
+                else []
+            )
             _sc_gather = (
                 []
-                if parity == 1
+                if parity == 1 or not load_next
                 else [lambda: scale_gather.gather_soff(gather[0], gather[1])]
             )
             ex = extra if extra is not None else (lambda g, c00, c01: ())
 
-            wait_barrier(_MAIN_VMCNT)
+            wait_barrier(_MAIN_VMCNT if load_next else 0)
             il = _riffle(
-                _g2s_thunks(a_g2s, ac0, a0_off, N_TILES_A),
+                (_g2s_thunks(a_g2s, ac0, a0_off, N_TILES_A) if load_next else []),
                 _s2r_thunks(a_s2r, ac1, _a1, N_TILES_A, False),
             ) + list(ex(0, None, None))
             c00f = mfma.call(
                 a0f, b0f, c00f, saR0, sbC0, parity, interleave=il, zero_acc=zero_acc
             )
             il = _riffle(
-                _g2s_thunks(b_g2s, bc0, b0_off, N_TILES_B), list(ex(1, c00f, None))
+                (_g2s_thunks(b_g2s, bc0, b0_off, N_TILES_B) if load_next else []),
+                list(ex(1, c00f, None)),
             )
             c01f = mfma.call(
                 a0f, b1f_in, c01f, saR0, sbC1, parity, interleave=il, zero_acc=zero_acc
             )
             a1f = _a1
 
-            wait_barrier(_SEG2_VMCNT)
-            il = (_riffle(_g2s_thunks(b_g2s, bc1, b1_off, N_TILES_B), _s2r_thunks(a_s2r, an0, _a0n, N_TILES_A, False))
+            if const_expr(load_next):
+                wait_barrier(_SEG2_VMCNT)
+            else:
+                # Every operand DMA completed at this tail step's first barrier.
+                # No future writer reuses these immutable LDS slots.
+                rocdl.s_waitcnt(lgkmcnt=0)
+            il = (_riffle((_g2s_thunks(b_g2s, bc1, b1_off, N_TILES_B) if load_next else []), (_s2r_thunks(a_s2r, an0, _a0n, N_TILES_A, False) if read_next else []))
                   + _sc_gather + _rd_scn[:2] + list(ex(2, c00f, c01f)))  # fmt: skip
             c10f = mfma.call(
                 a1f, b0f, c10f, saR1, sbC0, parity, interleave=il, zero_acc=zero_acc
             )
-            a0nf = _a0n
+            a0nf = _a0n if read_next else a0f
             il = (
                 _riffle(
-                    _g2s_thunks(a_g2s, ac1, a1_off, N_TILES_A),
-                    _s2r_thunks(b_s2r, bn0, _b0n, N_TILES_B, True)
-                    + _s2r_thunks(b_s2r, bn1, _b1n, N_TILES_B, True),
+                    (_g2s_thunks(a_g2s, ac1, a1_off, N_TILES_A) if load_next else []),
+                    (
+                        _s2r_thunks(b_s2r, bn0, _b0n, N_TILES_B, True)
+                        if read_next
+                        else []
+                    )
+                    + (
+                        _s2r_thunks(b_s2r, bn1, _b1n, N_TILES_B, True)
+                        if read_next
+                        else []
+                    ),
                 )
                 + _rd_scn[2:]
                 + list(ex(3, c00f, c01f))
@@ -315,9 +314,13 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
             c11f = mfma.call(
                 a1f, b1f_in, c11f, saR1, sbC1, parity, interleave=il, zero_acc=zero_acc
             )
-            b0nf, b1nf = _b0n, _b1n
+            b0nf, b1nf = (_b0n, _b1n) if read_next else (b0f, b1f_in)
 
-            sc_next = (_scn[0], _scn[1], _scn[2], _scn[3]) if parity == 1 else sc
+            sc_next = (
+                (_scn[0], _scn[1], _scn[2], _scn[3])
+                if parity == 1 and read_next
+                else sc
+            )
             new_bufs = (an0, an1, ac0, ac1, bn0, bn1, bc0, bc1)
             return a0nf, b0nf, b1nf, sc_next, (c00f, c01f, c10f, c11f), new_bufs
 
@@ -391,7 +394,8 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
             [_R(x) for x in a0_frag] + [_R(x) for x in b0_frag] + [_R(x) for x in b1_frag] + _flat_sc(sc0)
             + [_R(x) for x in c10_prev] + [_R(x) for x in c11_prev] + [_R(fx.Int32(t0)), _R(fx.Int32(-1))]
         )  # fmt: skip
-        for jt, tstate in range(0, my_tiles, 1, init=tile_state):
+
+        def run_tile(tstate):
             off = 0
             a0f = list(tstate[off : off + n_a])
             off += n_a
@@ -448,7 +452,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
             ) // 3  # over the three groups before the new c11
             a0f, b0f, b1f, sc, accs, bufs = _one_step(
                 0, a0f, b0f, b1f, sc, accs, bufs0, _g2s_bases(bases, 2), (_gm0_s[1], 256), None, zero_acc=True,
-                extra=lambda g, c00, c01: prev_thunks[n_prev3 * g : n_prev3 * (g + 1)],
+                extra=None if single else lambda g, c00, c01: prev_thunks[n_prev3 * g : n_prev3 * (g + 1)],
             )  # fmt: skip
             # step 1: read block 1
             a0f, b0f, b1f, sc, accs, bufs = _one_step(
@@ -582,6 +586,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
                 _g2s_bases(bases_n, 0),
                 (_gm0_s[0], 0),
                 None,
+                load_next=not single,
             )
             # step K_ITERS - 1 (odd): loads of the next tile's step 1, read of its block 0;
             # this tile's c00 / c01 stored over the groups after their last MFMAs (c00: 1..3,
@@ -615,12 +620,22 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
                 None,
                 0,
                 extra=_last_extra,
+                load_next=not single,
+                read_next=not single,
             )
             new_tile_state = (
                 [_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
                 + [_R(x) for x in accs[2]] + [_R(x) for x in accs[3]] + [_R(t_next), _R(t_cur)]
             )  # fmt: skip
-            tstate = yield new_tile_state
+            return new_tile_state
+
+        if const_expr(single):
+            # A single CU round has no previous tile and drains its final
+            # two steps without loading the next tile.
+            tstate = run_tile(tile_state)
+        else:
+            for jt, tstate in range(0, my_tiles, 1, init=tile_state):
+                tstate = yield run_tile(tstate)
 
         # ---- epilogue: the last tile's c10 / c11 ----
         off = n_a + 2 * n_b + n_sc
@@ -648,9 +663,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
         n_work: fx.Int32,
         stream: fx.Stream,
     ):
-        """work items [tile_off, tile_off + n_work / SUB_SPLIT) of the parent grid
-        ceil(M / 256) x ceil(N / 256); the whole GEMM is (0, parents * SUB_SPLIT)"""
-        _ = keyed
+        """Launch a contiguous span of output tiles in XCD order."""
         grid_x = _min(n_work, fx.Int32(GRID_MAX))
         kernel_gemm(
             A, B_T, C, A_scale, B_scale, c_m, c_n, tile_off, n_work,
@@ -658,5 +671,4 @@ def compile_projection(n: int, K: int, grid_max: int = 256):
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
 
     launch.kernel_name = name
-    launch.sub_split = SUB_SPLIT
     return launch
