@@ -6,7 +6,8 @@ from sgl_amd_mono.minimax_m31.ops.attention.kernels import decode_fused as fused
 
 
 def test_decode_splits():
-    assert [fused.stock_chunks_for(rows) for rows in (32, 33, 64, 65, 128, 129)] == [
+    assert [fused.stock_chunks_for(rows) for rows in (1, 32, 33, 64, 65, 128, 129)] == [
+        8,
         8,
         4,
         4,

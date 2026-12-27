@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-chunk sparse decode with optional in-kernel selection.
+"""Sparse NVFP4 decode with one, two, four or eight chunks per row.
 
-Each row has its own cache-line-aligned counter and partial sums. The
-last arriving workgroup combines all splits and resets the counter.
-When splits span XCDs, drain writes before the system-scope atomic and
-bypass local caches on the read side. During replay each capture owns its
-scratch pair. Eager calls key it by device, stream and split count.
+A single chunk streams consecutive pages directly. For multiple chunks
+the grid keeps a row on one XCD. Its last workgroup combines partial sums
+and resets the cache-line-aligned counter. Each graph owns its scratch.
 """
 
 import functools
@@ -27,6 +25,11 @@ from ...common.warm_up import launcher
 from ...gemm import linear as mx_gemm
 from ..index_constants import score_width
 from .decode import (
+    _K_SC_OFF,
+    _LOG2E,
+    _SLAB_BYTES,
+    _V_PAY_OFF,
+    _V_SC_OFF,
     AGENT_SCOPE,
     BLK,
     HG,
@@ -35,11 +38,17 @@ from .decode import (
     NKS,
     NW,
     D,
+    _bfi,
+    _buf_load_off,
     _f16x2_e4m3,
+    _global_i64_i32_load,
     _mfma,
+    _msa_pair,
     _mxfp8_group,
+    _quad_lane,
     _xlane4,
     dequant_f16,
+    is_contiguous_slab,
     pack_f16,
 )
 from .index_topk import SEL_DWORDS
@@ -51,29 +60,12 @@ from .shared import _exp2, _maxf_nn, _perm
 
 SOURCES = kernel_sources(__name__)
 
-from .decode_frozen import (
-    _K_SC_OFF,
-    _LOG2E,
-    _SLAB_BYTES,
-    _V_PAY_OFF,
-    _V_SC_OFF,
-    _bfi,
-    _buf_load_off,
-    _global_i64_i32_load,
-    _msa_pair,
-    _quad_lane,
-    is_contiguous_slab,
-)
 
-_LN2 = 0.6931471805599453
 _PART_STRIDE_DW = (
     20  # 16 BF16-pair dwords + 2 (big, l_sum) dwords + 2 pad = 80 B/lane (16B aligned)
 )
 _CNT_STRIDE_DW = (
     32  # 128 B cache-line-isolated per-row counter (zero cross-XCD false sharing)
-)
-_SC0_SC1 = (
-    0x11  # gfx950 aux: bit0=sc0 (bypass vL1D) | bit4=sc1 (cross-XCD MALL/LLC coherent)
 )
 _SC0_L2 = (
     0x01  # gfx950 aux: bit0=sc0 (bypass vL1D, hit shared XCD-L2 when splits share XCD)
@@ -108,55 +100,15 @@ def _atomic_l2_xchg(addr_i64, value):
     )
 
 
-def _log2(x):
-    return fx.Float32(
-        _llvm.inline_asm(
-            T.f32,
-            [fx.as_ir_value(fx.Float32(x))],
-            "v_log_f32 $0, $1",
-            "=v,v",
-            has_side_effects=False,
-        )
-    )
-
-
-def _atomic_sys_add(addr_i64, value):
-    """Cross-XCD / system-coherent atomicrmw add (gfx950 emits `global_atomic_add ... sc0 sc1`, DF098000)."""
-    return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
-            _global_i32_ptr(addr_i64).llvm_ptr,
-            fx.Int32(value).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="",
-            alignment=4,
-        ).result
-    )
-
-
-def _atomic_sys_xchg(addr_i64, value):
-    """Cross-XCD / system-coherent atomicrmw xchg (gfx950 emits `global_atomic_swap ... sc1`, DF008000)."""
-    return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.xchg,
-            _global_i32_ptr(addr_i64).llvm_ptr,
-            fx.Int32(value).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="",
-            alignment=4,
-        ).result
-    )
-
-
 def stock_chunks_for(batch_size: int, max_topk: int = 16) -> int:
-    target = max(1, min(max_topk, 256 // max(1, batch_size)))
+    target = max(1, min(8, max_topk, 256 // max(1, batch_size)))
     return 1 << (target.bit_length() - 1)
 
 
 def alloc_fused_scratch(max_rows: int, splits: int, device):
     """Allocate dedicated per-graph / per-stream scratch buffers `(part, cnt)`.
     Each row's arrival counter sits on its own 128-byte cache line (`shape=(max_rows, 32)`),
-    zero-initialized once and self-reset via cross-XCD coherent `global_atomic_swap ... sc1`.
+    zero-initialized once and reset by the last arriving workgroup.
     """
     part = torch.empty(
         (max_rows * splits * 64 * _PART_STRIDE_DW,), dtype=torch.int32, device=device
@@ -189,20 +141,17 @@ def compile_fused_sparse_decode(
     single_slab: bool = True,
     quant: bool = True,
     select16: bool = False,
-    fast_merge: bool = False,
 ):
     keyed = key_tuple(locals(), SOURCES)
     assert splits in (1, 2, 4, 8)
     XCDS = 8
-    ROWS_PER_XCD = 1 if (fast_merge and splits in (4, 8)) else (4 if splits == 8 else 8)
-    PART_CM = _SC0_L2 if (fast_merge and splits > 1) else _SC0_SC1
+    ROWS_PER_XCD = 1 if splits in (4, 8) else 8
     RAW = 20
     name = (
         f"m31_fused_s{splits}"
         + ("_slab" if single_slab else "_4buf")
         + ("_mxfp8" if quant else "_bf16")
         + ("_sel16" if select16 else "")
-        + ("_fm1" if fast_merge else "")
     )
 
     if select16:
@@ -410,7 +359,9 @@ def compile_fused_sparse_decode(
                 c_hi = c_start + chunk
                 c_end = (c_hi < real_topk).select(c_hi, real_topk)
             c_tok = blk * BLK
-            ok = (lane >= c_start) & (lane < c_end) & (blk >= 0) & (c_tok < seq_len)
+            ok = (lane < c_end) & (blk >= 0) & (c_tok < seq_len)
+            if const_expr(splits > 1):
+                ok = ok & (lane >= c_start)
 
             r2t_idx = fx.Int64(sid) * fx.Int64(i32_stride_r2t_b) + fx.Int64(
                 ok.select(c_tok, fx.Int32(0))
@@ -719,7 +670,9 @@ def compile_fused_sparse_decode(
                 _, _, nv_a = offs_of(slot_at(rem))
                 rem_b = rem & (rem - fx.Int64(1))
                 pb0, pb1, nv_b = offs_of(slot_at(rem_b))
-                if const_expr(fast_merge):
+                # One chunk reuses the safe slot for an empty mask. Keeping
+                # the next two loads unconditional avoids divergent waits.
+                if const_expr(splits > 1):
                     raw_b = [fx.Int32(0) for _ in range_constexpr(RAW)]
                     if rem_b != fx.Int64(0):
                         raw_b = load_block(pb0, pb1)
@@ -731,15 +684,6 @@ def compile_fused_sparse_decode(
                     if rem_n != fx.Int64(0):
                         raw_n = load_block(pn0, pn1)
                     fx.rocdl.sched_barrier(0)
-                    vf_a = dequant_v(raw_a, nv_a)
-                    res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
-                    m_t, l_t, o_t = res[0], res[1], res[2]
-                    live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
-                    kf_b = dequant_k(raw_b)
-                    vf_b = dequant_v(raw_b, nv_b)
-                    res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
-                    m_t, l_t, o_t = res[0], res[1], res[2]
-                    state = [rem_n, m_t, l_t] + o_t + raw_n
                 else:
                     raw_b = load_block(pb0, pb1)
                     fx.rocdl.sched_barrier(0)
@@ -749,15 +693,15 @@ def compile_fused_sparse_decode(
                     fx.rocdl.sched_barrier(0)
                     raw_n = load_block(pn0, pn1)
                     fx.rocdl.sched_barrier(0)
-                    vf_a = dequant_v(raw_a, nv_a)
-                    res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
-                    m_t, l_t, o_t = res[0], res[1], res[2]
-                    live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
-                    kf_b = dequant_k(raw_b)
-                    vf_b = dequant_v(raw_b, nv_b)
-                    res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
-                    m_t, l_t, o_t = res[0], res[1], res[2]
-                    state = [rem_n, m_t, l_t] + o_t + raw_n
+                vf_a = dequant_v(raw_a, nv_a)
+                res = attend(kf_a, vf_a, nv_a, fx.Int32(1), m_t, l_t, o_t)
+                m_t, l_t, o_t = res[0], res[1], res[2]
+                live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
+                kf_b = dequant_k(raw_b)
+                vf_b = dequant_v(raw_b, nv_b)
+                res = attend(kf_b, vf_b, nv_b, live_b, m_t, l_t, o_t)
+                m_t, l_t, o_t = res[0], res[1], res[2]
+                state = [rem_n, m_t, l_t] + o_t + raw_n
                 results = yield [fx.as_ir_value(x) for x in state]
 
             ml = smem.ml.ptr
@@ -833,46 +777,30 @@ def compile_fused_sparse_decode(
                         arg_part, num_records_bytes=i64_part_bytes
                     )
                     p_lane = ((row * splits + cid) * 64 + lane) * _PART_STRIDE_DW
-                    # 1. Partial stores (XCD-L2 sc0 when fast_merge pins all splits of row to 1 XCD, else MALL sc0|sc1)
+                    # Publish each split to the XCD-local L2 before taking a ticket.
                     for e in range_constexpr(4):
                         val = Vec.from_elements(words[4 * e : 4 * e + 4], fx.Int32)
                         buffer_ops.buffer_store(
-                            val, pr_buf, p_lane + e * 4, cache_modifier=PART_CM
+                            val, pr_buf, p_lane + e * 4, cache_modifier=_SC0_L2
                         )
-                    if const_expr(fast_merge):
-                        big_s = has.select(big, neg_inf)
-                        l_s = has.select(l_sum, fx.Float32(0.0))
-                        buffer_ops.buffer_store(
-                            Vec.from_elements(
-                                [big_s.bitcast(fx.Int32), l_s.bitcast(fx.Int32)],
-                                fx.Int32,
-                            ),
-                            pr_buf,
-                            p_lane + 16,
-                            cache_modifier=PART_CM,
-                        )
-                    else:
-                        lse = has.select(
-                            (big + _log2(has.select(l_sum, fx.Float32(1.0))))
-                            * fx.Float32(_LN2),
-                            neg_inf,
-                        )
-                        buffer_ops.buffer_store(
-                            lse.bitcast(fx.Int32),
-                            pr_buf,
-                            p_lane + 16,
-                            cache_modifier=PART_CM,
-                        )
+                    big_s = has.select(big, neg_inf)
+                    l_s = has.select(l_sum, fx.Float32(0.0))
+                    buffer_ops.buffer_store(
+                        Vec.from_elements(
+                            [big_s.bitcast(fx.Int32), l_s.bitcast(fx.Int32)],
+                            fx.Int32,
+                        ),
+                        pr_buf,
+                        p_lane + 16,
+                        cache_modifier=_SC0_L2,
+                    )
                     # 2. Drain partial stores + release fence before ticket atomic
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="workgroup")
                     fx.rocdl.sched_barrier(0)
                     cnt_addr = arg_cnt + fx.Int64(row) * fx.Int64(_CNT_STRIDE_DW * 4)
                     if lane == 0:
-                        if const_expr(fast_merge):
-                            smem.ticket.ptr[0] = _atomic_l2_add(cnt_addr, 1)
-                        else:
-                            smem.ticket.ptr[0] = _atomic_sys_add(cnt_addr, 1)
+                        smem.ticket.ptr[0] = _atomic_l2_add(cnt_addr, 1)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.rocdl.s_waitcnt(lgkmcnt=0)
                     if (
@@ -886,120 +814,66 @@ def compile_fused_sparse_decode(
                             _llvm.AtomicOrdering.acquire, syncscope="workgroup"
                         )
                         fx.rocdl.sched_barrier(0)
-                        if const_expr(fast_merge):
-                            mls = [
-                                fx.Vector(
-                                    buffer_ops.buffer_load(
-                                        pr_buf,
-                                        ((row * splits + sp) * 64 + lane)
-                                        * _PART_STRIDE_DW
-                                        + 16,
-                                        vec_width=2,
-                                        dtype=fx.Int32,
-                                        cache_modifier=PART_CM,
-                                    )
+                        mls = [
+                            fx.Vector(
+                                buffer_ops.buffer_load(
+                                    pr_buf,
+                                    ((row * splits + sp) * 64 + lane) * _PART_STRIDE_DW
+                                    + 16,
+                                    vec_width=2,
+                                    dtype=fx.Int32,
+                                    cache_modifier=_SC0_L2,
                                 )
-                                for sp in range_constexpr(splits)
-                            ]
-                            bigs = [
-                                fx.Int32(mls[sp][0]).bitcast(fx.Float32)
-                                for sp in range_constexpr(splits)
-                            ]
-                            ls_sp = [
-                                fx.Int32(mls[sp][1]).bitcast(fx.Float32)
-                                for sp in range_constexpr(splits)
-                            ]
-                            if const_expr(splits == 2):
-                                top = _maxf_nn(bigs[0], bigs[1])
-                                ew = [
-                                    ls_sp[sp] * _exp2(bigs[sp] - top)
-                                    for sp in range_constexpr(2)
-                                ]
-                                wsum = ew[0] + ew[1]
-                            elif const_expr(splits == 4):
-                                top = _maxf_nn(
-                                    _maxf_nn(bigs[0], bigs[2]),
-                                    _maxf_nn(bigs[1], bigs[3]),
-                                )
-                                ew = [
-                                    ls_sp[sp] * _exp2(bigs[sp] - top)
-                                    for sp in range_constexpr(4)
-                                ]
-                                wsum = (ew[0] + ew[2]) + (ew[1] + ew[3])
-                            else:
-                                top = _maxf_nn(
-                                    _maxf_nn(
-                                        _maxf_nn(bigs[0], bigs[4]),
-                                        _maxf_nn(bigs[2], bigs[6]),
-                                    ),
-                                    _maxf_nn(
-                                        _maxf_nn(bigs[1], bigs[5]),
-                                        _maxf_nn(bigs[3], bigs[7]),
-                                    ),
-                                )
-                                ew = [
-                                    ls_sp[sp] * _exp2(bigs[sp] - top)
-                                    for sp in range_constexpr(8)
-                                ]
-                                wsum = ((ew[0] + ew[4]) + (ew[2] + ew[6])) + (
-                                    (ew[1] + ew[5]) + (ew[3] + ew[7])
-                                )
-                            inv_wsum = (wsum > fx.Float32(0.0)).select(
-                                fx.Float32(1.0) / wsum, fx.Float32(0.0)
                             )
-                            ws = [ew[sp] * inv_wsum for sp in range_constexpr(splits)]
-                        else:
-                            lses = [
-                                fx.Int32(
-                                    buffer_ops.buffer_load(
-                                        pr_buf,
-                                        ((row * splits + sp) * 64 + lane)
-                                        * _PART_STRIDE_DW
-                                        + 16,
-                                        vec_width=1,
-                                        dtype=fx.Int32,
-                                        cache_modifier=PART_CM,
-                                    )
-                                ).bitcast(fx.Float32)
-                                for sp in range_constexpr(splits)
+                            for sp in range_constexpr(splits)
+                        ]
+                        bigs = [
+                            fx.Int32(mls[sp][0]).bitcast(fx.Float32)
+                            for sp in range_constexpr(splits)
+                        ]
+                        ls_sp = [
+                            fx.Int32(mls[sp][1]).bitcast(fx.Float32)
+                            for sp in range_constexpr(splits)
+                        ]
+                        if const_expr(splits == 2):
+                            top = _maxf_nn(bigs[0], bigs[1])
+                            ew = [
+                                ls_sp[sp] * _exp2(bigs[sp] - top)
+                                for sp in range_constexpr(2)
                             ]
-                            if const_expr(splits == 2):
-                                lmax = _maxf_nn(lses[0], lses[1])
-                                ew = [
-                                    _exp2((lses[sp] - lmax) * fx.Float32(_LOG2E))
-                                    for sp in range_constexpr(2)
-                                ]
-                                wsum = ew[0] + ew[1]
-                            elif const_expr(splits == 4):
-                                lmax = _maxf_nn(
-                                    _maxf_nn(lses[0], lses[2]),
-                                    _maxf_nn(lses[1], lses[3]),
-                                )
-                                ew = [
-                                    _exp2((lses[sp] - lmax) * fx.Float32(_LOG2E))
-                                    for sp in range_constexpr(4)
-                                ]
-                                wsum = (ew[0] + ew[2]) + (ew[1] + ew[3])
-                            else:
-                                # splits == 8: exact Gluon _merge_lse_layout lane reduction (xor 4, xor 2, xor 1)
-                                lmax = _maxf_nn(
-                                    _maxf_nn(
-                                        _maxf_nn(lses[0], lses[4]),
-                                        _maxf_nn(lses[2], lses[6]),
-                                    ),
-                                    _maxf_nn(
-                                        _maxf_nn(lses[1], lses[5]),
-                                        _maxf_nn(lses[3], lses[7]),
-                                    ),
-                                )
-                                ew = [
-                                    _exp2((lses[sp] - lmax) * fx.Float32(_LOG2E))
-                                    for sp in range_constexpr(8)
-                                ]
-                                wsum = ((ew[0] + ew[4]) + (ew[2] + ew[6])) + (
-                                    (ew[1] + ew[5]) + (ew[3] + ew[7])
-                                )
-                            ws = [ew[sp] / wsum for sp in range_constexpr(splits)]
+                            wsum = ew[0] + ew[1]
+                        elif const_expr(splits == 4):
+                            top = _maxf_nn(
+                                _maxf_nn(bigs[0], bigs[2]),
+                                _maxf_nn(bigs[1], bigs[3]),
+                            )
+                            ew = [
+                                ls_sp[sp] * _exp2(bigs[sp] - top)
+                                for sp in range_constexpr(4)
+                            ]
+                            wsum = (ew[0] + ew[2]) + (ew[1] + ew[3])
+                        else:
+                            top = _maxf_nn(
+                                _maxf_nn(
+                                    _maxf_nn(bigs[0], bigs[4]),
+                                    _maxf_nn(bigs[2], bigs[6]),
+                                ),
+                                _maxf_nn(
+                                    _maxf_nn(bigs[1], bigs[5]),
+                                    _maxf_nn(bigs[3], bigs[7]),
+                                ),
+                            )
+                            ew = [
+                                ls_sp[sp] * _exp2(bigs[sp] - top)
+                                for sp in range_constexpr(8)
+                            ]
+                            wsum = ((ew[0] + ew[4]) + (ew[2] + ew[6])) + (
+                                (ew[1] + ew[5]) + (ew[3] + ew[7])
+                            )
+                        inv_wsum = (wsum > fx.Float32(0.0)).select(
+                            fx.Float32(1.0) / wsum, fx.Float32(0.0)
+                        )
+                        ws = [ew[sp] * inv_wsum for sp in range_constexpr(splits)]
                         m_words = []
                         for e in range_constexpr(4):
                             chunks_e = [
@@ -1011,7 +885,7 @@ def compile_fused_sparse_decode(
                                         + e * 4,
                                         vec_width=4,
                                         dtype=fx.Int32,
-                                        cache_modifier=PART_CM,
+                                        cache_modifier=_SC0_L2,
                                     )
                                 )
                                 for sp in range_constexpr(splits)
@@ -1086,10 +960,7 @@ def compile_fused_sparse_decode(
                         )
                         fx.rocdl.sched_barrier(0)
                         if lane == 0:
-                            if const_expr(fast_merge):
-                                _atomic_l2_xchg(cnt_addr, 0)
-                            else:
-                                _atomic_sys_xchg(cnt_addr, 0)
+                            _atomic_l2_xchg(cnt_addr, 0)
                         fx.rocdl.s_waitcnt(vmcnt=0)
 
     @flyc.jit
@@ -1210,9 +1081,7 @@ def flash_decode_nvfp4_fused(
     batch_size = q.shape[0]
     max_topk = topk_idx.shape[2]
     quant = out_quant == "mxfp8_o"
-    splits = (
-        min(8, stock_chunks_for(batch_size, max_topk)) if splits is None else splits
-    )
+    splits = stock_chunks_for(batch_size, max_topk) if splits is None else splits
     assert splits in (1, 2, 4, 8), (
         f"Unsupported splits={splits} for batch_size={batch_size}"
     )
@@ -1276,7 +1145,6 @@ def flash_decode_nvfp4_fused(
         single_slab=single_slab,
         quant=quant,
         select16=select16,
-        fast_merge=True,
     )
     run_compiled(
         exe,

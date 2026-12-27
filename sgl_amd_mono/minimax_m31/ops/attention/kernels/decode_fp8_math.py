@@ -3,8 +3,6 @@
 """Convert NVFP4 K fragments to FP8 pairs for the gfx950 sparse decoder."""
 
 import flydsl.expr as fx
-from flydsl._mlir import ir as _ir
-from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
@@ -26,27 +24,6 @@ def _mfma_fp8(a, b, acc):
         fx.rocdl.mfma_f32_16x16x32_fp8_fp8(
             Vec.make_type(4, fx.Float32), [a, b, acc, 0, 0, 0]
         )
-    )
-
-
-def _mfma128(a8, b8, acc):
-    """v_mfma_scale_f32_16x16x128_f8f6f4 on e4m3 A / B (8 dwords per lane) with unit scales."""
-    zero = fx.as_ir_value(fx.Int32(0))
-    e4m3 = _ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
-    sel = _ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0)
-    return Vec(
-        _rocdl_ops.mfma_scale_f32_16x16x128_f8f6f4(
-            Vec.make_type(4, fx.Float32),
-            fx.as_ir_value(a8),
-            fx.as_ir_value(b8),
-            fx.as_ir_value(acc),
-            e4m3,
-            e4m3,
-            sel,
-            zero,
-            sel,
-            zero,
-        ).result
     )
 
 

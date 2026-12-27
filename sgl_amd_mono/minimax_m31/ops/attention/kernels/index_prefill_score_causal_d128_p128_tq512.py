@@ -38,10 +38,9 @@ from .index_prefill import (
     TILE_Q,
     _asm_void,
     _dequant8,
-    _mfma_fp8_16x16x128,
     _xlane_max4_pair,
 )
-from .shared import _perm
+from .shared import _mfma_fp8_16x16x128, _perm
 
 SOURCES = kernel_sources(__name__)
 

@@ -33,7 +33,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
 from ...common.device import _as_f32, _global_i32_ptr, _maxf_nn, _pack8
-from .shared import _perm
+from .shared import _mfma_fp8_16x16x128, _perm
 
 SOURCES = kernel_sources(__name__)
 
@@ -115,23 +115,6 @@ def page_lookup(arg_bt, bt_row, end):
 
 def _bits(f):
     return fx.Float32(f).bitcast(fx.Int32)
-
-
-def _mfma_fp8_16x16x128(a8, b8, acc4):
-    """``v_mfma_f32_16x16x128_f8f6f4`` (e4m3 x e4m3, f32 accumulate, container FlyDSL native)."""
-    zero = fx.as_ir_value(fx.Int32(0))
-    args = [
-        fx.as_ir_value(a8),
-        fx.as_ir_value(b8),
-        fx.as_ir_value(acc4),
-        0,
-        0,
-        0,
-        zero,
-        0,
-        zero,
-    ]
-    return Vec(fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(T.vec(4, T.f32), args))
 
 
 def _permlane_swap(op, d_a, d_b):

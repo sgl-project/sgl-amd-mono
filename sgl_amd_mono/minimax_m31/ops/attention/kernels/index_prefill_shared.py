@@ -106,38 +106,25 @@ def _fp8_pair(w, sv):
 
 
 def _mfma_f16_32x32x16(a8, b8, acc16):
-    """``v_mfma_f32_32x32x16_f16``: lane (r, h) gets D[8 (i // 4) + 4 h + i % 4][r]"""
-    return Vec(
-        _rocdl_ops.mfma_f32_32x32x16_f16_(
-            Vec.make_type(16, fx.Float32),
-            fx.as_ir_value(a8),
-            fx.as_ir_value(b8),
-            fx.as_ir_value(acc16),
-            0,
-            0,
-            _mlir_ir.Attribute.parse("#rocdl<mfma_perm_b none>"),
-        )
-    )
+    args = [fx.as_ir_value(a8), fx.as_ir_value(b8), fx.as_ir_value(acc16), 0, 0, 0]
+    return Vec(fx.rocdl.mfma_f32_32x32x16_f16(Vec.make_type(16, fx.Float32), args))
 
 
 def _mfma_fp8_32x32x64(a8, b8, acc16):
-    """``v_mfma_f32_32x32x64_f8f6f4`` (e4m3 x e4m3), same lane layout as ``_mfma_f16_32x32x16``"""
     zero = fx.as_ir_value(fx.Int32(0))
-    e4m3 = _mlir_ir.Attribute.parse("#rocdl<matrix_format fp8_e4m3>")
-    opsel0 = _mlir_ir.IntegerAttr.get(_mlir_ir.IntegerType.get_signless(32), 0)
+    args = [
+        fx.as_ir_value(a8),
+        fx.as_ir_value(b8),
+        fx.as_ir_value(acc16),
+        0,
+        0,
+        0,
+        zero,
+        0,
+        zero,
+    ]
     return Vec(
-        _rocdl_ops.mfma_scale_f32_32x32x64_f8f6f4_(
-            Vec.make_type(16, fx.Float32),
-            fx.as_ir_value(a8),
-            fx.as_ir_value(b8),
-            fx.as_ir_value(acc16),
-            e4m3,
-            e4m3,
-            opsel0,
-            zero,
-            opsel0,
-            zero,
-        )
+        fx.rocdl.mfma_scale_f32_32x32x64_f8f6f4(Vec.make_type(16, fx.Float32), args)
     )
 
 

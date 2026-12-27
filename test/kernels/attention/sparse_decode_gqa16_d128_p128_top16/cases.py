@@ -7,31 +7,18 @@ CASES = {"multi_split": 32, "single": 240, "tail": 264, "group": 712}
 def check(rows):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.kernels import decode_fp8 as fp8
-    from sgl_amd_mono.minimax_m31.ops.attention.kernels import decode_frozen as single
-    from sgl_amd_mono.minimax_m31.ops.attention.kernels import decode_fused as fused
+    from sgl_amd_mono.minimax_m31.ops.attention.api import SparseDecodePlan
 
     from .reference import fill_pages, inputs
 
     args = inputs(rows, "cuda")
     q, k, v = args[:3]
-    assert single.can_use_sparse_decode(q, k, v, args[7], 128)
-    assert single.is_contiguous_slab(k, v)
-    scratch = None
-    if rows >= 257:
-        fn = fp8.flash_decode_nvfp4_fp8
-        scratch = fp8.maybe_alloc_fp8_scratch(rows, q.device)
-    elif fused.stock_chunks_for(rows) > 1:
-        fn = fused.flash_decode_nvfp4_fused
-        scratch = fused.alloc_fused_scratch(
-            rows, fused.stock_chunks_for(rows), q.device
-        )
-    else:
-        fn = single.flash_decode_nvfp4
-    kwargs = dict(scratch_bufs=scratch) if scratch is not None else {}
+    plan = SparseDecodePlan(rows)
+    assert plan.can_use_sparse_decode(q, k, v, args[7], 128)
+    assert plan.is_contiguous_slab(k, v)
     for sign in (1, -1):
         fill_pages(v, sign)
-        out = fn(*args, **kwargs)
+        out = plan(*args)
         torch.testing.assert_close(out, torch.full_like(q, sign), atol=0, rtol=0)
-        if scratch is not None:
-            assert torch.count_nonzero(scratch[1]).item() == 0
+        if plan.scratch is not None:
+            assert torch.count_nonzero(plan.scratch[1]).item() == 0

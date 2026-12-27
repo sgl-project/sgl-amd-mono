@@ -25,6 +25,11 @@ from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from ...gemm import linear as mx_gemm
 from .decode import (
+    _K_SC_OFF,
+    _LOG2E,
+    _SLAB_BYTES,
+    _V_PAY_OFF,
+    _V_SC_OFF,
     AGENT_SCOPE,
     BLK,
     HG,
@@ -35,33 +40,25 @@ from .decode import (
     PART_F,
     D,
     _bits,
+    _buf_load_off,
     _global_atomic_add,
+    _global_i64_i32_load,
     _mxfp8_group,
     _pk_fp8,
+    _quad_lane,
     _xlane4,
+    is_contiguous_slab,
 )
 from .decode_device import initialize_xcd_topology, nvfp4_e4m3_lut
 from .decode_fp8_math import (
     P_SCALE,
     REF_SPAN,
     _k_fp8x8,
-    _mfma128,
     _mfma_fp8,
     _pack_fp8x8,
     _q_fp8x8,
 )
-from .decode_frozen import (
-    _K_SC_OFF,
-    _LOG2E,
-    _SLAB_BYTES,
-    _V_PAY_OFF,
-    _V_SC_OFF,
-    _buf_load_off,
-    _global_i64_i32_load,
-    _quad_lane,
-    is_contiguous_slab,
-)
-from .shared import _exp2, _maxf_nn, _perm
+from .shared import _exp2, _maxf_nn, _mfma_fp8_16x16x128, _perm
 
 SOURCES = kernel_sources(__name__)
 
@@ -489,7 +486,7 @@ def compile_sglang_fp8_sparse_decode(
             def attend(kf, vf, cur_nv, live, m_t, r_t, l_t, o_t):
                 a = []
                 for st in range_constexpr(2):
-                    acc = _mfma128(kf[st], q8, zero4)
+                    acc = _mfma_fp8_16x16x128(kf[st], q8, zero4)
                     a += [acc[e] for e in range_constexpr(4)]
                 dead = live == fx.Int32(0)
                 partial = cur_nv < fx.Int32(BLK)
@@ -1182,7 +1179,7 @@ def compile_sglang_fp8_sparse_quad(quant: bool = True):
                     qf = q_all[t]
                     a = []
                     for st in range_constexpr(2):
-                        acc = _mfma128(_join4(kf[st]), _join4(qf), zero4)
+                        acc = _mfma_fp8_16x16x128(_join4(kf[st]), _join4(qf), zero4)
                         a += [acc[e] for e in range_constexpr(4)]
                     if page == diag[t]:
                         a = [
@@ -1757,7 +1754,9 @@ def compile_sglang_fp8_sparse_group(
                         qf = q_all[t]
                         a = []
                         for st in range_constexpr(2):
-                            acc_k = _mfma128(_join4(kf[st]), _join4(qf), zero4)
+                            acc_k = _mfma_fp8_16x16x128(
+                                _join4(kf[st]), _join4(qf), zero4
+                            )
                             a += [acc_k[e] for e in range_constexpr(4)]
                         if page == diag[t]:
                             a = [

@@ -8,6 +8,26 @@ from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
+
+
+def _mfma_fp8_16x16x128(a8, b8, acc4):
+    """``v_mfma_f32_16x16x128_f8f6f4`` (e4m3 x e4m3, f32 accumulate, container FlyDSL native)."""
+    zero = fx.as_ir_value(fx.Int32(0))
+    args = [
+        fx.as_ir_value(a8),
+        fx.as_ir_value(b8),
+        fx.as_ir_value(acc4),
+        0,
+        0,
+        0,
+        zero,
+        0,
+        zero,
+    ]
+    return Vec(
+        fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(Vec.make_type(4, fx.Float32), args)
+    )
 
 
 def _atomic_add(addr, v):

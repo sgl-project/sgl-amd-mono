@@ -24,8 +24,8 @@ from ...common import buffer_ops
 from ...common.device import _maxf_nn
 from ...common.warm_up import launcher
 from .index_decode import NT, PAGE_BYTES, PAGE_CODES, _xlane_max4
-from .index_prefill import PERM_EVEN, PERM_ODD, _dequant8, _mfma_fp8_16x16x128
-from .shared import _perm
+from .index_prefill import PERM_EVEN, PERM_ODD, _dequant8
+from .shared import _mfma_fp8_16x16x128, _perm
 
 SOURCES = kernel_sources(__name__)
 

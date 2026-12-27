@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax M3.1 local attention operations."""
 
+from .kernels import decode
 from .kernels import decode_fp8 as fp8
-from .kernels import decode_frozen as single
 from .kernels import decode_fused as fused
 
 
 class SparseDecodePlan:
-    is_contiguous_slab = staticmethod(single.is_contiguous_slab)
-    can_use_sparse_decode = staticmethod(single.can_use_sparse_decode)
+    is_contiguous_slab = staticmethod(decode.is_contiguous_slab)
+    can_use_sparse_decode = staticmethod(decode.can_use_sparse_decode)
 
     def __init__(self, rows: int):
         self.rows = rows
@@ -50,9 +50,9 @@ class SparseDecodePlan:
                 return fp8.flash_decode_nvfp4_fp8(
                     q, *metadata, scratch_bufs=self.scratch
                 )
-            return single.flash_decode_nvfp4(q, *metadata)
+            return fused.flash_decode_nvfp4_fused(q, *metadata, splits=1)
 
-        splits = min(8, self.chunks)
+        splits = self.chunks
         if self.scratch is None:
             self.scratch = fused.alloc_fused_scratch(rows, splits, device)
         return fused.flash_decode_nvfp4_fused(

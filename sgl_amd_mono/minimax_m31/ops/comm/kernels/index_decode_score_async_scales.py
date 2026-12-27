@@ -37,7 +37,6 @@ from ...attention.kernels.index_prefill import (
     PERM_ODD,
     _bits,
     _dequant8,
-    _mfma_fp8_16x16x128,
     _xlane_max4_pair,
 )
 from ...attention.kernels.index_topk import SEL_DWORDS
@@ -45,7 +44,7 @@ from ...attention.kernels.index_topk_top16_indices_p128_wave4 import (
     CAND_DWORDS,
     row_top16_w4,
 )
-from ...attention.kernels.shared import _perm
+from ...attention.kernels.shared import _mfma_fp8_16x16x128, _perm
 from ...common import buffer_ops
 from ...common.device import _global_i32_ptr, _maxf_nn, _pack8
 from ...common.guards import check_peer
