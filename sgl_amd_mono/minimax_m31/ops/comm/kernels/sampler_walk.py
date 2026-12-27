@@ -28,7 +28,7 @@ from ...common import peers as ipc
 from ...common.device import _i32, _log_normal, _lshr, _swap
 from ..owner_exchange import FLAG_BYTES
 from ..sampler_walk_constants import NO_INDEX, V_SHARD, V_TOTAL, R
-from .sampler import SLOT_BYTES, SYS, _read_flag, _sel4
+from .shared import SYS, _read_sequence, _sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -36,6 +36,7 @@ F, I = fx.Float32, fx.Int32
 NEG_INF = float("-inf")
 GRID_WGS = 256
 MAX_BS = 16
+SLOT_BYTES = MAX_BS * 8  # One (score, index) pair per row.
 NT = 256
 N_TILES = (V_SHARD + 63) // 64  # 782
 ITERS = (N_TILES + GRID_WGS - 1) // GRID_WGS  # 4
@@ -453,7 +454,7 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
             ipc.wait_until(
                 _sel4(i32_rank, f0, f1, f2, f3) + fx.Int64(FLAG_BYTES),
                 flag,
-                _read_flag,
+                _read_sequence,
                 seq,
                 signed=True,
             )

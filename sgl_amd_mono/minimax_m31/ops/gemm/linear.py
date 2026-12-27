@@ -228,36 +228,12 @@ def _reduce_launcher(_constexprs):
     return exe
 
 
+@dataclasses.dataclass(slots=True)
 class SkPartials:
-    """Split-K partials consumed by a fused epilogue or standalone reduce."""
+    """Split-K accumulators consumed by the fused QKV epilogue."""
 
-    __slots__ = ("tmp", "split_k", "m", "n", "out_dtype")
-
-    def __init__(self, tmp, split_k, m, n, out_dtype):
-        self.tmp = tmp
-        self.split_k = split_k
-        self.m = m
-        self.n = n
-        self.out_dtype = out_dtype
-
-    def materialize(self) -> torch.Tensor:
-        from ..common.launch import ptr_arg, run_compiled
-
-        name = "bf16" if self.out_dtype == torch.bfloat16 else "fp16"
-        out = torch.empty(
-            (self.m, self.n), dtype=self.out_dtype, device=self.tmp.device
-        )
-        run_compiled(
-            _reduce_launcher((self.split_k, name)),
-            ptr_arg(self.tmp),
-            ptr_arg(out),
-            (self.m * self.n) // 2,
-            self.m * self.n,
-            torch.cuda.current_stream(),
-            self.split_k,
-            name,
-        )
-        return out
+    tmp: torch.Tensor
+    split_k: int
 
 
 def preshuffle_mxfp8_weight(
@@ -762,7 +738,7 @@ def _launch_decode(
         m, activation_scale.numel() * activation_scale.element_size(), n_mb, grid, stream,
     )  # fmt: skip
     if defer_reduce:
-        return SkPartials(tmp, config.split_k, m, n, out.dtype)
+        return SkPartials(tmp, config.split_k)
     run_compiled(
         _reduce_launcher((config.split_k, "bf16")), ptr_arg(tmp), ptr_arg(out),
         (m * n) // 2, m * n, stream, config.split_k, "bf16",

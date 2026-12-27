@@ -12,6 +12,7 @@ from ...common import buffer_ops
 from ...common.device import _as_f32, _global_i32_ptr, _gptr, pk_bf16
 
 WORLD = 4
+SYS = 0x11
 
 
 def _add_ftz(a, b):
@@ -34,6 +35,10 @@ def _flag_add(addr_i64, v):
             alignment=4,
         ).result
     )
+
+
+def _read_sequence(addr):
+    return _flag_add(addr, 0)
 
 
 def _flag_read(addr):

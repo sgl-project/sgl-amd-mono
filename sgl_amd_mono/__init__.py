@@ -285,8 +285,8 @@ OPERATORS = {
     "minimax_m31.sample_rows": "sgl_amd_mono.minimax_m31.ops.sampling.sample_rows:prepare",
     "minimax_m31.sparse_attention": "sgl_amd_mono.minimax_m31.ops.attention.sparse:prepare",
     "minimax_m31.top_p": "sgl_amd_mono.minimax_m31.ops.sampling.top_p:prepare",
+    "minimax_m31.verify_exchange": "sgl_amd_mono.minimax_m31.ops.comm.vocab_exchange:prepare",
     "minimax_m31.verify_index": "sgl_amd_mono.minimax_m31.ops.comm.verify:prepare",
-    "minimax_m31.vocab_exchange": "sgl_amd_mono.minimax_m31.ops.comm.vocab_exchange:prepare",
     "minimax_m31.vocab_gather": "sgl_amd_mono.minimax_m31.ops.comm.vocab_gather:prepare",
 }
 

@@ -12,10 +12,11 @@ from ..common.launch import run_compiled
 from .kernels.sampler_walk import (
     GRID_WGS,
     MAX_BS,
+    SLOT_BYTES,
     compile_markov_tp4_ipc_reduce,
     compile_markov_w2_gumbel_argmax,
 )
-from .sampler import SamplerAllGather
+from .owner_exchange import OwnerExchange
 from .sampler_walk_constants import V_SHARD, V_TOTAL, R
 
 
@@ -104,11 +105,11 @@ def markov_w2_gumbel_step(
     return wg_val, wg_idx
 
 
-class MarkovTP4Walker(SamplerAllGather):
+class MarkovTP4Walker(OwnerExchange):
     """Fused TP4 Markov draft walker for BS <= 12 (CUDA-graph safe, zero RCCL, zero bias HBM R/W)."""
 
     def __init__(self, rank: int, group, device: torch.device):
-        super().__init__(rank, group, device)
+        super().__init__(rank, group, device, SLOT_BYTES)
         self.wg_val = torch.empty(
             (MAX_BS, GRID_WGS), dtype=torch.float32, device=device
         )

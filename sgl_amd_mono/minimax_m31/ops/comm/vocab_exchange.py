@@ -158,10 +158,10 @@ class VerifyExchange(RowAllToAll):
     """Move published logits to request owners, and gather their decisions."""
 
     def __init__(self, rank, group, device, max_rows):
-        from .sampler import SamplerAllGather
+        from .tokens import DecisionGather
 
         super().__init__(rank, group, device, max_rows)
-        self.decisions = SamplerAllGather(rank, group, device)
+        self.decisions = DecisionGather(rank, group, device)
         # A stable marker for asynchronous publication, not the current slot.
         self.published = (
             self.pool[: self.slot_bytes].view(torch.bfloat16).view(max_rows, -1)

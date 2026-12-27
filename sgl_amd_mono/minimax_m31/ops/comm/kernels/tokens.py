@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Single-workgroup seven-column int64 all-gather, two device-sequenced slots."""
+"""Single-workgroup exchange for draft IDs or verification decisions."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -13,21 +13,34 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
 from ...common import peers as ipc
+from ...common.device import _global_i32_ptr
 from ..owner_exchange import FLAG_BYTES
-from .sampler import SLOT_BYTES, SYS, _read_flag, _sel4
+from .shared import SYS, _read_sequence, _sel4
 
 SOURCES = kernel_sources(__name__)
 NT = 256
 
 
-def compile_i64_c7_gather():
+def slot_bytes(decision):
+    # A decision packs one int64 bonus, one int32 length and four bytes of padding.
+    return NT * (16 if decision else 56)
+
+
+def compile_token_gather(decision):
     keyed = key_tuple(locals(), SOURCES)
 
-    @flyc.kernel(name="all_gather_i64_c7_ranks4", known_block_size=[NT, 1, 1])
+    cols = 1 if decision else 7
+    SLOT_BYTES = slot_bytes(decision)
+    name = "m31_verify_gather" if decision else "all_gather_i64_c7_ranks4"
+
+    @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
         arg_x: fx.Int64,
         arg_src: fx.Int64,
         arg_out: fx.Int64,
+        arg_lengths: fx.Int64,
+        arg_out_lengths: fx.Int64,
+        arg_trim: fx.Int64,
         p0: fx.Int64,
         p1: fx.Int64,
         p2: fx.Int64,
@@ -51,26 +64,37 @@ def compile_i64_c7_gather():
         )
         if tx < nlocal:
             xr = buffer_ops.create_buffer_resource_from_addr(
-                arg_x, num_records_bytes=((nlocal - 1) * x_stride + 7) * 8
+                arg_x, num_records_bytes=((nlocal - 1) * x_stride + cols) * 8
             )
-            vals = [
-                Vec(
+            if const_expr(decision):
+                bonus = Vec(
+                    buffer_ops.buffer_load(xr, tx * 2, vec_width=2, dtype=fx.Int32)
+                )
+                length = fx.Int32(_global_i32_ptr(arg_lengths)[tx])
+                packet = Vec.from_elements(
+                    [fx.Int32(bonus[0]), fx.Int32(bonus[1]), length, fx.Int32(0)],
+                    fx.Int32,
+                )
+                buffer_ops.buffer_store(packet, dst, tx * 4, cache_modifier=SYS)
+            else:
+                vals = [
+                    Vec(
+                        buffer_ops.buffer_load(
+                            xr, tx * x_stride * 2 + j * 4, vec_width=4, dtype=fx.Int32
+                        )
+                    )
+                    for j in range_constexpr(3)
+                ]
+                tail = Vec(
                     buffer_ops.buffer_load(
-                        xr, tx * x_stride * 2 + j * 4, vec_width=4, dtype=fx.Int32
+                        xr, tx * x_stride * 2 + 12, vec_width=2, dtype=fx.Int32
                     )
                 )
-                for j in range_constexpr(3)
-            ]
-            tail = Vec(
-                buffer_ops.buffer_load(
-                    xr, tx * x_stride * 2 + 12, vec_width=2, dtype=fx.Int32
-                )
-            )
-            for j in range_constexpr(3):
-                buffer_ops.buffer_store(
-                    vals[j], dst, tx * 14 + j * 4, cache_modifier=SYS
-                )
-            buffer_ops.buffer_store(tail, dst, tx * 14 + 12, cache_modifier=SYS)
+                for j in range_constexpr(3):
+                    buffer_ops.buffer_store(
+                        vals[j], dst, tx * 14 + j * 4, cache_modifier=SYS
+                    )
+                buffer_ops.buffer_store(tail, dst, tx * 14 + 12, cache_modifier=SYS)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx == 0:
@@ -85,7 +109,7 @@ def compile_i64_c7_gather():
             ipc.wait_until(
                 _sel4(rank, f0, f1, f2, f3) + fx.Int64(FLAG_BYTES),
                 flag,
-                _read_flag,
+                _read_sequence,
                 seq,
                 signed=True,
             )
@@ -105,38 +129,58 @@ def compile_i64_c7_gather():
                 _sel4(peer, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
             )
             out_tokens = buffer_ops.create_buffer_resource_from_addr(
-                arg_out, num_records_bytes=nout * 56
+                arg_out, num_records_bytes=nout * cols * 8
             )
-            vals = [
-                Vec(
+            if const_expr(decision):
+                data = Vec(
+                    buffer_ops.buffer_load(
+                        rr, local * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS
+                    )
+                )
+                pair = Vec.from_elements(
+                    [fx.Int32(data[0]), fx.Int32(data[1])], fx.Int32
+                )
+                buffer_ops.buffer_store(pair, out_tokens, tx * 2)
+                _global_i32_ptr(arg_out_lengths)[tx] = fx.Int32(data[2])
+                _global_i32_ptr(arg_trim)[tx] = fx.Int32(0)
+            else:
+                vals = [
+                    Vec(
+                        buffer_ops.buffer_load(
+                            rr,
+                            local * 14 + j * 4,
+                            vec_width=4,
+                            dtype=fx.Int32,
+                            cache_modifier=SYS,
+                        )
+                    )
+                    for j in range_constexpr(3)
+                ]
+                tail = Vec(
                     buffer_ops.buffer_load(
                         rr,
-                        local * 14 + j * 4,
-                        vec_width=4,
+                        local * 14 + 12,
+                        vec_width=2,
                         dtype=fx.Int32,
                         cache_modifier=SYS,
                     )
                 )
-                for j in range_constexpr(3)
-            ]
-            tail = Vec(
-                buffer_ops.buffer_load(
-                    rr, local * 14 + 12, vec_width=2, dtype=fx.Int32, cache_modifier=SYS
-                )
-            )
-            for j in range_constexpr(3):
-                buffer_ops.buffer_store(vals[j], out_tokens, tx * 14 + j * 4)
-            buffer_ops.buffer_store(tail, out_tokens, tx * 14 + 12)
+                for j in range_constexpr(3):
+                    buffer_ops.buffer_store(vals[j], out_tokens, tx * 14 + j * 4)
+                buffer_ops.buffer_store(tail, out_tokens, tx * 14 + 12)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx == 0:
             counter[0] = seq
 
     @flyc.jit
-    def launch_all_gather_i64_c7_ranks4(
+    def launch_gather(
         arg_x: fx.Int64,
         arg_src: fx.Int64,
         arg_out: fx.Int64,
+        arg_lengths: fx.Int64,
+        arg_out_lengths: fx.Int64,
+        arg_trim: fx.Int64,
         p0: fx.Int64,
         p1: fx.Int64,
         p2: fx.Int64,
@@ -158,6 +202,9 @@ def compile_i64_c7_gather():
             arg_x,
             arg_src,
             arg_out,
+            arg_lengths,
+            arg_out_lengths,
+            arg_trim,
             p0,
             p1,
             p2,
@@ -174,4 +221,4 @@ def compile_i64_c7_gather():
             rank,
         ).launch(grid=(1, 1, 1), block=(NT, 1, 1), stream=stream)
 
-    return launch_all_gather_i64_c7_ranks4
+    return launch_gather
