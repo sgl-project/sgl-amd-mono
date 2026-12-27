@@ -1,29 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""bf16 [M, 6144] x bf16 [50016, 6144]^T -> bf16 [M, 50016], fp32 accumulate (the lm_head vocabulary shard).
+"""BF16 vocabulary projection for contiguous or device-indexed activations.
 
-Tiles: one CU round. The 3126 16-row vocabulary groups go to 256 tiles: the first 54 tiles take 13 groups, the other
-202 take 12 (4 waves; wave w takes the groups w, w + 4, w + 8, w + 12 of its tile). A workgroup covers all rows of
-its M tile (16 MT rows; above 128 rows the M tiles of one vocabulary tile run back to back on one XCD, so the
-weight tile is re-read from that XCD's L2).
-
-Data path: per 64-K block, both operands go HBM / L2 -> LDS by asynchronous `buffer_load ... lds` (no VGPRs spent
-on bytes in flight) into a ring of R slots. One slot = the tile's 13 weight fragments (+ one junk position that
-takes the out-of-bounds zeros of a missing 13th group) + the MT activation fragments, 2 KB each (16 rows x 128 B).
-One DMA moves 8 rows x a 128-byte line; lane l writes bytes [16 l, 16 l + 16) of its 1 KB, and the global piece
-it fetches is XOR-swizzled so that the MFMA lane (row l16, K group g) reads its 16 bytes conflict-free. The waves
-share the activation slot: before block b + 1 each wave waits for its own DMAs (vmcnt) and its LDS reads
-(lgkmcnt 0), one `s_barrier`, then refills slot b (block b + R). Half-block software pipeline: the ds_reads of
-(b, K half 1) overlap the MFMAs of (b, half 0), those of (b + 1, half 0) the MFMAs of (b, half 1)
-(v_mfma_f32_16x16x32_bf16, K in ascending order).
-Weight loads are non-temporal (`nt`): the shard (615 MB) streams through.
-
-Weight layouts (one tensor serves every M and both heads):
-- ROW: the checkpoint's [50016, 6144] row-major shard;
-- SHUF: `shuffle_weight`'s load-time layout [3126 groups, 96 K blocks, 16 rows, 64 K]: every DMA reads 1 KB in one
-  piece and a group's bytes follow each other block after block (bit-exact transform, one copy).
-
-Every output element is one wave's fp32 sum in K order (no split-K, no atomics), rounded once to bf16.
+The row map is read on replay. In the indexed path the output belongs to
+the peer exchange, so the final workgroup publishes only after every
+writer has issued its system-scope stores. Both variants traverse K in
+the same order and round only the final sums.
 """
 
 import flydsl.compiler as flyc
@@ -39,26 +21,31 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
 from ..lm_head_constants import K, N
+from .lm_head_publish import SYS_CM, flag_add
 from .shared import _lds_ptr, _sb, ring_depth
 
 SOURCES = kernel_sources(__name__)
 
-TILES = 256  # vocabulary tiles per M tile: one round of the 256 CUs
-G16 = N // 16  # 3126 16-row groups
-NRB = G16 // TILES  # 12 groups per tile
-NBIG = G16 - NRB * TILES  # the first 54 tiles take one more
-NR = NRB + 1  # 13
-NWV = 4  # waves
-NRW = (NR + NWV - 1) // NWV  # 4 group slots per wave
-NB = K // 64  # 96 K blocks
-W_CM = 2  # nt
+G16 = N // 16
+NWV = 4
+NB = K // 64
+W_CM = 2
 MT_MAX = 8
 
 
-def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
-    # MH: M halves; MH 2 = 8 waves (2 per SIMD), wave w takes the groups of w % 4 and the M fragments of half w // 4
+def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
+    """Compile an M tile with one or two groups of four waves.
+
+    Up to 192 rows, a 256-tile grid keeps one group on each CU.
+    Above that, 200 wider tiles reuse the LDS ring for coalesced stores.
+    """
     keyed = key_tuple(locals(), SOURCES)
-    MT, SHUF, MH = mt, shuf, mh
+    TILES = 200 if large else 256
+    NRB, NBIG = divmod(G16, TILES)
+    NR = NRB + 1
+    NRW = (NR + NWV - 1) // NWV
+    MT, MH = mt, mh
+    assert not large or (MH == 2 and MT >= 5)
     NWT = NWV * MH  # waves per workgroup
     MTT = MT * MH  # activation fragments per workgroup
     R = ring_depth(MTT) if MH == 1 else 2
@@ -68,9 +55,9 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
     PER = (
         NRW * 2 // MH + XPW
     )  # DMAs per wave per block (MH 2: each half issues one of a group's two DMAs)
-    WF = NR + 1  # weight positions per slot: 13 groups + the junk position
+    WF = NR + 1  # Padded DMAs target a spare fragment.
     SLOT = (WF + MTT) * 2048
-    LDS = R * SLOT
+    LDS = max(R * SLOT, TM * 256 * 2) if large else R * SLOT
     assert 1 <= MT <= MT_MAX and LDS <= 160 * 1024 and (R - 1) * PER <= 63, (
         LDS,
         R,
@@ -81,20 +68,11 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
     class Shared:
         buf: fx.Array[fx.Uint8, LDS, 16]
 
-    name = (
-        f"bf16_gemm_n50016_k6144_tm{TM}_r{R}"
-        + ("_shuf" if SHUF else "_row")
-        + ("_w8" if MH == 2 else "")
-    )
+    name = f"m31_head_tiles{TILES}_tm{TM}_r{R}_w{NWT}"
+    if publish:
+        name += "_publish"
 
-    @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
-    def kernel(
-        arg_x: fx.Int64,
-        arg_w: fx.Int64,
-        arg_y: fx.Int64,
-        i32_m: fx.Int32,
-        i32_mtiles: fx.Int32,
-    ):
+    def body(arg_x, arg_w, arg_y, arg_indices, i32_xrows, i32_m, i32_mtiles, y_cm):
         tx, bid = fx.thread_idx.x, fx.block_idx.x
         smem = fx.SharedAllocator().allocate(Shared).peek()
         lane = tx % 64
@@ -114,7 +92,7 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
         r8 = lane // 8
 
         xr = buffer_ops.create_buffer_resource_from_addr(
-            arg_x, num_records_bytes=i32_m * (K * 2)
+            arg_x, num_records_bytes=i32_xrows * (K * 2)
         )
         wr = buffer_ops.create_buffer_resource_from_addr(
             arg_w, num_records_bytes=N * K * 2
@@ -132,10 +110,7 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
             for jq in range_constexpr(2 // MH):
                 jj = mhalf + jq if MH == 2 else jq
                 pc = (lane % 8) ^ ((r8 // 2) + jj * 4)
-                if const_expr(SHUF):
-                    off = (n0 // 16 + rn) * (K * 32) + (jj * 8 + r8) * 128 + pc * 16
-                else:
-                    off = (n0 + rn * 16 + jj * 8 + r8) * (K * 2) + pc * 16
+                off = (n0 // 16 + rn) * (K * 32) + (jj * 8 + r8) * 128 + pc * 16
                 w_src.append(
                     ok.select(off, fx.Int32(0x70000000))
                 )  # past the tile: zeros, no traffic
@@ -151,6 +126,8 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
             row = (row < i32_m).select(
                 row, i32_m - 1
             )  # rows past M read the last row; never stored
+            if publish:
+                row = fx.Int32(arg_indices[row])
             px = (lane % 8) ^ ((r8 // 2) + jx * 4)
             x_src.append(row * (K * 2) + px * 16)
             x_dst.append((WF * 2 + d) * 1024)
@@ -176,7 +153,7 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
 
         def dma(b):
             for q in range_constexpr(NRW * 2 // MH):
-                issue(wr, w_dst[q], w_src[q], b, b * (2048 if SHUF else 128), aux_w)
+                issue(wr, w_dst[q], w_src[q], b, b * 2048, aux_w)
             for q in range_constexpr(XPW):
                 issue(xr, x_dst[q], x_src[q], b, b * 128, aux_x)
 
@@ -200,23 +177,6 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
             for _ in range_constexpr(NRW)
         ]
 
-        def read_ops(b, kk):
-            return (
-                [rd(b, wpos[i], kk) for i in range_constexpr(NRW)],
-                [rd(b, WF + mhalf * MT + m, kk) for m in range_constexpr(MT)],
-            )
-
-        def mfmas(ops):
-            wv, xv = ops
-            for i in range_constexpr(NRW):
-                for m in range_constexpr(MT):
-                    acc[i][m] = Vec(
-                        fx.rocdl.mfma_f32_16x16x32_bf16(
-                            Vec.make_type(4, fx.Float32),
-                            [wv[i], xv[m], acc[i][m], 0, 0, 0],
-                        )
-                    )
-
         def barrier():
             llvm.inline_asm(None, [], "s_barrier", "~{memory}", has_side_effects=True)
 
@@ -229,49 +189,262 @@ def compile_bf16_gemm_n50016_k6144(mt: int, shuf: int, mh: int = 1):
         fx.rocdl.s_waitcnt(vmcnt=(R - 1) * PER)
         barrier()
         _sb()
-        ops_a = read_ops(0, 0)
-        for b in range_constexpr(NB):
-            _sb()
-            ops_b = read_ops(b, 1)
-            _sb()
-            mfmas(ops_a)
-            _sb()
-            if b + 1 < NB:
-                # blocks issued so far: 0 .. min(b + R - 1, NB - 1); block b + 1 must have landed
-                fx.rocdl.s_waitcnt(
-                    lgkmcnt=0, vmcnt=(min(b + R - 1, NB - 1) - (b + 1)) * PER
-                )
-                barrier()
-                _sb()
-                ops_a = read_ops(b + 1, 0)
-                _sb()
-                if b + R < NB:
-                    dma(b + R)
-                _sb()
-            mfmas(ops_b)
 
-        for i in range_constexpr(NRW):
-            rn = wave + i * NWV
-            n = n0 + rn * 16 + g * 4
-            for m in range_constexpr(MT):
-                r = m0 + (mhalf * MT + m) * 16 + l16
-                pk = acc[i][m].to(fx.BFloat16).bitcast(fx.Int32)
+        if large:
+            # Split X prefetch across the two halves of each wide tile.
+            P = (MT + 1) // 2
+
+            def read_w(b, kk):
+                return [rd(b, wpos[i], kk) for i in range_constexpr(NRW)]
+
+            def read_x(b, kk, lo, hi):
+                return [rd(b, WF + mhalf * MT + m, kk) for m in range_constexpr(lo, hi)]
+
+            def mfmas(wv, xv, lo, hi, prefetch=None, operand=0):
+                for i in range_constexpr(NRW):
+                    # Spread future DMA requests between four-MFMA groups instead
+                    # of issuing an eight-request burst before the computation.
+                    if prefetch is not None:
+                        if operand == 0:
+                            issue(
+                                wr,
+                                w_dst[i],
+                                w_src[i],
+                                prefetch,
+                                prefetch * 2048,
+                                aux_w,
+                            )
+                        elif i < XPW:
+                            issue(
+                                xr, x_dst[i], x_src[i], prefetch, prefetch * 128, aux_x
+                            )
+                    _sb()
+                    for m in range_constexpr(lo, hi):
+                        acc[i][m] = Vec(
+                            fx.rocdl.mfma_f32_16x16x32_bf16(
+                                Vec.make_type(4, fx.Float32),
+                                [wv[i], xv[m - lo], acc[i][m], 0, 0, 0],
+                            )
+                        )
+
+            w_a = read_w(0, 0)
+            x_a0 = read_x(0, 0, 0, P)
+            x_a1 = read_x(0, 0, P, MT)
+            for b in range_constexpr(NB):
+                _sb()
+                w_b = read_w(b, 1)
+                x_b0 = read_x(b, 1, 0, P)
+                _sb()
+                mfmas(w_a, x_a0, 0, P)
+                _sb()
+                x_b1 = read_x(b, 1, P, MT)
+                _sb()
+                mfmas(w_a, x_a1, P, MT)
+                _sb()
+                if const_expr(b + 1 < NB):
+                    fx.rocdl.s_waitcnt(
+                        lgkmcnt=0, vmcnt=(min(b + R - 1, NB - 1) - (b + 1)) * PER
+                    )
+                    barrier()
+                    _sb()
+                    w_a = read_w(b + 1, 0)
+                    x_a0 = read_x(b + 1, 0, 0, P)
+                    _sb()
+                    _sb()
+                mfmas(w_b, x_b0, 0, P, (b + R) if b + R < NB else None, 0)
+                _sb()
+                if const_expr(b + 1 < NB):
+                    x_a1 = read_x(b + 1, 0, P, MT)
+                    _sb()
+                mfmas(w_b, x_b1, P, MT, (b + R) if b + R < NB else None, 1)
+
+            fx.rocdl.s_waitcnt(lgkmcnt=0, vmcnt=0)
+            barrier()
+            out_view = fx.make_view(
+                fx.recast_iter(fx.Int32, smem.buf.ptr), fx.make_layout(TM * 128, 1)
+            )
+            out8 = fx.logical_divide(out_view, fx.make_layout(2, 1))
+            out16 = fx.logical_divide(out_view, fx.make_layout(4, 1))
+            atom8 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
+            atom16 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
+            for i in range_constexpr(NRW):
+                rn = wave + i * NWV
+                for m in range_constexpr(MT):
+                    r = (mhalf * MT + m) * 16 + l16
+                    c = rn * 16 + g * 4
+                    pk = acc[i][m].to(fx.BFloat16).bitcast(fx.Int32)
+                    phys = (r * 128 + c // 2) ^ ((r % 8) * 4)
+                    rmem = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
+                    rmem.store(pk)
+                    fx.copy(atom8, rmem, fx.slice(out8, (None, phys // 2)))
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            barrier()
+            for it in range_constexpr((TM * 256 // 8 + 64 * NWT - 1) // (64 * NWT)):
+                v = tx + it * (64 * NWT)
+                r = v // 32
+                c = (v % 32) * 8
+                phys = (r * 128 + c // 2) ^ ((r % 8) * 4)
+                rmem = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                fx.copy(atom16, fx.slice(out16, (None, phys // 4)), rmem)
+                val = Vec(rmem.load())
                 buffer_ops.buffer_store(
-                    pk, yr, r * (N // 2) + n // 2, mask=(rn < nfrag) & (r < i32_m)
+                    val,
+                    yr,
+                    (m0 + r) * (N // 2) + (n0 + c) // 2,
+                    mask=(r < TM) & (m0 + r < i32_m) & (c < nfrag * 16),
+                    cache_modifier=y_cm,
+                )
+        else:
+
+            def read_ops(b, kk):
+                return (
+                    [rd(b, wpos[i], kk) for i in range_constexpr(NRW)],
+                    [rd(b, WF + mhalf * MT + m, kk) for m in range_constexpr(MT)],
                 )
 
-    @flyc.jit
-    def launch(
+            def mfmas(ops):
+                wv, xv = ops
+                for i in range_constexpr(NRW):
+                    for m in range_constexpr(MT):
+                        acc[i][m] = Vec(
+                            fx.rocdl.mfma_f32_16x16x32_bf16(
+                                Vec.make_type(4, fx.Float32),
+                                [wv[i], xv[m], acc[i][m], 0, 0, 0],
+                            )
+                        )
+
+            _sb()
+            ops_a = read_ops(0, 0)
+            for b in range_constexpr(NB):
+                _sb()
+                ops_b = read_ops(b, 1)
+                _sb()
+                mfmas(ops_a)
+                _sb()
+                if b + 1 < NB:
+                    # blocks issued so far: 0 .. min(b + R - 1, NB - 1); block b + 1 must have landed
+                    fx.rocdl.s_waitcnt(
+                        lgkmcnt=0, vmcnt=(min(b + R - 1, NB - 1) - (b + 1)) * PER
+                    )
+                    barrier()
+                    _sb()
+                    ops_a = read_ops(b + 1, 0)
+                    _sb()
+                    if b + R < NB:
+                        dma(b + R)
+                    _sb()
+                mfmas(ops_b)
+
+            for i in range_constexpr(NRW):
+                rn = wave + i * NWV
+                n = n0 + rn * 16 + g * 4
+                for m in range_constexpr(MT):
+                    r = m0 + (mhalf * MT + m) * 16 + l16
+                    pk = acc[i][m].to(fx.BFloat16).bitcast(fx.Int32)
+                    buffer_ops.buffer_store(
+                        pk,
+                        yr,
+                        r * (N // 2) + n // 2,
+                        mask=(rn < nfrag) & (r < i32_m),
+                        cache_modifier=y_cm,
+                    )
+
+    if not publish:
+
+        @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
+        def kernel(
+            arg_x: fx.Int64,
+            arg_w: fx.Int64,
+            arg_y: fx.Int64,
+            i32_m: fx.Int32,
+            i32_mtiles: fx.Int32,
+        ):
+            body(arg_x, arg_w, arg_y, None, i32_m, i32_m, i32_mtiles, 0)
+
+        @flyc.jit
+        def launch(
+            arg_x: fx.Int64,
+            arg_w: fx.Int64,
+            arg_y: fx.Int64,
+            i32_m: fx.Int32,
+            i32_mtiles: fx.Int32,
+            stream: fx.Stream,
+        ):
+            _ = keyed
+            kernel(arg_x, arg_w, arg_y, i32_m, i32_mtiles).launch(
+                grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream
+            )
+
+        return launch
+
+    # Publish: the output goes to the exchange's slot (counter[0] & 1) with system-scope stores, and the last
+    # workgroup publishes it (all_to_all_bf16_n50016_ranks4's stage_publish protocol: the same ticket and flag words).
+    @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
+    def kernel_publish(
         arg_x: fx.Int64,
         arg_w: fx.Int64,
-        arg_y: fx.Int64,
+        arg_pool: fx.Int64,
+        arg_indices: fx.Tensor,
+        i32_xrows: fx.Int32,
         i32_m: fx.Int32,
         i32_mtiles: fx.Int32,
+        counter: fx.Tensor,
+        i64_slot_bytes: fx.Int64,
+        arg_flag: fx.Int64,
+    ):
+        slot = fx.Int32(counter[0]) & 1
+        body(
+            arg_x,
+            arg_w,
+            arg_pool + fx.Int64(slot) * i64_slot_bytes,
+            arg_indices,
+            i32_xrows,
+            i32_m,
+            i32_mtiles,
+            SYS_CM,
+        )
+        # every workgroup's stores land before its ticket; the last of them publishes (dynamic ifs stay in the
+        # kernel body: FlyDSL rewrites only this function's control flow)
+        nwg = TILES * i32_mtiles
+        fx.rocdl.s_waitcnt(vmcnt=0)
+        fx.gpu.barrier()
+        if fx.thread_idx.x == 0:
+            ticket = flag_add(arg_flag + 4, 1)
+            if ticket == nwg - 1:
+                flag_add(arg_flag + 4, -nwg)
+                seq = fx.Int32(counter[0]) + 1
+                counter[0] = seq
+                fr = buffer_ops.create_buffer_resource_from_addr(
+                    arg_flag, num_records_bytes=64
+                )
+                buffer_ops.buffer_store(seq, fr, 0, cache_modifier=SYS_CM)
+
+    @flyc.jit
+    def launch_publish(
+        arg_x: fx.Int64,
+        arg_w: fx.Int64,
+        arg_pool: fx.Int64,
+        arg_indices: fx.Tensor,
+        i32_xrows: fx.Int32,
+        i32_m: fx.Int32,
+        i32_mtiles: fx.Int32,
+        counter: fx.Tensor,
+        i64_slot_bytes: fx.Int64,
+        arg_flag: fx.Int64,
         stream: fx.Stream,
     ):
         _ = keyed
-        kernel(arg_x, arg_w, arg_y, i32_m, i32_mtiles).launch(
-            grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream
-        )
+        kernel_publish(
+            arg_x,
+            arg_w,
+            arg_pool,
+            arg_indices,
+            i32_xrows,
+            i32_m,
+            i32_mtiles,
+            counter,
+            i64_slot_bytes,
+            arg_flag,
+        ).launch(grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream)
 
-    return launch
+    return launch_publish

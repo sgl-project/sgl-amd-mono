@@ -27,5 +27,5 @@ def check(case):
     expected = bf16_gemm_n50016_k6144_reference(x, pool).index_select(1, ids)
 
     # Compile only the selected tile instead of all serving warmup shapes.
-    actual = op.bf16_gemm_n50016_k6144.__wrapped__(x, packed, shuffled=True)
+    actual = op.bf16_gemm_n50016_k6144.__wrapped__(x, packed)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
