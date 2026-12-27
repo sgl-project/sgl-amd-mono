@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""256x192 MXFP8 GEMM, N6144 K8192, row-major codes and shuffled scales.
+"""The 192 x 256 QKV and 256 x 192 output projections share a 48-MFMA step.
 
-Four pipelined quadrant waves; each 48-column quadrant re-pairs its E8M0
-words. BF16 output uses 64-column LDS blocks with the padding stores masked.
-The 1281-2048 row window fits one CU round (192-256 workgroups).
+Each workgroup covers four quadrants. The 48-column quadrant needs padding
+in the LDS store, while the full 64-column quadrant writes all lanes.
 """
 
 import flydsl.compiler as flyc
@@ -32,37 +31,35 @@ from .four_wave import (
     _SCALE_SLOT_BYTES,
     _SCALE_SLOTS,
     BLOCK_K,
-    PARENT_M,
     G2SLoaderAsm,
     MfmaRowStationary,
     S2RLoader,
+    StoreCLds,
     _Buf,
     _min,
     _s2r_thunks,
     _xcd_swizzle,
 )
-from .rectangular import ScaleGatherLDS, ScaleLoaderLDS, StoreCLds
+from .rectangular import ScaleGatherLDS, ScaleLoaderLDS
+from .rectangular import StoreCLds as PaddedStore
 
 SOURCES = kernel_sources(__name__)
-PARENT_N = 192
 
 
-def compile_mxfp8_gemm_n6144_k8192_256x192(K: int = 8192, grid_max: int = 256):
-    """Compile the row-major-code 256x192 tile at N 6144: the full o_proj (K 8192) or
-    the TP4 o_proj (K 2048). ``grid_max`` 256 = persistent (one workgroup per CU); a
-    larger value = one workgroup per tile (the 4-wave rows' plain grid inside DBO)."""
+def compile_projection(n: int, K: int, grid_max: int = 256):
+    """The smaller dimension uses three 64-wide tiles, the other uses four."""
     keyed = key_tuple(locals(), SOURCES)
-    MN, store_nt, tiles = None, True, (4, 3)
-    use_xcd_remap = True
-    N_TILES_A, N_TILES_B = tiles
-    assert N_TILES_A == 4 and N_TILES_B == 3
+    assert (n, K) in ((2560, 6144), (6144, 8192), (6144, 2048))
+    qkv = n == 2560
+    Store = StoreCLds if qkv else PaddedStore
+    MN, store_nt, use_xcd_remap = None, True, True
+    N_TILES_A, N_TILES_B = (3, 4) if qkv else (4, 3)
     BLOCK_M = 64 * N_TILES_A
     BLOCK_N = 64 * N_TILES_B
     LDS_BLOCK_M = BLOCK_M // 2
     LDS_BLOCK_N = BLOCK_N // 2
-    SUB_M = PARENT_M // BLOCK_M  # sub-tiles per parent tile
-    SUB_N = PARENT_N // BLOCK_N
-    SUB_SPLIT = SUB_M * SUB_N
+    PARENT_M, PARENT_N = BLOCK_M, BLOCK_N
+    SUB_M, SUB_N, SUB_SPLIT = 1, 1, 1
     assert K % 256 == 0
     K_ITERS = K // BLOCK_K  # even
     KB = K // 256  # scale blocks
@@ -76,7 +73,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192(K: int = 8192, grid_max: int = 256):
     # grid_max: workgroups of the launch (256 = one per CU, persistent); a larger value gives
     # every work item its own workgroup (a plain grid), which no co-resident kernel holds back
     GRID_MAX = grid_max
-    name = f"flydsl_mxfp8_256x192_n6144_k{K}_nt" + (
+    name = f"flydsl_mxfp8_{BLOCK_M}x{BLOCK_N}_n{n}_k{K}_nt" + (
         "" if grid_max == 256 else f"_g{grid_max}"
     )
     SCALE_SLOTS = _SCALE_SLOTS
@@ -200,7 +197,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192(K: int = 8192, grid_max: int = 256):
         b_g2s.set_wave_base(_base_ptr)
         a_s2r = S2RLoader(wave_i, N_TILES_A)
         b_s2r = S2RLoader(wave_j, N_TILES_B)
-        store_c = StoreCLds(
+        store_c = Store(
             C,
             c_m,
             c_n,
@@ -257,7 +254,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192(K: int = 8192, grid_max: int = 256):
             zero_acc=False,
             extra=None,
         ):
-            """One K-step: this step's 64 MFMAs with, interleaved, the LDS reads for the next
+            """One K-step: this step's 48 MFMAs with, interleaved, the LDS reads for the next
             step, the global loads ``load`` of the step after (the resolved (a0, a1, b0,
             b1) soffsets), at even steps the gather ``gather`` of the next scale block (the
             precomputed (m0, soff)), at odd steps the read of scale block ``read_block``
@@ -639,7 +636,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192(K: int = 8192, grid_max: int = 256):
         store_c.store(c11_last, last_row1, last_col0 + LDS_BLOCK_N)
 
     @flyc.jit
-    def launch_gemm_256x192(
+    def launch(
         A: fx.Tensor,
         B_T: fx.Tensor,
         C: fx.Tensor,
@@ -660,6 +657,6 @@ def compile_mxfp8_gemm_n6144_k8192_256x192(K: int = 8192, grid_max: int = 256):
             value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
 
-    launch_gemm_256x192.kernel_name = name
-    launch_gemm_256x192.sub_split = SUB_SPLIT
-    return launch_gemm_256x192
+    launch.kernel_name = name
+    launch.sub_split = SUB_SPLIT
+    return launch

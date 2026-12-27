@@ -572,9 +572,9 @@ _PREFILL_N2560_K6144_192_KERNEL = "prefill_n2560_k6144_192x256"
 
 @functools.cache
 def _prefill_n2560_k6144_192_launcher():
-    from .kernels.qkv_prefill_192x256 import compile_mxfp8_gemm_n2560_k6144_192x256
+    from .kernels.projection import compile_projection
 
-    return compile_mxfp8_gemm_n2560_k6144_192x256()
+    return compile_projection(2560, 6144)
 
 
 def _launch_prefill_n2560_k6144_192(
@@ -685,11 +685,9 @@ _PREFILL_N6144_K8192_192_SPLIT2_KERNEL = "prefill_n6144_k8192_256x192_split2"
 
 @functools.cache
 def _prefill_n6144_k8192_192_launcher(k: int = 8192, grid_max: int = 256):
-    from .kernels.output_full_prefill_256x192 import (
-        compile_mxfp8_gemm_n6144_k8192_256x192,
-    )
+    from .kernels.projection import compile_projection
 
-    return compile_mxfp8_gemm_n6144_k8192_256x192(k, grid_max)
+    return compile_projection(6144, k, grid_max)
 
 
 @functools.cache
