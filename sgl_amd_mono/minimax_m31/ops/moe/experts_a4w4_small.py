@@ -71,14 +71,12 @@ def a4w4_experts(
         )
 
     if id_rows:
-        from .kernels.id_chain import compile_id_down_final, compile_id_gate_final
+        from .kernels.id_chain import compile_id_down, compile_id_gate
 
         _sh_bm = n // 2
         _id_sh_tn = 128 if n == 32 else 256
-        _up = compile_id_gate_final(
-            sh_bm=_sh_bm, sh_pf=1, ep_mode="ser" if n == 32 else "par2"
-        )
-        _down = compile_id_down_final(sh_bm=_sh_bm, sh_tn=_id_sh_tn, pf=3)
+        _up = compile_id_gate(_sh_bm)
+        _down = compile_id_down(_sh_bm, _id_sh_tn)
         run_compiled(
             _up,
             xq.view(-1),
@@ -112,7 +110,6 @@ def a4w4_experts(
             nv,
             wt,
             eids,
-            nv,
             hq.view(-1),
             hs.view(-1),
             sw.w2.view(-1),

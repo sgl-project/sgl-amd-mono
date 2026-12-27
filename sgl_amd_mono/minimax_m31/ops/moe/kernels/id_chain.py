@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Expert GEMMs whose blocks build their rows from ``topk_ids``, with no sort launch, for 32 and 64 tokens.
 
-``compile_id_gate_final``: the routing sort leaves early on short rows, and at 64 tokens two waves share the shared
+``compile_id_gate``: the routing sort leaves early on short rows, and at 64 tokens two waves share the shared
 expert's epilogue.
-``compile_id_down_final``: the down GEMM transposes packed BF16 through LDS. The shared block and tile are (16, 128)
+``compile_id_down``: the down GEMM transposes packed BF16 through LDS. The shared block and tile are (16, 128)
 at 32 tokens and (32, 256) at 64."""
 
 import functools
@@ -32,7 +32,7 @@ COOP_ROWS_OFF = 12288
 COOP_LDS_BYTES = 12288 + (16 + 256) * 4  # 13,376 B
 
 
-def _swiglu_quant_store_shared_cm(vals, row0, col, l16, q16, tok0, m, qr, ss, q_cm=1):
+def _swiglu_quant_store_shared(vals, row0, col, l16, q16, tok0, m, qr, ss):
     y = [
         [
             _swiglu(fx.Float32(vals[ni * 2][v]), fx.Float32(vals[ni * 2 + 1][v]))
@@ -55,26 +55,21 @@ def _swiglu_quant_store_shared_cm(vals, row0, col, l16, q16, tok0, m, qr, ss, q_
         pk = _fp8(fx.Int32(0), y[ni][0], y[ni][1], scale, False)
         pk = _fp8(pk, y[ni][2], y[ni][3], scale, True)
         off = row * I + col + ni * 16 + q16 * 4
-        buffer_ops.buffer_store(pk, qr, off // 4, mask=tok0 < m, cache_modifier=q_cm)
+        buffer_ops.buffer_store(pk, qr, off // 4, mask=tok0 < m, cache_modifier=1)
     buffer_ops.buffer_store(
         e.to(fx.Int8),
         ss,
         row * (I // 32) + col // 32,
         offset_is_bytes=True,
         mask=(tok0 < m) & (q16 == 0),
-        cache_modifier=q_cm,
+        cache_modifier=1,
     )
 
 
-def _d4_pack_and_store_lds(
-    base, flat_vec, w_rows, row_base_mi, wave, j, l16, q16, row_dw, has_weight=True
-):
+def _pack_and_store_lds(base, flat_vec, row_base_mi, wave, j, l16, q16, row_dw):
     odd = (l16 & 1) == 1
     v = Vec(flat_vec)
-    if const_expr(has_weight):
-        x = [fx.Float32(v[ii]) * w_rows[ii] for ii in range_constexpr(4)]
-    else:
-        x = [fx.Float32(v[ii]) for ii in range_constexpr(4)]
+    x = [fx.Float32(v[ii]) for ii in range_constexpr(4)]
     s0 = odd.select(x[0], x[2]).bitcast(fx.Int32)
     s1 = odd.select(x[1], x[3]).bitcast(fx.Int32)
     r0_i, r1_i = swap_xor1([s0, s1])
@@ -95,27 +90,23 @@ def _d4_pack_and_store_lds(
 
 
 @functools.cache
-def compile_routed_down_d4(*, pf=3, id_rows=False):
-    tn, bm, ni, n_sb, n_nb, row_dw = 256, 16, 4, 2, 24, 128
+def _routed_down():
+    pf = 3
+    tn, bm, ni, n_sb, n_nb = 256, 16, 4, 2, 24
 
     @flyc.jit
-    def routed_tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows):
+    def routed_tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, m, rows):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
         mb = rb // n_nb
         nb_raw = rb % n_nb
         nb = (nb_raw % 8) * 3 + (nb_raw // 8)
-        if const_expr(id_rows):
-            record = fx.Int32(EIDS[mb])
-            blocks = fx.Int32(EIDS[rows // 16])
-            fx.rocdl.sched_barrier(0)
-            active = mb < blocks
-            expert = record & 127
-        else:
-            nr = fx.Int32(NV[0])
-            active = mb * bm < nr
-            expert = fx.Int32(EIDS[mb])
+        record = fx.Int32(EIDS[mb])
+        blocks = fx.Int32(EIDS[rows // 16])
+        fx.rocdl.sched_barrier(0)
+        active = mb < blocks
+        expert = record & 127
 
         if active:
             ar = buffer_ops.create_buffer_resource(
@@ -203,103 +194,60 @@ def compile_routed_down_d4(*, pf=3, id_rows=False):
                         aa, bb[j], acc[j], sa, sb_u[j // 2], (k % 2) * 2 + j % 2
                     )
 
-            if const_expr(id_rows):
-                # For id_rows (WT is unsorted topk_weights[m,4]), keep exact FP32 LDS transpose (no indirect WT loads before _hold)
-                flat = _hold([acc[j] for j in range(ni)])
-                swz_w = (q16 & 1) * 16
-                for j in range_constexpr(ni):
-                    v = Vec(flat[j])
-                    col_sw = (wave * 64 + j * 16 + l16) ^ swz_w
-                    for ii in range_constexpr(4):
-                        llvm.StoreOp(
-                            _raw(v[ii]),
-                            _lds_ptr(base, ((q16 * 4 + ii) * tn + col_sw) * 4),
-                        )
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                fx.gpu.barrier()
-                row, t16 = tx // 16, tx % 16
-                packed = fx.Int32(IDS[mb * bm + row])
-                token, slot = packed & 0xFFFFFF, packed.shrui(fx.Int32(24))
-                pair = (token < m).select(token * 4 + slot, fx.Int32(0))
-                weight = fx.Float32(WT[pair])
-                swz_r = ((row // 4) & 1) * 16
-                for c in range_constexpr(2):
-                    col = t16 * 8 + c * 128
-                    col_sw = col ^ swz_r
-                    v0 = Vec(
-                        llvm.load(
-                            T.vec(4, T.f32),
-                            _lds_ptr(base, (row * tn + col_sw) * 4),
-                            alignment=16,
-                        )
+            # Transpose FP32 accumulators before indexing unsorted top-k weights.
+            flat = _hold([acc[j] for j in range(ni)])
+            swz_w = (q16 & 1) * 16
+            for j in range_constexpr(ni):
+                v = Vec(flat[j])
+                col_sw = (wave * 64 + j * 16 + l16) ^ swz_w
+                for ii in range_constexpr(4):
+                    llvm.StoreOp(
+                        _raw(v[ii]),
+                        _lds_ptr(base, ((q16 * 4 + ii) * tn + col_sw) * 4),
                     )
-                    v1 = Vec(
-                        llvm.load(
-                            T.vec(4, T.f32),
-                            _lds_ptr(base, (row * tn + col_sw + 4) * 4),
-                            alignment=16,
-                        )
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
+            row, t16 = tx // 16, tx % 16
+            packed = fx.Int32(IDS[mb * bm + row])
+            token, slot = packed & 0xFFFFFF, packed.shrui(fx.Int32(24))
+            pair = (token < m).select(token * 4 + slot, fx.Int32(0))
+            weight = fx.Float32(WT[pair])
+            swz_r = ((row // 4) & 1) * 16
+            for c in range_constexpr(2):
+                col = t16 * 8 + c * 128
+                col_sw = col ^ swz_r
+                v0 = Vec(
+                    llvm.load(
+                        T.vec(4, T.f32),
+                        _lds_ptr(base, (row * tn + col_sw) * 4),
+                        alignment=16,
                     )
-                    p0, p1 = (
-                        Vec((v0 * weight).to(fx.BFloat16).bitcast(fx.Int32)),
-                        Vec((v1 * weight).to(fx.BFloat16).bitcast(fx.Int32)),
+                )
+                v1 = Vec(
+                    llvm.load(
+                        T.vec(4, T.f32),
+                        _lds_ptr(base, (row * tn + col_sw + 4) * 4),
+                        alignment=16,
                     )
-                    pk4 = Vec.from_elements([p0[0], p0[1], p1[0], p1[1]], fx.Int32)
-                    buffer_ops.buffer_store(
-                        pk4,
-                        out,
-                        ((token * 4 + slot) * H + nb * tn + col) // 2,
-                        mask=token < m,
-                        cache_modifier=1,
-                    )
-            else:
-                # Sorted WT: 4 contiguous WT loads + DPP-packed BF16-in-LDS
-                w_rows = [
-                    fx.Float32(WT[mb * bm + q16 * 4 + ii]) for ii in range_constexpr(4)
-                ]
-                flat = _hold([acc[j] for j in range(ni)])
-                for j in range_constexpr(ni):
-                    _d4_pack_and_store_lds(
-                        base,
-                        flat[j],
-                        w_rows,
-                        0,
-                        wave,
-                        j,
-                        l16,
-                        q16,
-                        row_dw,
-                        has_weight=True,
-                    )
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                fx.gpu.barrier()
-                row, t16 = tx // 16, tx % 16
-                packed = fx.Int32(IDS[mb * bm + row])
-                token, slot = packed & 0xFFFFFF, packed.shrui(fx.Int32(24))
-                swz_r = ((row >> 1) & 3) * 8
-                for c in range_constexpr(2):
-                    col_dw = t16 * 4 + c * 64
-                    col_sw = col_dw ^ swz_r
-                    pk4 = Vec(
-                        llvm.load(
-                            T.vec(4, T.i32),
-                            _lds_ptr(base, (row * row_dw + col_sw) * 4),
-                            alignment=16,
-                        )
-                    )
-                    buffer_ops.buffer_store(
-                        pk4,
-                        out,
-                        ((token * 4 + slot) * H + nb * tn + t16 * 8 + c * 128) // 2,
-                        mask=token < m,
-                        cache_modifier=1,
-                    )
+                )
+                p0, p1 = (
+                    Vec((v0 * weight).to(fx.BFloat16).bitcast(fx.Int32)),
+                    Vec((v1 * weight).to(fx.BFloat16).bitcast(fx.Int32)),
+                )
+                pk4 = Vec.from_elements([p0[0], p0[1], p1[0], p1[1]], fx.Int32)
+                buffer_ops.buffer_store(
+                    pk4,
+                    out,
+                    ((token * 4 + slot) * H + nb * tn + col) // 2,
+                    mask=token < m,
+                    cache_modifier=1,
+                )
 
     return routed_tile
 
 
 @functools.cache
-def compile_shared_down_d4(*, sh_bm=32, sh_tn=256):
+def _shared_down(*, sh_bm=32, sh_tn=256):
     assert sh_bm in (16, 32, 64) and sh_tn in (128, 256)
     mr, ni = sh_bm // 16, sh_tn // 64
     n_sb = max(1, ni // 2)
@@ -442,17 +390,15 @@ def compile_shared_down_d4(*, sh_bm=32, sh_tn=256):
             flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
             for mi in range_constexpr(mr):
                 for j in range_constexpr(ni):
-                    _d4_pack_and_store_lds(
+                    _pack_and_store_lds(
                         base,
                         flat[mi * ni + j],
-                        None,
                         mi * 16,
                         wave,
                         j,
                         l16,
                         q16,
                         row_dw,
-                        has_weight=False,
                     )
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
@@ -486,7 +432,7 @@ def compile_shared_down_d4(*, sh_bm=32, sh_tn=256):
 # 4. 32 & 64-Row ID-Rows Final (early-exit coop + bpre + par2 + D4 shared Down)
 # ===========================================================================
 @functools.cache
-def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
+def _shared_gate(sh_bm):
     assert sh_bm in (16, 32)
     mr, kt, n_nb, tn = sh_bm // 16, 12, 24, 32
 
@@ -557,106 +503,60 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                 ]
 
             acc = [[[None] * 2 for _ in range(2)] for _ in range(mr)]
-            if const_expr(mr == 1 and sh_pf == 2):
-                bb0, bb1 = load_bb(0), load_bb(1)
-                sb_cur = load_sb(0)
-                aa_ring = [
-                    _load8_cm(ar, ad[0], 0, 16, cm=0),
-                    _load8_cm(ar, ad[0], 128, 16, cm=0),
-                ]
-                sa_v4 = Vec(
+            bb_cur = load_bb(0)
+            aa_next0 = _load8_cm(ar, ad[0], 0, 16, cm=0)
+            sb_cur, sb_nxt = load_sb(0), load_sb(1)
+            sa_v4 = [
+                Vec(
                     buffer_ops.buffer_load(
-                        sr, sd[0], vec_width=4, dtype=fx.Int32, soffset_bytes=0
+                        sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0
                     )
                 )
-                for k in range_constexpr(kt):
-                    if const_expr(k > 0 and k % 4 == 0):
-                        sa_v4 = Vec(
+                for mi in range_constexpr(mr)
+            ]
+            for k in range_constexpr(kt):
+                if const_expr(k > 0 and k % 4 == 0):
+                    sa_v4 = [
+                        Vec(
                             buffer_ops.buffer_load(
                                 sr,
-                                sd[0],
+                                sd[mi],
                                 vec_width=4,
                                 dtype=fx.Int32,
                                 soffset_bytes=(k // 4) * 16,
                             )
                         )
-                    bb, bb0 = bb0, bb1
-                    if const_expr(k + 2 < kt):
-                        bb1 = load_bb(k + 2)
-                    sb = sb_cur
-                    if const_expr(k % 2 == 1 and (k // 2) + 1 < 6):
-                        sb_cur = load_sb((k // 2) + 1)
-                    if const_expr(k + 2 < kt):
-                        aa_ring.append(_load8_cm(ar, ad[0], (k + 2) * 128, 16, cm=0))
-                    aa = aa_ring.pop(0)
-                    sa = _ubfe8(sa_v4[k % 4], q16_8)
+                        for mi in range_constexpr(mr)
+                    ]
+                bb = bb_cur
+                if const_expr(k + 1 < kt):
+                    bb_cur = load_bb(k + 1)
+                if const_expr(k > 0 and k % 2 == 0):
+                    sb_cur = sb_nxt
+                    if const_expr((k // 2) + 1 < 6):
+                        sb_nxt = load_sb((k // 2) + 1)
+                sb = sb_cur
+                aa_cur = aa_next0
+                for mi in range_constexpr(mr):
+                    if const_expr(mi + 1 < mr):
+                        aa_step = _load8_cm(ar, ad[mi + 1], k * 128, 16, cm=0)
+                    elif const_expr(k + 1 < kt):
+                        aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, cm=0)
+                    sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
                     for ni in range_constexpr(2):
                         for gu in range_constexpr(2):
-                            acc[0][ni][gu] = _mfma(
-                                aa,
+                            acc[mi][ni][gu] = _mfma(
+                                aa_cur,
                                 bb[ni][gu],
-                                acc[0][ni][gu],
+                                acc[mi][ni][gu],
                                 sa,
                                 sb[gu],
                                 (k % 2) * 2 + ni,
                                 True,
                                 fp8=True,
                             )
-            else:
-                bb_cur = load_bb(0)
-                aa_next0 = _load8_cm(ar, ad[0], 0, 16, cm=0)
-                sb_cur, sb_nxt = load_sb(0), load_sb(1)
-                sa_v4 = [
-                    Vec(
-                        buffer_ops.buffer_load(
-                            sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0
-                        )
-                    )
-                    for mi in range_constexpr(mr)
-                ]
-                for k in range_constexpr(kt):
-                    if const_expr(k > 0 and k % 4 == 0):
-                        sa_v4 = [
-                            Vec(
-                                buffer_ops.buffer_load(
-                                    sr,
-                                    sd[mi],
-                                    vec_width=4,
-                                    dtype=fx.Int32,
-                                    soffset_bytes=(k // 4) * 16,
-                                )
-                            )
-                            for mi in range_constexpr(mr)
-                        ]
-                    bb = bb_cur
-                    if const_expr(k + 1 < kt):
-                        bb_cur = load_bb(k + 1)
-                    if const_expr(k > 0 and k % 2 == 0):
-                        sb_cur = sb_nxt
-                        if const_expr((k // 2) + 1 < 6):
-                            sb_nxt = load_sb((k // 2) + 1)
-                    sb = sb_cur
-                    aa_cur = aa_next0
-                    for mi in range_constexpr(mr):
-                        if const_expr(mi + 1 < mr):
-                            aa_step = _load8_cm(ar, ad[mi + 1], k * 128, 16, cm=0)
-                        elif const_expr(k + 1 < kt):
-                            aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, cm=0)
-                        sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
-                        for ni in range_constexpr(2):
-                            for gu in range_constexpr(2):
-                                acc[mi][ni][gu] = _mfma(
-                                    aa_cur,
-                                    bb[ni][gu],
-                                    acc[mi][ni][gu],
-                                    sa,
-                                    sb[gu],
-                                    (k % 2) * 2 + ni,
-                                    True,
-                                    fp8=True,
-                                )
-                        if const_expr(mi + 1 < mr):
-                            aa_cur = aa_step
+                    if const_expr(mi + 1 < mr):
+                        aa_cur = aa_step
 
             flat = _hold(
                 [
@@ -666,7 +566,7 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                     for gu in range(2)
                 ]
             )
-            if const_expr(mr == 2 and ep_mode == "par2"):
+            if const_expr(mr == 2):
                 if kk != 0:
                     s0 = kk - 1
                     for j in range_constexpr(4):
@@ -699,8 +599,8 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                                 )
                             )
                             vals[j] = vals[j] + other
-                    _swiglu_quant_store_shared_cm(
-                        vals, mb * sh_bm, col, l16, q16, tok[0], m, qr, ss, q_cm=1
+                    _swiglu_quant_store_shared(
+                        vals, mb * sh_bm, col, l16, q16, tok[0], m, qr, ss
                     )
                 if kk == 1:
                     vals = []
@@ -728,8 +628,8 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                             )
                         )
                         vals.append(((t0 + t1) + t2) + t3)
-                    _swiglu_quant_store_shared_cm(
-                        vals, mb * sh_bm + 16, col, l16, q16, tok[1], m, qr, ss, q_cm=1
+                    _swiglu_quant_store_shared(
+                        vals, mb * sh_bm + 16, col, l16, q16, tok[1], m, qr, ss
                     )
             else:
                 for mi in range_constexpr(mr):
@@ -758,7 +658,7 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                                     )
                                 )
                                 vals[j] = vals[j] + other
-                        _swiglu_quant_store_shared_cm(
+                        _swiglu_quant_store_shared(
                             vals,
                             mb * sh_bm + mi * 16,
                             col,
@@ -768,14 +668,13 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                             m,
                             qr,
                             ss,
-                            q_cm=1,
                         )
 
     return tile
 
 
 @functools.cache
-def compile_routed_gate_id_final():
+def _routed_gate():
     n_nb, kt, pf = 24, 12, 3
 
     @flyc.jit
@@ -1080,14 +979,14 @@ def compile_routed_gate_id_final():
 
 @functools.cache
 @launcher
-def compile_id_gate_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
+def compile_id_gate(sh_bm):
     keyed = key_tuple(locals(), SOURCES)
     bm = 16
-    s_lds = 24576 if (sh_bm == 32 and ep_mode == "par2") else 12288
+    s_lds = 24576 if (sh_bm == 32) else 12288
     lds = max(COOP_LDS_BYTES, s_lds)
-    sh_tile = compile_shared_gate_id_final(sh_bm=sh_bm, sh_pf=sh_pf, ep_mode=ep_mode)
-    routed_tile = compile_routed_gate_id_final()
-    name = f"neon_id_g1_final_sh{sh_bm}_p{sh_pf}_{ep_mode}"
+    sh_tile = _shared_gate(sh_bm)
+    routed_tile = _routed_gate()
+    name = f"m31_id_gate_sh{sh_bm}"
 
     @fx.struct
     class Shared:
@@ -1156,15 +1055,15 @@ def compile_id_gate_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
 
 @functools.cache
 @launcher
-def compile_id_down_final(*, sh_bm=32, sh_tn=256, pf=3):
+def compile_id_down(sh_bm, sh_tn):
     keyed = key_tuple(locals(), SOURCES)
     bm = 16
     lds = max(
         16 * 256 * 4, sh_bm * sh_tn * 2
     )  # 16 KiB (routed FP32 LDS + 1-barrier BF16 shared LDS)
-    sh_tile = compile_shared_down_d4(sh_bm=sh_bm, sh_tn=sh_tn)
-    routed_tile = compile_routed_down_d4(pf=pf, id_rows=True)
-    name = f"neon_id_d4_final_sh{sh_bm}_tn{sh_tn}_pf{pf}"
+    sh_tile = _shared_down(sh_bm=sh_bm, sh_tn=sh_tn)
+    routed_tile = _routed_down()
+    name = f"m31_id_down_sh{sh_bm}_tn{sh_tn}"
 
     @fx.struct
     class Shared:
@@ -1180,7 +1079,6 @@ def compile_id_down_final(*, sh_bm=32, sh_tn=256, pf=3):
         IDS: fx.Tensor,
         WT: fx.Tensor,
         EIDS: fx.Tensor,
-        NV: fx.Tensor,
         A8: fx.Tensor,
         AS8: fx.Tensor,
         W8: fx.Tensor,
@@ -1196,7 +1094,7 @@ def compile_id_down_final(*, sh_bm=32, sh_tn=256, pf=3):
         if bid < nsh:
             sh_tile(base, bid, A8, AS8, W8, WS8, OUT8, m)
         if bid >= nsh:
-            routed_tile(base, bid - nsh, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows)
+            routed_tile(base, bid - nsh, A, AS, W, WS, OUT, IDS, WT, EIDS, m, rows)
 
     @flyc.jit
     def launch_fn(
@@ -1208,7 +1106,6 @@ def compile_id_down_final(*, sh_bm=32, sh_tn=256, pf=3):
         IDS: fx.Tensor,
         WT: fx.Tensor,
         EIDS: fx.Tensor,
-        NV: fx.Tensor,
         A8: fx.Tensor,
         AS8: fx.Tensor,
         W8: fx.Tensor,
@@ -1221,7 +1118,7 @@ def compile_id_down_final(*, sh_bm=32, sh_tn=256, pf=3):
     ):
         _ = keyed
         kernel(
-            A, AS, W, WS, OUT, IDS, WT, EIDS, NV, A8, AS8, W8, WS8, OUT8, m, rows, nsh
+            A, AS, W, WS, OUT, IDS, WT, EIDS, A8, AS8, W8, WS8, OUT8, m, rows, nsh
         ).launch(grid=(rows // bm * 24 + nsh, 1, 1), block=(256, 1, 1), stream=stream)
 
     launch_fn.kernel_name = name
