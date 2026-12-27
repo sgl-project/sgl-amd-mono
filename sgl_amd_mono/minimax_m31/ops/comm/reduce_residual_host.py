@@ -1,21 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Communicators of the fused TP4 all-reduce + add + Gemma RMSNorm kernels: ``ArNormComm`` (registered graph inputs,
-the staged communicator's ``capture()``) and ``SlotsArNormComm`` (the MoE combine tail).
+"""Graph input registration and four-slot expert reduction for MiniMax decode.
 
-``ArNormComm`` (a collective on the TP CPU group, once per rank) maps one uncached buffer per rank (flags + reduced
-rows, ``common.BUF_BYTES``) into the peers and keeps the per-row call counts and a table of input addresses: the kernels
-read the peers' inputs through an int64[4] row of it. As in AITER's all-reduce, each call captured inside ``capture()``
-takes a row, and when it exits the ranks exchange IPC handles of the inputs' allocations and fill the rows. The
-registered tiers of ``staged_host.StagedArNormComm`` launch on it (``_bf16_kernel`` among them)."""
+Each captured input gets a stable row in the peer address table. The slot path
+stages directly into one peer allocation per rank and needs no registration.
+"""
 
 import contextlib
 import ctypes
 import functools
 
 import torch
+import torch.distributed as dist
 
+from ..common import hip_runtime as ops
 from ..common import peers as ipc
+from ..common.hip_runtime import load_hip_runtime
+from ..common.launch import run_compiled
+from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
+from .kernels import reduce_residual_common as _c
+from .kernels import reduce_residual_slots4 as _slots4
+from .kernels import reduce_residual_slots4_oneshot as _slots4_1x
+from .kernels import reduce_residual_slots4_reducer as _slots4_reducer
+from .kernels import reduce_residual_slots4_stream as _slots4_stream
+
+WORLD = _c.WORLD
+H = _c.H
+MAX_ENTRIES = 1 << 15  # captured calls (rows of the address table)
+
+MAX_DECODE_ROWS = 1024
 
 _S4_STREAM_MIN = 161
 
@@ -29,57 +42,13 @@ def _int8_s4_cfg(rows: int) -> tuple[int, int | None, bool]:
     return 4, 2, True
 
 
-import torch.distributed as dist
-
-from ..common import hip_runtime as ops
-from ..common.hip_runtime import load_hip_runtime
-from ..common.launch import run_compiled
-from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
-from .kernels import reduce_residual as _bf16
-from .kernels import reduce_residual_common as _c
-from .kernels import reduce_residual_slots4 as _slots4
-from .kernels import reduce_residual_slots4_lossless as _slots4_lossless
-from .kernels import reduce_residual_slots4_oneshot as _slots4_1x
-from .kernels import reduce_residual_slots4_reducer as _slots4_reducer
-from .kernels import reduce_residual_slots4_stream as _slots4_stream
-from .kernels import reduce_residual_slots4_stream_hoist_weight as _slots4_stream_hoist
-from .kernels import reduce_residual_slots4_stream_lossless as _slots4_stream_lossless
-from .kernels import (
-    reduce_residual_slots4_stream_lossless_scatter as _slots4_stream_lossless_scatter,
-)
-
-WORLD = _c.WORLD
-H = _c.H
-MAX_ENTRIES = 1 << 15  # captured calls (rows of the address table)
-
-
 @functools.cache
-def _bf16_kernel():
-    return _bf16.compile_ar_add_rmsnorm()
-
-
-@functools.cache
-def _slots4_kernel(
-    rpw: int,
-    tiled_q: bool = True,
-    streamed: bool = False,
-    wave_handoffs: bool = False,
-    scoped_ftz: bool = False,
-    reducer_only: bool = False,
-    hoist_weight: bool = False,
-):
-    if rpw == 0:
+def _small_slots(oneshot, wave_handoffs, scoped_ftz, reducer_only):
+    if oneshot:
         return _slots4_1x.compile_slots4_ar_add_rmsnorm_mxfp8_oneshot()
-    if streamed:
-        if hoist_weight:
-            return _slots4_stream_hoist.compile_slots4_ar_add_rmsnorm_mxfp8_stream_hoist_weight(
-                rpw, tiled_q
-            )
-        assert tiled_q, "row-major codes stream hoisted or coded"
-        return _slots4_stream.compile_slots4_ar_add_rmsnorm_mxfp8_stream(rpw)
     if reducer_only:
         return _slots4_reducer.compile_slots4_ar_add_rmsnorm_mxfp8_reducer()
-    return _slots4.compile_slots4_ar_add_rmsnorm_mxfp8(rpw, wave_handoffs, scoped_ftz)
+    return _slots4.compile_slots4_ar_add_rmsnorm_mxfp8(1, wave_handoffs, scoped_ftz)
 
 
 @functools.lru_cache(maxsize=None)
@@ -112,73 +81,14 @@ def _slots4_stream_int8_kernel(
     )
 
 
-@functools.cache
-def _slots4_lossless_kernel():
-    return _slots4_lossless.compile_slots4_ar_add_rmsnorm_mxfp8_lossless()
-
-
-@functools.cache
-def _slots4_stream_lossless_kernel(rpw: int, tiled_q: bool):
-    return _slots4_stream_lossless.compile_slots4_ar_add_rmsnorm_mxfp8_stream_lossless(
-        rpw, tiled_q
-    )
-
-
-@functools.cache
-def _slots4_stream_lossless_scatter_kernel(rpw: int, tiled_q: bool):
-    return _slots4_stream_lossless_scatter.compile_slots4_ar_add_rmsnorm_mxfp8_stream_lossless_scatter(
-        rpw, tiled_q
-    )
-
-
-# The tiers below were measured on the real layer-39 MoE entry + this tail (amd-kernels' benchmark_slots4_ar_add_rmsnorm.py, graphs,
-# max over ranks, both capture orders, same output bytes).
-# the register kernel with the lossless 12-bit all-gather (tiled codes); larger rows need a whole-entry gate
-LOSSLESS_SLOTS_MIN_ROWS = 160
-LOSSLESS_SLOTS_MAX_ROWS = 256
-# the streamed kernel with the lossless all-gather serves every streamed row here, at its own rows per workgroup (the
-# served R lost where a rank group fills 17-22 of its 24 workgroup slots); R4 and the hoisted R8 tiers stay raw
-LOSSLESS_STREAM_RANGES = ((769, _slots4_stream.MAX_ROWS - 1),)
-LOSSLESS_RPW_MAX_ROWS = ((8, 1536), (16, 3072))  # else the streamed R (32)
-# the reduce-scatter coded too, at the smallest R >= 4 with <= 256 workgroups: wins only in these ranges (at the
-# gather tier's own R it lost)
-LOSSLESS_SCATTER_STREAM_RANGES = ((769, 1024), (1537, 2048), (3073, 4095))
-LOSSLESS_SCATTER_MAX_GRID = 256
-
-
-def lossless_scatter_rows_per_wg(rows: int) -> int:
-    q = (rows + WORLD - 1) // WORLD
-    r = 4
-    while WORLD * (((q + r - 1) // r + 7) // 8 * 8) > LOSSLESS_SCATTER_MAX_GRID:
-        r *= 2
-    return r
-
-
-def lossless_rows_per_wg(rows: int, rpw: int) -> int:
-    for r, hi in LOSSLESS_RPW_MAX_ROWS:
-        if rows <= hi:
-            return min(rpw, r)
-    return rpw
-
-
-assert all(hi < _slots4_stream.MAX_ROWS for _, hi in LOSSLESS_STREAM_RANGES)
-assert all(
-    lo <= hi < _slots4_stream.MAX_ROWS for lo, hi in LOSSLESS_SCATTER_STREAM_RANGES
-)
-assert (
-    _slots4_stream.MAX_ROWS - 1 + WORLD - 1
-) // WORLD <= _slots4_stream_lossless.RAW_ROWS
-
-
-# measured with amd-kernels' benchmark_slots4_ar_add_rmsnorm.py (graphs of 100 calls, max over ranks):
-WAVE_HANDOFF_MIN_ROWS = 29  # register kernels: per-wave hand-offs win from 29 rows (8x the flag atomics lose below)
-SCOPED_FTZ_MAX_ROWS = 96  # register kernels: the scoped hardware FTZ beats software masks to 96 rows, loses from 112
-REDUCER_ONLY_MAX_ROWS = (
-    64  # pullers skip peer loads and rank sums: -0.2 us at 29-64 rows, noise above
-)
-WEIGHT_HOIST_R8_MAX_ROWS = 768  # the R8 streamed kernel loads the weight once per batch (above: the coded tiers)
-ONESHOT_MAX_ROWS = 14  # the scoped-FTZ register kernel wins from 15 rows
-assert ONESHOT_MAX_ROWS <= _slots4_1x.ONESHOT_ROWS
+def _slot_kernel(rows, owned):
+    if rows >= _S4_STREAM_MIN:
+        rpw, sub_s, push = _int8_s4_cfg(rows)
+        return _slots4_stream_int8_kernel(rpw, False, owned, sub_s, push)
+    if rows >= 128:
+        return _slots4_int8_kernel(1, True, False, owned)
+    # Below 128 rows peer hand-offs win from 29, register FTZ through 96.
+    return _small_slots(rows <= 14, rows >= 29, rows <= 96, 29 <= rows <= 64)
 
 
 class _DevicePointer:
@@ -372,29 +282,13 @@ class SlotsArNormComm:
         ptr, handle = ipc.allocate_guarded(
             _slots4_1x.ONESHOT_BUF_BYTES + ipc.PREFIX + _slots4_stream.STREAM_BUF_BYTES
         )
-        # the lossless tiers' raw waves: own arenas, disjoint from the buffer above (one row per call row)
-        rawptr, rawhandle = ops.allocate_shared_buffer_and_handle(
-            _slots4_stream_lossless.RAW_BYTES
-        )
-        inrawptr, inrawhandle = ops.allocate_shared_buffer_and_handle(
-            _slots4_stream_lossless_scatter.INPUT_RAW_BYTES
-        )
-        peers = exchange((handle, rawhandle, inrawhandle), rank, group)
+        peers = exchange(handle, rank, group)
         self.bufs = [
-            ptr if r == rank else ipc.open_guarded(peers[r][0]) for r in range(WORLD)
+            ptr if r == rank else ipc.open_guarded(peers[r]) for r in range(WORLD)
         ]
-        self.raw_bufs = [
-            rawptr if r == rank else ops.open_mem_handle(peers[r][1])
-            for r in range(WORLD)
+        self.stream_bufs = [
+            b + _slots4_1x.ONESHOT_BUF_BYTES + ipc.PREFIX for b in self.bufs
         ]
-        self.raw_table = torch.tensor(self.raw_bufs, dtype=torch.int64, device=device)
-        self.input_raw_bufs = [
-            inrawptr if r == rank else ops.open_mem_handle(peers[r][2])
-            for r in range(WORLD)
-        ]
-        self.input_raw_table = torch.tensor(
-            self.input_raw_bufs, dtype=torch.int64, device=device
-        )
         ipc.prepare(rank, self.bufs, device, _slots4_1x.ONESHOT_BUF_BYTES)
         self.counts = torch.zeros(
             _slots4_stream.MAX_ROWS, dtype=torch.int32, device=device
@@ -404,112 +298,21 @@ class SlotsArNormComm:
         dist.barrier(group=group)
 
     def close(self):
-        ipc.release(
-            self.rank,
-            self.group,
-            self.device,
-            self.raw_bufs,
-            self.input_raw_bufs,
-            guarded=(self.bufs,),
-        )
+        ipc.release(self.rank, self.group, self.device, guarded=(self.bufs,))
 
-    lossless_min_rows = LOSSLESS_SLOTS_MIN_ROWS  # tests may disable the tier (the raw register kernel there)
-    lossless_max_rows = LOSSLESS_SLOTS_MAX_ROWS
+    @staticmethod
+    def supports(rows):
+        return 0 < rows <= MAX_DECODE_ROWS
 
-    def scoped_ftz(self, rows: int) -> bool:
-        """Hardware FP32 FTZ around the register kernels' rank sum up to ``SCOPED_FTZ_MAX_ROWS``."""
-        return rows <= SCOPED_FTZ_MAX_ROWS
-
-    def wave_handoffs(self, rows: int) -> bool:
-        """Per-wave hand-offs in the register kernels from ``WAVE_HANDOFF_MIN_ROWS``."""
-        return rows >= WAVE_HANDOFF_MIN_ROWS
-
-    def rows_per_wg(self, rows: int) -> int:
-        """Rows per workgroup (measured): 0 = the one-shot, 1 / 2 the register kernels, 4-32 the streaming kernel (its
-        operands die at each row, so registers do not grow with R)."""
-        if rows <= ONESHOT_MAX_ROWS:
-            return 0
-        if rows <= 256:
-            return 1
-        if rows <= 384:
-            return 2
-        if rows <= 640:
-            return 4
-        if rows <= 1280:
-            return 8
-        if rows <= 2048:
-            return 16
-        return 32
-
-    def hoist_weight(self, rows: int, rpw: int) -> bool:
-        return rpw == 8 and rows <= WEIGHT_HOIST_R8_MAX_ROWS
-
-    def supports(self, rows: int) -> bool:
-        """Row counts ``slots4_ar_add_rmsnorm_mxfp8`` takes, eager and captured (1-4095: larger prefills take the
-        sequence-parallel hand-offs)."""
-        return 0 < rows < _slots4_stream.MAX_ROWS
-
-    def warm_up(
-        self, weight: torch.Tensor, eps: float, code_tile_rows: int = 16
-    ) -> None:
-        """Compile every variant before serving, both code layouts (a collective: every rank calls it with its own
-        weight)."""
-        row_tiers = {
-            WORLD,
-            ONESHOT_MAX_ROWS + 1,
-            WAVE_HANDOFF_MIN_ROWS,
-            REDUCER_ONLY_MAX_ROWS + 1,
-            SCOPED_FTZ_MAX_ROWS + 1,
-            LOSSLESS_SLOTS_MIN_ROWS,
-            LOSSLESS_SLOTS_MAX_ROWS,
-            LOSSLESS_SLOTS_MAX_ROWS + 1,
-            *(
-                r
-                for lo, hi in LOSSLESS_STREAM_RANGES
-                for r in (lo - 1, lo, hi, hi + 1)
-                if r < _slots4_stream.MAX_ROWS
-            ),
-            *(r for _, hi in LOSSLESS_RPW_MAX_ROWS for r in (hi, hi + 1)),
-            *(
-                r
-                for lo, hi in LOSSLESS_SCATTER_STREAM_RANGES
-                for r in (lo - 1, lo, hi, hi + 1)
-                if r < _slots4_stream.MAX_ROWS
-            ),
-            # every rows-per-workgroup key of the two-phase tier
-            *(
-                r
-                for lo, hi in LOSSLESS_SCATTER_STREAM_RANGES
-                for r in range(lo + 1, hi + 1)
-                if lossless_scatter_rows_per_wg(r)
-                != lossless_scatter_rows_per_wg(r - 1)
-            ),
-            192,
-            256,
-            320,
-            384,
-            512,
-            640,
-            768,
-            1024,
-            2048,
-            _slots4_stream.MAX_ROWS - 1,
-            WEIGHT_HOIST_R8_MAX_ROWS,
-            WEIGHT_HOIST_R8_MAX_ROWS + 1,
-        }
-        for tile in (0, code_tile_rows or 16):
-            for rows in sorted(row_tiers):
-                slots = torch.zeros(
-                    (rows, 4, H), dtype=torch.bfloat16, device=self.device
-                )
-                row = torch.zeros((rows, H), dtype=torch.bfloat16, device=self.device)
+    def warm_up(self, weight, eps):
+        # One call per distinct kernel key. Only two-phase reductions use ownership.
+        for rows in (8, 16, 32, 68, 100, 128, 164, 452, 836):
+            slots = torch.zeros((rows, 4, H), dtype=torch.bfloat16, device=self.device)
+            row = torch.zeros((rows, H), dtype=torch.bfloat16, device=self.device)
+            for owned in (False, True) if rows >= 128 else (False,):
                 self.slots4_ar_add_rmsnorm_mxfp8(
-                    slots, row, row, weight, eps, tile, owned_residual=False
+                    slots, row, row, weight, eps, 16, owned_residual=owned
                 )
-                if tile and 128 <= rows <= 1024:
-                    self.slots4_ar_add_rmsnorm_mxfp8(
-                        slots, row, row, weight, eps, tile, owned_residual=True
-                    )
         torch.cuda.synchronize(self.device)
 
     def slots4_ar_add_rmsnorm_mxfp8(
@@ -527,11 +330,7 @@ class SlotsArNormComm:
         gemm_weight: torch.Tensor | None = None,
         owned_residual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``add_rmsnorm.gemma_add_rmsnorm_mxfp8`` of all-reduce(slot 0 + .. + slot 3 + shared) + residual, 1-4095 rows.
-
-        Every rank passes its own contiguous bf16 [rows, 4, H] slots and [rows, H] shared output. Returns (codes in the
-        (16, 16) layout when code_tile_rows > 0, row-major at 0; AITER-layout scales; residual out); ``gemm_weight``
-        instead of ``code_tile_rows``: the layout that GEMM reads at this row count."""
+        """Combine four expert slots and one shared contribution into tiled MXFP8."""
         rows = slots.shape[0]
         if gemm_weight is not None:  # the layout that GEMM reads at this row count
             code_tile_rows = code_tile_rows_for(rows, gemm_weight)
@@ -543,112 +342,17 @@ class SlotsArNormComm:
         assert residual.shape == (rows, H) and residual.dtype == torch.bfloat16
         assert residual.stride(1) == 1 and residual.stride(0) % 8 == 0
         assert weight.dtype == torch.bfloat16 and weight.is_contiguous()
-        assert code_tile_rows >= 0 and code_tile_rows % 16 == 0
-        tiled = (
-            (rows + code_tile_rows - 1) // code_tile_rows * code_tile_rows
-            if code_tile_rows
-            else rows
-        )
+        if code_tile_rows <= 0 or code_tile_rows % 16:
+            raise ValueError("MiniMax decode requires a tiled MXFP8 QKV projection")
+        tiled = (rows + code_tile_rows - 1) // code_tile_rows * code_tile_rows
         q = _out_or_empty(q_out, (tiled, H), torch.float8_e4m3fn, self.device)
         scale = _out_or_empty(
             scale_out, ((tiled + 31) // 32 * 32, H // 32), torch.uint8, self.device
         )
         res_out = _out_or_empty(res_out, (rows, H), torch.bfloat16, self.device)
-        rpw = self.rows_per_wg(rows)
-        assert rpw or rows <= _slots4_1x.ONESHOT_ROWS, (
-            "the one-shot's buffer holds ONESHOT_ROWS rows"
-        )
-        if not code_tile_rows:
-            rpw = max(8, rpw)  # the streaming kernel also writes row-major codes
-        streamed = rpw >= 4  # R 4 from 385 rows, and every row-major call
-        bufs = (
-            [b + _slots4_1x.ONESHOT_BUF_BYTES + ipc.PREFIX for b in self.bufs]
-            if streamed
-            else self.bufs
-        )
-        if code_tile_rows > 0 and _S4_STREAM_MIN <= rows <= 1024:
-            srpw, sub_s, p2p = _int8_s4_cfg(rows)
-            _own = bool(owned_residual)
-            sbufs = [b + _slots4_1x.ONESHOT_BUF_BYTES + ipc.PREFIX for b in self.bufs]
-            run_compiled(
-                _slots4_stream_int8_kernel(srpw, False, _own, sub_s, p2p),
-                rows,
-                (rows + WORLD - 1) // WORLD,
-                self.rank,
-                residual.stride(0),
-                slots.data_ptr(),
-                shared.data_ptr(),
-                *sbufs,
-                residual.data_ptr(),
-                weight.data_ptr(),
-                res_out.data_ptr(),
-                q.data_ptr(),
-                scale.data_ptr(),
-                q.numel(),
-                scale.numel(),
-                self.counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-            return q, scale, res_out
-        if code_tile_rows > 0 and 128 <= rows < _S4_STREAM_MIN:
-            _own = bool(owned_residual)
-            run_compiled(
-                _slots4_int8_kernel(1, self.wave_handoffs(rows), False, _own),
-                rows,
-                (rows + WORLD - 1) // WORLD,
-                self.rank,
-                residual.stride(0),
-                slots.data_ptr(),
-                shared.data_ptr(),
-                *self.bufs,
-                residual.data_ptr(),
-                weight.data_ptr(),
-                res_out.data_ptr(),
-                q.data_ptr(),
-                scale.data_ptr(),
-                q.numel(),
-                scale.numel(),
-                self.counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-            return q, scale, res_out
-        lossless = (
-            code_tile_rows > 0
-            and self.lossless_min_rows <= rows <= self.lossless_max_rows
-        )
-        hoist = streamed and self.hoist_weight(rows, rpw)
-        stream_lossless = streamed and any(
-            lo <= rows <= hi for lo, hi in LOSSLESS_STREAM_RANGES
-        )
-        scatter = streamed and any(
-            lo <= rows <= hi for lo, hi in LOSSLESS_SCATTER_STREAM_RANGES
-        )
-        if scatter:
-            rpw = lossless_scatter_rows_per_wg(rows)
-        elif stream_lossless:
-            rpw = lossless_rows_per_wg(rows, rpw)
+        bufs = self.stream_bufs if rows >= _S4_STREAM_MIN else self.bufs
         run_compiled(
-            _slots4_lossless_kernel()
-            if lossless
-            else _slots4_stream_lossless_scatter_kernel(rpw, code_tile_rows > 0)
-            if scatter
-            else _slots4_stream_lossless_kernel(rpw, code_tile_rows > 0)
-            if stream_lossless
-            else _slots4_kernel(
-                rpw,
-                code_tile_rows > 0,
-                streamed,
-                not streamed and rpw > 0 and self.wave_handoffs(rows),
-                not streamed and rpw > 0 and self.scoped_ftz(rows),
-                not streamed
-                and rpw == 1
-                and self.wave_handoffs(rows)
-                and self.scoped_ftz(rows)
-                and rows <= REDUCER_ONLY_MAX_ROWS,
-                hoist,
-            ),
+            _slot_kernel(rows, bool(owned_residual)),
             rows,
             (rows + WORLD - 1) // WORLD,
             self.rank,
@@ -664,8 +368,6 @@ class SlotsArNormComm:
             q.numel(),
             scale.numel(),
             self.counts.data_ptr(),
-            *((self.raw_table.data_ptr(),) if stream_lossless or scatter else ()),
-            *((self.input_raw_table.data_ptr(),) if scatter else ()),
             _f32_bits(eps),
             torch.cuda.current_stream(),
         )

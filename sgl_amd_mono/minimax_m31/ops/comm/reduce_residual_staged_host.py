@@ -34,13 +34,8 @@ def _int8_ar_cfg(rows: int) -> tuple[int, int | None, bool]:
 
 import torch.distributed as dist
 
-from ..common import hip_runtime as ops
-from ..common.device import xcd_grid
 from ..common.launch import run_compiled
-from ..common.warm_up import launcher
-from ..norm.add import code_tile_rows_for
-from .kernels import reduce_residual_batch_pull as _batch_pull
-from .kernels import reduce_residual_mxfp8_batch_pull as _batch8_pull
+from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_mxfp8_oneshot as _oneshot8
 from .kernels import reduce_residual_mxfp8_oneshot_owner_order as _oneshot8_order
 from .kernels import reduce_residual_mxfp8_oneshot_pull_ack as _oneshot8_ack
@@ -49,9 +44,6 @@ from .kernels import (
 )
 from .kernels import reduce_residual_mxfp8_pull as _pull8
 from .kernels import reduce_residual_mxfp8_register as _register8
-from .kernels import reduce_residual_mxfp8_stream as _stream8
-from .kernels import reduce_residual_mxfp8_stream_hoist_weight as _stream8_hoist
-from .kernels import reduce_residual_mxfp8_stream_pull as _stream8_pull
 from .kernels import reduce_residual_oneshot as _oneshot
 from .kernels import (
     reduce_residual_oneshot_flags128_owner_order as _oneshot_flags128_order,
@@ -59,79 +51,9 @@ from .kernels import (
 from .kernels import reduce_residual_oneshot_owner_order as _oneshot_order
 from .kernels import reduce_residual_oneshot_pull_ack as _oneshot_ack
 from .kernels import reduce_residual_pull as _pull
-from .kernels import reduce_residual_pull_lossless as _pull_lossless
 from .kernels import reduce_residual_register as _register
 from .kernels import reduce_residual_stream as _stream
-from .kernels import reduce_residual_stream_lossless_scatter as _stream_lossless_scatter
-from .kernels import reduce_residual_stream_pull as _stream_pull
-from .reduce_residual_host import (
-    WORLD,
-    ArNormComm,
-    H,
-    _bf16_kernel,
-    _f32_bits,
-    _out_or_empty,
-    exchange,
-)
-
-# Every tier and range below is measured (amd-kernels' benchmark_ar_add_rmsnorm_rows.py: graphs or eager as served, max over ranks,
-# both capture orders, same output bytes).
-ONESHOT_MAX_ROWS = (
-    13  # the one-shot exchange beats the scoped-FTZ register kernel to 13 rows
-)
-assert ONESHOT_MAX_ROWS <= _oneshot.ONESHOT_ROWS
-# the register two-stage kernel retains a row to here; above, rows stream under batched handshakes (registered
-# graphs keep the ``ArNormComm`` kernel at 260-284 rows, rows % 4 == 0)
-REGISTER_MAX_ROWS = 320
-STREAM_MIN_ROWS = REGISTER_MAX_ROWS + 1
-# larger prefills take the sequence-parallel hand-offs (the stream kernels' buffers hold up to _stream.MAX_ROWS - 1)
-STREAM_MAX_ROWS = 4095
-assert STREAM_MAX_ROWS < _stream.MAX_ROWS
-# registered inputs from 288 rows: the streamed kernel reads them in place, no staging copy (loses at 257-272)
-STREAM_PULL_MIN_ROWS = 288
-STREAM_PULL_MAX_ROWS = STREAM_MAX_ROWS
-STREAM_PULL_HOIST_BF16_RANGES = (
-    (288, 944),
-)  # the in-place kernel loads the weight once (2048 rows lose)
-# MXFP8 out: one-shot, register two-stage, streamed two-stage; row-major codes always take the streamed kernel
-ONESHOT_MAX_ROWS_MXFP8 = 15
-REGISTER_MAX_ROWS_MXFP8 = 256
-STREAM_MIN_ROWS_MXFP8 = REGISTER_MAX_ROWS_MXFP8 + 1
-STREAM_PULL_MIN_ROWS_MXFP8 = STREAM_MIN_ROWS_MXFP8
-STREAM_PULL_MAX_ROWS_MXFP8 = STREAM_MAX_ROWS
-STREAM_PULL_HOIST_MXFP8_TILED_RANGES = (
-    (257, 288),
-    (481, 536),
-    (641, 768),
-    (1281, 1536),
-    (2049, 2816),
-)
-STREAM_PULL_HOIST_MXFP8_ROW_RANGES = ((1281, 1536),)
-STREAM_PULL_ROWMAJOR_RANGES = ((1024, 2048), (3073, 4095))
-assert ONESHOT_MAX_ROWS_MXFP8 <= _oneshot8.ONESHOT_ROWS
-
-# the staged bf16 stream codes both exchanges (same bytes) at its own rows per workgroup, the smallest whose grid stays
-# resident
-LOSSLESS_SCATTER_MAX_GRID = 256
-
-# registered inputs are complete at launch: one arrival and one publication per workgroup batch, where it wins
-BATCH_PULL_BF16_RANGES = ((641, 1024), (1281, 2048))
-BATCH_PULL_MXFP8_TILED_RANGES = ((641, 1024), (1281, 4095))
-BATCH_PULL_MXFP8_ROW_RANGES = ((1281, 1536), (3073, 4095))
-
-# the staged row-major MXFP8 stream loads the read-only weight once per batch here (sum and quant unchanged)
-HOIST_MXFP8_ROW_RANGES = ((32, 1024), (2049, 3072))
-
-
-def _hoist_weight(rows, ranges):
-    return any(first <= rows <= last for first, last in ranges)
-
-
-# registered graphs: the pull's all-gather as the lossless 12-bit code (0.781x the bf16 bytes), wins from 128 rows
-LOSSLESS_BF16_MIN_ROWS = 128
-LOSSLESS_BF16_MAX_ROWS = 256
-assert LOSSLESS_BF16_MAX_ROWS <= _pull_lossless.MAX_LOSSLESS_ROWS
-
+from .reduce_residual_host import MAX_DECODE_ROWS, WORLD, ArNormComm, H, exchange
 
 # registered graphs: the one-shot reads the peers' inputs in place and acks the reads (below the two-stage crossover)
 ONESHOT_PULL_ACK_MAX_ROWS = 11
@@ -164,31 +86,6 @@ def _oneshot8_ack_kernel():
 
 
 @functools.cache
-def _batch_pull_kernel(rpw, hoist=False):
-    return _batch_pull.compile_ar_add_rmsnorm_batch_pull(rpw, hoist)
-
-
-@functools.cache
-def _batch8_pull_kernel(rpw, tiled_q, hoist=False):
-    return _batch8_pull.compile_ar_add_rmsnorm_mxfp8_batch_pull(rpw, tiled_q, hoist)
-
-
-@functools.cache
-def _stream_pull_kernel(rpw, hoist=False):
-    return _stream_pull.compile_ar_add_rmsnorm_stream_pull(rpw, hoist)
-
-
-@functools.cache
-def _stream8_pull_kernel(rpw, tiled_q, hoist=False):
-    return _stream8_pull.compile_ar_add_rmsnorm_mxfp8_stream_pull(rpw, tiled_q, hoist)
-
-
-@functools.cache
-def _stream8_hoist_kernel(rpw):
-    return _stream8_hoist.compile_ar_add_rmsnorm_mxfp8_stream_hoist_weight(rpw)
-
-
-@functools.cache
 def _oneshot_kernel(wide_flags=False, owner_order=False):
     if wide_flags:
         return _oneshot_flags128_order.compile_ar_add_rmsnorm_oneshot_flags128_owner_order()
@@ -198,21 +95,10 @@ def _oneshot_kernel(wide_flags=False, owner_order=False):
 
 
 @functools.cache
-@launcher
-def _stream_lossless_scatter_kernel(rpw):
-    return _stream_lossless_scatter.compile_ar_add_rmsnorm_stream_lossless_scatter(rpw)
-
-
-@functools.cache
 def _oneshot8_kernel(owner_order=False):
     if owner_order:
         return _oneshot8_order.compile_ar_add_rmsnorm_mxfp8_oneshot_owner_order()
     return _oneshot8.compile_ar_add_rmsnorm_mxfp8_oneshot()
-
-
-@functools.cache
-def _stream8_kernel(rpw: int, tiled_q: bool):
-    return _stream8.compile_ar_add_rmsnorm_mxfp8_stream(rpw, tiled_q)
 
 
 @functools.cache
@@ -271,11 +157,6 @@ def _mxfp8_stream_int8_kernel(rpw: int, use_e8m0: bool, owned_res: bool = True):
 
 
 @functools.cache
-def _pull_lossless_kernel():
-    return _pull_lossless.compile_ar_add_rmsnorm_pull_lossless()
-
-
-@functools.cache
 def _pull8_kernel(wave: bool):
     return _pull8.compile_ar_add_rmsnorm_mxfp8_pull(wave)
 
@@ -294,15 +175,7 @@ class StagedArNormComm:
         sptr, shandle = ipc.allocate_guarded(_stream.STREAM_BUF_BYTES)
         optr, ohandle = ipc.allocate_guarded(_oneshot8.ONESHOT_BUF_BYTES)
         rptr, rhandle = ipc.allocate_guarded(_register.REGISTER_BUF_BYTES)
-        rawptr, rawhandle = ops.allocate_shared_buffer_and_handle(
-            (_stream.MAX_ROWS // WORLD) * H * 2
-        )
-        inrawptr, inrawhandle = ops.allocate_shared_buffer_and_handle(
-            _stream.MAX_ROWS * H * 2
-        )
-        peers = exchange(
-            (handle, shandle, ohandle, rhandle, rawhandle, inrawhandle), rank, group
-        )
+        peers = exchange((handle, shandle, ohandle, rhandle), rank, group)
         self.bufs = [
             ptr if r == rank else ipc.open_guarded(peers[r][0]) for r in range(WORLD)
         ]
@@ -315,20 +188,6 @@ class StagedArNormComm:
         self.register_bufs = [
             rptr if r == rank else ipc.open_guarded(peers[r][3]) for r in range(WORLD)
         ]
-        self.stream_raw_bufs = [
-            rawptr if r == rank else ops.open_mem_handle(peers[r][4])
-            for r in range(WORLD)
-        ]
-        self.stream_raw_table = torch.tensor(
-            self.stream_raw_bufs, dtype=torch.int64, device=device
-        )
-        self.stream_input_raw_bufs = [
-            inrawptr if r == rank else ops.open_mem_handle(peers[r][5])
-            for r in range(WORLD)
-        ]
-        self.stream_input_raw_table = torch.tensor(
-            self.stream_input_raw_bufs, dtype=torch.int64, device=device
-        )
         self.register_counts = torch.zeros(
             _register.MAX_ROWS, dtype=torch.int32, device=device
         )
@@ -358,15 +217,13 @@ class StagedArNormComm:
             self.rank,
             self.group,
             self.device,
-            self.stream_raw_bufs,
-            self.stream_input_raw_bufs,
             guarded=(self.bufs, self.stream_bufs, self.bufs8, self.register_bufs),
         )
 
-    oneshot_max_rows = ONESHOT_MAX_ROWS  # tests / benchmark may move the tiers
-    stream_min_rows = STREAM_MIN_ROWS
-    oneshot_max_rows_mxfp8 = ONESHOT_MAX_ROWS_MXFP8
-    stream_min_rows_mxfp8 = STREAM_MIN_ROWS_MXFP8
+    oneshot_max_rows = 13
+    oneshot_max_rows_mxfp8 = 15
+    register_max_rows = _TWO_PHASE_MIN - 1
+    register_max_rows_mxfp8 = _TWO_PHASE_MIN - 1
     oneshot_pull_ack_max_rows = ONESHOT_PULL_ACK_MAX_ROWS
     oneshot_pull_ack_max_rows_mxfp8 = ONESHOT_PULL_ACK_MAX_ROWS_MXFP8
     oneshot_ack_cached_local_max_rows_mxfp8 = (
@@ -374,25 +231,6 @@ class StagedArNormComm:
     )
     graph_min_rows = 11
     graph_min_rows_mxfp8 = 14
-    register_max_rows = REGISTER_MAX_ROWS
-    register_max_rows_mxfp8 = REGISTER_MAX_ROWS_MXFP8
-    lossless_min_rows = (
-        LOSSLESS_BF16_MIN_ROWS  # tests / benchmark may move the lossless tier
-    )
-    lossless_max_rows = LOSSLESS_BF16_MAX_ROWS
-    stream_pull_min_rows = (
-        STREAM_PULL_MIN_ROWS  # tests / benchmark may move the registered stream tier
-    )
-    stream_pull_max_rows = STREAM_PULL_MAX_ROWS
-    batch_pull_ranges = BATCH_PULL_BF16_RANGES
-    batch_pull_mxfp8_tiled_ranges = BATCH_PULL_MXFP8_TILED_RANGES
-    batch_pull_mxfp8_row_ranges = BATCH_PULL_MXFP8_ROW_RANGES
-    stream_pull_hoist_ranges = STREAM_PULL_HOIST_BF16_RANGES
-    stream_pull_min_rows_mxfp8 = STREAM_PULL_MIN_ROWS_MXFP8
-    stream_pull_max_rows_mxfp8 = STREAM_PULL_MAX_ROWS_MXFP8
-    stream_pull_rowmajor_ranges = STREAM_PULL_ROWMAJOR_RANGES
-    stream_pull_hoist_mxfp8_tiled_ranges = STREAM_PULL_HOIST_MXFP8_TILED_RANGES
-    stream_pull_hoist_mxfp8_row_ranges = STREAM_PULL_HOIST_MXFP8_ROW_RANGES
 
     @contextlib.contextmanager
     def capture(self):
@@ -432,36 +270,13 @@ class StagedArNormComm:
             and (not mxfp8 or code_tile_rows > 0)
         )
 
-    def _registered_stream(self, x, mxfp8=False, code_tile_rows=16):
-        """A registered graph call above the register tier: the streamed kernel reads the inputs in place."""
-        c = self._inplace
-        rows = x.shape[0]
-        lo, hi = (
-            (self.stream_pull_min_rows_mxfp8, self.stream_pull_max_rows_mxfp8)
-            if mxfp8
-            else (self.stream_pull_min_rows, self.stream_pull_max_rows)
-        )
-        in_range = lo <= rows <= hi and (
-            not mxfp8
-            or code_tile_rows > 0
-            or _hoist_weight(rows, self.stream_pull_rowmajor_ranges)
-        )
-        return (
-            c is not None
-            and c.capturing
-            and torch.cuda.is_current_stream_capturing()
-            and x.is_contiguous()
-            and in_range
-        )
-
     def pull_wave_handoffs(self, rows, mxfp8=False):
-        """The registered pull's hand-offs: per wave at 37-96 rows (MXFP8 49-96) and above 256, per workgroup elsewhere
-        (no staging stores to drain); its rank sum always runs under the scoped FP32 FTZ."""
-        return (49 if mxfp8 else 37) <= rows <= 96 or rows > 256
+        """Registered small rows switch to per-wave hand-offs through 96 rows."""
+        return (49 if mxfp8 else 37) <= rows <= 96
 
     def supports(self, rows: int, mxfp8: bool = False) -> bool:
         """All-reduce row counts supported for either output, eager and graphs."""
-        return 0 < rows <= STREAM_MAX_ROWS
+        return 4 <= rows <= MAX_DECODE_ROWS and rows % 4 == 0
 
     def accepts(self, x: torch.Tensor, residual: torch.Tensor) -> bool:
         """Whether ``ar_add_rmsnorm`` / ``ar_add_rmsnorm_mxfp8`` take these tensors (their
@@ -482,187 +297,13 @@ class StagedArNormComm:
         """(wave hand-offs, scoped FTZ) of the register kernels."""
         return rows >= 29, rows <= 96
 
-    def rows_per_wg(self, rows: int) -> int:
-        """The streamed kernel's rows per workgroup (measured): the grid stays near 128 workgroups, R 2 (<= 240
-        workgroups) to 480 rows."""
-        if rows <= 480:
-            return 2
-        if rows <= 640:
-            return 4
-        if rows <= 1280:
-            return 8
-        if rows <= 2048:
-            return 16
-        return 32
-
-    def lossless_scatter_rows_per_wg(self, rows: int) -> int:
-        """The two-phase coded stream's rows per workgroup: the smallest R >= 2 whose grid 4 xcd_grid(ceil(q / R))
-        stays resident (<= 256 workgroups; 12 waves, 61 VGPRs and 2.3 KB LDS each, two per CU); fewer rows per
-        workgroup won at every measured size."""
-        q = (rows + WORLD - 1) // WORLD
-        r = 2
-        while WORLD * xcd_grid((q + r - 1) // r) > LOSSLESS_SCATTER_MAX_GRID:
-            r *= 2
-        return r
-
-    def warm_up(
-        self, weight: torch.Tensor, eps: float, code_tile_rows: int = 16
-    ) -> None:
-        """Compile every variant before serving, both code layouts (a collective: every rank calls it;
-        ``code_tile_rows``: the dense layers' tile)."""
-        bf16_rows = {
-            1,
-            7,
-            8,
-            self.oneshot_max_rows,
-            14,
-            19,
-            29,
-            97,
-            321,
-            481,
-            641,
-            1281,
-            2049,
-            STREAM_MAX_ROWS,
-        }
-        # every rows-per-workgroup key of the coded stream
-        bf16_rows.update(
-            r
-            for r in range(STREAM_MIN_ROWS + 1, STREAM_MAX_ROWS + 1)
-            if self.lossless_scatter_rows_per_wg(r)
-            != self.lossless_scatter_rows_per_wg(r - 1)
-        )
-        for rows in sorted(bf16_rows):
+    def warm_up(self, weight: torch.Tensor, eps: float):
+        """Warm reachable eager tiers and capture the small registered peer reads."""
+        for rows in (4, 8, 12, 16, 32, 100, 128, 228, 260, 388, 516, 644, 772):
             x = torch.zeros((rows, H), dtype=torch.bfloat16, device=self.device)
-            self.ar_add_rmsnorm(x, x, weight, eps)
-        # the in-place kernels: each key compiles outside capture on the mapped staging buffers (valid peer memory,
-        # outputs discarded)
-        staged = torch.tensor(
-            [b + _stream.STG_OFF for b in self.stream_bufs],
-            dtype=torch.int64,
-            device=self.device,
-        )
-        pull_rows = {}
-        for rows in range(STREAM_PULL_MIN_ROWS, STREAM_PULL_MAX_ROWS + 1):
-            pull_rows.setdefault(
-                (
-                    self.rows_per_wg(rows),
-                    _hoist_weight(rows, self.stream_pull_hoist_ranges),
-                    _hoist_weight(rows, self.batch_pull_ranges),
-                ),
-                rows,
-            )
-        for key, rows in sorted(pull_rows.items()):
-            x = torch.zeros((rows, H), dtype=torch.bfloat16, device=self.device)
-            y = torch.empty_like(x)
-            run_compiled(
-                (_batch_pull_kernel if key[2] else _stream_pull_kernel)(*key[:2]),
-                rows,
-                (rows + WORLD - 1) // WORLD,
-                self.rank,
-                x.stride(0),
-                x.stride(0),
-                staged.data_ptr(),
-                *self.stream_bufs,
-                x.data_ptr(),
-                weight.data_ptr(),
-                y.data_ptr(),
-                y.data_ptr(),
-                self.stream_counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-        for tile in (0, code_tile_rows or 16):
-            quant_rows = {
-                1,
-                8,
-                self.oneshot_max_rows_mxfp8,
-                16,
-                19,
-                29,
-                97,
-                257,
-                481,
-                641,
-                1281,
-                2049,
-            }
-            if (
-                not tile
-            ):  # each row-major hoist range: its first row and the first row after it
-                quant_rows.update(
-                    r
-                    for first, last in HOIST_MXFP8_ROW_RANGES
-                    for r in (first, last + 1)
-                    if r <= STREAM_MAX_ROWS
-                )
-            for rows in sorted(quant_rows):
-                x = torch.zeros((rows, H), dtype=torch.bfloat16, device=self.device)
-                self.ar_add_rmsnorm_mxfp8(x, x, weight, eps, tile)
-        for tile in (0, code_tile_rows or 16):
-            keys = {}
-            for rows in range(
-                STREAM_PULL_MIN_ROWS_MXFP8, STREAM_PULL_MAX_ROWS_MXFP8 + 1
-            ):
-                if tile or _hoist_weight(rows, self.stream_pull_rowmajor_ranges):
-                    rpw = (
-                        self.rows_per_wg(rows)
-                        if tile
-                        else max(8, self.rows_per_wg(rows))
-                    )
-                    ranges = (
-                        self.stream_pull_hoist_mxfp8_tiled_ranges
-                        if tile
-                        else self.stream_pull_hoist_mxfp8_row_ranges
-                    )
-                    batch_ranges = (
-                        self.batch_pull_mxfp8_tiled_ranges
-                        if tile
-                        else self.batch_pull_mxfp8_row_ranges
-                    )
-                    keys.setdefault(
-                        (
-                            rpw,
-                            _hoist_weight(rows, ranges),
-                            _hoist_weight(rows, batch_ranges),
-                        ),
-                        rows,
-                    )
-            for (rpw, hoist, batch), rows in sorted(keys.items()):
-                x = torch.zeros((rows, H), dtype=torch.bfloat16, device=self.device)
-                tiled = (rows + tile - 1) // tile * tile if tile else rows
-                q = torch.empty(
-                    (tiled, H), dtype=torch.float8_e4m3fn, device=self.device
-                )
-                sc = torch.empty(
-                    ((tiled + 31) // 32 * 32, H // 32),
-                    dtype=torch.uint8,
-                    device=self.device,
-                )
-                y = torch.empty_like(x)
-                run_compiled(
-                    (_batch8_pull_kernel if batch else _stream8_pull_kernel)(
-                        rpw, tile > 0, hoist
-                    ),
-                    rows,
-                    (rows + WORLD - 1) // WORLD,
-                    self.rank,
-                    x.stride(0),
-                    x.stride(0),
-                    staged.data_ptr(),
-                    *self.stream_bufs,
-                    x.data_ptr(),
-                    weight.data_ptr(),
-                    y.data_ptr(),
-                    q.data_ptr(),
-                    sc.data_ptr(),
-                    q.numel(),
-                    sc.numel(),
-                    self.stream_counts.data_ptr(),
-                    _f32_bits(eps),
-                    torch.cuda.current_stream(),
-                )
+            for owned in (False, True) if rows >= _TWO_PHASE_MIN else (False,):
+                self.ar_add_rmsnorm(x, x, weight, eps, owned_residual=owned)
+                self.ar_add_rmsnorm_mxfp8(x, x, weight, eps, 16, owned_residual=owned)
         # the registered one-shots: outside capture on the mapped buffers, no registration needed
         mapped = torch.tensor(self.bufs, dtype=torch.int64, device=self.device)
         x = torch.zeros((16, H), dtype=torch.bfloat16, device=self.device)
@@ -726,47 +367,16 @@ class StagedArNormComm:
             _f32_bits(eps),
             torch.cuda.current_stream(),
         )
-        x = torch.zeros((320, H), dtype=torch.bfloat16, device=self.device)
-        yo = torch.empty_like(x)
-        ro = torch.empty_like(x)
-        _ct = code_tile_rows or 16
+        x = torch.zeros((128, H), dtype=torch.bfloat16, device=self.device)
+        yo, ro = torch.empty_like(x), torch.empty_like(x)
+        _ct = 16
         qo = torch.empty((128, H), dtype=torch.float8_e4m3fn, device=self.device)
         so = torch.empty((128, H // 32), dtype=torch.uint8, device=self.device)
-        for wh in (False, True):
-            for _ow in (False, True):
-                _reg_int8_kernel(wh, False, _ow)
-        x1k = torch.zeros((1024, H), dtype=torch.bfloat16, device=self.device)
-        yo1k = torch.empty_like(x1k)
-        ro1k = torch.empty_like(x1k)
-        qo1k = torch.empty((1024, H), dtype=torch.float8_e4m3fn, device=self.device)
-        so1k = torch.empty((1024, H // 32), dtype=torch.uint8, device=self.device)
-        for _ow in (False, True):
-            for _r in (192, 256, 320, 384, 512, 640, 768, 1024):
-                self.ar_add_rmsnorm(
-                    x1k[:_r],
-                    x1k[:_r],
-                    weight,
-                    eps,
-                    out=yo1k[:_r],
-                    res_out=ro1k[:_r],
-                    owned_residual=_ow,
-                )
-                self.ar_add_rmsnorm_mxfp8(
-                    x1k[:_r],
-                    x1k[:_r],
-                    weight,
-                    eps,
-                    _ct,
-                    q_out=qo1k[:_r],
-                    scale_out=so1k[:_r],
-                    res_out=ro1k[:_r],
-                    owned_residual=_ow,
-                )
         torch.cuda.synchronize(self.device)
         with self.capture():
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                for rows in (8, 16, 64):
+                for rows in (4, 8, 12, 16, 64):
                     self.ar_add_rmsnorm(
                         x[:rows],
                         x[:rows],
@@ -787,18 +397,6 @@ class StagedArNormComm:
                         scale_out=so[:_srows],
                         res_out=ro[:rows],
                     )
-                self.ar_add_rmsnorm(
-                    x[:LOSSLESS_BF16_MIN_ROWS],
-                    x[:LOSSLESS_BF16_MIN_ROWS],
-                    weight,
-                    eps,
-                    out=yo[:LOSSLESS_BF16_MIN_ROWS],
-                    res_out=ro[:LOSSLESS_BF16_MIN_ROWS],
-                )
-                self.ar_add_rmsnorm(x, x, weight, eps, out=yo, res_out=ro)
-                self.ar_add_rmsnorm(
-                    x[:284], x[:284], weight, eps, out=yo[:284], res_out=ro[:284]
-                )
         graph.replay()
         torch.cuda.synchronize(self.device)
 
@@ -843,7 +441,7 @@ class StagedArNormComm:
             )
             return out, res_out
         _own = bool(owned_residual)
-        if _AR_STREAM_MIN <= rows <= 1024:
+        if rows >= _AR_STREAM_MIN:
             srpw, sub_s, p2p = _int8_ar_cfg(rows)
             run_compiled(
                 _stream_int8_kernel(srpw, False, _own, sub_s, p2p),
@@ -863,7 +461,7 @@ class StagedArNormComm:
                 torch.cuda.current_stream(),
             )
             return out, res_out
-        if _TWO_PHASE_MIN <= rows < _AR_STREAM_MIN:
+        if rows >= _TWO_PHASE_MIN:
             run_compiled(
                 _reg_int8_kernel(True, False, _own),
                 rows,
@@ -882,55 +480,9 @@ class StagedArNormComm:
                 torch.cuda.current_stream(),
             )
             return out, res_out
-        if self._registered_stream(x):
-            run_compiled(
-                (
-                    _batch_pull_kernel
-                    if _hoist_weight(rows, self.batch_pull_ranges)
-                    else _stream_pull_kernel
-                )(
-                    self.rows_per_wg(rows),
-                    _hoist_weight(rows, self.stream_pull_hoist_ranges),
-                ),
-                rows,
-                (rows + WORLD - 1) // WORLD,
-                self.rank,
-                x.stride(0),
-                residual.stride(0),
-                self._inplace._row(x),
-                *self.stream_bufs,
-                residual.data_ptr(),
-                weight.data_ptr(),
-                out.data_ptr(),
-                res_out.data_ptr(),
-                self.stream_counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-            return out, res_out
-        if self._registered(x) and rows > 256 and rows % WORLD == 0:
-            run_compiled(
-                _bf16_kernel(),
-                rows // WORLD,
-                self.rank,
-                residual.stride(0),
-                self._inplace._row(x),
-                *self._inplace.bufs,
-                residual.data_ptr(),
-                weight.data_ptr(),
-                out.data_ptr(),
-                res_out.data_ptr(),
-                self._inplace.counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-            return out, res_out
         if self._registered(x):
-            lossless = self.lossless_min_rows <= rows <= self.lossless_max_rows
             run_compiled(
-                _pull_lossless_kernel()
-                if lossless
-                else _pull_kernel(self.pull_wave_handoffs(rows)),
+                _pull_kernel(self.pull_wave_handoffs(rows)),
                 rows,
                 (rows + WORLD - 1) // WORLD,
                 self.rank,
@@ -947,7 +499,7 @@ class StagedArNormComm:
                 torch.cuda.current_stream(),
             )
             return out, res_out
-        if self.oneshot_max_rows < rows <= self.register_max_rows:
+        if rows > self.oneshot_max_rows:
             run_compiled(
                 _register_kernel(*self.register_config(rows)),
                 rows,
@@ -962,29 +514,6 @@ class StagedArNormComm:
                 out.data_ptr(),
                 res_out.data_ptr(),
                 self.register_counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-            return out, res_out
-        if rows > self.oneshot_max_rows:
-            run_compiled(
-                _stream_lossless_scatter_kernel(
-                    self.lossless_scatter_rows_per_wg(rows)
-                ),
-                rows,
-                (rows + WORLD - 1) // WORLD,
-                self.rank,
-                x.stride(0),
-                residual.stride(0),
-                x.data_ptr(),
-                *self.stream_bufs,
-                residual.data_ptr(),
-                weight.data_ptr(),
-                out.data_ptr(),
-                res_out.data_ptr(),
-                self.stream_counts.data_ptr(),
-                self.stream_raw_table.data_ptr(),
-                self.stream_input_raw_table.data_ptr(),
                 _f32_bits(eps),
                 torch.cuda.current_stream(),
             )
@@ -1022,12 +551,7 @@ class StagedArNormComm:
         gemm_weight: torch.Tensor | None = None,
         owned_residual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``add_rmsnorm.gemma_add_rmsnorm_mxfp8`` of all-reduce(x) + residual; every rank passes its own bf16 [rows, H]
-        partial.
-
-        Returns (codes in the (16, 16) layout padded to ``code_tile_rows`` when > 0, row-major at 0, the tiled norm's
-        arithmetic in both; AITER-layout scales; residual out). ``gemm_weight`` instead of ``code_tile_rows``: the
-        layout that GEMM reads at this row count."""
+        """Reduce the BF16 partial into tiled MXFP8 codes, scales and residual."""
         rows = x.shape[0]
         if gemm_weight is not None:
             code_tile_rows = code_tile_rows_for(rows, gemm_weight)
@@ -1038,12 +562,9 @@ class StagedArNormComm:
         assert residual.shape == (rows, H) and residual.dtype == torch.bfloat16
         assert residual.stride(1) == 1 and residual.stride(0) % 8 == 0
         assert weight.dtype == torch.bfloat16 and weight.is_contiguous()
-        assert code_tile_rows >= 0 and code_tile_rows % 16 == 0
-        tiled = (
-            (rows + code_tile_rows - 1) // code_tile_rows * code_tile_rows
-            if code_tile_rows
-            else rows
-        )
+        if code_tile_rows <= 0 or code_tile_rows % 16:
+            raise ValueError("MiniMax decode requires a tiled MXFP8 QKV projection")
+        tiled = (rows + code_tile_rows - 1) // code_tile_rows * code_tile_rows
         q = _out_or_empty(q_out, (tiled, H), torch.float8_e4m3fn, self.device)
         scale = _out_or_empty(
             scale_out, ((tiled + 31) // 32 * 32, H // 32), torch.uint8, self.device
@@ -1066,7 +587,7 @@ class StagedArNormComm:
             q.numel(),
             scale.numel(),
         )
-        if code_tile_rows > 0 and 128 <= rows <= 1024:
+        if rows >= _TWO_PHASE_MIN:
             _own = bool(owned_residual)
             if rows <= 384:
                 irpw = 1 if rows <= 256 else 2
@@ -1132,7 +653,7 @@ class StagedArNormComm:
                 _f32_bits(eps),
                 torch.cuda.current_stream(),
             )
-        elif code_tile_rows and rows <= self.oneshot_max_rows_mxfp8:
+        elif rows <= self.oneshot_max_rows_mxfp8:
             run_compiled(
                 _oneshot8_kernel(7 <= rows <= 15),
                 *common,
@@ -1142,58 +663,13 @@ class StagedArNormComm:
                 _f32_bits(eps),
                 torch.cuda.current_stream(),
             )
-        elif code_tile_rows and rows <= self.register_max_rows_mxfp8:
+        else:
             run_compiled(
                 _register8_kernel(*self.register_config(rows)),
                 *common,
                 *self.register_bufs,
                 *tail,
                 self.register_counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-        elif self._registered_stream(x, True, code_tile_rows):
-            stream_row = self._inplace._row(x)
-            rpw = self.rows_per_wg(rows)
-            if not code_tile_rows:
-                rpw = max(8, rpw)  # the row-major codes: 8+ rows per workgroup
-            hoist_ranges = (
-                self.stream_pull_hoist_mxfp8_tiled_ranges
-                if code_tile_rows
-                else self.stream_pull_hoist_mxfp8_row_ranges
-            )
-            batch_ranges = (
-                self.batch_pull_mxfp8_tiled_ranges
-                if code_tile_rows
-                else self.batch_pull_mxfp8_row_ranges
-            )
-            run_compiled(
-                (
-                    _batch8_pull_kernel
-                    if _hoist_weight(rows, batch_ranges)
-                    else _stream8_pull_kernel
-                )(rpw, code_tile_rows > 0, _hoist_weight(rows, hoist_ranges)),
-                *common[:-1],
-                stream_row,
-                *self.stream_bufs,
-                *tail,
-                self.stream_counts.data_ptr(),
-                _f32_bits(eps),
-                torch.cuda.current_stream(),
-            )
-        else:
-            rpw = self.rows_per_wg(rows)
-            if not code_tile_rows:
-                rpw = max(8, rpw)  # the row-major codes: 8+ rows per workgroup
-            hoist = not code_tile_rows and _hoist_weight(rows, HOIST_MXFP8_ROW_RANGES)
-            run_compiled(
-                _stream8_hoist_kernel(rpw)
-                if hoist
-                else _stream8_kernel(rpw, code_tile_rows > 0),
-                *common,
-                *self.stream_bufs,
-                *tail,
-                self.stream_counts.data_ptr(),
                 _f32_bits(eps),
                 torch.cuda.current_stream(),
             )

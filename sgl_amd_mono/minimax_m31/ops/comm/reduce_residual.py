@@ -1,23 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The TP4 all-reduce fused in front of the residual add + Gemma RMSNorm (bf16 or MXFP8 out), FlyDSL (gfx950):
-``staged_comm`` (the attention tail), ``slots4_comm`` (the MoE combine tail) and ``DecoderArNorm`` (the two residual paths together)."""
+"""Prepare both MiniMax TP4 decode reductions for graph replay."""
 
-import dataclasses
 import functools
 
 import torch
 import torch.distributed as dist
 
 from ..common.launch import available
-
-
-def slots4_comm(rank: int, cpu_group, device: torch.device):
-    """The MoE combine tail's communicator (``host.SlotsArNormComm``; a collective on the CPU group, once per rank):
-    eager and graph calls alike; call its ``warm_up`` on every rank before serving."""
-    from .reduce_residual_host import SlotsArNormComm
-
-    return SlotsArNormComm(rank, cpu_group, device)
 
 
 def _expandable_segments() -> bool:
@@ -51,25 +41,6 @@ def unsupported_reason(world_size: int, hidden_size: int = 6144) -> str | None:
     return None
 
 
-def staged_comm(rank: int, cpu_group, device: torch.device):
-    """The attention tail's communicator (``staged_host.StagedArNormComm``: one bf16 partial per rank, bf16 or MXFP8
-    out; a collective on the CPU group, once per rank): 1-4095 rows eager or captured; the optional ``capture()``
-    context registers inputs for faster graph tiers. Call ``warm_up`` on every rank before serving."""
-    from .reduce_residual_staged_host import StagedArNormComm
-
-    return StagedArNormComm(rank, cpu_group, device)
-
-
-@dataclasses.dataclass
-class FfnPartial:
-    """A decoder layer's FFN output before its TP all-reduce, which the next ``pre_attention`` runs: the MoE's four
-    weighted slots [M, 4, 6144] + shared expert [M, 6144], or one bf16 partial [M, 6144]."""
-
-    slots: torch.Tensor | None = None
-    shared: torch.Tensor | None = None
-    partial: torch.Tensor | None = None
-
-
 class DecoderArNorm:
     """Both TP4 norm tails of a decoder layer: the staged communicator (one bf16 partial per rank) and the slots4 one
     (four weighted MoE slots + the shared expert), built and warmed up on every rank (a collective on the CPU group);
@@ -85,8 +56,11 @@ class DecoderArNorm:
         *,
         moe=None,
     ):
-        self.staged = staged_comm(rank, cpu_group, device)
-        self.slots = slots4_comm(rank, cpu_group, device)
+        from .reduce_residual_host import SlotsArNormComm
+        from .reduce_residual_staged_host import StagedArNormComm
+
+        self.staged = StagedArNormComm(rank, cpu_group, device)
+        self.slots = SlotsArNormComm(rank, cpu_group, device)
         self._warm_inputs = weight, eps, moe
 
     def warm_up(self):
@@ -171,27 +145,6 @@ class DecoderArNorm:
         """Collectively release the peer mappings after the last graph replay."""
         self.slots.close()
         self.staged.close()
-
-    def pre_attention(
-        self,
-        ffn: FfnPartial,
-        residual,
-        weight,
-        eps,
-        gemm_weight=None,
-        owned_residual: bool = False,
-    ):
-        """all-reduce(``ffn``) + residual -> Gemma RMSNorm: ``add_rmsnorm``'s (out, residual)."""
-        return self(
-            residual,
-            weight,
-            eps,
-            partial=ffn.partial,
-            slots=ffn.slots,
-            shared=ffn.shared,
-            gemm_weight=gemm_weight,
-            owned_residual=owned_residual,
-        )
 
 
 def peer_blocker(group, device, local_error=None):
