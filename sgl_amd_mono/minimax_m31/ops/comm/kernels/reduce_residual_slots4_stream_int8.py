@@ -91,11 +91,13 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
     MAX_Q_SLOT = MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    wtag = "wv17" if wave_mode else "v161"
-    v18tag = "_dp" + ("_p2p" if p2_push else "") + "_hl_pe"
+    wtag = "wave" if wave_mode else "block"
+    handoff = "_dp" + ("_p2p" if p2_push else "") + "_hl_pe"
     NT6 = 384
     NW6 = 6
-    name = f"slots4_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_w6_h6144_ranks4_v37"
+    name = (
+        f"slots4_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{handoff}_w6_h6144_ranks4"
+    )
 
     @fx.struct
     class Shared:

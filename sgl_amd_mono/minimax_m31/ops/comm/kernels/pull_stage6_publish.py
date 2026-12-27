@@ -200,7 +200,7 @@ def _select_field4(bid, b1, b2, b3, x0, x1, x2, x3):
 def compile_stage4_publish(workgroups=WGS):
     keyed = key_tuple(locals(), SOURCES)
     assert workgroups >= 8 and workgroups % 8 == 0
-    name = f"stage4_publish_leader_ranks4_v43_wg{workgroups}"
+    name = f"stage4_publish_leader_ranks4_wg{workgroups}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(

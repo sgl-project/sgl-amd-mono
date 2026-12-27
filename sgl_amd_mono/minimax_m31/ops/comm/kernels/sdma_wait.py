@@ -20,7 +20,7 @@ def compile_wait3_u64_gte():
     """1-wave (64-thread) kernel: lanes 0, 1, 2 spin on f0, f1, f2 >= seq (non-RMW system load) + acquire fence."""
     keyed = key_tuple(locals(), SOURCES)
 
-    @flyc.kernel(name="sdma_wait3_u64_gte_v36", known_block_size=[64, 1, 1])
+    @flyc.kernel(name="sdma_wait3_u64_gte", known_block_size=[64, 1, 1])
     def kernel(
         arg_f0: fx.Int64,
         arg_f1: fx.Int64,

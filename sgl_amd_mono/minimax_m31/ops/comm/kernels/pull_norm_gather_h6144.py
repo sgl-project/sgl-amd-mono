@@ -63,7 +63,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
     assert 1 <= parts <= MAX_PARTS
     assert pullers % 4 == 0 and stagers % 8 == 0 and pullers + stagers <= 256
     step = NT * 4 * 4
-    name = f"gemma_add_rmsnorm_mxfp8_gather_ranks4_h6144_v42_p{pullers}_n{stagers}_c{parts}"
+    name = f"gemma_add_rmsnorm_mxfp8_gather_ranks4_h6144_p{pullers}_n{stagers}_c{parts}"
 
     @fx.struct
     class Shared:

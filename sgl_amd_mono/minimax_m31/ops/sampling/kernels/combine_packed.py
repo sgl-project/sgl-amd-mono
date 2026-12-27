@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The tail of one DSpark Markov draft step, FlyDSL (gfx950): Gumbel combine + draft-id store + the next step's
-``markov_w1`` row in the packed [m16, k32, k8, row16, k8] layout, one launch (``reference.py`` is the contract).
+``markov_w1`` row in the packed [m16, k32, k8, row16, k8] layout, one launch.
 
 One wave per owned row. Lane l holds blocks l, l + 64, l + 128 and (l < 4) l + 192 of the 196 per-block partials;
 three DPP wave reductions (first NaN block: min; maximum of the non-NaN values: max; first block equal to it: min)

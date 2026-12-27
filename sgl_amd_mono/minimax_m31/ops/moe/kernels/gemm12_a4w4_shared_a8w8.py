@@ -55,7 +55,7 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
     sh2 = _gemm2((4, 4), nt=shared_nt)
     SHARED_SUB_SPLIT = sh1.sub_split
     name = (
-        "kernel_gemm12_a4w4_shared_a8w8_h6144_i768_v41"
+        "kernel_gemm12_a4w4_shared_a8w8_h6144_i768"
         + suffix
         + ("_w13nt" if _w13_nt else "")
         + f"_st{shared_tiles[0]}x{shared_tiles[1]}"

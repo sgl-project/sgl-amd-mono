@@ -79,7 +79,7 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
     t1, s1 = k1.lds_bytes
     t2, s2, stg, n_sids = lds2
     name = (
-        f"kernel_gemm12_mxfp4_h6144_i768_bm{bm}_v41"
+        f"kernel_gemm12_mxfp4_h6144_i768_bm{bm}"
         + suffix
         + ("_w13nt" if (bm == 128 and n_tokens <= 1536) else "")
         + f"_ns{n_split}_g1_half_rows"
@@ -87,7 +87,7 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
 
     if bm == 256:
         name = (
-            "kernel_gemm12_mxfp4_h6144_i768_bm256_v42_half_rows"
+            "kernel_gemm12_mxfp4_h6144_i768_bm256_half_rows"
             + ("_epilogue_groups" if epilogue_groups else "")
             + f"_ns{n_split}"
         )

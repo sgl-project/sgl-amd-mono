@@ -58,7 +58,7 @@ def compile_ar_add_rmsnorm_register_int8(
     name = (
         f"ar_reg_int8_{codec}_{mode}_"
         + ("wave" if wave_handoffs else "block")
-        + "_v161_dp_h6144_ranks4_v24"
+        + "_dp_h6144_ranks4"
     )
 
     @fx.struct

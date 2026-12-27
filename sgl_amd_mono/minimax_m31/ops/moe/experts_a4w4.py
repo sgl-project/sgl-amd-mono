@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """The W4A4 expert host on 256-row blocks (from 4097 tokens): the routing sort writes GEMM1's tile map
-(``common/sort_count_all.py`` to ``SORT_COUNT_ALL_MAX_TOKENS``, ``common/sort_tile_map.py`` above), the scale sort runs
+(``kernels/sort_count_all.py`` to ``SORT_COUNT_ALL_MAX_TOKENS``, ``kernels/sort_tile_map.py`` above), the scale sort runs
 without tile-map CTAs, then the persistent GEMM1 + GEMM2 run in one launch (``gemm12_a4w4``) or two.
 """
 

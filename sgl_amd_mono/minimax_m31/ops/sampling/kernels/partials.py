@@ -3,7 +3,7 @@
 """Gumbel block partials of one DSpark Markov draft step: base + bias -> bf16 cache row, Gumbel noise, block argmax.
 
 Grid (n rows, 196 / G); 256 threads; a workgroup does G consecutive 1024-column blocks of one row, thread t holds
-columns 4t .. 4t + 3 of each block (the layout whose reduction tree the argmax mirrors, see ``reference.py``).
+columns 4t .. 4t + 3 of each block (the layout whose reduction tree the argmax mirrors).
 The row's temperature picks one of three straight-line bodies (uniform branch): T 0 or an invalid row (no noise),
 T 1 (noise, no division), any other T (IEEE fp32 division, then noise).
 """

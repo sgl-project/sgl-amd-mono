@@ -300,7 +300,7 @@ def mxfp8_e4m3_quantize_aiter(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Row-major E4M3 codes and E8M0 scales in AITER's shuffled layout, from the FlyDSL
-    streaming kernel (mxfp8_quant.py; the Triton quantizer's bytes)."""
+    streaming kernel in ``kernels/mxfp8_quant.py`` with the same rounding as Triton."""
     from .kernels import mxfp8_quant
 
     m, k = x.shape

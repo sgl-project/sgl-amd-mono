@@ -73,7 +73,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
     name = (
         f"slots4_int8_{codec}_{mode}_r{R}_"
         + ("wave" if wave_handoffs else "block")
-        + "_v161_dp_hl_pe_h6144_ranks4_v189"
+        + "_dp_hl_pe_h6144_ranks4"
     )
 
     @fx.struct

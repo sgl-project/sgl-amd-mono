@@ -70,7 +70,7 @@ def compile_a16w4_sort(
         tab: fx.Array[fx.Int32, 2 * TAB, 16]
         blk: fx.Array[fx.Int32, threads + threads * PPT]
 
-    @flyc.kernel(name=f"sort_a16w4_pairs_{tag}_v162", known_block_size=[threads, 1, 1])
+    @flyc.kernel(name=f"sort_a16w4_pairs_{tag}", known_block_size=[threads, 1, 1])
     def sort_a16w4(
         topk_ids: fx.Tensor,
         topk_w: fx.Tensor,

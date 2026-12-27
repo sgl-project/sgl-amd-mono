@@ -253,7 +253,7 @@ def compile_slots4_direct_push_norm(nwg: int = 224, has_shared_local: bool = Fal
     keyed = key_tuple(locals(), SOURCES)
     assert 32 <= nwg <= 256
     _sl = "_sl" if has_shared_local else ""
-    name = f"m31_v43_slots4_direct_push_norm_int8{_sl}_w{nwg}_h6144_ranks4"
+    name = f"m31_slots4_direct_push_norm_int8{_sl}_w{nwg}_h6144_ranks4"
 
     @fx.struct
     class Shared:

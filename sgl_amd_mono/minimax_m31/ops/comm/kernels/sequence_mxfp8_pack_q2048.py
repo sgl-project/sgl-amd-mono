@@ -8,7 +8,7 @@ A wave per row pair (its whole 2048 values), 4 waves per workgroup: lanes 0-31 r
 16-byte piece (8 values) of each 512-byte block, all eight loads issued up front; per block the 32-value maximum on
 the packed bf16 patterns, completed over the quad with two DPP shuffles, the quantizer's scale byte from the bf16
 pattern of the maximum and 8 codes per lane from ``v_cvt_scalef32_pk_fp8_bf16`` (the arithmetic of
-``gemm/mxfp8_common/mxfp8_quant.py``, copied below),
+``gemm/kernels/mxfp8_quant.py``),
 stored as 8 bytes per lane (non-temporal). One lane per group drops its scale byte into the wave's 128 LDS bytes; the
 wave then stores both rows' 64 scale bytes in one dword store (no barrier: only the wave reads its LDS bytes). Rows
 beyond M read zero and store nowhere (buffer resource bounds).

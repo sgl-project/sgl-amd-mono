@@ -72,7 +72,7 @@ def compile_device_fence_publish():
 def compile_device_pull(pull_wgs: int = PULL_WGS):
     keyed = key_tuple(locals(), SOURCES)
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
-    name = f"pull_collectives_ranks4_device_pull_v42_persistent{pull_wgs}"
+    name = f"pull_collectives_ranks4_device_pull_persistent{pull_wgs}"
     """dst[p * block, (p + 1) * block) <- bytes [src_off, src_off + block) of
     rank p's region, p = 0..3 (the local rank's block copied too). Workgroup w
     serves rank w % 4: lane 0 spins until that rank's flag reaches ``seq`` (its

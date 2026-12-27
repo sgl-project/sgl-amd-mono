@@ -125,7 +125,7 @@ def compile_fused_bm32_kw(
     lds_bytes = 32768
     name = (
         f"m31_moe_fused_bm32_kw{kw1}_tn{tn2}_sk{sh_kw}_sb{sh_bm}_st{sh_tn2}_sp{int(sh_spread)}"
-        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_w4{w4_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v45"
+        f"_p{int(pf2_g1)}{int(pf2_g2)}_w{w_cm}_w4{w4_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}"
     )
 
     @fx.struct

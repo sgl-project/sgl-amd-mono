@@ -3,7 +3,7 @@
 """Full o_proj N6144 K8192 at 417-1024 rows: two workgroups per 256x192 output tile, one per
 K split, on one XCD, with a fixed-role fp32 hand-off (no output atomics).
 
-The one-tile 256x192 kernel (``output_full_prefill_256x192_one_tile.py``) on a K range:
+Each workgroup handles half the K range of a 256x192 output tile.
 workgroup g runs on XCD g % 8; slot q = g // 8 gives the split q % 2 and the tile
 (q // 2) * 8 + g % 8, so both splits of a tile share their XCD's L2. Split 0 takes the first
 P_STEPS = 32 of the 64 K steps, stores its fp32 accumulators fragment-packed (each lane its
@@ -114,7 +114,7 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_split2(p_steps=32):
     # grid_max: workgroups of the launch (256 = one per CU, persistent); a larger value gives
     # every work item its own workgroup (a plain grid), which no co-resident kernel holds back
     GRID_MAX = grid_max
-    name = "flydsl_mxfp8_256x192_n6144_k8192_nt_split2_v42" + (
+    name = "flydsl_mxfp8_256x192_n6144_k8192_nt_split2" + (
         "" if p_steps == 32 else f"_p{p_steps}"
     )
     SCALE_SLOTS = _SCALE_SLOTS

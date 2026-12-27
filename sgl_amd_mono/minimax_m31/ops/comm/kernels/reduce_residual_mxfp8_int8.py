@@ -64,7 +64,7 @@ def compile_ar_mxfp8_reg_int8(
     R = rpw
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = f"ar_mxfp8_reg_int8_{codec}_{mode}_r{R}_v161_h6144_ranks4_v189_v189"
+    name = f"ar_mxfp8_reg_int8_{codec}_{mode}_r{R}_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -485,7 +485,7 @@ def compile_ar_mxfp8_stream_int8(
     assert R % S == 0, (R, S)
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = f"ar_mxfp8_stream_int8_{codec}_{mode}_r{R}_v161_h6144_ranks4_v189_v189"
+    name = f"ar_mxfp8_stream_int8_{codec}_{mode}_r{R}_h6144_ranks4"
 
     @fx.struct
     class Shared:

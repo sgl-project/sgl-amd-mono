@@ -33,7 +33,7 @@ def _packed_kernel_exe():
 def gumbel_combine_markov_embed_packed(
     local_max, local_argmax, local_rows, markov_w1, draft_ids, step, prev, packed_embed
 ):
-    """One launch for the tail of Markov draft step ``step`` over the n <= 64 owned rows (``reference.py``): the
+    """One launch for the tail of Markov draft step ``step`` over the n <= 64 owned rows: the
     Gumbel combine of ``local_max`` fp32 [n, 196] / ``local_argmax`` int64 [n, 196] -> ``draft_ids[:n, step]``,
     ``prev[local_rows]`` and the next step's embedding row ``markov_w1[token]`` into row r of ``packed_embed``.
 

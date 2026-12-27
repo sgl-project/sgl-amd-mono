@@ -74,7 +74,7 @@ def compile_device_pull2(pull_wgs: int = 64):
     keyed = key_tuple(locals(), SOURCES)
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
     stride_w = pull_wgs // WORLD
-    name = f"m31_v42_device_pull2_w{pull_wgs}"
+    name = f"m31_device_pull2_w{pull_wgs}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -177,7 +177,7 @@ def compile_device_pull6(pull_wgs: int = 64):
     keyed = key_tuple(locals(), SOURCES)
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
     stride_w = pull_wgs // WORLD
-    name = f"m31_v42_device_pull6_w{pull_wgs}"
+    name = f"m31_device_pull6_w{pull_wgs}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
@@ -316,7 +316,7 @@ def compile_device_pull4(pull_wgs: int = 64):
     keyed = key_tuple(locals(), SOURCES)
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
     stride_w = pull_wgs // WORLD
-    name = f"m31_v43_device_pull4_w{pull_wgs}"
+    name = f"m31_device_pull4_w{pull_wgs}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(

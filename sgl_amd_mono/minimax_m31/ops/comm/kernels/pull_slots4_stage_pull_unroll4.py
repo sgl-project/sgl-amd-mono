@@ -61,7 +61,7 @@ def compile_slots4_stage_pull_unroll4():
     step = NT * 4 * unroll  # dwords per puller per loop step
     pps = PULLERS // 4
     nwg = PULLERS + STAGERS
-    name = f"slots4_shared_stage_pull_v42_unroll{unroll}_h6144_ranks4"
+    name = f"slots4_shared_stage_pull_unroll{unroll}_h6144_ranks4"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(

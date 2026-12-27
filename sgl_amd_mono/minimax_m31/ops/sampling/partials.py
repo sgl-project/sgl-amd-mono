@@ -39,7 +39,7 @@ def gumbel_partials_bias(
 ) -> None:
     """vLLM's ``_gumbel_sample_kernel`` launch of a Markov draft step (``gumbel_sample(..., is_drafting=True,
     apply_temperature=True, use_fp64=False, bias=bias, bias_rows=bias_rows, logits_cache=cache,
-    logits_cache_col=step)``) into caller buffers (``reference.py``): ``base`` bf16 [n, V] (row stride free),
+    logits_cache_col=step)``) into caller buffers: ``base`` bf16 [n, V] (row stride free),
     ``idx_mapping`` int32 [n] (slot, < 0 invalid), ``temperature`` fp32 / ``seeds`` int64 [slots], ``pos`` int64 [n],
     ``cache`` bf16 [slots, steps, V] contiguous, ``bias`` bf16 [*, V] contiguous, ``bias_rows`` int64 [n];
     ``local_max`` fp32 [n, 196], ``local_argmax`` int64 [n, 196] (``gumbel_combine_markov_embed_packed``'s input).

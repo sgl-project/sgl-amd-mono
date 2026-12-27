@@ -45,9 +45,8 @@ from .reduce_residual_register import (
 from .reduce_residual_stream import MAX_ROWS as STM_MAX_ROWS
 from .reduce_residual_stream import RED2_OFF as STM_RED2_OFF
 from .reduce_residual_stream import RED_OFF as STM_RED_OFF
-from .reduce_residual_stream import ROWB
+from .reduce_residual_stream import ROWB, publish_stream, wait_reduced_stream
 from .reduce_residual_stream import STG_OFF as STM_STG_OFF
-from .reduce_residual_stream import publish_stream, wait_reduced_stream
 from .shared import _block_sum6, sel4, sub_rows
 
 SOURCES = kernel_sources(__name__)
@@ -81,11 +80,11 @@ def compile_ar_add_rmsnorm_stream_int8(
     MAX_Q_SLOT = BUF_MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    wtag = "wv17" if wave_mode else "v161"
-    v18tag = "_dp" + ("_p2p" if p2_push else "") + "_hl"
+    wtag = "wave" if wave_mode else "block"
+    handoff = "_dp" + ("_p2p" if p2_push else "") + "_hl"
     NT6 = 384
     NW6 = 6
-    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_w6dw4_h6144_ranks4_v37b"
+    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{handoff}_w6dw4_h6144_ranks4"
 
     @fx.struct
     class Shared:

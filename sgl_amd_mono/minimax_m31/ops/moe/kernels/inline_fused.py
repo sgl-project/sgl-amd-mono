@@ -62,7 +62,7 @@ def compile_fused_inline(
     n_nb2 = H // tn2
     ni2 = tn2 // 64
     lds_bytes = 16384  # >= max(16*512*2 D4 = 16 KiB, 3*4*64*16 G1 = 12 KiB)
-    name = f"m31_v28_moe_inline_fused_kw{kw}_tn{tn2}_p{pf1}{pf2}_w{w_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}"
+    name = f"m31_moe_inline_fused_kw{kw}_tn{tn2}_p{pf1}{pf2}_w{w_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}"
 
     @fx.struct
     class Shared:

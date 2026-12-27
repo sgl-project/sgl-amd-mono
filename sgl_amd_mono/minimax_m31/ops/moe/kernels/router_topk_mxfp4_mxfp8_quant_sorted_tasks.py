@@ -212,7 +212,7 @@ def compile_router_topk_mxfp4_mxfp8_quant_sorted_tasks(
                     ]
                     for b in range_constexpr(1)
                 ]
-                # both quants, amd-kernels' quant.py's and shared_quant's arithmetic op for op
+                # Use the same rounding as the standalone MXFP4 and MXFP8 quantizers.
                 qr = buffer_ops.create_buffer_resource_from_addr(
                     arg_q, num_records_bytes=fx.Int64(i32_m) * (H // 2)
                 )

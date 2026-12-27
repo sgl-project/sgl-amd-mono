@@ -29,7 +29,7 @@ PULL_ACTIVE = 3 * PULL_PER_PEER
 
 def compile_fence_pull_a2a_3peers():
     keyed = key_tuple(locals(), SOURCES)
-    name = f"m31_v42_fence_pull_a2a_3peers_w{PULL_ACTIVE}"
+    name = f"m31_fence_pull_a2a_3peers_w{PULL_ACTIVE}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(

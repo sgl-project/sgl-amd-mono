@@ -31,7 +31,7 @@ NT = 256
 def compile_copy6_compact():
     keyed = key_tuple(locals(), SOURCES)
 
-    @flyc.kernel(name="m31_copy6_compact_v164", known_block_size=[NT, 1, 1])
+    @flyc.kernel(name="m31_copy6_compact", known_block_size=[NT, 1, 1])
     def kernel(
         i32_rows: fx.Int32,
         arg_s0: fx.Int64,
@@ -149,7 +149,7 @@ def compile_copy6_compact():
             arg_d5,
         ).launch(grid=(fx.Int64(i32_rows), 1, 1), block=(NT, 1, 1), stream=stream)
 
-    launch_copy6_compact.kernel_name = "m31_copy6_compact_v164"
+    launch_copy6_compact.kernel_name = "m31_copy6_compact"
     return launch_copy6_compact
 
 
@@ -164,7 +164,7 @@ def compile_copy4_routed():
     """
     keyed = key_tuple(locals(), SOURCES)
 
-    @flyc.kernel(name="m31_copy4_routed_v33", known_block_size=[NT, 1, 1])
+    @flyc.kernel(name="m31_copy4_routed", known_block_size=[NT, 1, 1])
     def kernel(
         i32_rows: fx.Int32,
         arg_s0: fx.Int64,
@@ -243,5 +243,5 @@ def compile_copy4_routed():
             arg_d3,
         ).launch(grid=(fx.Int64(i32_rows), 1, 1), block=(NT, 1, 1), stream=stream)
 
-    launch_copy4_routed.kernel_name = "m31_copy4_routed_v33"
+    launch_copy4_routed.kernel_name = "m31_copy4_routed"
     return launch_copy4_routed

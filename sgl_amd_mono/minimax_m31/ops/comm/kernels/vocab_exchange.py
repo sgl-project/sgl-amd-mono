@@ -48,7 +48,7 @@ def compile_pull(pull_wgs=32, out_fp32=False):
     suf = "_fp32" if out_fp32 else ""
 
     @flyc.kernel(
-        name=f"all_to_all_bf16_n50016_ranks4_pull_w{PW}{suf}_v163",
+        name=f"all_to_all_bf16_n50016_ranks4_pull_w{PW}{suf}",
         known_block_size=[NT, 1, 1],
     )
     def kernel(
