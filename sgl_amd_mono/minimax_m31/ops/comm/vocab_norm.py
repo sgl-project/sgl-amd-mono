@@ -9,17 +9,8 @@ import torch
 
 from ..common.launch import run_compiled
 from .kernels.vocab_norm import compile_vocab_gather_gemma_mxfp8
-from .kernels.vocab_norm_fourwave import compile_vocab_gather_gemma_mxfp8_fourwave
 
-
-@functools.cache
-def get_kernel(tiled, id_bits, fourwave):
-    compiler = (
-        compile_vocab_gather_gemma_mxfp8_fourwave
-        if fourwave
-        else compile_vocab_gather_gemma_mxfp8
-    )
-    return compiler(tiled, id_bits)
+get_kernel = functools.cache(compile_vocab_gather_gemma_mxfp8)
 
 
 def vocab_gather_gemma_mxfp8(ids, lookup, weight, eps=1e-6, code_tile_rows=16):

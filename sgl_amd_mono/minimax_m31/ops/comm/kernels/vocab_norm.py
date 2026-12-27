@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+"""Gather, normalize and quantize embeddings in the original 12-wave reduction order."""
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
@@ -28,7 +30,7 @@ from .shared import _load_clean
 
 SOURCES = kernel_sources(__name__)
 
-NW = H // 8 // 64  # 12 waves of 8 columns per lane (the plain norm's layout)
+WAVES = H // (8 * 64)
 
 
 def _lookup_source(arg_ids, arg_peers, row, rows, shard_vocab, id_bits):
@@ -73,18 +75,22 @@ def _lookup_source(arg_ids, arg_peers, row, rows, shard_vocab, id_bits):
     ), valid
 
 
-def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32):
+def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32, compact=False):
     keyed = key_tuple(locals(), SOURCES)
+    # A physical wave can reduce one or three strided 512-column groups.
+    groups = 3 if compact else 1
+    waves = WAVES // groups
+    threads = waves * 64
     name = (
         f"vocab_gather_gemma_mxfp8_{'tiled' if shuffled else 'rowmajor'}_h6144"
-        + f"_i{id_bits}"
+        + f"_i{id_bits}_w{waves}"
     )
 
     @fx.struct
     class Shared:
         part: fx.Array[fx.Float32, 16]
 
-    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def kernel(
         i32_m: fx.Int32,
         arg_ids: fx.Int64,
@@ -122,75 +128,87 @@ def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32):
             residual_rsrc = buffer_ops.create_buffer_resource_from_addr(
                 arg_residual + fx.Int64(row) * nb, num_records_bytes=nb
             )
-            off = tx * 4
-            xv = bf16x8(_load_clean(xr, off, valid))
-            wv = bf16x8(
-                Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
-            )
-            s = xv
-            # Triton plain norm: even/odd four-way square trees, not the
-            # sequential residual-norm tree. BF16 squares are exact in fp32
-            # for normal served values; explicit fma also covers tiny values.
-            a0 = fx.math.fma(s[0], s[0], s[2] * s[2])
-            a1 = fx.math.fma(s[1], s[1], s[3] * s[3])
-            b0 = fx.math.fma(s[4], s[4], s[6] * s[6])
-            b1 = fx.math.fma(s[5], s[5], s[7] * s[7])
-            acc = wave_sum_lane63((a0 + b0) + (a1 + b1))
-            if lane == 63:
-                part[wave] = acc
+            xv = []
+            wv = []
+            for c in range_constexpr(groups):
+                off = tx * 4 + c * (threads * 4)
+                xv.append(bf16x8(_load_clean(xr, off, valid)))
+                wv.append(
+                    bf16x8(
+                        Vec(
+                            buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)
+                        )
+                    )
+                )
+            for c in range_constexpr(groups):
+                v = xv[c]
+                a0 = fx.math.fma(v[0], v[0], v[2] * v[2])
+                a1 = fx.math.fma(v[1], v[1], v[3] * v[3])
+                b0 = fx.math.fma(v[4], v[4], v[6] * v[6])
+                b1 = fx.math.fma(v[5], v[5], v[7] * v[7])
+                acc = wave_sum_lane63((a0 + b0) + (a1 + b1))
+                if lane == 63:
+                    part[wave + c * waves] = acc
             fx.gpu.barrier()
             rstd = rsqrt_rn(
-                _block_sum([part[i] for i in range_constexpr(NW)]),
+                _block_sum([part[i] for i in range_constexpr(WAVES)]),
                 i32_eps.bitcast(fx.Float32),
             )
-            y = [(s[i] * rstd) * (wv[i] + fx.Float32(1.0)) for i in range_constexpr(8)]
-            # the standalone quantizer reads the bf16-rounded normed value
-            yb = bf16x8(
-                Vec.from_elements(
-                    [pk_bf16(y[2 * i], y[2 * i + 1]) for i in range_constexpr(4)],
-                    fx.Int32,
-                )
-            )
-            buffer_ops.buffer_store(
-                Vec.from_elements(
-                    [pk_bf16(xv[2 * i], xv[2 * i + 1]) for i in range_constexpr(4)],
-                    fx.Int32,
-                ),
-                residual_rsrc,
-                off,
-            )
-            sb, rescale = _e8m0(yb)
-            codes = _codes(yb, rescale)  # 2 dwords, column order
-            if const_expr(shuffled):
-                # (16, 16) layout: even lanes store their piece's low 8 B plus
-                # the odd lane's high 8 B as one 16 B store; odd lanes idle
-                recv = swap_xor1(codes)
-                piece = Vec.from_elements(
-                    [codes[0], codes[1], recv[0], recv[1]], fx.Int32
+            for c in range_constexpr(groups):
+                y = [
+                    (xv[c][i] * rstd) * (wv[c][i] + fx.Float32(1.0))
+                    for i in range_constexpr(8)
+                ]
+                # the standalone quantizer reads the bf16-rounded normed value
+                yb = bf16x8(
+                    Vec.from_elements(
+                        [pk_bf16(y[2 * i], y[2 * i + 1]) for i in range_constexpr(4)],
+                        fx.Int32,
+                    )
                 )
                 buffer_ops.buffer_store(
-                    piece,
-                    qr,
-                    _code_off(row, tx // 2) // 4,
-                    mask=(tx % 2) == 0,
+                    Vec.from_elements(
+                        [
+                            pk_bf16(xv[c][2 * i], xv[c][2 * i + 1])
+                            for i in range_constexpr(4)
+                        ],
+                        fx.Int32,
+                    ),
+                    residual_rsrc,
+                    tx * 4 + c * (threads * 4),
                 )
-            else:
-                buffer_ops.buffer_store(
-                    Vec.from_elements(codes, fx.Int32),
-                    qr,
-                    (row * (H // 4)) + tx * 2,
-                )
-            if (tx % 4) == 0:
-                # one lane per 32-column group stores its scale byte
-                buffer_ops.buffer_store(
-                    fx.Int32(sb.to(fx.Int32)).to(fx.Int8),
-                    sr,
-                    _scale_off(row, tx // 4),
-                    offset_is_bytes=True,
-                )
+                sb, rescale = _e8m0(yb)
+                codes = _codes(yb, rescale)  # 2 dwords, column order
+                if const_expr(shuffled):
+                    # (16, 16) layout: even lanes store their piece's low 8 B plus
+                    # the odd lane's high 8 B as one 16 B store; odd lanes idle
+                    recv = swap_xor1(codes)
+                    piece = Vec.from_elements(
+                        [codes[0], codes[1], recv[0], recv[1]], fx.Int32
+                    )
+                    buffer_ops.buffer_store(
+                        piece,
+                        qr,
+                        _code_off(row, tx // 2 + c * (threads // 2)) // 4,
+                        mask=(tx % 2) == 0,
+                    )
+                else:
+                    buffer_ops.buffer_store(
+                        Vec.from_elements(codes, fx.Int32),
+                        qr,
+                        (row * (H // 4)) + tx * 2 + c * (threads * 2),
+                    )
+                if (tx % 4) == 0:
+                    # one lane per 32-column group stores its scale byte
+                    buffer_ops.buffer_store(
+                        fx.Int32(sb.to(fx.Int32)).to(fx.Int8),
+                        sr,
+                        _scale_off(row, tx // 4 + c * (threads // 4)),
+                        offset_is_bytes=True,
+                    )
 
     @flyc.jit
-    def launch_vocab_gather_gemma_mxfp8_h6144(
+    def launch(
         arg_ids: fx.Int64,
         arg_peers: fx.Int64,
         shard_vocab: fx.Int32,
@@ -219,10 +237,10 @@ def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32):
             i32_eps,
         ).launch(
             grid=(fx.Int64(xcd_grid(i32_m)), 1, 1),
-            block=(64 * NW, 1, 1),
+            block=(threads, 1, 1),
             stream=stream,
         )
 
-    launch_vocab_gather_gemma_mxfp8_h6144.kernel_name = name
-    launch_vocab_gather_gemma_mxfp8_h6144.compile_hints = PRELOAD_HINTS
-    return launch_vocab_gather_gemma_mxfp8_h6144
+    launch.kernel_name = name
+    launch.compile_hints = PRELOAD_HINTS
+    return launch
