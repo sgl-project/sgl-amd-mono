@@ -11,7 +11,7 @@ import torch
 from ..common.launch import run_compiled
 from .kernels.router_gemm import nblocks_config
 from .kernels.router_gemm_nblocks import _get_kernel as _get_router
-from .kernels.router_topk_sorted import _get_kernel as _get_topk
+from .kernels.router_topk_sorted import get_sorted
 
 H, E, K = 6144, 128, 4
 
@@ -72,7 +72,7 @@ def router_gemm_topk_mxfp4_mxfp8_quant(
         stream,
     )
     run_compiled(
-        (_get_topk(E, K, split, True) if token_major else _get_topk(E, K, split)),
+        get_sorted(E, K, split, token_major),
         partials.data_ptr(),
         correction_bias.data_ptr(),
         weights.data_ptr(),

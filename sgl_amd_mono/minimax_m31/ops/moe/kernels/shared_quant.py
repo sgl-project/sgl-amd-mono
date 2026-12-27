@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""One MXFP8 activation rule for the shared expert at every row count."""
+"""Shared MXFP8 activation quantization and joint MXFP4/MXFP8 router output."""
 
 import functools
 
@@ -16,8 +16,11 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
+from ...common.device import _as_f32
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
+from .gemm1_prefill_h6144_i3072_persistent import _cvt_pk_fp4, _e8m0_even_e2m1
+from .mxfp8_gemm1_prefill_h6144_i3072 import _fmax3_abs
 
 SOURCES = kernel_sources(__name__)
 
@@ -49,6 +52,70 @@ def _fp8(old, a, b, scale, hi):
         [],
     )
     return fx.Int32(llvm.bitcast(T.i32, res))
+
+
+def dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk):
+    """One lane reads a 32-value block for both the routed and shared expert."""
+    H = 6144
+    xr = buffer_ops.create_buffer_resource_from_addr(
+        arg_x, num_records_bytes=fx.Int64(i32_m) * (H * 2)
+    )
+    xv = [
+        Vec(buffer_ops.buffer_load(xr, blk * 16 + j * 4, vec_width=4, dtype=fx.Int32))
+        for j in range_constexpr(4)
+    ]
+    qr = buffer_ops.create_buffer_resource_from_addr(
+        arg_q, num_records_bytes=fx.Int64(i32_m) * (H // 2)
+    )
+    sr = buffer_ops.create_buffer_resource_from_addr(
+        arg_s, num_records_bytes=fx.Int64(i32_m) * (H // 32)
+    )
+    q8r = buffer_ops.create_buffer_resource_from_addr(
+        arg_q8, num_records_bytes=fx.Int64(i32_m) * H
+    )
+    s8r = buffer_ops.create_buffer_resource_from_addr(
+        arg_s8, num_records_bytes=fx.Int64(i32_m) * (H // 32)
+    )
+    store_dual_quant(xv, qr, sr, q8r, s8r, blk, blk)
+
+
+def store_dual_quant(xv, qr, sr, q8r, s8r, blk, scale_index):
+    """Use one absolute maximum for the two formats. Only FP8 scales may be tiled."""
+    vals = []
+    for j in range_constexpr(4):
+        for kk in range_constexpr(4):
+            w = fx.Int32(xv[j][kk])
+            vals.append(_as_f32(w << 16))
+            vals.append(_as_f32(w & fx.Int32(-65536)))
+    amax = _fmax3_abs(vals[0], vals[1], vals[2])
+    for i in range_constexpr(3, 31, 2):
+        amax = _fmax3_abs(vals[i], vals[i + 1], amax)
+    amax = _fmax3_abs(vals[31], vals[31], amax)
+    e8 = _e8m0_fp8(amax)
+    sf8 = (e8 << 23).bitcast(fx.Float32)
+    for half in range_constexpr(2):
+        words = []
+        for dw in range_constexpr(4):
+            j = half * 16 + dw * 4
+            pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
+            pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
+            words.append(pk)
+        buffer_ops.buffer_store(
+            Vec.from_elements(words, fx.Int32), q8r, blk * 8 + half * 4
+        )
+    buffer_ops.buffer_store(e8.to(fx.Int8), s8r, scale_index, offset_is_bytes=True)
+    e8m0 = _e8m0_even_e2m1(amax)
+    scale_f = _as_f32(e8m0 << 23)
+    qo = []
+    for d in range_constexpr(4):
+        p = fx.Int32(0)
+        for kk in range_constexpr(4):
+            p = _cvt_pk_fp4(
+                p, vals[8 * d + 2 * kk], vals[8 * d + 2 * kk + 1], scale_f, kk
+            )
+        qo.append(p)
+    buffer_ops.buffer_store(Vec.from_elements(qo, fx.Int32), qr, blk * 4)
+    buffer_ops.buffer_store(fx.Int32(e8m0).to(fx.Int8), sr, blk)
 
 
 @functools.cache

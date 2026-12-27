@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""``router_topk_vec2``'s top-4 with a sorted candidate queue per lane (gfx950): the same ids and weights bit for bit,
-also when every remaining choice is NaN or -inf (the strict argmax's fallback index)."""
+"""Stable top-4 routing with optional MXFP4 and MXFP8 quantization workgroups."""
 
 import functools
 
@@ -19,11 +18,13 @@ from ...common.device import _maxf_nn
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
 from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp, _ir
+from .shared_quant import dual_quant_group
 
 SOURCES = kernel_sources(__name__)
 
 H = 6144
-assert NW == 1
+BLOCKS = H // 32
+assert BLOCKS % 64 == 0 and NW == 1
 
 
 # DPP steps whose source lane is valid in every lane (quad_perm, row_half_mirror, row_mirror)
@@ -36,9 +37,15 @@ def _dpp_full(v, ctrl):
     return fx.Int32(_rocdl_ops.update_dpp(T.i32, _ir(v), _ir(v), ctrl, 0xF, 0xF, True))
 
 
+@functools.cache
 @launcher
-def compile_router_topk_sorted(
-    num_experts: int, topk: int, split_k: int, token_major: bool = False
+def get_sorted(
+    num_experts: int,
+    topk: int,
+    split_k: int,
+    token_major: bool = False,
+    *,
+    quantize: bool = False,
 ):
     """Each lane sorts its four choices once; the winning lane pops its head after each pick.
 
@@ -47,19 +54,19 @@ def compile_router_topk_sorted(
 
     Args:
         token_major: contiguous [m, S, 128] partials, read at constant split offsets.
+        quantize: append three workgroups per token when the router GEMM did not quantize.
     """
     keyed = key_tuple(locals(), SOURCES)
-    assert num_experts == 128 and topk == 4 and split_k in (16, 48)
+    assert num_experts == 128 and topk == 4
     E, K, S = num_experts, topk, split_k
     assert not token_major or S in (16, 48)
-    name = (
-        f"router_splitk_biased_top{K}_sorted_h{H}_e{E}_s{S}"
-        + "_half_tree_maxnum_direct_weight"
-        + ("_token_partials" if token_major else "")
-    )
+    mode = "mxfp4_mxfp8_quant_sorted_tasks" if quantize else "sorted"
+    name = f"router_splitk_biased_top{K}_{mode}_h{H}_e{E}_s{S}"
+    if token_major:
+        name += "_token_partials"
 
-    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
-    def kernel(
+    @flyc.jit
+    def select(
         arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E] by strides
         arg_bias: fx.Int64,  # correction bias [E] fp32
         arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
@@ -181,43 +188,139 @@ def compile_router_topk_sorted(
             buffer_ops.buffer_store(out_val * factor, wr, off, mask=lane < K)
             buffer_ops.buffer_store(out_id, ir, off, mask=lane < K)
 
-    @flyc.jit
-    def launch_router_topk_sorted(
-        arg_part: fx.Int64,
-        arg_bias: fx.Int64,
-        arg_w: fx.Int64,
-        arg_ids: fx.Int64,
-        i64_part_bytes: fx.Int64,
-        i32_m: fx.Int32,
-        i32_sm: fx.Int32,
-        i32_sk: fx.Int32,
-        i32_stk: fx.Int32,
-        i32_scale: fx.Int32,
-        stream: fx.Stream,
-    ):
-        _ = keyed
-        kernel(
-            arg_part,
-            arg_bias,
-            arg_w,
-            arg_ids,
-            i64_part_bytes,
-            i32_m,
-            i32_sm,
-            i32_sk,
-            i32_stk,
-            i32_scale,
-        ).launch(
-            grid=(fx.Int64(i32_m), 1, 1),
-            block=(64 * NW, 1, 1),
-            stream=stream,
-        )
+    if quantize:
 
-    launch_router_topk_sorted.kernel_name = name
-    launch_router_topk_sorted.compile_hints = PRELOAD_HINTS
-    return launch_router_topk_sorted
+        @flyc.kernel(name=name, known_block_size=[64, 1, 1])
+        def top4_quant(
+            arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E] by strides
+            arg_bias: fx.Int64,  # correction bias [E] fp32
+            arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
+            arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
+            i64_part_bytes: fx.Int64,
+            i32_m: fx.Int32,
+            i32_sm: fx.Int32,  # partial strides (elements): token, split
+            i32_sk: fx.Int32,
+            i32_stk: fx.Int32,
+            i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
+            arg_x: fx.Int64,  # bf16 [M, H] row-major (the router GEMM's input)
+            arg_q: fx.Int64,  # e2m1 codes [M, H / 2]
+            arg_s: fx.Int64,  # routed e8m0 [M,H/32]
+            arg_q8: fx.Int64,
+            arg_s8: fx.Int64,
+        ):
+            select(
+                arg_part,
+                arg_bias,
+                arg_w,
+                arg_ids,
+                i64_part_bytes,
+                i32_m,
+                i32_sm,
+                i32_sk,
+                i32_stk,
+                i32_scale,
+            )
+            if fx.block_idx.x >= i32_m:
+                block = (fx.block_idx.x - i32_m) * 64 + fx.thread_idx.x
+                dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, block)
 
+        @flyc.jit
+        def launch(
+            arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E] by strides
+            arg_bias: fx.Int64,  # correction bias [E] fp32
+            arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
+            arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
+            i64_part_bytes: fx.Int64,
+            i32_m: fx.Int32,
+            i32_sm: fx.Int32,  # partial strides (elements): token, split
+            i32_sk: fx.Int32,
+            i32_stk: fx.Int32,
+            i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
+            arg_x: fx.Int64,  # bf16 [M, H] row-major (the router GEMM's input)
+            arg_q: fx.Int64,  # e2m1 codes [M, H / 2]
+            arg_s: fx.Int64,  # routed e8m0 [M,H/32]
+            arg_q8: fx.Int64,
+            arg_s8: fx.Int64,
+            stream: fx.Stream,
+        ):
+            _ = keyed
+            top4_quant(
+                arg_part,
+                arg_bias,
+                arg_w,
+                arg_ids,
+                i64_part_bytes,
+                i32_m,
+                i32_sm,
+                i32_sk,
+                i32_stk,
+                i32_scale,
+                arg_x,
+                arg_q,
+                arg_s,
+                arg_q8,
+                arg_s8,
+            ).launch(
+                grid=(fx.Int64(i32_m * (1 + BLOCKS // 64)), 1, 1),
+                block=(64, 1, 1),
+                stream=stream,
+            )
+    else:
 
-@functools.cache
-def _get_kernel(num_experts: int, topk: int, split_k: int, token_major: bool = False):
-    return compile_router_topk_sorted(num_experts, topk, split_k, token_major)
+        @flyc.kernel(name=name, known_block_size=[64, 1, 1])
+        def top4_only(
+            arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E] by strides
+            arg_bias: fx.Int64,  # correction bias [E] fp32
+            arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
+            arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
+            i64_part_bytes: fx.Int64,
+            i32_m: fx.Int32,
+            i32_sm: fx.Int32,  # partial strides (elements): token, split
+            i32_sk: fx.Int32,
+            i32_stk: fx.Int32,
+            i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
+        ):
+            select(
+                arg_part,
+                arg_bias,
+                arg_w,
+                arg_ids,
+                i64_part_bytes,
+                i32_m,
+                i32_sm,
+                i32_sk,
+                i32_stk,
+                i32_scale,
+            )
+
+        @flyc.jit
+        def launch(
+            arg_part: fx.Int64,  # split-K partials, fp32, [M, S, E] by strides
+            arg_bias: fx.Int64,  # correction bias [E] fp32
+            arg_w: fx.Int64,  # top-k weights fp32, row stride i32_stk
+            arg_ids: fx.Int64,  # top-k ids int32, row stride i32_stk
+            i64_part_bytes: fx.Int64,
+            i32_m: fx.Int32,
+            i32_sm: fx.Int32,  # partial strides (elements): token, split
+            i32_sk: fx.Int32,
+            i32_stk: fx.Int32,
+            i32_scale: fx.Int32,  # routed_scaling_factor (fp32 bits)
+            stream: fx.Stream,
+        ):
+            _ = keyed
+            top4_only(
+                arg_part,
+                arg_bias,
+                arg_w,
+                arg_ids,
+                i64_part_bytes,
+                i32_m,
+                i32_sm,
+                i32_sk,
+                i32_stk,
+                i32_scale,
+            ).launch(grid=(fx.Int64(i32_m), 1, 1), block=(64, 1, 1), stream=stream)
+
+    launch.kernel_name = name
+    launch.compile_hints = PRELOAD_HINTS
+    return launch

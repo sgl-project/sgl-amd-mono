@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Top-four MoE routing and replay on gfx950."""
 
-CASES = {"decode": 7, "bm128": 1024, "prefill": 4097}
+CASES = {"decode": 7, "router_quant": 96, "bm128": 1024, "prefill": 4097}
 
 
 def _weights(moe, torch):

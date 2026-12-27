@@ -19,14 +19,11 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
-from ...common.device import _as_f32
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
-from .gemm1_prefill_h6144_i3072_persistent import _cvt_pk_fp4, _e8m0_even_e2m1
-from .mxfp8_gemm1_prefill_h6144_i3072 import _fmax3_abs
 from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp
 from .shared_gate import _scale_off
-from .shared_quant import _e8m0_fp8, _fp8
+from .shared_quant import store_dual_quant
 
 SOURCES = kernel_sources(__name__)
 
@@ -202,53 +199,12 @@ def compile_router_topk_mxfp4_mxfp8_quant(
             )
             for b in range_constexpr(BPL):
                 blk = t * BLOCKS + lane + 64 * b
-                vals = []
-                for j in range_constexpr(4):
-                    for kk in range_constexpr(4):
-                        w = fx.Int32(xv[b][j][kk])
-                        vals.append(_as_f32(w << 16))
-                        vals.append(_as_f32(w & fx.Int32(-65536)))
-                amax = _fmax3_abs(vals[0], vals[1], vals[2])
-                for i in range_constexpr(3, 31, 2):
-                    amax = _fmax3_abs(vals[i], vals[i + 1], amax)
-                amax = _fmax3_abs(vals[31], vals[31], amax)
-                e8 = _e8m0_fp8(amax)
-                sf8 = (e8 << 23).bitcast(fx.Float32)
-                for half in range_constexpr(2):
-                    words = []
-                    for dw in range_constexpr(4):
-                        j = half * 16 + dw * 4
-                        pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
-                        pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
-                        words.append(pk)
-                    buffer_ops.buffer_store(
-                        Vec.from_elements(words, fx.Int32), q8r, blk * 8 + half * 4
-                    )
-                if const_expr(s8_tiles):
-                    buffer_ops.buffer_store(
-                        e8.to(fx.Int8),
-                        s8r,
-                        _scale_off(t, lane + 64 * b, H // 256),
-                        offset_is_bytes=True,
-                    )
-                else:
-                    buffer_ops.buffer_store(e8.to(fx.Int8), s8r, blk)
-                e8m0 = _e8m0_even_e2m1(amax)
-                scale_f = _as_f32(e8m0 << 23)
-                qo = []
-                for d in range_constexpr(4):
-                    p = fx.Int32(0)
-                    for kk in range_constexpr(4):
-                        p = _cvt_pk_fp4(
-                            p,
-                            vals[8 * d + 2 * kk],
-                            vals[8 * d + 2 * kk + 1],
-                            scale_f,
-                            kk,
-                        )
-                    qo.append(p)
-                buffer_ops.buffer_store(Vec.from_elements(qo, fx.Int32), qr, blk * 4)
-                buffer_ops.buffer_store(fx.Int32(e8m0).to(fx.Int8), sr, blk)
+                scale_index = (
+                    _scale_off(t, lane + 64 * b, H // 256)
+                    if const_expr(s8_tiles)
+                    else blk
+                )
+                store_dual_quant(xv[b], qr, sr, q8r, s8r, blk, scale_index)
 
     @flyc.jit
     def launch_router_topk_mxfp4_mxfp8_quant(
@@ -336,25 +292,20 @@ def splitk_biased_topk_mxfp4_mxfp8_quant(
     end = (
         (m - 1) * partials.stride(0) + (split_k - 1) * partials.stride(1) + num_experts
     )
-    get_kernel = _get_kernel
-    # separate top-k and quant workgroups to 256 rows (the 16-row expert tier): the whole entry faster; above, noise
+    # Through 256 rows the separate quantization workgroups finish earlier.
     if 0 < m <= 256 and not s8_tiles:
-        from .router_topk_mxfp4_mxfp8_quant_sorted_tasks import (
-            _get_kernel as get_kernel,
-        )
+        from .router_topk_sorted import get_sorted
 
         token_major = (
             split_k == 48
             and partials.stride(0) == split_k * num_experts
             and partials.stride(1) == num_experts
         )
-        launch = (
-            get_kernel(num_experts, topk_ids.shape[1], split_k, True)
-            if token_major
-            else get_kernel(num_experts, topk_ids.shape[1], split_k)
+        launch = get_sorted(
+            num_experts, topk_ids.shape[1], split_k, token_major, quantize=True
         )
     else:
-        launch = get_kernel(num_experts, topk_ids.shape[1], split_k, s8_tiles)
+        launch = _get_kernel(num_experts, topk_ids.shape[1], split_k, s8_tiles)
     run_compiled(
         launch,
         partials.data_ptr(),

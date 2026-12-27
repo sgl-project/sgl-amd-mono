@@ -16,77 +16,15 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
-from ...common.device import _as_f32
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
-from .gemm1_prefill_h6144_i3072_persistent import _cvt_pk_fp4, _e8m0_even_e2m1
-from .mxfp8_gemm1_prefill_h6144_i3072 import _fmax3_abs
 from .router_gemm import _split3
-from .shared_quant import _e8m0_fp8, _fp8
+from .shared_quant import dual_quant_group
 
 SOURCES = kernel_sources(__name__)
 
 H, E = 6144, 128
 BLOCKS = H // 32  # 32-value groups per row
-
-
-def _dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk):
-    """One lane: 32-value group ``blk`` of x -> MXFP4 (even e8m0) and MXFP8 codes and scales,
-    ``router_topk_mxfp4_mxfp8_quant.py``'s arithmetic op for op."""
-    xr = buffer_ops.create_buffer_resource_from_addr(
-        arg_x, num_records_bytes=fx.Int64(i32_m) * (H * 2)
-    )
-    xv = [
-        Vec(buffer_ops.buffer_load(xr, blk * 16 + j * 4, vec_width=4, dtype=fx.Int32))
-        for j in range_constexpr(4)
-    ]
-    qr = buffer_ops.create_buffer_resource_from_addr(
-        arg_q, num_records_bytes=fx.Int64(i32_m) * (H // 2)
-    )
-    sr = buffer_ops.create_buffer_resource_from_addr(
-        arg_s, num_records_bytes=fx.Int64(i32_m) * (H // 32)
-    )
-    q8r = buffer_ops.create_buffer_resource_from_addr(
-        arg_q8, num_records_bytes=fx.Int64(i32_m) * H
-    )
-    s8r = buffer_ops.create_buffer_resource_from_addr(
-        arg_s8, num_records_bytes=fx.Int64(i32_m) * (H // 32)
-    )
-    vals = []
-    for j in range_constexpr(4):
-        for kk in range_constexpr(4):
-            w = fx.Int32(xv[j][kk])
-            vals.append(_as_f32(w << 16))
-            vals.append(_as_f32(w & fx.Int32(-65536)))
-    amax = _fmax3_abs(vals[0], vals[1], vals[2])
-    for i in range_constexpr(3, 31, 2):
-        amax = _fmax3_abs(vals[i], vals[i + 1], amax)
-    amax = _fmax3_abs(vals[31], vals[31], amax)
-    e8 = _e8m0_fp8(amax)
-    sf8 = (e8 << 23).bitcast(fx.Float32)
-    for half in range_constexpr(2):
-        words = []
-        for dw in range_constexpr(4):
-            j = half * 16 + dw * 4
-            pk = _fp8(fx.Int32(0), vals[j], vals[j + 1], sf8, False)
-            pk = _fp8(pk, vals[j + 2], vals[j + 3], sf8, True)
-            words.append(pk)
-        buffer_ops.buffer_store(
-            Vec.from_elements(words, fx.Int32), q8r, blk * 8 + half * 4
-        )
-    buffer_ops.buffer_store(e8.to(fx.Int8), s8r, blk)
-    e8m0 = _e8m0_even_e2m1(amax)
-    scale_f = _as_f32(e8m0 << 23)
-    qo = []
-    for d in range_constexpr(4):
-        p = fx.Int32(0)
-        for kk in range_constexpr(4):
-            p = _cvt_pk_fp4(
-                p, vals[8 * d + 2 * kk], vals[8 * d + 2 * kk + 1], scale_f, kk
-            )
-        qo.append(p)
-    buffer_ops.buffer_store(Vec.from_elements(qo, fx.Int32), qr, blk * 4)
-    buffer_ops.buffer_store(fx.Int32(e8m0).to(fx.Int8), sr, blk)
 
 
 @launcher
@@ -165,12 +103,12 @@ def compile_router_gemm_nblocks(
             if bid0 >= n_router:
                 blk = (bid0 - n_router) * (64 * NT) + tx
                 if blk < i32_m * BLOCKS:
-                    _dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk)
+                    dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk)
         if const_expr(quant == 2):
             if bid0 < n_q:
                 blk = bid0 * (64 * NT) + tx
                 if blk < i32_m * BLOCKS:
-                    _dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk)
+                    dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk)
         bid = bid0 - n_q if const_expr(quant == 2) else bid0
         if (bid >= 0) & (bid < n_router):
             lane = tx % 64
