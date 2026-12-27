@@ -218,12 +218,10 @@ def prepare_mxfp4_moe(x, w):
     if n < ROUTER_QUANT_FROM:
         (q, s), (q8, s8), wt, ids = _route_quant_small(x, w)
     else:
-        from .kernels.router_mxfp4_mxfp8_quant_row_scales import (
-            router_mxfp4_mxfp8_quant_row_scales,
-        )
+        from .kernels.router_quant import route_and_quantize
 
-        (q, s), (q8, s8), parts = router_mxfp4_mxfp8_quant_row_scales(
-            x, w.router_weight_lines
+        (q, s), (q8, s8), parts = route_and_quantize(
+            x, w.router_weight_lines, shared_scales="rows"
         )
         wt, ids = _route_parts(parts, w)
     return MoeInput(q, s.view(torch.uint8), wt, ids, q8, s8)

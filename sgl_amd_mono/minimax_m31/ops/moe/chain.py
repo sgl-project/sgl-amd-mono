@@ -131,11 +131,11 @@ def _route_quant_small(x, w, *, s8_tiles=False):
 def _prepare(x, w):
     """From ``ROUTER_QUANT_FROM`` rows, where the shared input quant runs apart: the fused router + MXFP4 input quant on
     the line-layout gate, then the split-K top-4 -> ((q4, s4), topk weights, topk ids)."""
-    from .kernels.router_mxfp4_quant_line_layout import router_mxfp4_quant_line_layout
+    from .kernels.router_quant import route_and_quantize
 
-    q4, s4, parts = router_mxfp4_quant_line_layout(x, w.router_weight_lines)
+    prepared, _, parts = route_and_quantize(x, w.router_weight_lines)
     wt, ids = _route_parts(parts, w)
-    return (q4, s4), wt, ids
+    return prepared, wt, ids
 
 
 def route(x, w):
@@ -225,12 +225,10 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
     tiled_shared = n >= ROUTER_QUANT_FROM
     if dual:
         if tiled_shared:
-            from .kernels.router_mxfp4_mxfp8_quant_line_layout import (
-                router_mxfp4_mxfp8_quant_line_layout,
-            )
+            from .kernels.router_quant import route_and_quantize
 
-            prepared, xq8, parts_router = router_mxfp4_mxfp8_quant_line_layout(
-                x, w.router_weight_lines
+            prepared, xq8, parts_router = route_and_quantize(
+                x, w.router_weight_lines, shared_scales="tiles"
             )
             if n > 8192:
                 wt, ids = _route_parts(parts_router, w)

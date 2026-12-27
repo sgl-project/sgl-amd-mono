@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Helpers of the fused router + input quant kernels (``router_mxfp4_quant_line_layout``,
-``router_mxfp4_mxfp8_quant_line_layout``, ``router_mxfp4_mxfp8_quant_row_scales``): the bf16 amax, the e2m1 converter,
-the Quark-even e8m0 of a bf16 amax, the lane swaps, and the K split per row count."""
+"""Packed BF16 conversion, quantization and K-split helpers for the router."""
 
 import flydsl.expr as fx
 from flydsl._mlir import ir

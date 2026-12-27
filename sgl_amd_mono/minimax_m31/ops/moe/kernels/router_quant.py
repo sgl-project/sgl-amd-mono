@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""``router_mxfp4_quant_line_layout.py`` plus the shared expert's MXFP8 quant of the same bf16 fragments (one amax per
-32 values), its scales row-major, so token shards concatenate before the dense GEMM's shuffle (gfx950)."""
+"""Fuse the line-layout router and routed MXFP4 input with optional shared MXFP8."""
 
 import functools
 
@@ -46,7 +45,7 @@ A_AHEAD = 2
 
 @functools.cache
 @launcher
-def compile_router_mxfp4_mxfp8_quant_row_scales(K_SPLIT: int):
+def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
     """Per k-tile the hi, mid and lo terms' MFMAs, K split ``K_SPLIT`` ways."""
     keyed = key_tuple(locals(), SOURCES)
     H, E = 6144, 128
@@ -63,8 +62,9 @@ def compile_router_mxfp4_mxfp8_quant_row_scales(K_SPLIT: int):
     SEGS = KC * 4  # 16 B segments per row per stage
     SLOT_B = BLOCK_M * LDS_ROW_B
     assert PIECES % N_THREADS == 0 and LDS_SLOTS * SLOT_B <= 160 * 1024
-    name = f"router_bf16x3_mxfp4_even_mxfp8_quant_h6144_e128_ks{K_SPLIT}"
-    name += "_shared_scales_row_major"
+    name = f"router_bf16x3_mxfp4_even_quant_h6144_e128_ks{K_SPLIT}"
+    if shared:
+        name += "_fp8_rows" if row_scales else "_fp8_tiles"
     assert NCHUNK % 2 == 0  # the 2-chunk loop body
     # chunks per code / scale store, 4 (a row's 128 B of codes = one line) or 2: -6% at 32768 rows vs per-k-tile stores
     QC = 4 if NCHUNK % 4 == 0 else 2
@@ -114,12 +114,16 @@ def compile_router_mxfp4_mxfp8_quant_row_scales(K_SPLIT: int):
         s4_rsrc = buffer_ops.create_buffer_resource(
             S4, max_size=False, num_records_bytes=n_rows * SROW_B
         )
-        q8_rsrc = buffer_ops.create_buffer_resource(
-            Q8, max_size=False, num_records_bytes=n_rows * H
-        )
-        s8_rsrc = buffer_ops.create_buffer_resource(
-            S8, max_size=False, num_records_bytes=n_rows * SROW_B
-        )
+        if const_expr(shared):
+            q8_rsrc = buffer_ops.create_buffer_resource(
+                Q8, max_size=False, num_records_bytes=n_rows * H
+            )
+            scale_rows = n_rows
+            if const_expr(not row_scales):
+                scale_rows = (n_rows + 31) // 32 * 32
+            s8_rsrc = buffer_ops.create_buffer_resource(
+                S8, max_size=False, num_records_bytes=scale_rows * SROW_B
+            )
         l_rsrc = buffer_ops.create_buffer_resource(
             LOGITS, max_size=False, num_records_bytes=n_rows * (K_SPLIT * E * 4)
         )
@@ -237,34 +241,49 @@ def compile_router_mxfp4_mxfp8_quant_row_scales(K_SPLIT: int):
                 1,
             )
             sb_acc.append(sb4)
-            # The amax is already common to the four K lanes of this 32-value group.
-            e8 = _e8m0_fp8(_as_f32(am << 16))
-            scale8 = _as_f32(e8 << 23)
-            pk8 = []
-            for j in range_constexpr(2):
-                a, b = dw[2 * j], dw[2 * j + 1]
-                z = _fp8(
-                    fx.Int32(0),
-                    _as_f32(a << 16),
-                    _as_f32(a & fx.Int32(-65536)),
-                    scale8,
-                    False,
+            if const_expr(shared):
+                # The amax is already common to the four K lanes of this 32-value group.
+                e8 = _e8m0_fp8(_as_f32(am << 16))
+                scale8 = _as_f32(e8 << 23)
+                pk8 = []
+                for j in range_constexpr(2):
+                    a, b = dw[2 * j], dw[2 * j + 1]
+                    z = _fp8(
+                        fx.Int32(0),
+                        _as_f32(a << 16),
+                        _as_f32(a & fx.Int32(-65536)),
+                        scale8,
+                        False,
+                    )
+                    z = _fp8(
+                        z, _as_f32(b << 16), _as_f32(b & fx.Int32(-65536)), scale8, True
+                    )
+                    pk8.append(z)
+                buffer_ops.buffer_store(
+                    Vec.from_elements(pk8, fx.Int32),
+                    q8_rsrc,
+                    (qrow * H + grp * 32 + g * 8) // 4,
                 )
-                z = _fp8(
-                    z, _as_f32(b << 16), _as_f32(b & fx.Int32(-65536)), scale8, True
+                if const_expr(row_scales):
+                    scale_off = qrow * SROW_B + grp
+                else:
+                    r32, c8 = qrow % 32, grp % 8
+                    scale_off = (
+                        ((qrow // 32) * (H // 256) + grp // 8) * 256
+                        + (c8 % 4) * 64
+                        + (r32 % 16) * 4
+                        + (c8 // 4) * 2
+                        + r32 // 16
+                    )
+                # The separate scale shuffle reads zero outside the valid input rows.
+                e8 = (qrow < n_rows).select(e8, fx.Int32(0))
+                buffer_ops.buffer_store(
+                    e8.to(fx.Int8),
+                    s8_rsrc,
+                    scale_off,
+                    mask=(g == 0),
+                    offset_is_bytes=True,
                 )
-                pk8.append(z)
-            buffer_ops.buffer_store(
-                Vec.from_elements(pk8, fx.Int32),
-                q8_rsrc,
-                (qrow * H + grp * 32 + g * 8) // 4,
-            )
-            scale_off = qrow * SROW_B + grp
-            # Buffer bounds drop stores outside the valid input rows.
-            e8 = (qrow < n_rows).select(e8, fx.Int32(0))
-            buffer_ops.buffer_store(
-                e8.to(fx.Int8), s8_rsrc, scale_off, mask=(g == 0), offset_is_bytes=True
-            )
 
         def step(c, slot, hq, b, acc_hi, acc_lo):
             """One chunk: A fragments from LDS slot ``slot``, MFMAs; each wave also quantizes its row tile (16 B more
@@ -416,7 +435,7 @@ def compile_router_mxfp4_mxfp8_quant_row_scales(K_SPLIT: int):
                 )
 
     @flyc.jit
-    def launch_router_mxfp4_mxfp8_quant_row_scales_i768(
+    def launch_router(
         Y: fx.Tensor,
         W: fx.Tensor,
         Q4: fx.Tensor,
@@ -444,25 +463,36 @@ def compile_router_mxfp4_mxfp8_quant_row_scales(K_SPLIT: int):
             },
         ).launch(grid=(grid, 1, 1), block=(N_THREADS, 1, 1), stream=stream)
 
-    launch_router_mxfp4_mxfp8_quant_row_scales_i768.kernel_name = name
-    return launch_router_mxfp4_mxfp8_quant_row_scales_i768
+    launch_router.kernel_name = name
+    return launch_router
 
 
-def router_mxfp4_mxfp8_quant_row_scales(x: torch.Tensor, gate_weight: torch.Tensor):
-    """BF16 [M, 6144] -> (MXFP4 codes, scales), (FP8 codes, scales), fp32 [M, S, 128] router partials.
+def route_and_quantize(
+    x: torch.Tensor, gate_weight: torch.Tensor, *, shared_scales=None
+):
+    """Return routed codes/scales, optional shared codes/scales and fp32 router partials.
 
-    ``gate_weight``: ``layout.router_line_layout``'s copy. The FP8 scales are row-major [M, 192], without padding rows.
+    Sharded inputs need row-major shared scales for concatenation. A full
+    input writes them directly in the 32-row, 256-K dense GEMM layout.
     """
+    assert shared_scales in (None, "rows", "tiles")
     m, h = x.shape
     assert h == 6144 and x.dtype == torch.bfloat16 and x.is_contiguous()
     ks = router_k_split(m)
     q4 = torch.empty((m, h // 2), dtype=torch.uint8, device=x.device)
     s4 = torch.empty((m, h // 32), dtype=torch.uint8, device=x.device)
-    q8 = torch.empty((m, h), dtype=torch.uint8, device=x.device)
-    s8 = torch.empty((m, h // 32), dtype=torch.uint8, device=x.device)
+    shared = shared_scales is not None
+    row_scales = shared_scales == "rows"
+    if shared:
+        q8 = torch.empty((m, h), dtype=torch.uint8, device=x.device)
+        scale_rows = m if row_scales else (m + 31) // 32 * 32
+        s8 = torch.empty((scale_rows, h // 32), dtype=torch.uint8, device=x.device)
+    else:
+        # These arguments are compiled out in the routed-only specialization.
+        q8, s8 = q4, s4
     parts = torch.empty((ks, m, 128), dtype=torch.float32, device=x.device)
     run_compiled(
-        compile_router_mxfp4_mxfp8_quant_row_scales(ks),
+        _compile_router(ks, shared, row_scales),
         x.view(torch.int32).view(-1),
         gate_weight.view(-1),
         q4.view(-1),
@@ -473,4 +503,4 @@ def router_mxfp4_mxfp8_quant_row_scales(x: torch.Tensor, gate_weight: torch.Tens
         m,
         torch.cuda.current_stream(),
     )
-    return (q4, s4), (q8, s8), parts.permute(1, 0, 2)
+    return (q4, s4), (q8, s8) if shared else None, parts.permute(1, 0, 2)
