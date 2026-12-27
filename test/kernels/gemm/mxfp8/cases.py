@@ -146,6 +146,7 @@ def check_prepared():
     with torch.cuda.stream(stream):
         prepared = gemm.prepare_mxfp8_linear(w, s, max_rows=417)
         assert callable(prepared), prepared
+        prepared.warm_up()
         with patch.object(flyc, "compile", side_effect=AssertionError("late compile")):
             for m in (1, 416, 417):
                 eager = prepared(x[:m])
