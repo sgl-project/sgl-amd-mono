@@ -33,6 +33,7 @@ def test_a_table_names_its_first_hole_or_overlap():
 def test_every_registered_operator_loads_without_device_code():
     code = """
 import sys
+from importlib import import_module
 from sgl_amd_mono import OPERATORS
 for path, _ in OPERATORS.values():
     module, name = path.split(":")
