@@ -41,14 +41,14 @@ MAX_ROWS = 1 << 13
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 # words 4..7 of the flags128 one-shot's 128-byte flag lines (the MXFP8 pull-ack uses 8..11), own call counts
-from .reduce_residual_oneshot_flags128_owner_order import WFLAG_OFF
+from .reduce_residual_oneshot import WIDE_FLAG_OFF
 
 SOURCES = kernel_sources(__name__)
 
 
 def compile_ar_add_rmsnorm_oneshot_pull_ack():
     keyed = key_tuple(locals(), SOURCES)
-    wave_flag_off = WFLAG_OFF
+    wave_flag_off = WIDE_FLAG_OFF
     name = "allreduce_oneshot_pull_ack_scoped_ftz_ranks4_gemma_add_rmsnorm_h6144"
 
     @fx.struct

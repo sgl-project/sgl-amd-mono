@@ -11,7 +11,7 @@ which pays only at the fewest rows. No peer input is read in place: no registrat
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -48,14 +48,21 @@ MAX_ROWS = 1 << 13  # the call-count array (shared with the other variants' rows
 STAGE_OFF = 0  # [2, ONESHOT_ROWS, H] bf16 staged partials
 # signal word (b * NW + v) * WORLD + s: wave v of rank s staged its part of row b
 WFLAG_OFF = STAGE_OFF + 2 * ONESHOT_ROWS * ROWB
-WFLAG_BYTES = ONESHOT_ROWS * NW * WORLD * 4
-ONESHOT_BUF_BYTES = WFLAG_OFF + (WFLAG_BYTES + 4095) // 4096 * 4096
+# Give the wide flag protocol a separate region to prevent kernels from
+# interpreting a narrow flag as a completion.
+WIDE_FLAG_OFF = WFLAG_OFF + 8192
+ONESHOT_BUF_BYTES = WIDE_FLAG_OFF + ONESHOT_ROWS * NW * 128
 
 
-def compile_ar_add_rmsnorm_oneshot():
+def compile_ar_add_rmsnorm_oneshot(owner_order: bool, wide_flags: bool):
     keyed = key_tuple(locals(), SOURCES)
-    capacity, wave_flag_off = ONESHOT_ROWS, WFLAG_OFF
-    name = "allreduce_oneshot_scoped_ftz_ranks4_gemma_add_rmsnorm_h6144"
+    capacity = ONESHOT_ROWS
+    wave_flag_off = WIDE_FLAG_OFF if wide_flags else WFLAG_OFF
+    stride = 128 if wide_flags else WORLD * 4
+    suffix = "_owner_order" if owner_order else ""
+    if wide_flags:
+        suffix += "_flags128"
+    name = f"allreduce_oneshot{suffix}_scoped_ftz_ranks4_gemma_add_rmsnorm_h6144"
 
     @fx.struct
     class Shared:
@@ -125,36 +132,44 @@ def compile_ar_add_rmsnorm_oneshot():
         # the same wave of that peer; the other lanes wait at the branch's join (no workgroup barrier)
         fx.rocdl.s_waitcnt(vmcnt=0)
         pl = (me + 1 + lane) % WORLD
-        wflag = fx.Int64(wave_flag_off) + fx.Int64(((rw * NW + wave) * WORLD) * 4)
+        wflag = fx.Int64(wave_flag_off) + fx.Int64((rw * NW + wave) * stride)
         if lane < WORLD - 1:
             _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), e)
             _spin(mine, mine + wflag + fx.Int64(pl * 4), e)
-        peer = [
-            load(sel4((me + 1 + t) % WORLD, *bs) + mycopy, SYS)
-            for t in range_constexpr(WORLD - 1)
-        ]
-        # packs by rank me + k -> in the order c, c + 1, c + 2, c + 3
-        d = (rw // i32_q - me + WORLD) % WORLD
-        allv, mode = _enter_fp32_ftz([local] + peer)
-        byk = allv
-        ordered = [
-            Vec.from_elements(
-                [
-                    sel4(
-                        d,
-                        fx.Int32(byk[i % WORLD][n]),
-                        fx.Int32(byk[(1 + i) % WORLD][n]),
-                        fx.Int32(byk[(2 + i) % WORLD][n]),
-                        fx.Int32(byk[(3 + i) % WORLD][n]),
-                    )
-                    for n in range_constexpr(4)
-                ],
-                fx.Int32,
-            )
-            for i in range_constexpr(WORLD)
-        ]
-        # the residual pack crosses the restore too (an inline asm needs 2+ outputs to return a struct): nothing of the
-        # norm runs before the mode is restored
+        if const_expr(owner_order):
+            owner = rw // i32_q
+            ordered = [
+                load(sel4((owner + t) % WORLD, *bs) + mycopy, SYS)
+                for t in range_constexpr(WORLD)
+            ]
+            ordered, mode = _enter_fp32_ftz(ordered)
+        else:
+            peer = [
+                load(sel4((me + 1 + t) % WORLD, *bs) + mycopy, SYS)
+                for t in range_constexpr(WORLD - 1)
+            ]
+            # packs by rank me + k -> in the order c, c + 1, c + 2, c + 3
+            d = (rw // i32_q - me + WORLD) % WORLD
+            allv, mode = _enter_fp32_ftz([local] + peer)
+            byk = allv
+            ordered = [
+                Vec.from_elements(
+                    [
+                        sel4(
+                            d,
+                            fx.Int32(byk[i % WORLD][n]),
+                            fx.Int32(byk[(1 + i) % WORLD][n]),
+                            fx.Int32(byk[(2 + i) % WORLD][n]),
+                            fx.Int32(byk[(3 + i) % WORLD][n]),
+                        )
+                        for n in range_constexpr(4)
+                    ],
+                    fx.Int32,
+                )
+                for i in range_constexpr(WORLD)
+            ]
+            # the residual pack crosses the restore too (an inline asm needs 2+ outputs to return a struct): nothing of the
+            # norm runs before the mode is restored
         reduced, rv = _restore_fp32_denorm_mode([_sum4_hardware_ftz(ordered), rv], mode)
         xv = bf16x8(reduced)
         rvf = bf16x8(rv)

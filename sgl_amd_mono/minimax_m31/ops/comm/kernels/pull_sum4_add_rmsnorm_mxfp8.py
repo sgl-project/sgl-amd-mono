@@ -23,6 +23,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops
 from ...common import peers as ipc
 from ...common.device import (
+    TINY,
     _cvt_pk_fp8,
     _f32,
     _set_fp16_ovfl,
@@ -42,7 +43,6 @@ from ...norm.kernels.add_mxfp8 import NW, _block_sum
 from .shared import _load_u64_sys
 
 SOURCES = kernel_sources(__name__)
-TINY = 0x00800000  # minimum normal float32 value as bits
 
 
 def _e8m0_rowq(y):

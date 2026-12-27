@@ -37,18 +37,10 @@ import torch.distributed as dist
 from ..common.launch import run_compiled
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_mxfp8_oneshot as _oneshot8
-from .kernels import reduce_residual_mxfp8_oneshot_owner_order as _oneshot8_order
 from .kernels import reduce_residual_mxfp8_oneshot_pull_ack as _oneshot8_ack
-from .kernels import (
-    reduce_residual_mxfp8_oneshot_pull_ack_cached_local as _oneshot8_ack_cached_local,
-)
 from .kernels import reduce_residual_mxfp8_pull as _pull8
 from .kernels import reduce_residual_mxfp8_register as _register8
 from .kernels import reduce_residual_oneshot as _oneshot
-from .kernels import (
-    reduce_residual_oneshot_flags128_owner_order as _oneshot_flags128_order,
-)
-from .kernels import reduce_residual_oneshot_owner_order as _oneshot_order
 from .kernels import reduce_residual_oneshot_pull_ack as _oneshot_ack
 from .kernels import reduce_residual_pull as _pull
 from .kernels import reduce_residual_register as _register
@@ -76,29 +68,18 @@ def _oneshot_ack_kernel():
 
 
 @functools.cache
-def _oneshot8_ack_cached_local_kernel():
-    return _oneshot8_ack_cached_local.compile_ar_add_rmsnorm_mxfp8_oneshot_pull_ack_cached_local()
-
-
-@functools.cache
-def _oneshot8_ack_kernel():
-    return _oneshot8_ack.compile_ar_add_rmsnorm_mxfp8_oneshot_pull_ack()
+def _oneshot8_ack_kernel(cached_local=False):
+    return _oneshot8_ack.compile_ar_add_rmsnorm_mxfp8_oneshot_pull_ack(cached_local)
 
 
 @functools.cache
 def _oneshot_kernel(wide_flags=False, owner_order=False):
-    if wide_flags:
-        return _oneshot_flags128_order.compile_ar_add_rmsnorm_oneshot_flags128_owner_order()
-    if owner_order:
-        return _oneshot_order.compile_ar_add_rmsnorm_oneshot_owner_order()
-    return _oneshot.compile_ar_add_rmsnorm_oneshot()
+    return _oneshot.compile_ar_add_rmsnorm_oneshot(owner_order, wide_flags)
 
 
 @functools.cache
 def _oneshot8_kernel(owner_order=False):
-    if owner_order:
-        return _oneshot8_order.compile_ar_add_rmsnorm_mxfp8_oneshot_owner_order()
-    return _oneshot8.compile_ar_add_rmsnorm_mxfp8_oneshot()
+    return _oneshot8.compile_ar_add_rmsnorm_mxfp8_oneshot(owner_order)
 
 
 @functools.cache
@@ -169,9 +150,7 @@ class StagedArNormComm:
     def __init__(self, rank: int, group, device: torch.device):
         self.rank, self.group, self.device = rank, group, device
         self._inplace = None
-        ptr, handle = ipc.allocate_guarded(
-            max(_oneshot.ONESHOT_BUF_BYTES, _oneshot_flags128_order.ONESHOT_BUF_BYTES)
-        )
+        ptr, handle = ipc.allocate_guarded(_oneshot.ONESHOT_BUF_BYTES)
         sptr, shandle = ipc.allocate_guarded(_stream.STREAM_BUF_BYTES)
         optr, ohandle = ipc.allocate_guarded(_oneshot8.ONESHOT_BUF_BYTES)
         rptr, rhandle = ipc.allocate_guarded(_register.REGISTER_BUF_BYTES)
@@ -328,7 +307,7 @@ class StagedArNormComm:
             torch.cuda.current_stream(),
         )
         run_compiled(
-            _oneshot8_ack_kernel(),
+            _oneshot8_ack_kernel(False),
             8,
             2,
             self.rank,
@@ -348,7 +327,7 @@ class StagedArNormComm:
             torch.cuda.current_stream(),
         )
         run_compiled(
-            _oneshot8_ack_cached_local_kernel(),
+            _oneshot8_ack_kernel(True),
             4,
             1,
             self.rank,
@@ -615,13 +594,9 @@ class StagedArNormComm:
         if self._registered_oneshot_ack(
             x, True, code_tile_rows
         ) and _disjoint_input_outputs(x, q, scale, res_out):
-            ack_kernel = (
-                _oneshot8_ack_cached_local_kernel
-                if rows <= self.oneshot_ack_cached_local_max_rows_mxfp8
-                else _oneshot8_ack_kernel
-            )
+            cached_local = rows <= self.oneshot_ack_cached_local_max_rows_mxfp8
             run_compiled(
-                ack_kernel(),
+                _oneshot8_ack_kernel(cached_local),
                 rows,
                 (rows + WORLD - 1) // WORLD,
                 self.rank,

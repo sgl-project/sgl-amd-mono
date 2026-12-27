@@ -10,7 +10,7 @@ are atomic."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -47,15 +47,16 @@ MAX_ROWS = 1 << 13
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 # words 8..11 of the bf16 one-shot's 128-byte flag lines (its acked path uses 4..7), with their own call counts
-from .reduce_residual_oneshot_flags128_owner_order import WFLAG_OFF
+from .reduce_residual_oneshot import WIDE_FLAG_OFF
 
 SOURCES = kernel_sources(__name__)
 
 
-def compile_ar_add_rmsnorm_mxfp8_oneshot_pull_ack():
+def compile_ar_add_rmsnorm_mxfp8_oneshot_pull_ack(cached_local: bool):
     keyed = key_tuple(locals(), SOURCES)
-    wave_flag_off = WFLAG_OFF
-    name = "allreduce_oneshot_pull_ack_scoped_ftz_ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"
+    wave_flag_off = WIDE_FLAG_OFF
+    suffix = "_cached_local" if cached_local else ""
+    name = f"allreduce_oneshot_pull_ack{suffix}_scoped_ftz_ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"
 
     @fx.struct
     class Shared:
@@ -133,10 +134,42 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot_pull_ack():
             _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), e * 2)
             _spin(mine, mine + wflag + fx.Int64(pl * 4), e * 2)
         owner = rw // i32_q
-        ordered = [
-            row(sel4((owner + t) % WORLD, *xs) + rowoff, SYS, always)
-            for t in range_constexpr(WORLD)
-        ]
+        if const_expr(cached_local):
+            local = row(sel4(me, *xs) + rowoff, 0, always)
+            pl = (me + 1 + lane) % WORLD
+            wflag = fx.Int64(wave_flag_off) + fx.Int64((rw * NW + wave) * 128 + 32)
+            if lane < WORLD - 1:
+                _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), e * 2)
+                _spin(mine, mine + wflag + fx.Int64(pl * 4), e * 2)
+            owner = rw // i32_q
+            peers = [
+                row(
+                    sel4((owner + t) % WORLD, *xs) + rowoff,
+                    SYS,
+                    (owner + t) % WORLD != me,
+                )
+                for t in range_constexpr(WORLD)
+            ]
+            ordered = [
+                [
+                    Vec.from_elements(
+                        [
+                            ((owner + t) % WORLD == me).select(
+                                fx.Int32(local[h][n]), fx.Int32(peers[t][h][n])
+                            )
+                            for n in range_constexpr(4)
+                        ],
+                        fx.Int32,
+                    )
+                    for h in range_constexpr(2)
+                ]
+                for t in range_constexpr(WORLD)
+            ]
+        else:
+            ordered = [
+                row(sel4((owner + t) % WORLD, *xs) + rowoff, SYS, always)
+                for t in range_constexpr(WORLD)
+            ]
         rv = row(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), 0, always)
         wv = row(arg_w, 0, always)
         allv, mode = _enter_fp32_ftz(

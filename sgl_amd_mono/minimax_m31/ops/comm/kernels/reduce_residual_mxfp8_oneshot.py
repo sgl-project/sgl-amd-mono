@@ -9,7 +9,7 @@ with hardware FP32 FTZ scoped to the rank sum; then ``add_rmsnorm_mxfp8``'s tile
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -56,10 +56,11 @@ assert ONESHOT_ROWS * NW * WORLD * 4 <= WFLAG_BYTES
 ONESHOT_BUF_BYTES = WFLAG_OFF + WFLAG_BYTES
 
 
-def compile_ar_add_rmsnorm_mxfp8_oneshot():
+def compile_ar_add_rmsnorm_mxfp8_oneshot(owner_order: bool):
     keyed = key_tuple(locals(), SOURCES)
     capacity, wave_flag_off = ONESHOT_ROWS, WFLAG_OFF
-    name = "allreduce_oneshot_scoped_ftz_ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"
+    suffix = "_owner_order" if owner_order else ""
+    name = f"allreduce_oneshot{suffix}_scoped_ftz_ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"
 
     @fx.struct
     class Shared:
@@ -151,47 +152,64 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot():
         if lane < WORLD - 1:
             _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), e)
             _spin(mine, mine + wflag + fx.Int64(pl * 4), e)
-        # fixed peer order: no per-wave rotation and unrotation (the larger two-stage kernels rotate)
-        peer = [
-            row(
-                sel4((me + 1 + t) % WORLD, *bs) + mycopy,
-                SYS,
-                always,
-            )
-            for t in range_constexpr(WORLD - 1)
-        ]
-        rv = row(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), 0, always)
-        wv = row(arg_w, 0, always)
-        # packs by rank me + k -> in the order c, c + 1, c + 2, c + 3
-        d = (rw // i32_q - me + WORLD) % WORLD
-        allv, mode = _enter_fp32_ftz(
-            local + [peer[t][h] for t in range_constexpr(3) for h in range_constexpr(2)]
-        )
-        local = allv[:2]
-        peer = [
-            [allv[2 + t * 2 + h] for h in range_constexpr(2)]
-            for t in range_constexpr(3)
-        ]
-        reduced = []
-        for h in range_constexpr(2):
-            byk = [local[h]] + [peer[t][h] for t in range_constexpr(WORLD - 1)]
+        if const_expr(owner_order):
+            owner = rw // i32_q
             ordered = [
-                Vec.from_elements(
-                    [
-                        sel4(
-                            d,
-                            fx.Int32(byk[i % WORLD][n]),
-                            fx.Int32(byk[(1 + i) % WORLD][n]),
-                            fx.Int32(byk[(2 + i) % WORLD][n]),
-                            fx.Int32(byk[(3 + i) % WORLD][n]),
-                        )
-                        for n in range_constexpr(4)
-                    ],
-                    fx.Int32,
-                )
-                for i in range_constexpr(WORLD)
+                row(sel4((owner + t) % WORLD, *bs) + mycopy, SYS, always)
+                for t in range_constexpr(WORLD)
             ]
-            reduced.append(_sum4_hardware_ftz(ordered))
+            rv = row(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), 0, always)
+            wv = row(arg_w, 0, always)
+            allv, mode = _enter_fp32_ftz(
+                [ordered[t][h] for t in range_constexpr(4) for h in range_constexpr(2)]
+            )
+            reduced = [
+                _sum4_hardware_ftz([allv[t * 2 + h] for t in range_constexpr(4)])
+                for h in range_constexpr(2)
+            ]
+        else:
+            # fixed peer order: no per-wave rotation and unrotation (the larger two-stage kernels rotate)
+            peer = [
+                row(
+                    sel4((me + 1 + t) % WORLD, *bs) + mycopy,
+                    SYS,
+                    always,
+                )
+                for t in range_constexpr(WORLD - 1)
+            ]
+            rv = row(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), 0, always)
+            wv = row(arg_w, 0, always)
+            # packs by rank me + k -> in the order c, c + 1, c + 2, c + 3
+            d = (rw // i32_q - me + WORLD) % WORLD
+            allv, mode = _enter_fp32_ftz(
+                local
+                + [peer[t][h] for t in range_constexpr(3) for h in range_constexpr(2)]
+            )
+            local = allv[:2]
+            peer = [
+                [allv[2 + t * 2 + h] for h in range_constexpr(2)]
+                for t in range_constexpr(3)
+            ]
+            reduced = []
+            for h in range_constexpr(2):
+                byk = [local[h]] + [peer[t][h] for t in range_constexpr(WORLD - 1)]
+                ordered = [
+                    Vec.from_elements(
+                        [
+                            sel4(
+                                d,
+                                fx.Int32(byk[i % WORLD][n]),
+                                fx.Int32(byk[(1 + i) % WORLD][n]),
+                                fx.Int32(byk[(2 + i) % WORLD][n]),
+                                fx.Int32(byk[(3 + i) % WORLD][n]),
+                            )
+                            for n in range_constexpr(4)
+                        ],
+                        fx.Int32,
+                    )
+                    for i in range_constexpr(WORLD)
+                ]
+                reduced.append(_sum4_hardware_ftz(ordered))
         reduced = _restore_fp32_denorm_mode(reduced, mode)
         xv = [bf16x8(reduced[h]) for h in range_constexpr(2)]
         rvf = [bf16x8(rv[h]) for h in range_constexpr(2)]
