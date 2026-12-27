@@ -24,20 +24,15 @@ def _end_bytes(t: torch.Tensor) -> int:
 
 def score_local(query, pages, score, table, lengths, bound):
     """Score one head and eight verify rows per request on the local rank."""
-    from .kernels.index_decode_score_firstpage_d128_p128_h1 import (
-        compile_score_first_page,
-    )
-    from .kernels.index_decode_score_page_d128_p128_h1 import compile_score_page
+    from .kernels.index_local import compile_score
 
     reqs = lengths.numel()
     if reqs not in (1, 2) or query.shape != (reqs * 8, 128):
         raise ValueError("Local scoring requires one or two eight-row requests")
     # One request uses two waves per page. Two requests use one wave each.
-    max_blocks = _cdiv(bound, 128)
-    splits = min(TARGET_WAVES // 2, max_blocks)
-    exe = compile_score_page(8) if reqs == 1 else compile_score_first_page(8, True)
+    splits = min(TARGET_WAVES // 2, _cdiv(bound, 128))
     run_compiled(
-        exe,
+        compile_score(reqs),
         query.data_ptr(),
         pages.data_ptr(),
         nvfp4_e4m3_lut(query.device).data_ptr(),
@@ -49,12 +44,8 @@ def score_local(query, pages, score, table, lengths, bound):
         int(score.stride(1)),
         _end_bytes(score),
         _end_bytes(table),
-        max_blocks,
         splits,
-        reqs,
         int(table.stride(0)),
-        0,
-        1,
         _current_stream(),
     )
 

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Two waves per page, fp8 MFMA, register Q and scalar page-table loads.
+"""Score a single local head over the eight DSpark rows.
 
-Each wave scores half the page. LDS combines their maxima in a fixed order;
-only wave zero writes the score. The host uses this at one or three requests.
-Units past the request's length leave right after the length load.
-The same LUT and one fp8 MFMA per token dot preserve the ordinary scorer bits."""
+For one request, two waves split each page. Issue the scales before the
+codes, then combine the two maxima through LDS. For two requests, each
+wave owns a whole page. Prefetch the later table entries into its lanes.
+"""
 
 import functools
 
@@ -15,12 +15,13 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
 from ...common.device import _maxf_nn
 from ...common.warm_up import launcher
-from .index_decode import NT, PAGE_BYTES, PAGE_CODES, _xlane_max4
+from .index_decode import NT, PAGE_BYTES, PAGE_CODES, SENTINEL_LOCAL, _xlane_max4
 from .index_prefill import PERM_EVEN, PERM_ODD, _dequant8
 from .shared import _mfma_fp8_16x16x128, _perm
 
@@ -29,13 +30,14 @@ SOURCES = kernel_sources(__name__)
 
 @functools.cache
 @launcher
-def compile_score_page(ql: int):
+def compile_score(requests: int):
     keyed = key_tuple(locals(), SOURCES)
-    assert ql in (4, 8)
-    NW = 2
-    QL = ql
+    assert requests in (1, 2)
+    QL = 8
+    split = requests == 1
+    NW = 2 if split else 1
     TILES = 8 // NW
-    name = f"nvfp4_fp8mfma_index_score_page_d128_p128_r{QL}h1_w{NW}_scale_first"
+    name = f"m31_index_local_w{NW}"
 
     @fx.struct
     class Shared:
@@ -55,12 +57,8 @@ def compile_score_page(ql: int):
         score_stride: fx.Int32,
         score_bytes: fx.Int64,
         table_bytes: fx.Int64,
-        max_blocks: fx.Int32,
         splits: fx.Int32,
-        reqs: fx.Int32,
         bt_stride: fx.Int32,
-        init: fx.Int32,
-        local: fx.Int32,
     ):
         sm = fx.SharedAllocator().allocate(Shared).peek()
         tx = fx.thread_idx.x
@@ -69,15 +67,21 @@ def compile_score_page(ql: int):
         col, kl = lane % 16, lane // 16
         req = fx.block_idx.y
         b0 = fx.block_idx.x
-        step = splits
+        if const_expr(not split):
+            # Remap only complete groups of 256. A block x maps to
+            # 256 (y // 32) + 32 (x % 8) + y % 32 (y = x // 8): a bijection
+            # there, so the 32 blocks of one 128-B score line come from
+            # workgroups of one XCD (equal x % 8 share one); the rest keep x.
+            yg = b0 >> 3
+            remap = ((yg >> 5) << 8) + ((b0 & 7) << 5) + (yg & 31)
+            b0 = (b0 < ((splits >> 8) << 8)).select(remap, b0)
 
         def resource(addr, nbytes):
             return buffer_ops.create_buffer_resource_from_addr(
                 addr, num_records_bytes=nbytes
             )
 
-        # The first scalar table load is independent of the length. Later
-        # pages reload their scalar entry: no unused strided prefetch or readlane.
+        # The first table entry is independent of the request length.
         tab = fx.Int32(
             buffer_ops.buffer_load(
                 resource(bt, table_bytes),
@@ -98,8 +102,7 @@ def compile_score_page(ql: int):
         )
         seq = (seq < 0).select(fx.Int32(0), seq)
         nblk = (seq + 127) >> 7
-        # A unit past the request's blocks (most of the 1M plan's 1536 at short
-        # contexts) stops before the Q and LUT loads: M 8 / 32K -8%.
+        # The predicate is uniform across the workgroup.
         if b0 < nblk:
             qr = resource(q + req.to(fx.Int64) * QL * q_stride, QL * q_stride)
             qs = []
@@ -180,29 +183,27 @@ def compile_score_page(ql: int):
                 )
 
             sr = resource(score, score_bytes)
-            j = fx.Int32(0)
-            b = b0
-            neg_inf = fx.Float32(float("-inf"))
-            # The LUT staging has already drained the prologue VMEM. Keep that
-            # fact explicit so the loop does not wait for prior score stores.
-            fx.rocdl.s_waitcnt(vmcnt=0)
-            while b < nblk:
-                page = tab
-                if j != 0:
-                    page = fx.Int32(
-                        buffer_ops.buffer_load(
-                            resource(bt, table_bytes),
-                            req * bt_stride + b,
-                            vec_width=1,
-                            dtype=fx.Int32,
-                            is_scalar=True,
-                        )
+            if const_expr(not split):
+                # Later entries overlap the first page; one lane holds each entry.
+                future = fx.Int32(
+                    buffer_ops.buffer_load(
+                        resource(bt, table_bytes),
+                        req * bt_stride + b0 + (lane + 1) * splits,
+                        vec_width=1,
+                        dtype=fx.Int32,
+                        mask=b0 + (lane + 1) * splits < nblk,
                     )
+                )
+
+            neg_inf = fx.Float32(float("-inf"))
+
+            @flyc.jit
+            def page_value(b: fx.Int32, page: fx.Int32):
                 kr = resource(kv + page.to(fx.Int64) * page_stride, PAGE_BYTES)
-                # Issue scales first: their LUT reads can overlap the later
-                # code loads. The dequantization and maximum order are unchanged.
-                ss = [scale(kr, t + wave * TILES) for t in range_constexpr(TILES)]
-                cs = [codes(kr, t + wave * TILES) for t in range_constexpr(TILES)]
+                # Load the scales first to overlap LDS lookups with code fetch.
+                with written_order():
+                    ss = [scale(kr, t + wave * TILES) for t in range_constexpr(TILES)]
+                    cs = [codes(kr, t + wave * TILES) for t in range_constexpr(TILES)]
                 fx.rocdl.sched_barrier(0)
                 frags = []
                 for t in range_constexpr(TILES):
@@ -214,27 +215,20 @@ def compile_score_page(ql: int):
                     frags.append(Vec.from_elements(fs, fx.Int32))
                 fx.rocdl.sched_barrier(0)
 
+                dots = [
+                    _mfma_fp8_16x16x128(frags[t], qf, Vec.filled(4, 0.0, fx.Float32))
+                    for t in range_constexpr(TILES)
+                ]
+
                 def reduce_page(masked):
                     run = neg_inf
                     lim = seq - QL + col - b * 128 - kl * 4 - wave * TILES * 16
-                    accs = []
                     for t in range_constexpr(TILES):
-                        af = frags[t]
-                        acc = _mfma_fp8_16x16x128(
-                            af, qf, Vec.filled(4, 0.0, fx.Float32)
-                        )
-                        accs.append(acc)
-                        if const_expr(t >= 1):
-                            for e in range_constexpr(4):
-                                x = accs[t - 1][e]
-                                if const_expr(masked):
-                                    x = (lim >= (t - 1) * 16 + e).select(x, neg_inf)
-                                run = _maxf_nn(run, x)
-                    for e in range_constexpr(4):
-                        x = accs[TILES - 1][e]
-                        if const_expr(masked):
-                            x = (lim >= (TILES - 1) * 16 + e).select(x, neg_inf)
-                        run = _maxf_nn(run, x)
+                        for e in range_constexpr(4):
+                            x = dots[t][e]
+                            if const_expr(masked):
+                                x = (lim >= t * 16 + e).select(x, neg_inf)
+                            run = _maxf_nn(run, x)
                     return _xlane_max4(run)
 
                 mx = neg_inf
@@ -242,33 +236,63 @@ def compile_score_page(ql: int):
                     mx = reduce_page(True)
                 else:
                     mx = reduce_page(False)
-                if kl == 0:
-                    sm.partial.ptr[wave * 16 + col] = mx.bitcast(fx.Int32)
-                fx.gpu.barrier()
-                mx = fx.Int32(sm.partial.ptr[col]).bitcast(fx.Float32)
-                for w in range_constexpr(1, NW):
-                    mx = _maxf_nn(
-                        mx, fx.Int32(sm.partial.ptr[w * 16 + col]).bitcast(fx.Float32)
-                    )
-                fx.gpu.barrier()
+                return mx
+
+            def store(b, mx):
                 row_len = seq - QL + col + 1
                 rb = ((row_len < 0).select(fx.Int32(0), row_len) + 127) >> 7
-                l0 = rb - local
-                l0 = (l0 < 0).select(fx.Int32(0), l0)
-                vis = b < rb
-                v = (vis & (b < init)).select(fx.Float32(1e30), mx)
-                v = (vis & (b >= l0)).select(fx.Float32(1e29), v)
+                # M3.1 always retains the last visible page.
+                value = (b == rb - 1).select(fx.Float32(SENTINEL_LOCAL), mx)
                 buffer_ops.buffer_store(
-                    v,
+                    value,
                     sr,
                     (req * QL + col) * score_stride + b,
                     mask=(col < QL) & (kl == 0) & (wave == 0),
                 )
-                b = b + step
-                j = j + 1
+
+            b = b0
+            j = fx.Int32(0)
+            if const_expr(split):
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                while b < nblk:
+                    page = tab
+                    if j != 0:
+                        page = fx.Int32(
+                            buffer_ops.buffer_load(
+                                resource(bt, table_bytes),
+                                req * bt_stride + b,
+                                vec_width=1,
+                                dtype=fx.Int32,
+                                is_scalar=True,
+                            )
+                        )
+                    mx = page_value(b, page)
+                    if kl == 0:
+                        sm.partial.ptr[wave * 16 + col] = mx.bitcast(fx.Int32)
+                    fx.gpu.barrier()
+                    mx = fx.Int32(sm.partial.ptr[col]).bitcast(fx.Float32)
+                    for w in range_constexpr(1, NW):
+                        mx = _maxf_nn(
+                            mx,
+                            fx.Int32(sm.partial.ptr[w * 16 + col]).bitcast(fx.Float32),
+                        )
+                    fx.gpu.barrier()
+                    store(b, mx)
+                    b = b + splits
+                    j = j + 1
+            else:
+                first = page_value(b, tab)
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                store(b, first)
+                b = b + splits
+                while b < nblk:
+                    page = fx.Int32(fx.rocdl.readlane(T.i32, future, j))
+                    store(b, page_value(b, page))
+                    b = b + splits
+                    j = j + 1
 
     @flyc.jit
-    def launch_score_page_scale_first(
+    def launch_local_score(
         q: fx.Int64,
         kv: fx.Int64,
         lut: fx.Int64,
@@ -280,12 +304,8 @@ def compile_score_page(ql: int):
         score_stride: fx.Int32,
         score_bytes: fx.Int64,
         table_bytes: fx.Int64,
-        max_blocks: fx.Int32,
         splits: fx.Int32,
-        reqs: fx.Int32,
         bt_stride: fx.Int32,
-        init: fx.Int32,
-        local: fx.Int32,
         stream: fx.Stream,
     ):
         _ = keyed
@@ -301,24 +321,21 @@ def compile_score_page(ql: int):
             score_stride,
             score_bytes,
             table_bytes,
-            max_blocks,
             splits,
-            reqs,
             bt_stride,
-            init,
-            local,
         ).launch(
-            grid=(fx.Int64(splits), fx.Int64(reqs), 1),
+            grid=(fx.Int64(splits), fx.Int64(requests), 1),
             block=(64 * NW, 1, 1),
             stream=stream,
         )
 
-    launch_score_page_scale_first.kernel_name = name
-    # The 16-word preload covers the pointers and page/Q/score strides (chain at 1 / 3 requests: -1-2%).
-    launch_score_page_scale_first.compile_hints = {
-        "llvm_options": {
-            "amdgpu-kernarg-preload": True,
-            "amdgpu-kernarg-preload-count": 16,
+    launch_local_score.kernel_name = name
+    if split:
+        # Preload the pointer and stride arguments for two-wave scoring.
+        launch_local_score.compile_hints = {
+            "llvm_options": {
+                "amdgpu-kernarg-preload": True,
+                "amdgpu-kernarg-preload-count": 16,
+            }
         }
-    }
-    return launch_score_page_scale_first
+    return launch_local_score
