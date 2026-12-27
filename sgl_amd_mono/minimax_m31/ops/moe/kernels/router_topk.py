@@ -1,25 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Router split-K partials -> AITER's biased top-k (``grouped_topk_kernel``, one group) in one launch (gfx950): lane l
-of a token's wave sums experts 4 l .. 4 l + 3 in split order from 0.0, takes the sigmoid and the biased choice, runs k
-rounds of a lane-local strict argmax and AITER's DPP tree read at lane 63, and renormalizes the unbiased sigmoids by
-scale / sum: AITER's ids and weights bit for bit (ties included)."""
+"""Recover the four winning experts using AITER's split order and DPP tie order.
+
+One wave processes one token at small sizes or two independent half waves
+above 4096 tokens. Both layouts give a lane the same quartet for selection.
+"""
+
+import functools
+import struct
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
+from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 
 SOURCES = kernel_sources(__name__)
 
-# one token (wave) per workgroup spreads the partial loads over more CUs: 172 rows 3.75 -> 3.33 us after the router
+# Use one wave per workgroup to distribute partial loads across CUs.
 NW = 1
 NEG_LOG2E = -1.44269504088896340736
 # AITER's wave_reduce on gfx9: quad_perm [1,0,3,2], quad_perm [2,3,0,1],
@@ -37,17 +44,16 @@ def _dpp(v, ctrl):
 
 
 @launcher
-def compile_router_topk(num_experts: int, topk: int, split_k: int, tpw: int = 1):
-    """``tpw``: tokens per wave, 1 or 2 (lanes 0-31 and 32-63)."""
+def compile_router_topk(split_k: int, tokens_per_wave: int):
     keyed = key_tuple(locals(), SOURCES)
-    assert num_experts % 4 == 0 and num_experts <= 256 and 1 <= topk <= 64
-    assert tpw == 1 or (tpw == 2 and num_experts <= 128 and topk <= 32)
-    E, K, S = num_experts, topk, split_k
-    LPT = 64 // tpw  # lanes per token
-    # tpw 2: the first five steps never move a value across lanes 31 / 32 toward the lanes read, so lanes 31 and 63
-    # hold the one-token result without the last step (row_bcast:31)
-    TREE = DPP_TREE if tpw == 1 else DPP_TREE[:-1]
-    name = f"router_splitk_biased_top{K}_e{E}_s{S}" + ("" if tpw == 1 else f"_tpw{tpw}")
+    E, K, S = 128, 4, split_k
+    assert tokens_per_wave in (1, 2)
+    tpw = tokens_per_wave
+    LPT = 64 // tpw
+    width = 2 * tpw
+    # The last DPP broadcast crosses the half-wave boundary.
+    tree = DPP_TREE if tpw == 1 else DPP_TREE[:-1]
+    name = f"router_splitk_top4_e128_s{S}_t{tpw}"
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -64,8 +70,7 @@ def compile_router_topk(num_experts: int, topk: int, split_k: int, tpw: int = 1)
     ):
         tx, pid = fx.thread_idx.x, fx.block_idx.x
         lane = tx % 64
-        wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
-        t0 = (pid * NW + wave) * tpw
+        t0 = pid * tpw
         if t0 < i32_m:
             pr = buffer_ops.create_buffer_resource_from_addr(
                 arg_part, num_records_bytes=i64_part_bytes
@@ -81,36 +86,59 @@ def compile_router_topk(num_experts: int, topk: int, split_k: int, tpw: int = 1)
                 arg_ids, num_records_bytes=out_bytes
             )
             if const_expr(tpw == 1):
+                # Lane j and j + 32 read two values each for the same token.
                 t, lh = t0, lane
-                has = lane < E // 4
+                base = t * i32_sm + lane % 32 * 4 + lane // 32 * 2
+                has = lane < 32
+                valid = None
             else:
-                t, lh = t0 + lane // LPT, lane % LPT
-                has = (lh < E // 4) & (t < i32_m)
-            base = t * i32_sm + lh * 4
-            parts = [
-                Vec(
+                t, lh = t0 + lane // 32, lane % 32
+                base = t * i32_sm + lh * 4
+                has = t < i32_m
+                valid = has
+            # Mask both reads and writes for the odd token at the end.
+            # Issue all independent split loads before consuming the first.
+            with written_order():
+                parts = [
+                    Vec(
+                        buffer_ops.buffer_load(
+                            pr,
+                            base + k * i32_sk,
+                            vec_width=width,
+                            dtype=fx.Float32,
+                            mask=valid,
+                        )
+                    )
+                    for k in range_constexpr(S)
+                ]
+                bias = Vec(
                     buffer_ops.buffer_load(
-                        pr, base + k * i32_sk, vec_width=4, dtype=fx.Float32, mask=has
+                        br, lh * 4, vec_width=4, dtype=fx.Float32, mask=lh < 32
                     )
                 )
-                for k in range_constexpr(S)
-            ]
-            bias = Vec(
-                buffer_ops.buffer_load(
-                    br, lh * 4, vec_width=4, dtype=fx.Float32, mask=lh < E // 4
-                )
-            )
+                sig = []
+                for i in range_constexpr(width):
+                    x = fx.Float32(0.0)
+                    for k in range_constexpr(S):
+                        x = x + fx.Float32(parts[k][i])
+                    y = (x.to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
+                    sig.append(
+                        fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + y.exp2()))
+                    )
+            if const_expr(tpw == 1):
+                for i in range_constexpr(2):
+                    sig.append(
+                        fx.Int32(
+                            fx.rocdl.ds_bpermute(
+                                T.i32, (lane ^ 32) * 4, sig[i].bitcast(fx.Int32)
+                            )
+                        ).bitcast(fx.Float32)
+                    )
             neg_inf = fx.Float32(float("-inf"))
-            sig, choice = [], []
-            for i in range_constexpr(4):
-                x = fx.Float32(0.0)
-                for k in range_constexpr(S):
-                    x = x + fx.Float32(parts[k][i])
-                # AITER's -log2(e) is a double literal: the product is a double rounded to fp32
-                y = (x.to(fx.Float64) * fx.Float64(NEG_LOG2E)).to(fx.Float32)
-                s = fx.Float32(fx.rocdl.rcp(T.f32, fx.Float32(1.0) + y.exp2()))
-                sig.append(s)
-                choice.append(has.select(s + fx.Float32(bias[i]), neg_inf))
+            choice = [
+                has.select(sig[i] + fx.Float32(bias[i]), neg_inf)
+                for i in range_constexpr(4)
+            ]
             total = fx.Float32(0.0)
             out_id = fx.Int32(0)
             out_val = fx.Float32(0.0)
@@ -121,7 +149,7 @@ def compile_router_topk(num_experts: int, topk: int, split_k: int, tpw: int = 1)
                     take = choice[i] > mv
                     mv = take.select(choice[i], mv)
                     mi = take.select(lh * 4 + i, mi)
-                for ctrl in TREE:
+                for ctrl in tree:
                     rv = _dpp(mv.bitcast(fx.Int32), ctrl).bitcast(fx.Float32)
                     ri = _dpp(mi, ctrl)
                     take = rv > mv
@@ -134,16 +162,14 @@ def compile_router_topk(num_experts: int, topk: int, split_k: int, tpw: int = 1)
                     )
                     howner = hidx // 4 + LPT * h
                     hcomp = hidx % 4
-                    # the selected expert's unbiased sigmoid, from its owner lane
-                    sv = [
-                        fx.Int32(
-                            fx.rocdl.readlane(T.i32, sig[i].bitcast(fx.Int32), howner)
-                        ).bitcast(fx.Float32)
-                        for i in range_constexpr(4)
-                    ]
-                    hw = sv[0]
+                    # The winning component is uniform for each half. Select
+                    # first, then read just one register from its owner.
+                    local = sig[0]
                     for i in range_constexpr(1, 4):
-                        hw = (hcomp == i).select(sv[i], hw)
+                        local = (hcomp == i).select(sig[i], local)
+                    hw = fx.Int32(
+                        fx.rocdl.readlane(T.i32, local.bitcast(fx.Int32), howner)
+                    ).bitcast(fx.Float32)
                     picks.append((hidx, howner, hw))
                 idx, owner, w = picks[0]
                 if const_expr(tpw == 2):
@@ -205,26 +231,7 @@ def compile_router_topk(num_experts: int, topk: int, split_k: int, tpw: int = 1)
     return launch_router_topk_mxfp4_moe
 
 
-# ---- host: compile cache, launch
-import functools  # noqa: E402
-import struct  # noqa: E402
-
-import torch  # noqa: E402
-
-from ...common.launch import PRELOAD_HINTS, run_compiled
-
-# two tokens per wave from 4097 tokens: -0.3 .. -5.9 us at 4097-32768, +0.35 at 4096 (split 8)
-TPW2_FROM = 4097
-
-
-@functools.cache
-def _get_kernel(num_experts: int, topk: int, split_k: int, tpw: int = 1):
-    from .router_topk_vec2 import VEC2_SPLITS, compile_router_topk_vec2
-
-    if (num_experts, topk, tpw) == (128, 4, 1) and split_k in VEC2_SPLITS:
-        # the one-token router splits: two experts per lane, the same bits
-        return compile_router_topk_vec2(num_experts, topk, split_k, tpw)
-    return compile_router_topk(num_experts, topk, split_k, tpw)
+_get_kernel = functools.cache(compile_router_topk)
 
 
 def splitk_biased_topk(
@@ -243,12 +250,14 @@ def splitk_biased_topk(
     assert correction_bias.dtype == torch.float32 and correction_bias.is_contiguous()
     assert topk_weights.stride(1) == 1 and topk_ids.stride(1) == 1
     assert topk_weights.stride(0) == topk_ids.stride(0)
+    assert topk_weights.shape == topk_ids.shape == (m, 4)
     end = (
         (m - 1) * partials.stride(0) + (split_k - 1) * partials.stride(1) + num_experts
     )
-    tpw = 2 if m >= TPW2_FROM and num_experts <= 128 else 1
+    assert num_experts == 128 and correction_bias.numel() == 128
+    tpw = 1 if m <= 4096 else 2
     run_compiled(
-        _get_kernel(num_experts, topk_ids.shape[1], split_k, tpw),
+        _get_kernel(split_k, tpw),
         partials.data_ptr(),
         correction_bias.data_ptr(),
         topk_weights.data_ptr(),
