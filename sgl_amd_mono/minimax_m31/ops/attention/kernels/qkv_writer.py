@@ -13,7 +13,7 @@ import struct
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -65,31 +65,12 @@ def _exact_sglang_sum_sq(e, hl, hi16):
 
 @functools.cache
 @launcher
-def compile_writer(
-    q_hpw: int = 4, nw: int = 4, vec_kv_store: bool = True, kv_first: bool = True
-):
-    """Exact zero-scratch, zero-LDS BF16-input target writer for real SGLang NVFP4 layouts.
-
-    Parameters:
-      q_hpw: Q heads per wave (2, 4, or 8; 16 % q_hpw == 0). Shares one pos, one cos/sin, one qw load across q_hpw heads
-      nw: waves per workgroup (2 or 4).
-      vec_kv_store: if True, packs NVFP4 payload into 8x i64 coalesced stores and scales into 1x i64 store per token
-      kv_first: if True, launches KV/Index WGs (K, V, IK, IQ) at bx=0.. before Q WGs so slow scattered stores finish early.
-
-    Grid geometry at M=256 (128 token-pairs):
-      - Non-Q: 128 pairs x 4 heads (K, V, IK, IQ) = 512 waves -> 512 // nw WGs (no padded waves)
-      - Q: 128 pairs x (16 // q_hpw) waves -> (128 * (16 // q_hpw)) // nw WGs
-      - e.g. (q_hpw=4, nw=4): 128 non-Q WGs + 128 Q WGs = exactly 256 WGs (1.0x MI350X CU wave)
-      - e.g. (q_hpw=2, nw=4): 128 non-Q WGs + 256 Q WGs = 384 WGs (1.5x CUs)
-      - e.g. (q_hpw=4, nw=2): 256 non-Q WGs + 256 Q WGs = 512 WGs (2.0x CUs)
-    """
+def compile_writer():
+    """Two waves per workgroup. A query wave shares RoPE across two heads."""
     keyed = key_tuple(locals(), SOURCES)
-    assert q_hpw in (1, 2, 4, 8) and (NQ % q_hpw == 0)
-    assert nw in (2, 4)
+    q_hpw, nw = 2, 2
     q_waves_per_pair = NQ // q_hpw
-    name = (
-        f"m31_ordered_bf16_qhpw{q_hpw}_nw{nw}_v{int(vec_kv_store)}_kvf{int(kv_first)}"
-    )
+    name = "m31_qkv_write_pages"
 
     @flyc.kernel(name=name, known_block_size=[64 * nw, 1, 1])
     def kernel(
@@ -127,7 +108,6 @@ def compile_writer(
 
         n_pairs = (i32_n + 1) // 2
         n_nonq_wgs = (n_pairs * 4 + (nw - 1)) // nw
-        n_q_wgs = (n_pairs * q_waves_per_pair + (nw - 1)) // nw
 
         slab = buffer_ops.create_buffer_resource_from_addr(
             arg_slab, num_records_bytes=fx.Int64(i32_n) * (ROW * 2)
@@ -185,55 +165,36 @@ def compile_writer(
             )
 
         def store_nvfp4_page(page_base, tp_, codes_u32, sf8_u32, do_store):
-            if const_expr(vec_kv_store):
-                # Coalesce 4 lanes -> 8-byte i64 payload store (8 stores/row instead of 32 i16 stores)
-                p_hi = _xor_lane(codes_u32, 1, hi16)
-                dw = (codes_u32 & 0xFFFF) | ((p_hi & 0xFFFF) << 16)
-                dw_hi = _xor_lane(dw, 2, hi16)
-                qw_pay = (
-                    dw.to(fx.Uint32).to(fx.Uint64)
-                    | (dw_hi.to(fx.Uint32).to(fx.Uint64) << 32)
-                ).bitcast(fx.Int64)
-                # Coalesce all 8 scale bytes -> one 8-byte i64 scale store per token
-                s0 = sf8_u32 & 0xFF
-                s1 = _xor_lane(s0, 4, hi16) & 0xFF
-                pair16 = s0 | (s1 << 8)
-                p2 = _xor_lane(pair16, 8, hi16) & 0xFFFF
-                sdw = pair16 | (p2 << 16)
-                sdw_hi = _xor_lane(sdw, 16, hi16)
-                qw_sc = (
-                    sdw.to(fx.Uint32).to(fx.Uint64)
-                    | (sdw_hi.to(fx.Uint32).to(fx.Uint64) << 32)
-                ).bitcast(fx.Int64)
-                if do_store:
-                    if (hl & 3) == 0:
-                        dp = _gptr(
-                            page_base + fx.Int64(tp_ * 64 + (hl >> 2) * 8), T.i64, 8
-                        )
-                        dp[0] = qw_pay
-                    if hl == 0:
-                        sp = _gptr(page_base + fx.Int64(BLK * 64 + tp_ * 8), T.i64, 8)
-                        sp[0] = qw_sc
-            else:
-                dp = _gptr(page_base + fx.Int64(tp_ * 64 + hl * 2), T.i16, 2)
-                sp = _gptr(
-                    page_base + fx.Int64(BLK * 64 + tp_ * 8 + (hl // 4)), T.i8, 1
-                )
-                if do_store:
-                    dp[0] = codes_u32.to(fx.Int16)
-                    if (hl & 3) == 0:
-                        sp[0] = sf8_u32.to(fx.Int8)
+            # Coalesce 4 lanes -> 8-byte i64 payload store (8 stores/row instead of 32 i16 stores)
+            p_hi = _xor_lane(codes_u32, 1, hi16)
+            dw = (codes_u32 & 0xFFFF) | ((p_hi & 0xFFFF) << 16)
+            dw_hi = _xor_lane(dw, 2, hi16)
+            qw_pay = (
+                dw.to(fx.Uint32).to(fx.Uint64)
+                | (dw_hi.to(fx.Uint32).to(fx.Uint64) << 32)
+            ).bitcast(fx.Int64)
+            # Coalesce all 8 scale bytes -> one 8-byte i64 scale store per token
+            s0 = sf8_u32 & 0xFF
+            s1 = _xor_lane(s0, 4, hi16) & 0xFF
+            pair16 = s0 | (s1 << 8)
+            p2 = _xor_lane(pair16, 8, hi16) & 0xFFFF
+            sdw = pair16 | (p2 << 16)
+            sdw_hi = _xor_lane(sdw, 16, hi16)
+            qw_sc = (
+                sdw.to(fx.Uint32).to(fx.Uint64)
+                | (sdw_hi.to(fx.Uint32).to(fx.Uint64) << 32)
+            ).bitcast(fx.Int64)
+            if do_store:
+                if (hl & 3) == 0:
+                    dp = _gptr(page_base + fx.Int64(tp_ * 64 + (hl >> 2) * 8), T.i64, 8)
+                    dp[0] = qw_pay
+                if hl == 0:
+                    sp = _gptr(page_base + fx.Int64(BLK * 64 + tp_ * 8), T.i64, 8)
+                    sp[0] = qw_sc
 
-        is_nonq_wg = (
-            (fx.Int32(bx) < n_nonq_wgs)
-            if const_expr(kv_first)
-            else (fx.Int32(bx) >= n_q_wgs)
-        )
-
-        if is_nonq_wg:
-            # Wave handles one of the 4 non-Q heads for a token pair: role 0=V, 1=K, 2=IK, 3=IQ
-            nonq_bx = fx.Int32(bx) if const_expr(kv_first) else (fx.Int32(bx) - n_q_wgs)
-            wid = nonq_bx * nw + wave
+        if fx.Int32(bx) < n_nonq_wgs:
+            # One wave per V, K, index K or index Q head in each token pair.
+            wid = fx.Int32(bx) * nw + wave
             pair_id = wid // 4
             role = wid % 4
             tok = pair_id * 2 + lane // 32
@@ -346,7 +307,7 @@ def compile_writer(
                 )
         else:
             # Q wave: processes q_hpw consecutive Q heads for 1 token-pair sharing one pos, one cos/sin, one qw
-            q_bx = (fx.Int32(bx) - n_nonq_wgs) if const_expr(kv_first) else fx.Int32(bx)
+            q_bx = fx.Int32(bx) - n_nonq_wgs
             wid = q_bx * nw + wave
             pair_id = wid // q_waves_per_pair
             h_grp = wid % q_waves_per_pair
@@ -441,7 +402,7 @@ def compile_writer(
     return launch
 
 
-def run_writer(qkv, ins, eps, *, q_hpw=4, nw=4, vec_kv_store=True, kv_first=True):
+def run_writer(qkv, ins, eps):
     """Write NVFP4 pages and return Q, K, V, FP8 index Q and BF16 index K."""
     qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs = ins
     m = qkv.shape[0]
@@ -452,9 +413,7 @@ def run_writer(qkv, ins, eps, *, q_hpw=4, nw=4, vec_kv_store=True, kv_first=True
     k, v, ik = slab[m * NQ * D :].view(3, m, D).unbind(0)
     iq = qkv.new_empty((m, D), dtype=torch.float8_e4m3fn)
     run_compiled(
-        compile_writer(
-            q_hpw=q_hpw, nw=nw, vec_kv_store=vec_kv_store, kv_first=kv_first
-        ),
+        compile_writer(),
         qkv.data_ptr(),
         q.data_ptr(),
         iq.data_ptr(),

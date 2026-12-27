@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """1-launch, K-wave parallel fused QKV MXFP8 GEMM + Gemma RMSNorm + NeoX RoPE + NVFP4 row-major
-(SGLang layout) KV/index-K insert for M = 289..1536 (N=2560 = 20 heads x 128, K=6144).
+(SGLang layout) KV/index-K insert for M = 289..1152 (N=2560 = 20 heads x 128, K=6144).
 
 Each workgroup owns one exact head (tile_n = 128 = 8 x 16-col tiles) across RT * 16 rows with
 KW K-waves (KW in {3, 4}, SW = 48 // KW = 16 or 12 K-steps/wave).
 After the K-loop, K-waves park fp32 partial sums in LDS (owner-form: each wave w keeps its own
-row-tile mi=w in registers and parks only non-owned row-tiles when owner_lds=True, cutting LDS
+row-tile mi=w in registers and parks only non-owned row-tiles, cutting LDS
 footprint and traffic by 25-33%), one workgroup barrier, then each wave w < RT reduces its 16 rows
 across all 8 x 16-col tiles = all 128 dims of that head:
   - All 128 dims of each row live in 4 lanes q16=0..3 (same l16): RMSNorm and NVFP4 block-16 max
@@ -91,44 +91,24 @@ def _quant4_q16(xs, gs, inv_gs):
 
 
 @launcher
-def compile_qkv_fused_kw(
-    rt: int = 4,
-    kw: int = 4,
-    wcm: int = 0,
-    head_major: bool = False,
-    q_nt: bool = False,
-    owner_lds: bool = True,
-    sched_bar: bool = False,
-):
-    """Compile 1-launch KW-wave fused QKV+Norm+RoPE+NVFP4-Insert (SGLang layout).
+def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
+    """Fuse projection, normalization, RoPE and KV writes for one head.
 
-    Args:
-        rt: 16-row tiles per workgroup (2..6 -> tile_m = 32..96).
-        kw: K-waves per workgroup (3 or 4 -> SW = 16 or 12 K-steps/wave).
-        wcm: weight buffer_load cache_modifier (0 = cached L2, 2 = non-temporal).
-        head_major: True maps consecutive WGs to same head; False maps consecutive WGs to same M-block.
-        q_nt: True uses non-temporal cache_modifier=2 on Q/index-Q stores to preserve L2 for W/A.
-        owner_lds: True keeps each wave's own row-tile in registers (saves 25-33% LDS).
-        sched_bar: True adds sched_barrier(0) between W halves inside K-loop.
+    Each of the kw waves processes part of K for rt tiles of 16 rows.
+    Smaller tiles use a scheduling barrier between the two weight loads.
     """
     keyed = key_tuple(locals(), SOURCES)
-    assert rt in (2, 3, 4, 5, 6) and kw in (3, 4) and wcm in (0, 1, 2)
+    assert 2 <= rt <= 6 and kw in (3, 4)
     TILE_M = rt * 16
     SW = KSTEPS // kw
     assert SW % 2 == 0 and KSTEPS == SW * kw
     RP = (rt + 1) // 2
-    hm_tag = "hm" if head_major else "mm"
-    qcm = 2 if q_nt else 0
-    # When owner_lds=True, for each row-tile mi (0..rt-1), only the (kw - 1) non-owner waves
-    # park their partials for mi into LDS -> slot index = ((w if w < owner else w - 1) * rt + mi) * NI + ni
-    lds_waves = (kw - 1) if owner_lds else kw
+    # The owner keeps its own partial in registers.
+    lds_waves = kw - 1
     assert lds_waves * rt * NI * 1024 <= 163840, (
         f"LDS exceeds 160 KB: {lds_waves * rt * NI * 1024}"
     )
-    name = (
-        f"mxfp8_qkv_fused_kw_sgl_tm{TILE_M}_rt{rt}_kw{kw}_wc{wcm}_{hm_tag}"
-        f"_qnt{int(q_nt)}_own{int(owner_lds)}_sb{int(sched_bar)}"
-    )
+    name = f"m31_qkv_rt{rt}_kw{kw}_bar{int(sched_bar)}"
 
     @fx.struct
     class Shared:
@@ -167,13 +147,8 @@ def compile_qkv_fused_kw(
         lane = tx % 64
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         l16, q16 = lane % 16, lane // 16
-        nmb = (i32_m + (TILE_M - 1)) // TILE_M
-        if const_expr(head_major):
-            head = fx.Int32(fx.rocdl.readfirstlane(T.i32, bx // nmb))
-            mb = fx.Int32(fx.rocdl.readfirstlane(T.i32, bx % nmb))
-        else:
-            mb = fx.Int32(fx.rocdl.readfirstlane(T.i32, bx // HEADS))
-            head = fx.Int32(fx.rocdl.readfirstlane(T.i32, bx % HEADS))
+        mb = fx.Int32(fx.rocdl.readfirstlane(T.i32, bx // HEADS))
+        head = fx.Int32(fx.rocdl.readfirstlane(T.i32, bx % HEADS))
 
         tile_t16 = mb * rt
         tile_row0 = tile_t16 * 16
@@ -248,7 +223,7 @@ def compile_qkv_fused_kw(
                             vec_width=4,
                             dtype=fx.Int32,
                             soffset_bytes=s * 2048,
-                            cache_modifier=wcm,
+                            cache_modifier=0,
                         ),
                         buffer_ops.buffer_load(
                             w_rsrc,
@@ -256,7 +231,7 @@ def compile_qkv_fused_kw(
                             vec_width=4,
                             dtype=fx.Int32,
                             soffset_bytes=s * 2048 + 1024,
-                            cache_modifier=wcm,
+                            cache_modifier=0,
                         ),
                     )
                 )
@@ -353,25 +328,17 @@ def compile_qkv_fused_kw(
         # Pin AGPRs and park partials into LDS
         acc = _pin_accumulators(acc)
         park_base = fx.Int32(fx.ptrtoint(smem.gacc.ptr)) + lane * 16
-        if const_expr(owner_lds):
-            # Owner of row-tile mi is wave (mi % kw). Non-owner wave w stores into slot_w = w if w < owner else w - 1.
-            for mi in range_constexpr(rt):
-                owner = mi % kw
-                if wave != owner:
-                    slot_w = (wave < owner).select(wave, wave - 1)
-                    for ni in range_constexpr(NI):
-                        _llvm.StoreOp(
-                            _raw(Vec(acc[mi * NI + ni]).bitcast(fx.Int32)),
-                            _lds_ptr(park_base + ((slot_w * rt + mi) * NI + ni) * 1024),
-                            alignment=16,
-                        )
-        else:
-            for i in range_constexpr(rt * NI):
-                _llvm.StoreOp(
-                    _raw(Vec(acc[i]).bitcast(fx.Int32)),
-                    _lds_ptr(park_base + (wave * (rt * NI) + i) * 1024),
-                    alignment=16,
-                )
+        # Owner of row-tile mi is wave (mi % kw). Non-owner wave w stores into slot_w = w if w < owner else w - 1.
+        for mi in range_constexpr(rt):
+            owner = mi % kw
+            if wave != owner:
+                slot_w = (wave < owner).select(wave, wave - 1)
+                for ni in range_constexpr(NI):
+                    _llvm.StoreOp(
+                        _raw(Vec(acc[mi * NI + ni]).bitcast(fx.Int32)),
+                        _lds_ptr(park_base + ((slot_w * rt + mi) * NI + ni) * 1024),
+                        alignment=16,
+                    )
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
 
@@ -381,40 +348,20 @@ def compile_qkv_fused_kw(
 
         def load_reduced_head_const(mi_c):
             """Reduce kw K-wave partials for compile-time row-tile mi_c -> 8 x 4 bf16-rounded fp32."""
-            owner = mi_c % kw
             es = []
             for ni in range_constexpr(NI):
-                if const_expr(owner_lds):
-                    p0 = Vec(acc[mi_c * NI + ni])
-                    for sw_idx in range_constexpr(kw - 1):
-                        pw = Vec(
-                            _llvm.load(
-                                T.vec(4, T.i32),
-                                _lds_ptr(
-                                    park_base + ((sw_idx * rt + mi_c) * NI + ni) * 1024
-                                ),
-                                alignment=16,
-                            )
-                        ).bitcast(fx.Float32)
-                        p0 = p0 + pw
-                else:
-                    tile_idx = mi_c * NI + ni
-                    p0 = Vec(
+                p0 = Vec(acc[mi_c * NI + ni])
+                for sw_idx in range_constexpr(kw - 1):
+                    pw = Vec(
                         _llvm.load(
                             T.vec(4, T.i32),
-                            _lds_ptr(park_base + tile_idx * 1024),
+                            _lds_ptr(
+                                park_base + ((sw_idx * rt + mi_c) * NI + ni) * 1024
+                            ),
                             alignment=16,
                         )
                     ).bitcast(fx.Float32)
-                    for w in range_constexpr(1, kw):
-                        pw = Vec(
-                            _llvm.load(
-                                T.vec(4, T.i32),
-                                _lds_ptr(park_base + (w * (rt * NI) + tile_idx) * 1024),
-                                alignment=16,
-                            )
-                        ).bitcast(fx.Float32)
-                        p0 = p0 + pw
+                    p0 = p0 + pw
                 b_lo = _pk_bf16(p0[0], p0[1])
                 b_hi = _pk_bf16(p0[2], p0[3])
                 es.append(_bf16x4(Vec.from_elements([b_lo, b_hi], fx.Int32)))
@@ -594,7 +541,7 @@ def compile_qkv_fused_kw(
                                 q_r,
                                 q_row_base + ni * 8,
                                 mask=live,
-                                cache_modifier=qcm,
+                                cache_modifier=0,
                             )
                     if is_iq:
                         iq_row_base = row * i32_iq_st + q16 * 4
@@ -615,7 +562,7 @@ def compile_qkv_fused_kw(
                                 iq_row_base + ni * 16,
                                 mask=live,
                                 offset_is_bytes=True,
-                                cache_modifier=qcm,
+                                cache_modifier=0,
                             )
                     if is_k | is_ik:
                         kslot = fx.Int32(

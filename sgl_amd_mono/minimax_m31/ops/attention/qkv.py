@@ -19,7 +19,7 @@ from .kernels import qkv_cooperative as _cooperative
 from .kernels import qkv_fused_large as _fused_large
 from .kernels import qkv_k_waves as _k_waves
 from .kernels import qkv_reduce_insert as _reduce_insert
-from .kernels import qkv_wr3 as writer
+from .kernels import qkv_writer as writer
 
 N, K = _kernel.N, _kernel.K
 # One launch through 64 rows: the last arriver at 1-16, cooperative eight-row owners at 17-64.
@@ -201,7 +201,7 @@ def _reduce(qkv, ins, eps):
     slab, sk = qkv.tmp, qkv.split_k
     (qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs, q, iq) = ins
     m = slab.shape[1]
-    # One pair per norm wave complements the split-3 V halo/CTA join (65-128 rows).
+    # One pair per norm wave for three K partitions (65-128 rows).
     # Split-2 retains one pair above 176, two at 129-176.
     tp = 1 if sk == 3 or m > 176 else 2
     run_compiled(
@@ -233,15 +233,7 @@ def _reduce(qkv, ins, eps):
 
 @functools.cache
 def _fused_large_launcher(rt: int, kw: int, sb: bool):
-    return _fused_large.compile_qkv_fused_kw(
-        rt=rt,
-        kw=kw,
-        wcm=0,
-        head_major=False,
-        q_nt=False,
-        owner_lds=True,
-        sched_bar=sb,
-    )
+    return _fused_large.compile_qkv_fused_kw(rt, kw, sb)
 
 
 def _fused_large_cfg(m: int):
@@ -379,9 +371,6 @@ def _index_pages(index, main):
         return None
 
 
-_WRITER = dict(q_hpw=2, nw=2, vec_kv_store=True, kv_first=True)
-
-
 def prepare(cos_sin):
     if (
         cos_sin.ndim != 2
@@ -402,7 +391,7 @@ class QkvInsert:
 
     def warm_up(self):
         warmup_sglang(self.trig.device)
-        writer.compile_writer(**_WRITER)
+        writer.compile_writer()
 
     @staticmethod
     def _pages(caches):
@@ -482,4 +471,4 @@ class QkvInsert:
                 return q, placeholder, placeholder, iq, placeholder
         if raw is False:
             raw = linear(x)
-        return writer.run_writer(raw, targets, eps, **_WRITER)
+        return writer.run_writer(raw, targets, eps)

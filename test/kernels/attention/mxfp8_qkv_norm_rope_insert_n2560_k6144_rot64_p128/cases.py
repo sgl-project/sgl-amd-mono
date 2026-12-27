@@ -7,7 +7,7 @@ CASES = {"odd_pair": 129, "verify_60": 480, "verify_68": 544}
 def check(rows):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.kernels.qkv_wr3 import run_writer
+    from sgl_amd_mono.minimax_m31.ops.attention.kernels.qkv_writer import run_writer
 
     from .reference import reference
 
@@ -30,7 +30,7 @@ def check(rows):
     eps = 1e-6
 
     def run():
-        return run_writer(qkv, args, eps, q_hpw=2, nw=2)
+        return run_writer(qkv, args, eps)
 
     def verify(outputs):
         expected, kv, idx = reference(qkv, args, eps)
