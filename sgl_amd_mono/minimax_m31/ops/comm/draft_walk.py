@@ -23,6 +23,8 @@ WORLD = 4
 def prepare(group, cache, key, w1, w2):
     if dist.get_world_size(group) != WORLD or cache.shape[1:] != (GAMMA, VOCAB):
         return "the draft walk needs four peers and seven full-vocabulary logit rows"
+    if not 1 <= cache.shape[0] <= vocab_project.MAX_ROWS:
+        return "the Markov projection supports up to 32 requests per rank"
     if w1.shape != (VOCAB, 256) or w2.shape != (VOCAB, 256):
         return "expected full Markov embedding and projection weights"
     return DraftWalk(group, cache, int(key), w1, w2)

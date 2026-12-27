@@ -4,9 +4,8 @@
 CASES = {
     "direct": 7,
     "transpose": 8,
-    "padded_32": 25,
-    "padded_64": 33,
-    "padded_128": 65,
+    "padded_32": 17,
+    "full": 32,
 }
 
 

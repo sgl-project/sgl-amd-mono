@@ -7,29 +7,21 @@ import functools
 import torch
 
 from ..common.launch import run_compiled
-from .kernels.vocab import compile_bf16_gemm_packed_rows_shuffled
-from .kernels.vocab_direct import compile_bf16_gemm_packed_rows
-from .kernels.vocab_m128 import compile_bf16_gemm_packed_rows_m128
+from .kernels.vocab import compile_projection
 from .kernels.vocab_pack import compile_pack_bf16_rows
 from .vocab_constants import K, N
 
-# Sweep at 3/4/8/16/32/64 rows: keep direct stores below 8;
-# LDS output transpose wins above that, especially at 32/64 rows.
+# Each local request has one Markov state, even with seven draft positions.
+MAX_ROWS = 32
 DIRECT_MAX_ROWS = 7
 
 
 def padded_rows(n: int) -> int:
-    assert 0 <= n <= 128
-    return 16 if n <= 16 else (32 if n <= 32 else (64 if n <= 64 else 128))
+    assert 0 <= n <= MAX_ROWS
+    return 16 if n <= 16 else 32
 
 
-@functools.cache
-def _gemm(mt: int, shuffled: bool):
-    if mt == 8:
-        return compile_bf16_gemm_packed_rows_m128()
-    if shuffled:
-        return compile_bf16_gemm_packed_rows_shuffled(mt)
-    return compile_bf16_gemm_packed_rows(mt)
+_gemm = functools.cache(compile_projection)
 
 
 @functools.cache
@@ -80,7 +72,7 @@ def bf16_gemm_packed_rows(
     n: int,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    """FP32-accumulated bf16 projection of 0-128 packed rows; original weight layout."""
+    """FP32-accumulated bf16 projection of 0-32 packed rows; original weight layout."""
     pad = padded_rows(n)
     assert (
         packed.shape == (pad, K)
@@ -107,10 +99,10 @@ def bf16_gemm_packed_rows(
 
 
 def warmup_bf16_gemm_packed_rows(device: torch.device) -> None:
-    """Compile the five GEMMs and four pack variants before graph capture."""
+    """Compile the three projection variants and both row layouts before graph capture."""
     w = torch.zeros(N, K, dtype=torch.bfloat16, device=device)
-    x = torch.zeros(128, K, dtype=torch.bfloat16, device=device)
-    for n in (1, 8, 17, 33, 65):
+    x = torch.zeros(MAX_ROWS, K, dtype=torch.bfloat16, device=device)
+    for n in (1, 8, 17):
         p = torch.empty(padded_rows(n), K, dtype=torch.bfloat16, device=device)
         indices = torch.arange(n, device=device)
         pack_bf16_rows(x, indices, p)
