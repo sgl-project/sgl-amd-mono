@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The DSpark draft's input projection on gfx950: ``cat(taps, -1) @ weight.T`` in bf16,
-reading the five target-layer taps in place instead of concatenating them first.
+"""Project five DSpark hidden states directly into one local BF16 output.
 
-Two launches: a GEMM that writes one fp32 partial sum per split of the inner dimension, then
-a sum of the splits, rounded once to bf16."""
+A workgroup owns a rectangle of the result and a consecutive slice of K.
+Two tap descriptors suffice for every such slice. No temporary concatenation
+or table of device pointers is needed, including for strided inputs.
+"""
 
-import functools
 from collections.abc import Sequence
+from functools import cache
 from typing import NamedTuple
 
 import flydsl.compiler as flyc
@@ -20,358 +20,341 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.operators import Prepared, Rows, lookup
-from sgl_amd_mono.common.ops import bf16_pair, mfma_bf16, rsrc, written_order
+from sgl_amd_mono.common.ops import mfma_bf16, rsrc, written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 SOURCES = kernel_sources(__name__)
-
-OUT, HIDDEN, TAPS = 1536, 6144, 5
-K = HIDDEN * TAPS
-WEIGHT_SHAPE = (OUT, K)
-TAP_STEPS = HIDDEN // 32  # one matrix instruction consumes 32 of the inner dimension
-UNROLL = 2
+HIDDEN, TAPS, OUT = 6144, 5, 1536
+K = TAPS * HIDDEN
+WEIGHT_SHAPE = OUT, K
+TAP_STEPS = HIDDEN // 32
 
 
 class Tile(NamedTuple):
-    """Each wave owns 16 columns per tile. All waves share 16 rows per wave."""
-
     waves: int
     col_tiles: int
     splits: int
 
 
-# Changing the split count changes BF16 rounding. Preserve the submitted
-# projection's split boundaries while tuning wave and column counts.
+# MI350X, BF16 projection and sum. Changing the K boundaries changes the
+# rounding of the answer, so tune the panel geometry at fixed split counts.
 SCHEDULE = (
-    Rows(1, 128, Tile(4, 3, 32), "64-row blocks for small batches"),
-    Rows(129, 256, Tile(4, 3, 16), "halve the number of partials"),
-    Rows(
-        257,
-        320,
-        Tile(4, 2, 8),
-        "MI350X, 320 rows: 15% less time than the legacy kernel",
-    ),
-    Rows(321, 512, Tile(4, 3, 8), "reuse three weight tiles per wave"),
-    Rows(513, 640, Tile(4, 4, 8), "MI350X, 576 rows: 13% less time"),
-    Rows(641, 1024, Tile(8, 3, 8), "128-row blocks amortize the shared reads"),
-    Rows(1025, 2048, Tile(8, 3, 4), "halve partial storage on long prefills"),
+    Rows(1, 128, Tile(4, 3, 32), "32 partitions keep small batches parallel"),
+    Rows(129, 256, Tile(4, 3, 16), "16 partitions reduce intermediate storage"),
+    Rows(257, 320, Tile(4, 2, 8), "narrow panels for five row blocks"),
+    Rows(321, 512, Tile(4, 3, 8), "three column tiles per wave"),
+    Rows(513, 640, Tile(4, 4, 8), "reuse each load across four column tiles"),
+    Rows(641, 1024, Tile(8, 3, 8), "share tap data across eight waves"),
+    Rows(1025, 2048, Tile(8, 3, 4), "four partials for long prefills"),
 )
 MAX_ROWS = SCHEDULE[-1].last
 
 
-@functools.cache
+@cache
 def build_gemm(waves: int, col_tiles: int, splits: int):
     keyed = key_tuple(locals(), SOURCES)
-    assert OUT % (16 * col_tiles * waves) == 0
-    assert K % (32 * splits) == 0
-    steps = K // 32 // splits
-    assert steps % UNROLL == 0 and TAP_STEPS % UNROLL == 0
-    col_groups = OUT // (16 * col_tiles * waves)
     tiles = waves * col_tiles
-    name = f"m31_concat_linear_w{waves}_c{col_tiles}_s{splits}"
+    steps = K // (32 * splits)
+    col_groups = OUT // (16 * tiles)
+    assert col_groups * 16 * tiles == OUT
+    assert steps * splits == TAPS * TAP_STEPS and steps % 2 == 0
+    # The two-stage loop operates on pairs of MFMA steps and visits
+    # at most two adjacent taps. Check both assumptions at build time.
+    assert TAP_STEPS % 2 == 0
+    assert all(
+        ((s + 1) * steps - 1) // TAP_STEPS - s * steps // TAP_STEPS <= 1
+        for s in range(splits)
+    )
 
     @fx.struct
     class Shared:
-        a: fx.Array[fx.Int32, UNROLL * waves * 64 * 4, 16]
+        a: fx.Array[fx.Int32, 2 * waves * 256, 16]
 
-    @flyc.kernel(name=name, known_block_size=[64 * waves, 1, 1])
-    def kernel(
-        x0: fx.Int64,
-        x1: fx.Int64,
-        x2: fx.Int64,
-        x3: fx.Int64,
-        x4: fx.Int64,
+    @flyc.kernel(
+        name=f"m31_tap_w{waves}_n{col_tiles}_k{splits}",
+        known_block_size=[64 * waves, 1, 1],
+    )
+    def project(
         weight: fx.Int64,
         partials: fx.Int64,
         rows: fx.Int32,
+        x0: fx.Int64,
         sx0: fx.Int32,
+        x1: fx.Int64,
         sx1: fx.Int32,
+        x2: fx.Int64,
         sx2: fx.Int32,
+        x3: fx.Int64,
         sx3: fx.Int32,
+        x4: fx.Int64,
         sx4: fx.Int32,
     ):
-        tid, group = fx.thread_idx.x, fx.block_idx.x
-        lane = tid % 64
-        wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // 64))
-        split = group % splits
-        col_tile = (group // splits) % col_groups * waves * col_tiles + wave * col_tiles
-        row_tile = group // (splits * col_groups) * waves
+        # Adjacent workgroups cover K partitions of one panel, then advance along N.
+        t, cta = fx.thread_idx.x, fx.block_idx.x
+        lane = t % 64
+        wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, t // 64))
+        panel = (cta // splits) % col_groups
+        block = cta // (splits * col_groups)
+        part = cta % splits
+        col0 = (panel * waves + wave) * col_tiles
+        row0 = block * (waves * 16)
+        w = rsrc(weight, K * OUT * 2)
+        sm = fx.SharedAllocator().allocate(Shared).peek().a.ptr
+        reads = lane * 4
+        # A coalesced load brings in 4 adjacent chunks of 8 BF16 per row.
+        # Transpose each 16 x 4 lane rectangle in shared memory for MFMA.
+        write = (wave * 64 + (lane % 4) * 16 + lane // 4) * 4
 
-        shared = fx.SharedAllocator().allocate(Shared).peek()
-        lds = fx.logical_divide(
-            fx.make_view(
-                fx.recast_iter(fx.Int32, shared.a.ptr),
-                fx.make_layout(UNROLL * waves * 64 * 4, 1),
-            ),
-            fx.make_layout(4, 1),
-        )
-        copy16 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
-        w_buf = rsrc(weight, OUT * K * 2)
-        p_buf = rsrc(partials, fx.Int64(rows) * (OUT * splits * 4))
+        # A K partition can cross at most one boundary of the five taps.
+        # Bind its two possible descriptors once outside the MFMA loop.
+        start = part * steps
+        left = start // TAP_STEPS
+        avail = (left + 1) * TAP_STEPS - start
+        boundary = (avail < steps).select(avail, fx.Int32(steps))
+        xs = (x0, x1, x2, x3, x4)
+        strides = (sx0, sx1, sx2, sx3, sx4)
         acc = [Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(tiles)]
 
-        # Walk the part of each tap inside this split, so no step picks its tap at run time.
-        # FlyDSL traces the loop below only from inside a range_constexpr loop.
-        bases, strides = (x0, x1, x2, x3, x4), (sx0, sx1, sx2, sx3, sx4)
-        for tap in range_constexpr(TAPS):
-            stride = strides[tap]
-            x_buf = rsrc(bases[tap], fx.Int64(rows) * fx.Int64(stride * 2))
-            lo, hi = tap * TAP_STEPS, (tap + 1) * TAP_STEPS
-            first = (split * steps > lo).select(split * steps, fx.Int32(lo))
-            last = ((split + 1) * steps < hi).select((split + 1) * steps, fx.Int32(hi))
-            span = last - first
+        for side in range_constexpr(2):
+            which = left + side
+            base, stride = x0, sx0
+            for i in range_constexpr(1, TAPS):
+                base = (which == i).select(xs[i], base)
+                stride = (which == i).select(strides[i], stride)
+            first = start + (fx.Int32(0), boundary)[side]
+            count = (boundary, steps - boundary)[side]
+            a = rsrc(base, fx.Int64(rows) * fx.Int64(stride) * 2)
+            a_offset = (row0 + t // 4) * (stride // 2) + (lane % 4) * 4
+            a_offset = a_offset + (first - which * TAP_STEPS) * 16
+            w_offset = (col0 * (K // 32) + first) * 256 + reads
 
-            def load(step):
-                w = [
-                    Vec(
-                        bo.buffer_load(
-                            w_buf,
-                            ((col_tile + j) * (K // 32) + step) * 256 + lane * 4,
-                            vec_width=4,
-                            dtype=fx.Int32,
-                        )
+            def issue(i):
+                a4 = bo.buffer_load(a, a_offset + i * 16, vec_width=4, dtype=fx.Int32)
+                weights = [
+                    bo.buffer_load(
+                        w, w_offset + i * 256 + j * (K * 8), vec_width=4, dtype=fx.Int32
                     )
                     for j in range_constexpr(col_tiles)
                 ]
-                # The descriptor bounds each vector load at the last valid row.
-                row = row_tile * 16 + tid // 4
-                col = (step - lo) * 32 + tid % 4 * 8
-                x = bo.buffer_load(
-                    x_buf, row * (stride // 2) + col // 2, vec_width=4, dtype=fx.Int32
-                )
-                return w + [Vec(x)]
+                return [fx.as_ir_value(x) for x in [a4] + weights]
 
-            if span > 0:
-                init = [fx.as_ir_value(v) for v in acc + load(first)]
-                result = init
-                for it, state in range(
-                    fx.Index(0), fx.Index(span // UNROLL), fx.Index(1), init=init
+            if count > 0:
+                initial = [fx.as_ir_value(v) for v in acc] + issue(fx.Int32(0))
+                final = initial
+                for iteration, reg in range(
+                    fx.Index(0), fx.Index(count // 2), fx.Index(1), init=initial
                 ):
+                    # Ping-pong between halves of LDS. Each barrier publishes
+                    # this phase and retires all reads of the preceding phase.
                     with written_order():
-                        for u in range_constexpr(UNROLL):
-                            # Load the next step before computing this one.
-                            step = fx.Int32(it) * UNROLL + u + 1
-                            ahead = load((step < span).select(first + step, first))
-                            w = [
-                                Vec(state[tiles + j])
+                        for phase in range_constexpr(2):
+                            lds = sm + phase * (waves * 256)
+                            fx.generic_store(lds + write, Vec(reg[tiles]))
+                            nxt = fx.Int32(iteration) * 2 + phase + 1
+                            preload = issue((nxt < count).select(nxt, fx.Int32(0)))
+                            fx.gpu.barrier()
+                            xrows = [
+                                fx.generic_load(
+                                    lds + (i * 256) + reads, count=4
+                                ).bitcast(fx.BFloat16)
+                                for i in range_constexpr(waves)
+                            ]
+                            weights = [
+                                Vec(reg[tiles + 1 + j]).bitcast(fx.BFloat16)
                                 for j in range_constexpr(col_tiles)
                             ]
-                            # The waves share their tap rows through LDS. Two slots keep a slow
-                            # wave's reads valid until the next barrier.
-                            row = tid // 4
-                            slot = row // 16 * 64 + tid % 4 * 16 + row % 16
-                            tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                            tmp.store(Vec(state[tiles + col_tiles]))
-                            dst = fx.slice(lds, (None, u * waves * 64 + slot))
-                            fx.copy(copy16, tmp, dst)
-                            fx.gpu.barrier()
-                            x = []
-                            for i in range_constexpr(waves):
-                                tmp = fx.make_rmem_tensor(
-                                    fx.make_layout(4, 1), fx.Int32
-                                )
-                                src = fx.slice(lds, (None, (u * waves + i) * 64 + lane))
-                                fx.copy(copy16, src, tmp)
-                                x.append(Vec(tmp.load()))
-                            done = [
+                            vals = [
                                 mfma_bf16(
-                                    w[j].bitcast(fx.BFloat16),
-                                    x[i].bitcast(fx.BFloat16),
-                                    Vec(state[i * col_tiles + j]),
+                                    weights[j], xrows[i], Vec(reg[i * col_tiles + j])
                                 )
                                 for i in range_constexpr(waves)
                                 for j in range_constexpr(col_tiles)
                             ]
-                            state = [fx.as_ir_value(v) for v in done + ahead]
-                    result = yield state
-                acc = [Vec(result[t]) for t in range_constexpr(tiles)]
+                            reg = [fx.as_ir_value(v) for v in vals] + preload
+                    final = yield reg
+                acc = [Vec(final[i]) for i in range_constexpr(tiles)]
 
+        dst = rsrc(partials, fx.Int64(rows) * (splits * OUT * 4))
         for i in range_constexpr(waves):
+            out_row = row0 + 16 * i + lane % 16
+            begin = (part * rows + out_row) * OUT + col0 * 16 + (lane // 16) * 4
             for j in range_constexpr(col_tiles):
-                row = (row_tile + i) * 16 + lane % 16
-                col = (col_tile + j) * 16 + lane // 16 * 4
                 bo.buffer_store(
-                    acc[i * col_tiles + j],
-                    p_buf,
-                    (split * rows + row) * OUT + col,
-                    mask=row < rows,
+                    acc[i * col_tiles + j], dst, begin + 16 * j, mask=out_row < rows
                 )
 
     @flyc.jit
-    def launch_m31_concat_linear(
-        x0: fx.Int64,
-        x1: fx.Int64,
-        x2: fx.Int64,
-        x3: fx.Int64,
-        x4: fx.Int64,
+    def launch_project(
         weight: fx.Int64,
         partials: fx.Int64,
         rows: fx.Int32,
+        x0: fx.Int64,
         sx0: fx.Int32,
+        x1: fx.Int64,
         sx1: fx.Int32,
+        x2: fx.Int64,
         sx2: fx.Int32,
+        x3: fx.Int64,
         sx3: fx.Int32,
+        x4: fx.Int64,
         sx4: fx.Int32,
         stream: fx.Stream,
     ):
         _ = keyed
-        row_groups = (rows + waves * 16 - 1) // (waves * 16)
-        kernel(
-            x0, x1, x2, x3, x4, weight, partials, rows, sx0, sx1, sx2, sx3, sx4
+        groups = (rows + 16 * waves - 1) // (16 * waves)
+        project(
+            weight, partials, rows, x0, sx0, x1, sx1, x2, sx2, x3, sx3, x4, sx4
         ).launch(
-            grid=(fx.Int64(row_groups * col_groups * splits), 1, 1),
-            block=(64 * waves, 1, 1),
+            block=(waves * 64, 1, 1),
+            grid=(fx.Int64(groups * splits * col_groups), 1, 1),
             stream=stream,
         )
 
-    return launch_m31_concat_linear
+    return launch_project
 
 
-@functools.cache
+@cache
 def build_sum(splits: int):
+    """Reduce contiguous vectors in split order with one final BF16 rounding."""
     keyed = key_tuple(locals(), SOURCES)
+    width = 4
+    threads = 128
+    assert OUT % (threads * width) == 0
 
-    @flyc.kernel(name=f"m31_concat_linear_sum_s{splits}", known_block_size=[256, 1, 1])
-    def kernel(partials: fx.Int64, out: fx.Int64, rows: fx.Int32):
-        pair = fx.block_idx.x * 256 + fx.thread_idx.x
-        valid = pair < rows * (OUT // 2)
-        src = rsrc(partials, fx.Int64(rows) * (OUT * splits * 4))
-        a, b = fx.Float32(0.0), fx.Float32(0.0)
-        for s in range_constexpr(splits):
-            part = Vec(
+    @flyc.kernel(name=f"m31_tap_sum_{splits}", known_block_size=[threads, 1, 1])
+    def reduce_panels(parts: fx.Int64, dest: fx.Int64, n: fx.Int32):
+        vec = fx.block_idx.x * threads + fx.thread_idx.x
+        pitch = n * OUT
+        panel = rsrc(parts, fx.Int64(pitch) * (4 * splits))
+        total = Vec.filled(width, 0.0, fx.Float32)
+        for k in range_constexpr(splits):
+            total = total + Vec(
                 bo.buffer_load(
-                    src,
-                    s * rows * OUT + pair * 2,
-                    vec_width=2,
-                    dtype=fx.Float32,
-                    mask=valid,
+                    panel, k * pitch + width * vec, vec_width=width, dtype=fx.Float32
                 )
             )
-            a, b = a + part[0], b + part[1]
-        dst = rsrc(out, fx.Int64(rows) * (OUT * 2))
-        bo.buffer_store(bf16_pair(a, b), dst, pair, mask=valid)
-
-    @flyc.jit
-    def launch_m31_concat_linear_sum(
-        partials: fx.Int64, out: fx.Int64, rows: fx.Int32, stream: fx.Stream
-    ):
-        _ = keyed
-        kernel(partials, out, rows).launch(
-            grid=(fx.Int64((rows * (OUT // 2) + 255) // 256), 1, 1),
-            block=(256, 1, 1),
-            stream=stream,
+        dst = rsrc(dest, fx.Int64(pitch) * 2)
+        bo.buffer_store(
+            total.to(fx.BFloat16).bitcast(fx.Int32), dst, vec * (width // 2)
         )
 
-    return launch_m31_concat_linear_sum
+    @flyc.jit
+    def launch_sum(parts: fx.Int64, dest: fx.Int64, n: fx.Int32, stream: fx.Stream):
+        _ = keyed
+        blocks = n * (OUT // (threads * width))
+        reduce_panels(parts, dest, n).launch(
+            grid=(fx.Int64(blocks), 1, 1), block=(threads, 1, 1), stream=stream
+        )
+
+    return launch_sum
 
 
-def _weight_blocker(weight: torch.Tensor) -> str | None:
-    if weight.shape != WEIGHT_SHAPE:
-        return f"weight is {tuple(weight.shape)}, the kernels need {WEIGHT_SHAPE}"
-    if weight.dtype != torch.bfloat16:
-        return f"weight is {weight.dtype}, the kernels need bf16"
-    if not weight.is_cuda and not weight.is_meta:
-        return "weight must be on a GPU"
+def _check_weight(w: torch.Tensor) -> str | None:
+    if tuple(w.shape) != WEIGHT_SHAPE or w.dtype != torch.bfloat16:
+        return f"expected bf16 weight {WEIGHT_SHAPE}, got {w.dtype} {tuple(w.shape)}"
+    if w.device.type not in ("cuda", "meta"):
+        return "expected a device weight"
     return None
 
 
-def _pack(weight: torch.Tensor) -> torch.Tensor:
-    """Reorder into the 16 x 32 blocks one matrix instruction reads."""
-    blocks = weight.reshape(OUT // 16, 16, WEIGHT_SHAPE[1] // 32, 4, 8)
-    return blocks.permute(0, 2, 3, 1, 4).reshape(WEIGHT_SHAPE)
+def _packed_view(w: torch.Tensor) -> torch.Tensor:
+    """One packed weight panel gives each MFMA lane eight consecutive values."""
+    return w.reshape(OUT // 16, 16, K // 32, 4, 8).transpose(1, 2).transpose(2, 3)
 
 
 class ConcatLinear(Prepared):
+    """Compute cat(taps, -1) @ weight.T, accumulating in FP32 in split order."""
+
     def __init__(self, weight: torch.Tensor):
-        self._packed = _pack(weight).contiguous()
+        self._packed = _packed_view(weight).contiguous().view(OUT, K)
+
+    def reload(self, weight: torch.Tensor) -> None:
+        """Refresh graph-visible storage without replacing its address."""
+        if reason := _check_weight(weight):
+            raise ValueError(reason)
+        if weight.device != self._packed.device:
+            raise ValueError("weight device changed during reload")
+        panel = _packed_view(weight)
+        self._packed.view_as(panel).copy_(panel)
 
     def blocker(
         self, taps: Sequence[torch.Tensor], out: torch.Tensor | None = None
     ) -> str | None:
         if len(taps) != TAPS:
-            return f"{len(taps)} taps, the kernels read {TAPS}"
+            return f"received {len(taps)} taps, expected {TAPS}"
         if taps[0].ndim != 2:
-            return "expected a matrix for tap 0"
-        rows, device = taps[0].shape[0], self._packed.device
-        for i, x in enumerate(taps):
-            if x.shape != (rows, HIDDEN) or x.dtype != torch.bfloat16:
-                return f"tap {i} is {tuple(x.shape)} {x.dtype}, not ({rows}, {HIDDEN}) bf16"
+            return "tap 0 must have two dimensions"
+        rows = taps[0].size(0)
+        device = self._packed.device
+        for i, tap in enumerate(taps):
             if (
-                x.stride(1) != 1
-                or x.stride(0) < HIDDEN
-                or x.stride(0) % 8
-                or x.stride(0) * min(rows, MAX_ROWS) * 2 >= 2**32
+                tap.shape != (rows, HIDDEN)
+                or tap.dtype != torch.bfloat16
+                or tap.device != device
             ):
-                return f"tap {i} has strides {x.stride()}, the kernels need (8n, 1)"
-            if x.device != device:
-                return f"tap {i} is on {x.device}, the weight on {device}"
-        if out is None:
-            return None
-        if out.shape != (rows, OUT) or out.dtype != torch.bfloat16:
-            return f"out is {tuple(out.shape)} {out.dtype}, not ({rows}, {OUT}) bf16"
-        if not out.is_contiguous() or out.device != device:
-            return f"out must be contiguous on {device}"
+                return f"tap {i} must be a bf16 matrix of shape {(rows, HIDDEN)} on {device}"
+            stride = tap.stride(0)
+            if (
+                tap.stride(1) != 1
+                or stride < HIDDEN
+                or stride % 8
+                or stride * min(rows, MAX_ROWS) >= 2**31
+            ):
+                return f"unsupported tap {i} strides {tap.stride()}"
+        if out is not None:
+            if out.shape != (rows, OUT) or out.dtype != torch.bfloat16:
+                return f"out is {tuple(out.shape)}, expected bf16 {(rows, OUT)}"
+            if out.device != device or not out.is_contiguous():
+                return f"expected contiguous output on {device}"
         return None
 
-    def warm_up(self) -> None:
-        # The row count is a launch argument, so one row compiles the whole range.
-        tap = self._packed.new_zeros((1, HIDDEN))
-        out = self._packed.new_empty((1, OUT))
-        for entry in SCHEDULE:
-            self._run(entry.config, [tap] * TAPS, out)
+    def _partials(self, tile: Tile, taps: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Expose FP32 panels to the optional fused peer gather."""
+        rows = taps[0].size(0)
+        parts = self._packed.new_empty((tile.splits, rows, OUT), dtype=torch.float32)
+        _run_compiled(
+            build_gemm(*tile),
+            self._packed.data_ptr(),
+            parts.data_ptr(),
+            rows,
+            *(v for x in taps for v in (x.data_ptr(), x.stride(0))),
+            torch.cuda.current_stream(),
+        )
+        return parts
 
-    def reload(self, weight: torch.Tensor) -> None:
-        if reason := _weight_blocker(weight):
-            raise ValueError(reason)
-        if weight.device != self._packed.device:
-            raise ValueError("reload must use the original device")
-        self._packed.copy_(_pack(weight))
+    def _run(self, tile: Tile, taps: Sequence[torch.Tensor], out: torch.Tensor) -> None:
+        parts = self._partials(tile, taps)
+        _run_compiled(
+            build_sum(tile.splits),
+            parts.data_ptr(),
+            out.data_ptr(),
+            out.size(0),
+            torch.cuda.current_stream(),
+        )
+
+    def warm_up(self) -> None:
+        taps = [self._packed.new_zeros((1, HIDDEN))] * TAPS
+        out = self._packed.new_empty((1, OUT))
+        for row in SCHEDULE:
+            self._run(row.config, taps, out)
 
     def __call__(
         self, taps: Sequence[torch.Tensor], out: torch.Tensor | None = None
     ) -> torch.Tensor:
         if reason := self.blocker(taps, out):
             raise ValueError(reason)
-        rows = taps[0].shape[0]
+        n = taps[0].size(0)
         if out is None:
-            out = self._packed.new_empty((rows, OUT))
-        if 0 < rows <= MAX_ROWS:
-            self._run(lookup(SCHEDULE, rows).config, taps, out)
-            return out
-        for start in range(0, rows, MAX_ROWS):
-            part = slice(start, start + MAX_ROWS)
-            block = [x[part] for x in taps]
-            tile = lookup(SCHEDULE, block[0].shape[0]).config
-            self._run(tile, block, out[part])
+            out = self._packed.new_empty((n, OUT))
+        if 0 < n <= MAX_ROWS:
+            self._run(lookup(SCHEDULE, n).config, taps, out)
+        else:
+            for i in range(0, n, MAX_ROWS):
+                self([x[i : i + MAX_ROWS] for x in taps], out[i : i + MAX_ROWS])
         return out
-
-    def _run(self, tile: Tile, taps: Sequence[torch.Tensor], out: torch.Tensor) -> None:
-        partials = self._partials(tile, taps)
-        _run_compiled(
-            build_sum(tile.splits),
-            partials.data_ptr(),
-            out.data_ptr(),
-            out.shape[0],
-            torch.cuda.current_stream(),
-        )
-
-    def _partials(self, tile: Tile, taps: Sequence[torch.Tensor]) -> torch.Tensor:
-        rows = taps[0].shape[0]
-        partials = torch.empty(
-            (tile.splits, rows, OUT), device=self._packed.device, dtype=torch.float32
-        )
-        _run_compiled(
-            build_gemm(*tile),
-            *(x.data_ptr() for x in taps),
-            self._packed.data_ptr(),
-            partials.data_ptr(),
-            rows,
-            *(x.stride(0) for x in taps),
-            torch.cuda.current_stream(),
-        )
-        return partials
 
 
 def prepare(weight: torch.Tensor) -> ConcatLinear | str:
-    """Pack a copy of one rank's ``(1536, 30720)`` bf16 weight; the caller may free it."""
-    return _weight_blocker(weight) or ConcatLinear(weight)
+    """Prepare one local projection. The original weight is never mutated."""
+    reason = _check_weight(weight)
+    return reason if reason else ConcatLinear(weight)
