@@ -9,15 +9,9 @@ from bisect import bisect_left
 from operator import attrgetter
 from typing import Any, NamedTuple
 
-# (major, minor). A changed or removed meaning raises the major, an addition the minor.
+# (major, minor), registered with every operator (OPERATORS in sgl_amd_mono/__init__.py).
+# A changed or removed meaning raises the major, an addition the minor.
 API = (3, 0)
-
-
-def api_blocker(needed: tuple[int, int], built: tuple[int, int] = API) -> str | None:
-    """Why a caller written for ``needed`` cannot use this package, or ``None``."""
-    if built[0] == needed[0] and built[1] >= needed[1]:
-        return None
-    return f"needs operator API {needed[0]}.{needed[1]}+, got {built[0]}.{built[1]}"
 
 
 class Prepared:

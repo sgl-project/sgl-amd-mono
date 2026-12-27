@@ -9,7 +9,6 @@ from typing import NamedTuple
 
 import torch
 
-from sgl_amd_mono.common.arch import ARCH
 from sgl_amd_mono.common.launch import Launch
 from sgl_amd_mono.common.operators import Prepared, Rows, lookup
 
@@ -51,8 +50,6 @@ def _kernels(tile: Tile) -> tuple[Launch, Launch]:
 
 
 def _weight_blocker(weight: torch.Tensor) -> str | None:
-    if ARCH != "gfx950":
-        return f"the kernels are built for gfx950, this is {ARCH}"
     if weight.shape != WEIGHT_SHAPE:
         return f"weight is {tuple(weight.shape)}, the kernels need {WEIGHT_SHAPE}"
     if weight.dtype != torch.bfloat16:

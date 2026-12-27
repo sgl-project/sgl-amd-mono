@@ -62,11 +62,11 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   (`deepseek_v41/` splits a layer into two launches, `glm53/` and `glm53_flash/`
   run a whole layer as one).
 - A **standalone operator** replaces one SGLang op without the monokernel and lives in
-  `<model>/ops/<family>/`. SGLang calls only the `prepare_<op>` functions the family's
-  `__init__.py` lists and holds the `Prepared` handle they return
-  (`common/operators.py`), never a kernel module. The module beside `__init__.py` holds
-  the schedule and picks the kernel from the call's shapes; `kernels/` holds the device
-  code and is imported on the first launch.
+  `<model>/ops/<family>/`. `OPERATORS` in `sgl_amd_mono/__init__.py` registers its
+  `prepare_<op>` with SGLang, which holds the `Prepared` handle it returns
+  (`common/operators.py`) and never imports a kernel module. The operator's module holds
+  the schedule and picks the kernel from the call's shapes; `kernels/` beside it holds
+  the device code and is imported on the first launch.
   - `prepare_<op>` refuses before it changes a weight. After packing, errors propagate:
     another backend would read the packed bytes wrongly.
   - Serve all row counts with one parameterized builder. Add a second builder only for a

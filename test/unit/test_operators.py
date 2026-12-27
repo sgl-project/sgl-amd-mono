@@ -2,30 +2,20 @@
 """The operator contract and the import rules of ``<model>/ops``. No device needed."""
 
 import ast
-import inspect
 import subprocess
 import sys
-from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from sgl_amd_mono.common.operators import Prepared, Rows, api_blocker, gap, lookup
-from sgl_amd_mono.minimax_m31.ops.gemm import concat_linear, prepare_concat_linear
+import sgl_amd_mono
+from sgl_amd_mono.common.operators import API, Prepared, Rows, gap, lookup
+from sgl_amd_mono.minimax_m31.ops.gemm import concat_linear
+from sgl_amd_mono.minimax_m31.ops.gemm.concat_linear import prepare_concat_linear
 
 ROOT = Path(__file__).resolve().parents[2]
-FAMILIES = sorted(
-    p.parent.relative_to(ROOT).as_posix().replace("/", ".")
-    for p in ROOT.glob("sgl_amd_mono/*/ops/*/__init__.py")
-)
-
-
-def test_api_needs_the_same_major_and_at_least_the_minor():
-    assert api_blocker((3, 0), built=(3, 0)) is None
-    assert api_blocker((3, 0), built=(3, 4)) is None
-    assert "3.2" in api_blocker((3, 2), built=(3, 1))
-    assert api_blocker((3, 0), built=(4, 0))
 
 
 def test_a_table_names_its_first_hole_or_overlap():
@@ -40,27 +30,32 @@ def test_a_table_names_its_first_hole_or_overlap():
     assert lookup(table((1, 16), (17, 64)), 17).first == 17
 
 
-@pytest.mark.parametrize("family", FAMILIES)
-def test_a_family_offers_sglang_only_prepare_functions(family):
-    module = import_module(family)
-    assert module.__all__
-    for name in module.__all__:
-        assert name.startswith("prepare_"), name
-        assert inspect.isfunction(getattr(module, name)), name
-
-
-def test_importing_every_family_loads_no_device_code():
-    code = f"""
+def test_every_registered_operator_loads_without_device_code():
+    code = """
 import sys
-from importlib import import_module
-for family in {FAMILIES}:
-    import_module(family)
+from sgl_amd_mono import OPERATORS
+for path, _ in OPERATORS.values():
+    module, name = path.split(":")
+    assert name.startswith("prepare_") and callable(getattr(import_module(module), name)), path
 print([m for m in sys.modules if ".kernels" in m or m.split(".")[0] in ("flydsl", "aiter", "sglang")])
 """
     run = subprocess.run(
         [sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True
     )
     assert run.stdout.strip() == "[]", run.stdout + run.stderr
+
+
+def test_sglang_receives_every_operator(monkeypatch):
+    seen = {}
+    fake = SimpleNamespace(register=lambda *, name, **kw: seen.update({name: kw}))
+    module = "sglang.kernels.plugin_kernels.amd.operators"
+    monkeypatch.setitem(sys.modules, module, fake)
+    sgl_amd_mono._register_operators()
+    assert seen.keys() == sgl_amd_mono.OPERATORS.keys()
+    for kw in seen.values():
+        assert kw["api_version"] == API and "gfx950" in kw["devices"]
+    monkeypatch.setitem(sys.modules, module, None)  # an SGLang without operators
+    sgl_amd_mono._register_operators()
 
 
 def test_operators_import_neither_sglang_nor_another_model():
@@ -93,13 +88,11 @@ def test_concat_linear_serves_every_row_count():
     assert gap(concat_linear.SCHEDULE, concat_linear.MAX_ROWS) is None
 
 
-def test_concat_linear_refuses_a_weight_without_touching_it(monkeypatch):
+def test_concat_linear_refuses_a_weight_without_touching_it():
     weight = torch.ones(1536, 30720)
     assert "bf16" in prepare_concat_linear(weight)
     assert "30720" in prepare_concat_linear(weight[:, 1:].bfloat16())
     assert (weight == 1).all()
-    monkeypatch.setattr(concat_linear, "ARCH", "gfx942")
-    assert "gfx942" in prepare_concat_linear(weight.bfloat16())
 
 
 def test_concat_linear_says_why_a_call_cannot_run():
