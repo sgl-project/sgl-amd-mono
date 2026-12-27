@@ -26,11 +26,9 @@ def _gemm1(num_experts):
 
 @functools.cache
 def _gemm2(num_experts, topk, n_split):
-    from .kernels.gemm2_a4w4_bm256_half_rows import compile_moe_gemm2_mxfp4_h6144_i768
+    from .kernels.gemm2_a4w4_bm256 import compile_moe_gemm2_mxfp4_h6144_i768
 
-    return compile_moe_gemm2_mxfp4_h6144_i768(
-        E=num_experts, topk=topk, n_split=n_split, sort_block_m=BM
-    )
+    return compile_moe_gemm2_mxfp4_h6144_i768(E=num_experts, topk=topk, n_split=n_split)
 
 
 # one launch (both GEMMs skip a 256-row tile's upper half at <= 128 routes) wins at 4097-8192, two above

@@ -15,7 +15,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
@@ -132,19 +131,16 @@ def compile_mxfp8_gateup_swiglu_bf16():
         for step in range_constexpr(LOOKAHEAD):
             aq[step] = load_pair(a_rsrc, a_dw, step, False)
         sw = sa = None
-        with written_order():
-            for step in range_constexpr(SW):
-                if const_expr(step + LOOKAHEAD < SW):
-                    wq[step + LOOKAHEAD] = weights(step + LOOKAHEAD)
-                    aq[step + LOOKAHEAD] = load_pair(
-                        a_rsrc, a_dw, step + LOOKAHEAD, False
-                    )
-                w, sc = wq[step]
-                if const_expr(step % 2 == 0):
-                    sw, sa = sc
-                for i in range_constexpr(NI):
-                    acc[i] = _mfma(w[i], aq[step], acc[i], sw[i], sa, 0, 0, step % 2)
-                wq[step] = aq[step] = None
+        for step in range_constexpr(SW):
+            if const_expr(step + LOOKAHEAD < SW):
+                wq[step + LOOKAHEAD] = weights(step + LOOKAHEAD)
+                aq[step + LOOKAHEAD] = load_pair(a_rsrc, a_dw, step + LOOKAHEAD, False)
+            w, sc = wq[step]
+            if const_expr(step % 2 == 0):
+                sw, sa = sc
+            for i in range_constexpr(NI):
+                acc[i] = _mfma(w[i], aq[step], acc[i], sw[i], sa, 0, 0, step % 2)
+            wq[step] = aq[step] = None
 
         # Keep GEMM's BF16 materialization before the model's activation.
         flat = _pin_accumulators(acc)

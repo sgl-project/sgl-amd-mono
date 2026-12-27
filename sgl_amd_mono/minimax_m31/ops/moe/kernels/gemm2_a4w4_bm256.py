@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""MoE down projection (GEMM2) for H 6144, I 768, MXFP4 x MXFP4, on 256-row m-tiles of a 256-row sort:
-out[tok*topk + slot] = bf16((h[row] @ W2[e]^T) * sorted_weights[row]), run-to-run bitwise. Two n-tiles per main-loop
-iteration: K 768 is three 128-B steps, so the B stage and A buffers follow the flat step's parity and a CTA takes an
-even number of n-tiles (``n_split`` 6 column chunks of four). The m-tile's output rows sit in LDS as byte offsets;
-ballot row probes and a short main loop serve 256-row tiles of at most 128 valid rows (the same loads, gathers and
-waits without the upper half's LDS reads, MFMAs and epilogue). One writer per valid output element.
+"""MXFP4 expert down projection on a 256-row routing block.
 
-Layouts (bytes): A [num_m_blocks*BM, I/2] e2m1 sorted rows; A_scale [pad32(num_m_blocks*BM), I/32] e8m0-shuffled;
-W2 [E, H, I/2] aiter shuffle_weight (16, 16): half h of K-step t is MX block 8t + 4h + klane, whose e8m0 is byte
-(row half, h) of cell pair t's dword in W2_scale [E*H, I/32] (aiter e8m0_shuffle); OUT [n_tokens*topk, H] bf16.
+The fused launch overlaps the down projection with the next expert's gate
+and up projection. Both fused and standalone launches skip the high half
+when an expert has at most 128 rows. At 4097–7424 input tokens, there is
+enough padding to also skip the final stores for empty groups of 16 rows.
 """
 
 import flydsl.compiler as flyc
@@ -21,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
-from ...common.device import _g2s_thunks, _riffle, wait_barrier
+from ...common.device import _asm_void, _g2s_thunks, _riffle, wait_barrier
 from ...common.warm_up import launcher
 from .a16w4_utils import READY_STRIDE, poll_ready, wait_ready_from
 from .epilogue import (
@@ -65,8 +61,8 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
     E: int,
     topk: int,
     n_split: int = 6,
-    sort_block_m: int = 256,
     wait_for: int = 0,
+    group_skip: bool = False,
 ):
     """The launcher; ``launch.tile`` is the workgroup body of the one-launch GEMM1 + GEMM2 kernel.
 
@@ -81,8 +77,6 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
     K_BYTES = K // 2  # A row bytes (packed e2m1)
     KW_BYTES = K // 2  # W2 row bytes
     BLOCK_K_BYTES = BLOCK_K
-    EID_SHIFT = (sort_block_m // BM).bit_length() - 1  # 0 or 1
-    assert sort_block_m in (BM, 2 * BM)
     N_TILES_ALL = H // BN
     assert H % BN == 0 and n_split == 6
     NT = N_TILES_ALL // n_split  # n-tiles per CTA
@@ -195,7 +189,7 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
         expert = fx.Int32(
             buffer_ops.buffer_load(
                 eid_rsrc,
-                tile_i >> EID_SHIFT,
+                tile_i,
                 vec_width=1,
                 dtype=fx.Int32,
                 is_scalar=True,
@@ -204,44 +198,51 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
         ids_rsrc = buffer_ops.create_buffer_resource(
             sorted_ids, max_size=False, num_records_bytes=num_m_blocks * (BM * 4)
         )
-        if const_expr(EID_SHIFT > 0):
-            # a 2*BM-row sort pads each expert to 2*BM rows: a tile led by the sentinel (tok == n_tokens) is empty
-            first_sid = fx.Int32(
-                buffer_ops.buffer_load(
-                    ids_rsrc, m_base, vec_width=1, dtype=fx.Int32, is_scalar=True
-                )
-            )
-            block_valid = block_valid & ((first_sid & fx.Int32(0x00FFFFFF)) < n_tokens)
-        chunk_n0 = chunk * NT  # first n-tile (global index) of this CTA
-        # no n-tile rotation: the physical tile is the logical one
-        nt_rot = fx.Int32(0)
-
-        def _pn(nt):
-            """CTA-local logical n-tile (sweep order) -> physical n-tile of the chunk"""
-            x = nt + nt_rot
-            return (x >= fx.Int32(NT)).select(x - fx.Int32(NT), x)
+        chunk_n0 = chunk * NT
 
         def _n_glob(nt):
-            """Global n-tile of ``nt``, clamped: the redundant loads after the last tile re-fetch the last one."""
-            ntc = (nt >= fx.Int32(NT)).select(fx.Int32(NT - 1), nt)
-            return chunk_n0 + _pn(ntc)
+            # Redundant reads on the final step only touch the last tile.
+            return chunk_n0 + (nt >= fx.Int32(NT)).select(fx.Int32(NT - 1), nt)
 
         if block_valid:
             if const_expr(wait_for > 0):
                 # thread 0's first poll overlaps the setup's loads
                 ready_addr = ready + fx.Int64(tile_i * READY_STRIDE)
                 got0 = poll_ready(ready_addr)
-            # padding is a row suffix: lanes 0-15 probe the sixteen 16-row group leaders and the low 16 ballot bits
-            # count the valid prefix in 16-row groups, the same in every wave (a CTA-uniform main-loop choice)
-            probe_sid = fx.Int32(
-                buffer_ops.buffer_load(
-                    ids_rsrc, m_base + (lane_id % 16) * 16, vec_width=1, dtype=fx.Int32
+            if const_expr(group_skip):
+                # the sort ends each expert's rows with the sentinel, so padding is a row suffix of the m-tile: one scalar
+                # load (lgkmcnt, not vmcnt) per 16-row group leader counts the valid rows in 16-row groups
+                m_active = fx.Int32(0)
+                for g in range_constexpr(BM // 16):
+                    sid_g = fx.Int32(
+                        buffer_ops.buffer_load(
+                            ids_rsrc,
+                            m_base + g * 16,
+                            vec_width=1,
+                            dtype=fx.Int32,
+                            is_scalar=True,
+                        )
+                    )
+                    m_active = m_active + (
+                        (sid_g & fx.Int32(0x00FFFFFF)) < n_tokens
+                    ).select(fx.Int32(16), fx.Int32(0))
+            else:
+                # padding is a row suffix: lanes 0-15 probe the sixteen 16-row group leaders and the low 16 ballot bits
+                # count the valid prefix in 16-row groups, the same in every wave (a CTA-uniform main-loop choice)
+                probe_sid = fx.Int32(
+                    buffer_ops.buffer_load(
+                        ids_rsrc,
+                        m_base + (lane_id % 16) * 16,
+                        vec_width=1,
+                        dtype=fx.Int32,
+                    )
                 )
-            )
-            probe_mask = fx.Int64(
-                fx.rocdl.ballot(T.i64, (probe_sid & 0x00FFFFFF) < n_tokens)
-            )
-            m_active = fx.math.ctpop(probe_mask.to(fx.Int32) & 65535).to(fx.Int32) * 16
+                probe_mask = fx.Int64(
+                    fx.rocdl.ballot(T.i64, (probe_sid & 0x00FFFFFF) < n_tokens)
+                )
+                m_active = (
+                    fx.math.ctpop(probe_mask.to(fx.Int32) & 65535).to(fx.Int32) * 16
+                )
 
             def _compute(half=False):
                 sw_rsrc = buffer_ops.create_buffer_resource(
@@ -379,15 +380,18 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                                 )
                             )
                         )
-                # the m-tile's output rows go to LDS before the prologue (LDS reads leave the A / W2 prefetches in
-                # flight), one thread per entry, as byte offsets decoded once (padding still points past out_rsrc).
+                # Stage each id once. In the dense path we reuse its byte offset
+                # in every epilogue. The short path decodes only nonempty groups.
                 sid_t = fx.thread_idx.x
                 sid_value = fx.Int32(
                     buffer_ops.buffer_load(
                         ids_rsrc, m_base + sid_t, vec_width=1, dtype=fx.Int32
                     )
                 )
-                sid_slot[sid_t] = _orow(sid_value) * fx.Int32(OUT_ROW_BYTES)
+                if const_expr(group_skip):
+                    sid_slot[sid_t] = sid_value
+                else:
+                    sid_slot[sid_t] = _orow(sid_value) * fx.Int32(OUT_ROW_BYTES)
                 sid_lds = fx.Int32(fx.ptrtoint(sid_slot))
                 stg_base = fx.Int32(fx.ptrtoint(_stg_ptr)) + wave_id * fx.Int32(
                     STG_WAVE
@@ -480,10 +484,19 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                     ka = (kc + 2) % K_ITERS
                     kb = (kc + B_STAGES) % K_ITERS
                     nt_b = nt + fx.Int32((kc + B_STAGES) // K_ITERS)
-                    a_off = fx.Int32(ka * A_K_STEP)
-                    b_off = _n_glob(nt_b) * fx.Int32(B_TILE_BYTES) + fx.Int32(
-                        kb * B_K_STEP
-                    )
+                    if const_expr(group_skip):
+                        in_b = nt_b < fx.Int32(NT)
+                        a_off = in_b.select(fx.Int32(ka * A_K_STEP), a_oob)
+                        b_off = in_b.select(
+                            _n_glob(nt_b) * fx.Int32(B_TILE_BYTES)
+                            + fx.Int32(kb * B_K_STEP),
+                            fx.Int32(W2_BYTES),
+                        )
+                    else:
+                        a_off = fx.Int32(ka * A_K_STEP)
+                        b_off = _n_glob(nt_b) * fx.Int32(B_TILE_BYTES) + fx.Int32(
+                            kb * B_K_STEP
+                        )
 
                     _scn = [None, None, None, None]
                     _rd_scn = _read_scale_thunks(nt, kc + 1, _scn)
@@ -494,13 +507,25 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                     _sc_gather = [lambda: scale_gather.gather(_g_blk, _g_slot)]
 
                     wait_barrier(_top_vmcnt(kc))
-                    il = (
-                        _riffle(
-                            _g2s_thunks(b0_g2s, bst[0], b_off, NB),
-                            ([] if half else _s2r_thunks(a_s2r, ac1, _a1, NA, False)),
+                    if const_expr(half and group_skip):
+                        # overlap both B(f+2) halves under c00f, then all A/gather/S2R under c01f (identical vmcnt)
+                        il = (
+                            _g2s_thunks(b0_g2s, bst[0], b_off, NB)
+                            + _g2s_thunks(b1_g2s, bst[1], b_off, NB)
+                            + _rd_scn[:2]
                         )
-                        + _rd_scn[:2]
-                    )
+                    else:
+                        il = (
+                            _riffle(
+                                _g2s_thunks(b0_g2s, bst[0], b_off, NB),
+                                (
+                                    []
+                                    if half
+                                    else _s2r_thunks(a_s2r, ac1, _a1, NA, False)
+                                ),
+                            )
+                            + _rd_scn[:2]
+                        )
                     c00f = mfma.call(
                         a0f,
                         b0f,
@@ -515,7 +540,21 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                     )
                     # two G2S loaders are never riffled: each one's steps share m0 (s_mov, then s_add per step), so
                     # interleaving them corrupts the LDS destinations. a0's loads go with c10f.
-                    il = _g2s_thunks(b1_g2s, bst[1], b_off, NB) + _rd_scn[2:]
+                    if const_expr(half and group_skip):
+                        wait_barrier(_mid_vmcnt(kc))
+                        il = (
+                            _riffle(
+                                _g2s_thunks(a0_g2s, ac0, a_off, NA)
+                                + _sc_gather
+                                + _g2s_thunks(a1_g2s, ac1, a_off, NA),
+                                _s2r_thunks(a_s2r, an0, _a0n, NA, False)
+                                + _s2r_thunks(b_s2r, bnx[0], _b0n, NB, True)
+                                + _s2r_thunks(b_s2r, bnx[1], _b1n, NB, True),
+                            )
+                            + _rd_scn[2:]
+                        )
+                    else:
+                        il = _g2s_thunks(b1_g2s, bst[1], b_off, NB) + _rd_scn[2:]
                     c01f = mfma.call(
                         a0f,
                         b1f_in,
@@ -528,56 +567,62 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                         zero_acc=zero_acc,
                         sb_index=sb_index,
                     )
-                    a1f = _a1
-
-                    wait_barrier(_mid_vmcnt(kc))
-                    # a0(kc+2) may overwrite ac0 here: its last reads retired before the top barrier, and the s2r reads
-                    # below take an0. Concatenated, not riffled.
-                    il = (
-                        _g2s_thunks(a0_g2s, ac0, a_off, NA)
-                        + _s2r_thunks(a_s2r, an0, _a0n, NA, False)
-                        + _sc_gather
-                    )
-                    if const_expr(not half):
-                        c10f = mfma.call(
-                            a1f,
-                            b0f,
-                            c10f,
-                            saR1,
-                            sbC0,
-                            0,
-                            k2,
-                            interleave=il,
-                            zero_acc=zero_acc,
-                            sb_index=sb_index,
-                        )
-                    else:
-                        for th in il:
-                            th()
+                    if const_expr(half and group_skip):
+                        # Both A loads were issued with c01f in this schedule.
+                        a0nf = _a0n
                         c10f = c00f
-                    a0nf = _a0n
-                    il = _riffle(
-                        _g2s_thunks(a1_g2s, ac1, a_off, NA),
-                        _s2r_thunks(b_s2r, bnx[0], _b0n, NB, True)
-                        + _s2r_thunks(b_s2r, bnx[1], _b1n, NB, True),
-                    )
-                    if const_expr(not half):
-                        c11f = mfma.call(
-                            a1f,
-                            b1f_in,
-                            c11f,
-                            saR1,
-                            sbC1,
-                            1,
-                            k2,
-                            interleave=il,
-                            zero_acc=zero_acc,
-                            sb_index=sb_index,
-                        )
-                    else:
-                        for th in il:
-                            th()
                         c11f = c01f
+                    else:
+                        a1f = _a1
+
+                        wait_barrier(_mid_vmcnt(kc))
+                        # a0(kc+2) may overwrite ac0 here: its last reads retired before the top barrier, and the s2r reads
+                        # below take an0. Concatenated, not riffled.
+                        il = (
+                            _g2s_thunks(a0_g2s, ac0, a_off, NA)
+                            + _s2r_thunks(a_s2r, an0, _a0n, NA, False)
+                            + _sc_gather
+                        )
+                        if const_expr(not half):
+                            c10f = mfma.call(
+                                a1f,
+                                b0f,
+                                c10f,
+                                saR1,
+                                sbC0,
+                                0,
+                                k2,
+                                interleave=il,
+                                zero_acc=zero_acc,
+                                sb_index=sb_index,
+                            )
+                        else:
+                            for th in il:
+                                th()
+                            c10f = c00f
+                        a0nf = _a0n
+                        il = _riffle(
+                            _g2s_thunks(a1_g2s, ac1, a_off, NA),
+                            _s2r_thunks(b_s2r, bnx[0], _b0n, NB, True)
+                            + _s2r_thunks(b_s2r, bnx[1], _b1n, NB, True),
+                        )
+                        if const_expr(not half):
+                            c11f = mfma.call(
+                                a1f,
+                                b1f_in,
+                                c11f,
+                                saR1,
+                                sbC1,
+                                1,
+                                k2,
+                                interleave=il,
+                                zero_acc=zero_acc,
+                                sb_index=sb_index,
+                            )
+                        else:
+                            for th in il:
+                                th()
+                            c11f = c01f
                     sc_next = (_scn[0], _scn[1], _scn[2], _scn[3])
                     return (
                         a0nf,
@@ -607,15 +652,14 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
 
                 def _flush(nt, h, ti, sids):
                     """The staged 16 rows -> full 128-B output lines, 8 per store (non-temporal): a lane takes row
-                    4*(lane//16) + k, segment (lane//8)%2, 16 B at chunk lane%8. ``sids``: the group's 4 LDS entries,
-                    byte offsets."""
+                    Each wave owns its private LDS staging area."""
                     col_wave = (
                         _n_glob(nt) * fx.Int32(BN) + wave_j * (N_TILES_B * 16)
                     ) * 2
                     hf_l = (lane_id // 8) % 2
                     ch_l = lane_id % 8
-                    # no LDS drain: the staging is wave-private and one wave's LDS ops run in order; LLVM waits for the
-                    # read results before the stores. The 4 reads go before the 4 stores.
+                    if const_expr(group_skip):
+                        _asm_void([], "s_waitcnt lgkmcnt(0)", "")
                     datas = []
                     for k in range_constexpr(N_FLUSH):
                         row = (lane_id // 16) * 4 + fx.Int32(k)
@@ -624,6 +668,8 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                         )
                     for k in range_constexpr(N_FLUSH):
                         row_byte = fx.Int32(sids[k])
+                        if const_expr(group_skip):
+                            row_byte = _orow(row_byte) * fx.Int32(OUT_ROW_BYTES)
                         buffer_ops.buffer_store(
                             datas[k],
                             out_rsrc,
@@ -635,21 +681,32 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                             cache_modifier=_STORE_CPOL,
                         )
 
+                def _store_group(nt, accs, h, ti, sid_row):
+                    # A single group at a time keeps the accumulator register budget.
+                    sids = Vec(
+                        _lds_load_vec(
+                            sid_lds
+                            + (sid_row + fx.Int32(h * LDS_BLOCK_M + ti * 16)) * 4,
+                            4,
+                        )
+                    )
+                    _stage(accs, h, ti)
+                    _flush(nt, h, ti, sids)
+
+                @flyc.jit
                 def _epilogue(nt, accs):
-                    # one group's ids at a time: all 32 live compete with the accumulators at the 512-register limit
                     sid_row = wave_i * (N_TILES_A * 16) + (lane_id // 16) * 4
                     for h in range_constexpr(1 if half else 2):
                         for ti in range_constexpr(NA):
-                            sids = Vec(
-                                _lds_load_vec(
-                                    sid_lds
-                                    + (sid_row + fx.Int32(h * LDS_BLOCK_M + ti * 16))
-                                    * 4,
-                                    4,
-                                )
-                            )
-                            _stage(accs, h, ti)
-                            _flush(nt, h, ti, sids)
+                            if const_expr(group_skip):
+                                # The guard is wave-uniform and encloses no CTA barrier.
+                                if (
+                                    m_active
+                                    > wave_i * (NA * 16) + h * LDS_BLOCK_M + ti * 16
+                                ):
+                                    _store_group(nt, accs, h, ti, sid_row)
+                            else:
+                                _store_group(nt, accs, h, ti, sid_row)
 
                 abufs0 = (a_cur0, a_cur1, a_next0, a_next1)
                 n_a = 2 * NA
@@ -721,8 +778,8 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
             else:
                 _compute(half=False)
 
-    @flyc.kernel(name="kernel_gemm2_mxfp4_h6144_i768_bm256_output_offsets")
-    def kernel_gemm2_mxfp4_h6144_i768_bm256_output_offsets(
+    @flyc.kernel(name="kernel_gemm2_mxfp4_h6144_i768_bm256")
+    def kernel_gemm2_mxfp4_h6144_i768_bm256(
         A: fx.Tensor,
         W2: fx.Tensor,
         OUT: fx.Tensor,
@@ -758,7 +815,7 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
         )
 
     @flyc.jit
-    def launch_gemm2_mxfp4_h6144_i768_bm256_output_offsets(
+    def launch_gemm2_mxfp4_h6144_i768_bm256(
         A: fx.Tensor,
         W2: fx.Tensor,
         OUT: fx.Tensor,
@@ -774,7 +831,7 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
         stream: fx.Stream,
     ):
         _ = keyed
-        kernel_gemm2_mxfp4_h6144_i768_bm256_output_offsets(
+        kernel_gemm2_mxfp4_h6144_i768_bm256(
             A,
             W2,
             OUT,
@@ -793,14 +850,14 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
             },
         ).launch(grid=(grid_size, 1, 1), block=(256, 1, 1), stream=stream)
 
-    launch_gemm2_mxfp4_h6144_i768_bm256_output_offsets.kernel_name = (
-        "kernel_gemm2_mxfp4_h6144_i768_bm256_output_offsets"
+    launch_gemm2_mxfp4_h6144_i768_bm256.kernel_name = (
+        "kernel_gemm2_mxfp4_h6144_i768_bm256"
     )
-    launch_gemm2_mxfp4_h6144_i768_bm256_output_offsets.tile = tile
-    launch_gemm2_mxfp4_h6144_i768_bm256_output_offsets.lds_bytes = (
+    launch_gemm2_mxfp4_h6144_i768_bm256.tile = tile
+    launch_gemm2_mxfp4_h6144_i768_bm256.lds_bytes = (
         LDS_TILES_BYTES,
         SCALE_LDS_BYTES2,
         STG_LDS_BYTES,
         BM,
     )
-    return launch_gemm2_mxfp4_h6144_i768_bm256_output_offsets
+    return launch_gemm2_mxfp4_h6144_i768_bm256

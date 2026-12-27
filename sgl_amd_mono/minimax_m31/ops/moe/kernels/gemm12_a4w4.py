@@ -43,7 +43,7 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
         adaptive: GEMM2's adaptive chunks (``bm`` 128); the device-selected split also gives the number of
             counter-reset consumers.
         epilogue_groups: GEMM2 also skips each wave's wholly padded 16-row epilogue groups (``bm`` 256,
-            ``gemm2_a4w4_bm256_epilogue_groups``).
+            ``gemm2_a4w4_bm256``).
     """
     keyed = key_tuple(locals(), SOURCES)
     from .gemm1_a4w4_half_rows import compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1
@@ -65,15 +65,15 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
         )
     else:
         assert bm == 256
-        if epilogue_groups:
-            from .gemm2_a4w4_bm256_epilogue_groups import (
-                compile_moe_gemm2_mxfp4_h6144_i768 as down,
-            )
-        else:
-            from .gemm2_a4w4_bm256_half_rows import (
-                compile_moe_gemm2_mxfp4_h6144_i768 as down,
-            )
-        k2 = down(E=E, topk=topk, wait_for=n_ready, sort_block_m=256, n_split=n_split)
+        from .gemm2_a4w4_bm256 import compile_moe_gemm2_mxfp4_h6144_i768 as down
+
+        k2 = down(
+            E=E,
+            topk=topk,
+            wait_for=n_ready,
+            n_split=n_split,
+            group_skip=epilogue_groups,
+        )
         tile2, lds2, suffix = k2.tile, k2.lds_bytes, ""
     N_CTAS = k1.n_ctas
     t1, s1 = k1.lds_bytes
