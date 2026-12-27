@@ -26,6 +26,16 @@ def _fp4(old, a, b, scale, sel):
 
 def _hold(xs):
     """Keep the required inline-MFMA latency before any accumulator reads."""
+    if len(xs) == 1:  # one output cannot be an LLVM inline-asm struct
+        return [
+            llvm.inline_asm(
+                T.vec(4, T.f32),
+                [_raw(xs[0])],
+                "s_nop 7\ns_nop 7\ns_nop 7",
+                "=a,0",
+                has_side_effects=True,
+            )
+        ]
     ty = ir.Type.parse("!llvm.struct<(" + ", ".join(["vector<4xf32>"] * len(xs)) + ")>")
     cons = ",".join(["=a"] * len(xs) + [str(i) for i in range(len(xs))])
     v = llvm.inline_asm(
@@ -69,16 +79,17 @@ def _load8_cm(rsrc, off, soff, plane=16, cm=0):
     )
 
 
-def _mfma(a, b, acc, sa, sb, b_byte, transpose=False):
-    """Native gfx950 FP4 scaled MFMA into AGPRs; transpose selects GEMM1 C layout."""
+def _mfma(a, b, acc, sa, sb, b_byte, transpose=False, *, fp8=False):
+    """Scaled MFMA into AGPRs. Both operands use FP4 or both use FP8."""
     ty = T.vec(4, T.f32)
+    fmt = 0 if fp8 else 4
     a_byte = 0
     if transpose:
         a, b, sa, sb = b, a, sb, sa
         a_byte, b_byte = b_byte, 0
     asm = (
         f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, $1, $2, {'$0' if acc is not None else '0'}, $3, $4 "
-        f"op_sel:[{a_byte % 2},{b_byte % 2},0] op_sel_hi:[{a_byte // 2},{b_byte // 2},0] cbsz:4 blgp:4"
+        f"op_sel:[{a_byte % 2},{b_byte % 2},0] op_sel_hi:[{a_byte // 2},{b_byte // 2},0] cbsz:{fmt} blgp:{fmt}"
     )
     ops = [_raw(a), _raw(b), _raw(sa), _raw(sb)]
     cons = "=a,v,v,v,v"

@@ -192,7 +192,6 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
         or not x.is_contiguous()
     ):
         raise ValueError("expected contiguous BF16 [M,6144]")
-    from .experts_a4w4_small import id_rows_for
     from .shared_expert import (
         SHARED_QUANT_REDUCED_ONLY,
         shared_dual_quant_for,
@@ -257,7 +256,7 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
     if folded:
         from .experts_a4w4_small import a4w4_experts
 
-        # 16-96 rows: GEMM1 builds its rows from topk_ids
+        # At 32 and 64 rows, build rows directly from the top-k IDs.
         parts, shared = a4w4_experts(
             prepared,
             w.w13,
@@ -266,7 +265,7 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
             wt,
             ids,
             shared=(*xq8, sw),
-            id_rows=id_rows_for(n),
+            id_rows=n in (32, 64),
         )
     elif shared_persistent:
         from .experts_a4w4_bm128 import a4w4_experts

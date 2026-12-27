@@ -21,14 +21,8 @@ from ...common import buffer_ops
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
-from .gemm1_a4w4_small import E, H, I
-from .shared import _fp4
-from .shared import _hold as _hold4
-from .shared import _lds_ptr, _load8_cm
-from .shared import _mfma as _mfma4
-from .shared import _raw, _swiglu, _ubfe8
-from .shared_gemm1_a8w8 import _hold as _hold8
-from .shared_gemm1_a8w8 import _mfma as _mfma8
+from ..chain import E, H, I
+from .shared import _fp4, _hold, _lds_ptr, _load8_cm, _mfma, _raw, _swiglu, _ubfe8
 from .shared_quant import _e8m0_fp8, _fp8
 from .utils import wave_incl_scan_i32
 
@@ -205,13 +199,13 @@ def compile_routed_down_d4(*, pf=3, id_rows=False):
                 aa, bb, sb_u = ring.pop(0)
                 sa = _ubfe8(sa_words[k], q16_8)
                 for j in range_constexpr(ni):
-                    acc[j] = _mfma4(
+                    acc[j] = _mfma(
                         aa, bb[j], acc[j], sa, sb_u[j // 2], (k % 2) * 2 + j % 2
                     )
 
             if const_expr(id_rows):
                 # For id_rows (WT is unsorted topk_weights[m,4]), keep exact FP32 LDS transpose (no indirect WT loads before _hold)
-                flat = _hold4([acc[j] for j in range(ni)])
+                flat = _hold([acc[j] for j in range(ni)])
                 swz_w = (q16 & 1) * 16
                 for j in range_constexpr(ni):
                     v = Vec(flat[j])
@@ -263,7 +257,7 @@ def compile_routed_down_d4(*, pf=3, id_rows=False):
                 w_rows = [
                     fx.Float32(WT[mb * bm + q16 * 4 + ii]) for ii in range_constexpr(4)
                 ]
-                flat = _hold4([acc[j] for j in range(ni)])
+                flat = _hold([acc[j] for j in range(ni)])
                 for j in range_constexpr(ni):
                     _d4_pack_and_store_lds(
                         base,
@@ -413,13 +407,14 @@ def compile_shared_down_d4(*, sh_bm=32, sh_tn=256):
                     sb_cur = sb_all[k // 2]
                     sa_m = _ubfe8(sa_words[0][k], q16_8)
                     for j in range_constexpr(ni):
-                        acc[0][j] = _mfma8(
+                        acc[0][j] = _mfma(
                             aa_m,
                             bb[j],
                             acc[0][j],
                             sa_m,
                             sb_cur[j // 2],
                             (k % 2) * 2 + j % 2,
+                            fp8=True,
                         )
             else:
                 for k in range_constexpr(6):
@@ -435,15 +430,16 @@ def compile_shared_down_d4(*, sh_bm=32, sh_tn=256):
                             aa_next = _load8_cm(ar, ad[mi + 1], k * 128, 16, 0)
                         sa_m = _ubfe8(sa_words[mi][k], q16_8)
                         for j in range_constexpr(ni):
-                            acc[mi][j] = _mfma8(
+                            acc[mi][j] = _mfma(
                                 aa_m,
                                 bb[j],
                                 acc[mi][j],
                                 sa_m,
                                 sb_cur[j // 2],
                                 (k % 2) * 2 + j % 2,
+                                fp8=True,
                             )
-            flat = _hold8([acc[mi][j] for mi in range(mr) for j in range(ni)])
+            flat = _hold([acc[mi][j] for mi in range(mr) for j in range(ni)])
             for mi in range_constexpr(mr):
                 for j in range_constexpr(ni):
                     _d4_pack_and_store_lds(
@@ -596,7 +592,7 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                     sa = _ubfe8(sa_v4[k % 4], q16_8)
                     for ni in range_constexpr(2):
                         for gu in range_constexpr(2):
-                            acc[0][ni][gu] = _mfma8(
+                            acc[0][ni][gu] = _mfma(
                                 aa,
                                 bb[ni][gu],
                                 acc[0][ni][gu],
@@ -604,6 +600,7 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                                 sb[gu],
                                 (k % 2) * 2 + ni,
                                 True,
+                                fp8=True,
                             )
             else:
                 bb_cur = load_bb(0)
@@ -648,7 +645,7 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                         sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
                         for ni in range_constexpr(2):
                             for gu in range_constexpr(2):
-                                acc[mi][ni][gu] = _mfma8(
+                                acc[mi][ni][gu] = _mfma(
                                     aa_cur,
                                     bb[ni][gu],
                                     acc[mi][ni][gu],
@@ -656,11 +653,12 @@ def compile_shared_gate_id_final(*, sh_bm=32, sh_pf=1, ep_mode="par2"):
                                     sb[gu],
                                     (k % 2) * 2 + ni,
                                     True,
+                                    fp8=True,
                                 )
                         if const_expr(mi + 1 < mr):
                             aa_cur = aa_step
 
-            flat = _hold8(
+            flat = _hold(
                 [
                     acc[mi][ni][gu]
                     for mi in range(mr)
@@ -1003,7 +1001,7 @@ def compile_routed_gate_id_final():
                 sa = _ubfe8(Vec(sa_all[k // 4])[k % 4], q16_8)
                 for ni in range_constexpr(2):
                     for gu in range_constexpr(2):
-                        acc[ni][gu] = _mfma4(
+                        acc[ni][gu] = _mfma(
                             aa,
                             bb[ni][gu],
                             acc[ni][gu],
@@ -1013,7 +1011,7 @@ def compile_routed_gate_id_final():
                             True,
                         )
 
-            flat = _hold4([acc[ni][gu] for ni in range(2) for gu in range(2)])
+            flat = _hold([acc[ni][gu] for ni in range(2) for gu in range(2)])
             if kk != 0:
                 for j in range_constexpr(4):
                     llvm.StoreOp(

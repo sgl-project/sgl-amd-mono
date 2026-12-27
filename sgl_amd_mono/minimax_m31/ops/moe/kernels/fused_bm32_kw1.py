@@ -21,6 +21,7 @@ from ...common import buffer_ops
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
+from ..chain import E, H, I
 from .a16w4_utils import (
     READY_STRIDE,
     global_atomic_add_agent,
@@ -34,7 +35,6 @@ from .fused_bm32 import (
     _swiglu_quant_store_routed_sc1,
     _swiglu_quant_store_shared_sc1,
 )
-from .gemm1_a4w4_small import E, H, I
 from .shared import _lds_ptr, _load8_cm, _raw, _ubfe8
 
 SOURCES = kernel_sources(__name__)
