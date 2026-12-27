@@ -7,7 +7,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.compiler.ast_rewriter import ASTRewriter
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -349,20 +349,14 @@ def wave_sync():
     _rocdl_ops.wave_barrier()
 
 
-def compile_topk_prefill(
-    strips: int, *, decode: bool = False, rank_owned_order: bool = False
-):
-    """One window tile (``strips``; ``decode``: 26 strips over decode rows); shapes are launch arguments.
-    ``rank_owned_order`` (decode only): ``score`` rows in the rank-owned scorer's block order, block 64 c + 4 j + r
-    at 64 c + 16 r + j."""
+def compile_topk_prefill(strips: int):
+    """Compile a prefill window. Score dimensions are launch arguments."""
     keyed = key_tuple(locals(), SOURCES)
-    assert strips == 26 if decode else strips in PREFILL_STRIPS
-    assert decode or not rank_owned_order
+    assert strips in PREFILL_STRIPS
     STRIPS = strips
     CAND = cand_dwords(STRIPS) // 2
-    name = f"index_top16_p128_{'decode' if decode else 'prefill'}_indices_w{STRIPS}"
-    name += "_rank_owned" if rank_owned_order else ""
-    bound_bits = BOUND_BITS if decode else PREFILL_BOUND_BITS
+    name = f"index_top16_p128_prefill_indices_w{STRIPS}"
+    bound_bits = PREFILL_BOUND_BITS
 
     @fx.struct
     class Shared:
@@ -399,17 +393,11 @@ def compile_topk_prefill(
             )
 
         def nblk_fn():
-            if const_expr(decode):
-                req = (fx.Int32(n) // i32_query_len).to(fx.Int64)
-                seq = scalar_at(arg_nvp, req, fx.Int64(4))
-                kv0 = seq - i32_query_len + fx.Int32(n) % i32_query_len + 1
-                kv = (kv0 < 0).select(fx.Int32(0), kv0)
-                return (kv + BLK - 1) // BLK
             return scalar_at(arg_nvp, n64, fx.Int64(4))
 
         row_top16(
             STRIPS,
-            rank_owned_order,
+            False,
             lane,
             arg_score + (h64 * i64_s_head + n64 * i64_s_row) * 4,
             i32_width,

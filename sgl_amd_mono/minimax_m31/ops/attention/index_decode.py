@@ -61,7 +61,7 @@ def score_local(query, pages, score, table, lengths, bound):
 
 def select_local(score, lengths, top):
     """Select from the local scores when the attention prologue is unfused."""
-    from .kernels.index_topk_top16_indices_p128_plain_wave4 import (
+    from .kernels.index_select import (
         compile_top16_indices_wave4,
     )
 

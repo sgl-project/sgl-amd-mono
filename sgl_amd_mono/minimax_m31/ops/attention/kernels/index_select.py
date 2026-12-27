@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Exact top-16 block ids of score rows in plain block order, four waves per row: the one-GPU score + top-16 entry's
-selector, as a kernel and as a consumer kernel's prologue (``row_top16_prologue_ids``).
+"""Four-wave page selection for local and rank-owned NVFP4 scores.
 
-Windows of 7 strips per wave up to 1792 blocks (one window, ``row_top16_w4_one``), 16 above (``row_top16_w4_fast``).
-The waves share lane maxima and candidate offsets, then split each candidate's rank compares. A row whose candidates
-overflow, or whose NaNs / -infs could reach the top 16, restarts ``prefill_kernel.row_top16`` (one wave).
+The collective scorer stripes the four ranks over a wave. Local scores
+are contiguous and can load their first window ahead of the row length.
+Both layouts use the same exact fallback for ties or exceptional scores.
 """
 
 import functools
@@ -53,7 +52,7 @@ SHORT_BLOCKS = 4 * SHORT_STRIPS * 64
 CAND_DWORDS = cand_dwords(28)
 
 
-def make_row_top16_w4_fast(strips):
+def _window(strips, rank_owned):
     STRIPS = strips
 
     def row_top16_w4_fast(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre):
@@ -62,7 +61,7 @@ def make_row_top16_w4_fast(strips):
         live_end = ((nlive + 63) // 64) * 64
         live_end = (live_end < width).select(live_end, width)
         srs = _rsrc(score_row, live_end.to(fx.Int64) * 4)
-        pos = lane
+        pos = ((lane & 3) << 4) | (lane >> 2) if const_expr(rank_owned) else lane
 
         def sync():
             fx.rocdl.s_waitcnt(lgkmcnt=0)
@@ -136,7 +135,7 @@ def make_row_top16_w4_fast(strips):
             m = reduce_waves(m)
             # Bound: 16 bits of the first window's 16th lane maximum. A later window (rows past 4096 blocks) is
             # bounded by the running 16th key and, when 16 of its lane maxima reach that key (scores that rise
-            # toward the row's end), by all 32 bits of its own 16th lane maximum, as in index_topk_top16_indices_p128_wave4.py.
+            # toward the row's end), by all 32 bits of its own 16th lane maximum.
             tw = fx.Int32(INT_MIN)
             if nrun < 16:
                 p = fx.Int32(0)
@@ -368,53 +367,8 @@ def row_top16_w4_one(tx, score_row, width, nblk, cand, tmp, out_row, pre):
 row_top16_w4_one = ASTRewriter.transform(row_top16_w4_one)
 
 
-row_top16_w4_short = make_row_top16_w4_fast(SHORT_STRIPS)
-row_top16_w4_long = make_row_top16_w4_fast(LONG_STRIPS)
-
-
-def row_top16_w4(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre=()):
-    """``pre``: the first window's raw score words of strips 0..len - 1 (``first_window``), loaded before the row
-    length is known; empty: the loop loads them."""
-    bad = fx.Int32(0)
-    if nblk <= SHORT_BLOCKS:
-        if const_expr(len(pre) == SHORT_STRIPS):
-            bad = row_top16_w4_one(tx, score_row, width, nblk, cand, tmp, out_row, pre)
-        else:
-            bad = row_top16_w4_short(
-                tx, score_row, width, nblk, cand, sel, tmp, out_row, pre
-            )
-    else:
-        bad = row_top16_w4_long(
-            tx, score_row, width, nblk, cand, sel, tmp, out_row, pre
-        )
-    if bad != 0:
-        if tx < 64:
-            # four strips lower the cold exact path's register footprint
-            row_top16(
-                4,
-                False,
-                tx,
-                score_row,
-                width,
-                lambda: nblk,
-                cand,
-                CAND_DWORDS,
-                sel,
-                SEL_DWORDS,
-                0,
-                0,
-                out_row,
-                wave_sync,
-            )
-    fx.rocdl.s_waitcnt(lgkmcnt=0)
-    fx.gpu.barrier()
-
-
-row_top16_w4 = ASTRewriter.transform(row_top16_w4)
-
-
 def first_window(tx, score_row, width):
-    """The first window's SHORT_STRIPS strips of a row's raw score words, for ``row_top16_w4(..., pre)``: issued
+    """The first window's SHORT_STRIPS strips of a row's raw score words, for the local selector: issued
     before the row's length is loaded (it only masks them), so their latency overlaps the length's and the setup."""
     lane, wave = tx % 64, tx // 64
     pos = lane
@@ -430,55 +384,62 @@ def first_window(tx, score_row, width):
     ]
 
 
-def row_top16_w4_ids(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre):
-    """``row_top16_w4`` (the same selection and stored bytes) that also returns 1 when the one-window path finished:
-    its 16 ids are then in ``tmp[0..15]`` behind the last barrier, so a consumer reads them from LDS instead of
-    waiting for its own store and loading it back (else 0: read ``out_row`` after ``vmcnt(0)`` and a barrier)."""
-    bad = fx.Int32(0)
-    fast = fx.Int32(0)
-    if nblk <= SHORT_BLOCKS:
-        bad = row_top16_w4_one(tx, score_row, width, nblk, cand, tmp, out_row, pre)
-        fast = (bad == 0).select(fx.Int32(1), fx.Int32(0))
-    else:
-        bad = row_top16_w4_long(
-            tx, score_row, width, nblk, cand, sel, tmp, out_row, pre
-        )
-    if bad != 0:
-        if tx < 64:
-            row_top16(
-                4,
-                False,
-                tx,
-                score_row,
-                width,
-                lambda: nblk,
-                cand,
-                CAND_DWORDS,
-                sel,
-                SEL_DWORDS,
-                0,
-                0,
-                out_row,
-                wave_sync,
-            )
-    fx.rocdl.s_waitcnt(lgkmcnt=0)
-    fx.gpu.barrier()
-    return fast
+def _selector(rank_owned):
+    short = _window(SHORT_STRIPS, True) if rank_owned else None
+    long = _window(LONG_STRIPS, rank_owned)
+
+    def select(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre=()):
+        # A successful single-window local selection leaves IDs in LDS.
+        bad = fx.Int32(0)
+        fast = fx.Int32(0)
+        if nblk <= SHORT_BLOCKS:
+            if const_expr(rank_owned):
+                bad = short(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre)
+            else:
+                bad = row_top16_w4_one(
+                    tx, score_row, width, nblk, cand, tmp, out_row, pre
+                )
+                fast = (bad == 0).select(fx.Int32(1), fx.Int32(0))
+        else:
+            bad = long(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre)
+        if bad != 0:
+            if tx < 64:
+                row_top16(
+                    4,
+                    rank_owned,
+                    tx,
+                    score_row,
+                    width,
+                    lambda: nblk,
+                    cand,
+                    CAND_DWORDS,
+                    sel,
+                    SEL_DWORDS,
+                    0,
+                    0,
+                    out_row,
+                    wave_sync,
+                )
+        fx.rocdl.s_waitcnt(lgkmcnt=0)
+        fx.gpu.barrier()
+        return fast
+
+    return ASTRewriter.transform(select)
 
 
-row_top16_w4_ids = ASTRewriter.transform(row_top16_w4_ids)
+select_ranked = _selector(True)
+select_local = _selector(False)
 
 
 def row_top16_prologue_ids(
     tx, score_row, width, arg_seq, n, ql, cand, sel, tmp, out_row
 ):
-    """The top-16 of decode row ``n`` inside a consumer kernel, before its own work, so the chain needs no selector
-    launch (``score_decode.nvfp4_index_score_rows`` then the consumer): the row's top-16 stored to ``out_row`` (the
-    selector kernel's bytes), returning ``fast`` of ``row_top16_w4_ids`` (1: ids in ``tmp[0..15]``; 0: in
-    ``out_row``, visible after ``vmcnt(0)``, a barrier and an L1-bypassing load). Needs a 256-thread workgroup and
-    LDS ``cand`` (CAND_DWORDS), ``sel`` (SEL_DWORDS), ``tmp`` (260) dwords, all reusable after; ``score_row`` /
-    ``out_row`` are the row's 64-bit addresses, ``arg_seq`` the [num_reqs] int32 lengths. Every workgroup of a row
-    may run it: they store equal bytes."""
+    """Select pages for one decode row in a 256-thread workgroup.
+
+    A return value of one means the IDs are already visible in tmp[0:16].
+    Otherwise the consumer waits for stores, synchronizes, and reads
+    out_row with L1 bypass. Workgroups on the same row store equal IDs.
+    """
     pre = first_window(tx, score_row, width)
     seq = fx.Int32(
         buffer_ops.buffer_load(
@@ -490,7 +451,7 @@ def row_top16_prologue_ids(
     )
     kv0 = seq - ql + n % ql + 1
     nblk = ((kv0 > 0).select(kv0, fx.Int32(0)) + 127) // 128
-    return row_top16_w4_ids(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre)
+    return select_local(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre)
 
 
 @functools.cache
@@ -531,7 +492,7 @@ def compile_top16_indices_wave4():
         )
         kv0 = seq - ql + n % ql + 1
         nblk = ((kv0 > 0).select(kv0, fx.Int32(0)) + 127) // 128
-        row_top16_w4(
+        select_local(
             tx,
             row,
             width,

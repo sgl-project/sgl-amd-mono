@@ -50,11 +50,11 @@ from .decode import (
     is_contiguous_slab,
     pack_f16,
 )
-from .index_topk import SEL_DWORDS
-from .index_topk_top16_indices_p128_plain_wave4 import (
+from .index_select import (
     CAND_DWORDS,
     row_top16_prologue_ids,
 )
+from .index_topk import SEL_DWORDS
 from .shared import _exp2, _maxf_nn, _perm
 
 SOURCES = kernel_sources(__name__)

@@ -12,11 +12,10 @@ import torch.distributed as dist
 from ..attention import index_decode
 from ..attention.pages import index_pages, page_table
 from ..common import hip_runtime
-from .index import IndexSplit4RankOwned
+from .index import MAX_ROWS, IndexExchange
 
 _PAGE = 128
 _WINDOW = 8192
-_MAX_ROWS = 1024
 
 
 def _score_width(bound: int) -> int:
@@ -65,21 +64,14 @@ class IndexPool:
         self.attention = attention
         self.bound = bound
         self.draft_rows = draft_rows
-        self.cp = IndexSplit4RankOwned(
-            dist.get_rank(group),
-            group,
-            device,
-            _MAX_ROWS,
-            _score_width(bound),
-            draft_rows,
-        )
+        self.cp = IndexExchange(group, device, _score_width(bound), draft_rows)
 
     def close(self):
         self.cp.close()
 
     def blocker(self, req_to_token, request_ids, lengths, bound):
         if (
-            not 1 <= request_ids.numel() <= _MAX_ROWS // self.draft_rows
+            not 1 <= request_ids.numel() <= MAX_ROWS // self.draft_rows
             or lengths.numel() != request_ids.numel() * self.draft_rows
             or lengths.ndim != 1
             or request_ids.ndim != 1
@@ -99,7 +91,9 @@ class IndexPool:
         pages = torch.zeros((1, 128, 72), device=device, dtype=torch.uint8)
         table = torch.zeros((1, self.bound), device=device, dtype=torch.int32)
         lens = torch.arange(1, self.draft_rows + 1, device=device, dtype=torch.int32)
-        batches = [1, 2, 3, 17, 33, 64, 512 // self.draft_rows + 1]
+        # Eight-row verification has two local scorers. The collective
+        # specializes only on whether the request count exceeds 32.
+        batches = (1, 2, 3, 33) if self.draft_rows == 8 else (1, 33)
         for n in batches:
             query = torch.zeros(
                 (n * self.draft_rows, 128), dtype=torch.float8_e4m3fn, device=device
@@ -153,8 +147,6 @@ class IndexStep:
                 local_blocks,
                 self.width,
                 top,
-                self.width * _PAGE,
-                sharded=False,
             )
         return top, None
 

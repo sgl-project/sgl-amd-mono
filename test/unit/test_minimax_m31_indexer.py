@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reference shape, tail, and alias invariants for the TP4 indexer."""
 
+import torch
+
 from sgl_amd_mono.minimax_m31.ops.attention.index_constants import score_width
 from sgl_amd_mono.minimax_m31.ops.comm import index as host
 
@@ -13,13 +15,20 @@ def test_score_strip_width_includes_every_page():
     assert score_width(0) == 64
 
 
-def test_warmup_respects_the_standalone_selector_page_limit():
-    sizes = host._rank_owned_top16_sizes
-    assert max(sizes((8, 256, 8192, 0))) == 256
-    for width in (8192 + 64, 8192 + 128, 16384):
-        assert max(sizes((8, 256, width, 0))) == 128
-        assert max(sizes((8, 64, width, 0))) == 64
-        assert max(sizes((4, 256, width, 0))) == 256
+def test_verify_refuses_more_rows_than_the_exchange_holds():
+    from sgl_amd_mono.minimax_m31.ops.comm.verify import IndexPool
+
+    pool = object.__new__(IndexPool)
+    pool.bound = 1 << 21
+    table = torch.empty(1, pool.bound, device="meta")
+    for pool.draft_rows in (4, 8):
+        requests = host.MAX_ROWS // pool.draft_rows
+        ids = torch.empty(requests + 1, device="meta")
+        lengths = torch.empty((requests + 1) * pool.draft_rows, device="meta")
+        assert (
+            pool.blocker(table, ids[:-1], lengths[: host.MAX_ROWS], pool.bound) is None
+        )
+        assert pool.blocker(table, ids, lengths, pool.bound) is not None
 
 
 def test_release_rank_owned_buffers_once(monkeypatch):
@@ -31,13 +40,11 @@ def test_release_rank_owned_buffers_once(monkeypatch):
             table.clear()
 
     monkeypatch.setattr(host.ipc, "release", release)
-    comm = object.__new__(host.IndexSplit4RankOwned)
+    comm = object.__new__(host.IndexExchange)
     comm.rank, comm.group, comm.device = 0, "tp4", "cuda:0"
-    comm.ping_ptrs, comm.flag_ptrs, comm.iq_ptrs, comm.score_ptrs = (
-        list(range(i, i + 4)) for i in range(0, 16, 4)
+    comm.scores, comm.queries, comm.flags = (
+        list(range(i, i + 4)) for i in range(0, 12, 4)
     )
-    comm.score_rcv = object()
     comm.close()
     comm.close()
-    assert comm.score_rcv is None
-    assert sorted(calls) == list(range(16))
+    assert sorted(calls) == list(range(12))

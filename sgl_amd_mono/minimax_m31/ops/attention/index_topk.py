@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Compile cache + launch wrappers of the FlyDSL index top-k (decode and prefill rows)."""
+"""Compile cache + launch wrappers of the FlyDSL index top-k for prefill rows."""
 
 import functools
 
@@ -9,9 +9,6 @@ import torch
 from ..common.host_stream import current_stream as _current_stream
 from ..common.launch import run_compiled
 from ..common.warm_up import launcher
-from .index_topk_decode_indices_kernel import (
-    index_topk_decode_indices as index_topk_decode_indices,
-)
 from .kernels import index_topk as _prefill_kernel
 from .kernels import index_topk_keys as _kernel
 
