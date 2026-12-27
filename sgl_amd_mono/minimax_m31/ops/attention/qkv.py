@@ -7,18 +7,19 @@ Counter storage is separated by device, stream and graph capture."""
 import ctypes
 import functools
 import struct
-import sys
 import threading
 
 import torch
 
 from ..common.launch import run_compiled
 from ..gemm import linear as _gemm
+from . import pages
 from .kernels import qkv as _kernel
 from .kernels import qkv_cooperative as _cooperative
 from .kernels import qkv_fused_large as _fused_large
 from .kernels import qkv_k_waves as _k_waves
 from .kernels import qkv_reduce_insert as _reduce_insert
+from .kernels import qkv_wr3 as writer
 
 N, K = _kernel.N, _kernel.K
 # One launch through 64 rows: the last arriver at 1-16, cooperative eight-row owners at 17-64.
@@ -311,7 +312,7 @@ def warmup_sglang(device: torch.device) -> None:
         _fused_large_launcher(*cfg)
 
 
-def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
+def _try_insert(
     activation: torch.Tensor,
     activation_scale: torch.Tensor,
     weight: torch.Tensor,
@@ -319,9 +320,9 @@ def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
     m: int,
     ins: tuple,
     eps: float,
-) -> bool:
+) -> bool | torch.Tensor:
     """SGLang row-major NVFP4 KV layout 1-launch fused QKV+insert (1..64, 129..192, 289..1152) and defer+reduce (65..128, 193..288).
-    Returns True if handled, False if caller should fall back to unfused GEMM + writer."""
+    Return True for a completed insert, the projection for the unfused writer, or False before launching."""
     if not (1 <= m <= 1152):
         return False
     if not _gemm.prequant_code_tile_rows(m, N, K, torch.bfloat16):
@@ -351,7 +352,7 @@ def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
         if isinstance(qkv, _gemm.SkPartials):
             _reduce(qkv, ins, eps, sglang_layout=True)
             return True
-        return False
+        return qkv
     cfg = _fused_large_cfg(m)
     if cfg is not None:
         _fused_large_run(
@@ -361,5 +362,129 @@ def mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
     return False
 
 
-# API v2 also exposes the projection entry points through qkv.host.
-host = sys.modules[__name__]
+def _main_pages(k, v):
+    slab = pages.main_slab(k, v)
+    if slab is None or not slab.is_cuda:
+        return None
+    return slab.view(-1, 2, 128, 72)
+
+
+def _index_pages(index, main):
+    if (
+        index.payload.size(0) != main.size(0)
+        or index.payload.device != main.device
+        or index.payload.data_ptr() % 16
+        or index.payload.untyped_storage().data_ptr()
+        != index[1].untyped_storage().data_ptr()
+    ):
+        return None
+    try:
+        return pages.index_pages(index)
+    except ValueError:
+        return None
+
+
+_WRITER = dict(q_hpw=2, nw=2, vec_kv_store=True, kv_first=True)
+
+
+def prepare(cos_sin):
+    if (
+        cos_sin.ndim != 2
+        or cos_sin.shape[1] != 64
+        or cos_sin.dtype not in (torch.bfloat16, torch.float32)
+        or not cos_sin.is_contiguous()
+    ):
+        return "expected a contiguous BF16 or FP32 cosine/sine table with 64 columns"
+    return QkvInsert(cos_sin)
+
+
+class QkvInsert:
+    """Pair one rotary table with a fused projection or its unfused writer."""
+
+    def __init__(self, cos_sin):
+        self.trig = cos_sin.to(torch.bfloat16)
+        self.unit = torch.ones(1, device=cos_sin.device, dtype=torch.float32)
+
+    def warm_up(self):
+        warmup_sglang(self.trig.device)
+        writer.compile_writer(**_WRITER)
+
+    @staticmethod
+    def _pages(caches):
+        k, v, index = caches
+        main = _main_pages(k, v)
+        if main is None:
+            return None, None
+        return main, _index_pages(index, main)
+
+    def blocker(self, linear, x, pos, slots, weights, eps, caches):
+        main, index = self._pages(caches)
+        if main is None or index is None or main.device != self.trig.device:
+            return "expected contiguous main and index NVFP4 pages"
+        return self._metadata(linear, x, pos, slots, weights)
+
+    def _metadata(self, linear, x, pos, slots, weights):
+        n = x[2] if isinstance(x, tuple) else x.shape[0]
+        if (
+            slots is None
+            or pos.shape != (n,)
+            or slots.shape != (n,)
+            or pos.dtype not in (torch.int32, torch.int64)
+            or slots.dtype not in (torch.int32, torch.int64)
+            or len(weights) != 4
+            or any(w.shape != (128,) or w.dtype != torch.bfloat16 for w in weights)
+            or any(
+                t.device != self.trig.device or not t.is_contiguous()
+                for t in (*weights, pos, slots, linear.weight, linear.scales)
+            )
+            or linear.weight.shape != (2560, 6144)
+        ):
+            return "unsupported positions, slots or QKV weights"
+        return linear.blocker(x)
+
+    def __call__(self, linear, x, pos, slots, weights, eps, caches):
+        main, index = self._pages(caches)
+        if (
+            main is None
+            or index is None
+            or main.device != self.trig.device
+            or self._metadata(linear, x, pos, slots, weights)
+        ):
+            return None
+        slots = slots.long()
+        targets = (
+            *weights,
+            self.trig,
+            pos.long(),
+            slots,
+            slots,
+            main,
+            index,
+            self.unit,
+            self.unit,
+        )
+        raw = False
+        if (
+            isinstance(x, tuple)
+            and 1 <= x[2] <= 1152
+            and x[0].shape[0] >= 16
+            and eps >= 2.0**-126
+        ):
+            q = torch.empty((x[2], 2048), device=main.device, dtype=torch.bfloat16)
+            iq = torch.empty((x[2], 128), device=main.device, dtype=torch.float8_e4m3fn)
+            raw = _try_insert(
+                x[0],
+                x[1],
+                linear.weight,
+                linear.scales,
+                x[2],
+                (*targets, q, iq),
+                eps,
+            )
+            if raw is True:
+                # The fused cache insert makes all three BF16 side outputs dead.
+                placeholder = q.new_empty((x[2], 128))
+                return q, placeholder, placeholder, iq, placeholder
+        if raw is False:
+            raw = linear(x)
+        return writer.run_writer(raw, targets, eps, **_WRITER)

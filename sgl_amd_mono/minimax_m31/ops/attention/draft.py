@@ -187,3 +187,98 @@ def draft_prefix_stage1(
         int(bs),
         torch.cuda.current_stream(q_extend.device),
     )
+
+
+class DraftVerify:
+    def warm_up(self):
+        compile_stage1(2, 4096, True)
+        for rows in (1, 2, 4):
+            compile_stage2_combine(rows, 2, True, True)
+
+    def blocker(self, **kwargs):
+        fields = (
+            "q_extend",
+            "k_buffer",
+            "v_buffer",
+            "qo_indptr",
+            "kv_indptr",
+            "kv_indices",
+            "sliding_window_size",
+            "k_scale",
+            "v_scale",
+            "l_ext",
+            "l_pad",
+        )
+        _, reason = can_serve(
+            bs=kwargs["qo_indptr"].numel() - 1,
+            **{name: kwargs[name] for name in fields},
+        )
+        return reason or None
+
+    def __call__(
+        self,
+        *,
+        q_extend,
+        k_extend,
+        v_extend,
+        k_buffer,
+        v_buffer,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        sm_scale,
+        o_out,
+        k_scale,
+        v_scale,
+        sliding_window_size,
+        l_ext,
+        l_pad,
+        att_out,
+        att_lse,
+        max_splits,
+    ) -> bool:
+        """Decline before writing output. A launched stage must finish or raise."""
+        bs = qo_indptr.numel() - 1
+        inputs = dict(
+            bs=bs,
+            q_extend=q_extend,
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            sliding_window_size=sliding_window_size,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+        if not can_serve(**inputs, l_ext=l_ext, l_pad=l_pad)[0]:
+            return False
+
+        # Both stages must agree on the split boundaries.
+        launch = dict(
+            att_out=att_out,
+            att_lse=att_lse,
+            num_splits=min(max_splits, choose_splits(bs)),
+            sm_scale=sm_scale,
+            balanced=True,
+        )
+        variant = VARIANTS["prefix16"]
+        draft_prefix_stage1(**inputs, **launch, waves_per_eu=variant["s1_wpe"])
+        draft_prefix_stage2(
+            **launch,
+            bs=bs,
+            q_extend=q_extend,
+            k_extend=k_extend,
+            v_extend=v_extend,
+            o_out=o_out,
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            l_pad=l_pad,
+            live_fp8=True,
+            waves_per_eu=variant["s2_wpe"],
+        )
+        return True
+
+
+def prepare():
+    return DraftVerify()

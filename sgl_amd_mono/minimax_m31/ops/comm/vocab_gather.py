@@ -68,13 +68,31 @@ class VocabGather:
         torch.cuda.synchronize(weight.device)
         dist.barrier(group=group)
 
-    def __call__(self, ids):
-        assert (
+    def normalized(self, ids, weight, eps, projection):
+        from ..gemm.linear import prequant_code_tile_rows
+        from .vocab_norm import vocab_gather_gemma_mxfp8
+
+        tile = prequant_code_tile_rows(ids.numel(), *projection.weight.shape)
+        return vocab_gather_gemma_mxfp8(ids, self, weight, eps, tile)
+
+    def warm_up_norm(self, weight):
+        from .vocab_norm import warmup_vocab_gather_gemma_mxfp8
+
+        warmup_vocab_gather_gemma_mxfp8(self, weight)
+
+    def blocker(self, ids):
+        if not (
             ids.ndim == 1
             and ids.is_contiguous()
             and ids.dtype in (torch.int32, torch.int64)
             and ids.device == self.weight.device
-        )
+        ):
+            return "expected contiguous token IDs on the embedding device"
+        return None
+
+    def __call__(self, ids):
+        if reason := self.blocker(ids):
+            raise ValueError(reason)
         m = ids.numel()
         out = torch.empty((m, H), dtype=torch.bfloat16, device=ids.device)
         if m:
@@ -102,3 +120,23 @@ class VocabGather:
             rc = hip.hipIpcCloseMemHandle(ctypes.c_void_p(p))
             assert rc == 0, rc
         self.opened.clear()
+
+
+def prepare(group, weight):
+    if dist.get_world_size(group) != 4:
+        return "vocabulary gather requires four peers"
+    rank = dist.get_rank(group)
+    descriptor = None
+    if (
+        weight is not None
+        and weight.ndim == 2
+        and weight.shape[1] == H
+        and weight.is_contiguous()
+        and weight.dtype == torch.bfloat16
+        and weight.device.index == torch.cuda.current_device()
+    ):
+        descriptor = tuple(weight.shape)
+    shapes = exchange(descriptor, rank, group)
+    if None in shapes or len(set(shapes)) != 1:
+        return "expected identical local BF16 embedding shards on all peers"
+    return VocabGather(weight, rank, group)

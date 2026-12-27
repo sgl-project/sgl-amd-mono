@@ -102,44 +102,11 @@ def commit_fp8_prefix(
     The ten output planes are contiguous, unscaled E4M3 NHD caches. A slot
     must be unique among the accepted rows. Other slots stay untouched.
     """
-    if locations.ndim != 2 or locations.shape[1] not in (4, 8):
-        raise ValueError("Expected a four- or eight-column prefix layout")
-    bs, width = locations.shape
-    if not (
-        kv.shape == (bs * width, 1280)
-        and kv.dtype == cos_sin.dtype == torch.bfloat16
-        and weights.shape == (5, 128)
-        and weights.dtype in (torch.bfloat16, torch.float32)
-        and cos_sin.ndim == 2
-        and cos_sin.shape[1] == 64
-        and positions.shape == (bs * width,)
-        and locations.dtype == positions.dtype == torch.int64
-        and lengths.shape == (bs,)
-        and lengths.dtype == torch.int32
-        and len(keys) == len(values) == 5
-        and all(
-            t.ndim == 3
-            and t.shape == (keys[0].shape[0], 1, 128)
-            and t.dtype == torch.float8_e4m3fn
-            for t in (*keys, *values)
-        )
-        and all(
-            t.device == kv.device and t.is_contiguous()
-            for t in (
-                kv,
-                weights,
-                cos_sin,
-                positions,
-                locations,
-                lengths,
-                *keys,
-                *values,
-            )
-        )
+    if reason := _blocker(
+        kv, weights, cos_sin, positions, locations, lengths, keys, values, eps
     ):
-        raise ValueError(
-            "Expected five matching 128-wide FP8 draft K/V planes and contiguous inputs"
-        )
+        raise ValueError(reason)
+    bs, width = locations.shape
     if bs == 0:
         return
     _commit_prefix[(kv.shape[0], 5)](
@@ -173,3 +140,62 @@ def warmup_commit_fp8_prefix(device, weight_dtype, eps):
         commit_fp8_prefix(
             kv, weights, trig, pos, pos[None, :], lengths, keys, values, eps
         )
+
+
+def _blocker(kv, weights, cos_sin, positions, locations, lengths, keys, values, eps):
+    if locations.ndim != 2 or locations.shape[1] not in (4, 8):
+        return "Expected a four- or eight-column prefix layout"
+    bs, width = locations.shape
+    if not (
+        kv.shape == (bs * width, 1280)
+        and kv.dtype == cos_sin.dtype == torch.bfloat16
+        and weights.shape == (5, 128)
+        and weights.dtype in (torch.bfloat16, torch.float32)
+        and cos_sin.ndim == 2
+        and cos_sin.shape[1] == 64
+        and positions.shape == (bs * width,)
+        and locations.dtype == positions.dtype == torch.int64
+        and lengths.shape == (bs,)
+        and lengths.dtype == torch.int32
+        and len(keys) == len(values) == 5
+        and all(
+            t.ndim == 3
+            and t.shape == (keys[0].shape[0], 1, 128)
+            and t.dtype == torch.float8_e4m3fn
+            for t in (*keys, *values)
+        )
+        and all(
+            t.device == kv.device and t.is_contiguous()
+            for t in (
+                kv,
+                weights,
+                cos_sin,
+                positions,
+                locations,
+                lengths,
+                *keys,
+                *values,
+            )
+        )
+    ):
+        return (
+            "Expected five matching 128-wide FP8 draft K/V planes and contiguous inputs"
+        )
+    return None
+
+
+class DraftCommit:
+    blocker = staticmethod(_blocker)
+    __call__ = staticmethod(commit_fp8_prefix)
+
+    def __init__(self, device, dtype, eps):
+        self.device, self.dtype, self.eps = device, dtype, eps
+
+    def warm_up(self):
+        warmup_commit_fp8_prefix(self.device, self.dtype, self.eps)
+
+
+def prepare(device, dtype, eps):
+    if dtype not in (torch.bfloat16, torch.float32):
+        return "draft K normalization requires BF16 or FP32 weights"
+    return DraftCommit(device, dtype, eps)

@@ -8,6 +8,7 @@ import torch
 
 from ..common.launch import run_compiled
 from ..common.warm_up import entry
+from . import draft_head
 from .kernels.lm_head import MT_MAX, compile_bf16_gemm_n50016_k6144
 from .kernels.lm_head_indexed import compile_indexed_bf16_gemm_n50016_k6144
 from .kernels.lm_head_large import compile_large_bf16_gemm_n50016_k6144
@@ -237,3 +238,72 @@ def warmup_bf16_gemm_n50016_k6144(
                 x, w, shuffled=shuffled, row_indices=indices[:m], publish=publish
             )
     torch.cuda.synchronize(device)
+
+
+def prepare(weight):
+    if not supports(weight) or not weight.is_cuda:
+        return f"expected a contiguous BF16 head [{N},{K}] on the active device"
+    return LanguageHead(weight)
+
+
+class LanguageHead:
+    """Both projections share a checkpoint. Keep their capture addresses on reload."""
+
+    def __init__(self, weight):
+        self.target = shuffle_weight(weight)
+        self.draft = draft_head.pack_mxfp8_weight(weight)
+        draft_head.preallocate_workspace(1024, weight.device)
+
+    def reload(self, weight):
+        if not supports(weight) or weight.device != self.target.device:
+            raise ValueError("language head shape, dtype or device changed on reload")
+        self.target.copy_(shuffle_weight(weight))
+        for dst, src in zip(
+            self.draft, draft_head.pack_mxfp8_weight(weight), strict=True
+        ):
+            dst.copy_(src)
+
+    def warm_up(self):
+        for mode in WARMUP_MODES:
+            warmup_bf16_gemm_n50016_k6144(self.target.device, shuffled=True, mode=mode)
+        for publish in (False, True):
+            draft_head.warmup_mxfp8_gemm_n50016_k6144(
+                self.target.device, publish=publish
+            )
+
+    def blocker(self, x, *, out=None):
+        if (
+            x.ndim != 2
+            or not 0 < x.shape[0] <= MAX_M
+            or x.shape[1] != K
+            or x.dtype != torch.bfloat16
+            or x.device != self.target.device
+            or not x.is_contiguous()
+        ):
+            return f"expected 1..{MAX_M} contiguous BF16 rows of width {K}"
+        if out is not None and (
+            out.dtype != torch.bfloat16
+            or out.device != x.device
+            or out.shape != (x.shape[0], N)
+            or not out.is_contiguous()
+        ):
+            return f"expected contiguous BF16 output of width {N}"
+        return None
+
+    def __call__(self, x, *, out=None, row_indices=None, publish=None):
+        return bf16_gemm_n50016_k6144(
+            x,
+            self.target,
+            out=out,
+            shuffled=True,
+            row_indices=row_indices,
+            publish=publish,
+        )
+
+    def project_draft(self, x, *, row_indices=None, publish=None):
+        return draft_head.mxfp8_gemm_n50016_k6144(
+            x,
+            self.draft,
+            row_indices=row_indices,
+            publish=publish,
+        )

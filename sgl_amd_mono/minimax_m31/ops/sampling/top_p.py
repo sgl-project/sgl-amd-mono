@@ -151,3 +151,46 @@ def warmup_fused_temp_top_p_softmax(device: torch.device) -> None:
             x = torch.zeros((n, V), dtype=dt, device=device)
             fused_temp_top_p_softmax(x, t[: n // 8], p[: n // 8], 8)
     torch.cuda.synchronize(device)
+
+
+def prepare(device, softmax):
+    return TopP(device, softmax)
+
+
+class TopP:
+    """Temperature-scaled top-p distribution for the target vocabulary."""
+
+    def __init__(self, device, softmax):
+        self.device, self.softmax = device, softmax
+
+    def warm_up(self):
+        warmup_top_p_mask(self.device)
+        warmup_fused_temp_top_p_softmax(self.device)
+
+    def blocker(self, logits, temperatures, top_ps, stride):
+        if stride <= 0 or logits.shape != (temperatures.numel() * stride, V):
+            return "expected one temperature per block of vocabulary rows"
+        if (
+            logits.stride(1) != 1
+            or logits.dtype not in (torch.bfloat16, torch.float32)
+            or top_ps.shape != temperatures.shape
+            or any(
+                t.dtype != torch.float32
+                or t.device != logits.device
+                or not t.is_contiguous()
+                for t in (temperatures, top_ps)
+            )
+        ):
+            return "expected contiguous FP32 top-p thresholds and temperatures"
+        return None
+
+    def __call__(self, logits, temperatures, top_ps, stride):
+        if logits.shape[0] <= _fused_top_p.MAX_ROWS:
+            return fused_temp_top_p_softmax(logits, temperatures, top_ps, stride)
+        scaled = logits.float() / temperatures.repeat_interleave(stride)[:, None]
+        thresholds = top_ps.repeat_interleave(stride)
+        for tile in range(0, logits.shape[0], SPLIT_MAX_BATCH):
+            part = slice(tile, tile + SPLIT_MAX_BATCH)
+            top_p_mask(scaled[part], thresholds[part])
+        unit = scaled.new_ones((scaled.shape[0], 1))
+        return self.softmax(scaled, unit, batch_invariant=True)

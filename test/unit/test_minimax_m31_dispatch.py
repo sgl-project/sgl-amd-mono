@@ -88,7 +88,7 @@ def test_one_row_override_does_not_change_another_mode(monkeypatch):
     i = rows.index(incumbent)
     split = (
         incumbent._replace(last=11),
-        mxfp8.Rows(12, 12, trial),
+        mxfp8.Rows(12, 12, trial, "test"),
         incumbent._replace(first=13),
     )
     monkeypatch.setitem(mxfp8.ROUTES, key, rows[:i] + split + rows[i + 1 :])

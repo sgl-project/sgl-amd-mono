@@ -39,7 +39,7 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
         att_lse=None,
         max_splits=8,
     )
-    assert not attention.try_verify(**(args | {"k_scale": 0.5}))
+    assert not attention_draft.prepare()(**(args | {"k_scale": 0.5}))
     assert torch.all(output == -1)
 
     def partial_write(**kwargs):
@@ -48,7 +48,7 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
 
     monkeypatch.setattr(attention_draft, "draft_prefix_stage1", partial_write)
     with pytest.raises(RuntimeError, match="launch failed"):
-        attention.try_verify(**args)
+        attention_draft.prepare()(**args)
 
 
 def test_sparse_scratch_is_private_to_each_plan(monkeypatch):

@@ -8,6 +8,7 @@ including empty receivers, participates in the peer wait.
 """
 
 import torch
+import torch.distributed as dist
 
 from ..common.launch import run_compiled
 from .kernels import vocab_exchange as kernel
@@ -141,3 +142,65 @@ class RowAllToAll(OwnerExchange):
             )
             self(x, cs, out_f32)
         torch.cuda.synchronize(self.device)
+
+
+def prepare(group, device, max_rows):
+    if dist.get_world_size(group) != 4 or not 1 <= max_rows <= 2048:
+        return "vocabulary exchange requires four peers and 1..2048 rows"
+    return VerifyExchange(dist.get_rank(group), group, device, max_rows)
+
+
+class VerifyExchange(RowAllToAll):
+    """Move published logits to request owners, and gather their decisions."""
+
+    def __init__(self, rank, group, device, max_rows):
+        from .sampler import SamplerAllGather
+
+        super().__init__(rank, group, device, max_rows)
+        self.decisions = SamplerAllGather(rank, group, device)
+        # A stable marker for asynchronous publication, not the current slot.
+        self.published = (
+            self.pool[: self.slot_bytes].view(torch.bfloat16).view(max_rows, -1)
+        )
+
+    def warm_up(self):
+        self.warmup()
+        self.decisions.warmup()
+
+    def blocker(self, x, counts, out):
+        if (
+            x.ndim != 2
+            or x.shape[1] != 50016
+            or x.shape[0] > self.max_rows
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or x.device != self.device
+            or counts.shape != (4,)
+            or counts.dtype != torch.int32
+            or counts.device != self.device
+            or out.ndim != 2
+            or out.shape[1] != 200064
+            or out.device != self.device
+        ):
+            return "expected BF16 local logits, four counts and full rows on the owner"
+        return None
+
+    def publish(self, head, hidden, indices):
+        head(hidden, row_indices=indices, publish=self.slot())
+        return self.published[: hidden.shape[0]]
+
+    def restore(self, indices):
+        # Only the fallback needs to sync and undo the rank-major permutation.
+        offset = ((int(self.counter.item()) - 1) & 1) * self.slot_bytes
+        raw = self.pool[offset : offset + self.slot_bytes].view_as(
+            self.pool[: self.slot_bytes]
+        )
+        return raw.view(torch.bfloat16).view_as(self.published).index_select(0, indices)
+
+    def reset_after_capture(self):
+        super().reset_after_capture()
+        self.decisions.reset_after_capture()
+
+    def close(self):
+        self.decisions.close()
+        super().close()

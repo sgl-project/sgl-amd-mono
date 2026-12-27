@@ -7,6 +7,7 @@ import dataclasses
 import functools
 
 import torch
+import torch.distributed as dist
 
 from ..common.launch import available
 
@@ -86,13 +87,17 @@ class DecoderArNorm:
     ):
         self.staged = staged_comm(rank, cpu_group, device)
         self.slots = slots4_comm(rank, cpu_group, device)
+        self._warm_inputs = weight, eps, moe
+
+    def warm_up(self):
+        weight, eps, moe = self._warm_inputs
         self.staged.warm_up(weight, eps)
         self.slots.warm_up(weight, eps)
         if moe is not None:
             from ..moe.api import warm_up_mxfp4_moe
 
             warm_up_mxfp4_moe(moe, partials=True)
-        torch.accelerator.synchronize(device)
+        torch.accelerator.synchronize(weight.device)
 
     def capture(self):
         """Enter around every graph capture of the group (registers the staged inputs)."""
@@ -104,7 +109,23 @@ class DecoderArNorm:
     def accepts(self, x: torch.Tensor, residual: torch.Tensor) -> bool:
         return self.staged.accepts(x, residual)
 
-    def add_rmsnorm(
+    def blocker(
+        self, residual, weight, eps, *, partial=None, slots=None, shared=None, **kwargs
+    ):
+        if not self.supports(residual.shape[0]):
+            return "unsupported residual row count"
+        if partial is not None:
+            if slots is not None or not self.accepts(partial, residual):
+                return "expected one local BF16 partial matching the residual"
+        elif (
+            slots is None
+            or shared is None
+            or slots.shape != (residual.shape[0], 4, 6144)
+        ):
+            return "expected four routed slots and the shared expert"
+        return None
+
+    def __call__(
         self,
         residual: torch.Tensor,
         weight: torch.Tensor,
@@ -161,7 +182,7 @@ class DecoderArNorm:
         owned_residual: bool = False,
     ):
         """all-reduce(``ffn``) + residual -> Gemma RMSNorm: ``add_rmsnorm``'s (out, residual)."""
-        return self.add_rmsnorm(
+        return self(
             residual,
             weight,
             eps,
@@ -171,3 +192,35 @@ class DecoderArNorm:
             gemm_weight=gemm_weight,
             owned_residual=owned_residual,
         )
+
+
+def peer_blocker(group, device, local_error=None):
+    """Reach the same decision on every peer before opening any mappings."""
+    from .reduce_residual_host import check_ipc, exchange
+
+    if dist.get_world_size(group) != 4:
+        return "the residual reduction requires four ranks"
+    local_error = local_error or unsupported_reason(4)
+    rank = dist.get_rank(group)
+    peers = exchange(device.index, rank, group)
+    try:
+        if len(set(peers)) != 4 or not all(
+            torch.cuda.can_device_access_peer(device.index, other)
+            for other in peers
+            if other != device.index
+        ):
+            return_reason = "expected four peer-accessible devices"
+        else:
+            check_ipc(device)
+            return_reason = local_error
+    except (RuntimeError, OSError, ValueError) as exc:
+        return_reason = str(exc)
+    return next((r for r in exchange(return_reason, rank, group) if r), None)
+
+
+def prepare(group, weight, eps, moe, *, local_error=None):
+    if reason := peer_blocker(group, weight.device, local_error):
+        return reason
+    return DecoderArNorm(
+        dist.get_rank(group), group, weight.device, weight, eps, moe=moe.weights
+    )

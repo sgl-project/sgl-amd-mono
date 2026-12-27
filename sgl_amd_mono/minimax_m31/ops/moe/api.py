@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """MXFP4 routed MoE H6144 I768 E128 top4 with an optional MXFP8 shared expert, dispatched by token count."""
 
-import sys
+from dataclasses import dataclass
 
 import torch
 
@@ -16,7 +16,7 @@ from .prepared_input import MoeInput, MoeInputCompact, prepare_mxfp4_moe
 from .shared_expert import SharedWeights, set_dbo_query
 
 __all__ = [
-    "experts",
+    "prepare",
     "MoeWeights",
     "SharedWeights",
     "SharedFullWeights",
@@ -75,4 +75,66 @@ def unsupported_reason(
     return None
 
 
-experts = sys.modules[__name__]
+@dataclass(frozen=True)
+class Experts:
+    weights: MoeWeights
+    full: SharedFullWeights | None
+
+    @property
+    def routed_parameters(self):
+        """Replace the router's four checkpoint buffers, preserving loader views."""
+        w = self.weights
+        return w.w13, w.w13_scale, w.w2, w.w2_scale
+
+    def blocker(self, x, *, return_partials=False):
+        if isinstance(x, (MoeInput, MoeInputCompact)):
+            x = x.topk_ids
+            if x.ndim != 2 or x.shape[1] != TOPK:
+                return "expected one set of four routed expert IDs per token"
+        elif (
+            x.ndim != 2
+            or x.shape[1] != H
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+        ):
+            return f"expected contiguous BF16 [M,{H}]"
+        if x.device != self.weights.w13.device:
+            return "the activations and experts must share a device"
+        if not 1 <= x.shape[0] <= 87381:
+            return "unsupported number of routed tokens"
+        return None
+
+    def warm_up(self):
+        warm_up_mxfp4_moe(self.weights)
+        if self.full is not None:
+            warm_up_shared_dense_full(self.weights.w13.device)
+
+    def __call__(self, x, *, return_partials=False):
+        return mxfp4_moe(x, self.weights, return_partials=return_partials)
+
+
+def prepare(
+    router,
+    bias,
+    *tensors,
+    swiglu=SWIGLU_OAI,
+    routed_scaling_factor=2.0,
+    full=None,
+) -> Experts | str:
+    """Bind one local MoE and optionally the full shared expert used in prefill."""
+    if reason := unsupported_reason(*tensors, swiglu=swiglu):
+        return reason
+    if router.shape != (E, H) or bias.shape != (E,):
+        return f"expected router [{E},{H}] and bias [{E}]"
+    if any(t.device != router.device for t in (*tensors, bias)):
+        return "the router and experts must share a device"
+    packed = [t.detach().view(torch.uint8) for t in tensors]
+    weights = MoeWeights.from_row_major(
+        router.detach().float(),
+        bias.detach(),
+        *packed[:4],
+        shared=SharedWeights.from_row_major(*packed[4:]),
+        routed_scaling_factor=routed_scaling_factor,
+    )
+    shared = None if full is None else SharedFullWeights.from_row_major(*full)
+    return Experts(weights, shared)

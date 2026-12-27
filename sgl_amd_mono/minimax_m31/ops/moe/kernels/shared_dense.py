@@ -344,6 +344,7 @@ def shared_dense_full(q, s, w_full, *, scales_tiled=False, stream=None):
     return out
 
 
+@functools.cache
 def warm_up_shared_dense_full(device):
     """Compile the replicated shared-expert kernels once before serving."""
     dev = torch.device(device)

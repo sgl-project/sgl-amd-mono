@@ -53,6 +53,12 @@ def tuned_shapes(out_dtype: torch.dtype = torch.bfloat16) -> frozenset[tuple[int
     return frozenset(shape for shape in mxfp8.SHAPES if mxfp8.covers(*shape))
 
 
+# A partially installed schedule must decline at plugin resolution, before
+# any in-place packing. The full coverage check also lives on each binding.
+if tuned_shapes() != mxfp8.SHAPES:
+    raise ImportError("incomplete MiniMax MXFP8 schedules")
+
+
 # Graph and eager rows share the same tuple until a mode has its own tuning.
 # Only query capture state for a shape whose choices actually differ.
 _warmup_mode = ContextVar("minimax_m31_warmup_mode", default=None)
@@ -411,21 +417,71 @@ class _PreparedLinear:
     scales: torch.Tensor
     max_rows: int
 
+    def warm_up(self):
+        with torch.cuda.device(self.weight.device):
+            warmup_mxfp8_gemm_weight(
+                self.weight, self.scales, self.max_rows, torch.bfloat16
+            )
+
     def blocker(self, x, *, out=None):
+        if isinstance(x, tuple):
+            if len(x) != 3 or out is not None:
+                return "expected (codes, scales, rows) without an output arena"
+            codes, scales, rows = x
+            if type(rows) is not int or not 1 <= rows <= self.max_rows:
+                return f"expected 1..{self.max_rows} prequantized rows"
+            n, k = self.weight.shape
+            tile = prequant_code_tile_rows(rows, n, k)
+            padded = -(-rows // tile) * tile if tile else rows
+            if (
+                codes.shape != (padded, k)
+                or codes.dtype not in (torch.float8_e4m3fn, torch.uint8)
+                or scales.shape != (-(-padded // 32) * 32, k // 32)
+                or scales.dtype != torch.uint8
+                or not codes.is_contiguous()
+                or not scales.is_contiguous()
+                or codes.device != self.weight.device
+                or scales.device != self.weight.device
+            ):
+                return "MXFP8 codes or E8M0 scales do not match the selected layout"
+            return None
         return _input_blocker(
             x, self.weight, self.scales, torch.bfloat16, out, self.max_rows
+        )
+
+    def add_norm(self, x, residual, weight, eps):
+        from ..norm.add import add_rmsnorm_ok, gemma_add_rmsnorm_mxfp8_for
+
+        if not add_rmsnorm_ok(x, residual, weight):
+            return None
+        return gemma_add_rmsnorm_mxfp8_for(x, residual, weight, eps, self.weight)
+
+    def row_major(self, codes, scales):
+        """An upstream producer has already encoded rows in the plain input layout."""
+        return mxfp8_gemm(
+            codes,
+            scales,
+            self.weight,
+            self.scales,
+            torch.bfloat16,
+            activation_scale_preshuffled=True,
         )
 
     def __call__(self, x, *, out=None):
         if reason := self.blocker(x, out=out):
             raise ValueError(reason)
+        if isinstance(x, tuple):
+            codes, scales, rows = x
+            return mxfp8_gemm_prequant(
+                codes, scales, self.weight, self.scales, torch.bfloat16, rows
+            )
         return mxfp8_linear(x, self.weight, self.scales, out=out)
 
 
 def prepare_mxfp8_linear(
-    weight, weight_scale, *, max_rows: int
+    weight, weight_scale, *, max_rows: int, inplace: bool = False
 ) -> _PreparedLinear | str:
-    """Bind a copy of checkpoint weights on gfx950. Never mutate the caller's layout."""
+    """Bind a packed copy, or preserve checkpoint storage for a serving load."""
     if reason := _weight_blocker(weight, weight_scale):
         return reason
     if not 1 <= max_rows <= mxfp8.MAX_ROWS:
@@ -444,7 +500,10 @@ def prepare_mxfp8_linear(
         return "requires gfx950"
     with torch.cuda.device(weight.device):
         packed, scales = preshuffle_mxfp8_weight(weight, weight_scale)
-        warmup_mxfp8_gemm_weight(packed, scales, max_rows, torch.bfloat16)
+        if inplace:
+            weight.copy_(packed)
+            weight_scale.copy_(scales)
+            return _PreparedLinear(weight, weight_scale, max_rows)
     return _PreparedLinear(packed, scales, max_rows)
 
 

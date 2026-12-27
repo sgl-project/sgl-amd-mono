@@ -272,6 +272,22 @@ def _install_monokernel_resolution_hook() -> None:
 OPERATORS = {
     "minimax_m31.concat_gather": "sgl_amd_mono.minimax_m31.ops.comm.concat:prepare",
     "minimax_m31.concat_linear": "sgl_amd_mono.minimax_m31.ops.concat_linear:prepare",
+    "minimax_m31.draft_block": "sgl_amd_mono.minimax_m31.ops.comm.draft_block:prepare",
+    "minimax_m31.draft_commit": "sgl_amd_mono.minimax_m31.ops.attention.draft_commit:prepare",
+    "minimax_m31.draft_qkv": "sgl_amd_mono.minimax_m31.ops.attention.draft_qkv:prepare",
+    "minimax_m31.draft_verify": "sgl_amd_mono.minimax_m31.ops.attention.draft:prepare",
+    "minimax_m31.draft_walk": "sgl_amd_mono.minimax_m31.ops.comm.draft_walk:prepare",
+    "minimax_m31.lm_head": "sgl_amd_mono.minimax_m31.ops.gemm.lm_head:prepare",
+    "minimax_m31.mxfp4_moe": "sgl_amd_mono.minimax_m31.ops.moe.api:prepare",
+    "minimax_m31.mxfp8_linear": "sgl_amd_mono.minimax_m31.ops.gemm.linear:prepare_mxfp8_linear",
+    "minimax_m31.prefill_exchange": "sgl_amd_mono.minimax_m31.ops.comm.prefill_exchange:prepare",
+    "minimax_m31.qkv_insert": "sgl_amd_mono.minimax_m31.ops.attention.qkv:prepare",
+    "minimax_m31.residual": "sgl_amd_mono.minimax_m31.ops.comm.reduce_residual:prepare",
+    "minimax_m31.sparse_attention": "sgl_amd_mono.minimax_m31.ops.attention.sparse:prepare",
+    "minimax_m31.top_p": "sgl_amd_mono.minimax_m31.ops.sampling.top_p:prepare",
+    "minimax_m31.verify_index": "sgl_amd_mono.minimax_m31.ops.comm.verify:prepare",
+    "minimax_m31.vocab_exchange": "sgl_amd_mono.minimax_m31.ops.comm.vocab_exchange:prepare",
+    "minimax_m31.vocab_gather": "sgl_amd_mono.minimax_m31.ops.comm.vocab_gather:prepare",
 }
 
 
