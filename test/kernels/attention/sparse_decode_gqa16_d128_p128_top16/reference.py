@@ -38,3 +38,12 @@ def fill_pages(v, sign):
     # Unit E4M3 scales, all E2M1 payloads either +1 or -1. With zero Q, the
     # exact output is the mean of all V rows regardless of the page order.
     v.payload.fill_(0x22 if sign == 1 else 0xAA)
+
+
+def select(scores, live):
+    import torch
+
+    valid = scores[..., :live]
+    reversed_ids = valid.flip(-1).argsort(descending=True, stable=True)[..., :16]
+    chosen = (live - 1 - reversed_ids).int()
+    return torch.nn.functional.pad(chosen, (0, 16 - chosen.shape[-1]), value=-1)

@@ -7,9 +7,6 @@ are contiguous and can load their first window ahead of the row length.
 Both layouts use the same exact fallback for ties or exceptional scores.
 """
 
-import functools
-
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr
@@ -17,10 +14,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from sgl_amd_mono.common.plan import kernel_sources, key_tuple
-
 from ...common import buffer_ops
-from ...common.warm_up import launcher
 from .index_prefill import _permlane_swap
 from .index_topk import (
     BOUND_BITS,
@@ -41,8 +35,6 @@ from .index_topk import (
     row_top16,
     wave_sync,
 )
-
-SOURCES = kernel_sources(__name__)
 
 # strips per wave, chosen from the device-side length: 7 keeps a short row's issue cost low, 16 (64 strips) saves two
 # selection passes at 512K
@@ -452,87 +444,3 @@ def row_top16_prologue_ids(
     kv0 = seq - ql + n % ql + 1
     nblk = ((kv0 > 0).select(kv0, fx.Int32(0)) + 127) // 128
     return select_local(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre)
-
-
-@functools.cache
-@launcher
-def compile_top16_indices_wave4():
-    keyed = key_tuple(locals(), SOURCES)
-    name = "index_top16_indices_p128_w28w64_plain_wave4_b6r32e4"
-
-    @fx.struct
-    class Shared:
-        cand: fx.Array[fx.Int32, CAND_DWORDS, 16]
-        sel: fx.Array[fx.Int32, SEL_DWORDS, 16]
-        tmp: fx.Array[fx.Int32, 260, 16]
-
-    @flyc.kernel(name=name, known_block_size=[256, 1, 1])
-    def kernel(
-        arg_score: fx.Int64,
-        s_head: fx.Int64,
-        s_row: fx.Int64,
-        width: fx.Int32,
-        arg_seq: fx.Int64,
-        ql: fx.Int32,
-        arg_topk: fx.Int64,
-        t_head: fx.Int64,
-        t_row: fx.Int64,
-    ):
-        smem = fx.SharedAllocator().allocate(Shared).peek()
-        n, h, tx = fx.block_idx.x, fx.block_idx.y, fx.thread_idx.x
-        row = arg_score + (h.to(fx.Int64) * s_head + n.to(fx.Int64) * s_row) * 4
-        pre = first_window(tx, row, width)
-        seq = fx.Int32(
-            buffer_ops.buffer_load(
-                _rsrc(arg_seq + (n // ql).to(fx.Int64) * 4, 4),
-                fx.Int32(0),
-                vec_width=1,
-                is_scalar=True,
-            )
-        )
-        kv0 = seq - ql + n % ql + 1
-        nblk = ((kv0 > 0).select(kv0, fx.Int32(0)) + 127) // 128
-        select_local(
-            tx,
-            row,
-            width,
-            nblk,
-            smem.cand.ptr,
-            smem.sel.ptr,
-            smem.tmp.ptr,
-            arg_topk + (h.to(fx.Int64) * t_head + n.to(fx.Int64) * t_row) * 4,
-            pre,
-        )
-
-    @flyc.jit
-    def launch_top16_indices_plain_wave4_bound6_rank32_exact4(
-        arg_score: fx.Int64,
-        s_head: fx.Int64,
-        s_row: fx.Int64,
-        width: fx.Int32,
-        arg_seq: fx.Int64,
-        ql: fx.Int32,
-        arg_topk: fx.Int64,
-        t_head: fx.Int64,
-        t_row: fx.Int64,
-        rows: fx.Int32,
-        heads: fx.Int32,
-        stream: fx.Stream,
-    ):
-        _ = keyed
-        kernel(
-            arg_score, s_head, s_row, width, arg_seq, ql, arg_topk, t_head, t_row
-        ).launch(
-            grid=(fx.Int64(rows), fx.Int64(heads), 1),
-            block=(256, 1, 1),
-            stream=stream,
-        )
-
-    launch_top16_indices_plain_wave4_bound6_rank32_exact4.kernel_name = name
-    launch_top16_indices_plain_wave4_bound6_rank32_exact4.compile_hints = {
-        "llvm_options": {
-            "amdgpu-kernarg-preload": True,
-            "amdgpu-kernarg-preload-count": 16,
-        }
-    }
-    return launch_top16_indices_plain_wave4_bound6_rank32_exact4

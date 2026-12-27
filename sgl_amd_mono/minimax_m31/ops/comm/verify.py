@@ -52,7 +52,7 @@ def prepare(group, device, bound, draft_rows, attention):
     """Score replicated NVFP4 pages and exchange top-16 candidates.
 
     indexer/d128_p128_local checks exact scores for signed unit keys.
-    indexer/d128_p128_top16 checks exact ties by descending block index."""
+    attention/sparse_decode_gqa16_d128_p128_top16 checks ties inside decode."""
     if dist.get_world_size(group) != 4 or draft_rows not in (4, 8):
         return "index scoring requires 4 ranks and 4 or 8 draft rows"
     if not 0 < bound <= 2 * _WINDOW * _PAGE:
@@ -104,7 +104,7 @@ class IndexPool:
             )
             req_ids = torch.zeros((n,), device=device, dtype=torch.int32)
             step = IndexStep(self, table, req_ids, lens.repeat(n), self.bound)
-            step.select(query, pages, 0, 1)
+            step._score(query, pages, 0, 1)
         torch.cuda.synchronize(device)
 
 
@@ -131,40 +131,26 @@ class IndexStep:
             else None
         )
 
-    def select(self, query, pages, init_blocks, local_blocks, *, defer_top16=False):
+    def _score(self, query, pages, init_blocks, local_blocks):
         """Return either page IDs or the scores for the fused attention prologue."""
         top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=query.device)
         if self.local_scores is not None and init_blocks == 0 and local_blocks == 1:
             index_decode.score_local(
                 query, pages, self.local_scores, self.table, self.final, self.bound
             )
-            if defer_top16:
-                return top, self.local_scores
-            index_decode.select_local(self.local_scores, self.final, top)
-        else:
-            self.pool.cp.score_topk(
-                query,
-                pages,
-                self.table,
-                self.final,
-                init_blocks,
-                local_blocks,
-                self.width,
-                top,
-            )
-        return top, None
+            return top, self.local_scores
 
-    def __call__(self, q, cache, init_blocks, local_blocks, *, defer_top16=False):
-        if q.shape != (self.rows, 1, 128):
-            raise ValueError("MiniMax TP4 scoring requires one index head per rank")
-        query = q.view(self.rows, 128).to(torch.float8_e4m3fn).contiguous()
-        return self.select(
+        self.pool.cp.score_topk(
             query,
-            index_pages(cache),
+            pages,
+            self.table,
+            self.final,
             init_blocks,
             local_blocks,
-            defer_top16=defer_top16,
+            self.width,
+            top,
         )
+        return top, None
 
     def decode(
         self,
@@ -186,8 +172,11 @@ class IndexStep:
             self.decoder = self.pool.attention.decode(
                 req_to_token, self.lengths, slot_ids
             )
-        top, scores = self(
-            index_q, index_cache, init_blocks, local_blocks, defer_top16=True
+        if index_q.shape != (self.rows, 1, 128):
+            raise ValueError("MiniMax TP4 scoring requires one index head per rank")
+        query = index_q.view(self.rows, 128).to(torch.float8_e4m3fn).contiguous()
+        top, scores = self._score(
+            query, index_pages(index_cache), init_blocks, local_blocks
         )
         result = self.decoder.try_launch(
             q,
@@ -202,6 +191,7 @@ class IndexStep:
             final_lengths=self.final,
         )
         if result is None and scores is not None:
-            # The unfused fallback reads actual IDs, never an unfilled output.
-            index_decode.select_local(self.local_scores, self.final, top)
+            # Only the fused prologue writes local IDs. Ask the backend to
+            # select its own pages when the cache layout rules it out.
+            return None, None
         return top, result

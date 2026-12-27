@@ -48,26 +48,3 @@ def score_local(query, pages, score, table, lengths, bound):
         int(table.stride(0)),
         _current_stream(),
     )
-
-
-def select_local(score, lengths, top):
-    """Select from the local scores when the attention prologue is unfused."""
-    from .kernels.index_select import (
-        compile_top16_indices_wave4,
-    )
-
-    run_compiled(
-        compile_top16_indices_wave4(),
-        score.data_ptr(),
-        int(score.stride(0)),
-        int(score.stride(1)),
-        score.shape[-1],
-        lengths.data_ptr(),
-        8,
-        top.data_ptr(),
-        int(top.stride(0)),
-        int(top.stride(1)),
-        score.shape[1],
-        1,
-        _current_stream(),
-    )
