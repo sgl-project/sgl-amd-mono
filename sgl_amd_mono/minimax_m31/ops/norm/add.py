@@ -19,8 +19,8 @@ def _add_rmsnorm_kernel():
 
 
 @functools.cache
-def _add_rmsnorm_mxfp8_kernel():
-    return _add_rmsnorm_mxfp8.compile_add_rmsnorm_mxfp8()
+def _add_rmsnorm_mxfp8_kernel(tiled: bool):
+    return _add_rmsnorm_mxfp8.compile_add_rmsnorm_mxfp8(tiled)
 
 
 def _f32_bits(v: float) -> int:
@@ -89,20 +89,23 @@ def gemma_add_rmsnorm_mxfp8(
     code_tile_rows: int,
     q_out: torch.Tensor | None = None,
     scale_out: torch.Tensor | None = None,
+    res_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``mxfp8_norm_quant.gemma_add_rmsnorm_mxfp8_quant`` with AITER-layout scales and tiled codes (``code_tile_rows``
-    > 0) bit for bit: (codes, scales, x + residual), padding rows untouched."""
+    """Return MXFP8 codes, shuffled E8M0 scales and the residual. A zero tile selects row-major codes."""
+    assert add_rmsnorm_ok(x, residual, weight) and weight.shape == (H,)
+    assert x.device == residual.device == weight.device
     m = x.shape[0]
-    assert code_tile_rows > 0 and code_tile_rows % 16 == 0
-    rows = (m + code_tile_rows - 1) // code_tile_rows * code_tile_rows
+    assert code_tile_rows >= 0 and code_tile_rows % 16 == 0
+    tile = code_tile_rows or 1
+    rows = (m + tile - 1) // tile * tile
     q = _out_or_empty(q_out, (rows, H), torch.float8_e4m3fn, x.device)
     scale = _out_or_empty(
         scale_out, ((rows + 31) // 32 * 32, H // 32), torch.uint8, x.device
     )
-    res_out = torch.empty((m, H), dtype=x.dtype, device=x.device)
+    res_out = _out_or_empty(res_out, (m, H), x.dtype, x.device)
     if m:
         run_compiled(
-            _add_rmsnorm_mxfp8_kernel(),
+            _add_rmsnorm_mxfp8_kernel(code_tile_rows > 0),
             x.data_ptr(),
             residual.data_ptr(),
             weight.data_ptr(),
@@ -134,13 +137,6 @@ def warmup_add_rmsnorm_mxfp8(device=None) -> None:
     torch.accelerator.synchronize()
 
 
-@functools.cache
-def _add_rmsnorm_mxfp8_row_major_kernel():
-    from .kernels.add_mxfp8_row_major import compile_add_rmsnorm_mxfp8_row_major
-
-    return compile_add_rmsnorm_mxfp8_row_major()
-
-
 def gemma_add_rmsnorm_mxfp8_row_major(
     x,
     residual,
@@ -150,40 +146,11 @@ def gemma_add_rmsnorm_mxfp8_row_major(
     scale_out=None,
     res_out=None,
 ):
-    """``gemma_add_rmsnorm_mxfp8`` with row-major codes (the tiled norm's arithmetic at every M): (codes, scales,
-    residual out); AITER-layout scales, scale padding untouched."""
-    assert add_rmsnorm_ok(x, residual, weight) and weight.shape == (H,)
-    assert x.device == residual.device == weight.device
-    m = x.shape[0]
-    q = _out_or_empty(q_out, (m, H), torch.float8_e4m3fn, x.device)
-    scale = _out_or_empty(
-        scale_out, ((m + 31) // 32 * 32, H // 32), torch.uint8, x.device
+    return gemma_add_rmsnorm_mxfp8(
+        x, residual, weight, eps, 0, q_out, scale_out, res_out
     )
-    res = _out_or_empty(res_out, (m, H), torch.bfloat16, x.device)
-    if m:
-        run_compiled(
-            _add_rmsnorm_mxfp8_row_major_kernel(),
-            x.data_ptr(),
-            residual.data_ptr(),
-            weight.data_ptr(),
-            q.data_ptr(),
-            scale.data_ptr(),
-            res.data_ptr(),
-            res.data_ptr(),
-            q.numel(),
-            scale.numel(),
-            m,
-            x.stride(0),
-            residual.stride(0),
-            H,
-            H,
-            _f32_bits(eps),
-            torch.cuda.current_stream(),
-        )
-    return q, scale, res
 
 
-@functools.cache
 def code_tile_rows_for(rows: int, gemm_weight: torch.Tensor) -> int:
     """The code layout the MXFP8 GEMM of ``gemm_weight`` (gemm.common.gemm, preshuffled) reads at ``rows`` rows: its
     decode row's tile, or 0 for row-major codes."""

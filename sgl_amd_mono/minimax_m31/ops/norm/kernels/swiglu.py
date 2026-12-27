@@ -14,8 +14,9 @@ does: amax over 32 columns, scale byte ``clamp(ceil(log2(amax / 448)) + 127, 0, 
 ``v_cvt_scalef32_pk_fp8_f32`` of ``act * 2^(127 - byte)`` with MODE.fp16_ovfl. Codes row-major [m, I] or in the
 decode GEMM's (16, 16) layout; scales in AITER's shuffled layout.
 
-Layout: one workgroup per row (rows spread over XCDs in contiguous runs), 6 waves; thread t holds output
-columns 8t .. 8t + 7, so a 32-column MX group is 4 lanes (quad DPP amax)."""
+One or six independent workgroups cover a row.
+Thread t owns eight columns; each 32-column MX group stays within four adjacent lanes.
+The XCD mapping deals out pieces; the activation and quantization order is unchanged."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -29,7 +30,7 @@ from ...common.device import (
     _codes,
     _set_fp16_ovfl,
 )
-from ...common.launch import PRELOAD_HINTS
+from ...common.launch import PRELOAD_HINTSS
 from .shared import (
     _code_off,
     _e8m0,
@@ -45,17 +46,19 @@ from .shared import (
 SOURCES = kernel_sources(__name__)
 
 I = 3072  # output columns per row
-NT = I // 8  # 384 threads
-TINY = 0x00800000  # fp32 tiny, the amax floor
 FORMS = ("bf16_chain", "fp32")
 
 
-def compile_swiglu_oai_mxfp8(form: str = "bf16_chain", shuffled: bool = False):
+def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
     keyed = key_tuple(locals(), SOURCES)
     assert form in FORMS, form
-    name = f"swiglu_oai_{form}_mxfp8_{'tiled' if shuffled else 'rowmajor'}_i{I}"
+    pieces = 6 if partitioned else 1
+    threads = I // 8 // pieces
+    name = (
+        f"swiglu_oai_p{pieces}_{form}_mxfp8_{'tiled' if shuffled else 'rowmajor'}_i{I}"
+    )
 
-    @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
+    @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def kernel(
         i32_m: fx.Int32,
         i32_sx: fx.Int32,  # gate_up row stride (elements)
@@ -70,7 +73,9 @@ def compile_swiglu_oai_mxfp8(form: str = "bf16_chain", shuffled: bool = False):
     ):
         _set_fp16_ovfl()
         tx = fx.thread_idx.x
-        row, live = _xcd_row(fx.block_idx.x, i32_m)
+        item, live = _xcd_row(fx.block_idx.x, i32_m * pieces)
+        row = item // pieces
+        tx = tx + (item % pieces) * threads
         if live:
             xr = buffer_ops.create_buffer_resource_from_addr(
                 arg_x + fx.Int64(row) * fx.Int64(i32_sx * 2), num_records_bytes=4 * I
@@ -121,7 +126,7 @@ def compile_swiglu_oai_mxfp8(form: str = "bf16_chain", shuffled: bool = False):
                 )
 
     @flyc.jit
-    def launch_swiglu_oai_mxfp8(
+    def launch(
         arg_x: fx.Int64,
         arg_q: fx.Int64,
         arg_s: fx.Int64,
@@ -147,9 +152,11 @@ def compile_swiglu_oai_mxfp8(form: str = "bf16_chain", shuffled: bool = False):
             i32_beta,
             i32_limit,
         ).launch(
-            grid=(fx.Int64(_xcd_grid(i32_m)), 1, 1), block=(NT, 1, 1), stream=stream
+            grid=(fx.Int64(_xcd_grid(i32_m * pieces)), 1, 1),
+            block=(threads, 1, 1),
+            stream=stream,
         )
 
-    launch_swiglu_oai_mxfp8.kernel_name = name
-    launch_swiglu_oai_mxfp8.compile_hints = PRELOAD_HINTS
-    return launch_swiglu_oai_mxfp8
+    launch.kernel_name = name
+    launch.compile_hints = PRELOAD_HINTSS
+    return launch

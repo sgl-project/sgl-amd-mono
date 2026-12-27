@@ -6,7 +6,6 @@ import torch.distributed as dist
 
 from ..gemm.gate_up import mxfp8_gateup_swiglu_bf16, warmup_mxfp8_gateup_swiglu_bf16
 from ..gemm.linear import prequant_code_tile_rows
-from ..norm.rms import gemma_rmsnorm_mxfp8, warmup_gemma_rmsnorm_mxfp8
 from ..norm.swiglu import swiglu_oai_mxfp8, warmup_swiglu_oai_mxfp8
 from .reduce_norm import Bf16ArNormComm
 from .reduce_residual import peer_blocker
@@ -34,7 +33,6 @@ class DraftBlock:
         device = self.weight.device
         self.comm.warm_up(self.weight, self.eps)
         warmup_swiglu_oai_mxfp8(device=device, forms=("bf16_chain",))
-        warmup_gemma_rmsnorm_mxfp8(device=device)
         codes = torch.zeros((16, 6144), dtype=torch.float8_e4m3fn, device=device)
         scales = torch.full((32, 192), 127, dtype=torch.uint8, device=device)
         warmup_mxfp8_gateup_swiglu_bf16(
@@ -57,10 +55,6 @@ class DraftBlock:
         ):
             return "expected local BF16 draft partials and residuals"
         return None
-
-    def normalize(self, x, weight, eps, projection):
-        tile = prequant_code_tile_rows(x.shape[0], *projection.weight.shape)
-        return gemma_rmsnorm_mxfp8(x, weight, eps, tile)
 
     def __call__(self, partial, residual, weight, eps, projection=None):
         if projection is None:

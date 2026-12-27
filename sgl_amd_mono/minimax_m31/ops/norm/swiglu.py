@@ -8,20 +8,9 @@ import struct
 import torch
 
 from ..common.launch import run_compiled
-from .kernels import swiglu as _kernel
-from .kernels import swiglu_partitioned as _partitioned
+from .kernels.swiglu import I, compile_swiglu_oai_mxfp8
 
-I = _kernel.I
-
-
-@functools.cache
-def _get_kernel(form: str, shuffled: bool, partitioned: bool = False):
-    compiler = (
-        _partitioned.compile_swiglu_oai_mxfp8_partitioned
-        if partitioned
-        else _kernel.compile_swiglu_oai_mxfp8
-    )
-    return compiler(form, shuffled)
+_get_kernel = functools.cache(compile_swiglu_oai_mxfp8)
 
 
 def _f32_bits(v: float) -> int:

@@ -1,20 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Residual add + Gemma RMSNorm + MXFP8 (1x32, E8M0) quant, FlyDSL (gfx950): bit for bit
-``mxfp8_norm_quant._gemma_add_rmsnorm_mxfp8_quant_kernel`` at hidden 6144 (BLOCK_N 8192, 8 warps), codes in the decode
-GEMM's (16, 16) layout, AITER's shuffled scales.
+"""Residual add, Gemma RMSNorm and MXFP8 quantization for 6144 columns.
 
-Triton's lane map: thread t holds columns 8 t .. 8 t + 7 and, for t < 256, 4096 + 8 t .., so the sum of squares keeps
-its order (16 squares in sequence, the wave tree, the 8 wave sums xor 4 / 2 / 1); a 32-column group is 4 lanes. Scale
-2^ceil(log2(RN(amax / 448))) clamped to E8M0 [0, 254], codes by v_cvt_scalef32_pk_fp8_f32 with MODE.fp16_ovfl set, as
-Triton emits them. One barrier: the weight loads go out with x and r, every wave folds the wave sums itself, and lane
-pairs swap 8-byte halves by DPP to store whole 16-byte code pieces (Triton: five barriers, two LDS transposes). Each
-XCD takes a contiguous run of rows (``xcd_row``): a code tile's pieces of 16 rows share cache lines, written from one
-L2 instead of eight."""
+Each thread processes 8 adjacent columns and up to 8 more at offset 4096.
+Keep the Triton reduction tree for both layouts. Only the code stores differ.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -40,7 +34,6 @@ from ...common.launch import PRELOAD_HINTS
 SOURCES = kernel_sources(__name__)
 
 NW = 8
-TINY = 0x00800000  # fp32 tiny, the amax floor
 NT = 2  # buffer store cache policy: non-temporal
 
 
@@ -49,9 +42,9 @@ def _block_sum(w):
     return ((w[0] + w[4]) + (w[2] + w[6])) + ((w[1] + w[5]) + (w[3] + w[7]))
 
 
-def compile_add_rmsnorm_mxfp8():
+def compile_add_rmsnorm_mxfp8(tiled: bool):
     keyed = key_tuple(locals(), SOURCES)
-    name = "gemma_add_rmsnorm_mxfp8_tiled_h6144"
+    name = f"gemma_add_rmsnorm_mxfp8_{'tiled' if tiled else 'row_major'}_h6144"
 
     @fx.struct
     class Shared:
@@ -70,7 +63,7 @@ def compile_add_rmsnorm_mxfp8():
         arg_w: fx.Int64,  # norm weight [H] bf16
         arg_res: fx.Int64,  # residual out [m, H] bf16, row stride i32_so
         arg_aux: fx.Int64,  # unused, kept in the launch ABI
-        arg_q: fx.Int64,  # codes e4m3, (16, 16) tiles of 16 rows
+        arg_q: fx.Int64,  # E4M3 codes, tiled or row-major
         arg_s: fx.Int64,  # scales u8, AITER layout
         i64_q_bytes: fx.Int64,
         i64_s_bytes: fx.Int64,
@@ -147,29 +140,38 @@ def compile_add_rmsnorm_mxfp8():
                 sb, rescale = _e8m0(y)
                 codes.append(_codes(y, rescale))
                 sbs.append(fx.Int32(sb.to(fx.Int32)))
-            # lane pairs: the even lane stores chunk 0's 16 columns, the odd chunk 1's
-            odd = (lane & 1) == 1
-            recv = swap_xor1(
-                [odd.select(codes[0][i], codes[1][i]) for i in range_constexpr(2)]
-            )
-            piece = Vec.from_elements(
-                [
-                    odd.select(recv[0], codes[0][0]),
-                    odd.select(recv[1], codes[0][1]),
-                    odd.select(codes[1][0], recv[0]),
-                    odd.select(codes[1][1], recv[1]),
-                ],
-                fx.Int32,
-            )
-            p = tx // 2 + odd.select(fx.Int32(256), fx.Int32(0))  # 16-column piece
-            # nt: these 16-byte pieces of 16 rows' lines are read by the next GEMM only
-            buffer_ops.buffer_store(
-                piece,
-                qr,
-                _code_off(row, p) // 4,
-                mask=((lane & 1) == 0) | has1,
-                cache_modifier=NT,
-            )
+            if const_expr(tiled):
+                # lane pairs: the even lane stores chunk 0's 16 columns, the odd chunk 1's
+                odd = (lane & 1) == 1
+                recv = swap_xor1(
+                    [odd.select(codes[0][i], codes[1][i]) for i in range_constexpr(2)]
+                )
+                piece = Vec.from_elements(
+                    [
+                        odd.select(recv[0], codes[0][0]),
+                        odd.select(recv[1], codes[0][1]),
+                        odd.select(codes[1][0], recv[0]),
+                        odd.select(codes[1][1], recv[1]),
+                    ],
+                    fx.Int32,
+                )
+                p = tx // 2 + odd.select(fx.Int32(256), fx.Int32(0))  # 16-column piece
+                # nt: these 16-byte pieces of 16 rows' lines are read by the next GEMM only
+                buffer_ops.buffer_store(
+                    piece,
+                    qr,
+                    _code_off(row, p) // 4,
+                    mask=((lane & 1) == 0) | has1,
+                    cache_modifier=NT,
+                )
+            else:
+                for c in range_constexpr(2):
+                    buffer_ops.buffer_store(
+                        Vec.from_elements(codes[c], fx.Int32),
+                        qr,
+                        row * (H // 4) + tx * 2 + c * 1024,
+                        mask=masks[c],
+                    )
             # one lane per 32-column group stores its scale byte
             q4 = lane % 4
             g = tx // 4 + (q4 == 1).select(fx.Int32(128), fx.Int32(0))
