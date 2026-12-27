@@ -36,12 +36,6 @@ SLOTS = 2
 _ALIGN = 256
 
 
-@functools.cache
-def _kernels():
-    k = _kernel
-    return k.compile_publish(), k.compile_fence_publish(), k.compile_sum4()
-
-
 class _IpcHandle(ctypes.Structure):
     _fields_ = [("reserved", ctypes.c_char * 64)]
 
@@ -147,14 +141,11 @@ class Pools:
         # per set: the sequence (the flag's next value) and the phase count
         self.seq = [0] * sets
         self.phase = [0] * sets
-        publish, self.fence_publish, _ = _kernels()
-        stream = torch.cuda.current_stream(device)
-        # the flag word and the ticket counter of every set start at 0
+        self.fence_publish = _kernel.compile_fence_publish()
+        # The allocator zeroed and synchronized the uncached flags and tickets
+        # before publishing the IPC handle. Each guard starts 16 bytes later.
         for s in range(sets):
             ipc.prepare(rank, self.flag_ptrs, device, s * _kernel.FLAG_STRIDE + 16)
-            base = self.flag_ptrs[rank] + _kernel.FLAG_STRIDE * s
-            run_compiled(publish, base, 0, stream)
-            run_compiled(publish, base + 4, 0, stream)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
         logger.info(

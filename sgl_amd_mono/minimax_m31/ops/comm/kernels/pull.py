@@ -19,6 +19,8 @@ persistent too. A reduce-scatter pulls the four blocks into local staging and
 differs by up to 0.25).
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
@@ -67,29 +69,7 @@ def _flag_read(addr_i64):
     )
 
 
-def compile_publish():
-    """The flag word <- value (a system-coherent store): the init's zeroing of
-    the flags and ticket counters."""
-    keyed = key_tuple(locals(), SOURCES)
-
-    @flyc.kernel(name="pull_collectives_ranks4_publish", known_block_size=[64, 1, 1])
-    def kernel(arg_flag: fx.Int64, i32_seq: fx.Int32):
-        fr = buffer_ops.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
-        buffer_ops.buffer_store(
-            i32_seq, fr, 0, mask=fx.thread_idx.x == 0, cache_modifier=SYS
-        )
-
-    @flyc.jit
-    def launch(arg_flag: fx.Int64, i32_seq: fx.Int32, stream: fx.Stream):
-        _ = keyed
-        kernel(arg_flag, i32_seq).launch(
-            grid=(1, 1, 1), block=(64, 1, 1), stream=stream
-        )
-
-    launch.kernel_name = "pull_collectives_ranks4_publish"
-    return launch
-
-
+@functools.cache
 def compile_fence_publish():
     """Fence + publish in one launch: every workgroup releases its XCD's L2 (the
     producers' dirty lines reach memory), takes a ticket on the counter word next
@@ -123,6 +103,7 @@ def compile_fence_publish():
     return launch
 
 
+@functools.cache
 def compile_sum4():
     """The reduce-scatter's second step after the pull into staging: out =
     bf16(sum in fp32, rank order 0..3, of the four local bf16 blocks)."""

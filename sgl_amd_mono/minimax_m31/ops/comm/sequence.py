@@ -157,11 +157,11 @@ class SdmaSeqParallelHandoffs:
 
     @staticmethod
     def _kernels():
+        from .kernels.pull import compile_sum4
         from .kernels.pull_unpack_q2048_shuffled import _kernel
-        from .pull_host import _kernels
         from .pull_slots4_host import _stage_rows
 
-        return _kernel(_UNPACK_WGS, False), _stage_rows(), _kernels()[-1]
+        return _kernel(_UNPACK_WGS, False), _stage_rows(), compile_sum4()
 
     def _warm_transport(self) -> None:
         """Compile the local kernels the SDMA phases launch (zero payloads, no collective)."""

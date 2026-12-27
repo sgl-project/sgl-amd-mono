@@ -16,6 +16,7 @@ import torch.distributed as dist
 from ..common import hip_runtime as ops
 from ..common import peers as ipc
 from ..common.launch import run_compiled
+from .kernels.pull import compile_sum4
 from .kernels.pull_bf16_stage import compile_bf16_stage
 from .kernels.pull_device_sequence import (
     compile_device_fence_publish,
@@ -27,7 +28,7 @@ from .kernels.pull_slots4_stage_pull_unroll4 import (
     compile_slots4_stage_pull_unroll4,
 )
 from .kernels.pull_slots4_stage_rows import compile_slots4_stage_rows
-from .pull_host import WORLD, Pools, _kernels, exchange
+from .pull_host import WORLD, Pools, exchange
 
 H = 6144
 MAX_ROWS = 32768
@@ -70,7 +71,7 @@ class SlotsReduceScatterComm:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=cpu_group)
         self.stage_pull, self.publish, self.pull = _slots4_kernels()
-        self.sum4 = _kernels()[-1]
+        self.sum4 = compile_sum4()
         self.pull32 = compile_device_pull(32)
         self.direct_push_128 = _direct_push(128)
         self.direct_push_256 = _direct_push(256)
