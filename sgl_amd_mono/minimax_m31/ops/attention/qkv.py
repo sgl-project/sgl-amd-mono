@@ -17,7 +17,6 @@ from . import pages
 from .kernels import qkv as _kernel
 from .kernels import qkv_cooperative as _cooperative
 from .kernels import qkv_fused_large as _fused_large
-from .kernels import qkv_k_waves as _k_waves
 from .kernels import qkv_reduce_insert as _reduce_insert
 from .kernels import qkv_writer as writer
 
@@ -34,11 +33,6 @@ def _fused_launcher(pairs: int):
 @functools.cache
 def _cooperative_launcher(rows: int):
     return _cooperative.compile_qkv_cooperative(rows)
-
-
-@functools.cache
-def _k_wave_launcher(rows: int):
-    return _k_waves.compile_qkv_k_waves(rows)
 
 
 _COUNTER_SETS = 512  # eager streams and retained graph captures per device; each graph shares its set serially
@@ -153,14 +147,14 @@ def _fused(
         dtype=torch.float32,
         device=activation.device,
     )
+    if m <= 16:
+        launcher = _fused_launcher(4 if m <= 8 else 8)
+    elif m <= 64:
+        launcher = _cooperative_launcher((m + 15) // 16 * 16)
+    else:
+        launcher = _cooperative_launcher(144 if m <= 144 else 192)
     run_compiled(
-        (
-            _fused_launcher(4 if m <= 8 else 8)
-            if m <= 16
-            else _cooperative_launcher((m + 15) // 16 * 16)
-            if m <= 64
-            else _k_wave_launcher(144 if m <= 144 else 192)
-        ),
+        launcher,
         activation.data_ptr(),
         weight.data_ptr(),
         activation_scale.data_ptr(),
@@ -292,10 +286,8 @@ def warmup_sglang(device: torch.device) -> None:
     _counters(device)
     for pairs in (4, 8):
         _fused_launcher(pairs)
-    for rows in (32, 48, 64):
+    for rows in (32, 48, 64, 144, 192):
         _cooperative_launcher(rows)
-    for rows in (144, 192):
-        _k_wave_launcher(rows)
     for tp, sk in ((1, 3), (2, 2), (1, 2)):
         _reduce_launcher(tp, sk)
     for cfg in ((2, 3, True), (3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
