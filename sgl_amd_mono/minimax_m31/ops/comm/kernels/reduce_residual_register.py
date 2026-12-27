@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""TP4 all-reduce + residual add + Gemma RMSNorm, bf16 out, two-stage on staged inputs, one row per workgroup kept in
-registers, eager or in graphs.
+"""Four-rank BF16 all-reduce, residual and Gemma RMSNorm.
 
-A puller stages its partial row before it signals the reducer; the reducer publishes the sum and every rank norms it
-with ``add_rmsnorm``'s 12-wave lane map. ``wave_handoffs``: per-wave flags instead of workgroup barriers;
-``scoped_ftz``: hardware FP32 FTZ around the rank sum instead of software flushes."""
+Read registered graph inputs directly. Eager calls stage each partial
+before arrival. Only the rank sum uses flush-to-zero arithmetic.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -34,7 +33,7 @@ from .reduce_residual_common import (
     _spin,
     _sum4_hardware_ftz,
 )
-from .shared import _flag_store, sel4, sum4, unrotate
+from .shared import _flag_store, load_ptrs, sel4, sum4, unrotate
 
 SOURCES = kernel_sources(__name__)
 
@@ -89,13 +88,20 @@ NT = 64 * NW
 ROWB = H * 2
 
 
-def compile_ar_add_rmsnorm_register(wave_handoffs=False, scoped_ftz=True):
+def compile_ar_add_rmsnorm_register(
+    wave_handoffs=False, scoped_ftz=True, *, registered=False
+):
+    assert not registered or scoped_ftz
     keyed = key_tuple(locals(), SOURCES)
+    stage_offset = 0 if registered else STG_OFF
     name = (
         "allreduce_register_ranks4_gemma_add_rmsnorm_h6144"
         + ("_wave" if wave_handoffs else "_block")
         + ("_ftz" if scoped_ftz else "_soft")
     )
+
+    if registered:
+        name += "_peer"
 
     @fx.struct
     class Shared:
@@ -163,19 +169,27 @@ def compile_ar_add_rmsnorm_register(wave_handoffs=False, scoped_ftz=True):
                     )
                 )
 
-            local = row(
-                arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), 0, fx.Boolean(True)
-            )
-            stg = buffer_ops.create_buffer_resource_from_addr(
-                mine + STG_OFF + rowoff, num_records_bytes=ROWB
-            )
-            buffer_ops.buffer_store(local, stg, off, mask=puller, cache_modifier=SYS)
-            fx.rocdl.s_waitcnt(vmcnt=0)
+            if const_expr(registered):
+                xs = load_ptrs(arg_x)
+                local = row(sel4(me, *xs) + rowoff, 0, reducer)
+            else:
+                xs = bs
+                local = row(
+                    arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), 0, fx.Boolean(True)
+                )
+                stg = buffer_ops.create_buffer_resource_from_addr(
+                    mine + STG_OFF + rowoff, num_records_bytes=ROWB
+                )
+                buffer_ops.buffer_store(
+                    local, stg, off, mask=puller, cache_modifier=SYS
+                )
+                fx.rocdl.s_waitcnt(vmcnt=0)
             if const_expr(wave_handoffs):
                 register_arrive(*bs, c, me, rw, wave, e, puller)
                 register_wait_pullers(mine, me, rw, wave, e, reducer)
             else:
-                fx.gpu.barrier()
+                if const_expr(not registered):
+                    fx.gpu.barrier()
                 register_arrive(*bs, c, me, rw, fx.Int32(0), e, puller & (wave == 0))
                 register_wait_pullers(
                     mine, me, rw, fx.Int32(0), e, reducer & (wave == 0)
@@ -186,8 +200,8 @@ def compile_ar_add_rmsnorm_register(wave_handoffs=False, scoped_ftz=True):
             rot = wave % (WORLD - 1)
             peer = [
                 row(
-                    sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs)
-                    + STG_OFF
+                    sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *xs)
+                    + stage_offset
                     + rowoff,
                     SYS,
                     reducer,

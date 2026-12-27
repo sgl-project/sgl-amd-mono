@@ -38,11 +38,9 @@ from ..common.launch import run_compiled
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_mxfp8_oneshot as _oneshot8
 from .kernels import reduce_residual_mxfp8_oneshot_pull_ack as _oneshot8_ack
-from .kernels import reduce_residual_mxfp8_pull as _pull8
 from .kernels import reduce_residual_mxfp8_register as _register8
 from .kernels import reduce_residual_oneshot as _oneshot
 from .kernels import reduce_residual_oneshot_pull_ack as _oneshot_ack
-from .kernels import reduce_residual_pull as _pull
 from .kernels import reduce_residual_register as _register
 from .kernels import reduce_residual_stream as _stream
 from .reduce_residual_host import MAX_DECODE_ROWS, WORLD, ArNormComm, H, exchange
@@ -94,7 +92,7 @@ def _register8_kernel(wave: bool, scoped: bool):
 
 @functools.cache
 def _pull_kernel(wave: bool):
-    return _pull.compile_ar_add_rmsnorm_pull(wave)
+    return _register.compile_ar_add_rmsnorm_register(wave, True, registered=True)
 
 
 @functools.lru_cache(maxsize=None)
@@ -139,7 +137,7 @@ def _mxfp8_stream_int8_kernel(rpw: int, use_e8m0: bool, owned_res: bool = True):
 
 @functools.cache
 def _pull8_kernel(wave: bool):
-    return _pull8.compile_ar_add_rmsnorm_mxfp8_pull(wave)
+    return _register8.compile_ar_add_rmsnorm_mxfp8_register(wave, True, registered=True)
 
 
 class StagedArNormComm:

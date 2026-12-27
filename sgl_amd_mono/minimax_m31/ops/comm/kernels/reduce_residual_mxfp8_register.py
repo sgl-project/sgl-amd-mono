@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""TP4 all-reduce + residual add + Gemma RMSNorm + MXFP8 quant (tiled codes), register two-stage, eager or in graphs
-(staged inputs, no registration): one bf16 partial per rank, fixed rank order, ``add_rmsnorm_mxfp8``'s tiled norm and
-quant, wave or workgroup hand-offs on ``ar_add_rmsnorm_register``'s flags."""
+"""Four-rank reduction, residual, Gemma RMSNorm and tiled MXFP8 output.
+
+The graph passes a table of registered inputs. Eager callers must stage a
+partial in a peer-visible slot before signalling the reducer. Both use the
+same flag protocol, rank order, rounding and norm.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -42,7 +45,7 @@ from .reduce_residual_register import register_arrive as arrive_wave
 from .reduce_residual_register import register_publish as publish_wave
 from .reduce_residual_register import register_wait_pullers as wait_pullers_wave
 from .reduce_residual_register import register_wait_reduced as wait_reduced_wave
-from .shared import sel4, sum4, unrotate
+from .shared import load_ptrs, sel4, sum4, unrotate
 
 SOURCES = kernel_sources(__name__)
 
@@ -51,10 +54,14 @@ NT = 64 * NW
 ROWB = H * 2
 
 
-def compile_ar_add_rmsnorm_mxfp8_register(wave_handoffs=False, scoped_ftz=False):
+def compile_ar_add_rmsnorm_mxfp8_register(
+    wave_handoffs=False, scoped_ftz=False, *, registered=False
+):
     """One row per workgroup; ``scoped_ftz``: the rank sum flushes denormals with the hardware FP32 mode instead of
     software masks (same bits)."""
+    assert not registered or scoped_ftz
     keyed = key_tuple(locals(), SOURCES)
+    stage_offset = 0 if registered else STG_OFF
     R = 1
     name = (
         "allreduce_register_"
@@ -62,6 +69,9 @@ def compile_ar_add_rmsnorm_mxfp8_register(wave_handoffs=False, scoped_ftz=False)
         + "ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"
         + ("_wave_handoffs" if wave_handoffs else "")
     )
+
+    if registered:
+        name += "_peer"
 
     @fx.struct
     class Shared:
@@ -74,7 +84,7 @@ def compile_ar_add_rmsnorm_mxfp8_register(wave_handoffs=False, scoped_ftz=False)
         i32_me: fx.Int32,
         i32_sr: fx.Int32,  # residual row stride (elements, a multiple of 8)
         i32_sx: fx.Int32,
-        arg_x: fx.Int64,  # [rows, H] bf16 partial, stride i32_sx
+        arg_x: fx.Int64,  # BF16 partial or four captured peer pointers
         arg_b0: fx.Int64,  # the ranks' flag + reduced-row + staging buffers
         arg_b1: fx.Int64,
         arg_b2: fx.Int64,
@@ -167,19 +177,33 @@ def compile_ar_add_rmsnorm_mxfp8_register(wave_handoffs=False, scoped_ftz=False)
                         cache_modifier=cm,
                     )
 
-            def local_row(r):
-                return row(arg_x + fx.Int64(rws[r]) * fx.Int64(i32_sx * 2), 0, oks[r])
+            if const_expr(registered):
+                xs = load_ptrs(arg_x)
+                local = [
+                    row(sel4(me, *xs) + rowoffs[r], 0, reducer & oks[r])
+                    for r in range_constexpr(R)
+                ]
+            else:
+                xs = bs
 
-            local = [local_row(r) for r in range_constexpr(R)]
-            # a puller stages its partials (write-through) before it arrives
-            for r in range_constexpr(R):
-                store_row(local[r], mine + STG_OFF + rowoffs[r], puller & oks[r], SYS)
-            fx.rocdl.s_waitcnt(vmcnt=0)
+                def local_row(r):
+                    return row(
+                        arg_x + fx.Int64(rws[r]) * fx.Int64(i32_sx * 2), 0, oks[r]
+                    )
+
+                local = [local_row(r) for r in range_constexpr(R)]
+                # a puller stages its partials (write-through) before it arrives
+                for r in range_constexpr(R):
+                    store_row(
+                        local[r], mine + STG_OFF + rowoffs[r], puller & oks[r], SYS
+                    )
+                fx.rocdl.s_waitcnt(vmcnt=0)
             if const_expr(wave_handoffs):
                 arrive_wave(*bs, c, me, rw0, wave, e, puller)
                 wait_pullers_wave(mine, me, rw0, wave, e, reducer)
             else:
-                fx.gpu.barrier()
+                if const_expr(not registered):
+                    fx.gpu.barrier()
                 arrive_wave(*bs, c, me, rw0, fx.Int32(0), e, puller & (wave == 0))
                 wait_pullers_wave(mine, me, rw0, fx.Int32(0), e, reducer & (wave == 0))
                 fx.gpu.barrier()
@@ -189,8 +213,8 @@ def compile_ar_add_rmsnorm_mxfp8_register(wave_handoffs=False, scoped_ftz=False)
             peer = [
                 [
                     row(
-                        sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs)
-                        + STG_OFF
+                        sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *xs)
+                        + stage_offset
                         + rowoffs[r],
                         SYS,
                         reducer & oks[r],
