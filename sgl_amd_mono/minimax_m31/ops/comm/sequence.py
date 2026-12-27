@@ -1,34 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""``SeqParallelHandoffs`` with the bytes moved by SDMA pushes (``collectives/sdma_push_ranks4``): the same phases and
-the same outputs bit for bit, with no collective on the CUs. Every phase method takes ``between``, called after a
-push is armed and before its wait: a DBO microbatch passes its yield, so the other microbatch computes while the
-engines copy; a single batch passes nothing and waits at once.
+"""Sequence-parallel prefill using SDMA for two overlapping microbatches.
 
-Per layer, as ``SeqParallelHandoffs`` (``comm/sequence_handoffs.py``), with the same local kernels:
+Each lane owns its buffers, copy engines and handoff sequence. An exchange
+arms the transfer, yields to the other microbatch, then waits before use.
+The dense path gathers packed codes. The expert path exchanges the compact
+routing payload and reduces the results into the next QKV projection.
 
-1. ``input_gather``: the quantizer on this rank's rows, pushed into every peer's codes region.
-2. ``attention_moe`` / ``attention_dense``: the pack (``mxfp8_pack_q2048``) into a send buffer, block p pushed to
-   peer p's all-to-all region; the unpack (``pull_unpack_q2048_shuffled`` without its publication, reading the local
-   region; its flag reads see an always-ready word); o_proj_full, the norm (+ the MoE preparation, its compact payload
-   pushed; dense: ``gemma_add_rmsnorm_mxfp8_row_major`` writes this rank's slot of the codes region, pushed from
-   there).
-3. ``ffn_norm_gather``: MoE: ``slots4_stage_rows`` (slot sum + shared) into a stage buffer, block p pushed to peer p's
-   reduce-scatter region, this rank's block copied in, ``sum4_add_rmsnorm_mxfp8`` on the region writes this rank's
-   slot of the codes region, pushed from there. Dense: the partial's blocks pushed, the four-pointer ``sum4``, the
-   norm into the codes slot, pushed.
-4. ``ffn_reduce_scatter`` and ``gather``: as ``comm/sequence_handoffs.py``; ``gather`` returns a copy (its regions are reused).
-
-Region reuse (``SdmaPush``'s contract): a region's consumer on this rank runs before this rank's next push, and
-every peer waits for that push before it pushes into the region again, since every phase gathers from every rank.
-Two pushes into one region need a phase in between (its push follows the first one's consumer): ``gather`` alternates
-between two regions of its own, since two gathers come in a row (the final output and an aux hidden state) and the
-last layer's reduce-scatter comes right before them (sharing its region raced: a peer's gather landed before this
-rank's sum read it).
-
-Memory per instance (``max_tokens`` 16384, 4096 rows per rank): ~0.86 GB of regions, plus the stage buffer of the
-step. One instance per DBO microbatch (their regions must differ); every rank calls the phases of an instance in the
-same order.
+A region is safe to reuse after an intervening exchange with every peer.
+Final output and DSpark gathers can run consecutively, so they alternate
+between two dedicated regions separate from the last reduce-scatter.
 """
 
 import functools
@@ -98,13 +79,6 @@ def _noop():
 
 
 _INT8_RS_ROWB = H + (H // 32) * 2  # 6528 B
-
-
-@functools.cache
-def _sum_norm_ptrs_kernel():
-    from .kernels.pull_sum4_add_rmsnorm_mxfp8 import compile_sum4_ptrs_add_rmsnorm_mxfp8
-
-    return compile_sum4_ptrs_add_rmsnorm_mxfp8()
 
 
 @functools.cache
@@ -201,9 +175,9 @@ class SdmaSeqParallelHandoffs:
     def _kernels():
         from .kernels.pull_unpack_q2048_shuffled import _kernel
         from .pull_host import _kernels
-        from .pull_slots4_host import _stage_rows, _sum_norm
+        from .pull_slots4_host import _stage_rows
 
-        return _kernel(_UNPACK_WGS, False), _stage_rows(), _sum_norm(), _kernels()[-1]
+        return _kernel(_UNPACK_WGS, False), _stage_rows(), _kernels()[-1]
 
     def _warm_transport(self) -> None:
         """Compile the local kernels the SDMA phases launch (zero payloads, no collective)."""
@@ -220,15 +194,6 @@ class SdmaSeqParallelHandoffs:
         w = torch.zeros(H, dtype=torch.bfloat16, device=dev)
         q = torch.empty((rows, H), dtype=_FP8, device=dev)
         s = torch.empty((rows, H // 32), dtype=torch.uint8, device=dev)
-        self._sum_norm(stage.data_ptr(), res, w, 1e-6, q, s)
-        self._sum_norm_ptrs(
-            [stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)],
-            res,
-            w,
-            1e-6,
-            q,
-            s,
-        )
         stage_i8 = self._stage_int8(slots, slots[:, 0].contiguous())
         self._sum_norm_ptrs_int8(
             [stage_i8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
@@ -325,24 +290,6 @@ class SdmaSeqParallelHandoffs:
                       total, torch.cuda.current_stream(self.device))  # fmt: skip
         return stage
 
-    def _sum_norm(self, staging_ptr: int, residual, weight, eps, q, scale):
-        """``sum4_add_rmsnorm_mxfp8`` on four contiguous bf16 slabs at ``staging_ptr`` -> codes into ``q``, scales
-        into ``scale``; returns the new residual."""
-        from ..common.launch import run_compiled
-
-        rows = residual.shape[0]
-        assert (
-            residual.shape == (rows, H)
-            and residual.dtype == torch.bfloat16
-            and residual.is_contiguous()
-        )
-        assert weight.shape == (H,) and weight.dtype == torch.bfloat16
-        res_out = torch.empty_like(residual)
-        run_compiled(self._kernels()[2], staging_ptr, residual.data_ptr(), weight.data_ptr(), q.data_ptr(),
-                      scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(), rows, H, H,
-                      struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(self.device))  # fmt: skip
-        return res_out
-
     def _stage_int8(self, slots, shared) -> torch.Tensor:
         """Slot sum + shared + block-32 BF16-scale INT8 -> ``[4 rows, 6528]`` uint8 stage buffer."""
         from ..common.launch import run_compiled
@@ -365,23 +312,6 @@ class SdmaSeqParallelHandoffs:
         run_compiled(_stage_rows_int8_kernel(), slots.data_ptr(), shared.data_ptr(), stage.data_ptr(),
                       total, torch.cuda.current_stream(self.device))  # fmt: skip
         return stage
-
-    def _sum_norm_ptrs(self, srcs: list[int], residual, weight, eps, q, scale):
-        """``sum4_ptrs_add_rmsnorm_mxfp8`` on four independent bf16 slabs -> codes into ``q``, scales into ``scale``."""
-        from ..common.launch import run_compiled
-
-        rows = residual.shape[0]
-        assert (
-            residual.shape == (rows, H)
-            and residual.dtype == torch.bfloat16
-            and residual.is_contiguous()
-        )
-        assert weight.shape == (H,) and weight.dtype == torch.bfloat16
-        res_out = torch.empty_like(residual)
-        run_compiled(_sum_norm_ptrs_kernel(), *srcs, residual.data_ptr(), weight.data_ptr(), q.data_ptr(),
-                      scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(), rows, H, H,
-                      struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(self.device))  # fmt: skip
-        return res_out
 
     def _sum_norm_ptrs_int8(self, srcs: list[int], residual, weight, eps, q, scale):
         """``sum4_ptrs_int8_add_rmsnorm_mxfp8`` on four independent 6528B/row INT8-b32 slabs."""
@@ -465,7 +395,7 @@ class SdmaSeqParallelHandoffs:
 
         out = torch.empty((rows, H), dtype=torch.bfloat16, device=self.device)
         run_compiled(
-            self._kernels()[3],
+            self._kernels()[2],
             out.data_ptr(),
             *srcs,
             rows * H * 2,
@@ -506,28 +436,6 @@ class SdmaSeqParallelHandoffs:
         return codes[me], scales[me]
 
     # -- phases --------------------------------------------------------------------------------------------------
-
-    def input_gather(self, x: torch.Tensor, between=_noop):
-        rows = x.shape[0]
-        q, s = shard_compute("input", x)
-        return self._codes_gather_from(rows, q, s, between)
-
-    def _codes_gather_from(self, rows, q, s, between):
-        """Push this rank's codes ``q`` / scales ``s`` (a tensor elsewhere) as the codes region's slot."""
-        s_off, _ = _codes_offsets(rows)
-        codes = self._region_view(CODES, 0, (WORLD * rows, H), _FP8)
-        scales = self._region_view(CODES, s_off, (WORLD * rows, H // 32), torch.uint8)
-        me = slice(self.rank * rows, (self.rank + 1) * rows)
-        codes[me].copy_(q)
-        scales[me].copy_(s)
-        self._gather_push(
-            CODES,
-            [(q.data_ptr(), 0, H), (s.data_ptr(), s_off, H // 32)],
-            rows,
-            between,
-            keep=(q, s),
-        )
-        return codes, scales
 
     def _codes_gather_slot(self, rows, between):
         """Push the codes region's own slot, already written by a local kernel."""
@@ -743,52 +651,6 @@ class SdmaSeqParallelHandoffs:
         """Block p of this rank's bf16 ``[4 rows, H]`` ``full`` -> slot ``rank`` of peer p's reduce-scatter region;
         returns the region's four slabs' addresses with this rank's own block read from ``full``."""
         return self._reduce_scatter_push_bytes(full, rows, H * 2, between)
-
-    def ffn_norm_gather(
-        self, ffn_out, residual, norm_weight, eps, between=_noop, shared_local=None
-    ):
-        rows = residual.shape[0]
-        q, s = self._codes_slot(rows)
-        if isinstance(ffn_out, tuple):
-            if shared_local is not None:
-                stage = self._stage_only_int8(ffn_out[0])
-                srcs, seq = self._reduce_scatter_push_bytes(
-                    stage, rows, _INT8_RS_ROWB, between, wait=False
-                )
-                rflags = self.t._recv_flag[RS]
-                p0, p1, p2 = self.t._other_peers
-                r = self._sum_norm_ptrs_int8_shared(
-                    srcs,
-                    shared_local,
-                    residual,
-                    norm_weight,
-                    eps,
-                    q,
-                    s,
-                    wait_flags=(rflags[p0], rflags[p1], rflags[p2]),
-                    wait_seq=seq,
-                )
-                self.t.release_held()
-            else:
-                stage = self._stage_int8(*ffn_out)
-                srcs = self._reduce_scatter_push_bytes(
-                    stage, rows, _INT8_RS_ROWB, between
-                )
-                r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)
-        else:
-            from ..norm.add import gemma_add_rmsnorm_mxfp8_row_major
-
-            assert (
-                ffn_out.dtype == torch.bfloat16
-                and ffn_out.is_contiguous()
-                and ffn_out.shape == (WORLD * rows, H)
-            )
-            summed = self._sum4(self._reduce_scatter_push(ffn_out, rows, between), rows)
-            _, _, r = gemma_add_rmsnorm_mxfp8_row_major(
-                summed, residual, norm_weight, eps, q_out=q, scale_out=s
-            )
-        codes, scales = self._codes_gather_slot(rows, between)
-        return codes, scales, r
 
     def _qkv_a2a(
         self,

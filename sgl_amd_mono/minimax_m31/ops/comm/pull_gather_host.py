@@ -7,11 +7,12 @@ import functools
 import torch
 
 from ..common.launch import run_compiled
-from .kernels.pull_bounded import compile_device_pull_bounded
 from .kernels.pull_byte_stage import compile_byte_stage
-from .kernels.pull_device_sequence import compile_device_fence_publish
+from .kernels.pull_device_sequence import (
+    compile_device_fence_publish,
+    compile_device_pull,
+)
 from .kernels.pull_multi import (
-    compile_device_pull2,
     compile_device_pull4,
     compile_device_pull6,
 )
@@ -31,7 +32,7 @@ def _gather_kernels():
     return (
         compile_byte_stage(),
         compile_device_fence_publish(),
-        compile_device_pull_bounded(),
+        compile_device_pull(),
     )
 
 
@@ -56,7 +57,6 @@ class AllGatherComm:
         self.stage_six = _stage_six()
         self.stage_four = _stage_four()
         self._pull_wgs = 64
-        self.pull2 = _pull2(self._pull_wgs)
         self.pull4 = _pull4(self._pull_wgs)
         self.pull6 = _pull6(self._pull_wgs)
 
@@ -165,19 +165,6 @@ class AllGatherComm:
                 p.rank,
                 stream,
             )
-        elif len(outs) == 2:
-            run_compiled(
-                self.pull2,
-                *(o.data_ptr() for o in outs),
-                *(off for off, _ in offsets),
-                *(n for _, n in offsets),
-                *p.pool_ptrs,
-                *p.flag_ptrs,
-                self.counter,
-                p.slot_bytes,
-                p.rank,
-                stream,
-            )
         else:
             for out, (off, n) in zip(outs, offsets):
                 run_compiled(
@@ -198,8 +185,6 @@ class AllGatherComm:
         x = torch.zeros((1, 16), device=self.device, dtype=torch.uint8)
         out = torch.empty((WORLD, 16), device=self.device, dtype=torch.uint8)
         self.all_gather([out], [x])
-        if self.pools.slot_bytes >= 512:
-            self.all_gather([torch.empty_like(out) for _ in range(2)], [x] * 2)
         if self.pools.slot_bytes >= 1024:
             self.all_gather([torch.empty_like(out) for _ in range(4)], [x] * 4)
         if self.pools.slot_bytes >= 1536:
@@ -215,11 +200,6 @@ def _stage_six():
 @functools.cache
 def _stage_four():
     return compile_stage4_publish()
-
-
-@functools.cache
-def _pull2(wgs: int):
-    return compile_device_pull2(wgs)
 
 
 @functools.cache

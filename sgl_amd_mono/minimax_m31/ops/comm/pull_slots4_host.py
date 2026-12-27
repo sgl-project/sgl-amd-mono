@@ -27,7 +27,6 @@ from .kernels.pull_slots4_stage_pull_unroll4 import (
     compile_slots4_stage_pull_unroll4,
 )
 from .kernels.pull_slots4_stage_rows import compile_slots4_stage_rows
-from .kernels.pull_sum4_add_rmsnorm_mxfp8 import compile_sum4_add_rmsnorm_mxfp8
 from .pull_host import WORLD, Pools, _kernels, exchange
 
 H = 6144
@@ -339,11 +338,6 @@ class SlotsReduceScatterComm:
 @functools.cache
 def _dense_stage():
     return compile_bf16_stage()
-
-
-@functools.cache
-def _sum_norm():
-    return compile_sum4_add_rmsnorm_mxfp8()
 
 
 @functools.cache

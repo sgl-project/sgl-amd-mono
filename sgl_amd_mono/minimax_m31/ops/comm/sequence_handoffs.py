@@ -1,39 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The hand-offs of a sequence-parallel decoder layer on four ranks (hidden 6144, 2048 attention-output columns per
-rank): the multi-kernel chains between the head-sharded parts of a layer (qkv, attention, the FFN of every token) and
-the token-sharded residual stream (rank r holds ``rows`` consecutive tokens, ``rows`` a multiple of 32).
+"""Four-rank sequence-parallel prefill with a token-sharded residual.
 
-``SeqParallelHandoffs`` owns the four communicators of ``pull_collectives_ranks4`` (and the pools of the unpacking
-all-to-all), the per-phase pool slots, the MXFP8 pack of the attention output
-(``mxfp8_pack_q2048``) and the warm-up of every kernel the phases launch (``sgl_amd_mono.minimax_m31.ops.common.warm_up.entry``). The caller
-passes tensors: this rank's rows, the layer's weights, epsilons. Per layer:
+The first layer quantizes its local input and publishes projected QKV
+directly into peer slabs. Attention exchanges heads to form each rank's
+output projection. Dense layers gather normalized codes and scales.
+Expert layers gather the compact input for all routed experts.
 
-1. ``input_gather(x)``: the first layer's normed bf16 rows -> MXFP8 codes + AITER-shuffled scales of every token
-   (``gemm/mxfp8_common``'s quantizer on the shard, then ``AllGatherComm``).
-2. ``attention_moe(attn_output, o_weight, o_scale, residual, norm_weight, eps, moe_weights)``: this rank's heads of
-   every token -> the pack into the pool slot, ``FencedAllGatherComm.all_to_all_unpack_shuffled`` (the whole o_proj
-   input of this rank's rows, scales in the GEMM's layout), o_proj_full on ``mxfp8_gemm``, ``gemma_add_rmsnorm``
-   (bf16), ``prepare_mxfp4_moe`` + its lossless compact payload, gathered (``AllGatherComm``) -> the
-   ``MoeInputCompact`` of every token for ``mxfp4_moe(..., return_partials=True)``, and the new residual shard.
-   ``attention_dense``: the same o_proj, then ``NormAllGatherComm`` (add + Gemma RMSNorm + MXFP8 quant of the fp32
-   norm + gather in one launch) -> the dense MLP's codes + scales of every token, the residual shard.
-3. ``ffn_norm_gather(ffn_out, residual, norm_weight, eps)``: the FFN output of every token (MoE: its ``(slots,
-   shared)`` partials; dense: the bf16 partial) -> the reduce-scatter (fp32 in rank order), the next layer's input
-   norm + MXFP8 quant on this rank's rows, gathered: ``SlotsReduceScatterComm.slots4_reduce_scatter_add_rmsnorm_mxfp8``
-   + ``AllGatherComm``, or the dense reduce-scatter + ``NormAllGatherComm``.
-   After the last layer ``ffn_reduce_scatter(ffn_out)`` gives this rank's summed rows for the model's final norm, and
-   ``gather(x)`` gathers bf16 rows (the normed output, an aux hidden state).
+After each FFN, reduce-scatter into the residual shard, normalize, and
+project the next QKV. The final layer skips the projection. Only final
+hidden states and DSpark features need a full BF16 gather.
 
-Every collective moves bf16 partial sums or quantized next-GEMM inputs (no quantized reduction, no atomics). The
-phases run on the caller's current stream, eagerly (the pool slots carry host-side sequence state; not inside CUDA
-graph capture); every rank calls them with the same shapes in the same order.
-
-Warm-up (root README rule 4): the communicators compile their transport kernels at construction (a collective);
-``warm_up(o_weight, o_scale, moe_weights)`` makes the first call of each compute mode (the quantizer, o_proj, o_proj +
-norm + MoE preparation, the pack, the compact partials mode of ``mxfp4_moe``), each of which compiles every variant of
-its rows range first (``ROWS``; ``sgl_amd_mono.minimax_m31.ops.common.warm_up``). The compute modes run no collective, so a rank's warm-up
-never waits for another.
+These collectives use the caller's stream and a fixed order across ranks.
+Initialize and warm all communicators before the first eager prefill.
 """
 
 import torch
@@ -396,18 +375,6 @@ class SeqParallelHandoffs:
     def _gathered(self, rows: int, cols: int, dtype: torch.dtype) -> torch.Tensor:
         return torch.empty((WORLD * rows, cols), dtype=dtype, device=self.device)
 
-    def input_gather(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """This rank's normed bf16 rows ``[rows, H]`` -> MXFP8 codes ``[4 rows, H]`` e4m3 + AITER-shuffled scales
-        ``[4 rows, H / 32]`` of every token (the quantizer of the non-SP first layer, gathered)."""
-        rows = x.shape[0]
-        codes, scales = (
-            self._gathered(rows, H, _FP8),
-            self._gathered(rows, H // 32, torch.uint8),
-        )
-        q, s = shard_compute("input", x)
-        self.ag.all_gather([codes, scales], [q, s])
-        return codes, scales
-
     def _unpacked(
         self, attn_output: torch.Tensor, rows: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -515,43 +482,8 @@ class SeqParallelHandoffs:
         )
         return codes, scales, r
 
-    def ffn_norm_gather(self, ffn_out, residual, norm_weight, eps, shared_local=None):
-        """The FFN output of every token (MoE: ``(slots [4 rows, 4, H], shared [4 rows, H])``; dense: the bf16 partial
-        ``[4 rows, H]``) -> reduce-scatter, the next layer's input norm + MXFP8 quant on this rank's rows, gathered:
-        (codes ``[4 rows, H]``, scales, the new residual shard)."""
-        rows = residual.shape[0]
-        codes, scales = (
-            self._gathered(rows, H, _FP8),
-            self._gathered(rows, H // 32, torch.uint8),
-        )
-        if isinstance(ffn_out, tuple):
-            if shared_local is not None:
-                if self._shared_pending:
-                    torch.cuda.current_stream(self.device).wait_event(
-                        self._ev_shared_done
-                    )
-                    self._shared_pending = False
-                q, s, r = self.rs.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
-                    ffn_out[0], shared_local, residual, norm_weight, eps
-                )
-            else:
-                q, s, r = self.rs.slots4_reduce_scatter_add_rmsnorm_mxfp8(
-                    *ffn_out, residual, norm_weight, eps
-                )
-            self.ag.all_gather([codes, scales], [q, s])
-        else:
-            _, _, r = self.norm_gather.norm_all_gather(
-                self.rs.reduce_scatter(ffn_out),
-                residual,
-                norm_weight,
-                eps,
-                q_out=codes,
-                scale_out=scales,
-            )
-        return codes, scales, r
-
     def ffn_reduce_scatter(self, ffn_out) -> torch.Tensor:
-        """The FFN output of every token (as ``ffn_norm_gather``) -> this rank's summed bf16 rows ``[rows, H]``."""
+        """Reduce the final FFN outputs to this rank's BF16 residual shard."""
         if isinstance(ffn_out, tuple):
             return self.rs.slots4_reduce_scatter(*ffn_out)
         return self.rs.reduce_scatter(ffn_out)
