@@ -8,6 +8,8 @@ The waves share lane maxima and candidate offsets, then split each candidate's r
 overflow, or whose NaNs / -infs could reach the top 16, restarts ``prefill_kernel.row_top16`` (one wave).
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.ast_rewriter import ASTRewriter
@@ -19,6 +21,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
+from ...common.warm_up import launcher
 from .index_prefill import _permlane_swap
 from .index_topk import (
     BOUND_BITS,
@@ -490,6 +493,8 @@ def row_top16_prologue_ids(
     return row_top16_w4_ids(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre)
 
 
+@functools.cache
+@launcher
 def compile_top16_indices_wave4():
     keyed = key_tuple(locals(), SOURCES)
     name = "index_top16_indices_p128_w28w64_plain_wave4_b6r32e4"
