@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The top-16 block ids of ragged prefill score rows (no page table) for a fixed set of window tiles, row and window
-lengths at runtime; ``row_top16`` is one wave's selector, also run by the four-wave and prologue selectors."""
+"""One-wave page selection for prefill and unfused verification.
+
+The fused attention prologue also uses row_top16 to resolve ties.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -19,7 +21,6 @@ from .index_topk_keys import _ballot, _below, _comp, _fold_nan, _key, _one, _pop
 
 SOURCES = kernel_sources(__name__)
 
-BLK = 128  # tokens per block
 TOPK = 16
 PREFILL_STRIPS = (4, 8, 16, 20, 26)
 CAP = 64  # candidates one rank pass holds (one per lane)
@@ -350,7 +351,7 @@ def wave_sync():
 
 
 def compile_topk_prefill(strips: int):
-    """Compile a prefill window. Score dimensions are launch arguments."""
+    """Compile a selector for a fixed window size and runtime score shape."""
     keyed = key_tuple(locals(), SOURCES)
     assert strips in PREFILL_STRIPS
     STRIPS = strips
@@ -370,7 +371,6 @@ def compile_topk_prefill(strips: int):
         i64_s_row: fx.Int64,
         i32_width: fx.Int32,
         arg_nvp: fx.Int64,
-        i32_query_len: fx.Int32,
         arg_topk: fx.Int64,
         i64_t_head: fx.Int64,
         i64_t_row: fx.Int64,
@@ -420,7 +420,6 @@ def compile_topk_prefill(strips: int):
         i64_s_row: fx.Int64,
         i32_width: fx.Int32,
         arg_nvp: fx.Int64,
-        i32_query_len: fx.Int32,
         arg_topk: fx.Int64,
         i64_t_head: fx.Int64,
         i64_t_row: fx.Int64,
@@ -435,7 +434,6 @@ def compile_topk_prefill(strips: int):
             i64_s_row,
             i32_width,
             arg_nvp,
-            i32_query_len,
             arg_topk,
             i64_t_head,
             i64_t_row,

@@ -43,6 +43,7 @@ def _check_page_ids(width, live):
     import torch
 
     from sgl_amd_mono.minimax_m31.ops.attention.api import SparseDecodePlan
+    from sgl_amd_mono.minimax_m31.ops.attention.index_topk import select_top16
 
     from .reference import inputs, select
 
@@ -58,4 +59,10 @@ def _check_page_ids(width, live):
     lengths.copy_(torch.arange(128 * live - 7, 128 * live + 1, device="cuda"))
     selected.fill_(-2)
     SparseDecodePlan(8)(*args, index_score=scores, final_lengths=lengths[-1:])
-    torch.testing.assert_close(selected, select(scores, live), rtol=0, atol=0)
+    expected = select(scores, live)
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+
+    # A layout declined by the fused decoder must pick exactly the same pages.
+    selected.fill_(-2)
+    select_top16(scores, selected, (lengths + 127) // 128)
+    torch.testing.assert_close(selected, expected, rtol=0, atol=0)

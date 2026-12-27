@@ -48,23 +48,3 @@ def test_release_rank_owned_buffers_once(monkeypatch):
     comm.close()
     comm.close()
     assert sorted(calls) == list(range(12))
-
-
-def test_unfused_decode_never_publishes_unfilled_ids(monkeypatch):
-    from types import SimpleNamespace
-
-    from sgl_amd_mono.minimax_m31.ops.comm import verify
-
-    step = object.__new__(verify.IndexStep)
-    step.rows, step.final = 8, torch.tensor([128])
-    step.decoder = SimpleNamespace(try_launch=lambda *args, **kwargs: None)
-    monkeypatch.setattr(verify, "index_pages", lambda page: page)
-    query = torch.empty(8, 1, 128)
-    top = torch.empty(1, 8, 16, dtype=torch.int32)
-    for scores in (torch.empty(1, 8, 64), None):
-        step._score = lambda *_: (top, scores)
-        ids, output = step.decode(
-            None, None, None, query, None, None, None, 0, 1, "", None, None, None
-        )
-        assert output is None
-        assert ids is (top if scores is None else None)

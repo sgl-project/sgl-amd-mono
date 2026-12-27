@@ -191,7 +191,9 @@ class IndexStep:
             final_lengths=self.final,
         )
         if result is None and scores is not None:
-            # Only the fused prologue writes local IDs. Ask the backend to
-            # select its own pages when the cache layout rules it out.
-            return None, None
+            # Keep the prologue's ordering for equal scores, even when a
+            # non-contiguous KV cache requires backend attention.
+            from ..attention.index_topk import select_top16
+
+            select_top16(scores, top, (self.lengths + _PAGE - 1) // _PAGE)
         return top, result
