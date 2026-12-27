@@ -34,10 +34,9 @@ class SparseDecodePlan:
                     splits=splits,
                     index_score=scores,
                     final_seq_lens=lengths[-1:],
-                    index_max_seq_len=128,
                 )
 
-    def __call__(self, q, *metadata, index_score=None, final_lengths=None, bound=None):
+    def __call__(self, q, *metadata, index_score=None, final_lengths=None):
         rows = self.rows
         if q.size(0) != rows:
             raise ValueError("Sparse decode plan and query batch sizes differ")
@@ -62,5 +61,4 @@ class SparseDecodePlan:
             splits=splits,
             index_score=index_score,
             final_seq_lens=final_lengths,
-            index_max_seq_len=bound,
         )

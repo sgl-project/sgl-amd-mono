@@ -23,7 +23,6 @@ from ...common.device import _global_i32_ptr, _pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from ...gemm import linear as mx_gemm
-from ..index_constants import score_width
 from .decode import (
     _K_SC_OFF,
     _LOG2E,
@@ -1076,7 +1075,6 @@ def flash_decode_nvfp4_fused(
     splits=None,
     index_score=None,
     final_seq_lens=None,
-    index_max_seq_len=None,
 ):
     batch_size = q.shape[0]
     max_topk = topk_idx.shape[2]
@@ -1088,11 +1086,7 @@ def flash_decode_nvfp4_fused(
     select16 = index_score is not None and max_topk == 16 and final_seq_lens is not None
     if select16:
         s_row = int(index_score.stride(1))
-        width = (
-            score_width(int(index_max_seq_len))
-            if index_max_seq_len is not None
-            else int(index_score.shape[-1])
-        )
+        width = index_score.shape[-1]
         s_ptr = int(index_score.data_ptr())
         fs_ptr = int(final_seq_lens.data_ptr())
     else:

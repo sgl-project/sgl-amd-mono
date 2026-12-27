@@ -123,13 +123,13 @@ class IndexStep:
         self.table = page_table(req_to_token, request_ids, bound)
         self.lengths = lengths.to(torch.int32).contiguous()
         self.final = self.lengths[draft_rows - 1 :: draft_rows].contiguous()
-        # The local selector has 13-bit page IDs. A verification row crossing
-        # the 1M boundary must use the full-width collective, even by one page.
+        # Small batches skip the four-rank exchange. The local selector
+        # supports 14-bit page IDs, including the verification lookahead.
         self.local_scores = (
             torch.empty(
                 (1, self.rows, self.width), device=lengths.device, dtype=torch.float32
             )
-            if draft_rows == 8 and count <= 2 and self.width <= _WINDOW
+            if draft_rows == 8 and count <= 2
             else None
         )
 
@@ -204,7 +204,6 @@ class IndexStep:
             v_scale,
             index_score=scores,
             final_lengths=self.final,
-            bound=self.bound,
         )
         if result is None and scores is not None:
             # The unfused fallback reads actual IDs, never an unfilled output.

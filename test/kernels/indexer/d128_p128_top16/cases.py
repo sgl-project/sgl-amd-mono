@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check local verification against padded scores, including exact ties."""
 
-CASES = {"short_tail": (64, 9), "middle": (4096, 3073), "high_ties": (8192, 8191)}
+CASES = {
+    "short_tail": (64, 9),
+    "middle": (4096, 3073),
+    "high_ties": (8192, 8191),
+    "verify_lookahead": (8256, 8193),
+    "last_page": (16384, 16384),
+}
 
 
 def check(case):

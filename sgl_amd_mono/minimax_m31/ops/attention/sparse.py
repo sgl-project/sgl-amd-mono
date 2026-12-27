@@ -86,7 +86,6 @@ class SparseDecode:
         *,
         index_score: torch.Tensor | None = None,
         final_lengths: torch.Tensor | None = None,
-        bound: int | None = None,
     ):
         rows = q.size(0)
         if not (
@@ -119,9 +118,7 @@ class SparseDecode:
             unit_scale(v_scale),
             out_quant,
         )
-        return self.plan(
-            *args, index_score=index_score, final_lengths=final_lengths, bound=bound
-        )
+        return self.plan(*args, index_score=index_score, final_lengths=final_lengths)
 
 
 def _warm_decode(device, cache_type) -> None:
