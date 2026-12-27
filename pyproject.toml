@@ -16,6 +16,7 @@ dependencies = ["flydsl>=0.4.2; sys_platform == 'linux'"]
 # SGLang loads the package as a general plugin, which registers its specs
 [project.entry-points."sglang.srt.plugins"]
 sgl_amd_mono = "sgl_amd_mono:register_specs"
+sgl_amd_mono_operators = "sgl_amd_mono.common.operators:register"
 
 [tool.setuptools.packages.find]
 include = ["sgl_amd_mono*"]

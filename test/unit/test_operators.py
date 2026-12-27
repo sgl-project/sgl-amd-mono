@@ -6,8 +6,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import sgl_amd_mono
-from sgl_amd_mono.common.operators import API, Rows, gap, lookup
+from sgl_amd_mono.common.operators import API, ISAS, Rows, gap, lookup, register
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,24 +23,23 @@ def test_a_table_names_its_first_hole_or_overlap():
     assert lookup(table((1, 16), (17, 64)), 17).first == 17
 
 
-def test_every_registered_path_names_a_function():
-    for path, _ in sgl_amd_mono.OPERATORS.values():
-        module, _, name = path.partition(":")
-        tree = ast.parse((ROOT / (module.replace(".", "/") + ".py")).read_text())
-        assert name in [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
-
-
-def test_sglang_receives_every_operator(monkeypatch):
+def test_sglang_is_offered_every_operator_file(monkeypatch):
     seen = {}
+    amd = "sglang.kernels.plugin_kernels.amd"
     fake = SimpleNamespace(register=lambda *, name, **kw: seen.update({name: kw}))
-    module = "sglang.kernels.plugin_kernels.amd.operators"
-    monkeypatch.setitem(sys.modules, module, fake)
-    sgl_amd_mono._register_operators()
-    assert seen.keys() == sgl_amd_mono.OPERATORS.keys()
-    for kw in seen.values():
-        assert kw["api_version"] == API and "gfx950" in kw["devices"]
-    monkeypatch.setitem(sys.modules, module, None)  # an SGLang without operators
-    sgl_amd_mono._register_operators()
+    for name in ("sglang", "sglang.kernels", "sglang.kernels.plugin_kernels"):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, amd, SimpleNamespace(operators=fake))
+    register()
+    assert "minimax_m31.concat_linear" in seen
+    for name, kw in seen.items():
+        module, _, function = kw["path"].partition(":")
+        tree = ast.parse((ROOT / (module.replace(".", "/") + ".py")).read_text())
+        assert function in [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+        assert kw["api_version"] == API and kw["devices"] == ISAS, name
+
+    monkeypatch.setitem(sys.modules, amd, SimpleNamespace())  # an SGLang without them
+    register()
 
 
 def test_operators_import_neither_sglang_nor_another_model():

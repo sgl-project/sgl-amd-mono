@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``minimax_m31.gemm.concat_linear`` against PyTorch on one GPU. The inputs are small
+"""``minimax_m31.concat_linear`` against PyTorch on one GPU. The inputs are small
 integers: every partial sum is exact in fp32, so any summation order must give the same bits."""
 
 import pytest

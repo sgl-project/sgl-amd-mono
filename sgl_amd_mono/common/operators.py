@@ -7,11 +7,29 @@ kernel module, so a kernel can be replaced, merged or deleted without an SGLang 
 
 from bisect import bisect_left
 from operator import attrgetter
+from pathlib import Path
 from typing import Any, NamedTuple
 
-# (major, minor), registered with every operator (OPERATORS in sgl_amd_mono/__init__.py).
-# A changed or removed meaning raises the major, an addition the minor.
+# (major, minor). A changed or removed meaning raises the major, an addition the minor.
 API = (3, 0)
+ISAS = frozenset({"gfx950"})  # what every operator is built for
+
+
+def register() -> None:
+    """The plugin entry point (``pyproject.toml``): offer each ``<model>/ops/<op>.py`` to
+    SGLang as ``<model>.<op>``. The file is imported when SGLang first asks for it."""
+    try:
+        from sglang.kernels.plugin_kernels.amd import operators
+    except ImportError:  # SGLang before sgl-project/sglang#61095
+        return
+    for path in sorted(Path(__file__).parents[1].glob("*/ops/*.py")):
+        model, op = path.parts[-3], path.stem
+        operators.register(
+            name=f"{model}.{op}",
+            path=f"sgl_amd_mono.{model}.ops.{op}:prepare",
+            devices=ISAS,
+            api_version=API,
+        )
 
 
 class Prepared:

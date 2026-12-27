@@ -72,15 +72,6 @@ IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {
     },
 }
 
-# Standalone operators by name: the function that prepares one (common/operators.py) and
-# the ISAs its kernels are built for. SGLang imports the path when it first asks for it
-OPERATORS = {
-    "minimax_m31.gemm.concat_linear": (
-        "sgl_amd_mono.minimax_m31.ops.concat_linear:prepare",
-        ("gfx950",),
-    ),
-}
-
 
 def backend_of(implementation: Any) -> str:
     """The backend SGLang looks a spec up under for ``--enable-amd-monokernel
@@ -277,17 +268,6 @@ def _install_monokernel_resolution_hook() -> None:
             continue
 
 
-def _register_operators() -> None:
-    try:
-        from sglang.kernels.plugin_kernels.amd.operators import register
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#61095
-        return
-    from sgl_amd_mono.common.operators import API
-
-    for name, (path, isas) in OPERATORS.items():
-        register(name=name, path=path, devices=frozenset(isas), api_version=API)
-
-
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
     try:
@@ -313,7 +293,6 @@ def register_specs() -> None:
                 path=path,
                 model_type=model_type,
             )
-    _register_operators()
     _install_monokernel_resolution_hook()
 
     # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this

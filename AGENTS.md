@@ -63,8 +63,8 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   run a whole layer as one).
 - A **standalone operator** replaces one SGLang op without the monokernel. It is one file,
   `<model>/ops/<op>.py`: the schedule, the kernel builders, and `prepare`, which returns
-  the `Prepared` handle SGLang calls (`common/operators.py`). `OPERATORS` in
-  `sgl_amd_mono/__init__.py` registers it; SGLang imports the file when it asks for it.
+  the `Prepared` handle SGLang calls (`common/operators.py`). SGLang knows it as
+  `<model>.<op>` and imports the file when it asks for it: there is no list to update.
   - `prepare` refuses before it changes a weight. After packing, errors propagate:
     another backend would read the packed bytes wrongly.
   - Serve all row counts with one parameterized builder. Add a second builder only for a
