@@ -48,45 +48,39 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
     keyed = key_tuple(locals(), SOURCES)
     from .gemm1_a4w4_half_rows import compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1
 
+    k1 = _compile_g1(
+        E=E, BLOCK_M=bm, signal=True, w13_nt=bm == 128 and n_tokens <= 1536
+    )
+    n_ready = getattr(k1, "ready_per_block", k1.n_tiles_n * 4)
     if bm == 128:
-        from .gemm2_a4w4_bm128 import compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2
+        from .gemm2_a4w4_bm128 import build_tile
 
-        _w13_nt = n_tokens <= 1536
-        k1 = _compile_g1(E=E, BLOCK_M=128, signal=True, w13_nt=_w13_nt)
-        g2_kw = dict(n_tokens=n_tokens, n_split=n_split)
-        if adaptive:
-            from .gemm2_a4w4_bm128_adaptive import (
-                compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
-            )
-
-            g2_kw = dict(n_tokens=n_tokens, pad_skip=True)
-        elif n_tokens <= 1536:
-            # the fixed-chunk host takes this GEMM2 at 705-1536 rows
-            from .gemm2_a4w4_bm128_epilogue_groups import (
-                compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
-            )
-        stem = "kernel_gemm2_mxfp4_h6144_i768_bm128"
+        tile2, lds2, suffix = build_tile(
+            E=E,
+            topk=topk,
+            n_tokens=n_tokens,
+            n_split=n_split,
+            adaptive=adaptive,
+            wait_for=n_ready,
+        )
     else:
         assert bm == 256
-        from .gemm2_a4w4_bm256_half_rows import (
-            compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
-        )
-
         if epilogue_groups:
             from .gemm2_a4w4_bm256_epilogue_groups import (
-                compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
+                compile_moe_gemm2_mxfp4_h6144_i768 as down,
             )
-        k1 = _compile_g1(E=E, BLOCK_M=256, signal=True)
-        g2_kw = dict(sort_block_m=256, n_split=n_split)
-        stem = "kernel_gemm2_mxfp4_h6144_i768"
-    n_ready = getattr(k1, "ready_per_block", k1.n_tiles_n * 4)
-    k2 = _compile_g2(E=E, topk=topk, wait_for=n_ready, **g2_kw)
+        else:
+            from .gemm2_a4w4_bm256_half_rows import (
+                compile_moe_gemm2_mxfp4_h6144_i768 as down,
+            )
+        k2 = down(E=E, topk=topk, wait_for=n_ready, sort_block_m=256, n_split=n_split)
+        tile2, lds2, suffix = k2.tile, k2.lds_bytes, ""
     N_CTAS = k1.n_ctas
     t1, s1 = k1.lds_bytes
-    t2, s2, stg, n_sids = k2.lds_bytes
+    t2, s2, stg, n_sids = lds2
     name = (
         f"kernel_gemm12_mxfp4_h6144_i768_bm{bm}_v41"
-        + k2.kernel_name[len(stem) :]
+        + suffix
         + ("_w13nt" if (bm == 128 and n_tokens <= 1536) else "")
         + f"_ns{n_split}_g1_half_rows"
     )
@@ -147,13 +141,13 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
             )  # fmt: skip
         else:
             if const_expr(flat):
-                k2.tile(
+                tile2(
                     lds.all_lds.ptr, lds.scale_lds.ptr, lds.stage_lds.ptr, lds.sids.ptr,
                     bx - N_CTAS, HQ, W2, OUT, HS, W2_scale, sorted_ids, sorted_expert_ids,
                     sorted_weights, num_valid_ids, n_tokens, num_m_blocks, ready,
                 )  # fmt: skip
             else:
-                k2.tile(
+                tile2(
                     lds.all_lds.ptr, lds.stage_lds.ptr, lds.scale_lds.ptr, lds.sids.ptr,
                     bx - N_CTAS, HQ, W2, OUT, HS, W2_scale, sorted_ids, sorted_expert_ids,
                     sorted_weights, num_valid_ids, n_tokens, num_m_blocks, ready,

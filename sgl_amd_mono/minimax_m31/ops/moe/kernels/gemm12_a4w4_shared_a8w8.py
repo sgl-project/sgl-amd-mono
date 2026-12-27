@@ -30,31 +30,22 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
     from .gemm1_a4w4_half_rows import (
         compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1,
     )
+    from .gemm2_a4w4_bm128 import build_tile
 
-    if adaptive:
-        from .gemm2_a4w4_bm128_adaptive import (
-            compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
-        )
-
-        g2_kw = dict(n_tokens=n_tokens, pad_skip=True)
-    elif n_tokens <= 1536:
-        from .gemm2_a4w4_bm128_epilogue_groups import (
-            compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
-        )
-
-        g2_kw = dict(n_tokens=n_tokens, n_split=6)
-    else:
-        from .gemm2_a4w4_bm128 import compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2
-
-        g2_kw = dict(n_tokens=n_tokens, n_split=6)
     _w13_nt = n_tokens <= 1536
     k1 = _compile_g1(E=128, BLOCK_M=128, signal=True, w13_nt=_w13_nt)
-    stem = "kernel_gemm2_mxfp4_h6144_i768_bm128"
     n_ready = getattr(k1, "ready_per_block", k1.n_tiles_n * 4)
-    k2 = _compile_g2(E=E, topk=topk, wait_for=n_ready, **g2_kw)
+    tile2, lds2, suffix = build_tile(
+        E=E,
+        topk=topk,
+        n_tokens=n_tokens,
+        n_split=n_split,
+        adaptive=adaptive,
+        wait_for=n_ready,
+    )
     N_CTAS = k1.n_ctas
     t1, s1 = k1.lds_bytes
-    t2, s2, stg, n_sids = k2.lds_bytes
+    t2, s2, stg, n_sids = lds2
     from .a16w4_utils import global_atomic_add_agent, wait_ready
     from .shared_dense import _gemm2
     from .shared_gemm1_a8w8_write_through import compile_shared_gemm1_a8w8_write_through
@@ -66,7 +57,7 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
     SHARED_SUB_SPLIT = sh1.sub_split
     name = (
         "kernel_gemm12_a4w4_shared_a8w8_h6144_i768_v41"
-        + k2.kernel_name[len(stem) :]
+        + suffix
         + ("_w13nt" if _w13_nt else "")
         + f"_st{shared_tiles[0]}x{shared_tiles[1]}"
         + ("_nt" if shared_nt else "")
@@ -176,13 +167,13 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
         else:
             bx = bx - nsh1 - nsh2
             if const_expr(flat):
-                k2.tile(
+                tile2(
                     lds.all_lds.ptr, (lds.all_lds.ptr+max(t1,t2)), (lds.all_lds.ptr+max(t1,t2))+a_bytes, fx.recast_iter(fx.Int32,(lds.all_lds.ptr+max(t1,t2))+a_bytes+b_bytes),
                     bx - N_CTAS, HQ, W2, OUT, HS, W2_scale, sorted_ids, sorted_expert_ids,
                     sorted_weights, num_valid_ids, n_tokens, num_m_blocks, ready,
                 )  # fmt: skip
             else:
-                k2.tile(
+                tile2(
                     lds.all_lds.ptr, (lds.all_lds.ptr+max(t1,t2))+a_bytes, (lds.all_lds.ptr+max(t1,t2)), fx.recast_iter(fx.Int32,(lds.all_lds.ptr+max(t1,t2))+a_bytes+b_bytes),
                     bx - N_CTAS, HQ, W2, OUT, HS, W2_scale, sorted_ids, sorted_expert_ids,
                     sorted_weights, num_valid_ids, n_tokens, num_m_blocks, ready,

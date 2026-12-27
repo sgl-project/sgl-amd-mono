@@ -10,11 +10,8 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from sgl_amd_mono.common.plan import kernel_sources, key_tuple
-
 from ...common import buffer_ops
 from ...common.device import _asm_void, _g2s_thunks, _riffle, wait_barrier
-from ...common.warm_up import launcher
 from .a16w4_utils import READY_STRIDE, poll_ready, wait_ready_from
 from .epilogue import (
     _NUM_XCDS,
@@ -43,50 +40,18 @@ from .loaders import (
 )
 from .mxfp8_gemm1_prefill_h6144_i3072 import _G2SCM, BLOCK_K
 
-SOURCES = kernel_sources(__name__)
-
-
 _SCALE_SLOTS2 = 4
 
 
-def pad_half_epilogue_skip(n_tokens: int) -> bool:
-    """Whether the kernel served at ``n_tokens`` skips row half 1's epilogue on m-tiles of at most 64 routed rows."""
-    return n_tokens <= PAD_SKIP_MAX or n_tokens >= PAD_SKIP_FROM
-
-
-# the skip: 513-640 tokens -0.6..-3.9 us, 3584-4096 -1.1..-2.4 us; 704-1344 up to +2 us
-PAD_SKIP_MAX, PAD_SKIP_FROM = 640, 3584
-
-
-@launcher
-def compile_moe_gemm2_mxfp4_h6144_i768(
-    *,
-    E: int,
-    topk: int,
-    n_tokens: int = 513,
-    pad_skip: bool | None = None,
-    wait_for: int = 0,
-):
-    """The launcher; ``launch.tile`` is the workgroup body of the one-launch GEMM1 + GEMM2 kernels.
-
-    The split is 12 only up to 21 routed blocks (252 workgroups) and at most 6 above, so a six-chunk grid of at least
-    21 blocks covers every choice.
-
-    Args:
-        n_tokens: picks the row-probe form and, with ``pad_skip`` None, the padded-half epilogue skip.
-        pad_skip: skip row half 1's epilogue on m-tiles of at most 64 routed rows.
-        wait_for: > 0: before loading the intermediate, the body waits until its m-block's ready count reaches it; the
-            runtime split then gives the number of consumers that reset the counters.
-    """
-    keyed = key_tuple(locals(), SOURCES)
+def adaptive_tile(E, topk, n_tokens, wait_for):
+    """Choose the number of N tiles on device using the routed block count."""
+    pad_skip = True
     assert E == 128 and topk == 4
     sort_block_m = 128
     setup_cost = 1  # n-tile units per round; 0 and 2 measured slower
     # one wave ballots the eight row-group leaders from 1537 tokens; at <= 1536 the SMEM probes measured no slower
     wave_probes = n_tokens >= 1537
     b_cm = " nt" if n_tokens <= 1536 else ""
-    if pad_skip is None:
-        pad_skip = pad_half_epilogue_skip(n_tokens)
     probe_suffix = ("_wave_probes" if wave_probes else "") + (
         "_pad_skip" if pad_skip else ""
     )
@@ -856,88 +821,8 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
 
         dispatch_chunk()
 
-    @flyc.kernel(
-        name="kernel_gemm2_mxfp4_h6144_i768_bm128_adaptive_v41c" + probe_suffix
+    return (
+        tile,
+        (LDS_TILES_BYTES, SCALE_LDS_BYTES2, STG_LDS_BYTES, BM),
+        "_adaptive" + probe_suffix,
     )
-    def kernel_gemm2_mxfp4_h6144_i768_bm128_adaptive(
-        A: fx.Tensor,
-        W2: fx.Tensor,
-        OUT: fx.Tensor,
-        A_scale: fx.Tensor,
-        W2_scale: fx.Tensor,
-        sorted_ids: fx.Tensor,
-        sorted_expert_ids: fx.Tensor,
-        sorted_weights: fx.Tensor,
-        num_valid_ids: fx.Tensor,
-        n_tokens: fx.Int32,
-        num_m_blocks: fx.Int32,
-        grid_size: fx.Int32,
-    ):
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        tile(
-            lds.all_lds.ptr,
-            lds.scale_lds.ptr,
-            lds.stage_lds.ptr,
-            lds.sids.ptr,
-            fx.block_idx.x,
-            A,
-            W2,
-            OUT,
-            A_scale,
-            W2_scale,
-            sorted_ids,
-            sorted_expert_ids,
-            sorted_weights,
-            num_valid_ids,
-            n_tokens,
-            num_m_blocks,
-            fx.Int64(0),
-        )
-
-    @flyc.jit
-    def launch_gemm2_mxfp4_h6144_i768_bm128_adaptive(
-        A: fx.Tensor,
-        W2: fx.Tensor,
-        OUT: fx.Tensor,
-        A_scale: fx.Tensor,
-        W2_scale: fx.Tensor,
-        sorted_ids: fx.Tensor,
-        sorted_expert_ids: fx.Tensor,
-        sorted_weights: fx.Tensor,
-        num_valid_ids: fx.Tensor,
-        n_tokens: fx.Int32,
-        num_m_blocks: fx.Int32,
-        grid_size: fx.Int32,
-        stream: fx.Stream,
-    ):
-        _ = keyed
-        kernel_gemm2_mxfp4_h6144_i768_bm128_adaptive(
-            A,
-            W2,
-            OUT,
-            A_scale,
-            W2_scale,
-            sorted_ids,
-            sorted_expert_ids,
-            sorted_weights,
-            num_valid_ids,
-            n_tokens,
-            num_m_blocks,
-            grid_size,
-            value_attrs={
-                "rocdl.waves_per_eu": 1,
-                "rocdl.flat_work_group_size": "256,256",
-            },
-        ).launch(grid=(grid_size, 1, 1), block=(256, 1, 1), stream=stream)
-
-    launch_gemm2_mxfp4_h6144_i768_bm128_adaptive.kernel_name = (
-        "kernel_gemm2_mxfp4_h6144_i768_bm128_adaptive" + probe_suffix
-    )
-    launch_gemm2_mxfp4_h6144_i768_bm128_adaptive.tile = tile
-    launch_gemm2_mxfp4_h6144_i768_bm128_adaptive.lds_bytes = (
-        LDS_TILES_BYTES,
-        SCALE_LDS_BYTES2,
-        STG_LDS_BYTES,
-        BM,
-    )
-    return launch_gemm2_mxfp4_h6144_i768_bm128_adaptive
