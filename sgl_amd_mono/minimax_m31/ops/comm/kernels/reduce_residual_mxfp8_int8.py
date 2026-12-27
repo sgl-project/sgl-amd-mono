@@ -58,14 +58,11 @@ NT = 64 * NW
 ROWB = H * 2
 
 
-def compile_ar_mxfp8_reg_int8(
-    rpw: int = 1, use_e8m0: bool = False, owned_res: bool = True
-):
+def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
     keyed = key_tuple(locals(), SOURCES)
     R = rpw
-    codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = f"ar_mxfp8_reg_int8_{codec}_{mode}_r{R}_h6144_ranks4"
+    name = f"ar_mxfp8_reg_int8_bf16s_{mode}_r{R}_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -186,7 +183,6 @@ def compile_ar_mxfp8_reg_int8(
                             mine + REG_STG_OFF + rowoffs[r],
                             tx + 512 * h,
                             m_st,
-                            use_e8m0,
                         )
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 register_arrive(*bs, c, me, rw0, wave, e, always)
@@ -292,7 +288,7 @@ def compile_ar_mxfp8_reg_int8(
                     sr_r, rp_r = [], []
                     for h in range_constexpr(2):
                         sf = sum4_int8_to_f32(
-                            local[r][h], peers[r][h], tx + 512 * h, rot, use_e8m0
+                            local[r][h], peers[r][h], tx + 512 * h, rot
                         )
                         rvf = bf16x8(rv[r][h])
                         sv = [sf[n] + rvf[n] for n in range_constexpr(8)]
@@ -436,16 +432,13 @@ def compile_ar_mxfp8_reg_int8(
     return launch_ar_mxfp8_reg_int8
 
 
-def compile_ar_mxfp8_stream_int8(
-    rpw: int = 2, use_e8m0: bool = False, owned_res: bool = True
-):
+def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
     keyed = key_tuple(locals(), SOURCES)
     R = rpw
     S = 3 if R == 3 else sub_rows(R)
     assert R % S == 0, (R, S)
-    codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = f"ar_mxfp8_stream_int8_{codec}_{mode}_r{R}_h6144_ranks4"
+    name = f"ar_mxfp8_stream_int8_bf16s_{mode}_r{R}_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -619,7 +612,6 @@ def compile_ar_mxfp8_stream_int8(
                                 mine + STM_STG_OFF + fx.Int64(rw) * ROWB,
                                 tids[h],
                                 ok if h == 0 else ok & has1,
-                                use_e8m0,
                             )
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.gpu.barrier()
@@ -759,7 +751,6 @@ def compile_ar_mxfp8_stream_int8(
                                     [peer[t][h] for t in range_constexpr(WORLD - 1)],
                                     tids[h],
                                     rot,
-                                    use_e8m0,
                                 )
                                 rvf = bf16x8(rv[h])
                                 sv = [sf[n] + rvf[n] for n in range_constexpr(8)]
@@ -846,7 +837,6 @@ def compile_ar_mxfp8_stream_int8(
                                     [peer[t][h] for t in range_constexpr(WORLD - 1)],
                                     tids[h],
                                     rot,
-                                    use_e8m0,
                                 )
                                 rvf = bf16x8(rv[h])
                                 sv = [sf[n] + rvf[n] for n in range_constexpr(8)]

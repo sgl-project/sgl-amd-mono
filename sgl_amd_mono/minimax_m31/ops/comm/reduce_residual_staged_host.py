@@ -97,20 +97,17 @@ def _pull_kernel(wave: bool):
 
 
 @functools.lru_cache(maxsize=None)
-def _reg_int8_kernel(wave_handoffs: bool, use_e8m0: bool, owned_res: bool = True):
+def _reg_int8_kernel(owned_res: bool = True):
     from .kernels.reduce_residual_register_int8 import (
         compile_ar_add_rmsnorm_register_int8,
     )
 
-    return compile_ar_add_rmsnorm_register_int8(
-        wave_handoffs=wave_handoffs, use_e8m0=use_e8m0, owned_res=owned_res
-    )
+    return compile_ar_add_rmsnorm_register_int8(owned_res=owned_res)
 
 
 @functools.lru_cache(maxsize=None)
 def _stream_int8_kernel(
     rpw: int,
-    use_e8m0: bool,
     owned_res: bool = True,
     sub_s: int | None = None,
     p2_push: bool = False,
@@ -118,22 +115,22 @@ def _stream_int8_kernel(
     from .kernels.reduce_residual_stream_int8 import compile_ar_add_rmsnorm_stream_int8
 
     return compile_ar_add_rmsnorm_stream_int8(
-        rpw=rpw, use_e8m0=use_e8m0, owned_res=owned_res, sub_s=sub_s, p2_push=p2_push
+        rpw=rpw, owned_res=owned_res, sub_s=sub_s, p2_push=p2_push
     )
 
 
 @functools.lru_cache(maxsize=None)
-def _mxfp8_reg_int8_kernel(rpw: int, use_e8m0: bool, owned_res: bool = True):
+def _mxfp8_reg_int8_kernel(rpw: int, owned_res: bool = True):
     from .kernels.reduce_residual_mxfp8_int8 import compile_ar_mxfp8_reg_int8
 
-    return compile_ar_mxfp8_reg_int8(rpw=rpw, use_e8m0=use_e8m0, owned_res=owned_res)
+    return compile_ar_mxfp8_reg_int8(rpw=rpw, owned_res=owned_res)
 
 
 @functools.lru_cache(maxsize=None)
-def _mxfp8_stream_int8_kernel(rpw: int, use_e8m0: bool, owned_res: bool = True):
+def _mxfp8_stream_int8_kernel(rpw: int, owned_res: bool = True):
     from .kernels.reduce_residual_mxfp8_int8 import compile_ar_mxfp8_stream_int8
 
-    return compile_ar_mxfp8_stream_int8(rpw=rpw, use_e8m0=use_e8m0, owned_res=owned_res)
+    return compile_ar_mxfp8_stream_int8(rpw=rpw, owned_res=owned_res)
 
 
 @functools.cache
@@ -422,7 +419,7 @@ class StagedArNormComm:
         if rows >= _AR_STREAM_MIN:
             srpw, sub_s, p2p = _int8_ar_cfg(rows)
             run_compiled(
-                _stream_int8_kernel(srpw, False, _own, sub_s, p2p),
+                _stream_int8_kernel(srpw, _own, sub_s, p2p),
                 rows,
                 (rows + WORLD - 1) // WORLD,
                 self.rank,
@@ -441,7 +438,7 @@ class StagedArNormComm:
             return out, res_out
         if rows >= _TWO_PHASE_MIN:
             run_compiled(
-                _reg_int8_kernel(True, False, _own),
+                _reg_int8_kernel(_own),
                 rows,
                 (rows + WORLD - 1) // WORLD,
                 self.rank,
@@ -570,7 +567,7 @@ class StagedArNormComm:
             if rows <= 384:
                 irpw = 1 if rows <= 256 else 2
                 run_compiled(
-                    _mxfp8_reg_int8_kernel(irpw, False, _own),
+                    _mxfp8_reg_int8_kernel(irpw, _own),
                     *common,
                     *self.register_bufs,
                     *tail,
@@ -581,7 +578,7 @@ class StagedArNormComm:
             else:
                 srpw = _int8_stream_rpw(rows)
                 run_compiled(
-                    _mxfp8_stream_int8_kernel(srpw, False, _own),
+                    _mxfp8_stream_int8_kernel(srpw, _own),
                     *common,
                     *self.stream_bufs,
                     *tail,

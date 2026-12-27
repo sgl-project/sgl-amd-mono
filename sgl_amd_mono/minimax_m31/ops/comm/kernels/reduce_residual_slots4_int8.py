@@ -28,10 +28,6 @@ from .reduce_residual_common import (
     RED_OFF,
     SYS,
     WORLD,
-    arrive,
-    publish,
-    wait_pullers,
-    wait_reduced,
 )
 from .reduce_residual_int8_b32 import (
     int8_b32_fetch_wave,
@@ -55,19 +51,12 @@ from .shared import sel4
 SOURCES = kernel_sources(__name__)
 
 
-def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
-    rpw=1, wave_handoffs=True, use_e8m0=False, owned_res=True
-):
+def compile_slots4_ar_add_rmsnorm_mxfp8_int8(owned_res=True):
     keyed = key_tuple(locals(), SOURCES)
-    R = rpw
+    R = 1
     MAX_Q_SLOT = MAX_ROWS // WORLD
-    codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = (
-        f"slots4_int8_{codec}_{mode}_r{R}_"
-        + ("wave" if wave_handoffs else "block")
-        + "_dp_hl_pe_h6144_ranks4"
-    )
+    name = f"slots4_int8_bf16s_{mode}_r{R}_wave_dp_hl_pe_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -188,15 +177,9 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                     )
                     for h in range_constexpr(2):
                         m_st = oks[r] if h == 0 else (oks[r] & has1)
-                        int8_b32_store(
-                            local[r][h], stg_dst, tx + 512 * h, m_st, use_e8m0
-                        )
+                        int8_b32_store(local[r][h], stg_dst, tx + 512 * h, m_st)
                 fx.rocdl.s_waitcnt(vmcnt=0)
-                if const_expr(wave_handoffs):
-                    arrive_wave(*bs, c, me, rw0, wave, e, always)
-                else:
-                    fx.gpu.barrier()
-                    arrive(*bs, c, me, rw0, e, always)
+                arrive_wave(*bs, c, me, rw0, wave, e, always)
                 qr = buffer_ops.create_buffer_resource_from_addr(
                     arg_q, num_records_bytes=i64_q_bytes
                 )
@@ -204,10 +187,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                     arg_s, num_records_bytes=i64_s_bytes
                 )
                 if const_expr(owned_res):
-                    if const_expr(wave_handoffs):
-                        wait_reduced_wave(mine, rw0, wave, e)
-                    else:
-                        wait_reduced(mine, rw0, e)
+                    wait_reduced_wave(mine, rw0, wave, e)
                     p_pieces, p_scs = [], []
                     for r in range_constexpr(R):
                         src_rs = buffer_ops.create_buffer_resource_from_addr(
@@ -262,10 +242,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                 else:
                     wv = row(arg_w, 0, always)
                     wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
-                    if const_expr(wave_handoffs):
-                        wait_reduced_wave(mine, rw0, wave, e)
-                    else:
-                        wait_reduced(mine, rw0, e)
+                    wait_reduced_wave(mine, rw0, wave, e)
                     s_list = []
                     for r in range_constexpr(R):
                         res_pk = row(
@@ -302,10 +279,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                 ]
                 wv = row(arg_w, 0, always)
                 wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
-                if const_expr(wave_handoffs):
-                    wait_pullers_wave(mine, me, rw0, wave, e, always)
-                else:
-                    wait_pullers(mine, me, rw0, e, always)
+                wait_pullers_wave(mine, me, rw0, wave, e, always)
                 rot = wave % (WORLD - 1)
                 peers = [
                     [
@@ -334,7 +308,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                     sr_r, rp_r = [], []
                     for h in range_constexpr(2):
                         sf = sum4_int8_to_f32(
-                            local[r][h], peers[r][h], tx + 512 * h, rot, use_e8m0
+                            local[r][h], peers[r][h], tx + 512 * h, rot
                         )
                         rvf = bf16x8(rv[r][h])
                         sv = [sf[n] + rvf[n] for n in range_constexpr(8)]
@@ -399,11 +373,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                             cache_modifier=SYS,
                         )
                     fx.rocdl.s_waitcnt(vmcnt=0)
-                    if const_expr(wave_handoffs):
-                        publish_wave(*bs, me, rw0, wave, e, always)
-                    else:
-                        fx.gpu.barrier()
-                        publish(*bs, me, rw0, e, always)
+                    publish_wave(*bs, me, rw0, wave, e, always)
                     # Hide local residual[owned] + (arg_q, arg_s) stores behind pullers' xGMI reads
                     for r in range_constexpr(R):
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)
@@ -430,11 +400,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                             SYS,
                         )
                     fx.rocdl.s_waitcnt(vmcnt=0)
-                    if const_expr(wave_handoffs):
-                        publish_wave(*bs, me, rw0, wave, e, always)
-                    else:
-                        fx.gpu.barrier()
-                        publish(*bs, me, rw0, e, always)
+                    publish_wave(*bs, me, rw0, wave, e, always)
                     s_bf16 = [
                         [bf16x8(res_pks[r][h]) for h in range_constexpr(2)]
                         for r in range_constexpr(R)

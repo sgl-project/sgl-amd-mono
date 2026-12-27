@@ -65,7 +65,6 @@ def wait_reduced_wave_stream(mine, b, v, e):
 
 def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
     rpw: int = 2,
-    use_e8m0: bool = False,
     owned_res: bool = True,
     sub_s: int | None = None,
     p2_push: bool | None = None,
@@ -86,15 +85,12 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
     p2_push = False if p2_push is None else bool(p2_push)
     red_off, red2_off, stg_off = RED_OFF, RED2_OFF, STG_OFF
     MAX_Q_SLOT = MAX_ROWS // WORLD
-    codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
     wtag = "wave" if wave_mode else "block"
     handoff = "_dp" + ("_p2p" if p2_push else "") + "_hl_pe"
     NT6 = 384
     NW6 = 6
-    name = (
-        f"slots4_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{handoff}_w6_h6144_ranks4"
-    )
+    name = f"slots4_stream_int8_bf16s_{mode}_r{R}_s{S}_{wtag}{handoff}_w6_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -256,7 +252,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             + fx.Int64(me * MAX_Q_SLOT + j0 + ri) * ROWB
                         )
                         for h in range_constexpr(2):
-                            int8_b32_store(lv[h], stg_dst, tids[h], ok, use_e8m0)
+                            int8_b32_store(lv[h], stg_dst, tids[h], ok)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     if const_expr(wave_mode):
                         arrive_wave(*bs, c, me, rw0 + j * S, wave, ej, sok)
@@ -468,7 +464,6 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                                     [peer[t][h] for t in range_constexpr(WORLD - 1)],
                                     tids[h],
                                     rot,
-                                    use_e8m0,
                                 )
                                 rvf = bf16x8(rv[h])
                                 sv = [sf[n] + rvf[n] for n in range_constexpr(8)]
@@ -617,7 +612,6 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                                     [peer[t][h] for t in range_constexpr(WORLD - 1)],
                                     tids[h],
                                     rot,
-                                    use_e8m0,
                                 )
                                 rvf = bf16x8(rv[h])
                                 sv = [sf[n] + rvf[n] for n in range_constexpr(8)]

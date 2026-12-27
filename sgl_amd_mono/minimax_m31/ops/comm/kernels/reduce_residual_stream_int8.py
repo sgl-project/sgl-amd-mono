@@ -55,7 +55,6 @@ SOURCES = kernel_sources(__name__)
 
 def compile_ar_add_rmsnorm_stream_int8(
     rpw: int = 2,
-    use_e8m0: bool = False,
     owned_res: bool = True,
     sub_s: int | None = None,
     p2_push: bool | None = None,
@@ -79,13 +78,12 @@ def compile_ar_add_rmsnorm_stream_int8(
     BUF_RED2_OFF = REG_RED2_OFF if wave_mode else STM_RED2_OFF
     BUF_STG_OFF = REG_STG_OFF if wave_mode else STM_STG_OFF
     MAX_Q_SLOT = BUF_MAX_ROWS // WORLD
-    codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
     wtag = "wave" if wave_mode else "block"
     handoff = "_dp" + ("_p2p" if p2_push else "") + "_hl"
     NT6 = 384
     NW6 = 6
-    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{handoff}_w6dw4_h6144_ranks4"
+    name = f"ar_stream_int8_bf16s_{mode}_r{R}_s{S}_{wtag}{handoff}_w6dw4_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -225,7 +223,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             )
                             for h in range_constexpr(2)
                         ]
-                        int8_b32_store16(lv, stg_dst, tx, lane, wave, ok, use_e8m0)
+                        int8_b32_store16(lv, stg_dst, tx, lane, wave, ok)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     if const_expr(wave_mode):
                         register_arrive(*bs, c, me, rw0 + j * S, wave, ej, sok)
@@ -263,7 +261,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             outr = buffer_ops.create_buffer_resource_from_addr(
                                 arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
-                            y_pul = int8_b32_finish16(fetches[r], lane, use_e8m0)
+                            y_pul = int8_b32_finish16(fetches[r], lane)
                             y0 = Vec.from_elements(
                                 [
                                     pk_bf16(y_pul[2 * n], y_pul[2 * n + 1])
@@ -464,7 +462,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             peers_all.append(peers)
                         for r in range_constexpr(S):
                             sum_f32 = sum4_int8_16_to_f32(
-                                locs_h[r], peers_all[r], lane, rot, use_e8m0
+                                locs_h[r], peers_all[r], lane, rot
                             )
                             s = [sum_f32[n] + rvs_h[r][n] for n in range_constexpr(16)]
                             s_list.append(s)
@@ -505,7 +503,6 @@ def compile_ar_add_rmsnorm_stream_int8(
                                         wave,
                                         rot,
                                         ok,
-                                        use_e8m0,
                                     )
                                 )
                             else:
@@ -517,7 +514,6 @@ def compile_ar_add_rmsnorm_stream_int8(
                                         lane,
                                         wave,
                                         ok,
-                                        use_e8m0,
                                     )
                                 )
                         fx.rocdl.s_waitcnt(vmcnt=0)
@@ -588,9 +584,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                                 mine + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB,
                                 num_records_bytes=ROWB,
                             )
-                            sum_f32 = sum4_int8_16_to_f32(
-                                loc, peers, lane, rot, use_e8m0
-                            )
+                            sum_f32 = sum4_int8_16_to_f32(loc, peers, lane, rot)
                             s = [sum_f32[n] + rv[n] for n in range_constexpr(16)]
                             rpk0 = Vec.from_elements(
                                 [

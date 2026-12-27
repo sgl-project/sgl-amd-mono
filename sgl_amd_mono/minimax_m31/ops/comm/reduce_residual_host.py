@@ -50,22 +50,17 @@ def _small_slots(oneshot, wave_handoffs, scoped_ftz, reducer_only):
 
 
 @functools.lru_cache(maxsize=None)
-def _slots4_int8_kernel(
-    rpw: int, wave_handoffs: bool, use_e8m0: bool, owned_res: bool = True
-):
+def _slots4_int8_kernel(owned_res: bool = True):
     from .kernels.reduce_residual_slots4_int8 import (
         compile_slots4_ar_add_rmsnorm_mxfp8_int8,
     )
 
-    return compile_slots4_ar_add_rmsnorm_mxfp8_int8(
-        rpw=rpw, wave_handoffs=wave_handoffs, use_e8m0=use_e8m0, owned_res=owned_res
-    )
+    return compile_slots4_ar_add_rmsnorm_mxfp8_int8(owned_res=owned_res)
 
 
 @functools.lru_cache(maxsize=None)
 def _slots4_stream_int8_kernel(
     rpw: int,
-    use_e8m0: bool,
     owned_res: bool = True,
     sub_s: int | None = None,
     p2_push: bool = False,
@@ -75,16 +70,16 @@ def _slots4_stream_int8_kernel(
     )
 
     return compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
-        rpw=rpw, use_e8m0=use_e8m0, owned_res=owned_res, sub_s=sub_s, p2_push=p2_push
+        rpw=rpw, owned_res=owned_res, sub_s=sub_s, p2_push=p2_push
     )
 
 
 def _slot_kernel(rows, owned):
     if rows >= _S4_STREAM_MIN:
         rpw, sub_s, push = _int8_s4_cfg(rows)
-        return _slots4_stream_int8_kernel(rpw, False, owned, sub_s, push)
+        return _slots4_stream_int8_kernel(rpw, owned, sub_s, push)
     if rows >= 128:
-        return _slots4_int8_kernel(1, True, False, owned)
+        return _slots4_int8_kernel(owned)
     # Below 128 rows peer hand-offs win from 29, register FTZ through 96.
     return _small_slots(rows <= 14, rows >= 29, rows <= 96, 29 <= rows <= 64)
 

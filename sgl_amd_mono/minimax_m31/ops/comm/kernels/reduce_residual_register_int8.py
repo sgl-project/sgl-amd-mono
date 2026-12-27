@@ -48,18 +48,11 @@ from .shared import sel4
 SOURCES = kernel_sources(__name__)
 
 
-def compile_ar_add_rmsnorm_register_int8(
-    wave_handoffs=True, use_e8m0=False, owned_res=True
-):
+def compile_ar_add_rmsnorm_register_int8(owned_res=True):
     keyed = key_tuple(locals(), SOURCES)
     MAX_Q_SLOT = MAX_ROWS // WORLD
-    codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
-    name = (
-        f"ar_reg_int8_{codec}_{mode}_"
-        + ("wave" if wave_handoffs else "block")
-        + "_dp_h6144_ranks4"
-    )
+    name = f"ar_reg_int8_bf16s_{mode}_wave_dp_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -141,25 +134,17 @@ def compile_ar_add_rmsnorm_register_int8(
 
             if puller:
                 stg_dst = sel4(c, *bs) + STG_OFF + fx.Int64(me * MAX_Q_SLOT + j) * ROWB
-                int8_b32_store(local, stg_dst, tx, always, use_e8m0)
+                int8_b32_store(local, stg_dst, tx, always)
                 fx.rocdl.s_waitcnt(vmcnt=0)
-                if const_expr(wave_handoffs):
-                    register_arrive(*bs, c, me, rw, wave, e, always)
-                else:
-                    fx.gpu.barrier()
-                    register_arrive(*bs, c, me, rw, fx.Int32(0), e, wave == 0)
+                register_arrive(*bs, c, me, rw, wave, e, always)
                 if const_expr(owned_res):
-                    if const_expr(wave_handoffs):
-                        register_wait_reduced(mine, rw, wave, e)
-                    else:
-                        register_wait_reduced(mine, rw, fx.Int32(0), e)
-                        fx.gpu.barrier()
+                    register_wait_reduced(mine, rw, wave, e)
                     pulled = int8_b32_fetch_wave(
                         sel4(c, *bs) + RED_OFF + fx.Int64(j) * ROWB,
                         tx,
                         always,
                     )
-                    y_pul = int8_b32_finish_wave(pulled, tx, use_e8m0)
+                    y_pul = int8_b32_finish_wave(pulled, tx)
                     ypk = Vec.from_elements(
                         [
                             pk_bf16(y_pul[2 * i], y_pul[2 * i + 1])
@@ -180,11 +165,7 @@ def compile_ar_add_rmsnorm_register_int8(
                             buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)
                         )
                     )
-                    if const_expr(wave_handoffs):
-                        register_wait_reduced(mine, rw, wave, e)
-                    else:
-                        register_wait_reduced(mine, rw, fx.Int32(0), e)
-                        fx.gpu.barrier()
+                    register_wait_reduced(mine, rw, wave, e)
                     src_rs = buffer_ops.create_buffer_resource_from_addr(
                         sel4(c, *bs) + RED_OFF + fx.Int64(j) * ROWB,
                         num_records_bytes=ROWB,
@@ -218,11 +199,7 @@ def compile_ar_add_rmsnorm_register_int8(
                 wv = bf16x8(
                     Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
                 )
-                if const_expr(wave_handoffs):
-                    register_wait_pullers(mine, me, rw, wave, e, always)
-                else:
-                    register_wait_pullers(mine, me, rw, fx.Int32(0), e, wave == 0)
-                    fx.gpu.barrier()
+                register_wait_pullers(mine, me, rw, wave, e, always)
                 rot = wave % (WORLD - 1)
                 peers = [
                     int8_b32_fetch_wave(
@@ -238,7 +215,7 @@ def compile_ar_add_rmsnorm_register_int8(
                     )
                     for t in range_constexpr(WORLD - 1)
                 ]
-                sum_f32 = sum4_int8_to_f32(local, peers, tx, rot, use_e8m0)
+                sum_f32 = sum4_int8_to_f32(local, peers, tx, rot)
                 s = [sum_f32[i] + rv[i] for i in range_constexpr(8)]
                 res_pk = Vec.from_elements(
                     [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(4)],
@@ -247,14 +224,10 @@ def compile_ar_add_rmsnorm_register_int8(
                 if const_expr(owned_res):
                     ypk = _norm_only(part, s, wv)
                     q0, q1, sc = int8_b32_store(
-                        ypk, mine + RED_OFF + fx.Int64(j) * ROWB, tx, always, use_e8m0
+                        ypk, mine + RED_OFF + fx.Int64(j) * ROWB, tx, always
                     )
                     fx.rocdl.s_waitcnt(vmcnt=0)
-                    if const_expr(wave_handoffs):
-                        register_publish(*bs, me, rw, wave, e, always)
-                    else:
-                        fx.gpu.barrier()
-                        register_publish(*bs, me, rw, fx.Int32(0), e, wave == 0)
+                    register_publish(*bs, me, rw, wave, e, always)
                     # Hide local residual + exact decoded out stores behind pullers' xGMI reads
                     resr = buffer_ops.create_buffer_resource_from_addr(
                         arg_res + rowoff, num_records_bytes=ROWB
@@ -278,11 +251,7 @@ def compile_ar_add_rmsnorm_register_int8(
                     )
                     buffer_ops.buffer_store(res_pk, dst_rs, off, cache_modifier=SYS)
                     fx.rocdl.s_waitcnt(vmcnt=0)
-                    if const_expr(wave_handoffs):
-                        register_publish(*bs, me, rw, wave, e, always)
-                    else:
-                        fx.gpu.barrier()
-                        register_publish(*bs, me, rw, fx.Int32(0), e, wave == 0)
+                    register_publish(*bs, me, rw, wave, e, always)
                     resr = buffer_ops.create_buffer_resource_from_addr(
                         arg_res + rowoff, num_records_bytes=ROWB
                     )
