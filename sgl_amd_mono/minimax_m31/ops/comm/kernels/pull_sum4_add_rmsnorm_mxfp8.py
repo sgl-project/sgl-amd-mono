@@ -38,10 +38,11 @@ from ...common.device import (
 )
 from ...common.h6144_layout import H, _scale_off
 from ...common.launch import PRELOAD_HINTS
-from ...norm.kernels.add_mxfp8 import NW, TINY, _block_sum
+from ...norm.kernels.add_mxfp8 import NW, _block_sum
 from .shared import _load_u64_sys
 
 SOURCES = kernel_sources(__name__)
+TINY = 0x00800000  # minimum normal float32 value as bits
 
 
 def _e8m0_rowq(y):
