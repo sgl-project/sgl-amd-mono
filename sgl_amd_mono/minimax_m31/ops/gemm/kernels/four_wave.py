@@ -600,6 +600,111 @@ class StoreCLds:
         self.store(c11, row, col + 32 * self.n_b)
 
 
+def make_k_loop(tiles, iterations):
+    """Shared MXFP8 inner loop between the first and last two K panels.
+
+    One scale block serves two K panels. Unroll by four where possible so
+    both scale slots are known at compile time. The tile owns the pipeline
+    prologue, the address mapping and the final stores.
+    """
+    n_a, n_b = tiles
+    n_acc = n_a * n_b
+    sa, sb = (n_a + 1) // _PACK, (n_b + 1) // _PACK
+    UNROLL = 4 if iterations % 4 == 0 else 2
+    assert iterations >= 4 and iterations % 2 == 0
+    A_K_STEP, B_K_STEP = BLOCK_K, 2048
+
+    def pack(a, b, b1, scales, accum, pointers):
+        return [
+            fx.as_ir_value(x)
+            for group in (a, b, b1, *scales, *accum, pointers)
+            for x in group
+        ]
+
+    def unpack(state):
+        # FlyDSL loop state is a flat list of MLIR values.
+        sizes = (n_a, n_b, n_b, sa, sa, sb, sb, n_acc, n_acc, n_acc, n_acc)
+        panels = []
+        start = 0
+        for width in sizes:
+            panels.append(list(state[start : start + width]))
+            start += width
+        return panels[0], panels[1], panels[2], tuple(panels[3:7]), tuple(panels[7:])
+
+    @flyc.jit
+    def loop(_one_step, _g2s_bases, _gm0_s, bufs0, bases, a0f, b0f, b1f, sc, accs):
+        # Carry five uniform addresses to avoid recomputing offsets per step.
+        pointers = (
+            fx.Int32(bases[0]) + fx.Int32(4 * A_K_STEP),
+            fx.Int32(bases[1]) + fx.Int32(4 * A_K_STEP),
+            fx.Int32(bases[2]) + fx.Int32(4 * B_K_STEP),
+            fx.Int32(bases[3]) + fx.Int32(4 * B_K_STEP),
+            fx.Int32(512),
+        )
+        init_state = pack(a0f, b0f, b1f, sc, accs, pointers)
+        for kk, state in range(2, iterations - 2, UNROLL, init=init_state):
+            a0f, b0f, b1f, sc, accs = unpack(state)
+            bufs = bufs0
+            ka0, ka1, kb0, kb1, kg = [fx.Int32(x) for x in state[-5:]]
+            for u in range_constexpr(UNROLL):
+                if const_expr(UNROLL == 4):
+                    # kk == 2 (mod 4): u=0 gathers an even block (slot 0), u=2 an
+                    # odd one (slot 1) -- gather m0 slots folded; read slots stay
+                    # runtime (see below).
+                    lds_off = (ka0, ka1, kb0, kb1)
+                    gath = None
+                    if const_expr(u % 2 == 0):
+                        gath = (
+                            _gm0_s[u // 2],
+                            kg if u == 0 else kg + fx.Int32(256),
+                        )
+                    rslot = None
+                    if const_expr(u % 2 == 1):
+                        # keep the read slot a runtime value: folding it to a
+                        # constant made LLVM un-pair the scale ds_read2st64
+                        # into 2 ds_read_b32 (+2 LDS/step at the ISA gate)
+                        rslot = (
+                            fx.Int32(kk) // fx.Int32(2) + fx.Int32(1 + u // 2)
+                        ) % fx.Int32(2)
+                else:
+                    kc = fx.Int32(kk) + fx.Int32(u)
+                    block = kc // fx.Int32(2) + fx.Int32(1)
+                    lds_off = _g2s_bases(bases, kc + fx.Int32(2))
+                    gath = None
+                    if const_expr(u % 2 == 0):
+                        gath = (
+                            fx.as_ir_value(
+                                fx.Int32(_gm0_s[0])
+                                + (block % fx.Int32(2)) * fx.Int32(_SCALE_SLOT_BYTES)
+                            ),
+                            block * fx.Int32(256),
+                        )
+                    rslot = None
+                    if const_expr(u % 2 == 1):
+                        rslot = block % fx.Int32(2)
+                a0f, b0f, b1f, sc, accs, bufs = _one_step(
+                    u % 2,
+                    a0f,
+                    b0f,
+                    b1f,
+                    sc,
+                    accs,
+                    bufs,
+                    lds_off,
+                    gath,
+                    rslot,
+                )
+                ka0 = ka0 + fx.Int32(A_K_STEP)
+                ka1 = ka1 + fx.Int32(A_K_STEP)
+                kb0 = kb0 + fx.Int32(B_K_STEP)
+                kb1 = kb1 + fx.Int32(B_K_STEP)
+            pointers = (ka0, ka1, kb0, kb1, kg + fx.Int32(UNROLL * 128))
+            state = yield pack(a0f, b0f, b1f, sc, accs, pointers)
+        return unpack(state)
+
+    return loop
+
+
 def four_wave_tile(
     *,
     K,
@@ -628,8 +733,7 @@ def four_wave_tile(
     SUB_SPLIT = SUB_M * SUB_N
     assert K % 256 == 0
     K_ITERS = K // BLOCK_K  # even
-    UNROLL = 4 if (K_ITERS - 4) % 4 == 0 else 2
-    assert (K_ITERS - 4) % UNROLL == 0, K_ITERS
+    run_k = make_k_loop((N_TILES_A, N_TILES_B), K_ITERS)
     N_ACCUMS = N_TILES_A * N_TILES_B
     assert (
         LDS_BLOCK_M * BLOCK_K <= _LDS_BUF_BYTES
@@ -1014,121 +1118,9 @@ def four_wave_tile(
             a0f, b0f, b1f, sc, accs, bufs = _one_step(
                 1, a0f, b0f, b1f, sc, accs, bufs, _g2s_bases(bases, 3), None, 1
             )
-            # the four g2s streams advance by uniform strides and the gather
-            # block by 256 B; carry them as uniform accumulators (incremented
-            # per step) instead of recomputing base | (step << s) every K-step
-            ka0 = fx.Int32(bases[0]) + fx.Int32(4 * A_K_STEP)
-            ka1 = fx.Int32(bases[1]) + fx.Int32(4 * A_K_STEP)
-            kb0 = fx.Int32(bases[2]) + fx.Int32(4 * B_K_STEP)
-            kb1 = fx.Int32(bases[3]) + fx.Int32(4 * B_K_STEP)
-            kg = fx.Int32(512)  # gather block soff at kk=2: block 2 << 8
-            init_state = (
-                [_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
-                + [_R(x) for x in accs[0]] + [_R(x) for x in accs[1]] + [_R(x) for x in accs[2]] + [_R(x) for x in accs[3]]
-                + [_R(ka0), _R(ka1), _R(kb0), _R(kb1), _R(kg)]
-            )  # fmt: skip
-            for kk, state in range(2, K_ITERS - 2, UNROLL, init=init_state):
-                off = 0
-                a0f = list(state[off : off + n_a])
-                off += n_a
-                b0f = list(state[off : off + n_b])
-                off += n_b
-                b1f = list(state[off : off + n_b])
-                off += n_b
-                sc = _unflat_sc(state[off : off + n_sc])
-                off += n_sc
-                c00f = list(state[off : off + N_ACCUMS])
-                off += N_ACCUMS
-                c01f = list(state[off : off + N_ACCUMS])
-                off += N_ACCUMS
-                c10f = list(state[off : off + N_ACCUMS])
-                off += N_ACCUMS
-                c11f = list(state[off : off + N_ACCUMS])
-                accs = (c00f, c01f, c10f, c11f)
-                bufs = bufs0
-                off += N_ACCUMS  # past c11f: the uniform address accumulators
-                ka0 = fx.Int32(state[off])
-                ka1 = fx.Int32(state[off + 1])
-                kb0 = fx.Int32(state[off + 2])
-                kb1 = fx.Int32(state[off + 3])
-                kg = fx.Int32(state[off + 4])
-                for u in range_constexpr(UNROLL):
-                    if const_expr(UNROLL == 4):
-                        # kk == 2 (mod 4): u=0 gathers an even block (slot 0), u=2 an
-                        # odd one (slot 1) -- gather m0 slots folded; read slots stay
-                        # runtime (see below).
-                        lds_off = (ka0, ka1, kb0, kb1)
-                        gath = None
-                        if const_expr(u % 2 == 0):
-                            gath = (
-                                _gm0_s[u // 2],
-                                kg if u == 0 else kg + fx.Int32(256),
-                            )
-                        rslot = None
-                        if const_expr(u % 2 == 1):
-                            # keep the read slot a runtime value: folding it to a
-                            # constant made LLVM un-pair the scale ds_read2st64
-                            # into 2 ds_read_b32 (+2 LDS/step at the ISA gate)
-                            rslot = (
-                                fx.Int32(kk) // fx.Int32(2) + fx.Int32(1 + u // 2)
-                            ) % fx.Int32(2)
-                    else:
-                        kc = fx.Int32(kk) + fx.Int32(u)
-                        block = kc // fx.Int32(2) + fx.Int32(1)
-                        lds_off = _g2s_bases(bases, kc + fx.Int32(2))
-                        gath = None
-                        if const_expr(u % 2 == 0):
-                            gath = (
-                                fx.as_ir_value(
-                                    fx.Int32(scale_gather._wave_base_s)
-                                    + (block % fx.Int32(2))
-                                    * fx.Int32(_SCALE_SLOT_BYTES)
-                                ),
-                                block * fx.Int32(256),
-                            )
-                        rslot = None
-                        if const_expr(u % 2 == 1):
-                            rslot = block % fx.Int32(2)
-                    a0f, b0f, b1f, sc, accs, bufs = _one_step(
-                        u % 2,
-                        a0f,
-                        b0f,
-                        b1f,
-                        sc,
-                        accs,
-                        bufs,
-                        lds_off,
-                        gath,
-                        rslot,
-                    )
-                    ka0 = ka0 + fx.Int32(A_K_STEP)
-                    ka1 = ka1 + fx.Int32(A_K_STEP)
-                    kb0 = kb0 + fx.Int32(B_K_STEP)
-                    kb1 = kb1 + fx.Int32(B_K_STEP)
-                new_state = (
-                    [_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
-                    + [_R(x) for x in accs[0]] + [_R(x) for x in accs[1]] + [_R(x) for x in accs[2]] + [_R(x) for x in accs[3]]
-                    + [_R(ka0), _R(ka1), _R(kb0), _R(kb1), _R(kg + fx.Int32(UNROLL * 128))]
-                )  # fmt: skip
-                state = yield new_state
-
-            off = 0
-            a0f = list(state[off : off + n_a])
-            off += n_a
-            b0f = list(state[off : off + n_b])
-            off += n_b
-            b1f = list(state[off : off + n_b])
-            off += n_b
-            sc = _unflat_sc(state[off : off + n_sc])
-            off += n_sc
-            c00f = list(state[off : off + N_ACCUMS])
-            off += N_ACCUMS
-            c01f = list(state[off : off + N_ACCUMS])
-            off += N_ACCUMS
-            c10f = list(state[off : off + N_ACCUMS])
-            off += N_ACCUMS
-            c11f = list(state[off : off + N_ACCUMS])
-            accs = (c00f, c01f, c10f, c11f)
+            a0f, b0f, b1f, sc, accs = run_k(
+                _one_step, _g2s_bases, _gm0_s, bufs0, bases, a0f, b0f, b1f, sc, accs
+            )
             # step K_ITERS - 2 (even): loads of the next tile's step 0, gather of its block 0
             scale_gather.set_tile_voff(Gn)
             a0f, b0f, b1f, sc, accs, bufs = _one_step(
