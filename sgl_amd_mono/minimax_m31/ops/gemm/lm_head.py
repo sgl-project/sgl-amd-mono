@@ -16,8 +16,7 @@ MAX_M = 2048
 
 
 def supports(w: torch.Tensor, bias: torch.Tensor | None = None) -> bool:
-    """Whether ``w`` is the [50016, 6144] bf16 contiguous shard this GEMM (and ``shuffle_weight_``) takes; the GEMM
-    has no bias."""
+    """Accept a contiguous, bias-free [50016, 6144] BF16 shard for shuffle_weight."""
     return (
         bias is None
         and tuple(w.shape) == (N, K)

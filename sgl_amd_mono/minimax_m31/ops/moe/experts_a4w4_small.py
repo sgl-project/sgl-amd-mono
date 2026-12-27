@@ -41,7 +41,6 @@ def a4w4_experts(
     if n <= 16:
         from .kernels.inline_fused import a4w4_experts_inline_fused
 
-        _tn2 = 512 if n <= 8 else 256
         return a4w4_experts_inline_fused(
             xq,
             xs,
@@ -61,13 +60,6 @@ def a4w4_experts(
             hs=hs,
             sh_out=sh_out,
             stream=stream,
-            kw=1,
-            tn2=_tn2,
-            pf1=3,
-            pf2=2,
-            w_cm=2,
-            ws_cm=0,
-            sh_cm=0,
         )
 
     if id_rows:

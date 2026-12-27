@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The routed and shared experts in one launch for up to 16 tokens, with the expert sort inside the kernel.
+"""Fuse the sort and both expert projections for one to sixteen tokens.
 
-``kw`` (2, 4) is the K waves of a block. The down GEMM's weights stream in while the sort and the gate/up results are
-still pending."""
+One workgroup covers 128 gate columns. Its four waves each own 32
+columns and traverse the full reduction dimension. The down projection
+streams in its weights while the sort and gate results are pending.
+"""
 
 import functools
 
@@ -14,6 +16,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
@@ -38,31 +41,21 @@ from .fused_bm32 import (
 from .shared import _lds_ptr, _load8_cm, _raw, _ubfe8
 
 SOURCES = kernel_sources(__name__)
+GATE_TILES = I // 128
 
 
 @functools.cache
 @launcher
-def compile_fused_inline(
-    *,
-    kw: int = 2,
-    tn2: int = 256,
-    pf1: int = 3,
-    pf2: int = 2,
-    w_cm: int = 2,
-    ws_cm: int = 0,
-    sh_cm: int = 0,
-    out_cm: int = 1,
-):
+def compile_fused_inline(tn2: int):
     keyed = key_tuple(locals(), SOURCES)
-    assert kw in (1, 2, 4) and tn2 in (256, 512)
-    nw = 4 // kw
-    tn1 = nw * 32
-    kt1 = 48 // kw
-    n_nb1 = I // tn1
+    assert tn2 in (256, 512)
+    kt1 = H // 128
     n_nb2 = H // tn2
     ni2 = tn2 // 64
-    lds_bytes = 16384  # >= max(16*512*2 D4 = 16 KiB, 3*4*64*16 G1 = 12 KiB)
-    name = f"m31_moe_inline_fused_kw{kw}_tn{tn2}_p{pf1}{pf2}_w{w_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}"
+    prefetch = 2
+    w_cm, ws_cm, sh_cm, out_cm = 2, 0, 0, 1
+    lds_bytes = 16384
+    name = f"m31_moe_inline_tn{tn2}_p{prefetch}"
 
     @fx.struct
     class Shared:
@@ -186,17 +179,16 @@ def compile_fused_inline(
 
     # ---------- Class 1: Routed GEMM1 (inline_sort multi_block=False, SC1 -> ready[mb]) ----------
     @flyc.jit
-    def run_rg1(base, tab, rb, A, AS, W13, WS13, Q, S, IDS, ready_base, m, rows):
+    def run_rg1(tab, rb, A, AS, W13, WS13, Q, S, IDS, ready_base, m, rows):
         tx = fx.thread_idx.x
         lane, wave = tx % 64, tx // 64
         l16, q16 = lane % 16, lane // 16
-        nk, kk = wave % nw, wave // nw
-        mb, nb = rb // n_nb1, rb % n_nb1
+        mb, nb = rb // GATE_TILES, rb % GATE_TILES
         expert, owner, count, build_tab = inline_sort_table(
             IDS, m, 4, mb, lane, tab, max_pairs=64, bm=16, multi_block=False
         )
         if owner:
-            col = nb * tn1 + nk * 32
+            col = nb * 128 + wave * 32
             ar = buffer_ops.create_buffer_resource(
                 A, max_size=False, num_records_bytes=m * (H // 2)
             )
@@ -222,16 +214,12 @@ def compile_fused_inline(
                 [
                     (((col // 16 + ni) * 2 + gu) * 48 * 1024 + q16 * 256 + l16 * 16)
                     // 4
-                    + kk * kt1 * 256
                     for gu in range_constexpr(2)
                 ]
                 for ni in range_constexpr(2)
             ]
             swd = [
-                ((expert * 48 + col // 16 + ni) * 24) * 64
-                + q16 * 16
-                + l16
-                + kk * (kt1 // 2) * 64
+                ((expert * 48 + col // 16 + ni) * 24) * 64 + q16 * 16 + l16
                 for ni in range_constexpr(2)
             ]
             q16_8 = q16 * 8
@@ -254,8 +242,8 @@ def compile_fused_inline(
             ]
             build_tab()
             tok0 = fx.Int32(tab[l16]) & 0xFFFFFF
-            ad = (tok0 * (H // 2) + kk * (kt1 * 64) + q16 * 16) // 4
-            sd = tok0 * 48 + kk * kt1
+            ad = (tok0 * (H // 2) + q16 * 16) // 4
+            sd = tok0 * kt1
 
             def load_sb(c2):
                 if const_expr(c2 == 0):
@@ -304,69 +292,46 @@ def compile_fused_inline(
             sb_cur = load_sb(0)
             sb_nxt = load_sb(1)
             acc = [[None] * 2 for _ in range(2)]
-            ring = [load_step(k) for k in range_constexpr(pf1)]
-            for k in range_constexpr(kt1):
-                if const_expr(k > 0 and k % 2 == 0):
-                    sb_cur = sb_nxt
-                    if const_expr((k // 2) + 1 < kt1 // 2):
-                        sb_nxt = load_sb((k // 2) + 1)
-                if const_expr(k + pf1 < kt1):
-                    ring.append(load_step(k + pf1))
-                aa, bb = ring.pop(0)
-                sa = _ubfe8(sa_v4[k % 4], q16_8)
-                if const_expr(k % 4 == 3 and k + 1 < kt1):
-                    sa_v4 = Vec(
-                        buffer_ops.buffer_load(
-                            sr,
-                            sd,
-                            vec_width=4,
-                            dtype=fx.Int32,
-                            soffset_bytes=((k + 1) // 4) * 16,
-                        )
-                    )
-                for ni in range_constexpr(2):
-                    for gu in range_constexpr(2):
-                        acc[ni][gu] = _mfma_fp4_nat(
-                            aa,
-                            bb[ni][gu],
-                            acc[ni][gu],
-                            sa,
-                            sb_cur[ni],
-                            (k % 2) * 2 + gu,
-                            True,
-                        )
-
-            flat = [acc[ni][gu] for ni in range(2) for gu in range(2)]
-            if const_expr(kw > 1):
-                if kk != 0:
-                    slot_w = (kk - 1) * nw + nk
-                    for j in range_constexpr(4):
-                        llvm.StoreOp(
-                            _raw(flat[j]),
-                            _lds_ptr(base, ((slot_w * 4 + j) * 64 + lane) * 16),
-                            alignment=16,
-                        )
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                fx.gpu.barrier()
-            if kk == 0:
-                vals = [Vec(v) for v in flat]
-                for k_w in range_constexpr(1, kw):
-                    slot_r = (k_w - 1) * nw + nk
-                    for j in range_constexpr(4):
-                        other = Vec(
-                            llvm.load(
-                                T.vec(4, T.f32),
-                                _lds_ptr(base, ((slot_r * 4 + j) * 64 + lane) * 16),
-                                alignment=16,
+            ring = [load_step(k) for k in range_constexpr(prefetch)]
+            # Keep each weight load two iterations ahead of its MFMA.
+            with written_order():
+                for k in range_constexpr(kt1):
+                    if const_expr(k > 0 and k % 2 == 0):
+                        sb_cur = sb_nxt
+                        if const_expr((k // 2) + 1 < kt1 // 2):
+                            sb_nxt = load_sb((k // 2) + 1)
+                    if const_expr(k + prefetch < kt1):
+                        ring.append(load_step(k + prefetch))
+                    aa, bb = ring.pop(0)
+                    sa = _ubfe8(sa_v4[k % 4], q16_8)
+                    if const_expr(k % 4 == 3 and k + 1 < kt1):
+                        sa_v4 = Vec(
+                            buffer_ops.buffer_load(
+                                sr,
+                                sd,
+                                vec_width=4,
+                                dtype=fx.Int32,
+                                soffset_bytes=((k + 1) // 4) * 16,
                             )
                         )
-                        vals[j] = vals[j] + other
-                _swiglu_quant_store_routed_sc1(
-                    vals, mb * 16, col, l16, q16, tok0, m, qr, ss
-                )
-                fx.rocdl.s_waitcnt(vmcnt=0)
-            if const_expr(nw > 1):
-                fx.gpu.barrier()
+                    for ni in range_constexpr(2):
+                        for gu in range_constexpr(2):
+                            acc[ni][gu] = _mfma_fp4_nat(
+                                aa,
+                                bb[ni][gu],
+                                acc[ni][gu],
+                                sa,
+                                sb_cur[ni],
+                                (k % 2) * 2 + gu,
+                                True,
+                            )
+
+            vals = [Vec(acc[ni][gu]) for ni in range(2) for gu in range(2)]
+            _swiglu_quant_store_routed_sc1(
+                vals, mb * 16, col, l16, q16, tok0, m, qr, ss
+            )
+            fx.rocdl.s_waitcnt(vmcnt=0)
+            fx.gpu.barrier()
             if tx == 0:
                 global_atomic_add_agent(ready_base + fx.Int64(mb) * READY_STRIDE, 1)
 
@@ -545,7 +510,7 @@ def compile_fused_inline(
                     )
                     for j in range_constexpr(ni2)
                 ]
-                for k in range_constexpr(pf2)
+                for k in range_constexpr(prefetch)
             ]
             build_tab()
             w_rows = []
@@ -555,7 +520,7 @@ def compile_fused_inline(
                 pair_r = (tk_r < m).select(tk_r * 4 + sl_r, fx.Int32(0))
                 w_rows.append(fx.Float32(WT[pair_r]))
 
-            wait_ready_from(ready_addr, n_nb1, n_nb2, got0)
+            wait_ready_from(ready_addr, GATE_TILES, n_nb2, got0)
             sa_v4 = Vec(
                 buffer_ops.buffer_load(
                     sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0
@@ -571,47 +536,48 @@ def compile_fused_inline(
                 buffer_ops.buffer_load(
                     ar, ad, vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64
                 )
-                for k in range_constexpr(pf2)
+                for k in range_constexpr(prefetch)
             ]
             acc = [None] * ni2
-            for k in range_constexpr(6):
-                if const_expr(k + pf2 < 6):
-                    bb_ring.append(
-                        [
+            with written_order():
+                for k in range_constexpr(6):
+                    if const_expr(k + prefetch < 6):
+                        bb_ring.append(
+                            [
+                                buffer_ops.buffer_load(
+                                    wr,
+                                    wd[j],
+                                    vec_width=4,
+                                    dtype=fx.Int32,
+                                    soffset_bytes=(k + prefetch) * 1024,
+                                    cache_modifier=w_cm,
+                                )
+                                for j in range_constexpr(ni2)
+                            ]
+                        )
+                        aa_ring.append(
                             buffer_ops.buffer_load(
-                                wr,
-                                wd[j],
+                                ar,
+                                ad,
                                 vec_width=4,
                                 dtype=fx.Int32,
-                                soffset_bytes=(k + pf2) * 1024,
-                                cache_modifier=w_cm,
+                                soffset_bytes=(k + prefetch) * 64,
                             )
-                            for j in range_constexpr(ni2)
-                        ]
-                    )
-                    aa_ring.append(
-                        buffer_ops.buffer_load(
-                            ar,
-                            ad,
-                            vec_width=4,
-                            dtype=fx.Int32,
-                            soffset_bytes=(k + pf2) * 64,
                         )
-                    )
-                bb = bb_ring.pop(0)
-                aa = aa_ring.pop(0)
-                sb_cur = sb_all[k // 2]
-                sa_m = _ubfe8(sa_words[k], q16_8)
-                for j in range_constexpr(ni2):
-                    acc[j] = _mfma_fp4_nat(
-                        aa,
-                        bb[j],
-                        acc[j],
-                        sa_m,
-                        sb_cur[j // 2],
-                        (k % 2) * 2 + j % 2,
-                        False,
-                    )
+                    bb = bb_ring.pop(0)
+                    aa = aa_ring.pop(0)
+                    sb_cur = sb_all[k // 2]
+                    sa_m = _ubfe8(sa_words[k], q16_8)
+                    for j in range_constexpr(ni2):
+                        acc[j] = _mfma_fp4_nat(
+                            aa,
+                            bb[j],
+                            acc[j],
+                            sa_m,
+                            sb_cur[j // 2],
+                            (k % 2) * 2 + j % 2,
+                            False,
+                        )
 
             if const_expr(tn2 == 256):
                 for j in range_constexpr(4):
@@ -731,7 +697,6 @@ def compile_fused_inline(
         else:
             if bid < c1_end:
                 run_rg1(
-                    base,
                     smem.tab.ptr,
                     bid - fx.Int32(24),
                     A,
@@ -850,25 +815,16 @@ def a4w4_experts_inline_fused(
     hs,
     sh_out,
     stream,
-    kw: int = 2,
-    tn2: int = 256,
-    pf1: int = 3,
-    pf2: int = 2,
-    w_cm: int = 0,
-    ws_cm: int = 0,
-    sh_cm: int = 0,
 ):
     n = xq.shape[0]
     assert 0 < n <= 16
     n_pairs = n * 4
-    n_nb1 = I // (32 * (4 // kw))
+    tn2 = 512 if n <= 8 else 256
     n_nb2 = H // tn2
-    nr1 = n_pairs * n_nb1
+    nr1 = n_pairs * GATE_TILES
     nr2 = n_pairs * n_nb2
     ready = _fused_ready_counters(xq.device)
-    exe = compile_fused_inline(
-        kw=kw, tn2=tn2, pf1=pf1, pf2=pf2, w_cm=w_cm, ws_cm=ws_cm, sh_cm=sh_cm
-    )
+    exe = compile_fused_inline(tn2)
     run_compiled(
         exe,
         xq.view(-1),
