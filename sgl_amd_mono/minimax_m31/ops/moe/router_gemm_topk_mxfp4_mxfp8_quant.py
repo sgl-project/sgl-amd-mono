@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The router GEMM with the MXFP4 + MXFP8 input quant workgroups in its launch (``router_gemm_nblocks`` ``quant``),
+"""The router GEMM with the MXFP4 + MXFP8 input quant workgroups in its launch,
 then ``router_topk_sorted``'s top-4: the chains, sum order, tie order and quantizers of the separate launches. The
 quant workgroups write disjoint outputs and need no synchronization."""
 
@@ -9,8 +9,7 @@ import struct
 import torch
 
 from ..common.launch import run_compiled
-from .kernels.router_gemm import nblocks_config
-from .kernels.router_gemm_nblocks import _get_kernel as _get_router
+from .kernels.router_gemm import get_router, router_config
 from .kernels.router_topk_sorted import get_sorted
 
 H, E, K = 6144, 128, 4
@@ -47,8 +46,8 @@ def router_gemm_topk_mxfp4_mxfp8_quant(
     ):
         raise ValueError("dual input quant requires the split-K router range")
     assert correction_bias.dtype == torch.float32 and correction_bias.is_contiguous()
-    config = nblocks_config(m)
-    split = config[0]
+    config = router_config(m)
+    split = config[1]
     token_major = split == 48 or 65 <= m <= 128
     partials = torch.empty((split, m, E), dtype=torch.float32, device=x.device)
     ids = torch.empty((m, K), dtype=torch.int32, device=x.device)
@@ -59,7 +58,7 @@ def router_gemm_topk_mxfp4_mxfp8_quant(
     s8 = torch.empty((m, H // 32), dtype=torch.uint8, device=x.device)
     stream = torch.cuda.current_stream(x.device)
     run_compiled(
-        _get_router(*config, router_quant_placement(m), False, token_major),
+        get_router(config, quant=router_quant_placement(m), token_major=token_major),
         x.data_ptr(),
         router_weight.data_ptr(),
         partials.data_ptr(),
