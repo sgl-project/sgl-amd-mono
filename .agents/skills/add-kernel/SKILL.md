@@ -26,8 +26,8 @@ group. Preserve the source license and identify adaptations.
 1. Start with `test/kernels/<family>/<op>/reference.py`. Specify rounding,
    scale layout, accumulation order and tolerance. Share the independent
    PyTorch result with the benchmark. Use fixed reductions for deterministic
-   results. Add `CASES` and `check(case)` in `cases.py` and register the family
-   and op under the model’s `standalone_ops` in `scripts/ci/models.py`.
+   results. Add `CASES` and `check(case)` in `cases.py`.
+   `test/kernels/test_ops.py` finds them.
 2. Add the kernel under the family’s `kernels/` and its schedule in the host
    module beside it. Name the file for what it does, not a version number.
    Prefer the existing language and helpers when they fit. Preserve explicit

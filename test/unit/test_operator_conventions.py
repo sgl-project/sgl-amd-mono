@@ -7,7 +7,6 @@ import subprocess
 import sys
 from importlib.util import resolve_name
 from pathlib import Path
-from runpy import run_path
 
 import pytest
 import torch
@@ -88,16 +87,15 @@ def _check_local(tree, path):
             assert node.id not in forbidden, (path, node.lineno)
 
 
-def test_operator_cases_and_ci_ownership_agree():
+def test_references_do_not_import_the_operators():
     kernels = ROOT / "test/kernels"
-    models = run_path(str(ROOT / "scripts/ci/models.py"))["MODELS"]
-    owned = {op for model in models.values() for op in model.get("standalone_ops", [])}
-    cases = {str(p.parent.relative_to(kernels)) for p in kernels.glob("*/*/cases.py")}
-    assert cases == owned
-    for op in owned:
-        ref = kernels / op / "reference.py"
+    cases = sorted(kernels.glob("*/*/cases.py"))
+    assert cases
+    for path in cases:
+        ref = path.with_name("reference.py")
         tree = ast.parse(ref.read_text(), filename=str(ref))
-        imports = _imports(tree, op.replace("/", "."))
+        package = ".".join(ref.parent.relative_to(kernels).parts)
+        imports = _imports(tree, package)
         assert not any(name.startswith("sgl_amd_mono.") for name in imports), ref
 
 
