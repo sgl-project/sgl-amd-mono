@@ -23,8 +23,8 @@ from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from .gemm1_prefill_h6144_i3072_persistent import _cvt_pk_fp4, _e8m0_even_e2m1
 from .mxfp8_gemm1_prefill_h6144_i3072 import _fmax3_abs
-from .mxfp8_shared_dense_4wave import _scale_off
 from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp
+from .shared_gate import _scale_off
 from .shared_quant import _e8m0_fp8, _fp8
 
 SOURCES = kernel_sources(__name__)

@@ -1,76 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The shared expert's MXFP8 gate/up + SwiGLU + quant and down GEMMs on the 4-wave LDS-pipelined kernels
-(``mxfp8_shared_dense_4wave``; ``shared_expert`` from 96 rows), on the weight layout the direct tiles read."""
+"""MXFP8 shared expert with a fused gate/up projection and a BF16 down projection."""
 
 import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import range_constexpr
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
-from ...common.device import _acc_read
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
-from .mxfp8_shared_dense_4wave import (
-    StoreSwigluQ,
-    _scale_off,
-    compile_mxfp8_gemm_4w,
-    compile_mxfp8_gemm_4w_gateup,
-)
-from .shared import _swiglu
-from .shared_quant import _e8m0_fp8, _fp8
+from ...gemm.kernels.four_wave import compile_mxfp8_gemm_4w
+from .shared_gate import compile_gate_up
 
 SOURCES = kernel_sources(__name__)
-
-
-class StoreSharedFp32(StoreSwigluQ):
-    """``StoreSwigluQ`` with the SwiGLU on the fp32 accumulators (no bf16 rounding), ``shared_quant``'s MXFP8 rule."""
-
-    def _read_acts(self, cg, cu, ti):
-        values = []
-        for j in range_constexpr(self.n_b):
-            g = cg[self.c_idx_fn(ti, j)]
-            u = cu[self.c_idx_fn(ti, j)]
-            values.extend(
-                [
-                    _swiglu(fx.Float32(_acc_read(g, k)), fx.Float32(_acc_read(u, k)))
-                    for k in range_constexpr(4)
-                ]
-            )
-        return values
-
-    def _quant_store(self, values, base_row, base_col, ti):
-        row = base_row + ti * 16 + self.r
-        for h in range_constexpr(self.n_b // 2):
-            v = values[h * 8 : h * 8 + 8]
-            amax = fx.math.absf(v[0])
-            for j in range_constexpr(1, 8):
-                z = fx.math.absf(v[j])
-                amax = (amax > z).select(amax, z)
-            for sh in range_constexpr(2):
-                z = amax.shuffle_xor(16 << sh, 64)
-                amax = (amax > z).select(amax, z)
-            e = _e8m0_fp8(amax)
-            scale = (e << 23).bitcast(fx.Float32)
-            col = base_col + 32 * h + self.qg * 4
-            for j in range_constexpr(2):
-                pk = _fp8(fx.Int32(0), v[j * 4], v[j * 4 + 1], scale, False)
-                pk = _fp8(pk, v[j * 4 + 2], v[j * 4 + 3], scale, True)
-                buffer_ops.buffer_store(
-                    pk, self.q_rsrc, (row * self.out_n + col + j * 16) // 4
-                )
-            buffer_ops.buffer_store(
-                e.to(fx.Int8),
-                self.s_rsrc,
-                _scale_off(row, base_col // 32 + h, self.scale_k1),
-                offset_is_bytes=True,
-                mask=self.qg == 0,
-            )
 
 
 @functools.cache
@@ -110,29 +56,13 @@ def _shuffle_scales(k):
 
 @functools.cache
 def _gemm1(tiles=(4, 4), *, schedule="deferred"):
-    """The gate/up GEMM; ``schedule``: single (one tile per workgroup), early or deferred previous-tile epilogue."""
-    if schedule == "single" and tiles == (4, 4):
-        from .shared_gemm1_a8w8_single_tile import compile_shared_gemm1_a8w8_single_tile
-
-        return compile_shared_gemm1_a8w8_single_tile()
-    if schedule == "early" and tiles == (4, 4):
-        from .shared_gemm1_a8w8_epilogue_early import (
-            compile_shared_gemm1_a8w8_epilogue_early,
-        )
-
-        return compile_shared_gemm1_a8w8_epilogue_early()
-    return compile_mxfp8_gemm_4w_gateup(
-        K=6144,
-        alpha=1.702,
-        beta=1.0,
-        limit=7.0,
-        epilogue_type=StoreSharedFp32,
-        kernel_prefix="shared_fp32_swiglu_mxfp8_h6144_i768_",
-        tiles=tiles,
-    )
+    if tiles != (4, 4) and schedule != "write_through":
+        schedule = "deferred"
+    return compile_gate_up(tiles=tiles, schedule=schedule)
 
 
 @functools.cache
+@launcher
 def _gemm2(tiles=(4, 4), *, nt=False):
     return compile_mxfp8_gemm_4w(K=768, tiles=tiles, store_nt=nt)
 
@@ -268,19 +198,11 @@ class SharedFullWeights:
 
 @functools.cache
 def _gemm1_full(tiles=(4, 2)):
-    t_tag = f"{tiles[0]}x{tiles[1]}"
-    return compile_mxfp8_gemm_4w_gateup(
-        K=6144,
-        alpha=1.702,
-        beta=1.0,
-        limit=7.0,
-        epilogue_type=StoreSharedFp32,
-        kernel_prefix=f"shared_full_fp32_swiglu_mxfp8_h6144_i3072_{t_tag}_",
-        tiles=tiles,
-    )
+    return compile_gate_up(tiles=tiles, schedule="deferred")
 
 
 @functools.cache
+@launcher
 def _gemm2_full(tiles=(4, 4), *, nt=True):
     return compile_mxfp8_gemm_4w(K=_I_FULL, tiles=tiles, store_nt=nt)
 

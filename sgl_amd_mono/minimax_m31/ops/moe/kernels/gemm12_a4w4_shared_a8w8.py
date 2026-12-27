@@ -47,12 +47,11 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
     t1, s1 = k1.lds_bytes
     t2, s2, stg, n_sids = lds2
     from .a16w4_utils import global_atomic_add_agent, wait_ready
-    from .shared_dense import _gemm2
-    from .shared_gemm1_a8w8_write_through import compile_shared_gemm1_a8w8_write_through
+    from .shared_dense import _gemm1, _gemm2
 
     # 128-row shared tiles through 1536 rows, 256-row tiles above
     shared_tiles = (2, 4) if n_tokens <= 1536 else (4, 4)
-    sh1 = compile_shared_gemm1_a8w8_write_through(tiles=shared_tiles)
+    sh1 = _gemm1(shared_tiles, schedule="write_through")
     sh2 = _gemm2((4, 4), nt=shared_nt)
     SHARED_SUB_SPLIT = sh1.sub_split
     name = (

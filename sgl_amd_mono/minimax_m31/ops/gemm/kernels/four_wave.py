@@ -308,7 +308,11 @@ class ScaleGatherLDS:
         b_rows,
         n_a,
         n_b,
+        fused_gu=False,
     ):
+        # Gate and up use corresponding panels N/2 rows apart.
+        self.fused_gu = fused_gu
+        self._up_groups = b_rows // 64 if fused_gu else None
         self.row_i32 = (K // 256) * 64  # dwords per 32-row group
         self.wave_id = wave_id
         self.n_a = (
@@ -346,6 +350,8 @@ class ScaleGatherLDS:
 
     def tile_group(self, a_base_tile, b_base_tile):
         """This wave's first 32-row group of a tile (wave-uniform)."""
+        if const_expr(self.fused_gu):
+            b_base_tile = b_base_tile // 2
         base_tile = fx.arith.select(
             self._is_a,
             a_base_tile + self._q * fx.Int32(16 * self.n_a),
@@ -359,7 +365,11 @@ class ScaleGatherLDS:
         no per-gather voffset math. Lane blocks 0 / 1 = the wave's groups of the first
         tile half, 2 / 3 of the second (a half holds n_a / n_b groups); blocks beyond the
         wave's groups fetch neighbours."""
-        half = fx.arith.select(self._is_a, fx.Int32(self.n_a), fx.Int32(self.n_b))
+        half = fx.arith.select(
+            self._is_a,
+            fx.Int32(self.n_a),
+            self._up_groups if self.fused_gu else fx.Int32(self.n_b),
+        )
         grp = fx.Int32(G) + (self._blk // 2) * half + (self._blk % 2)
         self._voff_g = fx.as_ir_value(
             (grp * fx.Int32(self.row_i32) + self._in16 * fx.Int32(4)) * fx.Int32(4)
@@ -437,8 +447,10 @@ class StoreCLds:
         n_a,
         n_b,
         nt=False,
+        peer_cols=0,
     ):
-        self.c_cols = c_cols
+        self.peer_cols = peer_cols
+        self.c_cols = peer_cols or c_cols
         self.c_rows = c_rows
         self.c_idx_fn = c_idx_fn
         self.n_a = n_a
@@ -450,9 +462,13 @@ class StoreCLds:
         self.cpol = (
             2 if nt else 0
         )  # gfx950 buffer_store bits: 0x2 = nt (streaming, write-once output)
-        self.rsrc = _buffer_ops.create_buffer_resource(
-            C, max_size=False, num_records_bytes=c_rows * c_cols * 2
-        )
+        if peer_cols:
+            self.peers = C
+            self.peer_bytes = fx.Int64(c_rows) * fx.Int64(peer_cols * 2)
+        else:
+            self.rsrc = _buffer_ops.create_buffer_resource(
+                C, max_size=False, num_records_bytes=c_rows * c_cols * 2
+            )
         lane = fx.thread_idx.x % 64
         g = lane // 16
         r = lane % 16
@@ -478,7 +494,7 @@ class StoreCLds:
             for h in range_constexpr(self.slabs)
         ]
         self.st_off = (
-            r2 * c_cols + q * 8
+            r2 * self.c_cols + q * 8
         ) * 2  # the per-lane part of the store byte offset
 
     @property
@@ -497,7 +513,7 @@ class StoreCLds:
         )
         _llvm.StoreOp(fx.as_ir_value(vec), ptr, alignment=8)
 
-    def _read_store(self, base_row, base_col, ti, h, buf):
+    def _read_store(self, rsrc, base_row, base_col, ti, h, buf):
         ptr = _llvm.inttoptr(
             _lds_ptr_t(), fx.as_ir_value(self.r_off[h] + fx.Int32(buf * self.buf_bytes))
         )
@@ -507,7 +523,7 @@ class StoreCLds:
             (base_row + ti * 16 + h * self.rows_per_read) * self.c_cols + base_col
         ) * 2 + self.st_off
         _buffer_ops.buffer_store(
-            data, self.rsrc, off, offset_is_bytes=True, cache_modifier=self.cpol
+            data, rsrc, off, offset_is_bytes=True, cache_modifier=self.cpol
         )
 
     def thunks(self, c_frag, base_row, base_col):
@@ -515,6 +531,21 @@ class StoreCLds:
         R0 W2 R1 ... (a wave's LDS ops run in order, so a buffer's re-write after its reads
         needs no wait); quadrants sharing the buffers must be concatenated, not
         interleaved."""
+        if self.peer_cols:
+            # Every tile is wholly inside one slab. Bound the descriptor to
+            # that slab so a padded row can never reach a neighbour.
+            width = fx.Int32(self.peer_cols)
+            peer = base_col // width
+            base_col = base_col - peer * width
+            a, b, c, d = self.peers
+            address = (peer == 0).select(
+                a, (peer == 1).select(b, (peer == 2).select(c, d))
+            )
+            rsrc = _buffer_ops.create_buffer_resource_from_addr(
+                address, num_records_bytes=self.peer_bytes
+            )
+        else:
+            rsrc = self.rsrc
         order = [("w", 0)]
         for b in range(1, self.n_a):
             order += [("w", b), ("r", b - 1)]
@@ -531,7 +562,7 @@ class StoreCLds:
                 for h in range(self.slabs):
                     ts.append(
                         lambda ti=ti, h=h: self._read_store(
-                            base_row, base_col, ti, h, ti % 2
+                            rsrc, base_row, base_col, ti, h, ti % 2
                         )
                     )
         return ts
@@ -545,31 +576,19 @@ def compile_mxfp8_gemm_4w(
     *,
     K: int,
     use_xcd_remap: bool = True,
-    MN: tuple | None = None,
+    peer_cols: int = 0,
     store_nt: bool = False,
     tiles: tuple = (4, 4),
     grid_max: int = 256,
 ):
-    """``MN=(M, N)`` bakes the shape in (every divide folds); the launch checks it;
-    ``store_nt`` = non-temporal output stores (pays when the output is larger than the
-    256 MB infinity cache: o_proj at M 32768 -2.5%, nothing at qkv); ``tiles`` = (n_a, n_b)
-    16-row / 16-column MFMA tiles per wave quadrant: (4, 4) is the 256x256 tile, (4, 2) a
-    256x128 and (2, 2) a 128x128 sub-tile of it -- the launch takes a range of work items
-    ``(tile_off, n_work)`` over the 256x256 parent tiles' index space (each parent = 1 / 2 / 4
-    items), so a remainder round of parent tiles can run as one full round of sub-tiles.
+    """MXFP8 GEMM to one BF16 tensor or four directly addressed output slabs.
 
-    Each wave quadrant issues its MFMAs in the row-stationary order (``MfmaRowStationary``);
-    the g2s / scale-gather addresses ride uniform accumulators instead of being recomputed
-    every K-step.
-
-    Persistent: the grid is min(tiles, 256) workgroups and workgroup w walks the tiles
-    w, w + grid, ...; the global loads of a tile's steps 0 / 1 and the gather of its scale
-    block 0 go out in the last two steps of the previous tile (the pipeline never drains),
-    the stores of a tile's c00 / c01 quadrants are interleaved with its last step's c10 /
-    c11 MFMAs and those of c10 / c11 with the next tile's first c00 / c01 MFMAs (the old
-    and the new accumulators share the 256 AGPRs half and half). Scale blocks are
-    gathered one block ahead (at even steps) and read at the following odd step."""
-    keyed = key_tuple({**locals(), "MN": str(MN), "tiles": str(tiles)}, SOURCES)
+    Each 256x256 parent contributes 1, 2 or 4 work items. Persistent workgroups
+    load the next tile during the last two K steps and retire BF16 stores during
+    the next tile's first MFMA groups. Only the output addressing differs.
+    """
+    assert peer_cols >= 0 and peer_cols % PARENT_N == 0
+    keyed = key_tuple({**locals(), "tiles": str(tiles)}, SOURCES)
     N_TILES_A, N_TILES_B = tiles
     assert N_TILES_A in (2, 4) and N_TILES_B in (2, 4)
     BLOCK_M = 64 * N_TILES_A
@@ -581,7 +600,6 @@ def compile_mxfp8_gemm_4w(
     SUB_SPLIT = SUB_M * SUB_N
     assert K % 256 == 0
     K_ITERS = K // BLOCK_K  # even
-    KB = K // 256  # scale blocks
     UNROLL = 4 if (K_ITERS - 4) % 4 == 0 else 2
     assert (K_ITERS - 4) % UNROLL == 0, K_ITERS
     N_ACCUMS = N_TILES_A * N_TILES_B
@@ -592,9 +610,11 @@ def compile_mxfp8_gemm_4w(
     # grid_max: workgroups of the launch (256 = one per CU, persistent); a larger value gives
     # every work item its own workgroup (a plain grid), which no co-resident kernel holds back
     GRID_MAX = grid_max
-    # v5: the row-stationary MFMA order with the scale-gather address accumulators
-    name = (f"flydsl_mxfp8_4wave_v5_k{K}" + (f"_m{MN[0]}_n{MN[1]}" if MN else "") + ("_nt" if store_nt else "") + ("" if grid_max == 256 else f"_g{grid_max}")
-            + (f"_t{N_TILES_A}x{N_TILES_B}" if tiles != (4, 4) else ""))  # fmt: skip
+    name = f"m31_mxfp8_4w_k{K}_t{N_TILES_A}x{N_TILES_B}_g{grid_max}"
+    if store_nt:
+        name += "_nt"
+    if peer_cols:
+        name += f"_peer{peer_cols}"
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -604,21 +624,22 @@ def compile_mxfp8_gemm_4w(
         scale_lds: fx.Array[fx.Int8, SCALE_SLOTS * _SCALE_SLOT_BYTES, 16]
         out_lds: fx.Array[fx.Int8, OUT_LDS_BYTES, 16]
 
-    @flyc.kernel(name=name)
-    def kernel_gemm(
-        A: fx.Tensor,
-        B_T: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        tile_off: fx.Int32,
-        n_work: fx.Int32,
+    @flyc.jit
+    def compute(
+        _base_ptr,
+        _scale_base_ptr,
+        out_ptr,
+        wg,
+        A,
+        B_T,
+        C,
+        A_scale,
+        B_scale,
+        c_m,
+        c_n,
+        tile_off,
+        n_work,
     ):
-        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        _base_ptr = lds.all_lds.ptr
-
         def _buf(idx):
             return _Buf(_base_ptr, idx * _LDS_BUF_BYTES)
 
@@ -627,12 +648,12 @@ def compile_mxfp8_gemm_4w(
 
         lane_id = fx.thread_idx.x % 64
         wave_id = fx.thread_idx.x // 64
-        if const_expr(MN is not None):
-            c_m, c_n = const_expr(MN[0]), const_expr(MN[1])
-        n_pid_m = _ceildiv(c_m, PARENT_M)  # the parent tiles' grid
-        n_blocks = _ceildiv(c_n, PARENT_N)
+        n_pid_m = _ceildiv(c_m, PARENT_M)
+        if const_expr(peer_cols != 0):
+            n_blocks = const_expr(4 * peer_cols // PARENT_N)
+        else:
+            n_blocks = _ceildiv(c_n, PARENT_N)
         grid = _min(fx.Int32(n_work), fx.Int32(GRID_MAX))
-        wg = fx.Int32(fx.block_idx.x)
         my_tiles = (fx.Int32(n_work) - wg + grid - fx.Int32(1)) // grid
         wave_i = wave_id // 2
         wave_j = wave_id % 2
@@ -670,7 +691,6 @@ def compile_mxfp8_gemm_4w(
             )
 
         mfma = MfmaRowStationary(N_TILES_A, N_TILES_B)
-        _scale_base_ptr = lds.scale_lds.ptr
         scale_gather = ScaleGatherLDS(
             A_scale,
             B_scale,
@@ -721,11 +741,12 @@ def compile_mxfp8_gemm_4w(
             c_m,
             c_n,
             mfma.idx,
-            lds.out_lds.ptr,
+            out_ptr,
             wave_id,
             N_TILES_A,
             N_TILES_B,
             nt=store_nt,
+            peer_cols=peer_cols,
         )
 
         # a step issues [ac0 (n_a) | bc0 (n_b) | bc1 (n_b) | ac1 (n_a)] loads per wave: at a
@@ -841,10 +862,6 @@ def compile_mxfp8_gemm_4w(
             return a0nf, b0nf, b1nf, sc_next, (c00f, c01f, c10f, c11f), new_bufs
 
         bufs0 = (a_cur0, a_cur1, a_next0, a_next1, b_cur0, b_cur1, b_next0, b_next1)
-
-        def _swap_bufs(bufs):
-            ac0, ac1, an0, an1, bc0, bc1, bn0, bn1 = bufs
-            return (an0, an1, ac0, ac1, bn0, bn1, bc0, bc1)
 
         n_a = N_TILES_A
         n_b = N_TILES_B
@@ -1154,28 +1171,133 @@ def compile_mxfp8_gemm_4w(
         store_c.store(c10_last, last_row1, last_col0)
         store_c.store(c11_last, last_row1, last_col0 + LDS_BLOCK_N)
 
-    @flyc.jit
-    def launch_gemm(
-        A: fx.Tensor,
-        B_T: fx.Tensor,
-        C: fx.Tensor,
-        A_scale: fx.Tensor,
-        B_scale: fx.Tensor,
-        c_m: fx.Int32,
-        c_n: fx.Int32,
-        tile_off: fx.Int32,
-        n_work: fx.Int32,
-        stream: fx.Stream,
-    ):
-        """work items [tile_off, tile_off + n_work / SUB_SPLIT) of the parent grid
-        ceil(M / 256) x ceil(N / 256); the whole GEMM is (0, parents * SUB_SPLIT)"""
-        _ = keyed
-        grid_x = _min(n_work, fx.Int32(GRID_MAX))
-        kernel_gemm(
-            A, B_T, C, A_scale, B_scale, c_m, c_n, tile_off, n_work,
-            value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
-        ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
+    if peer_cols:
+
+        @flyc.kernel(name=name)
+        def kernel_gemm(
+            A: fx.Tensor,
+            B_T: fx.Tensor,
+            arg_c0: fx.Int64,
+            arg_c1: fx.Int64,
+            arg_c2: fx.Int64,
+            arg_c3: fx.Int64,
+            A_scale: fx.Tensor,
+            B_scale: fx.Tensor,
+            c_m: fx.Int32,
+            tile_off: fx.Int32,
+            n_work: fx.Int32,
+        ):
+            lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+            compute(
+                lds.all_lds.ptr,
+                lds.scale_lds.ptr,
+                lds.out_lds.ptr,
+                fx.Int32(fx.block_idx.x),
+                A,
+                B_T,
+                (arg_c0, arg_c1, arg_c2, arg_c3),
+                A_scale,
+                B_scale,
+                c_m,
+                4 * peer_cols,
+                tile_off,
+                n_work,
+            )
+
+        @flyc.jit
+        def launch_gemm(
+            A: fx.Tensor,
+            B_T: fx.Tensor,
+            arg_c0: fx.Int64,
+            arg_c1: fx.Int64,
+            arg_c2: fx.Int64,
+            arg_c3: fx.Int64,
+            A_scale: fx.Tensor,
+            B_scale: fx.Tensor,
+            c_m: fx.Int32,
+            tile_off: fx.Int32,
+            n_work: fx.Int32,
+            stream: fx.Stream,
+        ):
+            _ = keyed
+            grid_x = _min(n_work, fx.Int32(GRID_MAX))
+            kernel_gemm(
+                A,
+                B_T,
+                arg_c0,
+                arg_c1,
+                arg_c2,
+                arg_c3,
+                A_scale,
+                B_scale,
+                c_m,
+                tile_off,
+                n_work,
+                value_attrs={
+                    "rocdl.waves_per_eu": 1,
+                    "rocdl.flat_work_group_size": "256,256",
+                },
+            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+    else:
+
+        @flyc.kernel(name=name)
+        def kernel_gemm(
+            A: fx.Tensor,
+            B_T: fx.Tensor,
+            C: fx.Tensor,
+            A_scale: fx.Tensor,
+            B_scale: fx.Tensor,
+            c_m: fx.Int32,
+            c_n: fx.Int32,
+            tile_off: fx.Int32,
+            n_work: fx.Int32,
+        ):
+            lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+            compute(
+                lds.all_lds.ptr,
+                lds.scale_lds.ptr,
+                lds.out_lds.ptr,
+                fx.Int32(fx.block_idx.x),
+                A,
+                B_T,
+                C,
+                A_scale,
+                B_scale,
+                c_m,
+                c_n,
+                tile_off,
+                n_work,
+            )
+
+        @flyc.jit
+        def launch_gemm(
+            A: fx.Tensor,
+            B_T: fx.Tensor,
+            C: fx.Tensor,
+            A_scale: fx.Tensor,
+            B_scale: fx.Tensor,
+            c_m: fx.Int32,
+            c_n: fx.Int32,
+            tile_off: fx.Int32,
+            n_work: fx.Int32,
+            stream: fx.Stream,
+        ):
+            """work items [tile_off, tile_off + n_work / SUB_SPLIT) of the parent grid
+            ceil(M / 256) x ceil(N / 256); the whole GEMM is (0, parents * SUB_SPLIT)"""
+            _ = keyed
+            grid_x = _min(n_work, fx.Int32(GRID_MAX))
+            kernel_gemm(
+                A, B_T, C, A_scale, B_scale, c_m, c_n, tile_off, n_work,
+                value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
+            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
 
     launch_gemm.kernel_name = name
     launch_gemm.sub_split = SUB_SPLIT
+    launch_gemm.tile = compute
+    launch_gemm.lds_bytes = (
+        8 * _LDS_BUF_BYTES,
+        SCALE_SLOTS * _SCALE_SLOT_BYTES,
+        OUT_LDS_BYTES,
+    )
     return launch_gemm
