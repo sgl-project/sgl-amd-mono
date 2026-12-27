@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax TP4 vocabulary projection with a block-scaled MXFP8 head."""
 
-CASES = {"partial_tile": 7, "wide_tile": 193}
+CASES = {"scale_bytes": None, "partial_tile": 7, "wide_tile": 193}
 
 
 def check(case):
@@ -10,6 +10,23 @@ def check(case):
     from sgl_amd_mono.minimax_m31.ops.gemm import draft_head as op
 
     from .reference import K, N, reference_mxfp8_gemm_n50016_k6144
+
+    if case is None:
+        # Every finite BF16 magnitude occurs as a block maximum, including
+        # the tiny scale-byte-zero region and the largest finite input.
+        from ..mxfp8.reference import quantize
+
+        bits = torch.arange(176 * (K // 32), device="cuda") % 0x7F80
+        x = bits.short().view(torch.bfloat16).repeat_interleave(32).view(-1, K)
+        codes, scales = quantize(x)
+        q = torch.empty_like(x, dtype=torch.uint8)
+        s = torch.empty((11, 12, 64), device="cuda", dtype=torch.int32)
+        op.quantize_k6144(x, q, s)
+        assert torch.equal(q, codes.view(torch.uint8))
+        # Each lane reads the four scales for one row and one K-group.
+        packed = scales.view(11, 16, 12, 4, 4).permute(0, 2, 4, 1, 3)
+        assert torch.equal(s.view(torch.uint8), packed.reshape(11, 12, 256))
+        return
 
     gen = torch.Generator(device="cuda").manual_seed(403)
 
