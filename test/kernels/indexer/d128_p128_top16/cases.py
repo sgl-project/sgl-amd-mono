@@ -23,7 +23,12 @@ def check(case):
     scores[0, 2] = scores[0, 1].remainder(7)
     # Invalid padding must not displace any real block, even for a tie.
     scores[..., live:] = 1.0e6
-    lengths = torch.tensor([128 * live], dtype=torch.int32, device="cuda")
+    # The fifth query crosses onto a new page. Earlier queries must ignore it.
+    boundary = 128 * (live - 1)
+    lengths = torch.arange(boundary - 3, boundary + 5, dtype=torch.int32, device="cuda")
     actual = torch.full((1, 8, 16), -2, dtype=torch.int32, device="cuda")
     select_local(scores, lengths, actual)
-    torch.testing.assert_close(actual, select(scores, live), rtol=0, atol=0)
+    expected = torch.cat(
+        [select(scores[:, :4], live - 1), select(scores[:, 4:], live)], dim=1
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

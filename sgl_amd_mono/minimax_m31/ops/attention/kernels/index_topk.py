@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The top-16 block ids of ragged prefill score rows (no page table) for a fixed set of window tiles, row and window
-lengths at runtime; ``row_top16`` is one wave's selector, also run by the four-wave and prologue selectors."""
+"""One-wave page selection for prefill and unfused verification.
+
+The fused attention prologue also uses row_top16 to resolve ties.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -350,7 +352,7 @@ def wave_sync():
 
 
 def compile_topk_prefill(strips: int):
-    """Compile a prefill window. Score dimensions are launch arguments."""
+    """Compile a selector for a fixed window. Score dimensions are launch arguments."""
     keyed = key_tuple(locals(), SOURCES)
     assert strips in PREFILL_STRIPS
     STRIPS = strips
@@ -369,8 +371,8 @@ def compile_topk_prefill(strips: int):
         i64_s_head: fx.Int64,
         i64_s_row: fx.Int64,
         i32_width: fx.Int32,
-        arg_nvp: fx.Int64,
-        i32_query_len: fx.Int32,
+        arg_counts: fx.Int64,
+        count_tokens: fx.Int32,
         arg_topk: fx.Int64,
         i64_t_head: fx.Int64,
         i64_t_row: fx.Int64,
@@ -393,7 +395,9 @@ def compile_topk_prefill(strips: int):
             )
 
         def nblk_fn():
-            return scalar_at(arg_nvp, n64, fx.Int64(4))
+            count = scalar_at(arg_counts, n64, fx.Int64(4))
+            # Verification supplies causal lengths, prefill already has page counts.
+            return (count_tokens != 0).select((count + BLK - 1) // BLK, count)
 
         row_top16(
             STRIPS,
@@ -419,8 +423,8 @@ def compile_topk_prefill(strips: int):
         i64_s_head: fx.Int64,
         i64_s_row: fx.Int64,
         i32_width: fx.Int32,
-        arg_nvp: fx.Int64,
-        i32_query_len: fx.Int32,
+        arg_counts: fx.Int64,
+        count_tokens: fx.Int32,
         arg_topk: fx.Int64,
         i64_t_head: fx.Int64,
         i64_t_row: fx.Int64,
@@ -434,8 +438,8 @@ def compile_topk_prefill(strips: int):
             i64_s_head,
             i64_s_row,
             i32_width,
-            arg_nvp,
-            i32_query_len,
+            arg_counts,
+            count_tokens,
             arg_topk,
             i64_t_head,
             i64_t_row,

@@ -140,7 +140,7 @@ class IndexStep:
             )
             if defer_top16:
                 return top, self.local_scores
-            index_decode.select_local(self.local_scores, self.final, top)
+            index_decode.select_local(self.local_scores, self.lengths, top)
         else:
             self.pool.cp.score_topk(
                 query,
@@ -203,5 +203,5 @@ class IndexStep:
         )
         if result is None and scores is not None:
             # The unfused fallback reads actual IDs, never an unfilled output.
-            index_decode.select_local(self.local_scores, self.final, top)
+            index_decode.select_local(self.local_scores, self.lengths, top)
         return top, result

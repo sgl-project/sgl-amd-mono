@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The prefill top-16 of a step (or a micro-batch) in one call: the one-GPU block scores of every prefill row
-(``score_prefill.nvfp4_index_score_prefill``: 128-row tiles on small work, else 512-row tiles) and their top-16 ids
-(``topk.index_topk_prefill_indices``: a window tile per ``max_seq_len``). The ids are the top 16 blocks
-of the scores. An entry (``sgl_amd_mono.minimax_m31.ops.common.warm_up``): its first call compiles every variant the served sizes reach.
-"""
+"""Score NVFP4 pages and select the top 16 per ragged prefill row."""
 
 import torch
 
@@ -12,7 +8,7 @@ from ..common.host_stream import current_stream
 from ..common.warm_up import entry
 from .index_constants import BLK, TOPK, D, score_width
 from .index_prefill import nvfp4_index_score_prefill
-from .index_topk import index_topk_prefill_indices
+from .index_topk import select_top16
 from .kernels.index_topk import PREFILL_STRIPS
 
 INDEX_HEADS = (1, 2, 4)
@@ -63,12 +59,11 @@ def index_prefill_top16(
         iq, index_cache, score, block_table, cu_seqlens_q, seq_lens, init_blocks, local_blocks,
         max_query_len, max_seq_len, stream=stream,
     )  # fmt: skip
-    index_topk_prefill_indices(
+    select_top16(
         score,
         topk_idx,
+        num_valid_pages,
         max_seq_len=max_seq_len,
-        block_size=BLK,
-        num_valid_pages=num_valid_pages,
         stream=stream,
     )
     return topk_idx
