@@ -50,7 +50,3 @@ The Ergo layer, stages, layout and reference check are adapted from
 vllm-project/vllm at 2573ec592e42ee0999a422a3b504ed876be29a96,
 Copyright contributors to the vLLM project, under the Apache License 2.0.
 Each adapted file names the corresponding source path in its header.
-
-Files marked with the amd-kernels copyright include modified portions from
-Inferact/amd-kernels (Apache License 2.0, Copyright contributors to the
-amd-kernels project).
