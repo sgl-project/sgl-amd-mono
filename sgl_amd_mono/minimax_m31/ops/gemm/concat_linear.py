@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import torch
 
+from sgl_amd_mono.common.arch import ARCH
 from sgl_amd_mono.common.launch import Launch
 from sgl_amd_mono.common.operators import Prepared, Rows, lookup
 
@@ -27,13 +28,17 @@ class Tile(NamedTuple):
 
 
 # ``splits`` sets the order the products are added in, so changing it changes the last bit.
+# Sources: GEMM time on MI355X against the four amd-kernels builders this one replaces,
+# FlyDSL 0.6.1.dev1146 (written order) then 0.5.0.
 SCHEDULE = (
-    Rows(1, 16, Tile(4, 4, 4, 32), "MI355X: within 2.3% of the best of 4 builders"),
-    Rows(17, 128, Tile(4, 4, 3, 32), "MI355X: 11-18% faster at 48-63 rows"),
-    Rows(129, 256, Tile(4, 8, 3, 16), "MI355X: fastest at 256 rows"),
-    Rows(257, 512, Tile(4, 8, 3, 8), "keeps the amd-kernels summation order"),
-    Rows(513, 1024, Tile(8, 8, 3, 8), "MI355X: 8 waves beat 4 by 10% at 1024 rows"),
-    Rows(1025, 2048, Tile(8, 8, 3, 4), "MI355X: 8 waves beat 4 by 6% at 2048 rows"),
+    Rows(
+        1, 128, Tile(4, 4, 3, 32), "8: +0% +7%, 32: -1% +4%, 64: -7% -4%, 128: -1% -1%"
+    ),
+    Rows(129, 256, Tile(4, 4, 3, 16), "129: -19% -6%, 192: -13% -3%, 256: -2% -1%"),
+    Rows(257, 384, Tile(4, 8, 3, 16), "257: -27% -16%, 384: -22% -10%"),
+    Rows(385, 512, Tile(8, 8, 3, 16), "512: -15% -14%"),
+    Rows(513, 1024, Tile(8, 8, 3, 8), "768: +3% +6%, 1024: +4% +3%"),
+    Rows(1025, 2048, Tile(8, 8, 3, 4), "2048: +1% +12%"),
 )
 MAX_ROWS = SCHEDULE[-1].last  # a longer call runs in pieces of this many rows
 
@@ -46,6 +51,8 @@ def _kernels(tile: Tile) -> tuple[Launch, Launch]:
 
 
 def _weight_blocker(weight: torch.Tensor) -> str | None:
+    if ARCH != "gfx950":
+        return f"the kernels are built for gfx950, this is {ARCH}"
     if weight.shape != WEIGHT_SHAPE:
         return f"weight is {tuple(weight.shape)}, the kernels need {WEIGHT_SHAPE}"
     if weight.dtype != torch.bfloat16:

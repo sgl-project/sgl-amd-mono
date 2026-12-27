@@ -93,11 +93,13 @@ def test_concat_linear_serves_every_row_count():
     assert gap(concat_linear.SCHEDULE, concat_linear.MAX_ROWS) is None
 
 
-def test_concat_linear_refuses_a_weight_without_touching_it():
+def test_concat_linear_refuses_a_weight_without_touching_it(monkeypatch):
     weight = torch.ones(1536, 30720)
     assert "bf16" in prepare_concat_linear(weight)
     assert "30720" in prepare_concat_linear(weight[:, 1:].bfloat16())
     assert (weight == 1).all()
+    monkeypatch.setattr(concat_linear, "ARCH", "gfx942")
+    assert "gfx942" in prepare_concat_linear(weight.bfloat16())
 
 
 def test_concat_linear_says_why_a_call_cannot_run():

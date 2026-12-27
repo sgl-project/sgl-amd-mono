@@ -71,6 +71,8 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
     another backend would read the packed bytes wrongly.
   - Serve all row counts with one parameterized builder. Add a second builder only for a
     range where it measurably wins, and give the reason in that `Rows` entry.
+  - Put a hot loop's body in `with written_order():` (`common/ops.py`). Otherwise LLVM
+    picks the instruction order, and rewording an index or upgrading FlyDSL can cost 15%.
   - Import buffer and wave helpers from `common/ops.py`, FlyDSL and AITER. Do not copy
     them into the package.
   - Its reference and cases go in `test/kernels/<model>/<family>/<op>/`. The reference is

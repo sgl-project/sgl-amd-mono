@@ -10,7 +10,7 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from sgl_amd_mono.common.ops import bf16_pair, mfma_bf16, rsrc
+from sgl_amd_mono.common.ops import bf16_pair, mfma_bf16, rsrc, written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 SOURCES = kernel_sources(__name__)
@@ -118,37 +118,40 @@ def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
             for it, state in range(
                 fx.Index(0), fx.Index(span // UNROLL), fx.Index(1), init=init
             ):
-                for u in range_constexpr(UNROLL):
-                    # Load the next step before computing this one.
-                    step = fx.Int32(it) * UNROLL + u + 1
-                    ahead = load((step < span).select(first + step, first), step < span)
-                    w = [Vec(state[tiles + j]) for j in range_constexpr(col_tiles)]
-                    # The waves share their tap rows through LDS. Two slots keep a slow
-                    # wave's reads valid until the next barrier.
-                    for i in range_constexpr(reads):
-                        row = tid // 4 + i * (waves * 16)
-                        slot = row // 16 * 64 + tid % 4 * 16 + row % 16
-                        tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                        tmp.store(Vec(state[tiles + col_tiles + i]))
-                        dst = fx.slice(lds, (None, u * row_tiles * 64 + slot))
-                        fx.copy(copy16, tmp, dst)
-                    fx.gpu.barrier()
-                    x = []
-                    for i in range_constexpr(row_tiles):
-                        tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                        src = fx.slice(lds, (None, (u * row_tiles + i) * 64 + lane))
-                        fx.copy(copy16, src, tmp)
-                        x.append(Vec(tmp.load()))
-                    done = [
-                        mfma_bf16(
-                            w[j].bitcast(fx.BFloat16),
-                            x[i].bitcast(fx.BFloat16),
-                            Vec(state[i * col_tiles + j]),
+                with written_order():
+                    for u in range_constexpr(UNROLL):
+                        # Load the next step before computing this one.
+                        step = fx.Int32(it) * UNROLL + u + 1
+                        ahead = load(
+                            (step < span).select(first + step, first), step < span
                         )
-                        for i in range_constexpr(row_tiles)
-                        for j in range_constexpr(col_tiles)
-                    ]
-                    state = [fx.as_ir_value(v) for v in done + ahead]
+                        w = [Vec(state[tiles + j]) for j in range_constexpr(col_tiles)]
+                        # The waves share their tap rows through LDS. Two slots keep a slow
+                        # wave's reads valid until the next barrier.
+                        for i in range_constexpr(reads):
+                            row = tid // 4 + i * (waves * 16)
+                            slot = row // 16 * 64 + tid % 4 * 16 + row % 16
+                            tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                            tmp.store(Vec(state[tiles + col_tiles + i]))
+                            dst = fx.slice(lds, (None, u * row_tiles * 64 + slot))
+                            fx.copy(copy16, tmp, dst)
+                        fx.gpu.barrier()
+                        x = []
+                        for i in range_constexpr(row_tiles):
+                            tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                            src = fx.slice(lds, (None, (u * row_tiles + i) * 64 + lane))
+                            fx.copy(copy16, src, tmp)
+                            x.append(Vec(tmp.load()))
+                        done = [
+                            mfma_bf16(
+                                w[j].bitcast(fx.BFloat16),
+                                x[i].bitcast(fx.BFloat16),
+                                Vec(state[i * col_tiles + j]),
+                            )
+                            for i in range_constexpr(row_tiles)
+                            for j in range_constexpr(col_tiles)
+                        ]
+                        state = [fx.as_ir_value(v) for v in done + ahead]
                 result = yield state
             acc = [Vec(result[t]) for t in range_constexpr(tiles)]
 
