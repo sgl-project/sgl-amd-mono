@@ -30,7 +30,7 @@ from ...common.device import (
     _codes,
     _set_fp16_ovfl,
 )
-from ...common.launch import PRELOAD_HINTSS
+from ...common.launch import PRELOAD_HINTS
 from .shared import (
     _code_off,
     _e8m0,
@@ -158,5 +158,5 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
         )
 
     launch.kernel_name = name
-    launch.compile_hints = PRELOAD_HINTSS
+    launch.compile_hints = PRELOAD_HINTS
     return launch
