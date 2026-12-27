@@ -9,8 +9,9 @@ description = "Monokernels for SGLang on AMD Instinct GPUs"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
-# SGLang, torch, FlyDSL and aiter come from SGLang's ROCm image
-dependencies = []
+# SGLang, torch and aiter come from SGLang's ROCm image, built for its ROCm. FlyDSL does
+# too; the lower bound accepts the image's own version. FlyDSL has Linux wheels only.
+dependencies = ["flydsl>=0.5.0; sys_platform == 'linux'"]
 
 # SGLang loads the package as a general plugin, which registers its specs
 [project.entry-points."sglang.srt.plugins"]

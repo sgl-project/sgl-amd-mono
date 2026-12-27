@@ -62,29 +62,23 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   (`deepseek_v41/` splits a layer into two launches, `glm53/` and `glm53_flash/`
   run a whole layer as one).
 - For a standalone operator, follow the [add-kernel skill](.agents/skills/add-kernel/SKILL.md).
-  Each family is a package under `<model>/ops/`: `api.py` is its public
-  surface, its siblings hold host dispatch and schedule tables, and
-  `kernels/` holds every module that imports FlyDSL when it loads. Host
-  modules import a kernel inside the function that launches it, so reading a
-  table loads no device code. Helpers two kernels share live in
-  `kernels/shared.py`, or in `ops/common/` when two families need them.
-  Editing a shared helper recompiles every kernel that uses it.
-  `comm` loads its peers only after `for_world_size` checks the group.
-  `test/unit/test_operator_conventions.py` enforces these boundaries.
-- A standalone implementation imports without SGLang or AITER. Choose by
-  local tensor geometry, dtype, layout, physical rows and execution mode.
-  Only communication uses group size or rank. Keep compatible variants
-  behind the existing family API and in the same SGLang adapter.
-- New selectable operations expose `op`, `op_blocker` and `op_shapes`.
-  The blocker accepts the same arguments and returns the first reason or
-  `None` using host metadata. Bind state in `prepare_op` when needed.
-  Decline before changing storage. After a write or launch, propagate
-  errors. Keep existing API v2 names for callers.
-- Keep independent reference code and GPU cases under
-  `test/kernels/<family>/<op>/` and host checks in `test/unit/`.
-  Warm the supported variants before capture. Measure the actual dispatch
-  with both warm and rotating weights when applicable. Only change measured
-  winning ranges and keep the incumbent on a tie.
+  Register its public `<model>.<op>` factory in `sgl_amd_mono/__init__.py`. The plugin
+  loads names and paths only. Keep additional implementations private to mono.
+  A simple operation can live in `<model>/ops/<op>.py`. For a family, keep host
+  dispatch and row tables in `<model>/ops/<family>/` and device code under
+  `kernels/`. Reading a table must not load device code. Only communication
+  depends on a peer group or rank. Select local kernels by shape, dtype, layout,
+  physical rows and execution mode.
+- A factory returns a `Prepared` handle or a nonempty reason before it changes
+  a weight. Check all required operations before packing. Never retry via
+  another backend after a write or a launch. Expose metadata checks in
+  `blocker` and compile supported variants in `warm_up` before graph capture.
+- Prefer one parameterized builder per algorithm. Use `written_order()` for a
+  measured instruction schedule. Test both scheduled and ordinary code generation
+  when supporting older FlyDSL. Reuse primitives from `common/ops.py`, FlyDSL
+  and AITER. Only change winning ranges and retain the existing order of reductions.
+- Put PyTorch references and GPU cases in `test/kernels/` and host tests in
+  `test/unit/`. Measure the actual dispatch with warm and rotating weights.
 - Models never import each other's operators. Promote a GEMM implementation
   to `common/gemm/<format>/` only after two models independently select it
   and both pass accuracy and serving comparisons. Keep their tables local.

@@ -13,6 +13,8 @@
 # sgl-project/sglang#43984)
 """Device primitives of the mono kernels: wave ops, hardware math, packing and buffer access."""
 
+import contextlib
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -55,6 +57,17 @@ def wait_stores():
         rocdl.s_wait_storecnt(0)
     else:
         rocdl.s_waitcnt(vmcnt=0)
+
+
+def written_order():
+    """``with written_order():`` issues the block's loads, stores, matrix multiplies and
+    barriers in the order they are written, instead of the order LLVM's scheduler picks.
+    FlyDSL before 0.6.1 has no such region: the order is then LLVM's, the result the same."""
+    try:
+        from flydsl.expr.rocdl.experimental.inst import ScheduleRegion
+    except ImportError:
+        return contextlib.nullcontext()
+    return ScheduleRegion(force=True)
 
 
 def rsrc(addr, nbytes=None):
