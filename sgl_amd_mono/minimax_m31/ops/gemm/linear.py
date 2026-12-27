@@ -469,7 +469,11 @@ class _PreparedLinear:
 def prepare_mxfp8_linear(
     weight, weight_scale, *, max_rows: int, inplace: bool = False
 ) -> _PreparedLinear | str:
-    """Bind a packed copy, or preserve checkpoint storage for a serving load."""
+    """Pack a copy by default, or reuse checkpoint storage with inplace=True.
+
+    Use E4M3 codes and one E8M0 scale per 32 values along K. Accumulate
+    in FP32 and round to BF16. gemm/mxfp8 checks exact power-of-two
+    cases and defines block rounding before packing."""
     if reason := _weight_blocker(weight, weight_scale):
         return reason
     if not 1 <= max_rows <= mxfp8.MAX_ROWS:

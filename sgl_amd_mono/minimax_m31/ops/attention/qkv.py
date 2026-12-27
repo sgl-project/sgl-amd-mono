@@ -364,6 +364,10 @@ def _index_pages(index, main):
 
 
 def prepare(cos_sin):
+    """Project QKV, normalize and rotate, then write NVFP4 pages.
+
+    attention/mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128 checks
+    exact query values and packed KV bytes for the BF16 writer."""
     if (
         cos_sin.ndim != 2
         or cos_sin.shape[1] != 64

@@ -206,6 +206,11 @@ def _warm_up(w, mode):
 
 
 def prepare(weight):
+    """Prepare one vocabulary shard for target and draft scoring.
+
+    The target uses BF16 weights. The draft uses E4M3 with E8M0 scales
+    per 32 values. Both accumulate in FP32. gemm/bf16_n50016_k6144 and
+    gemm/mxfp8_n50016_k6144 check exact results on integer products."""
     if not supports(weight) or not weight.is_cuda:
         return f"expected a contiguous BF16 head [{N},{K}] on the active device"
     return LanguageHead(weight)

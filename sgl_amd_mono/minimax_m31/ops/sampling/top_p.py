@@ -154,6 +154,10 @@ def warmup_fused_temp_top_p_softmax(device: torch.device) -> None:
 
 
 def prepare(device, softmax):
+    """Filter temperature-scaled logits and normalize the surviving mass.
+
+    Use FP32 thresholds. sampling/top_p_mask_v200064 checks probabilities
+    against the unfused distribution at rtol=1e-5 and atol=2e-6."""
     return TopP(device, softmax)
 
 

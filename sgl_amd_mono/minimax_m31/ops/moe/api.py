@@ -121,7 +121,11 @@ def prepare(
     routed_scaling_factor=2.0,
     full=None,
 ) -> Experts | str:
-    """Bind one local MoE and optionally the full shared expert used in prefill."""
+    """Bind local routed experts and the optional full prefill shared expert.
+
+    Use MXFP4 for routed experts and MXFP8 for the shared expert.
+    moe/h6144_i768_e128_top4 checks exact top-four membership and
+    the rounded sum for constant inputs."""
     if reason := unsupported_reason(*tensors, swiglu=swiglu):
         return reason
     if router.shape != (E, H) or bias.shape != (E,):

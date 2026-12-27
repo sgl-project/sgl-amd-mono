@@ -196,6 +196,10 @@ class DraftCommit:
 
 
 def prepare(device, dtype, eps):
+    """Write only accepted keys and values for the five draft layers.
+
+    Apply RMSNorm and RoPE to keys, then saturate both K and V to E4M3.
+    attention/draft_prefix_commit_d128 checks exact bytes and untouched slots."""
     if dtype not in (torch.bfloat16, torch.float32):
         return "draft K normalization requires BF16 or FP32 weights"
     return DraftCommit(device, dtype, eps)

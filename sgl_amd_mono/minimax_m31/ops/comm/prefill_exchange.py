@@ -52,6 +52,10 @@ def _runtime_error(group, device, paired):
 
 
 def prepare(group, projection, experts, max_rows, *, paired, overlap):
+    """Bind a four-rank prefill lane and optionally two staggered lanes.
+
+    Payloads are transferred without conversion. comm/sdma_push_ranks4
+    checks exact rank and generation values after slot reuse."""
     device = projection.weight.device
     if dist.get_world_size(group) != WORLD:
         return f"sequence-parallel handoffs require {WORLD} peers"

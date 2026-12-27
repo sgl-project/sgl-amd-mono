@@ -21,6 +21,11 @@ WORLD = 4
 
 
 def prepare(group, cache, key, w1, w2):
+    """Sample seven draft tokens per row using four vocabulary shards.
+
+    gemm/n200064_k256 checks the packed BF16 Markov projection with
+    exact FP32 sums. comm/all_to_all_n50016_ranks4 checks token IDs
+    and logit transfers bit for bit."""
     if dist.get_world_size(group) != WORLD or cache.shape[1:] != (GAMMA, VOCAB):
         return "the draft walk needs four peers and seven full-vocabulary logit rows"
     if not 1 <= cache.shape[0] <= vocab_project.MAX_ROWS:

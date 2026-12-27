@@ -226,5 +226,9 @@ class SparseAttention:
 
 
 def prepare(device, cache_type):
-    """The caller supplies its two-tensor NVFP4 cache descriptor for warmup."""
+    """Bind sparse attention using the caller's two-tensor NVFP4 cache type.
+
+    attention/pack_nvfp4_prefill checks bytes, including partial pages.
+    Under attention/, sparse_prefill_gqa16_d128_p128_top16 and
+    sparse_decode_gqa16_d128_p128_top16 check exact unit outputs."""
     return SparseAttention(torch.device(device), cache_type)

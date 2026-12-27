@@ -172,6 +172,11 @@ def peer_blocker(group, device, local_error=None):
 
 
 def prepare(group, weight, eps, moe, *, local_error=None):
+    """Reduce the four partials, add the residual and apply Gemma RMSNorm.
+
+    norm/allreduce_gemma_bf16_h6144 checks exact BF16 values.
+    comm/slots4_reduce_scatter_ranks4 checks E4M3 codes and E8M0
+    block scales for constant-magnitude rows."""
     if reason := peer_blocker(group, weight.device, local_error):
         return reason
     return DecoderArNorm(

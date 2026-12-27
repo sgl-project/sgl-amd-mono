@@ -123,6 +123,10 @@ class VocabGather:
 
 
 def prepare(group, weight):
+    """Map four BF16 embedding shards without duplicating the weights.
+
+    Gather rows in token order without arithmetic or rounding.
+    comm/vocab_gather checks exact values across shard boundaries."""
     if dist.get_world_size(group) != 4:
         return "vocabulary gather requires four peers"
     rank = dist.get_rank(group)

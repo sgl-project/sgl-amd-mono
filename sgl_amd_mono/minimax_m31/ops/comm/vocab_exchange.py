@@ -145,6 +145,10 @@ class RowAllToAll(OwnerExchange):
 
 
 def prepare(group, device, max_rows):
+    """Exchange logits and token IDs between four vocabulary owners.
+
+    comm/all_to_all_n50016_ranks4 checks exact values in both directions,
+    including reuse after graph capture."""
     if dist.get_world_size(group) != 4 or not 1 <= max_rows <= 2048:
         return "vocabulary exchange requires four peers and 1..2048 rows"
     return VerifyExchange(dist.get_rank(group), group, device, max_rows)

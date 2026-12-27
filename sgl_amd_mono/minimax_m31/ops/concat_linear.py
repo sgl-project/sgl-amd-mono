@@ -355,6 +355,9 @@ class ConcatLinear(Prepared):
 
 
 def prepare(weight: torch.Tensor) -> ConcatLinear | str:
-    """Prepare one local projection. The original weight is never mutated."""
+    """Project five BF16 taps without changing the input weight.
+
+    Reduce split-K partials in FP32 before the single BF16 rounding.
+    The identity weights in gemm/concat_bf16 require exact sums."""
     reason = _check_weight(weight)
     return reason if reason else ConcatLinear(weight)

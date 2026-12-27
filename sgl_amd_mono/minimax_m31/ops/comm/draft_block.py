@@ -12,6 +12,11 @@ from .reduce_residual import peer_blocker
 
 
 def prepare(group, weight, eps, gate, *, eligible):
+    """Reduce draft partials before adding the BF16 residual and applying RMSNorm.
+
+    The next projection can consume E4M3 codes and one E8M0 byte per
+    32 channels. See norm/allreduce_gemma_bf16_h6144 and gemm/mxfp8
+    for exact cases with representable inputs."""
     error = None if eligible else "incompatible draft norms or reductions"
     if reason := peer_blocker(group, weight.device, error):
         return reason
