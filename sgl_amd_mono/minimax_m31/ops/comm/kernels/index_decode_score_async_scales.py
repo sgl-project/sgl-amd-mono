@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...attention.kernels.index_decode_split4 import (
+from ...attention.kernels.index_decode import (
     BLK,
     CP_CH,
     MT,

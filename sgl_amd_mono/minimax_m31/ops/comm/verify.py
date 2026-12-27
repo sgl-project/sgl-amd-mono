@@ -143,20 +143,12 @@ class IndexStep:
         """Return either page IDs or the scores for the fused attention prologue."""
         top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=query.device)
         if self.local_scores is not None and init_blocks == 0 and local_blocks == 1:
-            index_decode.nvfp4_index_score_rows(
-                query[:, None, :],
-                pages,
-                self.local_scores,
-                self.table,
-                self.final,
-                init_blocks,
-                local_blocks,
-                query_len=8,
-                max_seq_len=self.bound,
+            index_decode.score_local(
+                query, pages, self.local_scores, self.table, self.final, self.bound
             )
             if defer_top16:
                 return top, self.local_scores
-            self._select_local(top)
+            index_decode.select_local(self.local_scores, self.final, top)
         elif self.rows <= 1024:
             self.pool.cp.score_topk(
                 query,
@@ -207,16 +199,6 @@ class IndexStep:
             defer_top16=defer_top16,
         )
 
-    def _select_local(self, top):
-        index_decode.nvfp4_index_top16_from_scores(
-            self.local_scores,
-            self.final,
-            top,
-            rows=self.rows,
-            query_len=8,
-            max_seq_len=self.bound,
-        )
-
     def decode(
         self,
         q,
@@ -255,5 +237,5 @@ class IndexStep:
         )
         if result is None and scores is not None:
             # The unfused fallback reads actual IDs, never an unfilled output.
-            self._select_local(top)
+            index_decode.select_local(self.local_scores, self.final, top)
         return top, result

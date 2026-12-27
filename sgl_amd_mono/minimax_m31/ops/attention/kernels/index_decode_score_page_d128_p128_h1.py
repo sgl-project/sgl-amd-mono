@@ -18,19 +18,11 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
+from ...common.device import _maxf_nn
 from ...common.warm_up import launcher
-from .index_decode import (
-    NT,
-    PAGE_BYTES,
-    PAGE_CODES,
-    PERM_EVEN,
-    PERM_ODD,
-    _dequant8,
-    _maxf_nn,
-    _mfma_fp8_16x16x128,
-    _perm,
-    _xlane_max4,
-)
+from .index_decode import NT, PAGE_BYTES, PAGE_CODES, _xlane_max4
+from .index_prefill import PERM_EVEN, PERM_ODD, _dequant8, _mfma_fp8_16x16x128
+from .shared import _perm
 
 SOURCES = kernel_sources(__name__)
 
