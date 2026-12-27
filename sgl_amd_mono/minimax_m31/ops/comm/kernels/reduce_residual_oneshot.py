@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""TP4 all-reduce + residual add + Gemma RMSNorm, bf16 out, one-shot exchange for the fewest rows, eager or in graphs.
+"""One-hop TP4 reduction, residual add and Gemma RMSNorm.
 
-A workgroup owns one row on every rank. Each rank stages its partial row write-through in its own uncached buffer (two
-copies by call parity); every wave signals the same wave of the 3 peers that its 512 columns are staged and waits for
-theirs (lanes 0-2, no workgroup barrier), reads the peers' copies and sums the 4 partials in the two-stage order of the
-row's owner chunk (rank ``b // ceil(rows / 4)`` first), hardware FP32 FTZ scoped to the rank sum, one bf16 rounding;
-then ``add_rmsnorm.add_rmsnorm``'s norm. Each partial crosses all 3 links in one hop (twice the two-stage link bytes),
-which pays only at the fewest rows. No peer input is read in place: no registration."""
+Each workgroup owns one row. Eager calls stage the partial in a parity buffer.
+Captured inputs registered for peer reads can skip that copy. Those waves publish
+2e for readiness and 2e + 1 after the sum. They must hear from every reader
+before returning. Both paths sum ranks in the row owner's order.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -37,7 +36,7 @@ from .reduce_residual_common import (
     _spin,
     _sum4_hardware_ftz,
 )
-from .shared import _flag_store, sel4
+from .shared import _flag_store, load_ptrs, sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -54,13 +53,19 @@ WIDE_FLAG_OFF = WFLAG_OFF + 8192
 ONESHOT_BUF_BYTES = WIDE_FLAG_OFF + ONESHOT_ROWS * NW * 128
 
 
-def compile_ar_add_rmsnorm_oneshot(owner_order: bool, wide_flags: bool):
+def compile_ar_add_rmsnorm_oneshot(
+    owner_order=False, wide_flags=False, *, registered=False
+):
     keyed = key_tuple(locals(), SOURCES)
     capacity = ONESHOT_ROWS
-    wave_flag_off = WIDE_FLAG_OFF if wide_flags else WFLAG_OFF
-    stride = 128 if wide_flags else WORLD * 4
+    # Words 4..7 of each 128-byte line are for the BF16 direct readers.
+    wave_flag_off = WIDE_FLAG_OFF if registered or wide_flags else WFLAG_OFF
+    stride = 128 if registered or wide_flags else WORLD * 4
+    offset = 16 if registered else 0
     suffix = "_owner_order" if owner_order else ""
-    if wide_flags:
+    if registered:
+        suffix = "_pull_ack"
+    elif wide_flags:
         suffix += "_flags128"
     name = f"allreduce_oneshot{suffix}_scoped_ftz_ranks4_gemma_add_rmsnorm_h6144"
 
@@ -74,7 +79,7 @@ def compile_ar_add_rmsnorm_oneshot(owner_order: bool, wide_flags: bool):
         i32_me: fx.Int32,
         i32_sx: fx.Int32,  # partial row stride (elements, a multiple of 8)
         i32_sr: fx.Int32,  # residual row stride (elements, a multiple of 8)
-        arg_x: fx.Int64,  # [rows, H] bf16, this rank's partial
+        arg_x: fx.Int64,  # BF16 partial or four registered addresses
         arg_b0: fx.Int64,  # the ranks' buffers
         arg_b1: fx.Int64,
         arg_b2: fx.Int64,
@@ -107,9 +112,6 @@ def compile_ar_add_rmsnorm_oneshot(owner_order: bool, wide_flags: bool):
         )
         off = tx * 4
         rowoff = fx.Int64(rw) * ROWB
-        mycopy = (
-            fx.Int64(STAGE_OFF) + (fx.Int64(e & 1) * capacity + fx.Int64(rw)) * ROWB
-        )
 
         def load(base, cm=0):
             rs = buffer_ops.create_buffer_resource_from_addr(
@@ -121,22 +123,54 @@ def compile_ar_add_rmsnorm_oneshot(owner_order: bool, wide_flags: bool):
                 )
             )
 
-        local = load(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2))
-        stg = buffer_ops.create_buffer_resource_from_addr(
-            mine + mycopy, num_records_bytes=ROWB
-        )
-        buffer_ops.buffer_store(local, stg, off, cache_modifier=SYS)
+        if const_expr(registered):
+            xs = load_ptrs(arg_x)
+        else:
+            mycopy = (
+                fx.Int64(STAGE_OFF) + (fx.Int64(e & 1) * capacity + fx.Int64(rw)) * ROWB
+            )
+            local = load(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2))
+            stg = buffer_ops.create_buffer_resource_from_addr(
+                mine + mycopy, num_records_bytes=ROWB
+            )
+            buffer_ops.buffer_store(local, stg, off, cache_modifier=SYS)
         rv = load(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2))
         wv = load(arg_w)
-        # the wave's own stores retire, then its lanes 0-2 signal peer me + 1 + lane for this wave's part and wait for
-        # the same wave of that peer; the other lanes wait at the branch's join (no workgroup barrier)
-        fx.rocdl.s_waitcnt(vmcnt=0)
+        if const_expr(not registered):
+            fx.rocdl.s_waitcnt(vmcnt=0)
         pl = (me + 1 + lane) % WORLD
-        wflag = fx.Int64(wave_flag_off) + fx.Int64((rw * NW + wave) * stride)
+        wflag = fx.Int64(wave_flag_off) + fx.Int64((rw * NW + wave) * stride + offset)
+        ready = e * 2 if const_expr(registered) else e
         if lane < WORLD - 1:
-            _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), e)
-            _spin(mine, mine + wflag + fx.Int64(pl * 4), e)
-        if const_expr(owner_order):
+            _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), ready)
+            _spin(mine, mine + wflag + fx.Int64(pl * 4), ready)
+        if const_expr(registered):
+            owner = rw // i32_q
+            d = (owner - me + WORLD) % WORLD
+            my_v = load(sel4(me, *xs) + rowoff, 0)
+            peers = [
+                load(sel4((me + 1 + t) % WORLD, *xs) + rowoff, SYS)
+                for t in range_constexpr(WORLD - 1)
+            ]
+            byk = [my_v] + peers
+            ordered = [
+                Vec.from_elements(
+                    [
+                        sel4(
+                            d,
+                            fx.Int32(byk[i % WORLD][n]),
+                            fx.Int32(byk[(1 + i) % WORLD][n]),
+                            fx.Int32(byk[(2 + i) % WORLD][n]),
+                            fx.Int32(byk[(3 + i) % WORLD][n]),
+                        )
+                        for n in range_constexpr(4)
+                    ],
+                    fx.Int32,
+                )
+                for i in range_constexpr(WORLD)
+            ]
+            ordered, mode = _enter_fp32_ftz(ordered)
+        elif const_expr(owner_order):
             owner = rw // i32_q
             ordered = [
                 load(sel4((owner + t) % WORLD, *bs) + mycopy, SYS)
@@ -171,6 +205,9 @@ def compile_ar_add_rmsnorm_oneshot(owner_order: bool, wide_flags: bool):
             # the residual pack crosses the restore too (an inline asm needs 2+ outputs to return a struct): nothing of the
             # norm runs before the mode is restored
         reduced, rv = _restore_fp32_denorm_mode([_sum4_hardware_ftz(ordered), rv], mode)
+        if const_expr(registered):
+            if lane < WORLD - 1:
+                _flag_store(sel4(pl, *bs) + wflag + fx.Int64(me * 4), ready + 1)
         xv = bf16x8(reduced)
         rvf = bf16x8(rv)
         wvf = bf16x8(wv)
@@ -194,6 +231,9 @@ def compile_ar_add_rmsnorm_oneshot(owner_order: bool, wide_flags: bool):
             arg_out + rowoff, num_records_bytes=ROWB
         )
         buffer_ops.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
+        if const_expr(registered):
+            if lane < WORLD - 1:
+                _spin(mine, mine + wflag + fx.Int64(pl * 4), ready + 1)
         buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
 
     @flyc.jit

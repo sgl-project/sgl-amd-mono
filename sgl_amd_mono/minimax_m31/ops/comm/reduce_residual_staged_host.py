@@ -37,10 +37,8 @@ import torch.distributed as dist
 from ..common.launch import run_compiled
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_mxfp8_oneshot as _oneshot8
-from .kernels import reduce_residual_mxfp8_oneshot_pull_ack as _oneshot8_ack
 from .kernels import reduce_residual_mxfp8_register as _register8
 from .kernels import reduce_residual_oneshot as _oneshot
-from .kernels import reduce_residual_oneshot_pull_ack as _oneshot_ack
 from .kernels import reduce_residual_register as _register
 from .kernels import reduce_residual_stream as _stream
 from .reduce_residual_host import MAX_DECODE_ROWS, WORLD, ArNormComm, H, exchange
@@ -62,12 +60,14 @@ def _disjoint_input_outputs(x, *outputs):
 
 @functools.cache
 def _oneshot_ack_kernel():
-    return _oneshot_ack.compile_ar_add_rmsnorm_oneshot_pull_ack()
+    return _oneshot.compile_ar_add_rmsnorm_oneshot(registered=True)
 
 
 @functools.cache
 def _oneshot8_ack_kernel(cached_local=False):
-    return _oneshot8_ack.compile_ar_add_rmsnorm_mxfp8_oneshot_pull_ack(cached_local)
+    return _oneshot8.compile_ar_add_rmsnorm_mxfp8_oneshot(
+        registered=True, cached_local=cached_local
+    )
 
 
 @functools.cache
