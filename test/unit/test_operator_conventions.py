@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from sgl_amd_mono import OPERATORS
 from sgl_amd_mono.minimax_m31.ops.gemm import linear as gemm
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,7 +50,11 @@ def test_operator_families_keep_their_boundaries():
         for path in ops.rglob("*.py"):
             family, *inner = path.relative_to(ops).with_suffix("").parts
             if not inner:
-                assert family == "__init__", f"{path}: put it in an operator family"
+                if family != "__init__":
+                    assert any(
+                        entry.startswith(f"sgl_amd_mono.{model}.ops.{family}:")
+                        for entry in OPERATORS.values()
+                    ), f"{path}: use an operator family or register a standalone operator"
                 continue
             device = inner[0] == "kernels" and len(inner) == 2
             assert device or len(inner) == 1, path

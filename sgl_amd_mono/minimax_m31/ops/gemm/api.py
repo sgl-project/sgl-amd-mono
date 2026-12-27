@@ -6,7 +6,6 @@ from importlib import import_module
 from . import linear
 
 __all__ = [
-    "concat",
     "draft_head",
     "gate_up",
     "linear",

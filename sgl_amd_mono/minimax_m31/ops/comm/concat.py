@@ -2,51 +2,30 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Eager four-rank N-shard projection with a two-slot peer gather."""
 
-import functools
-
 import torch
 import torch.distributed as dist
 
 from ..common import hip_runtime as ops
 from ..common import peers
-from ..gemm import concat as host
-from ..gemm.concat import bf16_concat_linear, run
-from ..gemm.kernels.concat_gather import DATA_OFF, compile_gather
-from ..gemm.kernels.concat_reduce_gather import compile_reduce_gather
+from ..common.launch import run_compiled
+from .reduce_residual_host import exchange
 
 
-def exchange(obj, rank: int, group) -> list:
-    """Every rank's ``obj`` (broadcasts on the CPU group: all_gather_object fails
-    on gloo under inference mode)."""
-    out = [[None] for _ in range(4)]
-    out[rank][0] = obj
-    ranks = sorted(dist.get_process_group_ranks(group=group))
-    for i, r in enumerate(ranks):
-        dist.broadcast_object_list(out[i], src=r, group=group, device="cpu")
-    return [o[0] for o in out]
-
-
-@functools.cache
-def gather_kernel(rpw):
-    return compile_gather(rpw)
-
-
-@functools.cache
-def reduce_gather_kernel(rpw, split):
-    return compile_reduce_gather(rpw, split)
+def prepare(linear, rank, group):
+    """Bind the existing local projection to a four-rank eager gather."""
+    if dist.get_world_size(group) != 4 or dist.get_rank(group) != rank:
+        return "concat gather requires four ranks and the group-local rank"
+    return ConcatLinearComm(linear, rank, group)
 
 
 class ConcatLinearComm:
-    def __init__(self, packed_weight, rank, group, max_rows=2048, *, fuse_reduce=True):
-        assert (
-            dist.get_world_size(group) == 4
-            and packed_weight.shape == (1536, 30720)
-            and 1 <= max_rows <= host.MAX_ROWS
-        )
-        self.weight, self.rank, self.group = packed_weight, rank, group
-        self.fuse_reduce = fuse_reduce
-        self.max_rows = max_rows
-        self.slot_bytes = max_rows * 1536 * 2
+    def __init__(self, linear, rank, group):
+        from ..concat_linear import MAX_ROWS, OUT
+        from .kernels.concat import DATA_OFF
+
+        self.linear, self.rank, self.group = linear, rank, group
+        self.device = linear._packed.device
+        self.slot_bytes = MAX_ROWS * OUT * 2
         ptr, handle = ops.allocate_shared_buffer_and_handle(
             DATA_OFF + 2 * self.slot_bytes
         )
@@ -54,70 +33,72 @@ class ConcatLinearComm:
         self.bufs = [
             ptr if r == rank else ops.open_mem_handle(every[r]) for r in range(4)
         ]
-        # The first line uses words 0..3 for arrival. Its remaining 112
-        # bytes can hold the peer guard without moving the data slots.
-        peers.prepare(rank, self.bufs, packed_weight.device, 16)
-        self.stage = (
-            torch.as_tensor(
-                peers.DeviceBytes(ptr + DATA_OFF, 2 * self.slot_bytes),
-                device=packed_weight.device,
-            )
-            .view(torch.bfloat16)
-            .view(2, max_rows, 1536)
-        )
-        self.counts = torch.zeros(256, dtype=torch.int32, device=packed_weight.device)
+        peers.prepare(rank, self.bufs, self.device, 16)
+        self.counts = torch.zeros(256, dtype=torch.int32, device=self.device)
         self.call = 0
         torch.cuda.synchronize()
         dist.barrier(group=group)
 
-    def __call__(self, taps, out):
+    def blocker(self, taps, out=None):
+        if reason := self.linear.blocker(taps):
+            return reason
+        if out is not None and (
+            out.shape != taps[0].shape
+            or not out.is_contiguous()
+            or out.dtype != torch.bfloat16
+            or out.device != self.device
+        ):
+            return "expected contiguous BF16 output with the local tap shape and device"
         if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "full concat-linear communicator is eager only; Python slot rotation cannot replay"
+            return (
+                "concat gather rotates peer buffers on the host and requires eager mode"
             )
-        m = taps[0].shape[0]
-        assert m <= self.max_rows and out.shape == (m, 6144) and out.is_contiguous()
+        return None
+
+    def __call__(self, taps, out=None):
+        from ..concat_linear import MAX_ROWS
+
+        if reason := self.blocker(taps, out):
+            raise ValueError(reason)
+        if out is None:
+            out = taps[0].new_empty(taps[0].shape)
+        for start in range(0, out.shape[0], MAX_ROWS):
+            part = slice(start, start + MAX_ROWS)
+            self._gather([x[part] for x in taps], out[part])
+        return out
+
+    def _gather(self, taps, out):
+        from sgl_amd_mono.common.operators import lookup
+
+        from ..concat_linear import SCHEDULE
+        from .kernels.concat import compile_reduce_gather
+
+        rows = out.shape[0]
+        tile = lookup(SCHEDULE, rows).config
+        partials = self.linear._partials(tile, taps)
         slot = self.call % 2
         self.call += 1
-        cfg = host.config_for(m)
-        partials = None
-        if self.fuse_reduce:
-            partials = host._partials_config(taps, self.weight, *cfg)
-        else:
-            bf16_concat_linear(taps, self.weight, out=self.stage[slot, :m])
-        rpw = 1
-        while (m + rpw - 1) // rpw > 256:
-            rpw *= 2
-        args = (
+        # One counter per workgroup, with at most 256 concurrent row groups.
+        rpw = 1 << ((rows - 1) // 256).bit_length()
+        run_compiled(
+            compile_reduce_gather(rpw, tile.splits),
+            partials,
             *self.bufs,
             self.counts.data_ptr(),
             out,
-            m,
+            rows,
             self.rank,
             slot,
             self.slot_bytes,
             torch.cuda.current_stream(),
         )
-        if self.fuse_reduce:
-            run(reduce_gather_kernel(rpw, cfg[2]), partials, *args)
-        else:
-            run(gather_kernel(rpw), *args)
-        return out
 
     def warm_up(self):
-        for m in (8, 17, 80, 128, 256, 512, 1024, 2048):
-            if m <= self.max_rows:
-                xs = [
-                    torch.zeros(
-                        (m, 6144), dtype=torch.bfloat16, device=self.weight.device
-                    )
-                    for _ in range(5)
-                ]
-                out = torch.empty(
-                    (m, 6144), dtype=torch.bfloat16, device=self.weight.device
-                )
-                self(xs, out)
+        from ..concat_linear import HIDDEN, MAX_ROWS, TAPS
+
+        tap = torch.zeros((MAX_ROWS, HIDDEN), dtype=torch.bfloat16, device=self.device)
+        for rows in (8, 256, 512, 1024, MAX_ROWS):
+            self([tap[:rows]] * TAPS)
 
     def close(self):
-        self.stage = None
-        peers.release(self.rank, self.group, self.weight.device, self.bufs)
+        peers.release(self.rank, self.group, self.device, self.bufs)

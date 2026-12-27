@@ -270,6 +270,7 @@ def _install_monokernel_resolution_hook() -> None:
 
 # Only public operations are discoverable. Importing the plugin must not import kernels.
 OPERATORS = {
+    "minimax_m31.concat_gather": "sgl_amd_mono.minimax_m31.ops.comm.concat:prepare",
     "minimax_m31.concat_linear": "sgl_amd_mono.minimax_m31.ops.concat_linear:prepare",
 }
 
