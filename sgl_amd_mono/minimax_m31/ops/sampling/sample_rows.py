@@ -34,7 +34,7 @@ class SampleRows:
         return None
 
     def warm_up(self):
-        p = torch.ones((1, 1, V), device=self.device)
+        p = torch.ones((1, 1, V), device=self.device, dtype=torch.float32)
         self(p, p.new_zeros(1, dtype=torch.int64), p.new_zeros(1, dtype=torch.int32))
 
     def __call__(self, probs, rows, seed):
