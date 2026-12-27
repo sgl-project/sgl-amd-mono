@@ -65,7 +65,6 @@ def adaptive_tile(E, topk, n_tokens, wait_for):
     BLOCK_K_BYTES = BLOCK_K
     EID_SHIFT = (sort_block_m // BM).bit_length() - 1  # 0 or 1
     assert sort_block_m in (BM, 2 * BM)
-    N_TILES_ALL = H // BN
     assert H % BN == 0
     K_ITERS = K_BYTES // BLOCK_K
     assert K_ITERS == 3 and K % 256 == 0

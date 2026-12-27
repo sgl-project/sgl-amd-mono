@@ -4,7 +4,7 @@
 import torch
 import torch.distributed as dist
 
-from ..gemm.gate_up import mxfp8_gateup_swiglu_bf16, warmup_mxfp8_gateup_swiglu_bf16
+from ..gemm.gate_up import mxfp8_gateup_swiglu_bf16
 from ..gemm.linear import prequant_code_tile_rows
 from ..norm.swiglu import swiglu_oai_mxfp8, warmup_swiglu_oai_mxfp8
 from .reduce_norm import Bf16ArNormComm
@@ -35,9 +35,7 @@ class DraftBlock:
         warmup_swiglu_oai_mxfp8(device=device, forms=("bf16_chain",))
         codes = torch.zeros((16, 6144), dtype=torch.float8_e4m3fn, device=device)
         scales = torch.full((32, 192), 127, dtype=torch.uint8, device=device)
-        warmup_mxfp8_gateup_swiglu_bf16(
-            codes, scales, self.gate.weight, self.gate.scales, forms=("bf16_chain",)
-        )
+        mxfp8_gateup_swiglu_bf16(codes, scales, self.gate.weight, self.gate.scales, 8)
 
     def blocker(self, partial, residual, weight, eps, projection=None):
         if (
@@ -78,7 +76,6 @@ class DraftBlock:
                 alpha,
                 1.0,
                 limit,
-                form="bf16_chain",
             )
             return down(act)
         gate_up = gate((q, scales, rows))
