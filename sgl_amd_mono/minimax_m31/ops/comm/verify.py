@@ -10,14 +10,13 @@ import torch
 import torch.distributed as dist
 
 from ..attention import index_decode
-from ..attention.kernels import index_topk_wide_top16
 from ..attention.pages import index_pages, page_table
 from ..common import hip_runtime
 from .index import IndexSplit4RankOwned
 
 _PAGE = 128
 _WINDOW = 8192
-_MAX_REQUESTS = 256
+_MAX_ROWS = 1024
 
 
 def _score_width(bound: int) -> int:
@@ -66,12 +65,11 @@ class IndexPool:
         self.attention = attention
         self.bound = bound
         self.draft_rows = draft_rows
-        self.wide_kernel = None
         self.cp = IndexSplit4RankOwned(
             dist.get_rank(group),
             group,
             device,
-            _MAX_REQUESTS * draft_rows,
+            _MAX_ROWS,
             _score_width(bound),
             draft_rows,
         )
@@ -81,7 +79,7 @@ class IndexPool:
 
     def blocker(self, req_to_token, request_ids, lengths, bound):
         if (
-            not 1 <= request_ids.numel() <= _MAX_REQUESTS
+            not 1 <= request_ids.numel() <= _MAX_ROWS // self.draft_rows
             or lengths.numel() != request_ids.numel() * self.draft_rows
             or lengths.ndim != 1
             or request_ids.ndim != 1
@@ -102,10 +100,6 @@ class IndexPool:
         table = torch.zeros((1, self.bound), device=device, dtype=torch.int32)
         lens = torch.arange(1, self.draft_rows + 1, device=device, dtype=torch.int32)
         batches = [1, 2, 3, 17, 33, 64, 512 // self.draft_rows + 1]
-        # Beyond 1024 rows the adapter uses score_push + wide_top16.
-        # Compile it here before the first graph containing a large batch.
-        if _MAX_REQUESTS * self.draft_rows > 1024:
-            batches.append(1024 // self.draft_rows + 1)
         for n in batches:
             query = torch.zeros(
                 (n * self.draft_rows, 128), dtype=torch.float8_e4m3fn, device=device
@@ -149,7 +143,7 @@ class IndexStep:
             if defer_top16:
                 return top, self.local_scores
             index_decode.select_local(self.local_scores, self.final, top)
-        elif self.rows <= 1024:
+        else:
             self.pool.cp.score_topk(
                 query,
                 pages,
@@ -161,29 +155,6 @@ class IndexStep:
                 top,
                 self.width * _PAGE,
                 sharded=False,
-            )
-        else:
-            scores = self.pool.cp.score_push(
-                query,
-                pages,
-                self.table,
-                self.final,
-                init_blocks,
-                local_blocks,
-                self.width,
-                sharded=False,
-            )
-            if self.pool.wide_kernel is None:
-                self.pool.wide_kernel = index_topk_wide_top16.compile_top16_v3(
-                    "adapt_c1_c4_c8"
-                )
-            index_topk_wide_top16.run_wide_top16(
-                self.pool.wide_kernel,
-                scores,
-                top,
-                self.lengths,
-                self.width,
-                query_len=1,
             )
         return top, None
 
