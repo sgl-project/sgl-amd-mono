@@ -15,9 +15,15 @@ def test_slot_reuse_waits_for_zero_signal():
     assert wait.call_count == 4
 
 
-def test_negative_signal_rejects_slot_reuse():
-    with pytest.raises(RuntimeError, match="copy failed"):
-        transport._wait_for_copy(Mock(return_value=-1), object())
+@pytest.mark.parametrize("phase,signals", [("data", [-1]), ("flag", [0, -1])])
+def test_negative_signal_rejects_slot_reuse(phase, signals):
+    slot = object.__new__(transport._Slot)
+    slot.done, slot.fdone = {2: object()}, {2: object()}
+    slot.region, slot.seq, slot.used = 7, 33, [2]
+    with pytest.raises(
+        RuntimeError, match=f"rank 1 to 2, {phase}, region 7, sequence 33"
+    ):
+        slot.wait(Mock(side_effect=signals), 1)
 
 
 def test_no_unbounded_wait_for_host_copy(monkeypatch):

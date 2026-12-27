@@ -1,32 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Pushes between four ranks on the SDMA engines, ordered by the GPU (no host waits, no CUs).
+"""Peer SDMA copies for the four-rank sequence-parallel exchange.
 
-Every rank owns receive regions (one IPC pool, coarse-grained) that its peers map. ``push(region, items)`` copies
-this rank's bytes into the peers' copies of a region:
+The caller records the same order of pushes and waits on each rank. A stream
+write releases the trigger for every outgoing copy. Each peer's flag copy
+depends on its data copies, and a single GPU wave waits for the incoming
+flags. The host checks completion only when recycling a slot or draining.
 
-1. (host, enqueued at once) one ``hsa_amd_memory_async_copy_on_engine`` per item on the engine of its peer; every
-   copy depends on the push's trigger signal (HSA, GPU_ONLY attribute: its value lives where a stream can write it);
-2. per peer, an 8-byte copy of the push's sequence number into that peer's flag word of (region, this rank), after
-   the data copies to it completed;
-3. (stream) the sequence number into the push's device word, then 0 into the trigger: the copies start once the
-   stream's work ahead of the push is done.
-
-``wait(region, seq)`` puts a ``hipStreamWaitValue64`` (flag >= seq) per peer on the stream: the work after it sees
-the peers' bytes. The command processor waits; no workgroup spins. Every rank issues the same pushes and waits on a
-region in the same order. Flag words are uncached: a peer's SDMA write lands in HBM, and the waiting command processor
-must not read a stale L2 line.
-
-Lifetimes, the caller's part: an SDMA engine reads a source after the push's stream position, outside stream order,
-so a source tensor must stay alive until those reads are done. ``push(..., keep=...)`` holds the tensors;
-``wait(..., release=True)`` drops the ones of every push but the latest: correct when, as in a chain of all-to-all
-phases, a peer triggers its next push only after its wait for this rank's previous one (that wait saw this rank's
-flag, which follows the data copies). A region's bytes are overwritten by the next push into it: the consumer of a
-region must be ahead (in stream order on its rank) of that rank's next push that every peer waits for before
-pushing into the region again.
-
-Engines: one per peer, by default HSA_AMD_SDMA_ENGINE_2 / 4 / 6 (143-155 GB/s out per GPU at 4096-24576 rows of
-6 KB), else the engines ``hsa_amd_memory_copy_engine_status`` reports free.
+A source lives beyond its stream position. Keep it until the next
+handshake proves that the remote rank consumed the previous push.
+Reusing a receive region likewise needs a handshake after its last read.
 """
 
 import ctypes
@@ -74,7 +57,7 @@ def _round_up(x: int, m: int) -> int:
 def _wait_for_copy(wait, signal):
     # Short bounded reads also distinguish a failed copy (negative value)
     # from a completion. Never reuse a ring slot on an error.
-    deadline = time.monotonic() + 2.5
+    deadline = None
     while True:
         status = wait(
             signal, rt.HSA_SIGNAL_CONDITION_LT, 1, 1 << 20, rt.HSA_WAIT_STATE_ACTIVE
@@ -83,7 +66,9 @@ def _wait_for_copy(wait, signal):
             return
         if status < 0:
             raise RuntimeError(f"SDMA copy failed with signal {status}")
-        if time.monotonic() >= deadline:
+        if deadline is None:
+            deadline = time.monotonic() + 2.5
+        elif time.monotonic() >= deadline:
             raise TimeoutError("SDMA ring slot was not released within 2.5 s")
 
 
@@ -97,6 +82,8 @@ class _Slot:
         "fdone",
         "word",
         "used",
+        "region",
+        "seq",
     )
 
     def __init__(self, word: int):
@@ -108,6 +95,20 @@ class _Slot:
         self.fdone = [rt.signal() for _ in range(WORLD)]
         self.word = word
         self.used = []  # peers whose signals this slot's last push armed
+
+    def wait(self, signal_wait, rank):
+        for peer in self.used:
+            signal = self.done[peer]
+            try:
+                _wait_for_copy(signal_wait, signal)
+                signal = self.fdone[peer]
+                _wait_for_copy(signal_wait, signal)
+            except (TimeoutError, RuntimeError) as exc:
+                phase = "data" if signal is self.done[peer] else "flag"
+                raise type(exc)(
+                    f"{exc} (rank {rank} to {peer}, {phase}, "
+                    f"region {self.region}, sequence {self.seq})"
+                ) from exc
 
 
 class SdmaPush:
@@ -252,21 +253,16 @@ class SdmaPush:
         seq = self.seq[k]
         slot = self.ring[self.pushes % RING]
         self.pushes += 1
-        sig_wait = self._sig_wait
-        for p in (
-            slot.used
-        ):  # the slot's previous copies must be done before its signals are reset
-            for s in (slot.done[p], slot.fdone[p]):
-                _wait_for_copy(sig_wait, s)
+        slot.wait(self._sig_wait, self.rank)
+        slot.region, slot.seq = k, seq
         by_peer: dict[int, list] = {}
         reg_bytes = self.region_bytes[k]
         my_rank = self.rank
         for p, src, off, n in items:
-            assert p != my_rank and 0 <= off and off + n <= reg_bytes and n > 0, (
-                p,
-                off,
-                n,
-            )
+            if p not in self._other_peers or off < 0 or n <= 0 or off + n > reg_bytes:
+                raise ValueError(
+                    f"invalid SDMA copy to rank {p}, region {k}: {off=} {n=}"
+                )
             by_peer.setdefault(p, []).append((src, off, n))
         use_table = seq < self._seq_tbl_len
         word = (self._seq_tbl_ptr + seq * 8) if use_table else slot.word
@@ -288,7 +284,8 @@ class SdmaPush:
                 rc = async_copy(
                     dst + off, peer_agent, src, me, n, 1, trigger, done, eng, True
                 )
-                assert rc == 0, f"SDMA copy to rank {p} failed: {rc:#x}"
+                if rc:
+                    raise RuntimeError(f"SDMA copy to rank {p} failed: {rc:#x}")
             rc = async_copy(
                 send_flag[p],
                 peer_agent,
@@ -301,7 +298,8 @@ class SdmaPush:
                 eng,
                 True,
             )
-            assert rc == 0, f"SDMA flag copy to rank {p} failed: {rc:#x}"
+            if rc:
+                raise RuntimeError(f"SDMA flag copy to rank {p} failed: {rc:#x}")
         slot.used = list(by_peer)
         s = ctypes.c_void_p(stream.cuda_stream)
         if not use_table:
@@ -344,11 +342,8 @@ class SdmaPush:
 
     def drain(self) -> None:
         """Host: wait until every push's copies are done, and drop the held sources."""
-        lib = self._hsa
         for slot in self.ring:
-            for p in slot.used:
-                for s in (slot.done[p], slot.fdone[p]):
-                    _wait_for_copy(lib.hsa_signal_wait_scacquire, s)
+            slot.wait(self._sig_wait, self.rank)
         self._held.clear()
 
     def close(self):
