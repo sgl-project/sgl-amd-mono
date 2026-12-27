@@ -571,24 +571,52 @@ class StoreCLds:
         for t in self.thunks(c_frag, base_row, base_col):
             t()
 
+    def previous(self, c10, c11, row, col, valid):
+        """Vacate the old accumulators before the first step reuses them."""
+        right = fx.arith.select(valid, col + 32 * self.n_b, fx.Int32(0))
+        stores = self.thunks(c10, row, col) + self.thunks(c11, row, right)
+        count = (len(stores) + 2) // 3
+        return lambda group, c00, c01: stores[count * group : count * (group + 1)]
 
-def compile_mxfp8_gemm_4w(
+    def current(self, base_row, base_col):
+        """The two halves share LDS, so finish the left half first."""
+        n_q3 = (2 * self.n_thunks + 2) // 3
+
+        def stores(g, c00, c01):
+            if const_expr(g == 0):
+                return ()
+            t00 = self.thunks(c00, base_row, base_col)
+            if const_expr(g == 1):
+                return t00[:n_q3]
+            t01 = self.thunks(c01, base_row, base_col + 32 * self.n_b)
+            if const_expr(g == 2):
+                return t00[n_q3:] + t01[: 2 * n_q3 - len(t00)]
+            return t01[2 * n_q3 - len(t00) :]
+
+        return stores
+
+    def drain(self, c10, c11, row, col):
+        self.store(c10, row, col)
+        self.store(c11, row, col + 32 * self.n_b)
+
+
+def four_wave_tile(
     *,
-    K: int,
-    use_xcd_remap: bool = True,
-    peer_cols: int = 0,
-    store_nt: bool = False,
-    tiles: tuple = (4, 4),
-    grid_max: int = 256,
+    K,
+    tiles,
+    grid_max=256,
+    use_xcd_remap=True,
+    peer_cols=0,
+    store_nt=False,
+    gate_store=None,
 ):
-    """MXFP8 GEMM to one BF16 tensor or four directly addressed output slabs.
+    """Build a shared persistent workgroup tile for direct, peer and SwiGLU outputs.
 
-    Each 256x256 parent contributes 1, 2 or 4 work items. Persistent workgroups
-    load the next tile during the last two K steps and retire BF16 stores during
-    the next tile's first MFMA groups. Only the output addressing differs.
+    Gate/up pairs two halves of W. Their FP8 output and scale are produced
+    together. Ordinary and peer outputs drain two adjacent BF16 panels.
     """
-    assert peer_cols >= 0 and peer_cols % PARENT_N == 0
-    keyed = key_tuple({**locals(), "tiles": str(tiles)}, SOURCES)
+    gated = gate_store is not None
+    assert not gated or not peer_cols
     N_TILES_A, N_TILES_B = tiles
     assert N_TILES_A in (2, 4) and N_TILES_B in (2, 4)
     BLOCK_M = 64 * N_TILES_A
@@ -610,11 +638,7 @@ def compile_mxfp8_gemm_4w(
     # grid_max: workgroups of the launch (256 = one per CU, persistent); a larger value gives
     # every work item its own workgroup (a plain grid), which no co-resident kernel holds back
     GRID_MAX = grid_max
-    name = f"m31_mxfp8_4w_k{K}_t{N_TILES_A}x{N_TILES_B}_g{grid_max}"
-    if store_nt:
-        name += "_nt"
-    if peer_cols:
-        name += f"_peer{peer_cols}"
+    COLS = LDS_BLOCK_N if gated else BLOCK_N
     SCALE_SLOTS = _SCALE_SLOTS
     OUT_LDS_BYTES = _N_WAVES * 2 * 16 * 32 * N_TILES_B
 
@@ -686,8 +710,8 @@ def compile_mxfp8_gemm_4w(
             return (
                 (ti * BLOCK_M) * K,
                 (ti * BLOCK_M + LDS_BLOCK_M) * K,
-                (tj * BLOCK_N) * K,
-                (tj * BLOCK_N + LDS_BLOCK_N) * K,
+                (tj * COLS) * K,
+                (tj * COLS + (c_n // 2 if const_expr(gated) else LDS_BLOCK_N)) * K,
             )
 
         mfma = MfmaRowStationary(N_TILES_A, N_TILES_B)
@@ -702,6 +726,7 @@ def compile_mxfp8_gemm_4w(
             c_n,
             N_TILES_A,
             N_TILES_B,
+            fused_gu=gated,
         )
         scale_gather.set_wave_base()
         # the two scale-slot LDS addresses (slot 0 / 1) precomputed once; the
@@ -736,18 +761,24 @@ def compile_mxfp8_gemm_4w(
         b_g2s.set_wave_base(_base_ptr)
         a_s2r = S2RLoader(wave_i, N_TILES_A)
         b_s2r = S2RLoader(wave_j, N_TILES_B)
-        store_c = StoreCLds(
-            C,
-            c_m,
-            c_n,
-            mfma.idx,
-            out_ptr,
-            wave_id,
-            N_TILES_A,
-            N_TILES_B,
-            nt=store_nt,
-            peer_cols=peer_cols,
-        )
+
+        if const_expr(gated):
+            store = gate_store(
+                C[0], C[1], c_m, c_n // 2, mfma.idx, lane_id, N_TILES_A, N_TILES_B
+            )
+        else:
+            store = StoreCLds(
+                C,
+                c_m,
+                c_n,
+                mfma.idx,
+                out_ptr,
+                wave_id,
+                N_TILES_A,
+                N_TILES_B,
+                nt=store_nt,
+                peer_cols=peer_cols,
+            )
 
         # a step issues [ac0 (n_a) | bc0 (n_b) | bc1 (n_b) | ac1 (n_a)] loads per wave: at a
         # step's top the previous step's may all be in flight; mid-step the previous step's
@@ -962,11 +993,10 @@ def compile_mxfp8_gemm_4w(
                 fx.Int32(c_m),
             )
             prev_col0 = fx.arith.select(
-                has_prev, tjp * BLOCK_N + wave_j * (N_TILES_B * 16), fx.Int32(0)
+                has_prev, tjp * COLS + wave_j * (N_TILES_B * 16), fx.Int32(0)
             )
-            prev_col1 = fx.arith.select(has_prev, prev_col0 + LDS_BLOCK_N, fx.Int32(0))
             base_row = ti * BLOCK_M + wave_i * (N_TILES_A * 16)
-            base_col = tj * BLOCK_N + wave_j * (N_TILES_B * 16)
+            base_col = tj * COLS + wave_j * (N_TILES_B * 16)
 
             accs = (
                 [None] * N_ACCUMS,
@@ -974,17 +1004,11 @@ def compile_mxfp8_gemm_4w(
                 [None] * N_ACCUMS,
                 [None] * N_ACCUMS,
             )
-            # step 0: zero accumulators, the previous tile's c10 / c11 stores spread over the
-            # groups before the new c10 (born in group 2) / c11 (group 3), gather block 1
-            prev_thunks = store_c.thunks(c10p, prev_row1, prev_col0) + store_c.thunks(
-                c11p, prev_row1, prev_col1
-            )
-            n_prev3 = (
-                len(prev_thunks) + 2
-            ) // 3  # over the three groups before the new c11
+            # Retire the preceding tile while starting this tile.
+            prev = store.previous(c10p, c11p, prev_row1, prev_col0, has_prev)
             a0f, b0f, b1f, sc, accs, bufs = _one_step(
                 0, a0f, b0f, b1f, sc, accs, bufs0, _g2s_bases(bases, 2), (_gm0_s[1], 256), None, zero_acc=True,
-                extra=lambda g, c00, c01: prev_thunks[n_prev3 * g : n_prev3 * (g + 1)],
+                extra=prev,
             )  # fmt: skip
             # step 1: read block 1
             a0f, b0f, b1f, sc, accs, bufs = _one_step(
@@ -1119,26 +1143,8 @@ def compile_mxfp8_gemm_4w(
                 (_gm0_s[0], 0),
                 None,
             )
-            # step K_ITERS - 1 (odd): loads of the next tile's step 1, read of its block 0;
-            # this tile's c00 / c01 stored over the groups after their last MFMAs (c00: 1..3,
-            # c01: 2..3; the two quadrants' thunks stay concatenated, they share the LDS buffer)
-            n_q3 = (
-                2 * store_c.n_thunks + 2
-            ) // 3  # thunks per group: two quadrants over 3 groups
-
-            def _last_extra(g, c00, c01):
-                # (compile-time python only: no mutable state -- the DSL rewriter turns
-                # body-level literals into None -- and every `if` under const_expr)
-                if const_expr(g == 0):
-                    return ()
-                t00 = store_c.thunks(c00, base_row, base_col)
-                if const_expr(g == 1):
-                    return t00[:n_q3]
-                t01 = store_c.thunks(c01, base_row, base_col + LDS_BLOCK_N)
-                if const_expr(g == 2):
-                    return t00[n_q3:] + t01[: 2 * n_q3 - len(t00)]
-                return t01[2 * n_q3 - len(t00) :]
-
+            # Once both panels are final, overlap output with the next loads.
+            current = store.current(base_row, base_col)
             a0f, b0f, b1f, sc, accs, bufs = _one_step(
                 1,
                 a0f,
@@ -1150,7 +1156,7 @@ def compile_mxfp8_gemm_4w(
                 _g2s_bases(bases_n, 1),
                 None,
                 0,
-                extra=_last_extra,
+                extra=current,
             )
             new_tile_state = (
                 [_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
@@ -1167,9 +1173,45 @@ def compile_mxfp8_gemm_4w(
         t_last = fx.Int32(tstate[off + 1])
         til, tjl = tile_coords(t_last)
         last_row1 = til * BLOCK_M + wave_i * (N_TILES_A * 16) + LDS_BLOCK_M
-        last_col0 = tjl * BLOCK_N + wave_j * (N_TILES_B * 16)
-        store_c.store(c10_last, last_row1, last_col0)
-        store_c.store(c11_last, last_row1, last_col0 + LDS_BLOCK_N)
+        last_col0 = tjl * COLS + wave_j * (N_TILES_B * 16)
+        store.drain(c10_last, c11_last, last_row1, last_col0)
+
+    sizes = (8 * _LDS_BUF_BYTES, SCALE_SLOTS * _SCALE_SLOT_BYTES, OUT_LDS_BYTES)
+    return compute, SharedStorage, SUB_SPLIT, sizes
+
+
+def compile_mxfp8_gemm_4w(
+    *,
+    K: int,
+    use_xcd_remap: bool = True,
+    peer_cols: int = 0,
+    store_nt: bool = False,
+    tiles: tuple = (4, 4),
+    grid_max: int = 256,
+):
+    """MXFP8 GEMM to one BF16 tensor or four directly addressed output slabs.
+
+    Each 256x256 parent contributes 1, 2 or 4 work items. Persistent workgroups
+    load the next tile during the last two K steps and retire BF16 stores during
+    the next tile's first MFMA groups. Only the output addressing differs.
+    """
+    assert peer_cols >= 0 and peer_cols % PARENT_N == 0
+    keyed = key_tuple({**locals(), "tiles": str(tiles)}, SOURCES)
+    N_TILES_A, N_TILES_B = tiles
+    GRID_MAX = grid_max
+    name = f"m31_mxfp8_4w_k{K}_t{N_TILES_A}x{N_TILES_B}_g{grid_max}"
+    if store_nt:
+        name += "_nt"
+    if peer_cols:
+        name += f"_peer{peer_cols}"
+    compute, SharedStorage, sub_split, sizes = four_wave_tile(
+        K=K,
+        tiles=tiles,
+        grid_max=grid_max,
+        use_xcd_remap=use_xcd_remap,
+        peer_cols=peer_cols,
+        store_nt=store_nt,
+    )
 
     if peer_cols:
 
@@ -1293,11 +1335,7 @@ def compile_mxfp8_gemm_4w(
             ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)  # fmt: skip
 
     launch_gemm.kernel_name = name
-    launch_gemm.sub_split = SUB_SPLIT
+    launch_gemm.sub_split = sub_split
     launch_gemm.tile = compute
-    launch_gemm.lds_bytes = (
-        8 * _LDS_BUF_BYTES,
-        SCALE_SLOTS * _SCALE_SLOT_BYTES,
-        OUT_LDS_BYTES,
-    )
+    launch_gemm.lds_bytes = sizes
     return launch_gemm
