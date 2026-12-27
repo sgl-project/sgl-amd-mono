@@ -43,7 +43,7 @@ from .reduce_residual_common import (
     _spin,
     _sum4_hardware_ftz,
 )
-from .reduce_residual_slots4 import NW, ROWB, SLOTS, SLOTS_BUF_BYTES, local_sum
+from .reduce_residual_mxfp8 import NW, ROWB, SLOTS, SLOTS_BUF_BYTES, local_sum
 from .shared import _flag_store, sel4
 
 SOURCES = kernel_sources(__name__)

@@ -19,9 +19,9 @@ from ..common.hip_runtime import load_hip_runtime
 from ..common.launch import run_compiled
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_common as _c
-from .kernels import reduce_residual_slots4 as _slots4
 from .kernels import reduce_residual_slots4_oneshot as _slots4_1x
 from .kernels import reduce_residual_slots4_stream as _slots4_stream
+from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
 
 WORLD = _c.WORLD
 H = _c.H
@@ -45,8 +45,8 @@ def _int8_s4_cfg(rows: int) -> tuple[int, int | None, bool]:
 def _small_slots(oneshot, wave_handoffs, scoped_ftz, reducer_only):
     if oneshot:
         return _slots4_1x.compile_slots4_ar_add_rmsnorm_mxfp8_oneshot()
-    return _slots4.compile_slots4_ar_add_rmsnorm_mxfp8(
-        wave_handoffs, scoped_ftz, reducer_only
+    return compile_ar_mxfp8(
+        "slots", wave_handoffs, scoped_ftz, reducer_only=reducer_only
     )
 
 

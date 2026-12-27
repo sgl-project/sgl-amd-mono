@@ -37,10 +37,10 @@ import torch.distributed as dist
 from ..common.launch import run_compiled
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_mxfp8_oneshot as _oneshot8
-from .kernels import reduce_residual_mxfp8_register as _register8
 from .kernels import reduce_residual_oneshot as _oneshot
 from .kernels import reduce_residual_register as _register
 from .kernels import reduce_residual_stream as _stream
+from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
 from .reduce_residual_host import MAX_DECODE_ROWS, WORLD, ArNormComm, H, exchange
 
 # registered graphs: the one-shot reads the peers' inputs in place and acks the reads (below the two-stage crossover)
@@ -87,7 +87,7 @@ def _register_kernel(wave: bool, scoped: bool):
 
 @functools.cache
 def _register8_kernel(wave: bool, scoped: bool):
-    return _register8.compile_ar_add_rmsnorm_mxfp8_register(wave, scoped)
+    return compile_ar_mxfp8("partial", wave, scoped)
 
 
 @functools.cache
@@ -137,7 +137,7 @@ def _mxfp8_stream_int8_kernel(rpw: int, use_e8m0: bool, owned_res: bool = True):
 
 @functools.cache
 def _pull8_kernel(wave: bool):
-    return _register8.compile_ar_add_rmsnorm_mxfp8_register(wave, True, registered=True)
+    return compile_ar_mxfp8("registered", wave, True)
 
 
 class StagedArNormComm:

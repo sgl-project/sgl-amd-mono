@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""MoE combine + TP4 all-reduce + residual add + Gemma RMSNorm + MXFP8 quant (tiled codes), one row per workgroup,
-eager or in graphs.
+"""Shared TP reduction, Gemma residual RMSNorm and tiled MXFP8 output.
 
-Each rank sums its partial of a row from the 4 weighted routed slots ``[rows, 4, H]`` and the shared expert's output
-``[rows, H]`` (fp32 in the order slot 0 .. 3, shared; one bf16 rounding), then all-reduces it as
-``ar_add_rmsnorm_mxfp8`` does (chunk c = rows [c q, (c + 1) q), q = ceil(rows / 4); rows past ``rows`` are skipped).
-No peer input is read in place: a puller stages its partial in its own uncached buffer (``STG_OFF``) and arrives; the
-reducer keeps its partial in registers, pulls the 3 staged partials, sums and publishes. ``scoped_ftz``: the rank sum
-flushes denormals with the hardware FP32 mode set only around it instead of software masks (same bits).
-``wave_handoffs``: both hand-offs per wave with no workgroup barrier (a thread stages, pulls and reads back only its own
-columns: wave v of a puller arrives once its own stores retire, wave v of the reducer waits for wave v of the pullers);
-8x the flag traffic. At 29-64 rows only the reducer needs to run the rank arithmetic."""
+Each workgroup reduces one row. Inputs are either four routed expert slots
+plus the shared expert, a local BF16 partial, or a captured table of peer
+pointers. Only the first two need to stage their partial before the handoff.
+The source selects the flag layout and the input ABI at compile time.
+The reduction order, BF16 rounding and quantization are identical.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -39,6 +35,7 @@ from ...common.h6144_layout import H, _code_off, _scale_off
 from ...common.launch import PRELOAD_HINTS
 from ...norm.kernels.add_mxfp8 import NT as CODE_NT
 from ...norm.kernels.add_mxfp8 import _block_sum
+from . import reduce_residual_register as partial
 from .reduce_residual_common import (
     ARR,
     BUF_BYTES,
@@ -57,7 +54,7 @@ from .reduce_residual_common import (
     wait_pullers,
     wait_reduced,
 )
-from .shared import _flag_store, sel4, sum4, unrotate
+from .shared import _flag_store, load_ptrs, sel4, sum4, unrotate
 
 SOURCES = kernel_sources(__name__)
 
@@ -121,17 +118,32 @@ def local_sum(slots, shared):
     )
 
 
-def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only):
-    """Specialize the hand-off, denormal mode and reducer role before capture."""
+def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
+    """Specialize the input and flag layout before graph capture."""
     keyed = key_tuple(locals(), SOURCES)
-    assert not reducer_only or (wave_handoffs and scoped_ftz)
+    if source not in ("slots", "partial", "registered"):
+        raise ValueError(f"unsupported reduction input {source!r}")
+    slots = source == "slots"
+    registered = source == "registered"
+    assert not registered or scoped_ftz
+    assert not reducer_only or (slots and wave_handoffs and scoped_ftz)
+    # The first input is an expert pointer for slots and a row stride for
+    # BF16 partials. Preserve each ABI, including scalar size and alignment.
+    Input = fx.Int64 if slots else fx.Int32
+    reduced_offset = RED_OFF if slots else partial.RED_OFF
+    stage_offset = STG_OFF if slots else (0 if registered else partial.STG_OFF)
+    signal = arrive_wave if slots else partial.register_arrive
+    wait_inputs = wait_pullers_wave if slots else partial.register_wait_pullers
+    signal_result = publish_wave if slots else partial.register_publish
+    wait_result = wait_reduced_wave if slots else partial.register_wait_reduced
     R = 1
     name = (
-        "sum_slots4_shared_allreduce_"
+        ("sum_slots4_shared_allreduce_" if slots else "allreduce_register_")
         + ("scoped_ftz_" if scoped_ftz else "")
         + "ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"
         + ("_reducer" if reducer_only else "")
         + ("_wave_handoffs" if wave_handoffs else "")
+        + ("_peer" if registered else "")
     )
 
     @fx.struct
@@ -144,8 +156,8 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
         i32_q: fx.Int32,  # rows per chunk ceil(rows / 4); grid = 4 xcd_grid(ceil(q / R))
         i32_me: fx.Int32,
         i32_sr: fx.Int32,  # residual row stride (elements, a multiple of 8)
-        arg_slots: fx.Int64,  # [rows, 4, H] bf16, this rank's weighted routed slots
-        arg_sh: fx.Int64,  # [rows, H] bf16, this rank's shared-expert output
+        arg_slots_or_stride: Input,
+        arg_x: fx.Int64,  # shared expert, partial rows or peer table
         arg_b0: fx.Int64,  # the ranks' flag + reduced-row + staging buffers
         arg_b1: fx.Int64,
         arg_b2: fx.Int64,
@@ -237,26 +249,54 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
                         cache_modifier=cm,
                     )
 
-            def local_row(r):
-                sbase = arg_slots + fx.Int64(rws[r]) * (SLOTS * ROWB)
-                sl = [row(sbase + k * ROWB, 0, oks[r]) for k in range_constexpr(SLOTS)]
-                sh = row(arg_sh + rowoffs[r], 0, oks[r])
-                return [
-                    local_sum([sl[k][h] for k in range_constexpr(SLOTS)], sh[h])
-                    for h in range_constexpr(2)
+            if const_expr(registered):
+                xs = load_ptrs(arg_x)
+                local = [
+                    row(sel4(me, *xs) + rowoffs[r], 0, reducer & oks[r])
+                    for r in range_constexpr(R)
                 ]
-
-            local = [local_row(r) for r in range_constexpr(R)]
-            for r in range_constexpr(R):
-                store_row(local[r], mine + STG_OFF + rowoffs[r], puller & oks[r], SYS)
-            fx.rocdl.s_waitcnt(vmcnt=0)
-            if const_expr(wave_handoffs):
-                arrive_wave(*bs, c, me, rw0, wave, e, puller)
-                wait_pullers_wave(mine, me, rw0, wave, e, reducer)
             else:
-                fx.gpu.barrier()
-                arrive(*bs, c, me, rw0, e, puller)
-                wait_pullers(mine, me, rw0, e, reducer)
+                xs = bs
+
+                def local_row(r):
+                    if const_expr(slots):
+                        sbase = arg_slots_or_stride + fx.Int64(rws[r]) * (SLOTS * ROWB)
+                        sl = [
+                            row(sbase + k * ROWB, 0, oks[r])
+                            for k in range_constexpr(SLOTS)
+                        ]
+                        sh = row(arg_x + rowoffs[r], 0, oks[r])
+                        return [
+                            local_sum([sl[k][h] for k in range_constexpr(SLOTS)], sh[h])
+                            for h in range_constexpr(2)
+                        ]
+                    else:
+                        return row(
+                            arg_x
+                            + fx.Int64(rws[r]) * fx.Int64(arg_slots_or_stride * 2),
+                            0,
+                            oks[r],
+                        )
+
+                local = [local_row(r) for r in range_constexpr(R)]
+                for r in range_constexpr(R):
+                    store_row(
+                        local[r], mine + stage_offset + rowoffs[r], puller & oks[r], SYS
+                    )
+                fx.rocdl.s_waitcnt(vmcnt=0)
+            if const_expr(wave_handoffs):
+                signal(*bs, c, me, rw0, wave, e, puller)
+                wait_inputs(mine, me, rw0, wave, e, reducer)
+            else:
+                if const_expr(not registered):
+                    fx.gpu.barrier()
+                if const_expr(slots):
+                    arrive(*bs, c, me, rw0, e, puller)
+                    wait_pullers(mine, me, rw0, e, reducer)
+                else:
+                    signal(*bs, c, me, rw0, fx.Int32(0), e, puller & (wave == 0))
+                    wait_inputs(mine, me, rw0, fx.Int32(0), e, reducer & (wave == 0))
+                    fx.gpu.barrier()
 
             def load_peers():
                 # wave v loads the peers in the order me + 1 + (t + v) % 3: each CU's requests spread over the three links
@@ -265,8 +305,8 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
                 peer = [
                     [
                         row(
-                            sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs)
-                            + STG_OFF
+                            sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *xs)
+                            + stage_offset
                             + rowoffs[r],
                             SYS,
                             reducer & oks[r],
@@ -330,16 +370,21 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
                 for r in range_constexpr(R):
                     store_row(
                         reduced[r],
-                        mine + RED_OFF + fx.Int64(j0 + r) * ROWB,
+                        mine + reduced_offset + fx.Int64(j0 + r) * ROWB,
                         reducer & oks[r],
                         SYS,
                     )
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 if const_expr(wave_handoffs):
-                    publish_wave(*bs, me, rw0, wave, e, reducer)
+                    signal_result(*bs, me, rw0, wave, e, reducer)
                 else:
                     fx.gpu.barrier()
-                    publish(*bs, me, rw0, e, reducer)
+                    if const_expr(slots):
+                        publish(*bs, me, rw0, e, reducer)
+                    else:
+                        signal_result(
+                            *bs, me, rw0, fx.Int32(0), e, reducer & (wave == 0)
+                        )
                 # no vmcnt wait after publishing: the peers acknowledge its flag stores only behind the bulk traffic
                 return [
                     fx.Int32(reduced[r][h][i])
@@ -351,7 +396,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
             def pull_rows():
                 pulled = [
                     row(
-                        sel4(c, *bs) + RED_OFF + fx.Int64(j0 + r) * ROWB,
+                        sel4(c, *bs) + reduced_offset + fx.Int64(j0 + r) * ROWB,
                         SYS,
                         puller & oks[r],
                     )
@@ -376,7 +421,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
                     rot, peer = load_peers()
                     xw = reduce_and_publish(rot, peer)
                 if puller:
-                    wait_reduced_wave(mine, rw0, wave, e)
+                    wait_result(mine, rw0, wave, e)
                     xw = pull_rows()
             else:
                 rot, peer = load_peers()
@@ -384,9 +429,13 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
                 xw = reduce_and_publish(rot, peer)
                 if puller:
                     if const_expr(wave_handoffs):
-                        wait_reduced_wave(mine, rw0, wave, e)
+                        wait_result(mine, rw0, wave, e)
                     else:
-                        wait_reduced(mine, rw0, e)
+                        if const_expr(slots):
+                            wait_reduced(mine, rw0, e)
+                        else:
+                            wait_result(mine, rw0, fx.Int32(0), e)
+                            fx.gpu.barrier()
                     xw = pull_rows()
             wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
             s = [
@@ -491,8 +540,8 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
         i32_q: fx.Int32,
         i32_me: fx.Int32,
         i32_sr: fx.Int32,
-        arg_slots: fx.Int64,
-        arg_sh: fx.Int64,
+        arg_slots_or_stride: Input,
+        arg_x: fx.Int64,
         arg_b0: fx.Int64,
         arg_b1: fx.Int64,
         arg_b2: fx.Int64,
@@ -514,8 +563,8 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only)
             i32_q,
             i32_me,
             i32_sr,
-            arg_slots,
-            arg_sh,
+            arg_slots_or_stride,
+            arg_x,
             arg_b0,
             arg_b1,
             arg_b2,

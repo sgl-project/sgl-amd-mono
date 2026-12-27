@@ -37,7 +37,7 @@ from .reduce_residual_int8_b32 import (
     int8_b32_store,
     sum4_int8_to_f32,
 )
-from .reduce_residual_slots4 import arrive_wave, local_sum, wait_pullers_wave
+from .reduce_residual_mxfp8 import arrive_wave, local_sum, wait_pullers_wave
 from .reduce_residual_slots4_stream import (
     MAX_ROWS,
     RED,

@@ -45,7 +45,7 @@ from .reduce_residual_int8_b32 import (
     int8_b32_store,
     sum4_int8_to_f32,
 )
-from .reduce_residual_slots4 import (
+from .reduce_residual_mxfp8 import (
     NT,
     NW,
     ROWB,
