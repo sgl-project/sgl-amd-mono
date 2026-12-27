@@ -208,6 +208,12 @@ class SlotsReduceScatterComm:
             and weight.dtype == torch.bfloat16
             and weight.is_contiguous()
         )
+        exe = self.direct_push_256 if tot_rows >= 4096 else self.direct_push_128
+        return self._run_direct(exe, slots, shared_local, residual, weight, eps)
+
+    def _run_direct(self, exe, slots, shared_local, residual, weight, eps):
+        tot_rows = slots.shape[0]
+        rows = tot_rows // WORLD
         q = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=self.device)
         scale = torch.empty(
             ((rows + 31) // 32 * 32, H // 32), dtype=torch.uint8, device=self.device
@@ -215,7 +221,6 @@ class SlotsReduceScatterComm:
         res_out = torch.empty_like(residual)
         stream = torch.cuda.current_stream(self.device)
         p = self.pools
-        exe = self.direct_push_256 if tot_rows >= 4096 else self.direct_push_128
         run_compiled(
             exe,
             slots.data_ptr(),
@@ -249,31 +254,10 @@ class SlotsReduceScatterComm:
             self.reduce_scatter(
                 torch.zeros((4096, H), dtype=torch.bfloat16, device=self.device)
             )
-        self.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(s, r, r, r[0], 1e-6)
+        # Use the normal launcher for both sizes with a single row per rank.
+        self._run_direct(self.direct_push_128, s, r, r, r[0], 1e-6)
         if self.max_rows >= 4096:
-            p = self.pools
-            q0 = torch.empty((1, H), dtype=torch.float8_e4m3fn, device=self.device)
-            sc0 = torch.empty((32, H // 32), dtype=torch.uint8, device=self.device)
-            res0 = torch.empty_like(r)
-            run_compiled(
-                self.direct_push_256,
-                s.data_ptr(),
-                r.data_ptr(),
-                r.data_ptr(),
-                res0.data_ptr(),
-                q0.data_ptr(),
-                sc0.data_ptr(),
-                *p.pool_ptrs,
-                *self.chunk_flags,
-                self.counter,
-                p.slot_bytes,
-                q0.numel(),
-                sc0.numel(),
-                4,
-                p.rank,
-                struct.unpack("<i", struct.pack("<f", 1e-6))[0],
-                torch.cuda.current_stream(self.device),
-            )
+            self._run_direct(self.direct_push_256, s, r, r, r[0], 1e-6)
         torch.cuda.synchronize(self.device)
 
 
