@@ -102,8 +102,8 @@ def build_tile(*, E, topk, n_tokens, n_split, adaptive, wait_for):
         LDS_TILES_BYTES + SCALE_LDS_BYTES2 + STG_LDS_BYTES + SID_LDS_BYTES <= 160 * 1024
     )
 
-    A_WAVE_GROUPS = N_TILES_A // 2  # 2
-    A_HALF_GROUPS = LDS_BLOCK_M // 32  # 4
+    A_WAVE_GROUPS = N_TILES_A // 2
+    A_HALF_GROUPS = LDS_BLOCK_M // 32
     B_WAVE_GROUPS = 2  # 32-row groups per wave (64 W2 rows)
     B_HALF_GROUPS = LDS_BLOCK_N // 32  # 4: half 1 = 128 rows further
     SC_COLS = K // 32
