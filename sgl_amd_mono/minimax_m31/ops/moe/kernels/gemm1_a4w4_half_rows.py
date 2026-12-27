@@ -50,6 +50,7 @@ from .loaders import (
     _s2r_thunks,
     _swizzled_col,
     _unflat_frag,
+    packed_w4_offset,
 )
 from .mxfp8_gemm1_prefill_h6144_i3072 import (
     _G2SCM,
@@ -249,13 +250,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                             2
                         ) + fx.Int32(gu)
                         offs.append(
-                            blk * fx.Int32(K_BYTES * 16)
-                            + fx.Int32(
-                                (row % 16) * 16
-                                + (col // 64) * 1024
-                                + ((col % 64) // 16) * 256
-                                + (col % 16)
-                            )
+                            blk * fx.Int32(K_BYTES * 16) + packed_w4_offset(row, col)
                         )
                     return offs
 

@@ -37,8 +37,8 @@ from .loaders import (
     _divmod_nonneg,
     _flat_frag,
     _s2r_thunks,
-    _swizzled_col,
     _unflat_frag,
+    down_offsets,
 )
 from .mxfp8_gemm1_prefill_h6144_i3072 import _G2SCM, BLOCK_K
 
@@ -74,7 +74,7 @@ def build_tile(*, E, topk, n_tokens, n_split, adaptive, wait_for):
     SCALE_BLOCKS = K_ITERS  # one 256-B scale block (8 K-groups = 256 K) per step
     LDS_BLOCK_M = BM // 2
     LDS_BLOCK_N = BN // 2
-    N_TILES_A = LDS_BLOCK_M // 2 // 16  # 4
+    N_TILES_A = LDS_BLOCK_M // 2 // 16
     N_TILES_B = LDS_BLOCK_N // 2 // 16  # 4
     N_ACCUMS = N_TILES_A * N_TILES_B
     NB = N_TILES_B
@@ -85,10 +85,10 @@ def build_tile(*, E, topk, n_tokens, n_split, adaptive, wait_for):
     B_TILE_BYTES = BN * KW_BYTES  # one n-tile of W2 (256 rows)
 
     B_STAGES = 2
-    a_lds_size = LDS_BLOCK_M * BLOCK_K_BYTES  # 16 KB
+    a_lds_size = LDS_BLOCK_M * BLOCK_K_BYTES  # 8 KB
     b_lds_size = LDS_BLOCK_N * BLOCK_K_BYTES  # 16 KB
-    A_BUFS = 4 * a_lds_size  # 64 KB: 2 stages x 2 halves
-    LDS_TILES_BYTES = A_BUFS + 2 * B_STAGES * b_lds_size  # 128 KB: 64 A + 64 W2
+    A_BUFS = 4 * a_lds_size  # 32 KB: 2 stages x 2 halves
+    LDS_TILES_BYTES = A_BUFS + 2 * B_STAGES * b_lds_size  # 96 KB: 32 A + 64 W2
     SCALE_LDS_BYTES2 = _SCALE_SLOTS2 * _SCALE_SLOT_BYTES  # 16 KB
     # epilogue staging, wave-private: 16 rows x (2 halves x 64 cols) bf16, 256 B rows
     STG_ROW = 2 * N_TILES_B * 16 * 2  # 256 B: the wave's two 128-B line segments
@@ -251,53 +251,11 @@ def build_tile(*, E, topk, n_tokens, n_split, adaptive, wait_for):
                     OUT, max_size=False, num_records_bytes=out_rows * OUT_ROW_BYTES
                 )
 
-                # ---- A rows (sorted, contiguous): row * K_BYTES + swizzled col ----
-                def _a_offsets(half):
-                    offs = []
-                    for rnd in range_constexpr(N_TILES_A):
-                        row = lane_id // 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
-                        col = (lane_id % 8) * 16
-                        grow = m_base + half * LDS_BLOCK_M + row
-                        offs.append(grow * fx.Int32(K_BYTES) + _swizzled_col(row, col))
-                    return offs
-
-                # padding rows (row_in_tile >= m_active) get an OOB offset: no memory access, zeros, still counted in vmcnt
-                a_oob = num_m_blocks * fx.Int32(BM * K_BYTES)  # == a_rsrc records
-
-                def _oob_wrap(offs, half):
-                    out = []
-                    for rnd in range_constexpr(N_TILES_A):
-                        row = lane_id // 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
-                        row_in_tile = fx.Int32(half * LDS_BLOCK_M) + row
-                        out.append((row_in_tile >= m_active).select(a_oob, offs[rnd]))
-                    return out
-
-                gl_off_a0 = _oob_wrap(_a_offsets(0), 0)
-                gl_off_a1 = _oob_wrap(_a_offsets(1), 1)
-
-                # ---- W2: expert row n*256 + hf*128 + r, 16-row blocks of KW_BYTES*16 B (a8 preshuffle inside);
-                # the n-tile goes in soffset (B_TILE_BYTES per tile) ----
+                a_oob = num_m_blocks * fx.Int32(BM * K_BYTES)
+                gl_off_a0, gl_off_a1, gl_off_b0, gl_off_b1 = down_offsets(
+                    lane_id, wave_id, m_base, m_active, a_oob, BM, BN, K_BYTES
+                )
                 e_row0 = expert * fx.Int32(H)
-
-                def _b_offsets(hf):
-                    offs = []
-                    for rnd in range_constexpr(N_TILES_B):
-                        row = lane_id % 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
-                        col = (lane_id // 8) * 16
-                        wrow = fx.Int32(hf * LDS_BLOCK_N + row)
-                        off = (wrow // fx.Int32(16)) * fx.Int32(
-                            KW_BYTES * 16
-                        ) + fx.Int32(
-                            (row % 16) * 16
-                            + (col // 64) * 1024
-                            + ((col % 64) // 16) * 256
-                            + (col % 16)
-                        )
-                        offs.append(off)
-                    return offs
-
-                gl_off_b0 = _b_offsets(0)
-                gl_off_b1 = _b_offsets(1)
                 A_K_STEP = BLOCK_K_BYTES
                 B_K_STEP = BLOCK_K_BYTES * 16
 

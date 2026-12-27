@@ -52,6 +52,45 @@ def _swizzled_col(row, col):
     return c
 
 
+def packed_w4_offset(row, col):
+    """Byte offset inside the preshuffled 16-row weight panel."""
+    return fx.Int32(
+        (row % 16) * 16 + (col // 64) * 1024 + ((col % 64) // 16) * 256 + (col % 16)
+    )
+
+
+def down_offsets(lane, wave, m_base, active, end, bm, bn, row_bytes):
+    """Address both halves of the sorted activation and W2 for a down tile.
+
+    Loads from padded rows point just beyond the activation descriptor. They
+    return zero while still contributing to the same vector memory count.
+    """
+    step = _N_WAVES * 8
+
+    def activations(half):
+        offsets = []
+        col = (lane % 8) * 16
+        for start in range(0, bm // 2, step):
+            row = lane // 8 + wave * 8 + start
+            local = fx.Int32(half * (bm // 2)) + row
+            pos = (m_base + local) * fx.Int32(row_bytes) + _swizzled_col(row, col)
+            offsets.append((local >= active).select(end, pos))
+        return offsets
+
+    def weights(half):
+        offsets = []
+        col = (lane // 8) * 16
+        for start in range(0, bn // 2, step):
+            row = lane % 8 + wave * 8 + start
+            panel = fx.Int32(half * (bn // 2) + row) // fx.Int32(16)
+            offsets.append(
+                panel * fx.Int32(row_bytes * 16) + packed_w4_offset(row, col)
+            )
+        return offsets
+
+    return activations(0), activations(1), weights(0), weights(1)
+
+
 class G2SLoaderAsm:
     """global -> LDS, 16 B per lane per step; ``gl_offsets[step]`` is the loop-invariant per-lane byte offset, the
     K-step goes in soffset. With ``step_bytes`` the steps share ``gl_offsets[0]`` and advance by that uniform stride in

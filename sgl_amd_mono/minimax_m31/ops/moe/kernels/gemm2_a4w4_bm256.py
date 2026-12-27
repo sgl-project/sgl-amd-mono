@@ -42,8 +42,8 @@ from .loaders import (
     _divmod_nonneg,
     _flat_frag,
     _s2r_thunks,
-    _swizzled_col,
     _unflat_frag,
+    down_offsets,
 )
 from .mxfp8_gemm1_prefill_h6144_i3072 import BLOCK_K
 
@@ -265,54 +265,11 @@ def compile_moe_gemm2_mxfp4_h6144_i768(
                     OUT, max_size=False, num_records_bytes=out_rows * OUT_ROW_BYTES
                 )
 
-                # ---- A rows (sorted, contiguous): row * K_BYTES + swizzled col ----
-                def _a_offsets(half):
-                    offs = []
-                    for rnd in range_constexpr(N_TILES_A):
-                        row = lane_id // 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
-                        col = (lane_id % 8) * 16
-                        grow = m_base + half * LDS_BLOCK_M + row
-                        offs.append(grow * fx.Int32(K_BYTES) + _swizzled_col(row, col))
-                    return offs
-
-                # padding rows (row_in_tile >= m_active) get an OOB offset: no memory access, zeros, still counted in
-                # vmcnt
-                a_oob = num_m_blocks * fx.Int32(BM * K_BYTES)  # == a_rsrc records
-
-                def _oob_wrap(offs, half):
-                    out = []
-                    for rnd in range_constexpr(N_TILES_A):
-                        row = lane_id // 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
-                        row_in_tile = fx.Int32(half * LDS_BLOCK_M) + row
-                        out.append((row_in_tile >= m_active).select(a_oob, offs[rnd]))
-                    return out
-
-                gl_off_a0 = _oob_wrap(_a_offsets(0), 0)
-                gl_off_a1 = _oob_wrap(_a_offsets(1), 1)
-
-                # ---- W2: expert row n*256 + hf*128 + r, 16-row blocks of KW_BYTES*16 B (a8 preshuffle inside);
-                # the n-tile goes in soffset (B_TILE_BYTES per tile) ----
+                a_oob = num_m_blocks * fx.Int32(BM * K_BYTES)
+                gl_off_a0, gl_off_a1, gl_off_b0, gl_off_b1 = down_offsets(
+                    lane_id, wave_id, m_base, m_active, a_oob, BM, BN, K_BYTES
+                )
                 e_row0 = expert * fx.Int32(H)
-
-                def _b_offsets(hf):
-                    offs = []
-                    for rnd in range_constexpr(N_TILES_B):
-                        row = lane_id % 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
-                        col = (lane_id // 8) * 16
-                        wrow = fx.Int32(hf * LDS_BLOCK_N + row)
-                        off = (wrow // fx.Int32(16)) * fx.Int32(
-                            KW_BYTES * 16
-                        ) + fx.Int32(
-                            (row % 16) * 16
-                            + (col // 64) * 1024
-                            + ((col % 64) // 16) * 256
-                            + (col % 16)
-                        )
-                        offs.append(off)
-                    return offs
-
-                gl_off_b0 = _b_offsets(0)
-                gl_off_b1 = _b_offsets(1)
                 A_K_STEP = BLOCK_K_BYTES
                 B_K_STEP = BLOCK_K_BYTES * 16
 
