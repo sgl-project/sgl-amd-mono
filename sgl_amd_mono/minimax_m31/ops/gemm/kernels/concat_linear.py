@@ -73,10 +73,11 @@ def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
         acc = [Vec.filled(4, 0.0, fx.Float32) for _ in range_constexpr(tiles)]
 
         # Walk the part of each tap inside this split, so no step picks its tap at run time.
-        for tap, (base, stride) in enumerate(
-            zip((x0, x1, x2, x3, x4), (sx0, sx1, sx2, sx3, sx4), strict=True)
-        ):
-            x_buf = rsrc(base, fx.Int64(rows) * fx.Int64(stride * 2))
+        # FlyDSL traces the loop below only from inside a range_constexpr loop.
+        bases, strides = (x0, x1, x2, x3, x4), (sx0, sx1, sx2, sx3, sx4)
+        for tap in range_constexpr(TAPS):
+            stride = strides[tap]
+            x_buf = rsrc(bases[tap], fx.Int64(rows) * fx.Int64(stride * 2))
             lo, hi = tap * TAP_STEPS, (tap + 1) * TAP_STEPS
             first = (split * steps > lo).select(split * steps, fx.Int32(lo))
             last = ((split + 1) * steps < hi).select((split + 1) * steps, fx.Int32(hi))
