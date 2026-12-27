@@ -21,7 +21,6 @@ from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_common as _c
 from .kernels import reduce_residual_slots4 as _slots4
 from .kernels import reduce_residual_slots4_oneshot as _slots4_1x
-from .kernels import reduce_residual_slots4_reducer as _slots4_reducer
 from .kernels import reduce_residual_slots4_stream as _slots4_stream
 
 WORLD = _c.WORLD
@@ -46,9 +45,9 @@ def _int8_s4_cfg(rows: int) -> tuple[int, int | None, bool]:
 def _small_slots(oneshot, wave_handoffs, scoped_ftz, reducer_only):
     if oneshot:
         return _slots4_1x.compile_slots4_ar_add_rmsnorm_mxfp8_oneshot()
-    if reducer_only:
-        return _slots4_reducer.compile_slots4_ar_add_rmsnorm_mxfp8_reducer()
-    return _slots4.compile_slots4_ar_add_rmsnorm_mxfp8(1, wave_handoffs, scoped_ftz)
+    return _slots4.compile_slots4_ar_add_rmsnorm_mxfp8(
+        wave_handoffs, scoped_ftz, reducer_only
+    )
 
 
 @functools.lru_cache(maxsize=None)

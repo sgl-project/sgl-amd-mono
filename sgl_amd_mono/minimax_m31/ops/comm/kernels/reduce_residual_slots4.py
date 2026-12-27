@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""MoE combine + TP4 all-reduce + residual add + Gemma RMSNorm + MXFP8 quant (tiled codes), 1-4 rows per workgroup,
+"""MoE combine + TP4 all-reduce + residual add + Gemma RMSNorm + MXFP8 quant (tiled codes), one row per workgroup,
 eager or in graphs.
 
 Each rank sums its partial of a row from the 4 weighted routed slots ``[rows, 4, H]`` and the shared expert's output
@@ -11,7 +11,7 @@ reducer keeps its partial in registers, pulls the 3 staged partials, sums and pu
 flushes denormals with the hardware FP32 mode set only around it instead of software masks (same bits).
 ``wave_handoffs``: both hand-offs per wave with no workgroup barrier (a thread stages, pulls and reads back only its own
 columns: wave v of a puller arrives once its own stores retire, wave v of the reducer waits for wave v of the pullers);
-8x the flag traffic, so the host uses it from ``host.WAVE_HANDOFF_MIN_ROWS``."""
+8x the flag traffic. At 29-64 rows only the reducer needs to run the rank arithmetic."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -121,15 +121,16 @@ def local_sum(slots, shared):
     )
 
 
-def compile_slots4_ar_add_rmsnorm_mxfp8(rpw=1, wave_handoffs=False, scoped_ftz=False):
-    """``rpw`` rows per workgroup (1 or 2), consecutive in a chunk, share the first row's flags and call count."""
+def compile_slots4_ar_add_rmsnorm_mxfp8(wave_handoffs, scoped_ftz, reducer_only):
+    """Specialize the hand-off, denormal mode and reducer role before capture."""
     keyed = key_tuple(locals(), SOURCES)
-    R = rpw
+    assert not reducer_only or (wave_handoffs and scoped_ftz)
+    R = 1
     name = (
         "sum_slots4_shared_allreduce_"
         + ("scoped_ftz_" if scoped_ftz else "")
         + "ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"
-        + ("" if R == 1 else f"_r{R}")
+        + ("_reducer" if reducer_only else "")
         + ("_wave_handoffs" if wave_handoffs else "")
     )
 
@@ -256,80 +257,96 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(rpw=1, wave_handoffs=False, scoped_ftz=F
                 fx.gpu.barrier()
                 arrive(*bs, c, me, rw0, e, puller)
                 wait_pullers(mine, me, rw0, e, reducer)
-            # wave v loads the peers in the order me + 1 + (t + v) % 3: each CU's requests spread over the three links
-            # (the sum keeps the rank order)
-            rot = wave % (WORLD - 1)
-            peer = [
-                [
-                    row(
-                        sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs)
-                        + STG_OFF
-                        + rowoffs[r],
-                        SYS,
-                        reducer & oks[r],
-                    )
-                    for t in range_constexpr(WORLD - 1)
-                ]
-                for r in range_constexpr(R)
-            ]
-            rv = [
-                row(arg_r + fx.Int64(rws[r]) * fx.Int64(i32_sr * 2), 0, oks[r])
-                for r in range_constexpr(R)
-            ]
-            wv = row(arg_w, 0, always)
-            if const_expr(scoped_ftz):
-                # only the rank sum runs with hardware FP32 FTZ (AITER's flush): the slot sums before it and the norm
-                # after it keep denormals; every operand and sum crosses the mode-change asm, one region per row
-                reduced = []
-                for r in range_constexpr(R):
-                    flat, mode = _enter_fp32_ftz(
-                        [
-                            pk
-                            for h in range_constexpr(2)
-                            for pk in [local[r][h]]
-                            + unrotate(
-                                rot, [peer[r][t][h] for t in range_constexpr(WORLD - 1)]
-                            )
-                        ]
-                    )
-                    reduced.append(
-                        _restore_fp32_denorm_mode(
-                            [
-                                _sum4_hardware_ftz(flat[0:4]),
-                                _sum4_hardware_ftz(flat[4:8]),
-                            ],
-                            mode,
-                        )
-                    )
-            else:
-                # keep this emission order: another took 67 VGPRs (64 here), and above 64 a CU holds 3 workgroups,
-                # too few for a 1024-workgroup grid whose ranks wait on each other
-                reduced = [
+
+            def load_peers():
+                # wave v loads the peers in the order me + 1 + (t + v) % 3: each CU's requests spread over the three links
+                # (the sum keeps the rank order)
+                rot = wave % (WORLD - 1)
+                peer = [
                     [
-                        sum4(
-                            [local[r][h]]
-                            + unrotate(
-                                rot, [peer[r][t][h] for t in range_constexpr(WORLD - 1)]
-                            )
+                        row(
+                            sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs)
+                            + STG_OFF
+                            + rowoffs[r],
+                            SYS,
+                            reducer & oks[r],
                         )
-                        for h in range_constexpr(2)
+                        for t in range_constexpr(WORLD - 1)
                     ]
                     for r in range_constexpr(R)
                 ]
-            for r in range_constexpr(R):
-                store_row(
-                    reduced[r],
-                    mine + RED_OFF + fx.Int64(j0 + r) * ROWB,
-                    reducer & oks[r],
-                    SYS,
-                )
-            fx.rocdl.s_waitcnt(vmcnt=0)
-            if const_expr(wave_handoffs):
-                publish_wave(*bs, me, rw0, wave, e, reducer)
-            else:
-                fx.gpu.barrier()
-                publish(*bs, me, rw0, e, reducer)
-            # no vmcnt wait after publishing: the peers acknowledge its flag stores only behind the bulk traffic
+                return rot, peer
+
+            def load_norm_inputs():
+                rv = [
+                    row(arg_r + fx.Int64(rws[r]) * fx.Int64(i32_sr * 2), 0, oks[r])
+                    for r in range_constexpr(R)
+                ]
+                wv = row(arg_w, 0, always)
+                return rv, wv
+
+            def reduce_and_publish(rot, peer):
+                if const_expr(scoped_ftz):
+                    # only the rank sum runs with hardware FP32 FTZ (AITER's flush): the slot sums before it and the norm
+                    # after it keep denormals; every operand and sum crosses the mode-change asm, one region per row
+                    reduced = []
+                    for r in range_constexpr(R):
+                        flat, mode = _enter_fp32_ftz(
+                            [
+                                pk
+                                for h in range_constexpr(2)
+                                for pk in [local[r][h]]
+                                + unrotate(
+                                    rot,
+                                    [peer[r][t][h] for t in range_constexpr(WORLD - 1)],
+                                )
+                            ]
+                        )
+                        reduced.append(
+                            _restore_fp32_denorm_mode(
+                                [
+                                    _sum4_hardware_ftz(flat[0:4]),
+                                    _sum4_hardware_ftz(flat[4:8]),
+                                ],
+                                mode,
+                            )
+                        )
+                else:
+                    # keep this emission order: another took 67 VGPRs (64 here), and above 64 a CU holds 3 workgroups,
+                    # too few for a 1024-workgroup grid whose ranks wait on each other
+                    reduced = [
+                        [
+                            sum4(
+                                [local[r][h]]
+                                + unrotate(
+                                    rot,
+                                    [peer[r][t][h] for t in range_constexpr(WORLD - 1)],
+                                )
+                            )
+                            for h in range_constexpr(2)
+                        ]
+                        for r in range_constexpr(R)
+                    ]
+                for r in range_constexpr(R):
+                    store_row(
+                        reduced[r],
+                        mine + RED_OFF + fx.Int64(j0 + r) * ROWB,
+                        reducer & oks[r],
+                        SYS,
+                    )
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                if const_expr(wave_handoffs):
+                    publish_wave(*bs, me, rw0, wave, e, reducer)
+                else:
+                    fx.gpu.barrier()
+                    publish(*bs, me, rw0, e, reducer)
+                # no vmcnt wait after publishing: the peers acknowledge its flag stores only behind the bulk traffic
+                return [
+                    fx.Int32(reduced[r][h][i])
+                    for r in range_constexpr(R)
+                    for h in range_constexpr(2)
+                    for i in range_constexpr(4)
+                ]
 
             def pull_rows():
                 pulled = [
@@ -347,18 +364,30 @@ def compile_slots4_ar_add_rmsnorm_mxfp8(rpw=1, wave_handoffs=False, scoped_ftz=F
                     for i in range_constexpr(4)
                 ]
 
-            xw = [
-                fx.Int32(reduced[r][h][i])
-                for r in range_constexpr(R)
-                for h in range_constexpr(2)
-                for i in range_constexpr(4)
-            ]
-            if puller:
-                if const_expr(wave_handoffs):
+            if const_expr(reducer_only):
+                rv, wv = load_norm_inputs()
+                xw = [
+                    fx.Int32(local[r][h][i])
+                    for r in range_constexpr(R)
+                    for h in range_constexpr(2)
+                    for i in range_constexpr(4)
+                ]
+                if reducer:
+                    rot, peer = load_peers()
+                    xw = reduce_and_publish(rot, peer)
+                if puller:
                     wait_reduced_wave(mine, rw0, wave, e)
-                else:
-                    wait_reduced(mine, rw0, e)
-                xw = pull_rows()
+                    xw = pull_rows()
+            else:
+                rot, peer = load_peers()
+                rv, wv = load_norm_inputs()
+                xw = reduce_and_publish(rot, peer)
+                if puller:
+                    if const_expr(wave_handoffs):
+                        wait_reduced_wave(mine, rw0, wave, e)
+                    else:
+                        wait_reduced(mine, rw0, e)
+                    xw = pull_rows()
             wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
             s = [
                 [
