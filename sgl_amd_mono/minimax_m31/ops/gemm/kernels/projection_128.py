@@ -1,25 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""128x160 MXFP8 GEMM for N2560 K6144, row-major codes and shuffled scales.
+"""128-row MXFP8 projection with four waves and a four-step pipeline drain.
 
-Four waves (2 M x 2 N) compute 64x80 each. Four LDS operand slots keep three
-K128 panels ahead; one panel of register fragments is carried into the next
-step. Whole 256-K scale packets use a two-slot LDS ring. A wave normalizes
-each scale word to the current 16-column half, including its odd 80-column
-start. Every accumulator visits K in increasing order. The completed tile
-reuses the operand LDS for coalesced BF16 output stores.
-
-The last four K128 steps omit A/W panels 48-50, future scale gathers and
-unused fragment reads. Their wait limits are 2*(NA+NB)+1, NA+NB, 0, 0.
-Every step retains its all-wave barrier; the increasing-K accumulation and
-all BF16 output bits stay the same.
-
-1537-2048 rows fill at most one round of 256 CUs. Other row counts retain
-the existing kernels. Tiles go to workgroups in groups of GROUP_M row tiles
-(column-major inside a group), so XCD w % 8's contiguous range is an 8 x 4
-block of tiles at 2048 rows instead of two whole columns: ~30% fewer unique
-operand bytes per XCD L2 (GEMM -1.0..-2.1% at 1537-2048). The fixed constants come from a rectangular-tile
-screen; no weight or activation format changes.
+Output uses a three-panel A ring to fit the wider W tile. QKV can keep
+four panels of both operands in LDS. Both paths accumulate in increasing K.
 """
 
 import flydsl.compiler as flyc
@@ -35,24 +19,25 @@ from .four_wave import G2SLoaderAsm, MfmaRowStationary, S2RLoader, _Buf, _s2r_th
 
 SOURCES = kernel_sources(__name__)
 
-BLOCK_M, BLOCK_N, K = 128, 160, 6144
-K_UNROLL = 4
-GROUP_M = 8  # row tiles per group of the tile order
 
-
-def compile_mxfp8_gemm_n2560_k6144():
+def compile_tile(n: int, K: int):
     keyed = key_tuple(locals(), SOURCES)
-    BM, BN = BLOCK_M, BLOCK_N
+    assert (n, K) in ((6144, 2048), (2560, 6144))
+    qkv = n == 2560
+    BM, BN = 128, 160 if qkv else 192
+    A_SLOTS = 4 if qkv else 3
+    GROUP_M = 8
+    K_UNROLL = 4 if qkv else 12
+    KSTEPS = K // 128
     NA, NB = BM // 32, BN // 32  # MFMA tiles per wave; also DMA rounds per panel
     AB, BB = BM * 128, BN * 128
-    # gfx950 buffer_store bits: 0x2 = nt. The output is written once; NT stores keep the
-    # operands in L2 / MALL (QKV -2.9..-3.1%, o_proj K2048 -6.8..-7.1%, K8192 -1.7..-2.1%).
-    CPOL = 2
-    name = f"flydsl_mxfp8_128x160_n2560_k6144_pipe4_sb_nt_g{GROUP_M}_tail"
+    CPOL = 2  # Non-temporal stores leave L2 for the next operands.
+    pending = (A_SLOTS - 2) * NA + 2 * NB
+    name = f"m31_mxfp8_128x{BN}_n{n}_k{K}"
 
     @fx.struct
     class Shared:
-        data: fx.Array[fx.Int8, 4 * (AB + BB), 16]
+        data: fx.Array[fx.Int8, A_SLOTS * AB + 4 * BB, 16]
         scales: fx.Array[fx.Int8, 8192, 16]
 
     @flyc.kernel(name=name, known_block_size=(256, 1, 1))
@@ -71,21 +56,23 @@ def compile_mxfp8_gemm_n2560_k6144():
         wi, wj = wid // 2, wid % 2
         wg = fx.Int32(fx.gpu.block_id("x"))
         nm, nn = (m + BM - 1) // BM, n // BN
-        # Workgroup w runs on XCD w%8. Deal each XCD a contiguous range of the
-        # grouped tile order (GROUP_M row tiles x every column, column-major in a
-        # group): its CUs share both A rows and W columns through L2.
+        # Workgroup w runs on XCD w%8. Deal contiguous column strips to it,
+        # so its CUs share W through L2 rather than reading every W column.
         total = nm * nn
         x, q = wg % 8, wg // 8
         base, extra = total // 8, total % 8
         idx = x * base + (x < extra).select(x, extra) + q
-        first = (idx // (GROUP_M * nn)) * GROUP_M
-        rows_in = (nm - first < GROUP_M).select(nm - first, fx.Int32(GROUP_M))
-        rem = idx % (GROUP_M * nn)
-        pi, pj = first + rem % rows_in, rem // rows_in
+        if const_expr(qkv):
+            first = (idx // (GROUP_M * nn)) * GROUP_M
+            rows_in = (nm - first < GROUP_M).select(nm - first, fx.Int32(GROUP_M))
+            rem = idx % (GROUP_M * nn)
+            pi, pj = first + rem % rows_in, rem // rows_in
+        else:
+            pi, pj = idx % nm, idx // nm
         ar, br = pi * BM, pj * BN
         lds = fx.SharedAllocator().allocate(Shared).peek()
         a0, a1 = _Buf(lds.data.ptr, 0), _Buf(lds.data.ptr, AB)
-        b0, b1 = _Buf(lds.data.ptr, 4 * AB), _Buf(lds.data.ptr, 4 * AB + BB)
+        b0, b1 = _Buf(lds.data.ptr, A_SLOTS * AB), _Buf(lds.data.ptr, A_SLOTS * AB + BB)
         ag = G2SLoaderAsm(
             buffer_ops.create_buffer_resource(
                 A, max_size=False, num_records_bytes=m * K
@@ -153,8 +140,9 @@ def compile_mxfp8_gemm_n2560_k6144():
         bg.load(b0, br * K)
         ag.load(a1, ar * K + 128)
         bg.load(b1, br * K + 2048)
-        ag.load(_Buf(lds.data.ptr, 2 * AB), ar * K + 256)
-        bg.load(_Buf(lds.data.ptr, 4 * AB + 2 * BB), br * K + 4096)
+        if const_expr(A_SLOTS == 4):
+            ag.load(_Buf(lds.data.ptr, 2 * AB), ar * K + 256)
+        bg.load(_Buf(lds.data.ptr, A_SLOTS * AB + 2 * BB), br * K + 4096)
         gather(fx.Int32(0), fx.Int32(0))
         gather(fx.Int32(1), fx.Int32(1))
         rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
@@ -165,34 +153,38 @@ def compile_mxfp8_gemm_n2560_k6144():
             + [fx.as_ir_value(v) for v in al.load(a0)]
             + [fx.as_ir_value(v) for v in bl.load(b0, True)]
         )
+        if const_expr(A_SLOTS == 3):
+            rocdl.s_waitcnt(lgkmcnt=0)
+            rocdl.s_barrier()
 
         def one_step(it, u, acc, av, bv, final=False):
             kt = fx.Int32(it) + u
             fut, nr = fx.Int32((u + 3) % 4), fx.Int32((u + 1) % 4)
-            an = _Buf(lds.data.ptr, fut * AB)
-            bn = _Buf(lds.data.ptr, 4 * AB + fut * BB)
-            na_buf = _Buf(fx.add_offset(lds.data.ptr, nr * AB), 0)
-            nb_buf = _Buf(fx.add_offset(lds.data.ptr, 4 * AB + nr * BB), 0)
+            an = _Buf(lds.data.ptr, fx.Int32((u + A_SLOTS - 1) % A_SLOTS) * AB)
+            bn = _Buf(lds.data.ptr, A_SLOTS * AB + fut * BB)
+            na_buf = _Buf(
+                fx.add_offset(lds.data.ptr, fx.Int32((u + 1) % A_SLOTS) * AB), 0
+            )
+            nb_buf = _Buf(fx.add_offset(lds.data.ptr, A_SLOTS * AB + nr * BB), 0)
             sa, sb = scales(kt)
             nxt = (kt + 3) % (K // 128)
+            if const_expr(not final or u < 5 - A_SLOTS):
+                ag.load(an, ar * K + ((kt + A_SLOTS - 1) % KSTEPS) * 128)
             if const_expr(not final or u == 0):
-                ag.load(an, ar * K + nxt * 128)
                 bg.load(bn, br * K + nxt * 2048)
-            # Two future operand panels (2*(NA+NB) DMA instructions per wave) may
-            # stay in flight, and after an odd step also its post-barrier scale
-            # gather. The following panel is complete on every wave before LDS
-            # reads; at an odd step the gather issued three steps ago is too.
+            # Last four steps retire both rings. After the second step
+            # only the final pair of panels can still be in flight.
             wait_loads = (
-                ((2 * (NA + NB) + 1) if u == 0 else (NA + NB if u == 1 else 0))
+                ((pending + 1) if u == 0 else (NA + NB if u == 1 else 0))
                 if final
-                else (2 * (NA + NB) + (1 if u % 2 == 0 else 0))
+                else (pending + (1 if u % 2 == 0 else 0))
             )
             rocdl.s_waitcnt(vmcnt=wait_loads, lgkmcnt=0)
             rocdl.s_barrier()
             if const_expr(u % 2 == 1 and not final):
-                # Waves 0-2 gather the packets every wave reads: overwrite the slot
-                # of this step's packet only after the barrier, when every wave's
-                # reads of it (lgkmcnt(0) above) are complete.
+                # Waves 0-2 gather the packets every wave reads: overwrite the slot of
+                # this step's packet only after the barrier, when every wave's reads of
+                # it (lgkmcnt(0) above) are complete.
                 gather((kt // 2 + 2) % (K // 256), (kt // 2 + 2) % 2)
             anext, bnext = [None] * NA, [None] * NB
             rd = (
@@ -213,8 +205,9 @@ def compile_mxfp8_gemm_n2560_k6144():
             av, bv = (anext, bnext) if not final or u < 3 else (av, bv)
             return acc, av, bv
 
+        # Unroll a full period of both rings before draining.
         for it, state in range(
-            fx.Index(0), fx.Index(K // 128 - 4), fx.Index(K_UNROLL), init=init
+            fx.Index(0), fx.Index(KSTEPS - 4), fx.Index(K_UNROLL), init=init
         ):
             acc = list(state[: NA * NB])
             av = list(state[NA * NB : NA * NB + NA])
@@ -230,7 +223,7 @@ def compile_mxfp8_gemm_n2560_k6144():
         av = list(state[NA * NB : NA * NB + NA])
         bv = list(state[NA * NB + NA :])
         for u in range_constexpr(4):
-            acc, av, bv = one_step(fx.Int32(K // 128 - 4), u, acc, av, bv, final=True)
+            acc, av, bv = one_step(fx.Int32(KSTEPS - 4), u, acc, av, bv, final=True)
         results = (
             acc + [fx.as_ir_value(v) for v in av] + [fx.as_ir_value(v) for v in bv]
         )
@@ -246,7 +239,10 @@ def compile_mxfp8_gemm_n2560_k6144():
                     # MFMA is W*A^T: lane%16 is row, 4*(lane//16)+z is column.
                     rr = wi * (NA * 16) + i * 16 + lane % 16
                     cc = wj * (NB * 16) + j * 16 + 4 * (lane // 16) + z
-                    p16[rr * BN + cc] = a[z]
+                    if const_expr(qkv):
+                        p16[rr * BN + cc] = a[z]
+                    else:
+                        p16[rr * BN + (cc ^ ((rr % 8) * 8))] = a[z]
         rocdl.s_waitcnt(lgkmcnt=0)
         rocdl.s_barrier()
         out = buffer_ops.create_buffer_resource(
@@ -257,11 +253,15 @@ def compile_mxfp8_gemm_n2560_k6144():
             lin = (tid + z * 256) * 8
             rr, cc = lin // BN, lin % BN
             off = ((ar + rr) * n + br + cc) // 2
-            v = Vec.from_elements([p32[lin // 2 + i] for i in range(4)], fx.Int32)
+            if const_expr(qkv):
+                read = lin // 2
+            else:
+                read = (rr * BN + (cc ^ ((rr % 8) * 8))) // 2
+            v = Vec.from_elements([p32[read + i] for i in range(4)], fx.Int32)
             buffer_ops.buffer_store(v, out, off, cache_modifier=CPOL)
 
     @flyc.jit
-    def launch_gemm_n2560_k6144(
+    def launch(
         A: fx.Tensor,
         B: fx.Tensor,
         C: fx.Tensor,
@@ -278,5 +278,5 @@ def compile_mxfp8_gemm_n2560_k6144():
             stream=stream,
         )
 
-    launch_gemm_n2560_k6144.kernel_name = name
-    return launch_gemm_n2560_k6144
+    launch.kernel_name = name
+    return launch

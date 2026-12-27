@@ -601,28 +601,30 @@ def _launch_prefill_n2560_k6144_192(
 
 
 @functools.cache
-def _rect_n2560_k6144_launcher():
-    from .kernels.qkv_rect_128x160 import compile_mxfp8_gemm_n2560_k6144
+def _projection_128(n, k):
+    from .kernels.projection_128 import compile_tile
 
-    return compile_mxfp8_gemm_n2560_k6144()
+    return compile_tile(n, k)
 
 
-def _launch_rect_n2560_k6144(activation, activation_scale, weight, weight_scale, out):
+def _launch_projection_128(
+    config, activation, activation_scale, weight, weight_scale, out
+):
     import torch
 
     from ..common.launch import run_compiled
 
-    assert activation.shape[1] == 6144 and out.shape[1] == 2560
+    n, k = out.shape[1], activation.shape[1]
     assert out.dtype == torch.bfloat16
     run_compiled(
-        _rect_n2560_k6144_launcher(),
+        _projection_128(n, k),
         activation.view(torch.int8).view(-1),
         weight.view(torch.int8).view(-1),
         out.view(-1),
         activation_scale.view(torch.uint8).view(-1),
         weight_scale.view(torch.uint8).view(-1),
         activation.shape[0],
-        2560,
+        n,
         torch.cuda.current_stream(),
     )
 
@@ -646,36 +648,6 @@ def _decode_output(config: Config, a_bf16: bool):
 
         return compile_mxfp8_gemm_n6144_k2048_astage()
     return None
-
-
-@functools.cache
-def _n6144_k2048_128_launcher():
-    from .kernels.output_tile_128x192 import compile_mxfp8_gemm_n6144_k2048_128x192
-
-    return compile_mxfp8_gemm_n6144_k2048_128x192()
-
-
-def _launch_n6144_k2048_128(activation, activation_scale, weight, weight_scale, out):
-    import torch
-
-    from ..common.launch import run_compiled
-
-    assert (
-        activation.shape[1] == 2048
-        and out.shape[1] == 6144
-        and out.dtype == torch.bfloat16
-    )
-    run_compiled(
-        _n6144_k2048_128_launcher(),
-        activation.view(torch.int8).view(-1),
-        weight.view(torch.int8).view(-1),
-        out.view(-1),
-        activation_scale.view(torch.uint8).view(-1),
-        weight_scale.view(torch.uint8).view(-1),
-        activation.shape[0],
-        6144,
-        torch.cuda.current_stream(),
-    )
 
 
 _PREFILL_N6144_K8192_192_KERNEL = "prefill_n6144_k8192_256x192"
@@ -806,12 +778,8 @@ LAUNCHERS = {
     _PREFILL_N2560_K6144_192_KERNEL: lambda config, a, sa, w, sw, out: (
         _launch_prefill_n2560_k6144_192(a, sa, w, sw, out)
     ),
-    _RECT_N2560_K6144_KERNEL: lambda config, a, sa, w, sw, out: (
-        _launch_rect_n2560_k6144(a, sa, w, sw, out)
-    ),
-    _N6144_K2048_128_KERNEL: lambda config, a, sa, w, sw, out: _launch_n6144_k2048_128(
-        a, sa, w, sw, out
-    ),
+    _RECT_N2560_K6144_KERNEL: _launch_projection_128,
+    _N6144_K2048_128_KERNEL: _launch_projection_128,
     _PREFILL_N6144_K8192_192_KERNEL: lambda config, a, sa, w, sw, out: (
         _launch_prefill_n6144_k8192_192(a, sa, w, sw, out)
     ),
