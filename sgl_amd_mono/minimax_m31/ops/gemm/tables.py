@@ -663,7 +663,7 @@ def _launch_projection(config, activation, activation_scale, weight, weight_scal
         )
 
     stream = torch.cuda.current_stream(out.device)
-    workspace = ()
+    scratch_addr = flag_addr = 0
     if split_k:
         # Captures can replay on any stream. Never borrow eager flags here.
         flags = (
@@ -674,7 +674,9 @@ def _launch_projection(config, activation, activation_scale, weight, weight_scal
         partials = torch.empty(
             tiles * rows * cols, dtype=torch.float32, device=out.device
         )
-        workspace = (partials, flags)
+        # Keep both allocations alive through launch. Each pair of workgroups
+        # shares one FP32 tile and one cache-line-aligned ready flag.
+        scratch_addr, flag_addr = partials.data_ptr(), flags.data_ptr()
 
     run_compiled(
         _projection(n, k, single, split_k),
@@ -687,7 +689,8 @@ def _launch_projection(config, activation, activation_scale, weight, weight_scal
         n,
         0,
         workgroups,
-        *workspace,
+        scratch_addr,
+        flag_addr,
         stream,
     )
 

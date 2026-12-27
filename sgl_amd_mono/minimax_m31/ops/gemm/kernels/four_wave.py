@@ -600,6 +600,89 @@ class StoreCLds:
         self.store(c11, row, col + 32 * self.n_b)
 
 
+class TileState:
+    """Compile-time layout of a four-wave GEMM's loop-carried registers.
+
+    Both loops carry A, B0, B1 and four groups of packed scales. The K
+    loop keeps all four quadrants with five load addresses. The tile loop
+    defers the last two stores and keeps only those quadrants and two IDs.
+    """
+
+    def __init__(self, tiles):
+        m, n = tiles
+        sa, sb = (m + 1) // _PACK, (n + 1) // _PACK
+        self.panels = (m, n, n, sa, sa, sb, sb)
+        self.accums = m * n
+
+    @staticmethod
+    def pack(a, b, b1, scales, accum, tail):
+        return [
+            fx.as_ir_value(x)
+            for group in (a, b, b1, *scales, *accum, tail)
+            for x in group
+        ]
+
+    def unpack(self, state, quadrants):
+        parts = []
+        start = 0
+        for width in self.panels + (self.accums,) * quadrants:
+            parts.append(list(state[start : start + width]))
+            start += width
+        return parts[0], parts[1], parts[2], tuple(parts[3:7]), tuple(parts[7:])
+
+    def first(
+        self,
+        wg,
+        coords,
+        bases,
+        offsets,
+        buffers,
+        gather,
+        slots,
+        scale_slot,
+        loaders_a,
+        loaders_b,
+    ):
+        """Prime both LDS stages and read only the panels needed for step 0."""
+        a_load, a_read, a_scale = loaders_a
+        b_load, b_read, b_scale = loaders_b
+        m, n = self.panels[:2]
+        ac0, ac1, an0, an1, bc0, bc1, bn0, bn1 = buffers
+        row, col = coords(wg)
+        base = bases(row, col)
+        gather.set_tile_voff(gather.tile_group(row * (64 * m), col * (64 * n)))
+        gather.gather_soff(slots[0], 0)
+        gather.gather_soff(slots[1], 256)
+        s0, s1 = offsets(base, 0), offsets(base, 1)
+        a_load.load(ac0, s0[0])
+        b_load.load(bc0, s0[2])
+        b_load.load(bc1, s0[3])
+        a_load.load(ac1, s0[1])
+        a_load.load(an0, s1[0])
+        b_load.load(bn0, s1[2])
+        b_load.load(bn1, s1[3])
+        a_load.load(an1, s1[1])
+        wait_barrier(3 * m + 4 * n)
+        a = a_read.load(ac0)
+        wait_barrier(3 * m + 2 * n)
+        b0 = b_read.load(bc0, preshuffled=True)
+        b1 = b_read.load(bc1, preshuffled=True)
+        scales = (*a_scale.read(scale_slot(0)), *b_scale.read(scale_slot(0)))
+        zeros = [Vec.filled(4, 0.0, fx.Float32)] * self.accums
+        return self.pack(
+            a, b0, b1, scales, (zeros, zeros), (fx.Int32(wg), fx.Int32(-1))
+        )
+
+    def last(self, state):
+        start = sum(self.panels)
+        end = start + self.accums
+        return (
+            list(state[start:end]),
+            list(state[end : end + self.accums]),
+            fx.Int32(state[-1]),
+        )
+
+
 def make_k_loop(tiles, iterations):
     """Shared MXFP8 inner loop between the first and last two K panels.
 
@@ -607,29 +690,10 @@ def make_k_loop(tiles, iterations):
     both scale slots are known at compile time. The tile owns the pipeline
     prologue, the address mapping and the final stores.
     """
-    n_a, n_b = tiles
-    n_acc = n_a * n_b
-    sa, sb = (n_a + 1) // _PACK, (n_b + 1) // _PACK
+    layout = TileState(tiles)
     UNROLL = 4 if iterations % 4 == 0 else 2
     assert iterations >= 4 and iterations % 2 == 0
     A_K_STEP, B_K_STEP = BLOCK_K, 2048
-
-    def pack(a, b, b1, scales, accum, pointers):
-        return [
-            fx.as_ir_value(x)
-            for group in (a, b, b1, *scales, *accum, pointers)
-            for x in group
-        ]
-
-    def unpack(state):
-        # FlyDSL loop state is a flat list of MLIR values.
-        sizes = (n_a, n_b, n_b, sa, sa, sb, sb, n_acc, n_acc, n_acc, n_acc)
-        panels = []
-        start = 0
-        for width in sizes:
-            panels.append(list(state[start : start + width]))
-            start += width
-        return panels[0], panels[1], panels[2], tuple(panels[3:7]), tuple(panels[7:])
 
     @flyc.jit
     def loop(_one_step, _g2s_bases, _gm0_s, bufs0, bases, a0f, b0f, b1f, sc, accs):
@@ -641,9 +705,9 @@ def make_k_loop(tiles, iterations):
             fx.Int32(bases[3]) + fx.Int32(4 * B_K_STEP),
             fx.Int32(512),
         )
-        init_state = pack(a0f, b0f, b1f, sc, accs, pointers)
+        init_state = layout.pack(a0f, b0f, b1f, sc, accs, pointers)
         for kk, state in range(2, iterations - 2, UNROLL, init=init_state):
-            a0f, b0f, b1f, sc, accs = unpack(state)
+            a0f, b0f, b1f, sc, accs = layout.unpack(state, 4)
             bufs = bufs0
             ka0, ka1, kb0, kb1, kg = [fx.Int32(x) for x in state[-5:]]
             for u in range_constexpr(UNROLL):
@@ -699,10 +763,10 @@ def make_k_loop(tiles, iterations):
                 kb0 = kb0 + fx.Int32(B_K_STEP)
                 kb1 = kb1 + fx.Int32(B_K_STEP)
             pointers = (ka0, ka1, kb0, kb1, kg + fx.Int32(UNROLL * 128))
-            state = yield pack(a0f, b0f, b1f, sc, accs, pointers)
-        return unpack(state)
+            state = yield layout.pack(a0f, b0f, b1f, sc, accs, pointers)
+        return layout.unpack(state, 4)
 
-    return loop
+    return loop, layout
 
 
 def four_wave_tile(
@@ -733,7 +797,7 @@ def four_wave_tile(
     SUB_SPLIT = SUB_M * SUB_N
     assert K % 256 == 0
     K_ITERS = K // BLOCK_K  # even
-    run_k = make_k_loop((N_TILES_A, N_TILES_B), K_ITERS)
+    run_k, layout = make_k_loop((N_TILES_A, N_TILES_B), K_ITERS)
     N_ACCUMS = N_TILES_A * N_TILES_B
     assert (
         LDS_BLOCK_M * BLOCK_K <= _LDS_BUF_BYTES
@@ -998,86 +1062,24 @@ def four_wave_tile(
 
         bufs0 = (a_cur0, a_cur1, a_next0, a_next1, b_cur0, b_cur1, b_next0, b_next1)
 
-        n_a = N_TILES_A
-        n_b = N_TILES_B
-        n_ga = N_TILES_A // _PACK
-        n_gb = N_TILES_B // _PACK
-        n_sc = 2 * n_ga + 2 * n_gb
-        _R = fx.as_ir_value
+        tile_state = layout.first(
+            wg,
+            tile_coords,
+            tile_bases,
+            _g2s_bases,
+            bufs0,
+            scale_gather,
+            _gm0_s,
+            _slot,
+            (a_g2s, a_s2r, a_scale_ld),
+            (b_g2s, b_s2r, b_scale_ld),
+        )
 
-        def _flat_sc(sc):
-            saR0, saR1, sbC0, sbC1 = sc
-            return (
-                [_R(v) for v in saR0]
-                + [_R(v) for v in saR1]
-                + [_R(v) for v in sbC0]
-                + [_R(v) for v in sbC1]
-            )
-
-        def _unflat_sc(flat):
-            o = 0
-            saR0 = list(flat[o : o + n_ga])
-            o += n_ga
-            saR1 = list(flat[o : o + n_ga])
-            o += n_ga
-            sbC0 = list(flat[o : o + n_gb])
-            o += n_gb
-            sbC1 = list(flat[o : o + n_gb])
-            return (saR0, saR1, sbC0, sbC1)
-
-        # ---- prologue: the first tile's steps 0 / 1 and its scale blocks 0 / 1 ----
-        t0 = wg
-        ti0, tj0 = tile_coords(t0)
-        bases0 = tile_bases(ti0, tj0)
-        G0 = scale_gather.tile_group(ti0 * BLOCK_M, tj0 * BLOCK_N)
-        scale_gather.set_tile_voff(G0)
-        scale_gather.gather_soff(_gm0_s[0], 0)
-        scale_gather.gather_soff(_gm0_s[1], 256)
-        s0 = _g2s_bases(bases0, 0)
-        s1 = _g2s_bases(bases0, 1)
-        a_g2s.load(a_cur0, s0[0])
-        b_g2s.load(b_cur0, s0[2])
-        b_g2s.load(b_cur1, s0[3])
-        a_g2s.load(a_cur1, s0[1])
-        a_g2s.load(a_next0, s1[0])
-        b_g2s.load(b_next0, s1[2])
-        b_g2s.load(b_next1, s1[3])
-        a_g2s.load(a_next1, s1[1])
-        # 2 gathers + 32 loads in flight: a_cur0 landed at vmcnt(28), b_cur0 / b_cur1 at 20
-        wait_barrier((3 * N_TILES_A) + (4 * N_TILES_B))
-        a0_frag = a_s2r.load(a_cur0)
-        wait_barrier((3 * N_TILES_A) + (2 * N_TILES_B))
-        b0_frag = b_s2r.load(b_cur0, preshuffled=True)
-        b1_frag = b_s2r.load(b_cur1, preshuffled=True)
-        sc0_saR0, sc0_saR1 = a_scale_ld.read(_slot(0))
-        sc0_sbC0, sc0_sbC1 = b_scale_ld.read(_slot(0))
-        sc0 = (sc0_saR0, sc0_saR1, sc0_sbC0, sc0_sbC1)
-        zero4 = Vec.filled(4, 0.0, fx.Float32)
-        c10_prev = [zero4] * N_ACCUMS
-        c11_prev = [zero4] * N_ACCUMS
-
-        # ---- the tile loop: state = fragments of the tile's step 0, its scale block 0, the
-        # previous tile's c10 / c11 (stored during this tile's first step), the tile index
-        tile_state = (
-            [_R(x) for x in a0_frag] + [_R(x) for x in b0_frag] + [_R(x) for x in b1_frag] + _flat_sc(sc0)
-            + [_R(x) for x in c10_prev] + [_R(x) for x in c11_prev] + [_R(fx.Int32(t0)), _R(fx.Int32(-1))]
-        )  # fmt: skip
         for jt, tstate in range(0, my_tiles, 1, init=tile_state):
-            off = 0
-            a0f = list(tstate[off : off + n_a])
-            off += n_a
-            b0f = list(tstate[off : off + n_b])
-            off += n_b
-            b1f = list(tstate[off : off + n_b])
-            off += n_b
-            sc = _unflat_sc(tstate[off : off + n_sc])
-            off += n_sc
-            c10p = list(tstate[off : off + N_ACCUMS])
-            off += N_ACCUMS
-            c11p = list(tstate[off : off + N_ACCUMS])
-            off += N_ACCUMS
-            t_cur = fx.Int32(tstate[off])
-            t_prev = fx.Int32(tstate[off + 1])
+            a0f, b0f, b1f, sc, prev_accs = layout.unpack(tstate, 2)
+            c10p, c11p = prev_accs
+            t_cur = fx.Int32(tstate[-2])
+            t_prev = fx.Int32(tstate[-1])
             t_next = t_cur + grid
             ti, tj = tile_coords(t_cur)
             bases = tile_bases(ti, tj)
@@ -1150,19 +1152,13 @@ def four_wave_tile(
                 0,
                 extra=current,
             )
-            new_tile_state = (
-                [_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
-                + [_R(x) for x in accs[2]] + [_R(x) for x in accs[3]] + [_R(t_next), _R(t_cur)]
-            )  # fmt: skip
+            new_tile_state = layout.pack(
+                a0f, b0f, b1f, sc, (accs[2], accs[3]), (t_next, t_cur)
+            )
             tstate = yield new_tile_state
 
         # ---- epilogue: the last tile's c10 / c11 ----
-        off = n_a + 2 * n_b + n_sc
-        c10_last = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        c11_last = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        t_last = fx.Int32(tstate[off + 1])
+        c10_last, c11_last, t_last = layout.last(tstate)
         til, tjl = tile_coords(t_last)
         last_row1 = til * BLOCK_M + wave_i * (N_TILES_A * 16) + LDS_BLOCK_M
         last_col0 = tjl * COLS + wave_j * (N_TILES_B * 16)
