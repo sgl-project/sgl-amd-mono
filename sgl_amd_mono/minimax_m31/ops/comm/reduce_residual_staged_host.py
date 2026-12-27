@@ -74,7 +74,7 @@ from .reduce_residual_host import (
     exchange,
 )
 
-# Every tier and range below is measured (benchmark_ar_add_rmsnorm_rows.py: graphs or eager as served, max over ranks,
+# Every tier and range below is measured (amd-kernels' benchmark_ar_add_rmsnorm_rows.py: graphs or eager as served, max over ranks,
 # both capture orders, same output bytes).
 ONESHOT_MAX_ROWS = (
     13  # the one-shot exchange beats the scoped-FTZ register kernel to 13 rows

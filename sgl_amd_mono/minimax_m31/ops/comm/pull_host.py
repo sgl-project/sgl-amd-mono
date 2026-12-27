@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The pools and the phase slots the pull collectives read (``kernel.py``).
+"""The pools and the phase slots the pull collectives read (``kernels/pull.py``).
 
 ``Pools`` is created once per rank (a collective: every rank of the group calls
 it): a data pool of ``sets x 2`` slots in coarse-grained device memory, mapped on

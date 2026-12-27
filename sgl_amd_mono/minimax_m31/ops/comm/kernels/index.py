@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Flag words and device counters of the decode scorer split over four GPUs (``decode_score.py``; TP4, gfx950,
+"""Flag words and device counters of the decode scorer split over four GPUs (``index_decode_score.py``; TP4, gfx950,
 FlyDSL).
 
 No tickets or atomics on a shared word: a workgroup stores its call count into its own flag word on every receiver
@@ -12,7 +12,7 @@ WORLD = 4
 SYS = 0x11  # sc0 | sc1: system-coherent
 D = 128
 # flag words per rank (uncached int32):
-# [SC_FLAGS + p]: source p's fused scorer (decode_score.py);
+# [SC_FLAGS + p]: source p's fused scorer (index_decode_score.py);
 # [SC_DONE + w]: this rank's fused-scorer workgroup w;
 # [SC_IQ + p * SC_MAX_REQS + r]: source p's index-q rows of request r (fused scorer)
 SC_FLAGS = 64

@@ -83,7 +83,7 @@ def _get_kernel_shared(heads: int, mq: int, fp8: bool):
 
 # Small work (<= 128 query rows x heads, or blocks x 256-row tiles x requests x heads below SMALL_WORK) takes
 # ``kernel_shared`` with 128-row tiles on either route; larger work takes it with 256-row tiles on the exact route,
-# ``kernel.py`` on the fp8 route. ``kernel_shared`` aims at SMALL_TARGET workgroups below MID_WORK (a one-block
+# ``kernels/index_prefill.py`` on the fp8 route. ``kernel_shared`` aims at SMALL_TARGET workgroups below MID_WORK (a one-block
 # workgroup exposes its whole prologue), at TARGET_WORKGROUPS above.
 SMALL_WORK = 4096
 MID_WORK = 16384
@@ -92,7 +92,7 @@ SMALL_TARGET = 512
 PIN_SHARED: bool | None = None
 PIN_MQ: int | None = None
 PIN_TARGET: int | None = None
-# kernel.py stages a row's scores to 64 B stores (``kernel.SPAN``); False (or constants.INDEX_SCORE_STAGED = False)
+# kernels/index_prefill.py stages a row's scores to 64 B stores (its ``SPAN``); False (or constants.INDEX_SCORE_STAGED = False)
 # stores each 4-block group as it completes, the same bytes.
 STAGED_STORES = True
 
@@ -198,7 +198,7 @@ def _score_plan(
         if total_q is not None
         else qt * batch
     )
-    # kernel.py: segments of whole 4-block store groups; shared: single blocks
+    # kernels/index_prefill.py: segments of whole 4-block store groups; shared: single blocks
     min_seg = 1 if shared else _kernel.GROUP
     max_nseg = max(1, min(MAX_SEGMENTS, max_blocks // min_seg))
     nseg = max(1, min(max_nseg, target // max(1, active_qt)))

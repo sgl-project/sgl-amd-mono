@@ -8,7 +8,7 @@ uncached memory mapped by the peers, plus device call counters (graph-safe).
 - ``IndexSplit4`` (the decode buffers): the score receive buffer [max_rows, max_width] fp32 (this rank's head), the
   index-q receive buffer [4, max_rows, 128] e4m3 and the flag words.
 - ``IndexSplit4RankOwned`` (rank-owned cache: rank r holds the blocks b % 4 == r, table entry p at slot p // 4):
-  those buffers; rank r scores its blocks for all four heads (``decode_score.py``).
+  those buffers; rank r scores its blocks for all four heads (``kernels/index_decode_score.py``).
 """
 
 import functools
@@ -121,7 +121,7 @@ def nvfp4_index_score_decode_rank_owned_push(
     """Rank ``rank``'s blocks (b % 4 == rank) of all four heads' decode scores, bit for bit the single-head scorer's,
     stored straight into the heads' buffers ``dests`` in the rank-owned order (block 64 c + 4 j + r at 64 c + 16 r +
     j), the four heads' index-q rows exchanged on the way; returns once every rank's scores have arrived
-    (``decode_score.py``). ``sharded``: ``index_cache`` holds only this rank's pages, table entry p at slot p // 4.
+    (``kernels/index_decode_score.py``). ``sharded``: ``index_cache`` holds only this rank's pages, table entry p at slot p // 4.
     ``topk_idx`` [1, rows, 16] int32: also this rank's head's top 16 per row in the same launch, bit for bit
     ``index_topk_decode_indices(..., rank_owned_order=True)`` over ``max_seq_len``'s score width."""
     from ..attention.index_prefill import nvfp4_e4m3_lut
@@ -187,7 +187,7 @@ def nvfp4_index_score_decode_rank_owned_push(
 
 
 class IndexSplit4RankOwned(IndexSplit4):
-    """The rank-owned index cache's decode indexer (``decode_score.py``), up to ``decode_score.MAX_QL`` rows per
+    """The rank-owned index cache's decode indexer (``kernels/index_decode_score.py``), up to its ``MAX_QL`` rows per
     request; buffers as ``IndexSplit4``, plus the one-launch ``score_topk``'s receive buffer
     [min(max_rows, TK_MAX_ROWS), max_width] fp32, all ``decode_score.MARKER`` between calls."""
 

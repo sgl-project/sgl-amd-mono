@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""``kernel.py``'s norm + quant on 4 physical waves, each running three of its logical waves: the same square tree
+"""``rms.py``'s norm + quant on 4 physical waves, each running three of its logical waves: the same square tree
 and bf16 values, fewer waves to schedule."""
 
 import flydsl.compiler as flyc

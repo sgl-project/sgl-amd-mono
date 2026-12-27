@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Two-query NVFP4 sparse prefill attention tile for grids the four-query tile cannot fill (gfx950).
 
-bf16 numerics on the f16 MFMA, the layout of ``bf16/kernel.py``; Q in registers, one combine round, each query its
+bf16 numerics on the f16 MFMA, the layout of amd-kernels' ``bf16/kernel.py``; Q in registers, one combine round, each query its
 own online softmax. NaN V scales in unwritten tails become finite before the P V MFMA.
 """
 
@@ -46,7 +46,7 @@ NDT = D // 16  # d-tiles of O^T
 NKS = D // 32  # k-steps of S^T
 RAW = 2 * 4 + 1 + 8 + 2  # NVFP4 dwords a lane loads per page
 Q_ROW = D * 2 // 16 + 1  # 16 B LDS tiles per (token, head) row of Q^T, padded by one
-M_FLOOR = -8.0e37  # lazy fp16 P: the running maxima's start, finite (``_sched``'s clamp in fp16/kernel.py)
+M_FLOOR = -8.0e37  # lazy fp16 P: the running maxima's start, finite (``_sched``'s clamp in amd-kernels' fp16/kernel.py)
 
 
 def _q_stage(v, q_f16):

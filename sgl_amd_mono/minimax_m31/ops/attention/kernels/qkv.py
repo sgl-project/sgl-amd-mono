@@ -12,7 +12,7 @@ weight, the cos / sin row, the V run's neighbour slots) and park the values in L
 tiles x 3 K thirds = 12 workgroups; after wave 0's ``vmcnt(0)`` and a barrier each workgroup takes a ticket on its
 head's counter (a relaxed agent-scope atomic add), and in the twelfth wave w runs the split-K reduce-insert's wave of
 that head for token pair w - 1 (1-8 rows: waves 1-4; 9-16 rows: all eight waves, pairs by ``WAVE_PAIR_8``)
-(``norm_rope_nvfp4_insert_d128_rot64_p128/splitk_reduce_kernel_q64_kv4_iq4.py``, copied: the slabs summed
+(copied from amd-kernels' ``splitk_reduce_kernel_q64_kv4_iq4.py``: the slabs summed
 ``((0 + s0) + s1) + s2``, rounded to bf16, the insert kernel's norm / RoPE / quant / page arithmetic); the counters are
 epoch counters (each call adds 16; no re-arm), see the kernel body. The V head's waves split the run work by token: each sums, rounds and quantizes its own
 pair's row into LDS, an LDS counter waits for the others, and a run's first token packs the run from LDS (instead of

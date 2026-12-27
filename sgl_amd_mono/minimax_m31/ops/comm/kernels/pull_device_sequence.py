@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Graph-safe form of kernel.py's fence and persistent pull.
+"""Graph-safe form of ``pull.py``'s fence and persistent pull.
 
 The stage reads counter c and writes slot c%2. The last fence workgroup
 increments the local counter and publishes c+1. The pull reads c+1, waits

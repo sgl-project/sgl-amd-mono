@@ -186,7 +186,7 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
         )
 
         if const_expr(quantized):
-            # Standalone quantizer reads bf16-rounded normed value (exact match to kernel.py:163)
+            # Standalone quantizer reads bf16-rounded normed value (as ``reduce_norm.py`` does)
             sb, rescale = _e8m0(bf16x8(ypack))
             codes = _codes(bf16x8(ypack), rescale)
             sbyte = fx.Int32(sb.to(fx.Int32))

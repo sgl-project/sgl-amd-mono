@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Prefill index scorer over the NVFP4 index pages, fp8 keys (e4m3_rn_satfinite(e2m1 x scale)), FlyDSL (gfx950): per
 (row, block) the max over the row's causal tokens of q . k with the init (1e30) / local (1e29) sentinels; bit for bit
-the scores of ``kernel_shared.py``'s fp8 route.
+the scores of ``index_prefill_shared.py``'s fp8 route.
 
 A workgroup is 4 waves x 128 query rows (a 512-row tile) x a segment of the request's context. A query row is a (token,
 head) pair, row = token * H + head (H = 1, 2 or 4 heads share one index-K head), so every dequantized key block serves

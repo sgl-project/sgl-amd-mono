@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""The fused lookup + Gemma norm + MXFP8 quant on 4 physical waves per row: each runs three of ``kernel.py``'s 12
-logical 512-column waves and the 12 partials are summed in the same tree, so the bits equal ``kernel.py``'s."""
+"""The fused lookup + Gemma norm + MXFP8 quant on 4 physical waves per row: each runs three of ``vocab_norm.py``'s 12
+logical 512-column waves and the 12 partials are summed in the same tree, so the bits equal ``vocab_norm.py``'s."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx

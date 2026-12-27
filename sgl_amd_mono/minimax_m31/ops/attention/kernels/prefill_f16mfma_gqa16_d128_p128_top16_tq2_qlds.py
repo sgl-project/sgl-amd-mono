@@ -42,9 +42,7 @@ NDT = D // 16  # d-tiles of O^T
 NKS = D // 32  # k-steps of S^T
 RAW = 2 * 4 + 1 + 8 + 2  # NVFP4 dwords a lane loads per page
 Q_ROW = D * 2 // 16 + 1  # 16 B LDS tiles per (token, head) row of Q^T, padded by one
-M_FLOOR = (
-    -8.0e37
-)  # fp16 P: the running maxima's start, finite (``_sched``'s clamp in fp16/kernel.py)
+M_FLOOR = -8.0e37  # fp16 P: the running maxima's start, finite (``_sched``'s clamp in amd-kernels' fp16/kernel.py)
 
 
 def _q_stage(v, q_f16):

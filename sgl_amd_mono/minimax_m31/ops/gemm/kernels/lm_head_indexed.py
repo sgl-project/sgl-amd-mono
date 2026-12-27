@@ -6,7 +6,7 @@ The device's int64 row map selects each activation row before its LDS DMA.
 The epilogue writes in map order, so the target hidden gather and the draft
 owner-sorting copy disappear. The map is re-read on every graph replay.
 Weight layout and fixed K-ascending sums match the contiguous variant.
-The output goes into all_to_all_bf16_n50016_ranks4's send slot (publish.py).
+The output goes into the row exchange's send slot (``lm_head_publish.py``).
 """
 
 import flydsl.compiler as flyc

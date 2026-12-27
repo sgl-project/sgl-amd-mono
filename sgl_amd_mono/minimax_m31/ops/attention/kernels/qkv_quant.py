@@ -3,7 +3,7 @@
 """Exact NVFP4 quantization with scale reciprocals staged in LDS during the GEMM.
 
 Entries 0-255 contain the same correctly rounded 1/(gs * decode_e4m3(byte)) as the standalone insert's quantizer
-(``norm_rope_nvfp4_insert_d128_rot64_p128/kernel.py`` ``_quant4``);
+(``_quant4`` in ``qkv_nvfp4.py``);
 zero scale encodings contain zero. Entry 256 contains the same correctly rounded 1/gs.
 No arithmetic, rounding or quantization threshold changes: only its scheduling and storage change.
 """

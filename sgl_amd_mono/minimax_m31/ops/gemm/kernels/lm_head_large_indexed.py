@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """Indexed large-M BF16 lm_head GEMM with a wider vocabulary tile and bounded operand liveness, publishing into the
-row exchange (193-2048 rows; publish.py).
+row exchange (193-2048 rows; ``lm_head_publish.py``).
 
 200 vocabulary tiles cover 15 or 16 fragments each. Eight waves take two M
 halves, sharing activation and weight LDS rings. Splitting each LDS operand

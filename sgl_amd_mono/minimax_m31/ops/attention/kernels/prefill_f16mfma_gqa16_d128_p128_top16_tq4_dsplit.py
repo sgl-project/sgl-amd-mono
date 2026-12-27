@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """NVFP4 sparse prefill attention, four queries per workgroup, two workgroups per CU (gfx950).
 
-The page walk, lane layout and bf16 numerics on the f16 MFMA of ``bf16/kernel.py``, with Q^T in LDS; ``p_f16`` gives
-the fp16-compute numerics of ``fp16/kernel.py`` instead (fp16 P, bitwise equal to its two-round kernel). The four key
+The page walk, lane layout and bf16 numerics on the f16 MFMA of amd-kernels' ``bf16/kernel.py``, with Q^T in LDS; ``p_f16`` gives
+the fp16-compute numerics of its ``fp16/kernel.py`` instead (fp16 P, bitwise equal to its two-round kernel). The four key
 partials combine through two 64 KiB LDS exchanges, d-tiles 0-3 then 4-7, and all four waves finalize one token each
 (no idle waves); every dimension keeps the wave 0..3 sum order. Q^T uses the same LDS during the page loop.
 """
@@ -46,9 +46,7 @@ NDT = D // 16  # d-tiles of O^T
 NKS = D // 32  # k-steps of S^T
 RAW = 2 * 4 + 1 + 8 + 2  # NVFP4 dwords a lane loads per page
 Q_ROW = D * 2 // 16 + 1  # 16 B LDS tiles per (token, head) row of Q^T, padded by one
-M_FLOOR = (
-    -8.0e37
-)  # fp16 P: the running maxima's start, finite (``_sched``'s clamp in fp16/kernel.py)
+M_FLOOR = -8.0e37  # fp16 P: the running maxima's start, finite (``_sched``'s clamp in amd-kernels' fp16/kernel.py)
 
 
 def _q_stage(v, q_f16):

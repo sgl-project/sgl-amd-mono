@@ -133,7 +133,7 @@ def make_row_top16_w4_fast(strips):
             m = reduce_waves(m)
             # Bound: 16 bits of the first window's 16th lane maximum. A later window (rows past 4096 blocks) is
             # bounded by the running 16th key and, when 16 of its lane maxima reach that key (scores that rise
-            # toward the row's end), by all 32 bits of its own 16th lane maximum, as in top16_indices_p128_wave4.py.
+            # toward the row's end), by all 32 bits of its own 16th lane maximum, as in index_topk_top16_indices_p128_wave4.py.
             tw = fx.Int32(INT_MIN)
             if nrun < 16:
                 p = fx.Int32(0)

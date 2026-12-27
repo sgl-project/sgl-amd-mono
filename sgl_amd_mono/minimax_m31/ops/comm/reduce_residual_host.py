@@ -131,7 +131,7 @@ def _slots4_stream_lossless_scatter_kernel(rpw: int, tiled_q: bool):
     )
 
 
-# The tiers below were measured on the real layer-39 MoE entry + this tail (benchmark_slots4_ar_add_rmsnorm.py, graphs,
+# The tiers below were measured on the real layer-39 MoE entry + this tail (amd-kernels' benchmark_slots4_ar_add_rmsnorm.py, graphs,
 # max over ranks, both capture orders, same output bytes).
 # the register kernel with the lossless 12-bit all-gather (tiled codes); larger rows need a whole-entry gate
 LOSSLESS_SLOTS_MIN_ROWS = 160
@@ -170,7 +170,7 @@ assert (
 ) // WORLD <= _slots4_stream_lossless.RAW_ROWS
 
 
-# measured with benchmark_slots4_ar_add_rmsnorm.py (graphs of 100 calls, max over ranks):
+# measured with amd-kernels' benchmark_slots4_ar_add_rmsnorm.py (graphs of 100 calls, max over ranks):
 WAVE_HANDOFF_MIN_ROWS = 29  # register kernels: per-wave hand-offs win from 29 rows (8x the flag atomics lose below)
 SCOPED_FTZ_MAX_ROWS = 96  # register kernels: the scoped hardware FTZ beats software masks to 96 rows, loses from 112
 REDUCER_ONLY_MAX_ROWS = (

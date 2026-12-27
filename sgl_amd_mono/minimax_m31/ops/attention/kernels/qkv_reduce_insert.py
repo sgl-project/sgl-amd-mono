@@ -3,7 +3,7 @@
 """MiniMax-M3.1 QKV split-K reduce + norm/RoPE + NVFP4 insert, fused (gfx950).
 
 One launch in place of the MXFP8 GEMM's split-K reduce (``launch_splitk_reduce``)
-and the standalone ``norm_rope_nvfp4_insert`` (kernel.py): the QKV projection's fp32
+and the standalone ``norm_rope_nvfp4_insert`` (``qkv_nvfp4.py``): the QKV projection's fp32
 partial slab(s) ``[SK, n, ROW]`` are summed in the reduce's order (0 + s0 + s1 +
 ...), rounded to bf16 exactly as the reduce's store (``.to(bf16)``), and fed to
 the standalone kernel's norm / RoPE / NVFP4-insert arithmetic unchanged — bit for bit the
@@ -11,7 +11,7 @@ BASE chain ``mxfp8_gemm (bf16 out) -> norm_rope_nvfp4_insert`` for
 SK == 1 (the GEMM's out_slab fp32 store) and ``... -> launch_splitk_reduce ->
 insert`` for SK > 1. The bf16 QKV intermediate is never written.
 
-Wave / lane structure is the standalone kernel's (kernel.py): a wave covers one
+Wave / lane structure is the standalone kernel's (``qkv_nvfp4.py``): a wave covers one
 norm / RoPE slot (q / k / index-k / index-q head) of ``2 * tp`` tokens, 32 lanes
 of 4 dims each per token. V has workgroups of its own before the norm workgroups,
 8 tokens each: the rows of the 8 tokens and of the next 8 (halo) are summed,

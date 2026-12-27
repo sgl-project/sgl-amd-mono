@@ -4,7 +4,7 @@
 (row, block) the max over the row's causal tokens of q . k with the init (1e30) / local (1e29) sentinels, on either
 route: exact (keys the e2m1 x e4m3 product in f16, ``v_mfma_f32_32x32x16_f16``) or fp8 (keys
 e4m3_rn_satfinite(e2m1 x scale), ``v_mfma_f32_32x32x64_f8f6f4``). The exact route runs it at every size, the fp8 route
-on small work (``kernel.py`` is faster on large work).
+on small work (``index_prefill.py`` is faster on large work).
 
 H index heads (1, 2 or 4) share the one index-K head: a query row is a (token, head) pair, row = token * H + head, so
 one dequantized block serves every head. A workgroup is 4 waves x 32 MQ query rows (a 128- or 256-row tile) x a

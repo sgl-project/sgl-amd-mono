@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """One-head, single-request fp8 index scores on a compact causal task grid: each workgroup scores one four-block group
-of a 512-row query tile with ``kernel.py``'s per-block math; a binary search maps its task to the tile and the group.
+of a 512-row query tile with ``index_prefill.py``'s per-block math; a binary search maps its task to the tile and the group.
 """
 
 import flydsl.compiler as flyc
@@ -47,7 +47,7 @@ SOURCES = kernel_sources(__name__)
 
 
 def compile_score_causal():
-    """The one-head scorer on a single request's compact causal task grid (``kernel.py``'s keys, MFMA and sentinels)."""
+    """The one-head scorer on a single request's compact causal task grid (``index_prefill.py``'s keys, MFMA and sentinels)."""
     keyed = key_tuple(locals(), SOURCES)
     H = 1
     name = "nvfp4_fp8mfma_index_score_causal_d128_p128_tq512_h1_b4_tail"
@@ -530,7 +530,7 @@ def compile_score_causal():
             i32_init,
             i32_local,
             i32_hs,
-            # two waves per SIMD, as in kernel.py's staged scorer
+            # two waves per SIMD, as in index_prefill.py's staged scorer
             value_attrs={"rocdl.waves_per_eu": 2},
         ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(64 * NW, 1, 1), stream=stream)
 

@@ -282,8 +282,7 @@ _ROW_MAJOR_6144_768 = (
     Rows(8193, 32768, Config(128, 128, 256, 2, 4, 1)),
 )
 
-# The o_proj tables. Two kernels were built for one range each and selected there by measurement on gfx950:
-# 128x192 for 513-1024 rows, 256x192 for 3329-3968.
+# The o_proj tables. Two kernels cover one range each: 128x192 for 513-1024 rows, 256x192 for 3329-3968.
 _BF16_6144_2048 = (
     Rows(1, 8, Config(8, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
     Rows(9, 16, Config(16, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),

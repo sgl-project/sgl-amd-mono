@@ -3,7 +3,7 @@
 """Full o_proj N6144 K8192 at 417-1024 rows: two workgroups per 256x192 output tile, one per
 K split, on one XCD, with a fixed-role fp32 hand-off (no output atomics).
 
-The one-tile 256x192 kernel (``prefill_256x192_one_tile.py``) on a K range:
+The one-tile 256x192 kernel (``output_full_prefill_256x192_one_tile.py``) on a K range:
 workgroup g runs on XCD g % 8; slot q = g // 8 gives the split q % 2 and the tile
 (q // 2) * 8 + g % 8, so both splits of a tile share their XCD's L2. Split 0 takes the first
 P_STEPS = 32 of the 64 K steps, stores its fp32 accumulators fragment-packed (each lane its

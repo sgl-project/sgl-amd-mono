@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""``router_topk.py``'s top-k (one wave per token) with ``quant.py``'s MXFP4 and ``shared_quant``'s MXFP8 quant of the
+"""``router_topk.py``'s top-k (one wave per token) with amd-kernels' ``quant.py`` MXFP4 and ``shared_quant``'s MXFP8 quant of the
 token's row (one amax for both) in the same launch (gfx950): lane l takes the 32-value blocks l, l + 64, l + 128, so ids,
 weights and both code / scale pairs are bit-equal to the standalone kernels. The row loads issue right behind the
 partial loads, so their latency hides under the top-k. The host call takes ``_sorted_tasks`` at 1-256 rows."""
@@ -183,7 +183,7 @@ def compile_router_topk_mxfp4_mxfp8_quant(
             off = t * i32_stk + lane
             buffer_ops.buffer_store(out_val * factor, wr, off, mask=lane < K)
             buffer_ops.buffer_store(out_id, ir, off, mask=lane < K)
-            # both quants, quant.py's and shared_quant's arithmetic op for op
+            # both quants, amd-kernels' quant.py's and shared_quant's arithmetic op for op
             qr = buffer_ops.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=fx.Int64(i32_m) * (H // 2)
             )
