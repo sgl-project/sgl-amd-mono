@@ -10,7 +10,6 @@ stay unchanged. The tile fills one CU round at 3073-4800 rows (170-250 CTAs).
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
@@ -22,9 +21,7 @@ from ...common.device import (
     _divmod_nonneg,
     _g2s_thunks,
     _global_swizzle,
-    _lds_ptr_t,
     _riffle,
-    _uniform_i32,
     wait_barrier,
 )
 from .four_wave import (
@@ -40,82 +37,16 @@ from .four_wave import (
     G2SLoaderAsm,
     MfmaRowStationary,
     S2RLoader,
-)
-from .four_wave import ScaleGatherLDS as ScaleGatherBase
-from .four_wave import (
     StoreCLds,
     _Buf,
     _min,
     _s2r_thunks,
     _xcd_swizzle,
 )
+from .rectangular import ScaleGatherLDS, ScaleLoaderLDS
 
 SOURCES = kernel_sources(__name__)
 PARENT_M = 192
-
-
-class ScaleGatherLDS(ScaleGatherBase):
-    def tile_group(self, a_base_tile, b_base_tile):
-        """This wave's first 32-row group of a tile (wave-uniform)."""
-        base_tile = fx.arith.select(
-            self._is_a,
-            a_base_tile + self._q * fx.Int32(128),
-            b_base_tile + self._q * fx.Int32(128),
-        )
-        return _uniform_i32(base_tile // fx.Int32(32))
-
-    def set_tile_voff(self, G):
-        """This tile's per-lane gather offset with the K-block folded out (it rides
-        the uniform soffset instead): computed once per tile, so the K loop carries
-        no per-gather voffset math."""
-        grp = fx.Int32(G) + self._blk
-        self._voff_g = fx.as_ir_value(
-            (grp * fx.Int32(self.row_i32) + self._in16 * fx.Int32(4)) * fx.Int32(4)
-        )
-
-
-class ScaleLoaderLDS:
-    """The wave's scale dwords of a block: lane (klane, r) reads the dword of group
-    (half, gi) at its (klane, mlane) position -- the layout the MFMA wants."""
-
-    def __init__(self, n_tiles, lane_id, quarter, lds_base_ptr, region_off):
-        self.n_groups = (n_tiles + 1) // _PACK
-        self.n_tiles = n_tiles
-        self.quarter = quarter
-        self.lane_id = lane_id
-        self._region_base = fx.Int32(fx.ptrtoint(lds_base_ptr)) + fx.Int32(region_off)
-
-    def read_half(self, slot, half):
-        L = self.lane_id
-        base = (
-            self._region_base
-            + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
-            + fx.Int32((L // 4) * 16 + (L % 4) * 4)
-        )
-        out = []
-        for gi in range_constexpr(self.n_groups):
-            row = (
-                self.quarter * (16 * self.n_tiles)
-                + half * (32 * self.n_tiles)
-                + gi * 32
-            )
-            group = row // 32
-            ptr = _llvm.inttoptr(_lds_ptr_t(), fx.as_ir_value(base + group * 256))
-            lo = fx.Int32(_llvm.LoadOp(fx.Int32.ir_type, ptr, alignment=4).result)
-            if const_expr(self.n_tiles % 2 == 1):
-                ptr2 = _llvm.inttoptr(
-                    _lds_ptr_t(), fx.as_ir_value(base + (group + 1) * 256)
-                )
-                hi = fx.Int32(_llvm.LoadOp(fx.Int32.ir_type, ptr2, alignment=4).result)
-                odd = (row % 32) != 0
-                packed = (lo.shrui(fx.Int32(8)) & 0x00FF00FF) | ((hi & 0x00FF00FF) << 8)
-                lo = odd.select(packed, lo)
-            out.append(lo)
-
-        return out
-
-    def read(self, slot):
-        return self.read_half(slot, 0), self.read_half(slot, 1)
 
 
 def compile_mxfp8_gemm_n2560_k6144_192x256():

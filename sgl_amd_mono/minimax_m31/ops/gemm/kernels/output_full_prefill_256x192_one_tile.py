@@ -13,25 +13,18 @@ LDS reads. Output transpose buffers are wave-private and separate.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir as _ir
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import rocdl as _rocdl
-from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
 from ...common.device import (
-    _acc_read,
     _ceildiv,
-    _cvt_pk_bf16,
     _divmod_nonneg,
     _g2s_thunks,
     _global_swizzle,
-    _lds_ptr_t,
     _riffle,
-    _uniform_i32,
     wait_barrier,
 )
 from .four_wave import (
@@ -47,210 +40,15 @@ from .four_wave import (
     G2SLoaderAsm,
     MfmaRowStationary,
     S2RLoader,
-)
-from .four_wave import ScaleGatherLDS as ScaleGatherBase
-from .four_wave import (
     _Buf,
     _min,
     _s2r_thunks,
     _xcd_swizzle,
 )
+from .rectangular import ScaleGatherLDS, ScaleLoaderLDS, StoreCLds
 
 SOURCES = kernel_sources(__name__)
 PARENT_N = 192
-
-
-class ScaleGatherLDS(ScaleGatherBase):
-    def tile_group(self, a_base_tile, b_base_tile):
-        """This wave's first 32-row group of a tile (wave-uniform)."""
-        base_tile = fx.arith.select(
-            self._is_a,
-            a_base_tile + self._q * fx.Int32(128),
-            b_base_tile + self._q * fx.Int32(128),
-        )
-        return _uniform_i32(base_tile // fx.Int32(32))
-
-    def set_tile_voff(self, G):
-        """This tile's per-lane gather offset with the K-block folded out (it rides
-        the uniform soffset instead): computed once per tile, so the K loop carries
-        no per-gather voffset math."""
-        grp = fx.Int32(G) + self._blk
-        self._voff_g = fx.as_ir_value(
-            (grp * fx.Int32(self.row_i32) + self._in16 * fx.Int32(4)) * fx.Int32(4)
-        )
-
-
-class ScaleLoaderLDS:
-    """The wave's scale dwords of a block: lane (klane, r) reads the dword of group
-    (half, gi) at its (klane, mlane) position -- the layout the MFMA wants."""
-
-    def __init__(self, n_tiles, lane_id, quarter, lds_base_ptr, region_off):
-        self.n_groups = (n_tiles + 1) // _PACK
-        self.n_tiles = n_tiles
-        self.quarter = quarter
-        self.lane_id = lane_id
-        self._region_base = fx.Int32(fx.ptrtoint(lds_base_ptr)) + fx.Int32(region_off)
-
-    def read_half(self, slot, half):
-        L = self.lane_id
-        base = (
-            self._region_base
-            + fx.Int32(slot) * fx.Int32(_SCALE_SLOT_BYTES)
-            + fx.Int32((L // 4) * 16 + (L % 4) * 4)
-        )
-        out = []
-        for gi in range_constexpr(self.n_groups):
-            row = (
-                self.quarter * (16 * self.n_tiles)
-                + half * (32 * self.n_tiles)
-                + gi * 32
-            )
-            group = row // 32
-            ptr = _llvm.inttoptr(_lds_ptr_t(), fx.as_ir_value(base + group * 256))
-            lo = fx.Int32(_llvm.LoadOp(fx.Int32.ir_type, ptr, alignment=4).result)
-            if const_expr(self.n_tiles % 2 == 1):
-                ptr2 = _llvm.inttoptr(
-                    _lds_ptr_t(), fx.as_ir_value(base + (group + 1) * 256)
-                )
-                hi = fx.Int32(_llvm.LoadOp(fx.Int32.ir_type, ptr2, alignment=4).result)
-                odd = (row % 32) != 0
-                packed = (lo.shrui(fx.Int32(8)) & 0x00FF00FF) | ((hi & 0x00FF00FF) << 8)
-                lo = odd.select(packed, lo)
-            out.append(lo)
-
-        return out
-
-    def read(self, slot):
-        return self.read_half(slot, 0), self.read_half(slot, 1)
-
-
-class StoreCLds:
-    """BF16 transpose for 48-column quadrants, padded to 64 columns in LDS.
-
-    Each MFMA row writes three 16-column fragments into a 64-column block.
-    A warp reads eight whole rows; the final two 8-column pieces are masked.
-    Power-of-two LDS rows retain the original XOR bank-conflict swizzle.
-    """
-
-    def __init__(
-        self,
-        C,
-        c_rows,
-        c_cols,
-        c_idx_fn,
-        lds_base_ptr,
-        wave_id,
-        n_a,
-        n_b,
-        nt=False,
-    ):
-        self.c_cols = c_cols
-        self.c_rows = c_rows
-        self.c_idx_fn = c_idx_fn
-        self.n_a = n_a
-        self.n_b = n_b
-        n_b = 4  # 48 useful columns, 64-column LDS rows
-        self.pieces = 2 * n_b  # 16-byte pieces per block row (32 n_b bytes)
-        self.rows_per_read = 64 // self.pieces  # rows one 64-lane read / store covers
-        self.slabs = 16 // self.rows_per_read  # reads per block
-        self.buf_bytes = 16 * 32 * n_b
-        self.cpol = (
-            2 if nt else 0
-        )  # gfx950 buffer_store bits: 0x2 = nt (streaming, write-once output)
-        self.rsrc = buffer_ops.create_buffer_resource(
-            C, max_size=False, num_records_bytes=c_rows * c_cols * 2
-        )
-        lane = fx.thread_idx.x % 64
-        g = lane // 16
-        r = lane % 16
-        row_b = 32 * n_b
-        base = fx.Int32(fx.ptrtoint(lds_base_ptr)) + wave_id * fx.Int32(
-            2 * self.buf_bytes
-        )
-        # write side: lane (g, r) holds columns 4 g .. 4 g + 3 of row r of each 16x16 tile
-        self.w_off = [
-            base
-            + r * fx.Int32(row_b)
-            + (((fx.Int32(2 * tj) + g // 2) ^ (r % self.pieces)) * fx.Int32(16))
-            + (g % 2) * fx.Int32(8)
-            for tj in range_constexpr(n_b)
-        ]
-        # read side: lane (r2 = lane // pieces, q = lane % pieces) takes piece q of row r2 of each slab
-        q = lane % self.pieces
-        r2 = lane // self.pieces
-        self.r_off = [
-            base
-            + (r2 + h * self.rows_per_read) * fx.Int32(row_b)
-            + ((q ^ (r2 % self.pieces)) * fx.Int32(16))
-            for h in range_constexpr(self.slabs)
-        ]
-        self.st_off = (
-            r2 * c_cols + q * 8
-        ) * 2  # the per-lane part of the store byte offset
-
-    @property
-    def n_thunks(self):
-        return self.n_a * (1 + self.slabs)
-
-    def _write(self, c_frag, ti, tj, buf):
-        v = c_frag[self.c_idx_fn(ti, tj)]
-        rd = _acc_read
-        d0 = _cvt_pk_bf16(rd(v, 0), rd(v, 1))
-        d1 = _cvt_pk_bf16(rd(v, 2), rd(v, 3))
-        vec = Vec.from_elements([fx.Int32(d0), fx.Int32(d1)], fx.Int32)
-        ptr = _llvm.inttoptr(
-            _lds_ptr_t(),
-            fx.as_ir_value(self.w_off[tj] + fx.Int32(buf * self.buf_bytes)),
-        )
-        _llvm.StoreOp(fx.as_ir_value(vec), ptr, alignment=8)
-
-    def _read_store(self, base_row, base_col, ti, h, buf):
-        ptr = _llvm.inttoptr(
-            _lds_ptr_t(), fx.as_ir_value(self.r_off[h] + fx.Int32(buf * self.buf_bytes))
-        )
-        vec4 = _ir.VectorType.get([4], fx.Int32.ir_type)
-        data = Vec(_llvm.LoadOp(vec4, ptr, alignment=16).result)
-        off = (
-            (base_row + ti * 16 + h * self.rows_per_read) * self.c_cols + base_col
-        ) * 2 + self.st_off
-        buffer_ops.buffer_store(
-            data,
-            self.rsrc,
-            off,
-            offset_is_bytes=True,
-            cache_modifier=self.cpol,
-            mask=(fx.thread_idx.x % 8 < 6),
-        )
-
-    def thunks(self, c_frag, base_row, base_col):
-        """n_a (1 + slabs) thunks per quadrant: the blocks through the two buffers -- W0 W1
-        R0 W2 R1 ... (a wave's LDS ops run in order, so a buffer's re-write after its reads
-        needs no wait); quadrants sharing the buffers must be concatenated, not
-        interleaved."""
-        order = [("w", 0)]
-        for b in range(1, self.n_a):
-            order += [("w", b), ("r", b - 1)]
-        order.append(("r", self.n_a - 1))
-        ts = []
-        for kind, ti in order:
-            if kind == "w":
-                ts.append(
-                    lambda ti=ti: [
-                        self._write(c_frag, ti, tj, ti % 2) for tj in range(self.n_b)
-                    ]
-                )
-            else:
-                for h in range(self.slabs):
-                    ts.append(
-                        lambda ti=ti, h=h: self._read_store(
-                            base_row, base_col, ti, h, ti % 2
-                        )
-                    )
-        return ts
-
-    def store(self, c_frag, base_row, base_col):
-        for t in self.thunks(c_frag, base_row, base_col):
-            t()
 
 
 def compile_mxfp8_gemm_n6144_k8192_256x192_one_tile():
@@ -609,32 +407,12 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_one_tile():
         sc0_saR0, sc0_saR1 = a_scale_ld.read(_slot(0))
         sc0_sbC0, sc0_sbC1 = b_scale_ld.read(_slot(0))
         sc0 = (sc0_saR0, sc0_saR1, sc0_sbC0, sc0_sbC1)
-        zero4 = Vec.filled(4, 0.0, fx.Float32)
-        c10_prev = [zero4] * N_ACCUMS
-        c11_prev = [zero4] * N_ACCUMS
-
-        # ---- the tile loop: state = fragments of the tile's step 0, its scale block 0, the
-        # previous tile's c10 / c11 (stored during this tile's first step), the tile index
-        tile_state = (
-            [_R(x) for x in a0_frag] + [_R(x) for x in b0_frag] + [_R(x) for x in b1_frag] + _flat_sc(sc0)
-            + [_R(x) for x in c10_prev] + [_R(x) for x in c11_prev] + [_R(fx.Int32(t0)), _R(fx.Int32(-1))]
-        )  # fmt: skip
-        tstate = tile_state
-        off = 0
-        a0f = list(tstate[off : off + n_a])
-        off += n_a
-        b0f = list(tstate[off : off + n_b])
-        off += n_b
-        b1f = list(tstate[off : off + n_b])
-        off += n_b
-        sc = _unflat_sc(tstate[off : off + n_sc])
-        off += n_sc
-        c10p = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        c11p = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        t_cur = fx.Int32(tstate[off])
-        t_prev = fx.Int32(tstate[off + 1])
+        # One tile per workgroup. There is no previous tile to carry or store.
+        a0f = [_R(x) for x in a0_frag]
+        b0f = [_R(x) for x in b0_frag]
+        b1f = [_R(x) for x in b1_frag]
+        sc = _unflat_sc(_flat_sc(sc0))
+        t_cur = fx.Int32(t0)
         t_next = t_cur + grid
         ti, tj = tile_coords(t_cur)
         bases = tile_bases(ti, tj)
@@ -645,18 +423,6 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_one_tile():
         tin, tjn = tile_coords(t_next)
         bases_n = tile_bases(tin, tjn)
         Gn = scale_gather.tile_group(tin * BLOCK_M, tjn * BLOCK_N)
-        # the previous tile's c10 / c11 store bases (row beyond M when there is none)
-        tip, tjp = tile_coords(t_prev)
-        has_prev = t_prev >= fx.Int32(0)
-        prev_row1 = fx.arith.select(
-            has_prev,
-            tip * BLOCK_M + wave_i * (N_TILES_A * 16) + LDS_BLOCK_M,
-            fx.Int32(c_m),
-        )
-        prev_col0 = fx.arith.select(
-            has_prev, tjp * BLOCK_N + wave_j * (N_TILES_B * 16), fx.Int32(0)
-        )
-        prev_col1 = fx.arith.select(has_prev, prev_col0 + LDS_BLOCK_N, fx.Int32(0))
         base_row = ti * BLOCK_M + wave_i * (N_TILES_A * 16)
         base_col = tj * BLOCK_N + wave_j * (N_TILES_B * 16)
 
@@ -839,19 +605,9 @@ def compile_mxfp8_gemm_n6144_k8192_256x192_one_tile():
             load_next=False,
             read_next=False,
         )
-        new_tile_state = (
-            [_R(x) for x in a0f] + [_R(x) for x in b0f] + [_R(x) for x in b1f] + _flat_sc(sc)
-            + [_R(x) for x in accs[2]] + [_R(x) for x in accs[3]] + [_R(t_next), _R(t_cur)]
-        )  # fmt: skip
-        tstate = new_tile_state
-
-        # ---- epilogue: the last tile's c10 / c11 ----
-        off = n_a + 2 * n_b + n_sc
-        c10_last = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        c11_last = list(tstate[off : off + N_ACCUMS])
-        off += N_ACCUMS
-        t_last = fx.Int32(tstate[off + 1])
+        c10_last = [_R(x) for x in accs[2]]
+        c11_last = [_R(x) for x in accs[3]]
+        t_last = t_cur
         til, tjl = tile_coords(t_last)
         last_row1 = til * BLOCK_M + wave_i * (N_TILES_A * 16) + LDS_BLOCK_M
         last_col0 = tjl * BLOCK_N + wave_j * (N_TILES_B * 16)
