@@ -24,18 +24,12 @@ def sort_writes_scales(n_tokens: int) -> bool:
 
 # one launch at every row count of this host; not below 513: gemm12_a4w4 is not deterministic at 1-17 tokens
 GEMM12_TOKENS = (513, 4096)
-# its GEMM2 with adaptive chunks at 513-704 and 3584-4096, fixed chunks between
-GEMM12_ADAPTIVE_MAX, GEMM12_ADAPTIVE_FROM = 704, 3584
+# Above this point the routed block count determines CTA occupancy.
+GEMM12_ADAPTIVE_FROM = 3584
 
 
 def gemm12_for(n_tokens: int) -> bool:
     return GEMM12_TOKENS[0] <= n_tokens <= GEMM12_TOKENS[1]
-
-
-def gemm12_adaptive(n_tokens: int) -> bool:
-    if 256 <= n_tokens <= GEMM12_ADAPTIVE_MAX:
-        return False
-    return n_tokens <= GEMM12_ADAPTIVE_MAX or n_tokens >= GEMM12_ADAPTIVE_FROM
 
 
 @functools.cache
@@ -166,9 +160,15 @@ def a4w4_experts(
     assert (gemm12_for(n) or shared is not None) and nmb <= _GEMM12_MAX_BLOCKS
     run_compiled(
         (
-            _gemm12(num_experts, topk, n_split, probe_rows, adaptive=gemm12_adaptive(n))
+            _gemm12(
+                num_experts,
+                topk,
+                n_split,
+                probe_rows,
+                adaptive=n >= GEMM12_ADAPTIVE_FROM,
+            )
             if shared is None
-            else _gemm12_shared(probe_rows, gemm12_adaptive(n), n >= 2048)
+            else _gemm12_shared(probe_rows, n >= GEMM12_ADAPTIVE_FROM, n >= 2048)
         ),
         xq.view(-1),
         w13.view(torch.uint8).view(torch.int64).view(-1),
