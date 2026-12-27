@@ -10,7 +10,6 @@ import torch
 from ..common.host_stream import current_stream as _current_stream
 from ..common.launch import run_compiled
 from ..common.warm_up import launcher
-from . import index_constants as constants
 from .kernels import index_prefill as _kernel
 
 # Workgroups to aim for: query tiles see causal windows of different lengths, so more, shorter segments (>= 4 blocks)
@@ -57,44 +56,17 @@ def _cdiv(a: int, b: int) -> int:
 
 @functools.cache
 @launcher
-def _get_kernel(heads: int, staged: bool):
-    return _kernel.compile_score_prefill(heads, staged)
+def _get_kernel(heads: int, shared: bool):
+    if shared:
+        from .kernels.index_prefill_shared import compile_score_prefill_shared
+
+        return compile_score_prefill_shared(heads)
+    return _kernel.compile_score_prefill(heads)
 
 
-@functools.cache
-def _get_kernel_causal():
-    from .kernels.index_prefill_score_causal_d128_p128_tq512 import compile_score_causal
-
-    return compile_score_causal()
-
-
-def _kernel_shared():
-    # imported late: it shares helpers with the decode kernel, whose host imports this module
-    from .kernels import index_prefill_shared as kernel_shared
-
-    return kernel_shared
-
-
-@functools.cache
-@launcher
-def _get_kernel_shared(heads: int, mq: int, fp8: bool):
-    return _kernel_shared().compile_score_prefill_shared(heads, mq, fp8)
-
-
-# Small work (<= 128 query rows x heads, or blocks x 256-row tiles x requests x heads below SMALL_WORK) takes
-# ``kernel_shared`` with 128-row tiles on either route; larger work takes it with 256-row tiles on the exact route,
-# ``kernels/index_prefill.py`` on the fp8 route. ``kernel_shared`` aims at SMALL_TARGET workgroups below MID_WORK (a one-block
-# workgroup exposes its whole prologue), at TARGET_WORKGROUPS above.
 SMALL_WORK = 4096
 MID_WORK = 16384
 SMALL_TARGET = 512
-# Tests / benchmarks: pin the kernel (True: kernel_shared), its 32-row tiles per wave, or the workgroup target.
-PIN_SHARED: bool | None = None
-PIN_MQ: int | None = None
-PIN_TARGET: int | None = None
-# kernels/index_prefill.py stages a row's scores to 64 B stores (its ``SPAN``); False (or constants.INDEX_SCORE_STAGED = False)
-# stores each 4-block group as it completes, the same bytes.
-STAGED_STORES = True
 
 
 def nvfp4_index_score_prefill(
@@ -108,20 +80,9 @@ def nvfp4_index_score_prefill(
     local_blocks: int,
     max_query_len: int,
     max_seq_len: int,
-    exact: bool = False,
-    target_workgroups: int | None = None,
-    causal_grid: bool = False,
     stream=None,
 ) -> None:
-    """The prefill index scores for 1, 2 or 4 index heads, fp8 keys or
-    (``exact``) exact f16 keys.
-
-    Args:
-        target_workgroups: the large-work workgroup target instead of TARGET_WORKGROUPS.
-        causal_grid: allows the compact one-head grid of live causal tasks (the page-gather caller) when the target
-            covers four-block segments; other shapes keep their grid.
-        stream: the launch stream (default the current one).
-    """
+    """Score NVFP4 pages using FP8 query and key fragments."""
     batch = cu_seqlens_q.shape[0] - 1
     total_q, heads, _ = q_idx.shape
     assert _cdiv(max_seq_len, _kernel.BLK) <= score.shape[2]
@@ -131,9 +92,6 @@ def nvfp4_index_score_prefill(
         max_query_len,
         max_seq_len,
         q_idx.device,
-        exact,
-        target_workgroups,
-        causal_grid,
         total_q=total_q,
     )
     lut = () if shared else (nvfp4_e4m3_lut(q_idx.device).data_ptr(),)
@@ -168,28 +126,18 @@ def _score_plan(
     max_query_len,
     max_seq_len,
     device,
-    exact=False,
-    target_workgroups=None,
-    causal_grid=False,
     total_q=None,
 ):
     """The scorer, segments, query tiles, grid and route of a call; shared by the standalone and gathered chains."""
     max_blocks = _cdiv(max_seq_len, _kernel.BLK)
     work = max_blocks * _cdiv(max_query_len, 256) * batch * heads
-    small = max_query_len * heads <= 128 or work < SMALL_WORK
-    shared = exact or (small if PIN_SHARED is None else PIN_SHARED)
-    mq = PIN_MQ or (1 if small else 2)
-    _prefix_len = max_seq_len - max_query_len
-    if not shared and target_workgroups is None and _prefix_len >= 32768:
-        _default_twg = 2048
-    elif not shared and target_workgroups is None and max_seq_len >= 16384:
-        _default_twg = 1024
-    else:
-        _default_twg = target_workgroups or TARGET_WORKGROUPS
-    target = PIN_TARGET or (
-        SMALL_TARGET if shared and work < MID_WORK else _default_twg
-    )
-    tile_q = _kernel_shared().tile_q(mq) if shared else _kernel.TILE_Q
+    shared = max_query_len * heads <= 128 or work < SMALL_WORK
+    target = TARGET_WORKGROUPS
+    if shared and work < MID_WORK:
+        target = SMALL_TARGET
+    elif not shared and max_seq_len - max_query_len < 32768 and max_seq_len >= 16384:
+        target = 1024
+    tile_q = 128 if shared else _kernel.TILE_Q
     qt = _cdiv(max_query_len * heads, tile_q)
     # Use active query tiles (bounded by total_q) so ragged cached batches do not
     # let ghost tiles crush nseg down to 1-2 across long-prefix requests.
@@ -208,29 +156,6 @@ def _score_plan(
         if rounds / math.ceil(rounds) >= MIN_ROUND_FILL:
             break
         nseg += 1
-    compact = (
-        causal_grid
-        and not shared
-        and batch == 1
-        and heads == 1
-        and qt >= 16
-        and qt * _cdiv(max_blocks, _kernel.GROUP) <= target
-    )
     grid = _cdiv(qt * nseg * batch, 8) * 8
-    if compact:
-        groups = _cdiv(max_seq_len, _kernel.TILE_Q)
-        tiles = min(qt, groups)
-        # Covers the last partial tile and shorter replayed query lengths.
-        payload = tiles * groups - tiles * (tiles - 1) // 2
-        # Fewer active tasks underfill the two-workgroup-per-CU scorer.
-        compact = payload >= slots
-        if compact:
-            grid = _cdiv(payload + tiles, 8) * 8
-    exe = (
-        _get_kernel_causal()
-        if compact
-        else _get_kernel_shared(heads, mq, not exact)
-        if shared
-        else _get_kernel(heads, STAGED_STORES and constants.INDEX_SCORE_STAGED)
-    )
+    exe = _get_kernel(heads, shared)
     return exe, nseg, qt, grid, shared

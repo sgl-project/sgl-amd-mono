@@ -1,22 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Prefill index scorer over the NVFP4 index pages with one dequantized block per workgroup, FlyDSL (gfx950): per
-(row, block) the max over the row's causal tokens of q . k with the init (1e30) / local (1e29) sentinels, on either
-route: exact (keys the e2m1 x e4m3 product in f16, ``v_mfma_f32_32x32x16_f16``) or fp8 (keys
-e4m3_rn_satfinite(e2m1 x scale), ``v_mfma_f32_32x32x64_f8f6f4``). The exact route runs it at every size, the fp8 route
-on small work (``index_prefill.py`` is faster on large work).
+"""Score small prefill batches in groups of 128 queries.
 
-H index heads (1, 2 or 4) share the one index-K head: a query row is a (token, head) pair, row = token * H + head, so
-one dequantized block serves every head. A workgroup is 4 waves x 32 MQ query rows (a 128- or 256-row tile) x a
-segment of its causal window.
-
-Per block, wave w dequantizes token tile w (tokens 32 w .. +31) into the A fragments in LDS (lane (r, h): token 32 w +
-r; exact k-step s = dims 64 h + 8 s .. +7 through ``v_cvt_scalef32_pk_f16_fp4`` and ``v_pk_mul_f16`` by the group
-scale; fp8 k-step s = dims 64 h + 32 s .. +31, those f16 keys clamped to +-448 and converted to e4m3), double buffered
-with one barrier per block. Its raw words come from global memory one block ahead, and the next block's dequant is
-interleaved with this block's MFMAs. Every wave multiplies all four token tiles against its MQ 32-row query tiles (Q in
-VGPRs: e4m3, or converted to f16 exactly). Blocks before the wave's first query position skip the causal mask, in a
-loop of their own.
+Each wave owns 32 queries. All four waves reuse the same keys via two
+alternating LDS buffers. Each key is dequantized from NVFP4, clamped
+to the E4M3 range and rounded before the two FP8 MFMA steps.
 """
 
 import flydsl.compiler as flyc
@@ -48,7 +36,6 @@ from .index_prefill import (
 SOURCES = kernel_sources(__name__)
 
 NW = 4  # waves per workgroup
-MQ_CHOICES = (1, 2)  # 32-row query tiles per wave: 128- or 256-row workgroup tiles
 NT = BLK // 32  # 32-token tiles per block (tile w dequantized by wave w)
 RING = 4  # fragment reads in flight ahead of the MFMA
 
@@ -75,13 +62,6 @@ def _cvt_fp8x2_f16(word, hi):
     )
 
 
-def _pack_f16x8(parts):
-    """Four 2 x f16 -> the 8 x f16 operand of the f16 16x16x32 MFMA."""
-    return Vec.from_elements(
-        [fx.Int32(p.bitcast(fx.Int32)[0]) for p in parts], fx.Int32
-    ).bitcast(fx.Float16)
-
-
 def _sat448_fp8x2(x):
     """2 x f16 clamped to +-448 -> 2 x e4m3 (the hardware convert is not saturating)"""
     fm = _mlir_ir.Attribute.parse("#arith.fastmath<nnan>")
@@ -103,11 +83,6 @@ def _fp8_pair(w, sv):
             )
         out.append(fx.Int32(Vec(p).bitcast(fx.Int32)[0]))
     return out
-
-
-def _mfma_f16_32x32x16(a8, b8, acc16):
-    args = [fx.as_ir_value(a8), fx.as_ir_value(b8), fx.as_ir_value(acc16), 0, 0, 0]
-    return Vec(fx.rocdl.mfma_f32_32x32x16_f16(Vec.make_type(16, fx.Float32), args))
 
 
 def _mfma_fp8_32x32x64(a8, b8, acc16):
@@ -134,24 +109,17 @@ def _xlane_max32(x):
     return _maxf_nn(_as_f32(a), _as_f32(b))
 
 
-def tile_q(mq: int) -> int:
-    """Query rows per workgroup"""
-    return NW * 32 * mq
-
-
-def compile_score_prefill_shared(heads: int, mq: int, fp8: bool):
-    """One kernel per index-head count (1, 2 or 4), 32-row query tiles per wave ``mq`` and route (``fp8`` keys, else
-    exact f16); all sizes are runtime arguments."""
+def compile_score_prefill_shared(heads: int):
     keyed = key_tuple(locals(), SOURCES)
-    assert heads in (1, 2, 4) and mq in MQ_CHOICES, (heads, mq)
-    H, MQ = heads, mq
-    ROWS_PER_WAVE = 32 * MQ
-    TILE_Q = tile_q(MQ)
-    KS = 2 if fp8 else D // 16  # MFMA k-steps per block row (K 64 / 16)
-    FL = 32 if fp8 else 16  # fragment bytes per lane
-    FRAG_BYTES = NT * KS * 64 * FL  # one block's A fragments (16 / 32 KB)
-    mfma = "fp8" if fp8 else "f16"
-    name = f"nvfp4_{mfma}mfma_index_score_prefill_shared_d128_p128_tq{TILE_Q}_h{H}"
+    assert heads in (1, 2, 4)
+    H = heads
+    MQ = 1
+    ROWS_PER_WAVE = 32
+    TILE_Q = NW * ROWS_PER_WAVE
+    KS = 2
+    FL = 32
+    FRAG_BYTES = NT * KS * 64 * FL
+    name = f"nvfp4_fp8mfma_index_score_prefill_shared_d128_p128_tq{TILE_Q}_h{H}"
 
     @fx.struct
     class Shared:
@@ -287,41 +255,24 @@ def compile_score_prefill_shared(heads: int, mq: int, fp8: bool):
                     64 h + 8 s .. +7 = code dword s, group scale 4 h + s // 2; fp8:
                     dims 64 h + 32 s .. +31 = code dwords 4 s .. +3, groups 4 h +
                     2 s, + 1"""
-                    if const_expr(fp8):
-                        scl = _cvt_fp8x2_f16(raw[8], s == 1)
-                        sv = [
-                            Vec.from_elements([scl[g], scl[g]], fx.Float16)
-                            for g in (0, 1)
-                        ]
-                        k = []
-                        for e in range_constexpr(4):
-                            k += _fp8_pair(raw[4 * s + e], sv[e // 2])
-                        store16(k[:4], frag_slot(buf, wave, s, 0))
-                        store16(k[4:], frag_slot(buf, wave, s, 1))
-                    else:
-                        scl = _cvt_fp8x2_f16(raw[8], s >= 4)
-                        sc = scl[(s // 2) % 2]
-                        sv = Vec.from_elements([sc, sc], fx.Float16)
-                        f = _pack_f16x8(
-                            [_cvt_fp4x2_f16(raw[s], k) * sv for k in range(4)]
-                        )
-                        store16(
-                            [fx.Int32(x) for x in f.bitcast(fx.Int32)],
-                            frag_slot(buf, wave, s),
-                        )
+                    scl = _cvt_fp8x2_f16(raw[8], s == 1)
+                    sv = [
+                        Vec.from_elements([scl[g], scl[g]], fx.Float16) for g in (0, 1)
+                    ]
+                    k = []
+                    for e in range_constexpr(4):
+                        k += _fp8_pair(raw[4 * s + e], sv[e // 2])
+                    store16(k[:4], frag_slot(buf, wave, s, 0))
+                    store16(k[4:], frag_slot(buf, wave, s, 1))
 
                 def read_frag(buf, n, s):
-                    if const_expr(fp8):
-                        return Vec.from_elements(
-                            load16(frag_slot(buf, n, s, 0))
-                            + load16(frag_slot(buf, n, s, 1)),
-                            fx.Int32,
-                        )
                     return Vec.from_elements(
-                        load16(frag_slot(buf, n, s)), fx.Int32
-                    ).bitcast(fx.Float16)
+                        load16(frag_slot(buf, n, s, 0))
+                        + load16(frag_slot(buf, n, s, 1)),
+                        fx.Int32,
+                    )
 
-                mfma = _mfma_fp8_32x32x64 if fp8 else _mfma_f16_32x32x16
+                mfma = _mfma_fp8_32x32x64
 
                 # this wave's query rows (request-local): row0 + wave*64 + 32 m + r32 = token * H + head; rows past
                 # q_len * H are zero and never stored
@@ -343,27 +294,12 @@ def compile_score_prefill_shared(heads: int, mq: int, fp8: bool):
                             )
                         )
                         d += [fx.Int32(v[e]) for e in range_constexpr(4)]
-                    if const_expr(fp8):  # k-step s = dims 64 h + 32 s .. +31
-                        qf.append(
-                            [
-                                Vec.from_elements(d[8 * s : 8 * s + 8], fx.Int32)
-                                for s in range(KS)
-                            ]
-                        )
-                    else:  # k-step s = dims 64 h + 8 s .. +7, exactly to f16
-                        qf.append(
-                            [
-                                _pack_f16x8(
-                                    [
-                                        _cvt_fp8x2_f16(d[2 * s], False),
-                                        _cvt_fp8x2_f16(d[2 * s], True),
-                                        _cvt_fp8x2_f16(d[2 * s + 1], False),
-                                        _cvt_fp8x2_f16(d[2 * s + 1], True),
-                                    ]
-                                )
-                                for s in range(KS)
-                            ]
-                        )
+                    qf.append(
+                        [
+                            Vec.from_elements(d[8 * s : 8 * s + 8], fx.Int32)
+                            for s in range(KS)
+                        ]
+                    )
 
                 zero16 = fx.Vector.filled(16, 0.0, fx.Float32)
                 neg_inf = fx.Float32(float("-inf"))

@@ -161,17 +161,12 @@ def _dequant8(c, t_lo, t_hi):
     )
 
 
-def compile_score_prefill(heads: int, staged: bool):
-    """One kernel per index-head count (1, 2 or 4) and store mode (``staged``: SPAN groups per row write; else each
-    group as it completes); all sizes are runtime arguments."""
+def compile_score_prefill(heads: int):
+    """Stage groups of four page scores in LDS for coalesced 64-byte stores."""
     keyed = key_tuple(locals(), SOURCES)
     assert heads in (1, 2, 4), heads
     H = heads
-    name = (
-        f"nvfp4_fp8mfma_index_score_prefill_d128_p128_tq{TILE_Q}_h{H}"
-        + ("" if staged else "_g4")
-        + "_xcd_m3"
-    )
+    name = f"nvfp4_fp8mfma_index_score_prefill_d128_p128_tq{TILE_Q}_h{H}" + "_xcd_m3"
 
     @fx.struct
     class Shared:
@@ -182,9 +177,7 @@ def compile_score_prefill(heads: int, staged: bool):
         raw: fx.Array[
             fx.Uint8, RAW_SLOTS * NW * STAGE_W, 16
         ]  # DMA'd NVFP4 pages, per wave
-        stage: fx.Array[
-            fx.Int32, STAGE_T * 4 if staged else 4, 16
-        ]  # staged score groups, lane-private
+        stage: fx.Array[fx.Int32, STAGE_T * 4, 16]  # staged score groups, lane-private
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -486,7 +479,7 @@ def compile_score_prefill(heads: int, staged: bool):
                 stage16 = fx.logical_divide(
                     fx.make_view(
                         fx.recast_iter(fx.Int32, smem.stage.ptr),
-                        fx.make_layout((STAGE_T if staged else 1) * 4, 1),
+                        fx.make_layout(STAGE_T * 4, 1),
                     ),
                     fx.make_layout(4, 1),
                 )
@@ -502,13 +495,12 @@ def compile_score_prefill(heads: int, staged: bool):
                     piece or the segment; that one stores the piece's staged groups
                     (from the segment's first) and itself back to back."""
                     full = g0 + GROUP <= blk1
-                    if const_expr(staged):
-                        pos = (g0 >> 2) & (SPAN - 1)  # group within the 16-block piece
-                        piece0 = g0 & ~(SPAN * GROUP - 1)
-                        first = (piece0 < blk0).select(
-                            (blk0 >> 2) & (SPAN - 1), fx.Int32(0)
-                        )
-                        flush = (pos == SPAN - 1) | (g0 + GROUP >= blk1)
+                    pos = (g0 >> 2) & (SPAN - 1)  # group within the 16-block piece
+                    piece0 = g0 & ~(SPAN * GROUP - 1)
+                    first = (piece0 < blk0).select(
+                        (blk0 >> 2) & (SPAN - 1), fx.Int32(0)
+                    )
+                    flush = (pos == SPAN - 1) | (g0 + GROUP >= blk1)
 
                     def store_now(vals, off, valid):
                         """16 B per row (single dwords for a partial tail)."""
@@ -570,13 +562,10 @@ def compile_score_prefill(heads: int, staged: bool):
                                 sent_local, is_init.select(sent_init, vals[j])
                             )
                         off = (row % H) * i32_hs + (seq_start + tok) * i32_S + g0
-                        if const_expr(staged):
-                            if flush:
-                                flush_piece(h, vals, off, valid)
-                            else:
-                                stage_group(h, vals)
+                        if flush:
+                            flush_piece(h, vals, off, valid)
                         else:
-                            store_now(vals, off, valid)
+                            stage_group(h, vals)
 
                 n_groups = (blk1 - blk0 + (GROUP - 1)) // GROUP
                 # groups whose 4 blocks every row of the tile sees whole (block
@@ -684,7 +673,7 @@ def compile_score_prefill(heads: int, staged: bool):
             i32_local,
             i32_hs,
             # staged: LLVM picks 264 VGPRs (1 wave / SIMD) unless held to 2 waves
-            **({"value_attrs": {"rocdl.waves_per_eu": 2}} if staged else {}),
+            value_attrs={"rocdl.waves_per_eu": 2},
         ).launch(grid=(fx.Int64(i32_grid), 1, 1), block=(64 * NW, 1, 1), stream=stream)
 
     launch.kernel_name = name

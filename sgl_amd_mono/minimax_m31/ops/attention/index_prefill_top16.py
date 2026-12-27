@@ -61,7 +61,7 @@ def index_prefill_top16(
         stream = current_stream()
     nvfp4_index_score_prefill(
         iq, index_cache, score, block_table, cu_seqlens_q, seq_lens, init_blocks, local_blocks,
-        max_query_len, max_seq_len, stream=stream, causal_grid=False,
+        max_query_len, max_seq_len, stream=stream,
     )  # fmt: skip
     index_topk_prefill_indices(
         score,
