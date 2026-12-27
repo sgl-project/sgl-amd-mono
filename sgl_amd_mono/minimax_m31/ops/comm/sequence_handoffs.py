@@ -296,19 +296,14 @@ class SeqParallelHandoffs:
     ):
         rows = residual.shape[0]
         if isinstance(ffn_out, tuple):
-            if shared_local is not None:
-                if self._shared_pending:
-                    torch.cuda.current_stream(self.device).wait_event(
-                        self._ev_shared_done
-                    )
-                    self._shared_pending = False
-                q, s, r = self.rs.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
-                    ffn_out[0], shared_local, residual, norm_weight, eps
-                )
-            else:
-                q, s, r = self.rs.slots4_reduce_scatter_add_rmsnorm_mxfp8(
-                    *ffn_out, residual, norm_weight, eps
-                )
+            assert shared_local is not None
+            if self._shared_pending:
+                torch.cuda.current_stream(self.device).wait_event(self._ev_shared_done)
+                self._shared_pending = False
+            q, s, r = self.rs.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
+                ffn_out[0], shared_local, residual, norm_weight, eps
+            )
+
         else:
             from ..norm.add import gemma_add_rmsnorm_mxfp8_row_major
 

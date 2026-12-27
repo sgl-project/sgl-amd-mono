@@ -77,8 +77,6 @@ class SlotsReduceScatterComm:
         self.pull32 = compile_device_pull(32)
         self.direct_push_128 = _direct_push(128)
         self.direct_push_256 = _direct_push(256)
-        self.direct_push_shared_128 = _direct_push(128, True)
-        self.direct_push_shared_256 = _direct_push(256, True)
 
     def close(self):
         ipc.release(self.pools.rank, self.pools.group, self.device, self.chunk_flags)
@@ -183,49 +181,6 @@ class SlotsReduceScatterComm:
         )
         return self._sum(self._pull_staged(rows), rows, out)
 
-    def slots4_reduce_scatter_add_rmsnorm_mxfp8(
-        self, slots, shared, residual, weight, eps
-    ):
-        """Slot sum + shared + BF16 RS + shard norm/quant in two launches.
-
-        Returns (row-major codes, shuffled scales, residual_out).
-        """
-        rows = self._check_inputs(slots, shared) // WORLD
-        assert residual.shape == (rows, H) and residual.dtype == torch.bfloat16
-        assert residual.is_contiguous() and residual.device == self.device
-        assert weight.shape == (H,) and weight.dtype == torch.bfloat16
-        assert weight.is_contiguous() and weight.device == self.device
-        q = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=self.device)
-        scale = torch.empty(
-            ((rows + 31) // 32 * 32, H // 32), dtype=torch.uint8, device=self.device
-        )
-        res_out = torch.empty_like(residual)
-        stream = torch.cuda.current_stream(self.device)
-        tot_rows = rows * WORLD
-        p = self.pools
-        exe = self.direct_push_256 if tot_rows >= 4096 else self.direct_push_128
-        run_compiled(
-            exe,
-            slots.data_ptr(),
-            shared.data_ptr(),
-            residual.data_ptr(),
-            weight.data_ptr(),
-            res_out.data_ptr(),
-            q.data_ptr(),
-            scale.data_ptr(),
-            *p.pool_ptrs,
-            *self.chunk_flags,
-            self.counter,
-            p.slot_bytes,
-            q.numel(),
-            scale.numel(),
-            tot_rows,
-            p.rank,
-            struct.unpack("<i", struct.pack("<f", eps))[0],
-            stream,
-        )
-        return q, scale, res_out
-
     def slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
         self, slots, shared_local, residual, weight, eps
     ):
@@ -260,11 +215,7 @@ class SlotsReduceScatterComm:
         res_out = torch.empty_like(residual)
         stream = torch.cuda.current_stream(self.device)
         p = self.pools
-        exe = (
-            self.direct_push_shared_256
-            if tot_rows >= 4096
-            else self.direct_push_shared_128
-        )
+        exe = self.direct_push_256 if tot_rows >= 4096 else self.direct_push_128
         run_compiled(
             exe,
             slots.data_ptr(),
@@ -293,9 +244,6 @@ class SlotsReduceScatterComm:
         self.slots4_reduce_scatter(s, s[:, 0].contiguous())
         self.reduce_scatter(s[:, 0].contiguous())
         r = torch.zeros((1, H), dtype=torch.bfloat16, device=self.device)
-        self.slots4_reduce_scatter_add_rmsnorm_mxfp8(
-            s, s[:, 0].contiguous(), r, r[0], 1e-6
-        )
         # The 32-workgroup dense pull is reachable only when the pool supports 4096 rows.
         if self.max_rows >= 4096:
             self.reduce_scatter(
@@ -307,31 +255,25 @@ class SlotsReduceScatterComm:
             q0 = torch.empty((1, H), dtype=torch.float8_e4m3fn, device=self.device)
             sc0 = torch.empty((32, H // 32), dtype=torch.uint8, device=self.device)
             res0 = torch.empty_like(r)
-            for exe in (self.direct_push_256, self.direct_push_shared_256):
-                run_compiled(
-                    exe,
-                    s.data_ptr(),
-                    (
-                        r
-                        if exe is self.direct_push_shared_256
-                        else s[:, 0].contiguous()
-                    ).data_ptr(),
-                    r.data_ptr(),
-                    r[0].data_ptr(),
-                    res0.data_ptr(),
-                    q0.data_ptr(),
-                    sc0.data_ptr(),
-                    *p.pool_ptrs,
-                    *self.chunk_flags,
-                    self.counter,
-                    p.slot_bytes,
-                    q0.numel(),
-                    sc0.numel(),
-                    4,
-                    p.rank,
-                    struct.unpack("<i", struct.pack("<f", 1e-6))[0],
-                    torch.cuda.current_stream(self.device),
-                )
+            run_compiled(
+                self.direct_push_256,
+                s.data_ptr(),
+                r.data_ptr(),
+                r.data_ptr(),
+                res0.data_ptr(),
+                q0.data_ptr(),
+                sc0.data_ptr(),
+                *p.pool_ptrs,
+                *self.chunk_flags,
+                self.counter,
+                p.slot_bytes,
+                q0.numel(),
+                sc0.numel(),
+                4,
+                p.rank,
+                struct.unpack("<i", struct.pack("<f", 1e-6))[0],
+                torch.cuda.current_stream(self.device),
+            )
         torch.cuda.synchronize(self.device)
 
 
@@ -347,5 +289,5 @@ def _stage_rows():
 
 
 @functools.cache
-def _direct_push(nwg: int, has_shared_local: bool = False):
-    return compile_slots4_direct_push_norm(nwg=nwg, has_shared_local=has_shared_local)
+def _direct_push(nwg: int):
+    return compile_slots4_direct_push_norm(nwg=nwg)

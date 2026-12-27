@@ -82,22 +82,6 @@ _INT8_RS_ROWB = H + (H // 32) * 2  # 6528 B
 
 
 @functools.cache
-def _stage_rows_int8_kernel():
-    from .kernels.pull_slots4_stage_rows_int8 import compile_slots4_stage_rows_int8
-
-    return compile_slots4_stage_rows_int8()
-
-
-@functools.cache
-def _sum_norm_ptrs_int8_kernel():
-    from .kernels.pull_sum4_add_rmsnorm_mxfp8 import (
-        compile_sum4_ptrs_int8_add_rmsnorm_mxfp8,
-    )
-
-    return compile_sum4_ptrs_int8_add_rmsnorm_mxfp8()
-
-
-@functools.cache
 def _copy6_compact_kernel():
     from .kernels.sequence_copy6_compact import compile_copy6_compact
 
@@ -194,15 +178,6 @@ class SdmaSeqParallelHandoffs:
         w = torch.zeros(H, dtype=torch.bfloat16, device=dev)
         q = torch.empty((rows, H), dtype=_FP8, device=dev)
         s = torch.empty((rows, H // 32), dtype=torch.uint8, device=dev)
-        stage_i8 = self._stage_int8(slots, slots[:, 0].contiguous())
-        self._sum_norm_ptrs_int8(
-            [stage_i8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
-            res,
-            w,
-            1e-6,
-            q,
-            s,
-        )
         stage_o8 = self._stage_only_int8(slots)
         f = self.ready.data_ptr()
         self._sum_norm_ptrs_int8_shared(
@@ -289,46 +264,6 @@ class SdmaSeqParallelHandoffs:
         run_compiled(self._kernels()[1], slots.data_ptr(), shared.data_ptr(), stage.data_ptr(), self.zero_counter, 0,
                       total, torch.cuda.current_stream(self.device))  # fmt: skip
         return stage
-
-    def _stage_int8(self, slots, shared) -> torch.Tensor:
-        """Slot sum + shared + block-32 BF16-scale INT8 -> ``[4 rows, 6528]`` uint8 stage buffer."""
-        from ..common.launch import run_compiled
-
-        total = slots.shape[0]
-        assert (
-            slots.shape == (total, 4, H)
-            and shared.shape == (total, H)
-            and total % WORLD == 0
-        )
-        for x in (slots, shared):
-            assert (
-                x.dtype == torch.bfloat16
-                and x.is_contiguous()
-                and x.device == self.device
-            )
-        stage = torch.empty(
-            (total, _INT8_RS_ROWB), dtype=torch.uint8, device=self.device
-        )
-        run_compiled(_stage_rows_int8_kernel(), slots.data_ptr(), shared.data_ptr(), stage.data_ptr(),
-                      total, torch.cuda.current_stream(self.device))  # fmt: skip
-        return stage
-
-    def _sum_norm_ptrs_int8(self, srcs: list[int], residual, weight, eps, q, scale):
-        """``sum4_ptrs_int8_add_rmsnorm_mxfp8`` on four independent 6528B/row INT8-b32 slabs."""
-        from ..common.launch import run_compiled
-
-        rows = residual.shape[0]
-        assert (
-            residual.shape == (rows, H)
-            and residual.dtype == torch.bfloat16
-            and residual.is_contiguous()
-        )
-        assert weight.shape == (H,) and weight.dtype == torch.bfloat16
-        res_out = torch.empty_like(residual)
-        run_compiled(_sum_norm_ptrs_int8_kernel(), *srcs, residual.data_ptr(), weight.data_ptr(), q.data_ptr(),
-                      scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(), rows, H, H,
-                      struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(self.device))  # fmt: skip
-        return res_out
 
     def _stage_only_int8(self, slots) -> torch.Tensor:
         """4-slot routed sum (no shared) + block-32 BF16-scale INT8 -> ``[4 rows, 6528]`` uint8."""
@@ -714,31 +649,26 @@ class SdmaSeqParallelHandoffs:
             (_round_up(rows, 32), H // 32), dtype=torch.uint8, device=self.device
         )
         if isinstance(ffn_out, tuple):
-            if shared_local is not None:
-                stage = self._stage_only_int8(ffn_out[0])
-                srcs, seq = self._reduce_scatter_push_bytes(
-                    stage, rows, _INT8_RS_ROWB, between, wait=False
-                )
-                rflags = self.t._recv_flag[RS]
-                p0, p1, p2 = self.t._other_peers
-                r = self._sum_norm_ptrs_int8_shared(
-                    srcs,
-                    shared_local,
-                    residual,
-                    norm_weight,
-                    eps,
-                    q,
-                    s,
-                    wait_flags=(rflags[p0], rflags[p1], rflags[p2]),
-                    wait_seq=seq,
-                )
-                self.t.release_held()
-            else:
-                stage = self._stage_int8(*ffn_out)
-                srcs = self._reduce_scatter_push_bytes(
-                    stage, rows, _INT8_RS_ROWB, between
-                )
-                r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)
+            assert shared_local is not None
+            stage = self._stage_only_int8(ffn_out[0])
+            srcs, seq = self._reduce_scatter_push_bytes(
+                stage, rows, _INT8_RS_ROWB, between, wait=False
+            )
+            rflags = self.t._recv_flag[RS]
+            p0, p1, p2 = self.t._other_peers
+            r = self._sum_norm_ptrs_int8_shared(
+                srcs,
+                shared_local,
+                residual,
+                norm_weight,
+                eps,
+                q,
+                s,
+                wait_flags=(rflags[p0], rflags[p1], rflags[p2]),
+                wait_seq=seq,
+            )
+            self.t.release_held()
+
         else:
             from ..norm.add import gemma_add_rmsnorm_mxfp8_row_major
 

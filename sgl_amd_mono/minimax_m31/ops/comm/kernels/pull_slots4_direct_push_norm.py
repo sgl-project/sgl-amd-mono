@@ -3,14 +3,13 @@
 
 Each rank sums its routed slots, encodes them as INT8 with one scale per 32 columns and pushes them straight into the
 owners' buffers, with no staging buffer and no separate pull workgroups. The owner combines its own rows while the
-peers' rows arrive, then normalizes and quantizes. The result has the bits of the staged INT8 combine followed by
-``compile_sum4_ptrs_int8_add_rmsnorm_mxfp8``."""
+peers' rows arrive, then adds its local shared expert, normalizes and quantizes."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -124,21 +123,18 @@ def _load_rank_slab(xr, tx, sc_off, m_sc, is_local):
 
 def _quant_push_row(
     arg_slots,
-    hr,
     dst_row_addr,
     row,
     tx,
     lane,
     wave,
     store_cm: int,
-    has_shared: bool = True,
 ):
-    """Combine 4 MoE slots (+ optional shared) for one full H=6144 row, quantize INT8-b32, store 16B dwordx4 + scales."""
+    """Combine 4 routed slots for one full H=6144 row, quantize INT8-b32, store 16B dwordx4 + scales."""
     sr = buffer_ops.create_buffer_resource_from_addr(
         arg_slots + fx.Int64(row) * (4 * H * 2), num_records_bytes=4 * H * 2
     )
     col0 = tx * 8  # 16 bf16 = 8 dwords per thread
-    row_sh_off = row * (H // 2) + col0
     acc = []
     for v in range_constexpr(2):
         c_v = col0 + v * 4
@@ -186,23 +182,8 @@ def _quant_push_row(
                 )
             )
         )
-        if const_expr(has_shared):
-            sh_v = bf16x8(
-                Vec(
-                    buffer_ops.buffer_load(
-                        hr,
-                        row_sh_off + v * 4,
-                        vec_width=4,
-                        dtype=fx.Int32,
-                        cache_modifier=2,
-                    )
-                )
-            )
-            for j in range_constexpr(8):
-                acc.append((((v0[j] + v1[j]) + v2[j]) + v3[j]) + sh_v[j])
-        else:
-            for j in range_constexpr(8):
-                acc.append(((v0[j] + v1[j]) + v2[j]) + v3[j])
+        for j in range_constexpr(8):
+            acc.append(((v0[j] + v1[j]) + v2[j]) + v3[j])
 
     amax = fx.math.absf(acc[0])
     for j in range_constexpr(1, 16):
@@ -249,11 +230,10 @@ def _quant_push_row(
     )
 
 
-def compile_slots4_direct_push_norm(nwg: int = 224, has_shared_local: bool = False):
+def compile_slots4_direct_push_norm(nwg: int = 224):
     keyed = key_tuple(locals(), SOURCES)
     assert 32 <= nwg <= 256
-    _sl = "_sl" if has_shared_local else ""
-    name = f"m31_slots4_direct_push_norm_int8{_sl}_w{nwg}_h6144_ranks4"
+    name = f"m31_slots4_direct_push_norm_int8_sl_w{nwg}_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -296,14 +276,6 @@ def compile_slots4_direct_push_norm(nwg: int = 224, has_shared_local: bool = Fal
         block = fx.Int64(br) * INT8_ROWB
         my_pool = _sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off
         my_c = _sel4(i32_me, arg_c0, arg_c1, arg_c2, arg_c3)
-        hr = (
-            None
-            if has_shared_local
-            else buffer_ops.create_buffer_resource_from_addr(
-                arg_shared, num_records_bytes=fx.Int64(i32_rows) * (H * 2)
-            )
-        )
-
         # ---- Phase 1A: Direct-push remote destinations (all 3 xGMI links interleaved) ----
         remote_total = br * 3
         idx = bid
@@ -316,14 +288,12 @@ def compile_slots4_direct_push_norm(nwg: int = 224, has_shared_local: bool = Fal
             dst_addr = peer_pool + fx.Int64(i32_me) * block + fx.Int64(lrow) * INT8_ROWB
             _quant_push_row(
                 arg_slots,
-                hr,
                 dst_addr,
                 row,
                 tx,
                 lane,
                 wave,
                 SYS,
-                has_shared=not has_shared_local,
             )
             idx = idx + nwg
 
@@ -350,14 +320,12 @@ def compile_slots4_direct_push_norm(nwg: int = 224, has_shared_local: bool = Fal
             dst_addr = my_local_pool + fx.Int64(lrow) * INT8_ROWB
             _quant_push_row(
                 arg_slots,
-                hr,
                 dst_addr,
                 row,
                 tx,
                 lane,
                 wave,
                 0,
-                has_shared=not has_shared_local,
             )
             lrow = lrow + nwg
 
@@ -452,24 +420,17 @@ def compile_slots4_direct_push_norm(nwg: int = 224, has_shared_local: bool = Fal
                         )
             packed = [pk_bf16(acc[2 * i], acc[2 * i + 1]) for i in range_constexpr(8)]
             xv = bf16x8(packed[:4]) + bf16x8(packed[4:])
-            if const_expr(has_shared_local):
-                shr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_shared + fx.Int64(lrow) * nb_row, num_records_bytes=nb_row
+            shr = buffer_ops.create_buffer_resource_from_addr(
+                arg_shared + fx.Int64(lrow) * nb_row, num_records_bytes=nb_row
+            )
+            shv = bf16x8(
+                Vec(buffer_ops.buffer_load(shr, tx * 8, vec_width=4, dtype=fx.Int32))
+            ) + bf16x8(
+                Vec(
+                    buffer_ops.buffer_load(shr, tx * 8 + 4, vec_width=4, dtype=fx.Int32)
                 )
-                shv = bf16x8(
-                    Vec(
-                        buffer_ops.buffer_load(shr, tx * 8, vec_width=4, dtype=fx.Int32)
-                    )
-                ) + bf16x8(
-                    Vec(
-                        buffer_ops.buffer_load(
-                            shr, tx * 8 + 4, vec_width=4, dtype=fx.Int32
-                        )
-                    )
-                )
-                s = [(xv[i] + shv[i]) + rv[i] for i in range_constexpr(16)]
-            else:
-                s = [xv[i] + rv[i] for i in range_constexpr(16)]
+            )
+            s = [(xv[i] + shv[i]) + rv[i] for i in range_constexpr(16)]
             res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(8)]
             for v in range_constexpr(2):
                 buffer_ops.buffer_store(
