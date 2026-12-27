@@ -36,7 +36,7 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
     epilogue_groups: bool = False,
 ):
     """The fused launch on ``bm``-row tiles: GEMM1 skips the upper half's math on tiles with at most ``bm`` / 2 valid
-    rows (``gemm1_a4w4_bm128_half_rows`` / ``gemm1_a4w4_bm256_half_rows``); at 256 GEMM2 skips it too.
+    rows (``gemm1_a4w4_half_rows``); at 256 GEMM2 skips it too.
 
     Args:
         n_tokens: picks GEMM2's row-probe form (``bm`` 128).
@@ -45,11 +45,10 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
         epilogue_groups: GEMM2 also skips each wave's wholly padded 16-row epilogue groups (``bm`` 256,
             ``gemm2_a4w4_bm256_epilogue_groups``).
     """
+    from .gemm1_a4w4_half_rows import compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1
+
     keyed = key_tuple(locals(), SOURCES)
     if bm == 128:
-        from .gemm1_a4w4_bm128_half_rows import (
-            compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1,
-        )
         from .gemm2_a4w4_bm128 import compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2
 
         _w13_nt = n_tokens <= 1536
@@ -69,9 +68,6 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
         stem = "kernel_gemm2_mxfp4_h6144_i768_bm128"
     else:
         assert bm == 256
-        from .gemm1_a4w4_bm256_half_rows import (
-            compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1,
-        )
         from .gemm2_a4w4_bm256_half_rows import (
             compile_moe_gemm2_mxfp4_h6144_i768 as _compile_g2,
         )
@@ -97,7 +93,7 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
 
     if bm == 256:
         name = (
-            f"kernel_gemm12_mxfp4_h6144_i768_bm256_v42_half_rows"
+            "kernel_gemm12_mxfp4_h6144_i768_bm256_v42_half_rows"
             + ("_epilogue_groups" if epilogue_groups else "")
             + f"_ns{n_split}"
         )

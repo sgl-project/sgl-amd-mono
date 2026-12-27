@@ -45,10 +45,10 @@ WORLD = 4
 H = 6144
 Q = 2048  # attention output per rank: 16 heads x 128
 ROW_ALIGN = 32  # shard rows: whole 32-row scale groups (NormAllGatherComm, the GEMMs' scale layout)
-# The compact MoE payload's gather: 8192 rows per rank (gather_mxfp4_moe's bound).
+# A full 32K prefill step splits into four shards of up to 8192 rows.
 MAX_TOKENS = 32768
 MAX_ROWS = MAX_TOKENS // WORLD
-# The served range starts at 4096 tokens (1024 rows per rank): the warm-up covers MIN_ROWS..MAX_ROWS.
+# Warm up all served local row counts from MIN_ROWS through MAX_ROWS.
 MIN_TOKENS = 2048
 MIN_ROWS = MIN_TOKENS // WORLD
 _FP8 = torch.float8_e4m3fn

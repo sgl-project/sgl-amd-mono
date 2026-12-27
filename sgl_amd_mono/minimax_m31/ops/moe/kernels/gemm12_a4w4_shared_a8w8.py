@@ -27,7 +27,7 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
     keyed = key_tuple(locals(), SOURCES)
     E, topk, bm, n_split = 128, 4, 128, 6
     half_rows = True
-    from .gemm1_a4w4_bm128_half_rows import (
+    from .gemm1_a4w4_half_rows import (
         compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1,
     )
 
@@ -65,7 +65,7 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
     sh2 = _gemm2((4, 4), nt=shared_nt)
     SHARED_SUB_SPLIT = sh1.sub_split
     name = (
-        f"kernel_gemm12_a4w4_shared_a8w8_h6144_i768_v41"
+        "kernel_gemm12_a4w4_shared_a8w8_h6144_i768_v41"
         + k2.kernel_name[len(stem) :]
         + ("_w13nt" if _w13_nt else "")
         + f"_st{shared_tiles[0]}x{shared_tiles[1]}"

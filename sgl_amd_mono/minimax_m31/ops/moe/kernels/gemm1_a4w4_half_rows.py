@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""``gemm1_prefill_h6144_i768`` with a second, 128-row body for tiles whose sorted id at row 128 is padding: no
-upper-half LDS reads, MFMAs, SwiGLU or quant stores (GEMM2 masks those rows). Both bodies issue the same G2S loads
-(padding rows read out of range), so the vmcnt waits and the next tile's prologue under the epilogue still hold;
-valid rows are bit for bit the full body's, and ``signal`` counts the same ready units.
+"""MXFP4 gate/up, SwiGLU and requantization with 128 or 256 sorted rows.
+
+A tile whose midpoint is padding skips upper-half arithmetic and stores. Both
+bodies issue the same loads so the vmcnt waits and ready counts stay identical.
+The next tile's nine prologue groups overlap three or seven epilogue blocks.
 """
 
 import functools
@@ -62,7 +63,7 @@ SOURCES = kernel_sources(__name__)
 
 @launcher
 def compile_moe_gemm1_mxfp4_h6144_i768(
-    *, E: int, BLOCK_M: int = 256, signal: bool = False
+    *, E: int, BLOCK_M: int, signal: bool = False, w13_nt: bool | None = None
 ):
     """The persistent launcher: one workgroup per CU, ``grid_size`` = the tile map's size.
 
@@ -72,8 +73,9 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
     """
     keyed = key_tuple(locals(), SOURCES)
     H, I = 6144, 768  # noqa: E741
-    _w13_cm = ""
-    assert BLOCK_M == 256
+    _w13_nt = False if w13_nt is None else bool(w13_nt)
+    _w13_cm = " nt" if _w13_nt else ""
+    assert BLOCK_M in (128, 256)
     N_CTAS = _cu_count()
     assert N_CTAS % N_XCDS == 0, N_CTAS
     K = H
@@ -868,16 +870,24 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                 live=live_n.select(fx.Int32(1), fx.Int32(0)),
             )
             grp = nt.prologue_groups()
-            inter0 = [
-                [],
-                grp[0] + grp[1],
-                grp[2],
-                grp[3],
-                grp[4],
-                grp[5],
-                grp[6],
-                grp[7] + grp[8],
-            ]
+            if const_expr(BLOCK_M == 128):
+                inter0 = [
+                    [],
+                    grp[0] + grp[1] + grp[2],
+                    grp[3] + grp[4] + grp[5],
+                    grp[6] + grp[7] + grp[8],
+                ]
+            else:
+                inter0 = [
+                    [],
+                    grp[0] + grp[1],
+                    grp[2],
+                    grp[3],
+                    grp[4],
+                    grp[5],
+                    grp[6],
+                    grp[7] + grp[8],
+                ]
             stores0 = _epilogue(c00_frag, c01_frag, row_r0, inter=inter0, defer=True)
             n_it = N_TILES_A * (N_TILES_B // 2)
             inter1 = [stores0[k::n_it] for k in range(n_it)]
@@ -935,8 +945,11 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
             # the last tile's (sanitized) prologue loads land before the LDS goes away
             fx.rocdl.s_waitcnt(vmcnt=0)
 
-    @flyc.kernel(name="kernel_gemm1_mxfp4_h6144_i768_bm256_half_rows_v42")
-    def kernel_gemm1_mxfp4_h6144_i768_bm256_half_rows(
+    @flyc.kernel(
+        name=f"kernel_gemm1_mxfp4_h6144_i768_bm{BLOCK_M}_half_rows"
+        + ("_w13nt" if _w13_nt else "")
+    )
+    def kernel_gemm1_mxfp4_h6144_i768_half_rows(
         A: fx.Tensor,
         W13: fx.Tensor,
         OUT_Q: fx.Tensor,
@@ -974,7 +987,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
         )
 
     @flyc.jit
-    def launch_gemm1_mxfp4_h6144_i768_bm256_half_rows(
+    def launch_gemm1_mxfp4_h6144_i768_half_rows(
         A: fx.Tensor,
         W13: fx.Tensor,
         OUT_Q: fx.Tensor,
@@ -991,7 +1004,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
         stream: fx.Stream,
     ):
         _ = keyed
-        kernel_gemm1_mxfp4_h6144_i768_bm256_half_rows(
+        kernel_gemm1_mxfp4_h6144_i768_half_rows(
             A,
             W13,
             OUT_Q,
@@ -1011,11 +1024,11 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
             },
         ).launch(grid=(N_CTAS, 1, 1), block=(256, 1, 1), stream=stream)
 
-    launch_gemm1_mxfp4_h6144_i768_bm256_half_rows.tile = tile
-    launch_gemm1_mxfp4_h6144_i768_bm256_half_rows.n_ctas = N_CTAS
-    launch_gemm1_mxfp4_h6144_i768_bm256_half_rows.n_tiles_n = I // 128
-    launch_gemm1_mxfp4_h6144_i768_bm256_half_rows.lds_bytes = (
+    launch_gemm1_mxfp4_h6144_i768_half_rows.tile = tile
+    launch_gemm1_mxfp4_h6144_i768_half_rows.n_ctas = N_CTAS
+    launch_gemm1_mxfp4_h6144_i768_half_rows.n_tiles_n = I // 128
+    launch_gemm1_mxfp4_h6144_i768_half_rows.lds_bytes = (
         LDS_TILES_BYTES,
         _SCALE_LDS_BYTES,
     )
-    return launch_gemm1_mxfp4_h6144_i768_bm256_half_rows
+    return launch_gemm1_mxfp4_h6144_i768_half_rows

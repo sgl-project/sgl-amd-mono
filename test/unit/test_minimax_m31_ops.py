@@ -4,17 +4,10 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import comm
 from sgl_amd_mono.minimax_m31.ops.attention import api as attention
 from sgl_amd_mono.minimax_m31.ops.attention import draft as attention_draft
-from sgl_amd_mono.minimax_m31.ops.gemm import api as gemm
-from sgl_amd_mono.minimax_m31.ops.moe import api as moe
-from sgl_amd_mono.minimax_m31.ops.sampling import api as sampling
-
-
-def test_sampling_exports_callable_launchers():
-    assert callable(sampling.top_p.fused_temp_top_p_softmax)
-    assert callable(sampling.top_p.top_p_mask)
+from sgl_amd_mono.minimax_m31.ops.comm import concat
+from sgl_amd_mono.minimax_m31.ops.gemm import linear
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
@@ -67,25 +60,17 @@ def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
 
 
 @pytest.mark.parametrize("size", [1, 2, 8])
-def test_local_projection_is_independent_of_peer_support(size):
-    # The same local projection can be used by different sharding plans.
-    assert (6144, 2048) in gemm.linear.tuned_shapes()
-    with pytest.raises(ImportError, match=f"{size} ranks"):
-        comm.for_world_size(size)
-
-
-def test_oversized_gather_declines_before_packing_or_peer_access():
-    codes = torch.empty((8193, 3072), dtype=torch.uint8, device="meta")
-    local = moe.MoeInput(codes, codes, codes, codes, codes, codes)
-    with pytest.raises(ValueError, match="8192 rows"):
-        comm.for_world_size(4).gather_mxfp4_moe(local, None)
+def test_local_projection_is_independent_of_peer_support(size, monkeypatch):
+    monkeypatch.setattr(concat.dist, "get_world_size", lambda group: size)
+    assert (6144, 2048) in linear.tuned_shapes()
+    assert "four ranks" in concat.prepare(None, 0, None)
 
 
 def test_uncovered_local_shape_preserves_checkpoint_bytes():
     weights = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     scales = torch.arange(256 * 4, dtype=torch.uint8).view(256, 4)
     original = weights.clone(), scales.clone()
-    assert not gemm.linear.preshuffle_mxfp8_weight_(
+    assert not linear.preshuffle_mxfp8_weight_(
         weights.view(torch.float8_e4m3fn), scales
     )
     assert torch.equal(weights, original[0])

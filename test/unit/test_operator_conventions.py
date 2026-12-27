@@ -54,7 +54,9 @@ def test_operator_families_keep_their_boundaries():
                     assert any(
                         entry.startswith(f"sgl_amd_mono.{model}.ops.{family}:")
                         for entry in OPERATORS.values()
-                    ), f"{path}: use an operator family or register a standalone operator"
+                    ), (
+                        f"{path}: use an operator family or register a standalone operator"
+                    )
                 continue
             device = inner[0] == "kernels" and len(inner) == 2
             assert device or len(inner) == 1, path
@@ -71,8 +73,6 @@ def test_operator_families_keep_their_boundaries():
                 assert not any(map(_flydsl, _at_import(tree))), f"{path}: device code"
             if family not in {"comm", "common"}:
                 _check_local(tree, path)
-        for family in ops.glob("*/kernels"):
-            assert (family.parent / "api.py").is_file(), family
 
 
 def _check_local(tree, path):
@@ -112,20 +112,12 @@ def test_schedule_inspection_loads_no_kernels():
             "-c",
             """
 import sys
-from sgl_amd_mono.minimax_m31.ops import comm
-from sgl_amd_mono.minimax_m31.ops.gemm import tables
+from sgl_amd_mono.minimax_m31.ops.gemm import tables, linear
 assert tables.SHAPES
-try:
-    comm.for_world_size(2)
-except ImportError:
-    pass
-else:
-    raise AssertionError("unsupported peer count admitted")
-from sgl_amd_mono.minimax_m31.ops.gemm import api
-assert api.linear.mxfp8_linear_shapes()
+assert linear.mxfp8_linear_shapes()
 prefix = "sgl_amd_mono.minimax_m31.ops."
 loaded = {k.removeprefix(prefix) for k in sys.modules if k.startswith(prefix)}
-assert {m.split(".")[0] for m in loaded} == {"comm", "common", "gemm"}, loaded
+assert {m.split(".")[0] for m in loaded} == {"common", "gemm"}, loaded
 assert not any(".kernels" in m for m in loaded), loaded
 """,
         ],
