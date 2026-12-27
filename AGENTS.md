@@ -64,13 +64,15 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
 - A **standalone operator** replaces one SGLang op without the monokernel. It is one file,
   `<model>/ops/<op>.py`: the schedule, the kernel builders, and `prepare`, which returns
   the `Prepared` handle SGLang calls (`common/operators.py`). SGLang knows it as
-  `<model>.<op>` and imports the file when it asks for it: there is no list to update.
+  `<model>.<op>`. Register its factory in `OPERATORS` in `sgl_amd_mono/__init__.py`.
+  The existing plugin entry point registers names and paths only. A new implementation
+  of an existing operator requires no registration change.
   - `prepare` refuses before it changes a weight. After packing, errors propagate:
     another backend would read the packed bytes wrongly.
   - Serve all row counts with one parameterized builder. Add a second builder only for a
     range where it measurably wins, and give the reason in that `Rows` entry.
-  - Put a hot loop's body in `with written_order():` (`common/ops.py`). Otherwise LLVM
-    picks the instruction order, and rewording an index or upgrading FlyDSL can cost 15%.
+  - Use `written_order()` from `common/ops.py` for measured instruction schedules.
+    Test both scheduled and ordinary code generation when supporting older FlyDSL.
   - Import buffer, wave and launch helpers from `common/ops.py`, FlyDSL and AITER. Do not
     copy them into the package.
   - Its test is one file, `test/kernels/test_<model>_<op>.py`, with a plain PyTorch

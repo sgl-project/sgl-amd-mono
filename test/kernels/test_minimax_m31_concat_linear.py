@@ -12,7 +12,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.common.operators import Prepared, gap  # noqa: E402
+from sgl_amd_mono.common.operators import gap  # noqa: E402
 from sgl_amd_mono.minimax_m31.ops import concat_linear as op  # noqa: E402
 
 
@@ -64,6 +64,17 @@ def _taps(rows, **kw):
     return [torch.empty(rows, 6144, dtype=torch.bfloat16, **kw) for _ in range(5)]
 
 
+def test_preserves_split_order():
+    # Combining the last two terms separately rounds the unit away in FP32.
+    weight = torch.zeros(op.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda")
+    weight[:, 0] = 2**26
+    weight[:, 1920] = -(2**26)
+    weight[:, 1952] = 1
+    tap = weight.new_ones((257, op.HIDDEN))
+    linear = op.prepare(weight)
+    assert (linear([tap] * op.TAPS) == 1).all()
+
+
 def test_serves_every_row_count():
     assert gap(op.SCHEDULE, op.MAX_ROWS) is None
 
@@ -77,7 +88,7 @@ def test_refuses_a_weight_without_touching_it():
 
 def test_says_why_a_call_cannot_run():
     linear = op.prepare(torch.empty(1536, 30720, dtype=torch.bfloat16, device="meta"))
-    assert isinstance(linear, Prepared)
+    assert isinstance(linear, op.ConcatLinear)
     taps = _taps(3, device="meta")
     out = torch.empty(3, 1536, dtype=torch.bfloat16, device="meta")
     assert linear.blocker(taps) is None and linear.blocker(taps, out) is None

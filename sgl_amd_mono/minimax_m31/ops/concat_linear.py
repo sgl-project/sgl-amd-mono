@@ -33,45 +33,46 @@ UNROLL = 2
 
 
 class Tile(NamedTuple):
-    """What one workgroup computes: ``16 * row_tiles`` rows by ``16 * col_tiles`` columns
-    a wave, over one of ``splits`` equal parts of the inner dimension."""
+    """Each wave owns 16 columns per tile. All waves share 16 rows per wave."""
 
     waves: int
-    row_tiles: int
     col_tiles: int
     splits: int
 
 
-# ``splits`` sets the order the products are added in, so changing it changes the last bit.
-# Sources: GEMM time on MI355X against the four amd-kernels builders this one replaces,
-# FlyDSL 0.6.1.dev1146 (written order) then 0.5.0.
+# Changing the split count changes BF16 rounding. Preserve the submitted
+# projection's split boundaries while tuning wave and column counts.
 SCHEDULE = (
+    Rows(1, 128, Tile(4, 3, 32), "64-row blocks for small batches"),
+    Rows(129, 256, Tile(4, 3, 16), "halve the number of partials"),
     Rows(
-        1, 128, Tile(4, 4, 3, 32), "8: +0% +7%, 32: -1% +4%, 64: -7% -4%, 128: -1% -1%"
+        257,
+        320,
+        Tile(4, 2, 8),
+        "MI350X, 320 rows: 15% less time than the legacy kernel",
     ),
-    Rows(129, 256, Tile(4, 4, 3, 16), "129: -19% -6%, 192: -13% -3%, 256: -2% -1%"),
-    Rows(257, 384, Tile(4, 8, 3, 16), "257: -27% -16%, 384: -22% -10%"),
-    Rows(385, 512, Tile(8, 8, 3, 16), "512: -15% -14%"),
-    Rows(513, 1024, Tile(8, 8, 3, 8), "768: +3% +6%, 1024: +4% +3%"),
-    Rows(1025, 2048, Tile(8, 8, 3, 4), "2048: +1% +12%"),
+    Rows(321, 512, Tile(4, 3, 8), "reuse three weight tiles per wave"),
+    Rows(513, 640, Tile(4, 4, 8), "MI350X, 576 rows: 13% less time"),
+    Rows(641, 1024, Tile(8, 3, 8), "128-row blocks amortize the shared reads"),
+    Rows(1025, 2048, Tile(8, 3, 4), "halve partial storage on long prefills"),
 )
-MAX_ROWS = SCHEDULE[-1].last  # a longer call runs in pieces of this many rows
+MAX_ROWS = SCHEDULE[-1].last
 
 
-def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
+@functools.cache
+def build_gemm(waves: int, col_tiles: int, splits: int):
     keyed = key_tuple(locals(), SOURCES)
-    assert row_tiles % waves == 0 and OUT % (16 * col_tiles * waves) == 0
+    assert OUT % (16 * col_tiles * waves) == 0
     assert K % (32 * splits) == 0
     steps = K // 32 // splits
     assert steps % UNROLL == 0 and TAP_STEPS % UNROLL == 0
     col_groups = OUT // (16 * col_tiles * waves)
-    tiles = row_tiles * col_tiles
-    reads = row_tiles // waves  # tap rows each lane loads, in units of 16 * waves
-    name = f"m31_concat_linear_w{waves}_r{row_tiles}_c{col_tiles}_s{splits}"
+    tiles = waves * col_tiles
+    name = f"m31_concat_linear_w{waves}_c{col_tiles}_s{splits}"
 
     @fx.struct
     class Shared:
-        a: fx.Array[fx.Int32, UNROLL * row_tiles * 64 * 4, 16]
+        a: fx.Array[fx.Int32, UNROLL * waves * 64 * 4, 16]
 
     @flyc.kernel(name=name, known_block_size=[64 * waves, 1, 1])
     def kernel(
@@ -94,13 +95,13 @@ def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // 64))
         split = group % splits
         col_tile = (group // splits) % col_groups * waves * col_tiles + wave * col_tiles
-        row_tile = group // (splits * col_groups) * row_tiles
+        row_tile = group // (splits * col_groups) * waves
 
         shared = fx.SharedAllocator().allocate(Shared).peek()
         lds = fx.logical_divide(
             fx.make_view(
                 fx.recast_iter(fx.Int32, shared.a.ptr),
-                fx.make_layout(UNROLL * row_tiles * 64 * 4, 1),
+                fx.make_layout(UNROLL * waves * 64 * 4, 1),
             ),
             fx.make_layout(4, 1),
         )
@@ -118,9 +119,9 @@ def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
             lo, hi = tap * TAP_STEPS, (tap + 1) * TAP_STEPS
             first = (split * steps > lo).select(split * steps, fx.Int32(lo))
             last = ((split + 1) * steps < hi).select((split + 1) * steps, fx.Int32(hi))
-            span = (last > first).select(last - first, fx.Int32(0))
+            span = last - first
 
-            def load(step, valid):
+            def load(step):
                 w = [
                     Vec(
                         bo.buffer_load(
@@ -128,71 +129,64 @@ def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
                             ((col_tile + j) * (K // 32) + step) * 256 + lane * 4,
                             vec_width=4,
                             dtype=fx.Int32,
-                            mask=valid,
                         )
                     )
                     for j in range_constexpr(col_tiles)
                 ]
-                x = []
-                for i in range_constexpr(reads):
-                    row = row_tile * 16 + tid // 4 + i * (waves * 16)
-                    col = (step - lo) * 32 + tid % 4 * 8
-                    x.append(
-                        Vec(
-                            bo.buffer_load(
-                                x_buf,
-                                row * (stride // 2) + col // 2,
-                                vec_width=4,
-                                dtype=fx.Int32,
-                                mask=valid & (row < rows),
-                            )
-                        )
-                    )
-                return w + x
+                # The descriptor bounds each vector load at the last valid row.
+                row = row_tile * 16 + tid // 4
+                col = (step - lo) * 32 + tid % 4 * 8
+                x = bo.buffer_load(
+                    x_buf, row * (stride // 2) + col // 2, vec_width=4, dtype=fx.Int32
+                )
+                return w + [Vec(x)]
 
-            init = [fx.as_ir_value(v) for v in acc + load(first, span > 0)]
-            result = init
-            for it, state in range(
-                fx.Index(0), fx.Index(span // UNROLL), fx.Index(1), init=init
-            ):
-                with written_order():
-                    for u in range_constexpr(UNROLL):
-                        # Load the next step before computing this one.
-                        step = fx.Int32(it) * UNROLL + u + 1
-                        ahead = load(
-                            (step < span).select(first + step, first), step < span
-                        )
-                        w = [Vec(state[tiles + j]) for j in range_constexpr(col_tiles)]
-                        # The waves share their tap rows through LDS. Two slots keep a slow
-                        # wave's reads valid until the next barrier.
-                        for i in range_constexpr(reads):
-                            row = tid // 4 + i * (waves * 16)
+            if span > 0:
+                init = [fx.as_ir_value(v) for v in acc + load(first)]
+                result = init
+                for it, state in range(
+                    fx.Index(0), fx.Index(span // UNROLL), fx.Index(1), init=init
+                ):
+                    with written_order():
+                        for u in range_constexpr(UNROLL):
+                            # Load the next step before computing this one.
+                            step = fx.Int32(it) * UNROLL + u + 1
+                            ahead = load((step < span).select(first + step, first))
+                            w = [
+                                Vec(state[tiles + j])
+                                for j in range_constexpr(col_tiles)
+                            ]
+                            # The waves share their tap rows through LDS. Two slots keep a slow
+                            # wave's reads valid until the next barrier.
+                            row = tid // 4
                             slot = row // 16 * 64 + tid % 4 * 16 + row % 16
                             tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                            tmp.store(Vec(state[tiles + col_tiles + i]))
-                            dst = fx.slice(lds, (None, u * row_tiles * 64 + slot))
+                            tmp.store(Vec(state[tiles + col_tiles]))
+                            dst = fx.slice(lds, (None, u * waves * 64 + slot))
                             fx.copy(copy16, tmp, dst)
-                        fx.gpu.barrier()
-                        x = []
-                        for i in range_constexpr(row_tiles):
-                            tmp = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                            src = fx.slice(lds, (None, (u * row_tiles + i) * 64 + lane))
-                            fx.copy(copy16, src, tmp)
-                            x.append(Vec(tmp.load()))
-                        done = [
-                            mfma_bf16(
-                                w[j].bitcast(fx.BFloat16),
-                                x[i].bitcast(fx.BFloat16),
-                                Vec(state[i * col_tiles + j]),
-                            )
-                            for i in range_constexpr(row_tiles)
-                            for j in range_constexpr(col_tiles)
-                        ]
-                        state = [fx.as_ir_value(v) for v in done + ahead]
-                result = yield state
-            acc = [Vec(result[t]) for t in range_constexpr(tiles)]
+                            fx.gpu.barrier()
+                            x = []
+                            for i in range_constexpr(waves):
+                                tmp = fx.make_rmem_tensor(
+                                    fx.make_layout(4, 1), fx.Int32
+                                )
+                                src = fx.slice(lds, (None, (u * waves + i) * 64 + lane))
+                                fx.copy(copy16, src, tmp)
+                                x.append(Vec(tmp.load()))
+                            done = [
+                                mfma_bf16(
+                                    w[j].bitcast(fx.BFloat16),
+                                    x[i].bitcast(fx.BFloat16),
+                                    Vec(state[i * col_tiles + j]),
+                                )
+                                for i in range_constexpr(waves)
+                                for j in range_constexpr(col_tiles)
+                            ]
+                            state = [fx.as_ir_value(v) for v in done + ahead]
+                    result = yield state
+                acc = [Vec(result[t]) for t in range_constexpr(tiles)]
 
-        for i in range_constexpr(row_tiles):
+        for i in range_constexpr(waves):
             for j in range_constexpr(col_tiles):
                 row = (row_tile + i) * 16 + lane % 16
                 col = (col_tile + j) * 16 + lane // 16 * 4
@@ -221,7 +215,7 @@ def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
         stream: fx.Stream,
     ):
         _ = keyed
-        row_groups = (rows + row_tiles * 16 - 1) // (row_tiles * 16)
+        row_groups = (rows + waves * 16 - 1) // (waves * 16)
         kernel(
             x0, x1, x2, x3, x4, weight, partials, rows, sx0, sx1, sx2, sx3, sx4
         ).launch(
@@ -233,6 +227,7 @@ def build_gemm(waves: int, row_tiles: int, col_tiles: int, splits: int):
     return launch_m31_concat_linear
 
 
+@functools.cache
 def build_sum(splits: int):
     keyed = key_tuple(locals(), SOURCES)
 
@@ -270,16 +265,13 @@ def build_sum(splits: int):
     return launch_m31_concat_linear_sum
 
 
-@functools.cache
-def _kernels(tile: Tile):
-    return build_gemm(*tile), build_sum(tile.splits)
-
-
 def _weight_blocker(weight: torch.Tensor) -> str | None:
     if weight.shape != WEIGHT_SHAPE:
         return f"weight is {tuple(weight.shape)}, the kernels need {WEIGHT_SHAPE}"
     if weight.dtype != torch.bfloat16:
         return f"weight is {weight.dtype}, the kernels need bf16"
+    if not weight.is_cuda and not weight.is_meta:
+        return "weight must be on a GPU"
     return None
 
 
@@ -298,11 +290,18 @@ class ConcatLinear(Prepared):
     ) -> str | None:
         if len(taps) != TAPS:
             return f"{len(taps)} taps, the kernels read {TAPS}"
+        if taps[0].ndim != 2:
+            return "expected a matrix for tap 0"
         rows, device = taps[0].shape[0], self._packed.device
         for i, x in enumerate(taps):
             if x.shape != (rows, HIDDEN) or x.dtype != torch.bfloat16:
                 return f"tap {i} is {tuple(x.shape)} {x.dtype}, not ({rows}, {HIDDEN}) bf16"
-            if x.stride(1) != 1 or x.stride(0) % 8:
+            if (
+                x.stride(1) != 1
+                or x.stride(0) < HIDDEN
+                or x.stride(0) % 8
+                or x.stride(0) * min(rows, MAX_ROWS) * 2 >= 2**32
+            ):
                 return f"tap {i} has strides {x.stride()}, the kernels need (8n, 1)"
             if x.device != device:
                 return f"tap {i} is on {x.device}, the weight on {device}"
@@ -324,6 +323,8 @@ class ConcatLinear(Prepared):
     def reload(self, weight: torch.Tensor) -> None:
         if reason := _weight_blocker(weight):
             raise ValueError(reason)
+        if weight.device != self._packed.device:
+            raise ValueError("reload must use the original device")
         self._packed.copy_(_pack(weight))
 
     def __call__(
@@ -334,6 +335,9 @@ class ConcatLinear(Prepared):
         rows = taps[0].shape[0]
         if out is None:
             out = self._packed.new_empty((rows, OUT))
+        if 0 < rows <= MAX_ROWS:
+            self._run(lookup(SCHEDULE, rows).config, taps, out)
+            return out
         for start in range(0, rows, MAX_ROWS):
             part = slice(start, start + MAX_ROWS)
             block = [x[part] for x in taps]
@@ -342,21 +346,30 @@ class ConcatLinear(Prepared):
         return out
 
     def _run(self, tile: Tile, taps: Sequence[torch.Tensor], out: torch.Tensor) -> None:
-        gemm, add = _kernels(tile)
-        rows, stream = out.shape[0], torch.cuda.current_stream()
+        partials = self._partials(tile, taps)
+        _run_compiled(
+            build_sum(tile.splits),
+            partials.data_ptr(),
+            out.data_ptr(),
+            out.shape[0],
+            torch.cuda.current_stream(),
+        )
+
+    def _partials(self, tile: Tile, taps: Sequence[torch.Tensor]) -> torch.Tensor:
+        rows = taps[0].shape[0]
         partials = torch.empty(
-            (tile.splits, rows, OUT), device=out.device, dtype=torch.float32
+            (tile.splits, rows, OUT), device=self._packed.device, dtype=torch.float32
         )
         _run_compiled(
-            gemm,
+            build_gemm(*tile),
             *(x.data_ptr() for x in taps),
             self._packed.data_ptr(),
             partials.data_ptr(),
             rows,
             *(x.stride(0) for x in taps),
-            stream,
+            torch.cuda.current_stream(),
         )
-        _run_compiled(add, partials.data_ptr(), out.data_ptr(), rows, stream)
+        return partials
 
 
 def prepare(weight: torch.Tensor) -> ConcatLinear | str:

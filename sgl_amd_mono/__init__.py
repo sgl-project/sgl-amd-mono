@@ -268,6 +268,24 @@ def _install_monokernel_resolution_hook() -> None:
             continue
 
 
+# Only public operations are discoverable. Importing the plugin must not import kernels.
+OPERATORS = {
+    "minimax_m31.concat_linear": "sgl_amd_mono.minimax_m31.ops.concat_linear:prepare",
+}
+
+
+def _register_operators() -> None:
+    try:
+        from sglang.kernels.plugin_kernels.amd.operators import register
+    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#61095
+        return
+
+    from sgl_amd_mono.common.operators import API
+
+    for name, path in OPERATORS.items():
+        register(name=name, path=path, devices=frozenset({"gfx950"}), api_version=API)
+
+
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
     try:
@@ -294,6 +312,7 @@ def register_specs() -> None:
                 model_type=model_type,
             )
     _install_monokernel_resolution_hook()
+    _register_operators()
 
     # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this
     # package's kernels with that LLVM instead of FlyDSL's bundled one (common/rocm_codegen.py)
