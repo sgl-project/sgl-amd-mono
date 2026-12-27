@@ -274,7 +274,6 @@ OPERATORS = {
     "minimax_m31.concat_linear": "sgl_amd_mono.minimax_m31.ops.concat_linear:prepare",
     "minimax_m31.draft_block": "sgl_amd_mono.minimax_m31.ops.comm.draft_block:prepare",
     "minimax_m31.draft_commit": "sgl_amd_mono.minimax_m31.ops.attention.draft_commit:prepare",
-    "minimax_m31.draft_qkv": "sgl_amd_mono.minimax_m31.ops.attention.draft_qkv:prepare",
     "minimax_m31.draft_verify": "sgl_amd_mono.minimax_m31.ops.attention.draft:prepare",
     "minimax_m31.draft_walk": "sgl_amd_mono.minimax_m31.ops.comm.draft_walk:prepare",
     "minimax_m31.lm_head": "sgl_amd_mono.minimax_m31.ops.gemm.lm_head:prepare",
