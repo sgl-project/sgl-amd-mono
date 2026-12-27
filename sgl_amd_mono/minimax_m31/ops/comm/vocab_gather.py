@@ -8,11 +8,11 @@ import functools
 import torch
 import torch.distributed as dist
 
-from ..common.hip_runtime import load_hip_runtime
+from ..common.hip_runtime import allocation_handle, load_hip_runtime, open_mem_handle
 from ..common.launch import run_compiled
+from ..common.peers import exchange
 from .kernels.vocab_gather import H, compile_vocab_gather
 from .kernels.vocab_gather_publish import GROUPS, compile_vocab_weight_publish
-from .vocab_gather_ipc import _alloc_handle, _open_handle, exchange
 
 
 @functools.cache
@@ -48,7 +48,7 @@ class VocabGather:
         # every XCD once before exposing these immutable weights to peers.
         done = torch.empty(GROUPS, dtype=torch.int32, device=weight.device)
         run_compiled(compile_vocab_weight_publish(), done, torch.cuda.current_stream())
-        base, handle = _alloc_handle(weight.data_ptr())
+        base, handle = allocation_handle(weight.data_ptr())
         torch.cuda.synchronize(weight.device)
         every = exchange(
             (handle, weight.data_ptr() - base, self.shard_vocab), rank, group
@@ -62,7 +62,7 @@ class VocabGather:
                 pointers.append(weight.data_ptr())
             else:
                 if raw not in self.opened:
-                    self.opened[raw] = _open_handle(raw)
+                    self.opened[raw] = open_mem_handle(raw)
                 pointers.append(self.opened[raw] + offset)
         self.peers = torch.tensor(pointers, dtype=torch.int64, device=weight.device)
         torch.cuda.synchronize(weight.device)

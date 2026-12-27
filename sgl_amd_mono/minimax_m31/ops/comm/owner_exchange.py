@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from ..common import hip_runtime, peers
-from .pull_host import exchange
+from ..common.peers import exchange
 
 FLAG_BYTES = 256
 
@@ -26,7 +26,7 @@ class OwnerExchange:
             flag, fh = hip_runtime.allocate_shared_buffer_and_handle(
                 FLAG_BYTES + peers.GUARD_BYTES
             )
-            handles = exchange((handle, fh), rank, 4, group)
+            handles = exchange((handle, fh), rank, group)
             self.ptrs = [
                 ptr if r == rank else hip_runtime.open_mem_handle(h)
                 for r, (h, _) in enumerate(handles)

@@ -10,10 +10,11 @@ import torch.distributed as dist
 from ..common import hip_runtime as ops
 from ..common import peers as ipc
 from ..common.launch import run_compiled
+from ..norm.add import _f32_bits
 from .kernels import reduce_norm_common as C
 from .kernels.reduce_norm import compile_allreduce_gemma_bf16_mxfp8
 from .kernels.reduce_norm_oneshot import compile_allreduce_gemma_bf16_oneshot_pull_ack
-from .reduce_norm_ipc import GraphInputs, _DevicePointer, _f32_bits, exchange
+from .reduce_norm_ipc import GraphInputs
 
 
 @functools.cache
@@ -71,29 +72,27 @@ class Bf16ArNormComm(GraphInputs):
             device = torch.device("cuda", torch.cuda.current_device())
         if torch.cuda.current_device() != device.index or dist.get_rank(group) != rank:
             raise ValueError("select this rank device before creating the communicator")
-        self.rank, self.group, self.device = rank, group, device
+        super().__init__(rank, group, device)
         ptr, handle = ipc.allocate_guarded(C.BUF_BYTES)
-        peers = exchange(handle, rank, group)
+        peers = ipc.exchange(handle, rank, group)
         self.bufs = [ptr if r == rank else ipc.open_guarded(peers[r]) for r in range(4)]
-        torch.as_tensor(_DevicePointer(ptr, C.FLAG_BYTES), device=device).zero_()
+        torch.as_tensor(ipc.DeviceBytes(ptr, C.FLAG_BYTES), device=device).zero_()
         torch.as_tensor(
-            _DevicePointer(ptr + C.ONESHOT_WFLAG_OFF, C.ONESHOT_WFLAG_BYTES),
+            ipc.DeviceBytes(ptr + C.ONESHOT_WFLAG_OFF, C.ONESHOT_WFLAG_BYTES),
             device=device,
         ).zero_()
         self.counts = torch.zeros(C.MAX_ROWS, dtype=torch.int32, device=device)
         self.oneshot_counts = torch.zeros(
             C.ONESHOT_ROWS, dtype=torch.int32, device=device
         )
-        self.table = torch.zeros((1 << 15, 4), dtype=torch.int64, device=device)
-        self._inputs, self._filled, self._opened, self.capturing = [], 0, {}, False
         sptr, shandle = ops.allocate_shared_buffer_and_handle(2 * C.MAX_ROWS * C.H * 2)
-        every = exchange(shandle, rank, group)
+        every = ipc.exchange(shandle, rank, group)
         self.stage_ptrs = [
             sptr if r == rank else ops.open_mem_handle(every[r]) for r in range(4)
         ]
         self.stage = (
             torch.as_tensor(
-                _DevicePointer(sptr, 2 * C.MAX_ROWS * C.H * 2), device=device
+                ipc.DeviceBytes(sptr, 2 * C.MAX_ROWS * C.H * 2), device=device
             )
             .view(torch.bfloat16)
             .view(2, C.MAX_ROWS, C.H)

@@ -16,6 +16,7 @@ import torch.distributed as dist
 from ..common import hip_runtime as ops
 from ..common import peers as ipc
 from ..common.launch import run_compiled
+from ..common.peers import exchange
 from .kernels.pull import compile_sum4
 from .kernels.pull_bf16_stage import compile_bf16_stage
 from .kernels.pull_device_sequence import (
@@ -28,7 +29,7 @@ from .kernels.pull_slots4_stage_pull_unroll4 import (
     compile_slots4_stage_pull_unroll4,
 )
 from .kernels.pull_slots4_stage_rows import compile_slots4_stage_rows
-from .pull_host import WORLD, Pools, exchange
+from .pull_host import WORLD, Pools
 
 H = 6144
 MAX_ROWS = 32768
@@ -63,7 +64,7 @@ class SlotsReduceScatterComm:
         ptr, handle = ops.allocate_shared_buffer_and_handle(
             FLAG_BYTES + ipc.GUARD_BYTES
         )
-        handles = exchange(handle, rank, WORLD, cpu_group)
+        handles = exchange(handle, rank, cpu_group)
         self.chunk_flags = [
             ptr if r == rank else ops.open_mem_handle(h) for r, h in enumerate(handles)
         ]

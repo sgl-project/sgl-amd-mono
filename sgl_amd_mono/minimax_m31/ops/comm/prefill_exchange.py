@@ -16,7 +16,7 @@ def _runtime_error(group, device, paired):
     import os
 
     from ..common import hip_runtime as runtime
-    from . import pull_host as host
+    from ..common.peers import exchange
     from . import sdma_hsa_runtime as sdma
 
     def address(symbol):
@@ -25,7 +25,7 @@ def _runtime_error(group, device, paired):
     error = None
     try:
         torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
-        handles = [runtime.load_hip_runtime()]
+        handles = [runtime.ipc_runtime()]
         if paired:
             handles.append(sdma.hip())
             if address(sdma.hsa().hsa_init) != address(torch_lib.hsa_init):
@@ -47,7 +47,7 @@ def _runtime_error(group, device, paired):
                 )
     except Exception as exc:
         error = repr(exc)
-    errors = host.exchange(error, dist.get_rank(group), WORLD, group)
+    errors = exchange(error, dist.get_rank(group), group)
     return next((error for error in errors if error), None)
 
 

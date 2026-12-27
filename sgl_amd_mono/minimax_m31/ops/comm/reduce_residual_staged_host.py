@@ -35,13 +35,14 @@ def _int8_ar_cfg(rows: int) -> tuple[int, int | None, bool]:
 import torch.distributed as dist
 
 from ..common.launch import run_compiled
+from ..common.peers import exchange
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
 from .kernels import reduce_residual_mxfp8_oneshot as _oneshot8
 from .kernels import reduce_residual_oneshot as _oneshot
 from .kernels import reduce_residual_register as _register
 from .kernels import reduce_residual_stream as _stream
 from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
-from .reduce_residual_host import MAX_DECODE_ROWS, WORLD, ArNormComm, H, exchange
+from .reduce_residual_host import MAX_DECODE_ROWS, WORLD, ArNormComm, H
 
 # registered graphs: the one-shot reads the peers' inputs in place and acks the reads (below the two-stage crossover)
 ONESHOT_PULL_ACK_MAX_ROWS = 11

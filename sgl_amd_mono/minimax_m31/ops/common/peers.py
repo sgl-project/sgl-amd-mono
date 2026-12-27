@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TP4 guard records in IPC-visible flag buffers.
+"""TP4 setup, guard records and IPC teardown.
 
 Each rank writes its own wait record before the communicator's first barrier.
 Word seven holds the writer rank. Four 64-bit IPC addresses
@@ -12,6 +12,22 @@ import torch
 GUARD_BYTES = 80
 # Keep the domain's data and flag rows aligned after the guard.
 PREFIX = 256
+
+
+def exchange(obj, rank: int, group) -> list:
+    """Exchange setup metadata in group order, including in inference mode.
+
+    Broadcast one object per rank on the CPU group. Gloo all_gather_object
+    cannot write its inference tensors outside the calling thread.
+    """
+    import torch.distributed as dist
+
+    ranks = dist.get_process_group_ranks(group)
+    out = [[None] for _ in ranks]
+    out[rank][0] = obj
+    for slot, src in zip(out, ranks):
+        dist.broadcast_object_list(slot, src=src, group=group, device="cpu")
+    return [item[0] for item in out]
 
 
 def allocate_guarded(nbytes):

@@ -52,3 +52,37 @@ def test_guard_layout_does_not_shift_exported_handle(monkeypatch):
     assert pointer == 4096 + peers.PREFIX
     assert peers.open_guarded(handle) == 8192 + peers.PREFIX
     assert peers.PREFIX % 128 == 0 and peers.PREFIX >= peers.GUARD_BYTES
+
+
+def test_ipc_export_is_binary_and_views_keep_their_base(monkeypatch):
+    import ctypes
+
+    raw = bytes(range(64))
+
+    def address(base, _size, ptr):
+        assert ptr == 4224
+        base._obj.value = 4096
+        return 0
+
+    def export(handle, ptr):
+        assert ptr.value == 4096
+        ctypes.memmove(handle, raw, len(raw))
+        return 0
+
+    def attach(ptr, handle, lazy):
+        assert bytes(handle) == raw and lazy == 1
+        ptr._obj.value = 8192
+        return 0
+
+    hip = Mock(
+        hipMemGetAddressRange=address,
+        hipIpcGetMemHandle=export,
+        hipIpcOpenMemHandle=attach,
+    )
+    monkeypatch.setattr(hip_runtime, "ipc_runtime", lambda: hip)
+    base, handle = hip_runtime.allocation_handle(4224)
+    assert (base, handle) == (4096, raw)
+    assert hip_runtime.open_mem_handle(handle) == 8192
+    for malformed in (raw[:-1], raw + b"\x00"):
+        with pytest.raises(ValueError, match="64 IPC bytes"):
+            hip_runtime.open_mem_handle(malformed)

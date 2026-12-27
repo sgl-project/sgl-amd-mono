@@ -24,7 +24,6 @@ from ..common import peers as ipc
 from ..common.launch import run_compiled
 from . import sdma_hsa_runtime as rt
 from .kernels.sdma_wait import compile_wait3_u64_gte
-from .pull_host import _alloc_pool, _open_pool, exchange
 
 logger = logging.getLogger(__name__)
 
@@ -132,18 +131,16 @@ class SdmaPush:
             self.offsets.append(off)
             off += _round_up(n, REGION_ALIGN)
         self.region_bytes = list(region_bytes)
-        ptr, handle, self.pool = _alloc_pool(max(off, REGION_ALIGN), device)
+        ptr, handle, self.pool = ops.allocate_pool(max(off, REGION_ALIGN), device)
         nflags = _round_up(len(self.offsets) * WORLD * FLAG_STRIDE, 4096)
         flag_ptr, flag_handle = ops.allocate_shared_buffer_and_handle(
             nflags + ipc.GUARD_BYTES
         )
         # the sequence words the flag copies read (uncached: a stream write must reach HBM before an engine reads it)
         self.seq_words, _ = ops.allocate_shared_buffer_and_handle(RING * 8)
-        peers = exchange(
-            (handle, flag_handle, rt.pci_key(device)), rank, WORLD, cpu_group
-        )
+        peers = ipc.exchange((handle, flag_handle, rt.pci_key(device)), rank, cpu_group)
         self.pool_ptrs = [
-            ptr if r == rank else _open_pool(h, device)
+            ptr if r == rank else ops.open_pool(h, device)
             for r, (h, _, _) in enumerate(peers)
         ]
         self.flag_ptrs = [

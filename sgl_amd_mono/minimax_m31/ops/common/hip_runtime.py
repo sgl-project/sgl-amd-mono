@@ -24,16 +24,7 @@ _HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
 
 
 def load_hip_runtime() -> ctypes.CDLL:
-    """A fresh ctypes handle on the HIP runtime to bind.
-
-    Not cached: callers set ``argtypes`` on the function objects of their handle,
-    and the all-reduce + norm host, the pull collectives and this module each
-    declare ``hipIpcGetMemHandle`` / ``hipIpcOpenMemHandle`` with their own
-    ``_IpcHandle`` type. A shared
-    ``CDLL`` would share those function objects, so the last caller's argtypes
-    would win and the other module's calls would fail ctypes type checks. Each
-    ``CDLL`` of the same path reuses the already-loaded library.
-    """
+    """Resolve HIP through the same torch extension that owns the allocations."""
     return ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
 
 
@@ -42,8 +33,14 @@ class _IpcHandle(ctypes.Structure):
 
 
 @functools.cache
-def _hip():
+def ipc_runtime():
     lib = load_hip_runtime()
+    lib.hipMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+    lib.hipMemGetAddressRange.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+    ]
     lib.hipExtMallocWithFlags.argtypes = [
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.c_size_t,
@@ -60,11 +57,51 @@ def _hip():
     return lib
 
 
+def _export(ptr) -> bytes:
+    handle = _IpcHandle()
+    rc = ipc_runtime().hipIpcGetMemHandle(ctypes.byref(handle), ptr)
+    if rc:
+        raise RuntimeError(f"hipIpcGetMemHandle failed: {rc}")
+    # Accessing a c_char field directly truncates the handle at the first NUL.
+    return bytes(handle)
+
+
+def allocation_handle(ptr: int) -> tuple[int, bytes]:
+    """Export the base allocation. Views keep their byte offset separately."""
+    base, size = ctypes.c_void_p(), ctypes.c_size_t()
+    rc = ipc_runtime().hipMemGetAddressRange(
+        ctypes.byref(base), ctypes.byref(size), ptr
+    )
+    if rc:
+        raise RuntimeError(f"hipMemGetAddressRange failed: {rc}")
+    return base.value, _export(base)
+
+
+def allocate_pool(nbytes: int, device: torch.device) -> tuple[int, bytes, torch.Tensor]:
+    """Return a coarse-grained IPC pool and a non-owning byte view."""
+    from .peers import DeviceBytes
+
+    hip = ipc_runtime()
+    ptr = ctypes.c_void_p()
+    with torch.cuda.device(device):
+        rc = hip.hipMalloc(ctypes.byref(ptr), nbytes)
+        if rc:
+            raise RuntimeError(f"hipMalloc({nbytes}) failed: {rc}")
+        try:
+            view = torch.as_tensor(DeviceBytes(ptr.value, nbytes), device=device)
+            if view.data_ptr() != ptr.value:
+                raise RuntimeError("IPC pool must alias the HIP allocation")
+            return ptr.value, _export(ptr), view
+        except BaseException:
+            hip.hipFree(ptr)
+            raise
+
+
 def allocate_shared_buffer_and_handle(nbytes: int) -> tuple[int, bytes]:
     """A zeroed ``nbytes`` buffer in uncached device memory on the current device
     (``hipExtMallocWithFlags(hipDeviceMallocUncached)``: the flag words the peers
     poll), the caller owns the buffer. Returns its address and raw IPC handle."""
-    hip = _hip()
+    hip = ipc_runtime()
     ptr = ctypes.c_void_p()
     rc = hip.hipExtMallocWithFlags(
         ctypes.byref(ptr), nbytes, _HIP_DEVICE_MALLOC_UNCACHED
@@ -76,24 +113,24 @@ def allocate_shared_buffer_and_handle(nbytes: int) -> tuple[int, bytes]:
         if rc:
             raise RuntimeError(f"hipMemset failed: {rc}")
         torch.cuda.synchronize()
-        h = _IpcHandle()
-        rc = hip.hipIpcGetMemHandle(ctypes.byref(h), ptr)
-        if rc:
-            raise RuntimeError(f"hipIpcGetMemHandle failed: {rc}")
+        return ptr.value, _export(ptr)
     except BaseException:
         hip.hipFree(ptr)
         raise
-    # the raw bytes: a c_char field reads back only up to its first NUL
-    return ptr.value, ctypes.string_at(ctypes.addressof(h), ctypes.sizeof(h))
+
+
+def open_pool(handle: bytes, device: torch.device) -> int:
+    with torch.cuda.device(device):
+        return open_mem_handle(handle)
 
 
 def open_mem_handle(raw: bytes) -> int:
     """A peer's buffer mapped here (``hipIpcOpenMemHandle``, lazy peer access)."""
-    hip = _hip()
-    h = _IpcHandle()
-    if len(raw) != ctypes.sizeof(h):
-        raise ValueError(f"expected {ctypes.sizeof(h)} IPC bytes, got {len(raw)}")
-    ctypes.memmove(ctypes.addressof(h), raw, len(raw))
+    hip = ipc_runtime()
+    size = ctypes.sizeof(_IpcHandle)
+    if len(raw) != size:
+        raise ValueError(f"expected {size} IPC bytes, got {len(raw)}")
+    h = _IpcHandle.from_buffer_copy(raw)
     ptr = ctypes.c_void_p()
     rc = hip.hipIpcOpenMemHandle(
         ctypes.byref(ptr), h, _HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS

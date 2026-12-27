@@ -6,7 +6,6 @@ Each captured input gets a stable row in the peer address table. The slot path
 stages directly into one peer allocation per rank and needs no registration.
 """
 
-import contextlib
 import ctypes
 import functools
 
@@ -22,10 +21,10 @@ from .kernels import reduce_residual_common as _c
 from .kernels import reduce_residual_slots4_oneshot as _slots4_1x
 from .kernels import reduce_residual_slots4_stream as _slots4_stream
 from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
+from .reduce_norm_ipc import GraphInputs
 
 WORLD = _c.WORLD
 H = _c.H
-MAX_ENTRIES = 1 << 15  # captured calls (rows of the address table)
 
 MAX_DECODE_ROWS = 1024
 
@@ -90,54 +89,6 @@ def _slot_kernel(rows, owned):
     return _small_slots(rows <= 14, rows >= 29, rows <= 96, 29 <= rows <= 64)
 
 
-class _DevicePointer:
-    """A raw device allocation as a tensor (``__cuda_array_interface__``)."""
-
-    def __init__(self, ptr: int, nbytes: int):
-        self.__cuda_array_interface__ = {
-            "shape": (nbytes,),
-            "typestr": "|u1",
-            "data": (ptr, False),
-            "version": 3,
-        }
-
-
-class _IpcHandle(ctypes.Structure):
-    _fields_ = [("reserved", ctypes.c_char * 64)]
-
-
-@functools.cache
-def _hip():
-    lib = load_hip_runtime()
-    lib.hipMemGetAddressRange.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_size_t),
-        ctypes.c_void_p,
-    ]
-    lib.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_IpcHandle), ctypes.c_void_p]
-    lib.hipIpcOpenMemHandle.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        _IpcHandle,
-        ctypes.c_uint,
-    ]
-    return lib
-
-
-def _alloc_handle(ptr: int) -> tuple[int, bytes]:
-    """(base of the allocation holding ptr, its IPC handle's 64 raw bytes)."""
-    hip = _hip()
-    base, size = ctypes.c_void_p(), ctypes.c_size_t()
-    rc = hip.hipMemGetAddressRange(ctypes.byref(base), ctypes.byref(size), ptr)
-    if rc:
-        raise RuntimeError(f"hipMemGetAddressRange failed: {rc}")
-    h = _IpcHandle()
-    rc = hip.hipIpcGetMemHandle(ctypes.byref(h), base)
-    if rc:
-        raise RuntimeError(f"hipIpcGetMemHandle failed: {rc}")
-    # the raw bytes: a c_char field reads back only up to its first NUL
-    return base.value, ctypes.string_at(ctypes.addressof(h), ctypes.sizeof(h))
-
-
 def check_ipc(device):
     """Verify the device, stream and allocator before entering a collective."""
     device = torch.device(device)
@@ -150,59 +101,30 @@ def check_ipc(device):
     stream.synchronize()
     runtime = load_hip_runtime()
     expected = ctypes.cast(runtime.hipGetDevice, ctypes.c_void_p).value
-    # The two independently typed IPC bindings must resolve to the same
-    # runtime as PyTorch, even when another extension loads a second HIP.
-    for lib in (ops._hip(), _hip()):
-        current = ctypes.c_int(-1)
-        if (
-            ctypes.cast(lib.hipGetDevice, ctypes.c_void_p).value != expected
-            or lib.hipGetDevice(ctypes.byref(current))
-            or current.value != selected
-            or lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
-        ):
-            raise RuntimeError("TP4 IPC runtime, device or stream mismatch")
+    lib = ops.ipc_runtime()
+    current = ctypes.c_int(-1)
+    if (
+        ctypes.cast(lib.hipGetDevice, ctypes.c_void_p).value != expected
+        or lib.hipGetDevice(ctypes.byref(current))
+        or current.value != selected
+        or lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
+    ):
+        raise RuntimeError("TP4 IPC runtime, device or stream mismatch")
     sample = torch.empty((320, 6144), dtype=torch.bfloat16, device=device)
-    _alloc_handle(sample.data_ptr())
+    ops.allocation_handle(sample.data_ptr())
 
 
-def _open_handle(raw: bytes) -> int:
-    hip = _hip()
-    h = _IpcHandle()
-    ctypes.memmove(ctypes.addressof(h), raw, len(raw))
-    ptr = ctypes.c_void_p()
-    rc = hip.hipIpcOpenMemHandle(ctypes.byref(ptr), h, 1)  # lazy peer access
-    if rc:
-        raise RuntimeError(f"hipIpcOpenMemHandle failed: {rc}")
-    return ptr.value
-
-
-def exchange(obj, rank: int, group) -> list:
-    """Every rank's ``obj`` (broadcasts on the CPU group: all_gather_object fails
-    on gloo under inference mode)."""
-    out = [[None] for _ in range(WORLD)]
-    out[rank][0] = obj
-    ranks = sorted(dist.get_process_group_ranks(group=group))
-    for i, r in enumerate(ranks):
-        dist.broadcast_object_list(out[i], src=r, group=group, device="cpu")
-    return [o[0] for o in out]
-
-
-class ArNormComm:
+class ArNormComm(GraphInputs):
     def __init__(self, rank: int, group, device: torch.device):
-        self.rank, self.group, self.device = rank, group, device
+        super().__init__(rank, group, device)
         ptr, handle = ipc.allocate_guarded(_c.BUF_BYTES)
-        peers = exchange(handle, rank, group)
+        peers = ipc.exchange(handle, rank, group)
         self.bufs = [
             ptr if r == rank else ipc.open_guarded(peers[r]) for r in range(WORLD)
         ]
-        flags = torch.as_tensor(_DevicePointer(ptr, _c.FLAG_BYTES), device=device)
+        flags = torch.as_tensor(ipc.DeviceBytes(ptr, _c.FLAG_BYTES), device=device)
         flags.zero_()
         self.counts = torch.zeros(_c.MAX_ROWS, dtype=torch.int32, device=device)
-        self.table = torch.zeros((MAX_ENTRIES, WORLD), dtype=torch.int64, device=device)
-        self._inputs: list[int] = []  # this rank's input address per table row
-        self._filled = 0
-        self._opened: dict[bytes, int] = {}
-        self.capturing = False
         ipc.prepare(rank, self.bufs, device, -ipc.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
@@ -215,58 +137,6 @@ class ArNormComm:
             guarded=(self.bufs,),
             borrowed=self._opened,
         )
-
-    @contextlib.contextmanager
-    def capture(self):
-        """Around graph capture (every rank, same captures): the fused calls
-        recorded inside take table rows, filled when it exits."""
-        self.capturing = True
-        try:
-            yield
-        finally:
-            self.capturing = False
-            self.register_graph_buffers()
-
-    def _row(self, x: torch.Tensor) -> int:
-        n = len(self._inputs)
-        assert n < MAX_ENTRIES, "allreduce_add_rmsnorm: address table full"
-        self._inputs.append(x.data_ptr())
-        return self.table.data_ptr() + n * WORLD * 8
-
-    def register_graph_buffers(self) -> None:
-        """Fill the rows taken since the last call with the 4 ranks' input
-        addresses (a collective: the ranks captured the same calls in order)."""
-        new = self._inputs[self._filled :]
-        counts = exchange(len(new), self.rank, self.group)
-        assert len(set(counts)) == 1, (
-            f"allreduce_add_rmsnorm: captured calls differ {counts}"
-        )
-        if not new:
-            return
-        handles: list[bytes] = []
-        index: dict[int, int] = {}
-        metas = []
-        for p in new:
-            base, raw = _alloc_handle(p)
-            if base not in index:
-                index[base] = len(handles)
-                handles.append(raw)
-            metas.append((index[base], p - base))
-        every = exchange((handles, metas), self.rank, self.group)
-        rows = torch.empty((len(new), WORLD), dtype=torch.int64)
-        for r, (hs, ms) in enumerate(every):
-            if r == self.rank:
-                rows[:, r] = torch.tensor(new, dtype=torch.int64)
-                continue
-            bases = []
-            for raw in hs:
-                if raw not in self._opened:
-                    self._opened[raw] = _open_handle(raw)
-                bases.append(self._opened[raw])
-            rows[:, r] = torch.tensor([bases[i] + off for i, off in ms])
-        self.table[self._filled : self._filled + len(new)].copy_(rows)
-        torch.cuda.synchronize(self.device)
-        self._filled += len(new)
 
 
 class SlotsArNormComm:
@@ -281,7 +151,7 @@ class SlotsArNormComm:
         ptr, handle = ipc.allocate_guarded(
             _slots4_1x.ONESHOT_BUF_BYTES + ipc.PREFIX + _slots4_stream.STREAM_BUF_BYTES
         )
-        peers = exchange(handle, rank, group)
+        peers = ipc.exchange(handle, rank, group)
         self.bufs = [
             ptr if r == rank else ipc.open_guarded(peers[r]) for r in range(WORLD)
         ]

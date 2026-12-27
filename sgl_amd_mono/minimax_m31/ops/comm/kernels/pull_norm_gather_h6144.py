@@ -27,6 +27,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
+from ...common import hip_runtime as ops
 from ...common import peers as ipc
 from ...common.device import (
     _codes,
@@ -41,7 +42,7 @@ from ...common.device import (
 from ...common.h6144_layout import H, _scale_off
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...norm.kernels.add_mxfp8 import _block_sum
-from ..pull_host import WORLD, _alloc_pool, _open_pool, exchange, ops
+from ..pull_host import WORLD
 from .pull import SYS, _flag_read
 from .shared import _flag_add, _sel4
 
@@ -396,11 +397,11 @@ class NormAllGatherComm:
         self.pullers, self.stagers, self.parts = pullers, stagers, parts
         self.scale_off = max_rows * H
         self.stride = self.scale_off + max_rows * (H // 32)
-        ptr, handle, self.pool = _alloc_pool(2 * self.stride, device)
+        ptr, handle, self.pool = ops.allocate_pool(2 * self.stride, device)
         flag, fh = ops.allocate_shared_buffer_and_handle(FLAG_BYTES + ipc.GUARD_BYTES)
-        peers = exchange((handle, fh), rank, WORLD, group)
+        peers = ipc.exchange((handle, fh), rank, group)
         self.pointers = [
-            ptr if r == rank else _open_pool(h, device)
+            ptr if r == rank else ops.open_pool(h, device)
             for r, (h, _) in enumerate(peers)
         ]
         self.flags = [

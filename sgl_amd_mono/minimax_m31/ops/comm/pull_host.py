@@ -15,8 +15,6 @@ suffice: a rank writes slot ``k`` for phase ``c + 2`` only after its phase
 does after its own pull of phase ``c`` (the previous use of slot ``k``) finished.
 """
 
-import ctypes
-import functools
 import logging
 import math
 
@@ -25,7 +23,6 @@ import torch.distributed as dist
 
 from ..common import hip_runtime as ops
 from ..common import peers as ipc
-from ..common.hip_runtime import load_hip_runtime
 from ..common.launch import run_compiled
 from .kernels import pull as _kernel
 
@@ -34,77 +31,6 @@ logger = logging.getLogger(__name__)
 WORLD = _kernel.WORLD
 SLOTS = 2
 _ALIGN = 256
-
-
-class _IpcHandle(ctypes.Structure):
-    _fields_ = [("reserved", ctypes.c_char * 64)]
-
-
-@functools.cache
-def _hip():
-    lib = load_hip_runtime()
-    lib.hipMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
-    lib.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_IpcHandle), ctypes.c_void_p]
-    lib.hipIpcOpenMemHandle.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        _IpcHandle,
-        ctypes.c_uint,
-    ]
-    return lib
-
-
-class _DevicePointer:
-    """A device allocation as torch sees it (``torch.as_tensor`` wraps it)."""
-
-    def __init__(self, ptr: int, nbytes: int):
-        self.__cuda_array_interface__ = {
-            "data": (ptr, False),
-            "shape": (nbytes,),
-            "typestr": "|u1",
-            "strides": None,
-            "version": 3,
-        }
-
-
-def _alloc_pool(nbytes: int, device: torch.device) -> tuple[int, bytes, torch.Tensor]:
-    """A hipMalloc pool (coarse-grained, released with the
-    process) -> (pointer, IPC handle bytes, the pool as a uint8 tensor)."""
-    hip = _hip()
-    ptr = ctypes.c_void_p()
-    with torch.cuda.device(device):
-        rc = hip.hipMalloc(ctypes.byref(ptr), nbytes)
-    assert rc == 0, f"hipMalloc({nbytes}) failed: {rc}"
-    handle = _IpcHandle()
-    rc = hip.hipIpcGetMemHandle(ctypes.byref(handle), ptr)
-    assert rc == 0, f"hipIpcGetMemHandle failed: {rc}"
-    pool = torch.as_tensor(_DevicePointer(ptr.value, nbytes), device=device)
-    assert pool.data_ptr() == ptr.value
-    # the raw 64 bytes (a c_char field reads back only up to its first NUL)
-    raw = ctypes.string_at(ctypes.addressof(handle), ctypes.sizeof(handle))
-    return ptr.value, raw, pool
-
-
-def _open_pool(handle: bytes, device: torch.device) -> int:
-    hip = _hip()
-    ptr = ctypes.c_void_p()
-    h = _IpcHandle()
-    assert len(handle) == ctypes.sizeof(h)
-    ctypes.memmove(ctypes.addressof(h), handle, len(handle))
-    with torch.cuda.device(device):
-        rc = hip.hipIpcOpenMemHandle(ctypes.byref(ptr), h, 1)  # lazy peer access
-    assert rc == 0, f"hipIpcOpenMemHandle failed: {rc}"
-    return ptr.value
-
-
-def exchange(obj, rank: int, world: int, group) -> list:
-    """Every rank's ``obj`` (broadcasts: ``all_gather_object`` is unavailable on
-    gloo under inference mode, which the profile run enters)."""
-    out = [[None] for _ in range(world)]
-    out[rank][0] = obj
-    ranks = sorted(dist.get_process_group_ranks(group=group))
-    for i, r in enumerate(ranks):
-        dist.broadcast_object_list(out[i], src=r, group=group, device="cpu")
-    return [o[0] for o in out]
 
 
 class Pools:
@@ -125,13 +51,13 @@ class Pools:
         self.group = group
         self.sets, self.slot_bytes = sets, slot_bytes
         nbytes = sets * SLOTS * slot_bytes
-        ptr, handle, self.pool = _alloc_pool(nbytes, device)
+        ptr, handle, self.pool = ops.allocate_pool(nbytes, device)
         flag_ptr, flag_handle = ops.allocate_shared_buffer_and_handle(
             max(_ALIGN, sets * _kernel.FLAG_STRIDE)
         )
-        peers = exchange((handle, flag_handle), rank, world, group)
+        peers = ipc.exchange((handle, flag_handle), rank, group)
         self.pool_ptrs = [
-            ptr if r == rank else _open_pool(h, device)
+            ptr if r == rank else ops.open_pool(h, device)
             for r, (h, _) in enumerate(peers)
         ]
         self.flag_ptrs = [

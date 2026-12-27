@@ -149,7 +149,8 @@ class DecoderArNorm:
 
 def peer_blocker(group, device, local_error=None):
     """Reach the same decision on every peer before opening any mappings."""
-    from .reduce_residual_host import check_ipc, exchange
+    from ..common.peers import exchange
+    from .reduce_residual_host import check_ipc
 
     if dist.get_world_size(group) != 4:
         return "the residual reduction requires four ranks"

@@ -8,7 +8,7 @@ import torch.distributed as dist
 from ..common import hip_runtime as ops
 from ..common import peers
 from ..common.launch import run_compiled
-from .reduce_residual_host import exchange
+from ..common.peers import exchange
 
 
 def prepare(linear, rank, group):
