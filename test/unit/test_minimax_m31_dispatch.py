@@ -76,7 +76,8 @@ def test_reject_overlap_and_keep_gaps_on_original_layout(monkeypatch):
     assert mxfp8.covers(key.n, key.k, row.last)
     weight = torch.empty((key.n, key.k), dtype=torch.float8_e4m3fn, device="meta")
     scale = torch.empty((key.n, key.k // 32), dtype=torch.uint8, device="meta")
-    assert not gemm.preshuffle_mxfp8_weight_(weight, scale)
+    result = gemm.prepare_mxfp8_linear(weight, scale, max_rows=32, inplace=True)
+    assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result
 
 
 def test_one_row_override_does_not_change_another_mode(monkeypatch):

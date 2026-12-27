@@ -284,18 +284,6 @@ def _weight_blocker(weight, weight_scale):
     return None
 
 
-def preshuffle_mxfp8_weight_(weight: torch.Tensor, weight_scale: torch.Tensor) -> bool:
-    """``preshuffle_mxfp8_weight`` in place (the tensors keep their storage). False, and
-    nothing changed, when the weight is not an E4M3 [N, K] with E8M0 [N, K / 32] scales of
-    a shape the table has rows for (bf16 out)."""
-    if _weight_blocker(weight, weight_scale) is not None:
-        return False
-    w_sh, s_sh = preshuffle_mxfp8_weight(weight, weight_scale)
-    weight.copy_(w_sh)
-    weight_scale.copy_(s_sh)
-    return True
-
-
 def mxfp8_e4m3_quantize_aiter(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -991,7 +979,6 @@ __all__ = [
     "prequant_buffers",
     "prequant_code_tile_rows",
     "preshuffle_mxfp8_weight",
-    "preshuffle_mxfp8_weight_",
     "tuned_shapes",
     "warmup_mxfp8_gemm_weight",
 ]

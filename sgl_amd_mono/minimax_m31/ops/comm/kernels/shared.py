@@ -4,7 +4,6 @@
 
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
-from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -21,20 +20,6 @@ def _add_ftz(a, b):
 
 def _block_sum6(w):
     return ((w[0] + w[3]) + (w[1] + w[4])) + (w[2] + w[5])
-
-
-def _dpp_i(v, ctrl):
-    return fx.Int32(
-        _rocdl_ops.update_dpp(
-            T.i32,
-            _llvm.mlir_undef(T.i32),
-            fx.as_ir_value(fx.Int32(v)),
-            ctrl,
-            0xF,
-            0xF,
-            True,
-        )
-    )
 
 
 def _flag_add(addr_i64, v):

@@ -70,8 +70,9 @@ def test_uncovered_local_shape_preserves_checkpoint_bytes():
     weights = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     scales = torch.arange(256 * 4, dtype=torch.uint8).view(256, 4)
     original = weights.clone(), scales.clone()
-    assert not linear.preshuffle_mxfp8_weight_(
-        weights.view(torch.float8_e4m3fn), scales
+    result = linear.prepare_mxfp8_linear(
+        weights.view(torch.float8_e4m3fn), scales, max_rows=1, inplace=True
     )
+    assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result
     assert torch.equal(weights, original[0])
     assert torch.equal(scales, original[1])
