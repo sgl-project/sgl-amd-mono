@@ -61,6 +61,20 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   this layout, and copy the nearest existing model rather than starting blank
   (`deepseek_v41/` splits a layer into two launches, `glm53/` and `glm53_flash/`
   run a whole layer as one).
+- A **standalone operator** replaces one SGLang op without the monokernel and lives in
+  `<model>/ops/<family>/`. SGLang calls only the `prepare_<op>` functions the family's
+  `__init__.py` lists and holds the `Prepared` handle they return
+  (`common/operators.py`), never a kernel module. The module beside `__init__.py` holds
+  the schedule and picks the kernel from the call's shapes; `kernels/` holds the device
+  code and is imported on the first launch.
+  - `prepare_<op>` refuses before it changes a weight. After packing, errors propagate:
+    another backend would read the packed bytes wrongly.
+  - Serve all row counts with one parameterized builder. Add a second builder only for a
+    range where it measurably wins, and give the reason in that `Rows` entry.
+  - Import buffer and wave helpers from `common/ops.py`, FlyDSL and AITER. Do not copy
+    them into the package.
+  - Its reference and cases go in `test/kernels/<model>/<family>/<op>/`. The reference is
+    plain PyTorch and does not import this package.
 - The HIP device runtime every model shares is `common/`: the guard
   (`guard.py`), epochs, the mailbox and synchronization (`sync.py`), peer memory
   (`peer.py`), the plan and kernel cache key (`plan.py`), timeline stamps.
