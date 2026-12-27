@@ -42,39 +42,26 @@ def compile_moe_gemm12_mxfp4_h6144_i768(
         n_tokens: picks GEMM2's row-probe form (``bm`` 128).
         adaptive: GEMM2's adaptive chunks (``bm`` 128); the device-selected split also gives the number of
             counter-reset consumers.
-        epilogue_groups: GEMM2 also skips each wave's wholly padded 16-row epilogue groups (``bm`` 256,
-            ``gemm2_a4w4_bm256``).
+        epilogue_groups: GEMM2 skips fully padded groups of 16 rows at ``bm=256``.
     """
     keyed = key_tuple(locals(), SOURCES)
     from .gemm1_a4w4_half_rows import compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1
+    from .gemm2_a4w4 import build_tile
 
     k1 = _compile_g1(
         E=E, BLOCK_M=bm, signal=True, w13_nt=bm == 128 and n_tokens <= 1536
     )
     n_ready = getattr(k1, "ready_per_block", k1.n_tiles_n * 4)
-    if bm == 128:
-        from .gemm2_a4w4_bm128 import build_tile
-
-        tile2, lds2, suffix = build_tile(
-            E=E,
-            topk=topk,
-            n_tokens=n_tokens,
-            n_split=n_split,
-            adaptive=adaptive,
-            wait_for=n_ready,
-        )
-    else:
-        assert bm == 256
-        from .gemm2_a4w4_bm256 import compile_moe_gemm2_mxfp4_h6144_i768 as down
-
-        k2 = down(
-            E=E,
-            topk=topk,
-            wait_for=n_ready,
-            n_split=n_split,
-            group_skip=epilogue_groups,
-        )
-        tile2, lds2, suffix = k2.tile, k2.lds_bytes, ""
+    tile2, lds2, suffix = build_tile(
+        E=E,
+        topk=topk,
+        bm=bm,
+        n_tokens=n_tokens,
+        n_split=n_split,
+        adaptive=adaptive,
+        wait_for=n_ready,
+        epilogue_groups=epilogue_groups,
+    )
     N_CTAS = k1.n_ctas
     t1, s1 = k1.lds_bytes
     t2, s2, stg, n_sids = lds2
