@@ -664,6 +664,7 @@ def compile_projection(n: int, K: int, grid_max: int = 256, *, single=False):
         stream: fx.Stream,
     ):
         """Launch a contiguous span of output tiles in XCD order."""
+        _ = keyed
         grid_x = _min(n_work, fx.Int32(GRID_MAX))
         kernel_gemm(
             A, B_T, C, A_scale, B_scale, c_m, c_n, tile_off, n_work,

@@ -22,7 +22,7 @@ SOURCES = kernel_sources(__name__)
 
 
 def compile_projection(tiles: int, transpose: bool):
-    key = key_tuple(locals(), SOURCES)
+    keyed = key_tuple(locals(), SOURCES)
     assert tiles in (1, 2) and N % 64 == 0 and K == 256
     words = tiles * 16 * 32
 
@@ -117,7 +117,7 @@ def compile_projection(tiles: int, transpose: bool):
         rows: fx.Int32,
         stream: fx.Stream,
     ):
-        _ = key
+        _ = keyed
         project(state, weight, out, rows).launch(
             grid=(N // 64, 1, 1), block=(256, 1, 1), stream=stream
         )
