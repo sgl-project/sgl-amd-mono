@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Preserve the query tile boundaries of the gfx950 dispatch table."""
+"""Unsupported queries stay on the engine's ordinary attention path."""
 
-from sgl_amd_mono.minimax_m31.ops.attention import prefill as host
+import torch
+
+from sgl_amd_mono.minimax_m31.ops.attention.sparse import SparseAttention
 
 
-def test_prefill_tile_boundaries():
-    for first, last, expected in (
-        (1, 256, host._walk),
-        (257, 512, host._two),
-        (513, 1025, host._shared),
-        (1026, 1536, host._three),
-        (1537, 32768, host._four),
-    ):
-        assert host._variant(first) is expected
-        assert host._variant(last) is expected
+def test_short_and_oversized_queries_decline_before_reading_metadata():
+    for rows in (0, 1024, 1536, 32769):
+        q = torch.empty((rows, 16, 128), device="meta")
+        reason = SparseAttention._check(q, None, None, None, None, None, None)
+        assert "query count" in reason

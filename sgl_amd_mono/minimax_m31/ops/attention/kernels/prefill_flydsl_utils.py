@@ -6,7 +6,6 @@ dequants and the output epilogue."""
 import flydsl.expr as fx
 from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import range_constexpr
 from flydsl.expr import rocdl as _rocdl
@@ -89,33 +88,9 @@ def _e4m3x2_f16(word, hi):
     )
 
 
-def _v_e4m3x2_f16(word, hi):
-    """``_e4m3x2_f16`` with NaN mapped to -448 (MaxNum; finite E4M3 scales are >= -448): unwritten V tails."""
-    return Vec(
-        _arith.MaxNumFOp(
-            fx.as_ir_value(_e4m3x2_f16(word, hi)),
-            fx.as_ir_value(Vec.filled(2, -448.0, fx.Float16)),
-        ).result
-    )
-
-
 def _q_f16(v):
     """Four dwords of bf16 pairs -> fp16 pairs (exact for |q| in [2^-17, 65504])."""
     return Vec(v).bitcast(fx.BFloat16).to(fx.Float32).to(fx.Float16).bitcast(fx.Int32)
-
-
-def _p_f16x_usub(pk):
-    """``_p_f16x`` as usub.sat(b, 98 << 7) x 8 per half: the same bits modulo 2^16."""
-    v = Vec.from_elements([fx.Int32(pk)], fx.Int32).bitcast(fx.Int16)
-    r = _llvm.call_intrinsic(
-        Vec.make_type(2, fx.Int16),
-        "llvm.usub.sat.v2i16",
-        [fx.as_ir_value(v), fx.as_ir_value(Vec.filled(2, 98 << 7, fx.Int16))],
-        [],
-        [],
-    )
-    r = _arith.MulIOp(r, fx.as_ir_value(Vec.filled(2, 8, fx.Int16))).result
-    return Vec(r).bitcast(fx.Int32)[0]
 
 
 def _mfma_f16(a4, b4, acc):
@@ -179,13 +154,8 @@ def _load_page(
     return raw
 
 
-def _dequant_f16(raw, v_scale_f16=_e4m3x2_f16):
-    """K frags kf[st][ks] and V^T frags vf[dt] of a page as exact fp16 (4 dwords of fp16 pairs each).
-
-    Args:
-        raw: the page's dwords from ``_load_page``.
-        v_scale_f16: the V scale conversion (``_v_e4m3x2_f16`` maps a NaN tail scale to a finite one).
-    """
+def _dequant_f16(raw):
+    """Convert a page's K and transposed V fragments to FP16 pairs."""
     kf = []
     for st in range_constexpr(2):
         ksc = _e4m3x2_f16(raw[8], st == 1)  # row st: groups 2 g, 2 g + 1
@@ -206,8 +176,8 @@ def _dequant_f16(raw, v_scale_f16=_e4m3x2_f16):
     vs = []
     for h in range_constexpr(2):
         vs += [
-            v_scale_f16(raw[17 + h], False),
-            v_scale_f16(raw[17 + h], True),
+            _e4m3x2_f16(raw[17 + h], False),
+            _e4m3x2_f16(raw[17 + h], True),
         ]
     # V^T frag dt (dim 8 n + dt): data byte i of its dword holds key slots 2 i, 2 i + 1, the operand's fp16 pair
     vf = [
@@ -223,17 +193,9 @@ def _dequant_f16(raw, v_scale_f16=_e4m3x2_f16):
     return kf, vf
 
 
-def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack, quant):
-    """Store lane (n, g)'s output row piece: dims [32 g, 32 g + 32) of head ``kvh`` * 16 + n of token ``tok``.
-
-    Args:
-        words: the 16 bf16-pair dwords (``words[e][j]``: dims 8 (4 g + e) + 2 j, + 1).
-        pack: the MXFP8 quant (the lane's 32 dims are one group) as sequence-parallel
-            rows to ``arg_pack``.
-        quant: the MXFP8 codes row-major to ``arg_out``, the scales AITER-shuffled to ``arg_pack``.
-    Otherwise the bf16 row goes to ``arg_out``.
-    """
-    if pack or quant:
+def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack):
+    """Write BF16 or packed MXFP8 rows directly into the TP exchange."""
+    if pack:
         mag = Vec.filled(2, 0x0080, fx.Int16)
         for e in range_constexpr(4):
             for j in range_constexpr(4):
@@ -267,55 +229,26 @@ def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack, qua
                     )
                 )
             dws.append(dst.bitcast(fx.Int32)[0])
-        if quant:
-            k_row = i32_H * D
-            head = kvh * HG + n
-            qcr = buffer_ops.create_buffer_resource_from_addr(
-                arg_out, num_records_bytes=fx.Int64(i32_T) * fx.Int64(k_row)
-            )
-            q_off = (tok * k_row + head * D + g * 32) // 4
-            for h in range_constexpr(2):
-                val = Vec.from_elements(dws[4 * h : 4 * h + 4], fx.Int32)
-                buffer_ops.buffer_store(val, qcr, q_off + h * 4, mask=tok < i32_T)
-            # AITER scales: [M / 32, K / 256, 4, 16, 2, 2]
-            gi = head * 4 + g
-            s_off = (
-                (
-                    (((tok // 32) * (k_row // 256) + gi // 8) * 4 + gi % 4) * 16
-                    + tok % 16
-                )
-                * 2
-                + (gi % 8) // 4
-            ) * 2 + (tok % 32) // 16
-            rows32 = (i32_T + 31) // 32 * 32
-            qsr = buffer_ops.create_buffer_resource_from_addr(
-                arg_pack,
-                num_records_bytes=fx.Int64(rows32) * fx.Int64(k_row // 32),
-            )
+        row_dw = i32_H * (PACK_ROW_PER_HEAD // 4)
+        pack_bytes = fx.Int64(i32_T) * fx.Int64(i32_H) * PACK_ROW_PER_HEAD
+        packr = buffer_ops.create_buffer_resource_from_addr(
+            arg_pack, num_records_bytes=pack_bytes
+        )
+        p_row = tok * row_dw + (kvh * HG + n) * (D // 4) + g * 8
+        for h in range_constexpr(2):
+            val = Vec.from_elements(dws[4 * h : 4 * h + 4], fx.Int32)
             buffer_ops.buffer_store(
-                sb.to(fx.Int32).to(fx.Int8), qsr, s_off, mask=tok < i32_T
+                val, packr, p_row + h * 4, mask=tok < i32_T, cache_modifier=2
             )
-        else:
-            row_dw = i32_H * (PACK_ROW_PER_HEAD // 4)
-            pack_bytes = fx.Int64(i32_T) * fx.Int64(i32_H) * PACK_ROW_PER_HEAD
-            packr = buffer_ops.create_buffer_resource_from_addr(
-                arg_pack, num_records_bytes=pack_bytes
-            )
-            p_row = tok * row_dw + (kvh * HG + n) * (D // 4) + g * 8
-            for h in range_constexpr(2):
-                val = Vec.from_elements(dws[4 * h : 4 * h + 4], fx.Int32)
-                buffer_ops.buffer_store(
-                    val, packr, p_row + h * 4, mask=tok < i32_T, cache_modifier=2
-                )
-            # the head's four scale bytes: one dword after the codes
-            sdw = _xlane4_or(sb.to(fx.Int32) << (g * 8))
-            buffer_ops.buffer_store(
-                sdw,
-                packr,
-                tok * row_dw + i32_H * (D // 4) + kvh * HG + n,
-                mask=(tok < i32_T) & (g == 0),
-                cache_modifier=2,
-            )
+        # the head's four scale bytes: one dword after the codes
+        sdw = _xlane4_or(sb.to(fx.Int32) << (g * 8))
+        buffer_ops.buffer_store(
+            sdw,
+            packr,
+            tok * row_dw + i32_H * (D // 4) + kvh * HG + n,
+            mask=(tok < i32_T) & (g == 0),
+            cache_modifier=2,
+        )
     else:
         outr = buffer_ops.create_buffer_resource_from_addr(
             arg_out,

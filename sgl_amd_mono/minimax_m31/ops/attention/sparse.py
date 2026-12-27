@@ -157,16 +157,15 @@ class SparseAttention:
     def warm_up(self):
         _warm_decode(self.device, self.cache_type)
         index_prefill_top16.warm_up(self.device, 1)
-        seed = torch.empty(0, device=self.device)
-        for packed in (False, True):
-            args, kwargs = prefill._inputs((packed, True, self.device.index), 8, seed)
-            prefill.nvfp4_sparse_prefill(*args, **kwargs)
+        prefill.warm_up(self.device)
 
     def blocker(self, q, k, v, top, slots, which, seq, workspace, scale, *, dst=None):
         return self._check(q, main_slab(k, v), top, slots, which, seq, workspace)
 
     @staticmethod
     def _check(q, source, top, slots, which, seq, workspace):
+        if not prefill.MIN_ROWS <= q.size(0) <= prefill.MAX_ROWS:
+            return "query count outside the long prefill kernel range"
         _, _, _, req, pos, span = workspace.meta
         if source is None or not (
             slots.dtype in (torch.int32, torch.int64)
@@ -225,8 +224,6 @@ class SparseAttention:
             scale,
             out,
             pack_out=dst,
-            compute_dtype="fp16",
-            lazy_rescale=True,
         )
         return out if dst is None else dst
 

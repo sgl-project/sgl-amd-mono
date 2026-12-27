@@ -1,13 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cover the five TP4 prefill tiles and both output layouts."""
+"""Exercise the first partial workgroup and both served output layouts."""
 
-CASES = {
-    "walk": (7, False),
-    "pair": (257, False),
-    "shared": (513, True),
-    "triple": (1026, False),
-    "quad": (1537, True),
-}
+CASES = {"bf16": (1537, False), "packed": (2048, True)}
 
 
 def check(case):
@@ -32,8 +26,7 @@ def check(case):
     positions = torch.arange(n, device="cuda", dtype=torch.int32) % 128
     out = torch.full_like(q, float("nan"))
     dst = torch.zeros((n, 2112), dtype=torch.uint8, device="cuda") if pack else None
-    # Isolate each launcher from compile-only warmup of unrelated tile sizes.
-    nvfp4_sparse_prefill.__wrapped__(
+    nvfp4_sparse_prefill(
         q,
         kv,
         top,
@@ -44,8 +37,6 @@ def check(case):
         128**-0.5,
         out,
         pack_out=dst,
-        compute_dtype="fp16",
-        lazy_rescale=True,
     )
     if pack:
         assert torch.isnan(out).all()
