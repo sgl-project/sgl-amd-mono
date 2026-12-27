@@ -113,7 +113,6 @@ def compile_score_prefill_shared(heads: int):
     keyed = key_tuple(locals(), SOURCES)
     assert heads in (1, 2, 4)
     H = heads
-    MQ = 1
     ROWS_PER_WAVE = 32
     TILE_Q = NW * ROWS_PER_WAVE
     KS = 2
@@ -251,10 +250,7 @@ def compile_score_prefill_shared(heads: int):
                     return [fx.Int32(x) for x in Vec(r.load())]
 
                 def dequant_step(raw, buf, s):
-                    """k-step s of this wave's token tile -> buffer buf. Exact: dims
-                    64 h + 8 s .. +7 = code dword s, group scale 4 h + s // 2; fp8:
-                    dims 64 h + 32 s .. +31 = code dwords 4 s .. +3, groups 4 h +
-                    2 s, + 1"""
+                    """Unpack the wave's 32-channel fragment using two E4M3 scales."""
                     scl = _cvt_fp8x2_f16(raw[8], s == 1)
                     sv = [
                         Vec.from_elements([scl[g], scl[g]], fx.Float16) for g in (0, 1)
@@ -274,43 +270,32 @@ def compile_score_prefill_shared(heads: int):
 
                 mfma = _mfma_fp8_32x32x64
 
-                # this wave's query rows (request-local): row0 + wave*64 + 32 m + r32 = token * H + head; rows past
-                # q_len * H are zero and never stored
-                rows = [row0 + wave * ROWS_PER_WAVE + 32 * m + r32 for m in range(MQ)]
-                qpos = [prefix + rw // H for rw in rows]  # absolute query positions
-                # Q B operands: lane (r32, h), dims 64 h .. +63
-                qf = []
-                for m in range_constexpr(MQ):
-                    qrow = (seq_start * H + rows[m]) * D
-                    d = []
-                    for i in range_constexpr(4):
-                        v = Vec(
-                            buffer_ops.buffer_load(
-                                qr,
-                                (qrow + h * 64 + i * 16) // 4,
-                                vec_width=4,
-                                dtype=fx.Int32,
-                                mask=rows[m] < q_rows,
-                            )
+                # Each wave scores 32 queries. Rows past q_rows never write to the output.
+                row = row0 + wave * ROWS_PER_WAVE + r32
+                qpos = prefix + row // H
+                qrow = (seq_start * H + row) * D
+                d = []
+                for i in range_constexpr(4):
+                    v = Vec(
+                        buffer_ops.buffer_load(
+                            qr,
+                            (qrow + h * 64 + i * 16) // 4,
+                            vec_width=4,
+                            dtype=fx.Int32,
+                            mask=row < q_rows,
                         )
-                        d += [fx.Int32(v[e]) for e in range_constexpr(4)]
-                    qf.append(
-                        [
-                            Vec.from_elements(d[8 * s : 8 * s + 8], fx.Int32)
-                            for s in range(KS)
-                        ]
                     )
+                    d += [fx.Int32(v[e]) for e in range_constexpr(4)]
+                qf = [
+                    Vec.from_elements(d[8 * s : 8 * s + 8], fx.Int32) for s in range(KS)
+                ]
 
                 zero16 = fx.Vector.filled(16, 0.0, fx.Float32)
                 neg_inf = fx.Float32(float("-inf"))
                 sent_init = fx.Float32(SENTINEL_INIT)
                 sent_local = fx.Float32(SENTINEL_LOCAL)
-                st_tok = [rw // H for rw in rows]
-                st_out = [
-                    (rw % H) * i32_hs + (seq_start + t) * i32_S
-                    for rw, t in zip(rows, st_tok)
-                ]
-                st_nb = [qp // BLK + 1 for qp in qpos]  # the row's causal blocks
+                st_out = (row % H) * i32_hs + (seq_start + row // H) * i32_S
+                st_nb = qpos // BLK + 1  # the row's causal blocks
 
                 # the wave's first query position: blocks ending at or before it
                 # need no causal mask
@@ -333,39 +318,36 @@ def compile_score_prefill_shared(heads: int):
                     """Scores of block blk (fragments in buffer buf) for this wave's
                     rows (``masked``: the causal mask, a block on the diagonal);
                     dequantizes raw_next into the other buffer meanwhile"""
-                    runs = [neg_inf] * MQ
+                    best = neg_inf
                     jobs = [(n, s) for n in range(NT) for s in range(KS)]
                     ring = [None] * len(jobs)
                     for j in range_constexpr(RING - 1):
                         ring[j] = read_frag(buf, *jobs[j])
                     for n in range_constexpr(NT):
-                        accs = [zero16] * MQ
+                        score = zero16
                         for s in range_constexpr(KS):
                             j = n * KS + s
                             if const_expr(j + RING - 1 < len(jobs)):
                                 ring[j + RING - 1] = read_frag(buf, *jobs[j + RING - 1])
                             if const_expr(j % NT == 0):
                                 dequant_step(raw_next, 1 - buf, j // NT)
-                            for m in range_constexpr(MQ):
-                                accs[m] = mfma(ring[j], qf[m][s], accs[m])
+                            score = mfma(ring[j], qf[s], score)
                         base = blk * BLK + 32 * n + 4 * h
-                        for m in range_constexpr(MQ):
-                            if const_expr(masked):
-                                mx = max16_masked(accs[m], qpos[m] - base)
-                            else:
-                                mx = max16(accs[m])
-                            runs[m] = _maxf_nn(runs[m], mx)
-                    for m in range_constexpr(MQ):
-                        v = _xlane_max32(runs[m])
-                        is_local = (blk >= st_nb[m] - i32_local) & (blk < st_nb[m])
-                        is_init = (blk < i32_init) & (blk < st_nb[m])
-                        v = is_local.select(sent_local, is_init.select(sent_init, v))
-                        buffer_ops.buffer_store(
-                            v,
-                            sr,
-                            st_out[m] + blk,
-                            mask=(rows[m] < q_rows) & (h == 0),
-                        )
+                        if const_expr(masked):
+                            mx = max16_masked(score, qpos - base)
+                        else:
+                            mx = max16(score)
+                        best = _maxf_nn(best, mx)
+                    v = _xlane_max32(best)
+                    is_local = (blk >= st_nb - i32_local) & (blk < st_nb)
+                    is_init = (blk < i32_init) & (blk < st_nb)
+                    v = is_local.select(sent_local, is_init.select(sent_init, v))
+                    buffer_ops.buffer_store(
+                        v,
+                        sr,
+                        st_out + blk,
+                        mask=(row < q_rows) & (h == 0),
+                    )
 
                 # prologue: block blk0's fragments in buffer 0, blk0 + 1's raw
                 raw0 = load_raw(blk0)
