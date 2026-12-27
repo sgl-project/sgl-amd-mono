@@ -39,86 +39,26 @@ A poll waits as every plugin wait does (``common.sync._spin`` under the launch's
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T, as_ir_value
 
 from sgl_amd_mono.common.sync import Space, _spin
+
+from .atomics import (
+    load32,
+    load64,
+    load128,
+)
+from .atomics import store16 as store16
+from .atomics import (
+    store32,
+    store64,
+    sync_acquire,
+    sync_release,
+)
 
 POLL_MAX = 12
 
 _SCOPE = {Space.SCRATCH: "agent", Space.PEER: None}
-
-
-def _ptr(addr, i, bits=64):
-    """The global pointer to element i (of ``bits``) of address ``addr``."""
-    at = addr + fx.Int64(i) * (bits // 8)
-    return fx.inttoptr(
-        fx.PointerType.get(
-            T.i64 if bits == 64 else T.i32, fx.AddressSpace.Global, bits // 8
-        ),
-        at,
-    )
-
-
-def store64(addr, i, word, scope):
-    fx.generic_store(
-        _ptr(addr, i), word, memory_order=fx.AtomicOrdering.Monotonic, syncscope=scope
-    )
-
-
-def load64(addr, i, scope):
-    return fx.generic_load(
-        _ptr(addr, i),
-        dtype=fx.Int64,
-        memory_order=fx.AtomicOrdering.Monotonic,
-        syncscope=scope,
-    )
-
-
-def store32(addr, i, word, scope):
-    fx.generic_store(
-        _ptr(addr, i, 32),
-        fx.Int32(word),
-        memory_order=fx.AtomicOrdering.Monotonic,
-        syncscope=scope,
-    )
-
-
-def load32(addr, i, scope):
-    return fx.generic_load(
-        _ptr(addr, i, 32),
-        dtype=fx.Int32,
-        memory_order=fx.AtomicOrdering.Monotonic,
-        syncscope=scope,
-    )
-
-
-def store16(addr, i, v, scope):
-    at = addr + fx.Int64(i) * 2
-    fx.generic_store(
-        fx.inttoptr(fx.PointerType.get(T.bf16, fx.AddressSpace.Global, 2), at),
-        v,
-        memory_order=fx.AtomicOrdering.Monotonic,
-        syncscope=scope,
-    )
-
-
-def load128(addr, i, scope):
-    """Dwords i .. i + 3 (i a multiple of 4): one load-visible at ``scope``."""
-    ptr = _llvm.IntToPtrOp(
-        ir.Type.parse("!llvm.ptr<1>"), as_ir_value(addr + fx.Int64(i) * 4)
-    ).result
-    md = _llvm.MetadataAsValueOp(
-        ir.Attribute.parse(f'#llvm.md_node<#llvm.md_string<"{scope}">>'),
-        results=[ir.Type.parse("!llvm.metadata")],
-    ).result
-    return fx.Vector(
-        _llvm.CallIntrinsicOp(
-            T.vec(4, T.i32), "llvm.amdgcn.av.load.b128.p1", [ptr, md], [], []
-        ).results[0]
-    )
 
 
 def store_dev(addr, i, words):
@@ -139,23 +79,6 @@ def load_dev(addr, i, n=1):
         w = load64(addr + fx.Int64(i) * 4, 0, "agent")
         return fx.Vector.from_elements([fx.Int32(w), fx.Int32(w >> 32)], fx.Int32)
     return load32(addr, i, "agent")
-
-
-def _sync_fence(ordering, scope):
-    """A fence that synchronizes without making anything available or
-    visible."""
-    fence = _llvm.FenceOp(ordering, syncscope=scope)
-    fence.attributes["llvm.mmra"] = ir.Attribute.parse(
-        '#llvm.mmra_tag<"amdgcn-av":"none">'
-    )
-
-
-def sync_release(scope):
-    _sync_fence(_llvm.AtomicOrdering.release, scope)
-
-
-def sync_acquire(scope):
-    _sync_fence(_llvm.AtomicOrdering.acquire, scope)
 
 
 def release(scope):
