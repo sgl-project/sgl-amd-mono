@@ -12,10 +12,23 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...common import buffer_ops
-from ...common.device import bf16x8, max_dpp, maxnum, minnum, pk_bf16
+from ...common.device import (
+    _codes,
+    _e8m0,
+    bf16x8,
+    max_dpp,
+    maxnum,
+    minnum,
+    pk_bf16,
+    rsqrt_rn,
+    seq_sum_sq,
+    swap_xor1,
+    wave_sum_lane63,
+)
 from ...common.h6144_layout import H
+from ...norm.kernels.add_mxfp8 import _block_sum
 from .reduce_residual_common import SYS
-from .shared import sel4
+from .shared import _block_sum6, sel4
 
 ROWB = H * 2  # 12288 B existing IPC slot stride (zero reallocation)
 Q_DW = H // 4  # 1536 dwords = 6144 B plane Q
@@ -329,3 +342,61 @@ def sum4_int8_16_to_f32(local_pair, peers_data, lane, rot, use_e8m0: bool = Fals
         p = int8_b32_finish16(c, lane, use_e8m0)
         s = [s[i] + p[i] for i in range_constexpr(16)]
     return s
+
+
+@flyc.jit
+def norm_quant_rows(
+    part_arr, s_list, wvf, i32_eps, lane, wave, *, six_waves: bool = False
+):
+    """RMSNorm and pack both halves of an INT8 exchange into MXFP8 rows.
+
+    Keep the reference reduction order for each CTA width. The streaming
+    caller owns the fence before its next reuse of the shared partials.
+    """
+    NW = 6 if const_expr(six_waves) else 8
+    R = len(s_list)
+    odd = (lane & 1) == 1
+    q4 = lane % 4
+    acc = [
+        wave_sum_lane63(seq_sum_sq(s_list[r][0] + s_list[r][1]))
+        for r in range_constexpr(R)
+    ]
+    for r in range_constexpr(R):
+        if lane == 63:
+            part_arr[r * NW + wave] = acc[r]
+    fx.gpu.barrier()
+    pieces, scs = [], []
+    for r in range_constexpr(R):
+        partials = [part_arr[r * NW + n] for n in range_constexpr(NW)]
+        rstd = rsqrt_rn(
+            _block_sum6(partials) if const_expr(six_waves) else _block_sum(partials),
+            i32_eps.bitcast(fx.Float32),
+        )
+        codes, sbs = [], []
+        for h in range_constexpr(2):
+            y = [
+                (s_list[r][h][n] * rstd) * (wvf[h][n] + fx.Float32(1.0))
+                for n in range_constexpr(8)
+            ]
+            sb, rescale = _e8m0(y)
+            codes.append(_codes(y, rescale))
+            sbs.append(fx.Int32(sb.to(fx.Int32)))
+        recv = swap_xor1(
+            [odd.select(codes[0][n], codes[1][n]) for n in range_constexpr(2)]
+        )
+        piece = Vec.from_elements(
+            [
+                odd.select(recv[0], codes[0][0]),
+                odd.select(recv[1], codes[0][1]),
+                odd.select(codes[1][0], recv[0]),
+                odd.select(codes[1][1], recv[1]),
+            ],
+            fx.Int32,
+        )
+        swapped = swap_xor1([sbs[1] if odd else sbs[0]])[0]
+        s0 = odd.select(swapped, sbs[0])
+        s1 = odd.select(sbs[1], swapped)
+        sc = (s0 if q4 == 0 else s1).to(fx.Uint8)
+        pieces.append(piece)
+        scs.append(sc)
+    return pieces, scs

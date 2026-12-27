@@ -16,20 +16,13 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
 from ...common.device import (
-    _codes,
-    _e8m0,
     _set_fp16_ovfl,
     bf16x8,
     pk_bf16,
-    rsqrt_rn,
-    seq_sum_sq,
-    swap_xor1,
-    wave_sum_lane63,
 )
 from ...common.h6144_layout import _code_off, _scale_off
 from ...common.launch import PRELOAD_HINTS
 from ...norm.kernels.add_mxfp8 import NT as CODE_NT
-from ...norm.kernels.add_mxfp8 import _block_sum
 from .reduce_residual_common import (
     MAX_ROWS,
     RED_OFF,
@@ -43,11 +36,11 @@ from .reduce_residual_common import (
 from .reduce_residual_int8_b32 import (
     int8_b32_fetch_wave,
     int8_b32_store,
+    norm_quant_rows,
     sum4_int8_to_f32,
 )
 from .reduce_residual_mxfp8 import (
     NT,
-    NW,
     ROWB,
     SLOTS,
     STG_OFF,
@@ -184,53 +177,6 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                     for h in range_constexpr(2)
                 ]
 
-            def _norm_quant_all(part_arr, s_list, wvf):
-                acc = [
-                    wave_sum_lane63(seq_sum_sq(s_list[r][0] + s_list[r][1]))
-                    for r in range_constexpr(R)
-                ]
-                for r in range_constexpr(R):
-                    if lane == 63:
-                        part_arr[r * NW + wave] = acc[r]
-                fx.gpu.barrier()
-                pieces, scs = [], []
-                for r in range_constexpr(R):
-                    rstd = rsqrt_rn(
-                        _block_sum([part_arr[r * NW + n] for n in range_constexpr(NW)]),
-                        i32_eps.bitcast(fx.Float32),
-                    )
-                    codes, sbs = [], []
-                    for h in range_constexpr(2):
-                        y = [
-                            (s_list[r][h][n] * rstd) * (wvf[h][n] + fx.Float32(1.0))
-                            for n in range_constexpr(8)
-                        ]
-                        sb, rescale = _e8m0(y)
-                        codes.append(_codes(y, rescale))
-                        sbs.append(fx.Int32(sb.to(fx.Int32)))
-                    recv = swap_xor1(
-                        [
-                            odd.select(codes[0][n], codes[1][n])
-                            for n in range_constexpr(2)
-                        ]
-                    )
-                    piece = Vec.from_elements(
-                        [
-                            odd.select(recv[0], codes[0][0]),
-                            odd.select(recv[1], codes[0][1]),
-                            odd.select(codes[1][0], recv[0]),
-                            odd.select(codes[1][1], recv[1]),
-                        ],
-                        fx.Int32,
-                    )
-                    swapped = swap_xor1([sbs[1] if odd else sbs[0]])[0]
-                    s0 = odd.select(swapped, sbs[0])
-                    s1 = odd.select(sbs[1], swapped)
-                    sc = (s0 if q4 == 0 else s1).to(fx.Uint8)
-                    pieces.append(piece)
-                    scs.append(sc)
-                return pieces, scs
-
             local = [local_row(r) for r in range_constexpr(R)]
 
             if puller:
@@ -329,7 +275,9 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                         )
                         store_row(res_pk, arg_res + rowoffs[r], oks[r], 0)
                         s_list.append([bf16x8(res_pk[h]) for h in range_constexpr(2)])
-                    pieces, scs = _norm_quant_all(part, s_list, wvf)
+                    pieces, scs = norm_quant_rows(
+                        part, s_list, wvf, i32_eps, lane, wave
+                    )
                     for r in range_constexpr(R):
                         buffer_ops.buffer_store(
                             pieces[r],
@@ -409,7 +357,9 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                     arg_s, num_records_bytes=i64_s_bytes
                 )
                 if const_expr(owned_res):
-                    pieces, scs = _norm_quant_all(part, s_list, wvf)
+                    pieces, scs = norm_quant_rows(
+                        part, s_list, wvf, i32_eps, lane, wave
+                    )
                     for r in range_constexpr(R):
                         dst_rs = buffer_ops.create_buffer_resource_from_addr(
                             mine + RED_OFF + fx.Int64(j0 + r) * ROWB,
@@ -489,7 +439,9 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_int8(
                         [bf16x8(res_pks[r][h]) for h in range_constexpr(2)]
                         for r in range_constexpr(R)
                     ]
-                    pieces, scs = _norm_quant_all(part, s_bf16, wvf)
+                    pieces, scs = norm_quant_rows(
+                        part, s_bf16, wvf, i32_eps, lane, wave
+                    )
                     for r in range_constexpr(R):
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)
                         buffer_ops.buffer_store(

@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops
-from ...common.device import _codes, _e8m0, _set_fp16_ovfl
+from ...common.device import _set_fp16_ovfl
 from ...common.h6144_layout import _code_off, _scale_off
 from ...norm.kernels.add_mxfp8 import NT as CODE_NT
 
@@ -23,10 +23,6 @@ SOURCES = kernel_sources(__name__)
 from ...common.device import (
     bf16x8,
     pk_bf16,
-    rsqrt_rn,
-    seq_sum_sq,
-    swap_xor1,
-    wave_sum_lane63,
     xcd_grid,
     xcd_row,
 )
@@ -35,6 +31,7 @@ from .reduce_residual_common import LINE, SYS, WORLD, _spin, arrive, wait_puller
 from .reduce_residual_int8_b32 import (
     int8_b32_fetch_wave,
     int8_b32_store,
+    norm_quant_rows,
     sum4_int8_to_f32,
 )
 from .reduce_residual_mxfp8 import arrive_wave, local_sum, wait_pullers_wave
@@ -49,7 +46,7 @@ from .reduce_residual_slots4_stream import (
     publish_stream,
     wait_reduced_stream,
 )
-from .shared import _block_sum6, _flag_store, sel4, sub_rows
+from .shared import _flag_store, sel4, sub_rows
 
 
 @flyc.jit
@@ -208,55 +205,12 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                 return (j0 + j * S < q) & (rw0 + j * S < i32_rows)
 
             def _norm_quant_all(part_arr, vals_list, wvf):
-                accs = [
-                    wave_sum_lane63(seq_sum_sq(vals_list[r][0] + vals_list[r][1]))
-                    for r in range_constexpr(S)
-                ]
-                for r in range_constexpr(S):
-                    if lane == 63:
-                        part_arr[r * NW6 + wave] = accs[r]
-                fx.gpu.barrier()
-                pieces, scs = [], []
-                for r in range_constexpr(S):
-                    rstd = rsqrt_rn(
-                        _block_sum6(
-                            [part_arr[r * NW6 + n] for n in range_constexpr(NW6)]
-                        ),
-                        i32_eps.bitcast(fx.Float32),
-                    )
-                    codes, sbs = [], []
-                    for h in range_constexpr(2):
-                        y = [
-                            (vals_list[r][h][n] * rstd) * (wvf[h][n] + fx.Float32(1.0))
-                            for n in range_constexpr(8)
-                        ]
-                        sb, rescale = _e8m0(y)
-                        codes.append(_codes(y, rescale))
-                        sbs.append(fx.Int32(sb.to(fx.Int32)))
-                    recv = swap_xor1(
-                        [
-                            odd.select(codes[0][n], codes[1][n])
-                            for n in range_constexpr(2)
-                        ]
-                    )
-                    piece = Vec.from_elements(
-                        [
-                            odd.select(recv[0], codes[0][0]),
-                            odd.select(recv[1], codes[0][1]),
-                            odd.select(codes[1][0], recv[0]),
-                            odd.select(codes[1][1], recv[1]),
-                        ],
-                        fx.Int32,
-                    )
-                    swapped = swap_xor1([sbs[1] if odd else sbs[0]])[0]
-                    s0 = odd.select(swapped, sbs[0])
-                    s1 = odd.select(sbs[1], swapped)
-                    sc = (s0 if q4 == 0 else s1).to(fx.Uint8)
-                    pieces.append(piece)
-                    scs.append(sc)
+                result = norm_quant_rows(
+                    part_arr, vals_list, wvf, i32_eps, lane, wave, six_waves=True
+                )
                 if const_expr(N_SUB > 1):
                     fx.gpu.barrier()
-                return pieces, scs
+                return result
 
             rot = wave % (WORLD - 1)
             qr = buffer_ops.create_buffer_resource_from_addr(
