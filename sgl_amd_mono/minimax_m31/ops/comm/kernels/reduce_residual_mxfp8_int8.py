@@ -243,7 +243,7 @@ def compile_ar_mxfp8_reg_int8(
                         store_row(res_pk, arg_res + rowoffs[r], oks[r], 0)
                         s_list.append([bf16x8(res_pk[h]) for h in range_constexpr(2)])
                     pieces, scs = norm_quant_rows(
-                        part, s_list, wvf, i32_eps, lane, wave
+                        part, s_list, wvf, i32_eps, lane, wave, odd, q4
                     )
                     for r in range_constexpr(R):
                         buffer_ops.buffer_store(
@@ -310,7 +310,7 @@ def compile_ar_mxfp8_reg_int8(
                     res_pks.append(rp_r)
                 if const_expr(owned_res):
                     pieces, scs = norm_quant_rows(
-                        part, s_list, wvf, i32_eps, lane, wave
+                        part, s_list, wvf, i32_eps, lane, wave, odd, q4
                     )
                     for r in range_constexpr(R):
                         dst_rs = buffer_ops.create_buffer_resource_from_addr(
@@ -364,7 +364,7 @@ def compile_ar_mxfp8_reg_int8(
                         for r in range_constexpr(R)
                     ]
                     pieces, scs = norm_quant_rows(
-                        part, s_bf16, wvf, i32_eps, lane, wave
+                        part, s_bf16, wvf, i32_eps, lane, wave, odd, q4
                     )
                     for r in range_constexpr(R):
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)

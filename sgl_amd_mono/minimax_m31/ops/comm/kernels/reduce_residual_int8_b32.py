@@ -346,7 +346,7 @@ def sum4_int8_16_to_f32(local_pair, peers_data, lane, rot, use_e8m0: bool = Fals
 
 @flyc.jit
 def norm_quant_rows(
-    part_arr, s_list, wvf, i32_eps, lane, wave, *, six_waves: bool = False
+    part_arr, s_list, wvf, i32_eps, lane, wave, odd, q4, *, six_waves: bool = False
 ):
     """RMSNorm and pack both halves of an INT8 exchange into MXFP8 rows.
 
@@ -355,8 +355,6 @@ def norm_quant_rows(
     """
     NW = 6 if const_expr(six_waves) else 8
     R = len(s_list)
-    odd = (lane & 1) == 1
-    q4 = lane % 4
     acc = [
         wave_sum_lane63(seq_sum_sq(s_list[r][0] + s_list[r][1]))
         for r in range_constexpr(R)

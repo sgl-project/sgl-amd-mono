@@ -206,7 +206,15 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
 
             def _norm_quant_all(part_arr, vals_list, wvf):
                 result = norm_quant_rows(
-                    part_arr, vals_list, wvf, i32_eps, lane, wave, six_waves=True
+                    part_arr,
+                    vals_list,
+                    wvf,
+                    i32_eps,
+                    lane,
+                    wave,
+                    odd,
+                    q4,
+                    six_waves=True,
                 )
                 if const_expr(N_SUB > 1):
                     fx.gpu.barrier()
