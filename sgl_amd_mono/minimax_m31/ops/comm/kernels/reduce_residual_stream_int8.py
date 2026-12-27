@@ -45,8 +45,9 @@ from .reduce_residual_register import (
 from .reduce_residual_stream import MAX_ROWS as STM_MAX_ROWS
 from .reduce_residual_stream import RED2_OFF as STM_RED2_OFF
 from .reduce_residual_stream import RED_OFF as STM_RED_OFF
-from .reduce_residual_stream import ROWB, publish_stream, wait_reduced_stream
+from .reduce_residual_stream import ROWB
 from .reduce_residual_stream import STG_OFF as STM_STG_OFF
+from .reduce_residual_stream import publish_stream, wait_reduced_stream
 from .shared import _block_sum6, sel4, sub_rows
 
 SOURCES = kernel_sources(__name__)

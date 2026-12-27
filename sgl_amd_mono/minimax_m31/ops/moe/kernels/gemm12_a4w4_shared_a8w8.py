@@ -27,9 +27,7 @@ def compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768(*, n_tokens, adaptive, shar
     keyed = key_tuple(locals(), SOURCES)
     E, topk, bm, n_split = 128, 4, 128, 6
     half_rows = True
-    from .gemm1_a4w4_half_rows import (
-        compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1,
-    )
+    from .gemm1_a4w4_half_rows import compile_moe_gemm1_mxfp4_h6144_i768 as _compile_g1
     from .gemm2_a4w4_bm128 import build_tile
 
     _w13_nt = n_tokens <= 1536
