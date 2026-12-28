@@ -142,8 +142,8 @@ def test_a_bad_aime26_fails_the_second_week(run, monkeypatch):
         r.evals = evals
         return r.server_accuracy(None)
 
-    assert [week(c, 0.90)[0] for c in "aabb"] == ["warn", "warn", "fail", "fail"]
-    assert week("c", 0.91)[1].startswith("aime26: off 0.9500 → on 0.9100 (more than")
+    assert [week(c, 0.88)[0] for c in "aabb"] == ["warn", "warn", "fail", "fail"]
+    assert week("c", 0.89)[1].startswith("aime26: off 0.9500 → on 0.8900 (more than")
     assert [week(c, 0.93)[0] for c in "de"] == ["pass", "pass"]
     # no score: the server stopped with the monokernels on
     assert [week(c, None)[0] for c in "ffg"] == ["warn", "warn", "fail"]

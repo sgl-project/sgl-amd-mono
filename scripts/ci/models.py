@@ -111,9 +111,11 @@ EVALS = {
     # sgl-eval's own defaults are 8 for GPQA and 16 for AIME.
     "gsm8k": {"args": ["--max-tokens", "16384", "--n-repeats", "1"], "gate": True},
     "gpqa": {"args": ["--max-tokens", "65536", "--n-repeats", "1"], "gate": True},
+    # (equal kernels score 3 points lower in 2% to 24% of the weeks, by model, and 5 points
+    # in 0% to 9%)
     "aime26": {
         "args": ["--max-tokens", "65536", "--n-repeats", "4"],
-        "warn": 0.03,
+        "warn": 0.05,
     },
     # vision models only
     "mmmu_pro": {"args": ["--max-tokens", "8192", "--n-repeats", "1"], "warn": 0.03},
