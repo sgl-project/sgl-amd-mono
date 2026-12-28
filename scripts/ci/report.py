@@ -14,9 +14,10 @@ gated dataset) is a warning: its numbers come from the author, as the PR review
 guideline asks until the CI covers them.
 
 server-accuracy compares the monokernels on and off, on the same build and server
-recipe. GSM8K and GPQA gate: an exact one-sided McNemar test on the questions the two
-runs answer differently fails a significant loss with the monokernels on. The other
-benchmarks fail when their score is low in two weekly runs in a row.
+recipe. GSM8K, GPQA and RULER2 gate: an exact one-sided McNemar test on the questions
+the two runs answer differently fails a significant loss with the monokernels on. So does
+prefill_kl, on the KL between decode and prefill. AIME26 and MMMU-Pro fail when their
+score is low in two weekly runs in a row.
 """
 
 import argparse
@@ -25,7 +26,7 @@ import os
 import re
 import sys
 import urllib.request
-from math import comb
+from math import comb, exp, log
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -35,6 +36,9 @@ from models import (  # noqa: E402
     CHECKS,
     EVALS,
     ITL_LOSS,
+    KL_FLOOR,
+    KL_LOSS,
+    KL_ROW_LOSS,
     MODELS,
     PERF_LOSS,
     evals_for,
@@ -71,6 +75,21 @@ def mcnemar(off, on):
     n = lost + gained
     p = sum(comb(n, k) for k in range(lost, n + 1)) / 2**n if n else 1.0
     return lost, gained, p
+
+
+def typical_kl(kls):
+    """The geometric mean of the prompts' KLs: a few have most of a plain mean."""
+    return exp(sum(log(max(x, KL_FLOOR)) for x in kls) / len(kls))
+
+
+def comparable(on, off):
+    """Whether two results of a benchmark are on the same questions, or prompts."""
+
+    def questions(r):
+        shape = {k: [len(row) for row in rows] for k, rows in r.get("kl", {}).items()}
+        return shape or {*r.get("per_question", {})}
+
+    return bool(questions(on)) and questions(on) == questions(off)
 
 
 def is_low(name, on, off):
@@ -127,9 +146,25 @@ def accuracy_parts(key, r):
                 f" (off: the monokernel-off reference of"
                 f" {off.get('measured', 'an earlier weekly run')})"
             )
-        if gate and not (off.get("per_question") and on.get("per_question")):
+        if gate and not comparable(on, off):
             states.append(loss)
-            parts.append(f"{head}; no per-question results to compare")
+            parts.append(f"{head}; no results on the same questions to compare")
+        elif "kl" in on:
+            # how many times the off side's KL, of all prompts and of each batch row's
+            bad, times = [], []
+            for k, v in off["kl"].items():
+                x = typical_kl(sum(on["kl"][k], [])) / typical_kl(sum(v, []))
+                rows = zip(on["kl"][k], v)
+                rows = [typical_kl(a) / typical_kl(b) for a, b in rows]
+                times.append(f"{k} {x:.1f}× (a row {max(rows):.1f}×)")
+                if not (x <= KL_LOSS and all(r <= KL_ROW_LOSS for r in rows)):
+                    bad.append(k)
+            states.append(loss if bad else PASS)
+            limits = f"over {KL_LOSS}×, or {KL_ROW_LOSS}× in a row of the batch"
+            parts.append(
+                f"{head}; {', '.join(times)}"
+                + (f"; {limits}: {', '.join(bad)}" if bad else "")
+            )
         elif gate:
             lost, gained, p = mcnemar(
                 off.get("per_question", {}), on.get("per_question", {})
@@ -521,7 +556,7 @@ def job_section(key, r, why="", env=None, run="test", log_url=""):
         floors = {
             name: round(v["score"] - BASELINE_MARGIN.get(name, 0), 4)
             for name, v in off.items()
-            if isinstance(v, dict) and "score" in v
+            if isinstance(v, dict) and "score" in v and name in BASELINE_MARGIN
         }
         if floors:
             lines += [

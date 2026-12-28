@@ -20,7 +20,7 @@ log, the report, `result.json` and the log files (`CHECKS` in `models.py`).
 | `kernel-speed` | the kernel timing scripts (`microbench`); the timings are shown, not judged |
 | `server-startup` | the server with the monokernels on: it starts, logs its routing lines and answers 8 requests |
 | `server-tests` | the model's `test/e2e/test_*_server.py` (`e2e_tests`) |
-| `server-accuracy` | sgl-eval (GSM8K; GPQA too on four models, or with `run-ci-extra`; every benchmark weekly), monokernels on against off |
+| `server-accuracy` | sgl-eval (GSM8K; GPQA too on four models, or with `run-ci-extra`; every benchmark weekly) and, on the same four, [long prompts](#long-context), monokernels on against off |
 | `server-speed` | median ITL and TPOT of a fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model (a loss gates at its `gate_concurrency`): a PR against its base, main against monokernels off |
 
 The nightly and weekly run two more, on the sgl-amd-mono commit baked into the
@@ -244,7 +244,7 @@ oldest first, so it is an estimate.
 The same scheduled pass cancels the scheduled nightly run when a GPU job of it has
 waited for a runner more than 12 hours (`NIGHTLY_MAX_QUEUE_HOURS` in
 `queue_status.py`) and none of its GPU jobs is running: the nightly's jobs take
-about 5 GPU hours, so it should end the day it starts, and the next one tests a
+about 5.5 GPU hours, so it should end the day it starts, and the next one tests a
 newer image. GitHub cancels a whole run, so it waits for a running job to end
 rather than kill it. A nightly dispatched by hand and the weekly run are never
 cancelled this way.
@@ -315,13 +315,14 @@ these sides:
 - **on**: the PR (main in the nightly and weekly), monokernels on;
 - **off**: the same build, monokernels off (SGLang's own path). It does not
   depend on the package, so the weekly run's off result for the model's recipe
-  (and the model's `eval_args` for the benchmark, if any) is
+  (and the model's `eval_args` for the benchmark, if any; for the long-context ones, all
+  their arguments) is
   kept as the **monokernel-off reference** (`monokernel_off_ref`): the PR test and
   the nightly compare their on scores against it until the next weekly run. The PR
   test and the nightly run the off side themselves only when the reference has
   no entry for the model's recipe (a new model, or a recipe changed since the
-  weekly run), and never write the reference. GSM8K or GPQA with neither a `baseline`
-  nor an off score to compare against fails. The reference is on
+  weekly run) or has one on other questions, and never write the reference. A benchmark that gates fails with neither a
+  `baseline` nor an off score to compare against. The reference is on
   shared storage (`$CI_SHARED_DIR/monokernel_off_ref`), since a job can land on
   either node, and the container mounts it directly: writable in the weekly run
   only, read-only in the PR test and the nightly. The weekly run hands the files
@@ -341,6 +342,30 @@ that `models.py` there does not list (a model new in the PR) is not run: the
 report warns ("New model") and the author gives its results by hand until its
 entry merges. A model whose entry merged before its package has no base package:
 its `server-speed` is compared against the off side.
+
+### Long context
+
+The agentic load that InferenceX measures has a median prompt of 70K to 97K tokens and a
+P90 of 180K to 296K, over 92% of it from the prefix cache. GSM8K and GPQA start from less
+than 1K. The models with `LONG_EVALS` in their `evals` (the four that run GPQA) also run,
+in every `server-accuracy`:
+
+- `prefill_kl` (`long_context.py`): the server decodes 512 tokens after each of 16 prompts
+  of 90K tokens and 16 of 280K (LongBench-v2 documents), from an empty cache (**fresh**),
+  then 512 more one turn later (**cached**), where the prompt's KV and the KV that the
+  first decode wrote come from the prefix cache. A prefill, SGLang's own path, then scores
+  the same tokens. The KL between the two is compared with the monokernels off: the
+  geometric mean over the prompts, for each length, fresh and cached, and over those of
+  each row of the batch. It shows a decode step that computes something else at a long
+  context.
+- `ruler2`: three of RULER2's retrieval tasks at 100K tokens, 50 questions each, compared
+  question by question as GSM8K is. It shows whether the model still finds what is far
+  back in the prompt, which hardly moves the KL. Healthy kernels answer nearly all of them,
+  so a few lost answers are a significant loss.
+
+Qwen3.8-Flash-Next's long prompts have 250K tokens (its context is 262,144), and
+Qwen3.5-397B-A17B runs those of 90K alone (131,072), from an empty cache only: its recipe
+has no prefix cache.
 
 ## The gate
 
@@ -376,10 +401,12 @@ A PR's two statuses fail when a check fails. `unit-tests (CPU)`, its own status:
   a base side without a result. Every run of `server-speed` measures the
   model's whole `concurrency` list, so the report shows a [Perf] PR's gain where
   it is, often outside the gate list;
-- `server-accuracy`: GSM8K or GPQA loses significantly with
+- `server-accuracy`: GSM8K, GPQA or RULER2 loses significantly with
   the monokernels on: of the questions the on and off runs answer differently, the
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05; or
-  requests of a run fail, or a side has no per-question results to compare. GLM-5.3's
+  requests of a run fail, or a side has no per-question results to compare; or
+  `prefill_kl` is more than 3 times the off side's (`KL_LOSS`) at a length, fresh or
+  cached, or 6 times in one row of the batch (`KL_ROW_LOSS`). GLM-5.3's
   GPQA only warns (`warn_only`): with the monokernels off, half of its answers hit the
   token limit;
 - a check raised an error, a check did not run with no failed check before it,
@@ -402,7 +429,7 @@ GSM8K and GPQA on scores to the model's `baseline` in `models.py` (below it fail
 without is compared with the monokernel-off reference question by question,
 as in the PR test. Each weekly report suggests
 baselines (the off score less the benchmark's margin) to copy into `models.py`.
-The weekly run gates on GSM8K and GPQA like the PR test. AIME26 and MMMU-Pro have too
+The weekly run gates on the same benchmarks as the PR test. AIME26 and MMMU-Pro have too
 few questions for that test: a score more than its `warn` margin below the off run's, or
 none with the monokernels on, is a warning, and fails when the last weekly run's was too (it
 keeps that in the monokernel-off reference). A slowdown with the monokernels on is a warning.

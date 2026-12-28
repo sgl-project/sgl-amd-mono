@@ -119,8 +119,23 @@ EVALS = {
     },
     # vision models only
     "mmmu_pro": {"args": ["--max-tokens", "8192", "--n-repeats", "1"], "warn": 0.03},
+    # Long context, as in the agentic load (InferenceX's: a median prompt of 70K to 97K
+    # tokens, a P90 of 180K to 296K, over 92% of it from the prefix cache). prefill_kl
+    # (long_context.py) decodes after long prompts and scores the tokens again by prefill;
+    # its arguments: tokens:prompts:sent together, for each length.
+    "prefill_kl": {"args": ["--prompts", "90000:16:4,280000:16:2"], "gate": True},
+    # Retrieval at 100K tokens, 50 questions a task. RULER2's harder tasks also reason, and
+    # their answers change from run to run by more than a loss would change them.
+    "ruler2": {
+        "args": [
+            *("--max-tokens", "16384", "--n-repeats", "1"),
+            *("--ruler2-seq-len", "100000", "--ruler2-dataset-size", "50"),
+            *("--ruler2-tasks", "mk_niah_basic", "mk_niah_easy", "qa_basic"),
+        ],
+        "gate": True,
+    },
 }
-PR_EVALS = ["gsm8k"]
+PR_EVALS = ["gsm8k", "prefill_kl", "ruler2"]
 # GSM8K's short answers cannot show a loss at long context, GPQA's long ones can. The
 # models marked ``gpqa`` take 10 to 32 minutes for it and run it in the PR test and the
 # nightly; a PR runs it on the others (GLM-5.3 takes 110) with the `run-ci-extra` label.
@@ -134,6 +149,7 @@ EXTRA_EVALS = ["gpqa"]
 # ``BASELINE_MARGIN``) to copy into the model's entry.
 BASELINE_MARGIN = {"gsm8k": 0.015, "gpqa": 0.05, "aime26": 0.03, "mmmu_pro": 0.03}
 TEXT_EVALS = ["gsm8k", "gpqa", "aime26"]
+LONG_EVALS = ["prefill_kl", "ruler2"]
 
 
 def evals_for(model: dict, run: str, extra: bool = False):
@@ -153,8 +169,13 @@ def eval_args(model: dict, name: str):
     return EVALS[name]["args"] + model.get("eval_args", {}).get(name, [])
 
 
-# One-sided significance level of the GSM8K and GPQA tests.
+# One-sided significance level of the GSM8K, GPQA and RULER2 tests.
 ALPHA = 0.05
+# prefill_kl fails when the monokernels' KL is more than KL_LOSS times the off side's at a
+# prompt length, fresh or cached, or KL_ROW_LOSS times in one row of the batch: geometric
+# means over the prompts, where a KL under KL_FLOOR counts as that (near 0 its logarithm is
+# noise). Healthy kernels are over either in less than 1 job of 200.
+KL_LOSS, KL_ROW_LOSS, KL_FLOOR = 3, 6, 0.002
 
 # The speed gate, base side (the PR's merge-base) to PR. Every PR fails on a loss of
 # more than ITL_LOSS in median ITL (if TPOT shares it) or PERF_LOSS in median TPOT at a
@@ -212,7 +233,7 @@ MODELS = {
         "microbench": [
             "torchrun --nproc-per-node 4 test/kernels/deepseek_v41/time_layer.py --widths 6,12"
         ],
-        "evals": TEXT_EVALS,
+        "evals": TEXT_EVALS + LONG_EVALS,
         "gpqa": True,
         # DSpark verify steps of 6 rows a request: 8 requests fill the 48-row width
         "concurrency": [1, 2, 4, 8, 16],
@@ -388,7 +409,7 @@ MODELS = {
         "microbench": [
             "torchrun --nproc-per-node 4 test/kernels/glm53_flash/time_layers.py --kind model --rows 2,4,8"
         ],
-        "evals": TEXT_EVALS,
+        "evals": TEXT_EVALS + LONG_EVALS,
         "gpqa": True,
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
@@ -529,11 +550,15 @@ MODELS = {
             "test/e2e/test_qwen35_a17b_fp8_mtp_server.py",
         ],
         "microbench": [],
-        "evals": TEXT_EVALS,
+        "evals": TEXT_EVALS + LONG_EVALS,
         "gpqa": True,
         # GSM8K with thinking off: with it on and greedy decoding, a fifth of
         # the answers repeat one sentence until max tokens, all of them wrong
-        "eval_args": {"gsm8k": ["--chat-template-kwarg", "enable_thinking=false"]},
+        "eval_args": {
+            "gsm8k": ["--chat-template-kwarg", "enable_thinking=false"],
+            # (its context is 131072, and its recipe turns the prefix cache off)
+            "prefill_kl": ["--prompts", "90000:16:4", "--no-prefix-cache"],
+        },
         # EAGLE verify steps of 4 rows a request: 8 requests fill the 32-row width
         "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 8],
@@ -581,8 +606,10 @@ MODELS = {
         # its launches cold
         "server_tests_timeout": 180 * 60,
         "microbench": [],
-        "evals": TEXT_EVALS,
+        "evals": TEXT_EVALS + LONG_EVALS,
         "gpqa": True,
+        # (its context is 262144)
+        "eval_args": {"prefill_kl": ["--prompts", "90000:16:4,250000:16:2"]},
         # NEXTN verify steps of 4 rows a request, up to 8 requests
         "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 8],
