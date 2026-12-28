@@ -53,7 +53,7 @@ from .decode_device import initialize_xcd_topology, nvfp4_e4m3_lut
 from .decode_fp8_math import (
     P_SCALE,
     REF_SPAN,
-    _k_fp8x8,
+    _fp8_pair,
     _mfma_fp8,
     _pack_fp8x8,
     _q_fp8x8,
@@ -65,6 +65,100 @@ SOURCES = kernel_sources(__name__)
 MAX_TAIL_SPLITS = 4
 TOPK_QUAD = 16
 RAW = 20  # K data (8), K scales (2), V data (8), V scales (2)
+
+
+def _page_reader(base, w, n, g):
+    """One 18,432-byte NVFP4 slab. A zero-length resource masks inactive pages."""
+    k_row0 = w * KPW + 8 * (n // 4) + (n % 4)
+    k_base_v = k_row0 * 16 + g * 4
+    ksc_base_v = (_K_SC_OFF // 4) + k_row0 * 2 + (g // 2)
+    k_sel = (g % 2) * 0x02020202 + 0x05040100
+
+    v_base_v = (_V_PAY_OFF // 4) + (w * KPW + 8 * g) * 16 + n
+    q_id = n % 4
+    vs_tok0 = w * KPW + 8 * g + 2 * q_id
+    vsc_base_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + (n // 8)
+    v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
+
+    def read(pg, live):
+        slab = bo.create_buffer_resource_from_addr(
+            base + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
+            num_records_bytes=live.select(fx.Int64(_SLAB_BYTES), fx.Int64(0)),
+        )
+
+        def word(offset, extra):
+            return fx.Int32(
+                _buf_load_off(slab, offset, vec_width=1, soffset_bytes=extra)
+            )
+
+        kd0 = fx.Vector(_buf_load_off(slab, k_base_v, vec_width=4, soffset_bytes=0))
+        kd1 = fx.Vector(_buf_load_off(slab, k_base_v, vec_width=4, soffset_bytes=256))
+        ks0 = word(ksc_base_v, 0)
+        ks1 = word(ksc_base_v, 32)
+        values = [word(v_base_v, k * 64) for k in range_constexpr(8)]
+        vs0 = word(vsc_base_v, 0)
+        vs1 = word(vsc_base_v, 8)
+        return (
+            [kd0[i] for i in range_constexpr(4)]
+            + [kd1[i] for i in range_constexpr(4)]
+            + [ks0, ks1]
+            + values
+            + [vs0, vs1]
+        )
+
+    return read, k_sel, v_sel
+
+
+def _table(lut, scale):
+    entry = Vec.from_elements([fx.Int64(lut[scale])], fx.Int64).bitcast(fx.Int32)
+    return entry[0], entry[1]
+
+
+def _expand_values(raw, lane, selector, lut, *, prefetch):
+    """Both schedules feed the same transposed FP8 values to the second MFMA."""
+    both = _perm(raw[19], raw[18], selector)
+    shift = fx.Int32(16 * ((lane % 4) // 2))
+    vt = []
+    for j in range_constexpr(4):
+        sp = _quad_lane(both, j).shrui(shift)
+        vt.append(_table(lut, sp & fx.Int32(0xFF)))
+        vt.append(_table(lut, sp.shrui(fx.Int32(8)) & fx.Int32(0xFF)))
+    if prefetch:
+        all_tabs = Vec.from_elements(
+            [vt[k][j] for k in range_constexpr(8) for j in range_constexpr(2)],
+            fx.Int32,
+        )
+        all_tabs = Vec(
+            _llvm.inline_asm(
+                Vec.make_type(16, fx.Int32),
+                [all_tabs.ir_value()],
+                "",
+                "=v,0,~{memory}",
+                has_side_effects=True,
+            )
+        )
+        vt = [
+            [all_tabs[2 * k + j] for j in range_constexpr(2)]
+            for k in range_constexpr(8)
+        ]
+    z = [_fp8_pair(raw[10 + k], *vt[k]) for k in range_constexpr(8)]
+    words = [[fx.Int32(0), fx.Int32(0)] for _ in range_constexpr(8)]
+    for par in range_constexpr(2):
+        for half in range_constexpr(2):
+            a, b, c, d = [z[4 * half + k][par] for k in range_constexpr(4)]
+            u0 = _perm(b, a, fx.Int32(0x05010400))
+            u1 = _perm(b, a, fx.Int32(0x07030602))
+            v0 = _perm(d, c, fx.Int32(0x05010400))
+            v1 = _perm(d, c, fx.Int32(0x07030602))
+            vals = [
+                _perm(v0, u0, fx.Int32(0x05040100)),
+                _perm(v0, u0, fx.Int32(0x07060302)),
+                _perm(v1, u1, fx.Int32(0x05040100)),
+                _perm(v1, u1, fx.Int32(0x07060302)),
+            ]
+            for i in range_constexpr(4):
+                words[par + 2 * i][half] = vals[i]
+    return [Vec.from_elements(wd, fx.Int32).bitcast(fx.Int64)[0] for wd in words]
 
 
 def _join4(vs):
@@ -250,11 +344,6 @@ def compile_sglang_fp8_sparse_decode(
             )
             smem.lut.ptr[tx] = lut_w.bitcast(fx.Int64)[0]
 
-            def tab(sc):
-                val = fx.Int64(smem.lut.ptr[sc])
-                lut_pair = Vec.from_elements([val], fx.Int64).bitcast(fx.Int32)
-                return [lut_pair[0], lut_pair[1]]
-
             seq_p = _global_i32_ptr(arg_seq)
             sid_p = _global_i32_ptr(arg_slot_ids)
             topk_p = _global_i32_ptr(arg_topk)
@@ -318,68 +407,10 @@ def compile_sglang_fp8_sparse_decode(
             ]
             q8_words = []
             for ks in range_constexpr(NKS):
-                q8_words += _q_fp8x8([qf[ks][i] for i in range_constexpr(4)], True)
+                q8_words += _q_fp8x8([qf[ks][i] for i in range_constexpr(4)])
             q8 = Vec.from_elements(q8_words, fx.Int32)
 
-            # SGLang 18,432 B single-slab offsets
-            k_row0 = w * KPW + 8 * (n // 4) + (n % 4)
-            k_base_v = k_row0 * 16 + g * 4
-            ksc_base_v = (_K_SC_OFF // 4) + k_row0 * 2 + (g // 2)
-            k_sel = (g % 2) * 0x02020202 + 0x05040100
-
-            v_base_v = (_V_PAY_OFF // 4) + (w * KPW + 8 * g) * 16 + n
-            q_id = n % 4
-            vs_tok0 = w * KPW + 8 * g + 2 * q_id
-            vsc_base_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + (n // 8)
-            v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
-
-            def load_block(pg, live_flag):
-                pg_r = bo.create_buffer_resource_from_addr(
-                    arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
-                    num_records_bytes=live_flag.select(
-                        fx.Int64(_SLAB_BYTES), fx.Int64(0)
-                    ),
-                )
-                kd0 = fx.Vector(
-                    _buf_load_off(pg_r, k_base_v, vec_width=4, soffset_bytes=0)
-                )
-                kd1 = fx.Vector(
-                    _buf_load_off(pg_r, k_base_v, vec_width=4, soffset_bytes=4 * 64)
-                )
-                raw = [kd0[i] for i in range_constexpr(4)] + [
-                    kd1[i] for i in range_constexpr(4)
-                ]
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(pg_r, ksc_base_v, vec_width=1, soffset_bytes=0)
-                    )
-                )
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(
-                            pg_r, ksc_base_v, vec_width=1, soffset_bytes=4 * 8
-                        )
-                    )
-                )
-                for k in range_constexpr(8):
-                    raw.append(
-                        fx.Int32(
-                            _buf_load_off(
-                                pg_r, v_base_v, vec_width=1, soffset_bytes=k * 64
-                            )
-                        )
-                    )
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(pg_r, vsc_base_v, vec_width=1, soffset_bytes=0)
-                    )
-                )
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(pg_r, vsc_base_v, vec_width=1, soffset_bytes=8)
-                    )
-                )
-                return raw
+            load_page, k_sel, v_sel = _page_reader(arg_k_pay, w, n, g)
 
             def dequant_k(raw):
                 ks_packed = _perm(raw[9], raw[8], k_sel)
@@ -390,73 +421,12 @@ def compile_sglang_fp8_sparse_decode(
                         sb = ks_packed.shrui(fx.Int32(8 * (2 * st + grp))) & fx.Int32(
                             0xFF
                         )
-                        tabs.append(tuple(tab(sb)))
+                        tabs.append(_table(smem.lut.ptr, sb))
                     words = []
                     for ks in range_constexpr(NKS):
-                        words += _k_fp8x8(raw[st * 4 + ks], *tabs[ks // 2], True)
+                        words += _fp8_pair(raw[st * 4 + ks], *tabs[ks // 2])
                     kf.append(Vec.from_elements(words, fx.Int32))
                 return kf
-
-            def dequant_v(raw):
-                both = _perm(raw[19], raw[18], v_sel)
-                shift = fx.Int32(16 * ((n % 4) // 2))
-                vt = []
-                for j in range_constexpr(4):
-                    sp = _quad_lane(both, j).shrui(shift)
-                    vt.append(tab(sp & fx.Int32(0xFF)))
-                    vt.append(tab(sp.shrui(fx.Int32(8)) & fx.Int32(0xFF)))
-                if const_expr(PREFETCH):
-                    all_tabs = Vec.from_elements(
-                        [
-                            vt[k][j]
-                            for k in range_constexpr(8)
-                            for j in range_constexpr(2)
-                        ],
-                        fx.Int32,
-                    )
-                    all_tabs = Vec(
-                        _llvm.inline_asm(
-                            Vec.make_type(16, fx.Int32),
-                            [all_tabs.ir_value()],
-                            "",
-                            "=v,0,~{memory}",
-                            has_side_effects=True,
-                        )
-                    )
-                    vt = [
-                        [all_tabs[2 * k + j] for j in range_constexpr(2)]
-                        for k in range_constexpr(8)
-                    ]
-                z = []
-                for k in range_constexpr(8):
-                    c = raw[10 + k]
-                    tk = vt[k]
-                    ev = _perm(tk[1], tk[0], c & fx.Int32(0x07070707)) ^ (
-                        (c << 4) & fx.Int32(-2139062144)
-                    )
-                    od = _perm(
-                        tk[1], tk[0], c.shrui(fx.Int32(4)) & fx.Int32(0x07070707)
-                    ) ^ (c & fx.Int32(-2139062144))
-                    z.append([ev, od])
-                words = [[fx.Int32(0), fx.Int32(0)] for _ in range_constexpr(8)]
-                for par in range_constexpr(2):
-                    for half in range_constexpr(2):
-                        a, b, c, d = [z[4 * half + k][par] for k in range_constexpr(4)]
-                        u0 = _perm(b, a, fx.Int32(0x05010400))
-                        u1 = _perm(b, a, fx.Int32(0x07030602))
-                        v0 = _perm(d, c, fx.Int32(0x05010400))
-                        v1 = _perm(d, c, fx.Int32(0x07030602))
-                        vals = [
-                            _perm(v0, u0, fx.Int32(0x05040100)),
-                            _perm(v0, u0, fx.Int32(0x07060302)),
-                            _perm(v1, u1, fx.Int32(0x05040100)),
-                            _perm(v1, u1, fx.Int32(0x07060302)),
-                        ]
-                        for i in range_constexpr(4):
-                            words[par + 2 * i][half] = vals[i]
-                return [
-                    Vec.from_elements(wd, fx.Int32).bitcast(fx.Int64)[0] for wd in words
-                ]
 
             if const_expr(not PREFETCH):
                 fx.gpu.barrier()
@@ -512,7 +482,7 @@ def compile_sglang_fp8_sparse_decode(
 
             init = [vmask, neg_inf, fx.Float32(0.0)]
             init += [zero4 for _ in range_constexpr(NDT)]
-            init += load_block(page_of(slot_at(vmask)), vmask != fx.Int64(0))
+            init += load_page(page_of(slot_at(vmask)), vmask != fx.Int64(0))
             if const_expr(PREFETCH):
                 fx.gpu.barrier()
             init.append(neg_inf)
@@ -532,13 +502,13 @@ def compile_sglang_fp8_sparse_decode(
                 r_t = fx.Float32(st_[n_st + RAW])
                 nv_a = fx.Int32(fx.rocdl.readlane(T.i32, nvalid_reg, slot_at(rem)))
                 rem_b = rem & (rem - fx.Int64(1))
-                raw_b = load_block(page_of(slot_at(rem_b)), rem_b != fx.Int64(0))
+                raw_b = load_page(page_of(slot_at(rem_b)), rem_b != fx.Int64(0))
                 fx.rocdl.sched_barrier(0)
                 kf_a = dequant_k(raw_a)
-                vf_a = dequant_v(raw_a)
+                vf_a = _expand_values(raw_a, n, v_sel, smem.lut.ptr, prefetch=PREFETCH)
                 rem_n = rem_b & (rem_b - fx.Int64(1))
                 fx.rocdl.sched_barrier(0)
-                raw_n = load_block(page_of(slot_at(rem_n)), rem_n != fx.Int64(0))
+                raw_n = load_page(page_of(slot_at(rem_n)), rem_n != fx.Int64(0))
                 fx.rocdl.sched_barrier(0)
                 m_t, r_t, l_t, o_t = attend(
                     kf_a, vf_a, nv_a, fx.Int32(1), m_t, r_t, l_t, o_t
@@ -546,7 +516,7 @@ def compile_sglang_fp8_sparse_decode(
                 nv_b = fx.Int32(fx.rocdl.readlane(T.i32, nvalid_reg, slot_at(rem_b)))
                 live_b = (rem_b != fx.Int64(0)).select(fx.Int32(1), fx.Int32(0))
                 kf_b = dequant_k(raw_b)
-                vf_b = dequant_v(raw_b)
+                vf_b = _expand_values(raw_b, n, v_sel, smem.lut.ptr, prefetch=PREFETCH)
                 m_t, r_t, l_t, o_t = attend(
                     kf_b, vf_b, nv_b, live_b, m_t, r_t, l_t, o_t
                 )
@@ -995,62 +965,7 @@ def compile_sglang_fp8_sparse_group(*, quant: bool, xcds: int):
             fx.rocdl.s_waitcnt(lgkmcnt=0)
             fx.gpu.barrier()
 
-            k_row0 = w * KPW + 8 * (n // 4) + (n % 4)
-            k_base_v = k_row0 * 16 + g * 4
-            ksc_base_v = (_K_SC_OFF // 4) + k_row0 * 2 + (g // 2)
-            k_sel = (g % 2) * 0x02020202 + 0x05040100
-
-            v_base_v = (_V_PAY_OFF // 4) + (w * KPW + 8 * g) * 16 + n
-            q_id = n % 4
-            vs_tok0 = w * KPW + 8 * g + 2 * q_id
-            vsc_base_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + (n // 8)
-            v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
-
-            def load_page_g(pg, live_flag):
-                pr = bo.create_buffer_resource_from_addr(
-                    arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
-                    num_records_bytes=live_flag.select(
-                        fx.Int64(_SLAB_BYTES), fx.Int64(0)
-                    ),
-                )
-                kd0 = fx.Vector(
-                    _buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=0)
-                )
-                kd1 = fx.Vector(
-                    _buf_load_off(pr, k_base_v, vec_width=4, soffset_bytes=4 * 64)
-                )
-                raw = [kd0[i] for i in range_constexpr(4)] + [
-                    kd1[i] for i in range_constexpr(4)
-                ]
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(pr, ksc_base_v, vec_width=1, soffset_bytes=0)
-                    )
-                )
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(pr, ksc_base_v, vec_width=1, soffset_bytes=4 * 8)
-                    )
-                )
-                for k in range_constexpr(8):
-                    raw.append(
-                        fx.Int32(
-                            _buf_load_off(
-                                pr, v_base_v, vec_width=1, soffset_bytes=k * 64
-                            )
-                        )
-                    )
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(pr, vsc_base_v, vec_width=1, soffset_bytes=0)
-                    )
-                )
-                raw.append(
-                    fx.Int32(
-                        _buf_load_off(pr, vsc_base_v, vec_width=1, soffset_bytes=8)
-                    )
-                )
-                return raw
+            load_page, k_sel, v_sel = _page_reader(arg_k_pay, w, n, g)
 
             lane_in = lane < fx.Int32(ACTIVE_LANES)
             lane_c = lane_in.select(lane, fx.Int32(0))
@@ -1093,73 +1008,27 @@ def compile_sglang_fp8_sparse_group(*, quant: bool, xcds: int):
                 return (pg >= 0).select(pg, fx.Int32(0))
 
             page0 = page_at_g(valid)
-            raw0 = load_page_g(page0, valid != fx.Int64(0))
+            raw0 = load_page(page0, valid != fx.Int64(0))
             fx.rocdl.sched_barrier(0)
-
-            def tab_g(sc):
-                val = fx.Int64(smem.lut.ptr[sc])
-                lp_g = Vec.from_elements([val], fx.Int64).bitcast(fx.Int32)
-                return [lp_g[0], lp_g[1]]
-
-            def dq8_g(c, t_tab):
-                even = _perm(t_tab[1], t_tab[0], c & fx.Int32(0x07070707)) ^ (
-                    (c << 4) & fx.Int32(-2139062144)
-                )
-                odd = _perm(
-                    t_tab[1], t_tab[0], c.shrui(fx.Int32(4)) & fx.Int32(0x07070707)
-                ) ^ (c & fx.Int32(-2139062144))
-                return Vec.from_elements([even, odd], fx.Int32).bitcast(fx.Int64)[0]
 
             def dequant_g(raw):
                 ks_packed = _perm(raw[9], raw[8], k_sel)
                 kt = [
-                    tab_g(ks_packed.shrui(fx.Int32(8 * i)) & fx.Int32(0xFF))
+                    _table(
+                        smem.lut.ptr, ks_packed.shrui(fx.Int32(8 * i)) & fx.Int32(0xFF)
+                    )
                     for i in range_constexpr(4)
                 ]
                 kf = [
                     [
-                        dq8_g(raw[st * 4 + ks], kt[st * 2 + ks // 2])
+                        Vec.from_elements(
+                            _fp8_pair(raw[st * 4 + ks], *kt[st * 2 + ks // 2]), fx.Int32
+                        ).bitcast(fx.Int64)[0]
                         for ks in range_constexpr(NKS)
                     ]
                     for st in range_constexpr(2)
                 ]
-                both = _perm(raw[19], raw[18], v_sel)
-                shift = fx.Int32(16 * ((n % 4) // 2))
-                vt = []
-                for j in range_constexpr(4):
-                    sp = _quad_lane(both, j).shrui(shift)
-                    vt.append(tab_g(sp & fx.Int32(0xFF)))
-                    vt.append(tab_g(sp.shrui(fx.Int32(8)) & fx.Int32(0xFF)))
-                z = []
-                for k in range_constexpr(8):
-                    c = raw[10 + k]
-                    tk = vt[k]
-                    ev = _perm(tk[1], tk[0], c & fx.Int32(0x07070707)) ^ (
-                        (c << 4) & fx.Int32(-2139062144)
-                    )
-                    od = _perm(
-                        tk[1], tk[0], c.shrui(fx.Int32(4)) & fx.Int32(0x07070707)
-                    ) ^ (c & fx.Int32(-2139062144))
-                    z.append([ev, od])
-                words = [[fx.Int32(0), fx.Int32(0)] for _ in range_constexpr(8)]
-                for par in range_constexpr(2):
-                    for half in range_constexpr(2):
-                        a, b, c, d = [z[4 * half + k][par] for k in range_constexpr(4)]
-                        u0 = _perm(b, a, fx.Int32(0x05010400))
-                        u1 = _perm(b, a, fx.Int32(0x07030602))
-                        v0 = _perm(d, c, fx.Int32(0x05010400))
-                        v1 = _perm(d, c, fx.Int32(0x07030602))
-                        vals = [
-                            _perm(v0, u0, fx.Int32(0x05040100)),
-                            _perm(v0, u0, fx.Int32(0x07060302)),
-                            _perm(v1, u1, fx.Int32(0x05040100)),
-                            _perm(v1, u1, fx.Int32(0x07060302)),
-                        ]
-                        for i in range_constexpr(4):
-                            words[par + 2 * i][half] = vals[i]
-                vf = [
-                    Vec.from_elements(wd, fx.Int32).bitcast(fx.Int64)[0] for wd in words
-                ]
+                vf = _expand_values(raw, n, v_sel, smem.lut.ptr, prefetch=False)
                 return kf, vf
 
             zero4 = Vec.filled(4, 0.0, fx.Float32)
@@ -1205,7 +1074,7 @@ def compile_sglang_fp8_sparse_group(*, quant: bool, xcds: int):
                 duplicates = fx.Int64(fx.rocdl.ballot(T.i64, lane_page == page))
                 rem = rem & ~duplicates
                 page_next = page_at_g(rem)
-                raw_next = load_page_g(page_next, rem != fx.Int64(0))
+                raw_next = load_page(page_next, rem != fx.Int64(0))
                 kf, vf = dequant_g(raw)
                 hits = duplicates
                 for t in range_constexpr(TPW):

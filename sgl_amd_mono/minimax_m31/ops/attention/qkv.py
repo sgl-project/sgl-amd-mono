@@ -11,11 +11,11 @@ import threading
 
 import torch
 
+from ..common.hip_runtime import load_hip_runtime
 from ..common.launch import run_compiled
 from ..gemm import linear as _gemm
 from . import pages
 from .kernels import qkv as _kernel
-from .kernels import qkv_cooperative as _cooperative
 from .kernels import qkv_fused_large as _fused_large
 from .kernels import qkv_reduce_insert as _reduce_insert
 from .kernels import qkv_writer as writer
@@ -26,13 +26,8 @@ FUSED_MAX_ROWS = 64
 
 
 @functools.cache
-def _fused_launcher(pairs: int):
-    return _kernel.compile_qkv_insert(pairs)
-
-
-@functools.cache
-def _cooperative_launcher(rows: int):
-    return _cooperative.compile_qkv_cooperative(rows)
+def _fused_launcher(rows: int):
+    return _kernel.compile_qkv_insert(rows)
 
 
 _COUNTER_SETS = 512  # eager streams and retained graph captures per device; each graph shares its set serially
@@ -49,7 +44,7 @@ _COUNTERS: dict[tuple[torch.device, tuple], torch.Tensor] = {}
 @functools.cache
 def _capture_info_api():
     """The HIP capture ID distinguishes graphs built on the same stream (stdlib ctypes, no device launch)."""
-    lib = ctypes.CDLL("libamdhip64.so")
+    lib = load_hip_runtime()
     fn = lib.hipStreamGetCaptureInfo
     fn.argtypes = [
         ctypes.c_void_p,
@@ -143,16 +138,16 @@ def _fused(
     eps,
 ):
     slab = torch.empty(
-        (2 if m >= 129 else _kernel.KS, m, N),
+        (2 if m >= 129 else 3, m, N),
         dtype=torch.float32,
         device=activation.device,
     )
     if m <= 16:
-        launcher = _fused_launcher(4 if m <= 8 else 8)
+        launcher = _fused_launcher(8 if m <= 8 else 16)
     elif m <= 64:
-        launcher = _cooperative_launcher((m + 15) // 16 * 16)
+        launcher = _fused_launcher((m + 15) // 16 * 16)
     else:
-        launcher = _cooperative_launcher(144 if m <= 144 else 192)
+        launcher = _fused_launcher(144 if m <= 144 else 192)
     run_compiled(
         launcher,
         activation.data_ptr(),
@@ -284,10 +279,8 @@ def _fused_large_run(
 def warmup_sglang(device: torch.device) -> None:
     """Eagerly initialize counter pool and compile all SGLang row-major fused/reduce launchers."""
     _counters(device)
-    for pairs in (4, 8):
-        _fused_launcher(pairs)
-    for rows in (32, 48, 64, 144, 192):
-        _cooperative_launcher(rows)
+    for rows in (8, 16, 32, 48, 64, 144, 192):
+        _fused_launcher(rows)
     for tp, sk in ((1, 3), (2, 2), (1, 2)):
         _reduce_launcher(tp, sk)
     for cfg in ((2, 3, True), (3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):

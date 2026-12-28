@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Convert NVFP4 K fragments to FP8 pairs for the gfx950 sparse decoder."""
+"""Convert NVFP4 fragments to FP8 pairs for the gfx950 sparse decoder."""
 
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr
@@ -42,10 +42,8 @@ def _pack_fp8x8(x):
     return _i64(words[0], words[1])
 
 
-def _q_fp8x8(w4, pair=False):
-    """Four dwords of bf16 pairs (dims 0-7) -> their e4m3_rn_satfinite bytes (two dwords): NV's Q8 with a unit q
-    scale (clamp to +-448, one RNE rounding). Dims in order, or (``pair``) 0, 2, 4, 6 then 1, 3, 5, 7 as
-    ``_k_fp8x8(pair=True)``."""
+def _q_fp8x8(w4):
+    """Match the key layout by packing even dimensions first, then odd."""
     xs = []
     for i in range_constexpr(4):
         xs.append(_as_f32(fx.Int32(w4[i]) << 16))
@@ -54,7 +52,7 @@ def _q_fp8x8(w4, pair=False):
         fx.arith.minimumf(fx.arith.maximumf(x, fx.Float32(-448.0)), fx.Float32(448.0))
         for x in xs
     ]
-    order = [0, 2, 4, 6, 1, 3, 5, 7] if pair else list(range(8))
+    order = [0, 2, 4, 6, 1, 3, 5, 7]
     xs = [xs[i] for i in order]
     words = []
     for i in range_constexpr(2):
@@ -63,11 +61,8 @@ def _q_fp8x8(w4, pair=False):
     return words
 
 
-def _k_fp8x8(codes, tab_lo, tab_hi, pair=False):
-    """``kernel._k_bf16x8`` without the widening: the eight e4m3 bytes (dims 0-7) as two dwords; ``pair`` skips the
-    interleave (dims 0, 2, 4, 6 then 1, 3, 5, 7: with Q packed by ``_q_fp8x8(pair=True)`` the same score bits)."""
+def _fp8_pair(codes, tab_lo, tab_hi):
+    """Expand eight NVFP4 values with one FP8 table, even and odd nibbles separately."""
     even = _perm(tab_hi, tab_lo, codes & MAG4) ^ ((codes << 4) & SIGN4)
-    odd = _perm(tab_hi, tab_lo, (codes >> 4) & MAG4) ^ (codes & SIGN4)
-    if pair:
-        return [even, odd]
-    return [_perm(odd, even, 0x05010400), _perm(odd, even, 0x07030602)]
+    odd = _perm(tab_hi, tab_lo, codes.shrui(fx.Int32(4)) & MAG4) ^ (codes & SIGN4)
+    return [even, odd]

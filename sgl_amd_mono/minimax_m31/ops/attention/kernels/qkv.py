@@ -1,74 +1,94 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Fused 1–16 row QKV. The final producer of each head writes the normalized rows."""
+"""MXFP8 QKV projection with fused normalization, RoPE and NVFP4 insertion.
+
+The shortest tiles elect the last producer per head. Cooperative tiles
+divide the epilogue into row ranges. Only tiles above 128 rows need
+an LDS reduction across three K waves. All use the same FP32 split order.
+"""
+
+from contextlib import nullcontext
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common.device import _pack8
+from ...common.guards import wait_local
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
 from ...gemm.kernels.decode import W_CACHE_MOD
 from ...gemm.kernels.shared import _mfma, _pin_accumulators
 from .qkv_epilogue import tail_post, tail_pre
-from .qkv_nvfp4 import (
-    D,
-    _e4m3_value,
-    _gptr,
-)
-from .shared import _atomic_add
+from .qkv_nvfp4 import D, _e4m3_value, _gptr
+from .shared import _atomic_add, _lds_ptr
 
 SOURCES = kernel_sources(__name__)
 
 N, K = 2560, 6144
-NQ, NKV, NIQ, ROT = 16, 1, 1, 64
-RT, NI, KW, KS = 1, 2, 1, 3  # the deferred 1-16-row GEMM row
-NB = N // (16 * NI)  # 80 column tiles
+NQ, NKV, NIQ = 16, 1, 1
 HEADS = N // D  # 20
-TILES_PER_HEAD = D // (16 * NI)  # 4
-# The inherited 6x6 prefetch used 244 registers. The measured 5x4 window plus compiler scheduling barriers
-# keeps the two small-row variants at 188 registers, with the same MFMA chains and no spill.
-LOOKAHEAD_W, LOOKAHEAD_A = 5, 4
 SC1 = 0x10  # agent-scope (cross-XCD) stores / loads of the slabs
 CNT_STRIDE = 32  # one counter per head, each on its own 128-byte line
 EPOCH = 16  # what one call adds to each counter it uses (a power of 2 >= its producer count)
 NR = NQ + NKV + 1 + NIQ  # norm / RoPE slots: 19
-# Spread adjacent pairs over the four SIMDs.
+
+
+# Distribute adjacent pairs across different SIMDs.
 WAVE_PAIR_8 = (5, 0, 4, 1, 6, 3, 7, 2)
 
 
 @launcher
-def compile_qkv_insert(pairs: int):
-    """``pairs``: the token pairs of the tail, one a tail wave (4: 1-8 rows, waves 1-4; 8: 9-16 rows, waves 0-7)."""
+def compile_qkv_insert(n_tokens: int):
+    """Specialize the wave assignment and prefetch distance for one tile."""
     keyed = key_tuple(locals(), SOURCES)
-    assert pairs in (4, 8)
-    # wave 0 the GEMM; 1-8 rows: waves 1-4 the tail; 9-16 rows: eight waves, all in the tail (``WAVE_PAIR_8``)
-    NWG = 5 if pairs == 4 else 8
-    TW = pairs  # tail waves
-    # the global K / V scales ride with the preloads at 1-8 rows (-1.2..-1.3%); at 9-16 rows the quantizers use the
-    # reciprocal table (wave 1 loads the head's scale for it)
-    PRE_SCALES = pairs == 4
-    PRE_WORDS = (
-        10 if PRE_SCALES else 8
-    )  # dwords per lane and pair of a tail wave's slab-independent loads
-    KSTEPS = K // 128
-    SW = KSTEPS // (KS * KW)  # 16 K steps per workgroup
-    SCB = K // 256
-    LA_W, LA_A = LOOKAHEAD_W, LOOKAHEAD_A
-    NA = SW * RT
-    USE_TABLE = pairs == 8
-    name = f"m31_qkv_insert_p{pairs}"
+    small = n_tokens <= 16
+    if small:
+        assert n_tokens in (8, 16)
+        RT, NI, KW, KS = 1, 2, 1, 3
+        OWNERS, ROWS_PER_OWNER = 1, n_tokens
+        # Keep the short tile below the register spill threshold.
+        LA_W, LA_A, wcm = 5, 4, W_CACHE_MOD
+    elif n_tokens in (32, 48, 64):
+        RT = n_tokens // 16
+        NI, KW, KS = 2, 1, 3
+        OWNERS, ROWS_PER_OWNER = 2 * RT, 8
+        LA_W, LA_A = {2: (4, 6), 3: (3, 6), 4: (2, 8)}[RT]
+        wcm = W_CACHE_MOD
+    else:
+        assert n_tokens in (144, 192)
+        RT = n_tokens // 48
+        NI, KW, KS = 4, 3, 2
+        OWNERS, ROWS_PER_OWNER = 4, RT * 4
+        LA_W, LA_A, wcm = (1, 4, 0) if RT == 3 else (1, 2, W_CACHE_MOD)
 
+    NB = N // (16 * NI)
+    TILES_PER_HEAD = D // (16 * NI)
+    WG_PER_HEAD = TILES_PER_HEAD * KS
+    NWG = 8 if n_tokens == 16 else KW + 4
+    PW = 1 if small else (ROWS_PER_OWNER + 7) // 8
+    tail_pairs = 8 if n_tokens == 16 else 4 * PW
+    PRE_SCALES = KW == 1 and n_tokens != 16
+    USE_TABLE = KW == 1 and n_tokens != 8
+    PRE_WORDS = 10 if PRE_SCALES else 8
+    SW = K // (128 * KS * KW)
+    SCB = K // 256
+    NA = SW * RT
+    name = f"m31_qkv_insert_{n_tokens}"
+    schedule = written_order if KW == 1 and not small else nullcontext
+
+    # The single-wave tile reuses the first LDS word for the arrival ticket.
     @fx.struct
     class Shared:
-        ticket: fx.Array[fx.Int32, 4]
-        pre: fx.Array[fx.Int32, pairs * PRE_WORDS * 64]
+        gacc: fx.Array[fx.Int32, KW * RT * NI * 64 * 4 if KW > 1 else 4, 16]
+        pre: fx.Array[fx.Int32, tail_pairs * PRE_WORDS * 64]
         reciprocal: fx.Array[fx.Int32, 260 if USE_TABLE else 4, 16]
 
     @flyc.kernel(name=name, known_block_size=[64 * NWG, 1, 1])
@@ -106,17 +126,35 @@ def compile_qkv_insert(pairs: int):
         lane = tx % 64
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         l16, q16 = lane % 16, lane // 16
-        kz, nb = bx // NB, bx % NB
+        if const_expr(KW == 1):
+            mb, tile_row = fx.Int32(0), fx.Int32(0)
+            kz = bx // NB
+            k_group = kz
+            rows_padded = RT * 16
+        else:
+            mb = bx // (KS * NB)
+            tile_row = mb * (RT * 16)
+            kz = bx // NB % KS
+            k_group = kz * KW + wave
+            rows_padded = (i32_m + RT * 16 - 1) // (RT * 16) * (RT * 16)
+        k_base = k_group * (SW * 2048)
+        nb = bx % NB
         head = nb // TILES_PER_HEAD
+        if const_expr(small):
+            row_base = fx.Int32(0)
+        else:
+            role = kz * TILES_PER_HEAD + nb % TILES_PER_HEAD
+            owner = role >= WG_PER_HEAD - OWNERS
+            row_base = tile_row + (role - (WG_PER_HEAD - OWNERS)) * ROWS_PER_OWNER
         lane_off = q16 * 256 + l16 * 16
-        k_base = kz * (SW * 2048)
         slab = bo.create_buffer_resource_from_addr(
             arg_slab, num_records_bytes=i32_m * (N * 4 * KS)
         )
 
         def gemm():
             a_rsrc = bo.create_buffer_resource_from_addr(
-                arg_a, num_records_bytes=16 * K
+                arg_a,
+                num_records_bytes=rows_padded * K,
             )
             w_rsrc = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=N * K)
             as_rsrc = bo.create_buffer_resource_from_addr(
@@ -130,22 +168,24 @@ def compile_qkv_insert(pairs: int):
                 (n16[ni] * (16 * K) + k_base + lane_off) // 4
                 for ni in range_constexpr(NI)
             ]
-            a_dw = (k_base + lane_off) // 4
+            a_dw = [
+                ((tile_row + mi * 16) * K + k_base + lane_off) // 4
+                for mi in range_constexpr(RT)
+            ]
             sc_lane = q16 * 16 + l16
-            sc_k = kz * (SW // 2 * 64)
+            sc_k = k_group * (SW // 2 * 64)
             ws_dw = ((n16[0] // 2) * SCB) * 64 + sc_k + sc_lane
-            as_dw = sc_k + sc_lane
+            as_dw = (mb * RT // 2 * SCB * 64) + sc_k + sc_lane
 
             # A rows past m are the producer's padding: an output row reads only its own A row and rows past m are
             # never stored, so their loads are masked off (half of A's bytes at 8 rows)
-            a_live = l16 < i32_m
 
-            def load_pair(rsrc, dw, s, nt):
+            def load_pair(rsrc, dw, s, nt, mi=0):
                 kw = dict(vec_width=4, dtype=fx.Int32)
                 if const_expr(nt):
-                    kw["cache_modifier"] = W_CACHE_MOD
+                    kw["cache_modifier"] = wcm
                 else:
-                    kw["mask"] = a_live
+                    kw["mask"] = tile_row + l16 + mi * 16 < i32_m
                 return _pack8(
                     bo.buffer_load(rsrc, dw, soffset_bytes=s * 2048, **kw),
                     bo.buffer_load(rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw),
@@ -167,49 +207,97 @@ def compile_qkv_insert(pairs: int):
                     load_pair(w_rsrc, w_dw[ni], s, True) for ni in range_constexpr(NI)
                 ]
                 if const_expr(s % 2 == 0):
-                    return bb, (
-                        load_scale(ws_rsrc, ws_dw, s),
-                        load_scale(as_rsrc, as_dw, s),
-                    )
+                    sw = [
+                        load_scale(ws_rsrc, ws_dw + cp * SCB * 64, s)
+                        for cp in range_constexpr(NI // 2)
+                    ]
+                    raw = [
+                        load_scale(as_rsrc, as_dw + rp * SCB * 64, s)
+                        for rp in range_constexpr((RT + 1) // 2)
+                    ]
+                    if const_expr(KW > 1 and RT % 2):
+                        odd = mb % 2 != 0
+                        sa = []
+                        for rp in range_constexpr((RT + 1) // 2):
+                            nxt = raw[min(rp + 1, (RT + 1) // 2 - 1)]
+                            fixed = ((raw[rp] >> 8) & 0x00FF00FF) | (
+                                (nxt & 0x00FF00FF) << 8
+                            )
+                            sa.append(odd.select(fixed, raw[rp]))
+                    else:
+                        sa = raw
+                    return bb, (sw, sa)
                 return bb, None
 
-            acc = [None] * NI
+            acc = [None] * (NI * RT)
             w_q = [None] * SW
             a_q = [None] * NA
-            for s in range_constexpr(LA_W):
-                w_q[s] = load_w_step(s)
-            for t in range_constexpr(LA_A):
-                a_q[t] = load_pair(a_rsrc, a_dw, t, False)
-            fx.rocdl.sched_barrier(
-                8
-            )  # allow MFMA scheduling, bound the outstanding memory operands
-            sw = sa = None
-            for s in range_constexpr(SW):
-                if const_expr(s + LA_W < SW):
-                    w_q[s + LA_W] = load_w_step(s + LA_W)
-                bb, sc = w_q[s]
-                if const_expr(s % 2 == 0):
-                    sw, sa = sc
-                if const_expr(s + LA_A < NA):
-                    a_q[s + LA_A] = load_pair(a_rsrc, a_dw, s + LA_A, False)
-                a_op = a_q[s]
-                a_q[s] = None
-                for ni in range_constexpr(NI):
-                    acc[ni] = _mfma(bb[ni], a_op, acc[ni], sw, sa, ni % 2, 0, s % 2)
-                fx.rocdl.sched_barrier(8)
-                w_q[s] = None
+            with schedule():
+                for s in range_constexpr(LA_W):
+                    w_q[s] = load_w_step(s)
+                for t in range_constexpr(LA_A):
+                    a_q[t] = load_pair(a_rsrc, a_dw[t % RT], t // RT, False, t % RT)
+                if const_expr(small):
+                    fx.rocdl.sched_barrier(8)
+                if const_expr(KW > 1):
+                    fx.rocdl.sched_barrier(0)
+                sw = sa = None
+                for s in range_constexpr(SW):
+                    if const_expr(s + LA_W < SW):
+                        w_q[s + LA_W] = load_w_step(s + LA_W)
+                    bb, sc = w_q[s]
+                    if const_expr(s % 2 == 0):
+                        sw, sa = sc
+                    for mi in range_constexpr(RT):
+                        t = s * RT + mi
+                        if const_expr(t + LA_A < NA):
+                            p = t + LA_A
+                            a_q[p] = load_pair(
+                                a_rsrc, a_dw[p % RT], p // RT, False, p % RT
+                            )
+                        a_op = a_q[t]
+                        a_q[t] = None
+                        for ni in range_constexpr(NI):
+                            ai = mi * NI + ni
+                            acc[ai] = _mfma(
+                                bb[ni],
+                                a_op,
+                                acc[ai],
+                                sw[ni // 2],
+                                sa[mi // 2],
+                                ni % 2,
+                                mi % 2,
+                                s % 2,
+                            )
+                        if const_expr(small):
+                            fx.rocdl.sched_barrier(8)
+                        if const_expr(KW > 1):
+                            fx.rocdl.sched_barrier(0)
+                    w_q[s] = None
             flat = _pin_accumulators(acc)
-            valid = l16 < i32_m
-            for ni in range_constexpr(NI):
-                col = (nb * NI + ni) * 16 + q16 * 4
-                bo.buffer_store(
-                    Vec(flat[ni]).bitcast(fx.Int32),
-                    slab,
-                    ((kz * i32_m + l16) * N + col) * 4,
-                    offset_is_bytes=True,
-                    mask=valid,
-                    cache_modifier=SC1,
-                )
+            if const_expr(KW == 1):
+                for mi in range_constexpr(RT):
+                    row = l16 + mi * 16
+                    for ni in range_constexpr(NI):
+                        col = (nb * NI + ni) * 16 + q16 * 4
+                        bo.buffer_store(
+                            Vec(flat[mi * NI + ni]).bitcast(fx.Int32),
+                            slab,
+                            ((kz * i32_m + row) * N + col) * 4,
+                            offset_is_bytes=True,
+                            mask=row < i32_m,
+                            cache_modifier=SC1,
+                        )
+            else:
+                for i in range_constexpr(RT * NI):
+                    _llvm.StoreOp(
+                        fx.as_ir_value(Vec(flat[i]).bitcast(fx.Int32)),
+                        _lds_ptr(
+                            fx.Int32(fx.ptrtoint(smem.gacc.ptr))
+                            + ((wave * RT * NI + i) * 64 + lane) * 16
+                        ),
+                        alignment=16,
+                    )
 
         # head -> the reduce-insert's slot: q h, k 16, v 19, index-q 18, index-k 17
         slot_s = (head <= NQ).select(
@@ -219,15 +307,15 @@ def compile_qkv_insert(pairs: int):
                 (head == NQ + 2).select(fx.Int32(NQ + NKV + 1), fx.Int32(NQ + NKV)),
             ),
         )
-        cnt_addr = arg_cnt + fx.Int64(head) * (CNT_STRIDE * 4)
-        if wave == 0:
+        cnt_addr = arg_cnt + fx.Int64(fx.Int32(mb) * HEADS + head) * (CNT_STRIDE * 4)
+        if wave < KW:
             gemm()
-            # every slab store is acknowledged before the ticket is taken
-            fx.rocdl.s_waitcnt(vmcnt=0)
+            if const_expr(KW == 1):
+                fx.rocdl.s_waitcnt(vmcnt=0)
         else:
-            # the tail's slab-independent loads while wave 0 runs the GEMM, parked in the pair's LDS slot
-            def preload(pair):
-                pre = tail_pre(
+            # Park the tail inputs in LDS while the matrix waves run.
+            def preload(slot):
+                pre0 = tail_pre(
                     i32_m,
                     i32_cs_rows,
                     arg_pos,
@@ -243,32 +331,37 @@ def compile_qkv_insert(pairs: int):
                     lane,
                     PRE_SCALES,
                     slot_s,
-                    pair,
+                    row_base // 2 + slot,
                 )
-                words = [
-                    pre[0],
-                    pre[1],
-                    *[Vec(pre[k])[i] for k in (2, 3, 4) for i in range(2)],
-                    *pre[5:],
+                words0 = [
+                    pre0[0],
+                    pre0[1],
+                    *[Vec(pre0[k])[i] for k in (2, 3, 4) for i in range(2)],
+                    *pre0[5:],
                 ]
                 for k in range_constexpr(PRE_WORDS):
-                    smem.pre.ptr[(pair * PRE_WORDS + k) * 64 + lane] = fx.Int32(
-                        words[k]
+                    smem.pre.ptr[(slot * PRE_WORDS + k) * 64 + lane] = fx.Int32(
+                        words0[k]
                     )
-                return pre
+                return pre0
 
-            pre0 = preload(wave - 1)
-            if const_expr(NWG == TW):
-                if wave == NWG - 1:  # pair 7: eight pairs, seven preloading waves
+            for p in range_constexpr(PW):
+                pre0 = preload(PW * (wave - KW) + p)
+            if const_expr(n_tokens == 16):
+                # Seven preloading waves supply eight token pairs.
+                if wave == NWG - 1:
                     preload(NWG - 1)
             if const_expr(USE_TABLE):
-                # Wave 1 of the K, V and index-K heads' workgroups builds all e4m3 reciprocals for the head's
-                # global scale while wave 0 runs the GEMM. The existing CTA barrier
-                # publishes this table before any elected/owning tail can read it. Each call rebuilds it.
+                # The first epilogue wave publishes reciprocals before the block barrier.
                 if (wave == 1) & ((head == NQ) | (head == NQ + 1) | (head == NQ + 3)):
                     if const_expr(PRE_SCALES):
-                        gs = fx.Int32(pre0[6]).bitcast(fx.Float32)
-                    else:  # the head's global scale: K, V, index-K (1.0)
+                        gs = (head == NQ).select(
+                            fx.Int32(pre0[5]).bitcast(fx.Float32),
+                            (head == NQ + 1).select(
+                                fx.Int32(pre0[6]).bitcast(fx.Float32), fx.Float32(1.0)
+                            ),
+                        )
+                    else:
                         gs = (head == NQ).select(
                             fx.Float32(_gptr(arg_ks, T.f32, 4)[0]),
                             (head == NQ + 1).select(
@@ -286,38 +379,93 @@ def compile_qkv_insert(pairs: int):
                         smem.reciprocal.ptr[256] = (fx.Float32(1.0) / gs).bitcast(
                             fx.Int32
                         )
+        if const_expr(KW > 1):
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            fx.gpu.barrier()
+            if wave < KW:
+                for i in range_constexpr(RT * NI):
+                    if wave == i % KW:
+                        ps = [
+                            Vec(
+                                _llvm.load(
+                                    T.vec(4, T.i32),
+                                    _lds_ptr(
+                                        fx.Int32(fx.ptrtoint(smem.gacc.ptr))
+                                        + ((w * RT * NI + i) * 64 + lane) * 16
+                                    ),
+                                    alignment=16,
+                                )
+                            ).bitcast(fx.Float32)
+                            for w in range_constexpr(KW)
+                        ]
+                        v = ps[0]
+                        for w in range_constexpr(1, KW):
+                            v = v + ps[w]
+                        row = tile_row + l16 + (i // NI) * 16
+                        col = (nb * NI + i % NI) * 16 + q16 * 4
+                        bo.buffer_store(
+                            v.bitcast(fx.Int32),
+                            slab,
+                            ((kz * i32_m + row) * N + col) * 4,
+                            offset_is_bytes=True,
+                            mask=row < i32_m,
+                            cache_modifier=SC1,
+                        )
+                fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
-        # Twelve positive producer contributions sum to EPOCH (16). The four producers in K split 0
-        # add two; the other eight add one. Only the last can reach the epoch boundary, including i32 wrap.
-        # No top-up, owner completion atomic or counter reset is needed.
+        # Each head advances one 16-ticket epoch. For 12 producers the four
+        # from the first split contribute twice. For four each contributes four.
         if tx == 0:
-            inc = (kz == 0).select(fx.Int32(2), fx.Int32(1))
+            if const_expr(KW == 1):
+                inc = (kz == 0).select(fx.Int32(2), fx.Int32(1))
+            else:
+                inc = fx.Int32(4)
             old0 = _atomic_add(cnt_addr, inc)
-            smem.ticket.ptr[0] = (old0 & (EPOCH - 1)) + inc
+            if const_expr(small):
+                smem.gacc.ptr[0] = (old0 & (EPOCH - 1)) + inc
+            else:
+                ebase = old0 - (old0 & (EPOCH - 1))
+                if owner:
+                    arrived = old0 + inc - ebase
+
+                    def load():
+                        return _atomic_add(cnt_addr, 0) - ebase
+
+                    def pending(value):
+                        return value < EPOCH
+
+                    wait_local(load, pending, arrived)
         fx.gpu.barrier()
-        last = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(smem.ticket.ptr[0])))
-        # 1-8 rows: wave w takes pair w - 1. 9-16 rows: all eight waves, ``WAVE_PAIR_8`` (V-run first pairs on
-        # different SIMDs)
-        pair = wave - 1
-        if const_expr(NWG == TW):
-            pair = fx.Int32(WAVE_PAIR_8[0])
-            for w in range_constexpr(1, NWG):
-                pair = (wave == w).select(fx.Int32(WAVE_PAIR_8[w]), pair)
-        if (last == EPOCH) & (wave >= NWG - TW):
-            got = [
-                fx.Int32(smem.pre.ptr[(pair * PRE_WORDS + k) * 64 + lane])
-                for k in range_constexpr(PRE_WORDS)
-            ]
-            pres1 = [
-                [
-                    got[0],
-                    got[1],
-                    Vec.from_elements(got[2:4], fx.Int32),
-                    Vec.from_elements(got[4:6], fx.Int32),
-                    Vec.from_elements(got[6:8], fx.Int32),
-                    *got[8:],
+        pair = PW * (wave - KW)
+        if const_expr(small):
+            last = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.Int32(smem.gacc.ptr[0])))
+            if const_expr(n_tokens == 16):
+                pair = fx.Int32(WAVE_PAIR_8[0])
+                for w in range_constexpr(1, NWG):
+                    pair = (wave == w).select(fx.Int32(WAVE_PAIR_8[w]), pair)
+            active = (last == EPOCH) & (wave >= NWG - tail_pairs)
+        else:
+            active = owner & (wave >= KW)
+        if active:
+            row_limit = i32_m
+            if const_expr(KW > 1):
+                row_limit = row_base + ROWS_PER_OWNER
+            pres1 = []
+            for p in range_constexpr(PW):
+                got = [
+                    fx.Int32(smem.pre.ptr[((pair + p) * PRE_WORDS + k) * 64 + lane])
+                    for k in range_constexpr(PRE_WORDS)
                 ]
-            ]
+                pres1.append(
+                    [
+                        got[0],
+                        got[1],
+                        Vec.from_elements(got[2:4], fx.Int32),
+                        Vec.from_elements(got[4:6], fx.Int32),
+                        Vec.from_elements(got[6:8], fx.Int32),
+                        *got[8:],
+                    ]
+                )
             tail_post(
                 i32_m,
                 i32_eps,
@@ -336,14 +484,14 @@ def compile_qkv_insert(pairs: int):
                 KS,
                 PRE_SCALES,
                 USE_TABLE,
-                i32_m,
+                row_limit,
                 slot_s,
-                [pair],
+                [row_base // 2 + pair + p for p in range(PW)],
                 pres1,
             )
 
     @flyc.jit
-    def launch_qkv_insert_satomic(
+    def launch_qkv_insert(
         arg_a: fx.Int64,
         arg_w: fx.Int64,
         arg_as: fx.Int64,
@@ -374,6 +522,9 @@ def compile_qkv_insert(pairs: int):
         stream: fx.Stream,
     ):
         _ = keyed
+        blocks = KS * NB
+        if const_expr(KW > 1):
+            blocks = fx.Int64((i32_m + RT * 16 - 1) // (RT * 16) * KS * NB)
         kernel(
             i32_m,
             a_scale_bytes,
@@ -402,8 +553,12 @@ def compile_qkv_insert(pairs: int):
             i64_idx_st,
             i32_iq_st,
             i32_eps,
-        ).launch(grid=(KS * NB, 1, 1), block=(64 * NWG, 1, 1), stream=stream)
+        ).launch(
+            grid=(blocks, 1, 1),
+            block=(64 * NWG, 1, 1),
+            stream=stream,
+        )
 
-    launch_qkv_insert_satomic.kernel_name = name
-    launch_qkv_insert_satomic.compile_hints = PRELOAD_HINTS
-    return launch_qkv_insert_satomic
+    launch_qkv_insert.kernel_name = name
+    launch_qkv_insert.compile_hints = PRELOAD_HINTS
+    return launch_qkv_insert
