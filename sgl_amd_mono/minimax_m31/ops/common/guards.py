@@ -6,8 +6,8 @@
 
 The first poll has the caller's acquire semantics. The timeout starts only on
 the slow path. The device-wide clock counts at 100 MHz. Its 32-bit difference
-covers over 21 seconds, well beyond the 2.5 second deadline. An expired
-producer cannot safely be skipped because its output can be a pointer.
+covers over 21 seconds, longer than either deadline. An expired producer
+cannot safely be skipped because its output can be a pointer.
 """
 
 import flydsl.compiler as flyc
@@ -18,7 +18,10 @@ from flydsl.expr.typing import T
 
 from . import buffer_ops as bo
 
-DEADLINE_TICKS = 250_000_000
+# A rank restoring a large host cache can pause for several seconds before
+# it signals its peers. Intra-grid producers have no such dependency.
+PEER_DEADLINE_TICKS = 1_000_000_000
+LOCAL_DEADLINE_TICKS = 250_000_000
 # gfx950 SC1 | SC0 for the cross-rank failure flags.
 _CM_SYS = 17
 
@@ -80,7 +83,7 @@ def check_peer(record, polls, start):
     if (polls & 63) == 0:
         now = _clock()
         start = (polls == 64).select(now, start)
-        if now - start > fx.Int32(DEADLINE_TICKS):
+        if now - start > fx.Int32(PEER_DEADLINE_TICKS):
             _notify_peers(record)
             _stop_launch()
         if _failed(record):
@@ -110,5 +113,5 @@ def wait_local(load, pending, first=None):
         while pending(v):
             rocdl.s_sleep(1)
             v = load()
-            if _clock() - start > fx.Int32(DEADLINE_TICKS):
+            if _clock() - start > fx.Int32(LOCAL_DEADLINE_TICKS):
                 _stop_launch()
