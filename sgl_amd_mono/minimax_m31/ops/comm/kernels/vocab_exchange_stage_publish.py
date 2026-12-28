@@ -15,14 +15,13 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from .shared import _flag_add
+from ...common.publish import SYS_CM, publish_after_stores
 
 SOURCES = kernel_sources(__name__)
 
 NT = 256
 UNROLL = 8
 STEP = NT * 4 * UNROLL
-SYS = 0x11
 
 
 def compile_stage_publish(stage_wgs):
@@ -54,21 +53,10 @@ def compile_stage_publish(stage_wgs):
                 for u in range_constexpr(UNROLL)
             ]
             for u in range_constexpr(UNROLL):
-                bo.buffer_store(vals[u], dst, off + u * NT * 4, cache_modifier=SYS)
+                bo.buffer_store(vals[u], dst, off + u * NT * 4, cache_modifier=SYS_CM)
             off = off + SW * STEP
 
-        # All producing waves complete their system stores before lane 0
-        # takes this workgroup's ticket. SYS stores avoid dirty XCD L2 lines.
-        fx.rocdl.s_waitcnt(vmcnt=0)
-        fx.gpu.barrier()
-        if fx.thread_idx.x == 0:
-            ticket = _flag_add(arg_flag + 4, 1)
-            if ticket == SW - 1:
-                _flag_add(arg_flag + 4, -SW)
-                seq = fx.Int32(counter[0]) + 1
-                counter[0] = seq
-                fr = bo.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
-                bo.buffer_store(seq, fr, 0, cache_modifier=SYS)
+        publish_after_stores(arg_flag, counter, fx.Int32(SW))
 
     @flyc.jit
     def launch_all_to_all_bf16_stage_publish(

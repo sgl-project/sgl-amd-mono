@@ -1,30 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FlyDSL MXFP8 lm_head shard GEMM for gfx950: out [M, 50016] bf16 = X_q [M, 6144] @ W_q [50016, 6144]^T.
+"""MXFP8 projection of a draft vocabulary shard with optional IPC publication.
 
-Uses v_mfma_scale_f32_16x16x128_f8f6f4 with 2x less weight HBM traffic (317 MB vs 615 MB) and 4x fewer MFMAs
-than BF16 n50016_k6144. Supports both contiguous output and RowAllToAll publish epilogue.
-- MH=1 (4 waves/WG, 256 VGPRs/wave): double-buffers W LDS reads + overlaps next DMA with MFMAs (1.86x-1.98x).
-- MH=2 (8 waves/WG, 128 VGPRs/wave): single-buffered W + chunked X (zero VGPR spills) + overlapped DMA (1.74x-1.89x).
+Four waves double-buffer the weights. Eight waves read weights once and
+split activation loads to fit the smaller register budget per wave.
 """
 
 import functools
+from contextlib import nullcontext
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl._mlir.dialects import rocdl as _rocdl_ods
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common.device import _acc_read, _cvt_pk_bf16, _pack8
+from ...common.publish import SYS_CM, publish_after_stores
 from ..draft_head_constants import K, N
-from .lm_head_publish import SYS_CM, flag_add
-from .shared import _lds_ptr, _pin_accumulators, _sb
+from .shared import _lds_ptr, _pin_accumulators, _sb, head_loader
 
 SOURCES = kernel_sources(__name__)
 
@@ -77,6 +76,9 @@ def compile_mxfp8_gemm_n50016_k6144(
     NR = NRB + 1
     NRW = (NR + NWV - 1) // NWV
     MT, MH = mt, mh
+    # The full 256-row tile benefits from issuing weight loads before
+    # activations. Let LLVM overlap the two streams on smaller tiles.
+    load_order = written_order if MH == 2 and MT == MT_MAX else nullcontext
     NWT = NWV * MH
     MTT = MT * MH
     R = _ring_depth(MT, MH, TILES)
@@ -163,28 +165,14 @@ def compile_mxfp8_gemm_n50016_k6144(
         aux_w = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), W_CM)
         aux_x = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
 
-        def issue(rs, dst, src, b, soff, aux):
-            d = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (b % R) * SLOT + dst))
-            lp = fx.to_llvm_ptr(
-                fx.inttoptr(
-                    fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d)
-                )
-            )
-            _rocdl_ods.raw_ptr_buffer_load_async_lds(
-                rs,
-                lp,
-                fx.Int32(16).ir_value(),
-                fx.Int32(src).ir_value(),
-                fx.Int32(soff).ir_value(),
-                fx.Int32(0).ir_value(),
-                aux=aux,
-            )
+        issue = head_loader(lds_base, R, SLOT)
 
         def dma(b):
-            for q in range_constexpr(NRW * 2 // MH):
-                issue(wr, w_dst[q], w_src[q], b, b * 2048, aux_w)
-            for q in range_constexpr(XPW):
-                issue(xr, x_dst[q], x_src[q], b, b * 128, aux_x)
+            with load_order():
+                for q in range_constexpr(NRW * 2 // MH):
+                    issue(wr, w_dst[q], w_src[q], b, b * 2048, aux_w)
+                for q in range_constexpr(XPW):
+                    issue(xr, x_dst[q], x_src[q], b, b * 128, aux_x)
 
         ws_base = []
         for i in range_constexpr(NRW):
@@ -468,19 +456,7 @@ def compile_mxfp8_gemm_n50016_k6144(
                 i32_mtiles,
                 SYS_CM,
             )
-            nwg = TILES * i32_mtiles
-            fx.rocdl.s_waitcnt(vmcnt=0)
-            fx.gpu.barrier()
-            if fx.thread_idx.x == 0:
-                ticket = flag_add(arg_flag + 4, 1)
-                if ticket == nwg - 1:
-                    flag_add(arg_flag + 4, -nwg)
-                    seq = fx.Int32(counter[0]) + 1
-                    counter[0] = seq
-                    fr = bo.create_buffer_resource_from_addr(
-                        arg_flag, num_records_bytes=64
-                    )
-                    bo.buffer_store(seq, fr, 0, cache_modifier=SYS_CM)
+            publish_after_stores(arg_flag, counter, TILES * i32_mtiles)
 
         @flyc.jit
         def launch_pub(

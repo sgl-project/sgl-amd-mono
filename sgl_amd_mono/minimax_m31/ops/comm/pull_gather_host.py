@@ -3,28 +3,20 @@
 """Graph-safe, lossless gather of row-major tensor fields on four ranks."""
 
 import functools
+from itertools import accumulate
 
 import torch
 
 from ..common.launch import run_compiled
 from .kernels.pull import compile_fence_publish
 from .kernels.pull_byte_stage import compile_byte_stage
-from .kernels.pull_device_sequence import (
-    compile_device_pull,
-)
-from .kernels.pull_multi import (
-    compile_device_pull4,
-    compile_device_pull6,
-)
-from .kernels.pull_stage6_publish import (
-    WGS,
-    compile_stage4_publish,
-    compile_stage6_publish,
-)
+from .kernels.pull_device_sequence import compile_device_pull
+from .kernels.pull_multi import compile_device_pull_multi
+from .kernels.pull_publish import WGS, compile_stage_publish
 from .pull_host import WORLD, Pools
 
 # Joined TP4 gate: one staging/publication launch through 4096 compact shard rows.
-SIX_MAX_BYTES = 4096 * 7328
+STAGE_MAX_BYTES = 4096 * 7328
 
 
 @functools.cache
@@ -54,11 +46,9 @@ class AllGatherComm:
         self.pools = Pools(rank, WORLD, cpu_group, self.device, slot_bytes, sets=1)
         self.counter = torch.zeros(1, dtype=torch.int32, device=self.device)
         self.stage, self.publish, self.pull = _gather_kernels()
-        self.stage_six = _stage_six()
-        self.stage_four = _stage_four()
-        self._pull_wgs = 64
-        self.pull4 = _pull4(self._pull_wgs)
-        self.pull6 = _pull6(self._pull_wgs)
+        self.multi = {
+            n: (compile_stage_publish(n), compile_device_pull_multi(n)) for n in (4, 6)
+        }
 
     def all_gather(self, outs, ins, between=None):
         """Stage inputs, publish once, run optional ``between()`` overlap, and pull each field in rank order."""
@@ -87,38 +77,29 @@ class AllGatherComm:
             offsets.append((offset, n))
             offset += n
         stream = torch.cuda.current_stream(self.device)
-        if len(ins) == 6 and sum(n for _, n in offsets) <= SIX_MAX_BYTES:
-            sizes = [n for _, n in offsets]
+        fields = len(ins)
+        pair = self.multi.get(fields)
+        if pair is not None:
+            # Fixed launch signature. Four-field kernels never read the last
+            # two entries, including when captured for graph replay.
+            pad = (0,) * (6 - fields)
+            starts = tuple(off for off, _ in offsets)
+            sizes = tuple(n for _, n in offsets)
             total = sum(sizes)
-            counts = [1 + n * (WGS - 6) // total for n in sizes[:5]]
-            bounds = []
-            for count in counts:
-                bounds.append(count + (bounds[-1] if bounds else 0))
+        if pair is not None and total <= STAGE_MAX_BYTES:
+            # Each field gets one group plus its proportional share, with
+            # any leftover groups assigned to the final field.
+            bounds = accumulate(1 + n * (WGS - fields) // total for n in sizes[:-1])
             run_compiled(
-                self.stage_six,
+                pair[0],
                 *(x.data_ptr() for x in ins),
-                *(off for off, _ in offsets),
+                *pad,
+                *starts,
+                *pad,
                 *sizes,
+                *pad,
                 *bounds,
-                p.pool_ptrs[p.rank],
-                p.slot_bytes,
-                self.counter,
-                p.flag_ptrs[p.rank],
-                stream,
-            )
-        elif len(ins) == 4 and sum(n for _, n in offsets) <= SIX_MAX_BYTES:
-            sizes = [n for _, n in offsets]
-            total = sum(sizes)
-            counts = [1 + n * (WGS - 4) // total for n in sizes[:3]]
-            bounds = []
-            for count in counts:
-                bounds.append(count + (bounds[-1] if bounds else 0))
-            run_compiled(
-                self.stage_four,
-                *(x.data_ptr() for x in ins),
-                *(off for off, _ in offsets),
-                *sizes,
-                *bounds,
+                *pad,
                 p.pool_ptrs[p.rank],
                 p.slot_bytes,
                 self.counter,
@@ -139,25 +120,15 @@ class AllGatherComm:
             run_compiled(self.publish, p.flag_ptrs[p.rank], self.counter, stream)
         if between is not None:
             between()
-        if len(outs) == 6:
+        if pair is not None:
             run_compiled(
-                self.pull6,
+                pair[1],
                 *(o.data_ptr() for o in outs),
-                *(off for off, _ in offsets),
-                *(n for _, n in offsets),
-                *p.pool_ptrs,
-                *p.flag_ptrs,
-                self.counter,
-                p.slot_bytes,
-                p.rank,
-                stream,
-            )
-        elif len(outs) == 4:
-            run_compiled(
-                self.pull4,
-                *(o.data_ptr() for o in outs),
-                *(off for off, _ in offsets),
-                *(n for _, n in offsets),
+                *pad,
+                *starts,
+                *pad,
+                *sizes,
+                *pad,
                 *p.pool_ptrs,
                 *p.flag_ptrs,
                 self.counter,
@@ -190,23 +161,3 @@ class AllGatherComm:
         if self.pools.slot_bytes >= 1536:
             self.all_gather([torch.empty_like(out) for _ in range(6)], [x] * 6)
         torch.cuda.synchronize(self.device)
-
-
-@functools.cache
-def _stage_six():
-    return compile_stage6_publish()
-
-
-@functools.cache
-def _stage_four():
-    return compile_stage4_publish()
-
-
-@functools.cache
-def _pull4(wgs: int):
-    return compile_device_pull4(wgs)
-
-
-@functools.cache
-def _pull6(wgs: int):
-    return compile_device_pull6(wgs)

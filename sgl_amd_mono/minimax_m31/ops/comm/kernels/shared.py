@@ -9,7 +9,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _global_i32_ptr, _gptr, pk_bf16
+from ...common.device import _as_f32, _gptr, pk_bf16
+from ...common.publish import flag_add as _flag_add
 
 WORLD = 4
 SYS = 0x11
@@ -21,20 +22,6 @@ def _add_ftz(a, b):
 
 def _block_sum6(w):
     return ((w[0] + w[3]) + (w[1] + w[4])) + (w[2] + w[5])
-
-
-def _flag_add(addr_i64, v):
-    """Atomic add at system scope on an uncached word; returns the old value."""
-    return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
-            _global_i32_ptr(addr_i64).llvm_ptr,
-            fx.Int32(v).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="",
-            alignment=4,
-        ).result
-    )
 
 
 def _read_sequence(addr):

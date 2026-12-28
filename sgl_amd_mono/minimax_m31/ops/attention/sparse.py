@@ -6,7 +6,7 @@ import torch
 from . import index_prefill_top16, prefill
 from .api import SparseDecodePlan
 from .pack import pack_nvfp4_prefill
-from .pages import index_pages, main_slab, page_table
+from .pages import index_pages, main_slab, page_table, score_width
 
 
 def unit_scale(value):
@@ -39,7 +39,7 @@ class PrefillIndex:
         req = torch.searchsorted(self.cu_seqlens[1:], rows, right=True)
         positions = rows + (prefix_lens - self.cu_seqlens[:-1])[req]
         self.num_valid_pages = (positions + 128) // 128
-        width = index_prefill_top16.score_width(max_seq_len)
+        width = score_width(max_seq_len)
         self.score = torch.empty(
             (1, num_rows, width), dtype=torch.float32, device=req_to_token.device
         )

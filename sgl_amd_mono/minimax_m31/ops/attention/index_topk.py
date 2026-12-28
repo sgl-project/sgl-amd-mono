@@ -9,8 +9,8 @@ import torch
 from ..common.host_stream import current_stream as _current_stream
 from ..common.launch import run_compiled
 from ..common.warm_up import launcher
-from .index_constants import BLK, TOPK, score_width
 from .kernels.index_topk import IDX_BITS, PREFILL_STRIPS, compile_topk_prefill
+from .pages import INDEX_TOPK, PAGE_TOKENS, score_width
 
 
 @functools.cache
@@ -31,7 +31,7 @@ def select_top16(
     heads, rows, capacity = score.shape
     assert score.dtype == torch.float32 and score.stride(2) == 1
     assert topk_idx.dtype == torch.int32 and topk_idx.stride(2) == 1
-    assert topk_idx.shape == (heads, rows, TOPK)
+    assert topk_idx.shape == (heads, rows, INDEX_TOPK)
     assert num_valid_pages.dtype == torch.int32
     assert num_valid_pages.is_contiguous() and num_valid_pages.numel() >= rows
     if rows == 0:
@@ -41,12 +41,13 @@ def select_top16(
     # window separately, so rounding the full width up again can read past it.
     if max_seq_len is None:
         width = capacity
-        max_seq_len = width * BLK
+        max_seq_len = width * PAGE_TOKENS
     else:
         width = score_width(max_seq_len)
     assert 0 < width <= min(capacity, 1 << IDX_BITS) and width % 64 == 0
     strips = next(
-        (s for s in PREFILL_STRIPS if max_seq_len <= s * BLK * 64), PREFILL_STRIPS[-1]
+        (s for s in PREFILL_STRIPS if max_seq_len <= s * PAGE_TOKENS * 64),
+        PREFILL_STRIPS[-1],
     )
     run_compiled(
         _selector(strips),

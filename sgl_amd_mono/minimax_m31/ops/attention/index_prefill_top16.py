@@ -6,10 +6,10 @@ import torch
 
 from ..common.host_stream import current_stream
 from ..common.warm_up import entry
-from .index_constants import BLK, TOPK, D, score_width
 from .index_prefill import nvfp4_index_score_prefill
 from .index_topk import select_top16
 from .kernels.index_topk import PREFILL_STRIPS
+from .pages import INDEX_DIM, INDEX_TOPK, PAGE_TOKENS, score_width
 
 INDEX_HEADS = (1, 2, 4)
 MAX_SEQ_LEN = 1 << 20  # the top-k's 8192 blocks
@@ -17,7 +17,7 @@ MAX_SEQ_LEN = 1 << 20  # the top-k's 8192 blocks
 # x 64 blocks) and the longest (the last tile over several windows). Up to 212992 tokens that is small work (the
 # scorer's 128-row tiles), at MAX_SEQ_LEN the 512-row tiles.
 WARM_ROWS = 512
-WARM_CONTEXTS = tuple(s * 64 * BLK for s in PREFILL_STRIPS) + (MAX_SEQ_LEN,)
+WARM_CONTEXTS = tuple(s * 64 * PAGE_TOKENS for s in PREFILL_STRIPS) + (MAX_SEQ_LEN,)
 
 
 def index_prefill_top16(
@@ -82,14 +82,14 @@ def _call(heads: int, n: int, device):
     the host lengths only; compile-only calls launch nothing)."""
     rows = min(n, WARM_ROWS)
     args = (
-        torch.zeros(rows, heads, D, dtype=torch.float8_e4m3fn, device=device),
-        torch.zeros(2, BLK, 72, dtype=torch.uint8, device=device),
-        torch.zeros(1, -(-n // BLK), dtype=torch.int32, device=device),
+        torch.zeros(rows, heads, INDEX_DIM, dtype=torch.float8_e4m3fn, device=device),
+        torch.zeros(2, PAGE_TOKENS, 72, dtype=torch.uint8, device=device),
+        torch.zeros(1, -(-n // PAGE_TOKENS), dtype=torch.int32, device=device),
         torch.tensor([0, rows], dtype=torch.int32, device=device),
         torch.tensor([n], dtype=torch.int32, device=device),
         0,
         1,
-        torch.empty(heads, rows, TOPK, dtype=torch.int32, device=device),
+        torch.empty(heads, rows, INDEX_TOPK, dtype=torch.int32, device=device),
     )
     nvp = torch.ones(rows, dtype=torch.int32, device=device)
     return args, dict(max_query_len=rows, max_seq_len=n, num_valid_pages=nvp)

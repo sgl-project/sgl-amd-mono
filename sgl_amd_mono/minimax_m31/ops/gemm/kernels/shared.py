@@ -4,7 +4,7 @@
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
+from flydsl._mlir.dialects import llvm, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -134,3 +134,21 @@ def _swap32(v):
 def ring_depth(mt: int) -> int:
     """Ring slots that fit the 160 KB LDS (one slot = (14 + mt) x 2 KB)."""
     return 4 if mt <= 6 else 3
+
+
+def head_loader(lds_base, ring, slot_bytes):
+    """Build the 16-byte LDS load shared by the BF16 and MXFP8 output heads."""
+
+    def issue(rs, dst, src, b, soff, aux):
+        addr = fx.rocdl.readfirstlane(T.i32, lds_base + (b % ring) * slot_bytes + dst)
+        rocdl.raw_ptr_buffer_load_async_lds(
+            rs,
+            _lds_ptr(fx.Int32(addr)),
+            fx.Int32(16).ir_value(),
+            fx.Int32(src).ir_value(),
+            fx.Int32(soff).ir_value(),
+            fx.Int32(0).ir_value(),
+            aux=aux,
+        )
+
+    return issue

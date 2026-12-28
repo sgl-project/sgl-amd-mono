@@ -12,7 +12,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
-from flydsl._mlir.dialects import rocdl as _rocdl_ods
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -20,9 +19,9 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
+from ...common.publish import SYS_CM, publish_after_stores
 from ..lm_head_constants import K, N
-from .lm_head_publish import SYS_CM, flag_add
-from .shared import _lds_ptr, _sb, ring_depth
+from .shared import _lds_ptr, _sb, head_loader, ring_depth
 
 SOURCES = kernel_sources(__name__)
 
@@ -132,22 +131,7 @@ def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
         aux_w = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), W_CM)
         aux_x = ir.IntegerAttr.get(ir.IntegerType.get_signless(32), 0)
 
-        def issue(rs, dst, src, b, soff, aux):
-            d = fx.Int32(fx.rocdl.readfirstlane(T.i32, lds_base + (b % R) * SLOT + dst))
-            lp = fx.to_llvm_ptr(
-                fx.inttoptr(
-                    fx.PointerType.get(T.i8, fx.AddressSpace.Shared), fx.Int64(d)
-                )
-            )
-            _rocdl_ods.raw_ptr_buffer_load_async_lds(
-                rs,
-                lp,
-                fx.Int32(16).ir_value(),
-                fx.Int32(src).ir_value(),
-                fx.Int32(soff).ir_value(),
-                fx.Int32(0).ir_value(),
-                aux=aux,
-            )
+        issue = head_loader(lds_base, R, SLOT)
 
         def dma(b):
             for q in range_constexpr(NRW * 2 // MH):
@@ -401,19 +385,7 @@ def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
             i32_mtiles,
             SYS_CM,
         )
-        # every workgroup's stores land before its ticket; the last of them publishes (dynamic ifs stay in the
-        # kernel body: FlyDSL rewrites only this function's control flow)
-        nwg = TILES * i32_mtiles
-        fx.rocdl.s_waitcnt(vmcnt=0)
-        fx.gpu.barrier()
-        if fx.thread_idx.x == 0:
-            ticket = flag_add(arg_flag + 4, 1)
-            if ticket == nwg - 1:
-                flag_add(arg_flag + 4, -nwg)
-                seq = fx.Int32(counter[0]) + 1
-                counter[0] = seq
-                fr = bo.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
-                bo.buffer_store(seq, fr, 0, cache_modifier=SYS_CM)
+        publish_after_stores(arg_flag, counter, TILES * i32_mtiles)
 
     @flyc.jit
     def launch_publish(

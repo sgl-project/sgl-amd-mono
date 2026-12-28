@@ -3,7 +3,7 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.ops.attention.index_constants import score_width
+from sgl_amd_mono.minimax_m31.ops.attention.pages import score_width
 from sgl_amd_mono.minimax_m31.ops.comm import index as host
 
 
