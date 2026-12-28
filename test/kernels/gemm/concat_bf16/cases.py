@@ -10,7 +10,7 @@ def check(case):
     import torch.distributed as dist
 
     from sgl_amd_mono.minimax_m31.ops import concat_linear
-    from sgl_amd_mono.minimax_m31.ops.comm import concat as comm
+    from sgl_amd_mono.minimax_m31.ops.comm import concat_gather as comm
 
     from .reference import project
 

@@ -9,7 +9,7 @@ pytest.importorskip("flydsl")
 from sgl_amd_mono.minimax_m31.ops.comm import owner_exchange as owner
 from sgl_amd_mono.minimax_m31.ops.comm.sampler_walk import MarkovTP4Walker
 from sgl_amd_mono.minimax_m31.ops.comm.tokens import I64C7AllGather
-from sgl_amd_mono.minimax_m31.ops.comm.vocab_exchange import RowAllToAll
+from sgl_amd_mono.minimax_m31.ops.comm.verify_exchange import RowAllToAll
 
 
 @pytest.mark.parametrize("cls", [I64C7AllGather, RowAllToAll, MarkovTP4Walker])

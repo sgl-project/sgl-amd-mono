@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from sgl_amd_mono import OPERATORS
-from sgl_amd_mono.minimax_m31.ops.gemm import linear as gemm
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as gemm
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "sgl_amd_mono"
@@ -43,35 +43,51 @@ def _flydsl(node):
     return isinstance(node, ast.ImportFrom) and (node.module or "").startswith("flydsl")
 
 
-def test_operator_families_keep_their_boundaries():
+def test_public_operators_have_one_named_entry():
+    for name, entry in OPERATORS.items():
+        model, op = name.split(".")
+        root = f"sgl_amd_mono.{model}.ops"
+        assert entry in {f"{root}.{op}:prepare", f"{root}.comm.{op}:prepare"}, name
+        module, factory = entry.split(":")
+        path = ROOT.joinpath(*module.split(".")).with_suffix(".py")
+        body = ast.parse(path.read_text()).body
+        assert any(
+            isinstance(n, ast.FunctionDef) and n.name == factory for n in body
+        ), name
+
+
+def test_operator_boundaries():
     models = {p.parent.name for p in PACKAGE.glob("*/__init__.py")} - {"common"}
     for ops in PACKAGE.glob("*/ops"):
         model = ops.parent.name
+        peer_imports = ("torch.distributed", f"sgl_amd_mono.{model}.ops.common.peers")
         for path in ops.rglob("*.py"):
             family, *inner = path.relative_to(ops).with_suffix("").parts
-            if not inner:
-                if family != "__init__":
-                    assert any(
-                        entry.startswith(f"sgl_amd_mono.{model}.ops.{family}:")
-                        for entry in OPERATORS.values()
-                    ), (
-                        f"{path}: use an operator family or register a standalone operator"
-                    )
-                continue
-            device = inner[0] == "kernels" and len(inner) == 2
-            assert device or len(inner) == 1, path
+            flat = not inner
+            if flat and family != "__init__":
+                entry = f"sgl_amd_mono.{model}.ops.{family}:prepare"
+                assert OPERATORS.get(f"{model}.{family}") == entry, path
+            device = len(inner) == 2 and inner[0] == "kernels"
+            assert device or len(inner) <= 1, path
             tree = ast.parse(path.read_text())
-            package = ".".join(("sgl_amd_mono", model, "ops", family, *inner[:-1]))
+            package = ".".join(path.parent.relative_to(ROOT).parts)
+            local = family not in {"comm", "common"}
             for name in _imports(tree, package):
                 top, _, module = name.partition(".")
-                assert top not in {"sglang", "aiter"}, (path, name)
+                assert top != "sglang", (path, name)
+                if top == "aiter":
+                    primitive = module.startswith("ops.flydsl.kernels.")
+                    assert flat and primitive, (path, name)
                 if top == "sgl_amd_mono":
                     assert module.split(".")[0] not in models - {model}, (path, name)
                     if family != "comm":
-                        assert not module.startswith(f"{model}.ops.comm."), (path, name)
-            if family != "common" and not device:
+                        peer = (module + ".").startswith(f"{model}.ops.comm.")
+                        assert not peer, (path, name)
+                if local:
+                    assert not name.startswith(peer_imports), (path, name)
+            if not flat and family != "common" and not device:
                 assert not any(map(_flydsl, _at_import(tree))), f"{path}: device code"
-            if family not in {"comm", "common"}:
+            if local:
                 _check_local(tree, path)
 
 
@@ -112,12 +128,13 @@ def test_schedule_inspection_loads_no_kernels():
             "-c",
             """
 import sys
-from sgl_amd_mono.minimax_m31.ops.gemm import tables, linear
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear
+from sgl_amd_mono.minimax_m31.ops.gemm import tables
 assert tables.SHAPES
-assert linear.mxfp8_linear_shapes()
+assert mxfp8_linear.mxfp8_linear_shapes()
 prefix = "sgl_amd_mono.minimax_m31.ops."
 loaded = {k.removeprefix(prefix) for k in sys.modules if k.startswith(prefix)}
-assert {m.split(".")[0] for m in loaded} == {"common", "gemm"}, loaded
+assert {m.split(".")[0] for m in loaded} == {"common", "gemm", "mxfp8_linear"}, loaded
 assert not any(".kernels" in m for m in loaded), loaded
 """,
         ],
@@ -149,6 +166,6 @@ def test_prepare_refusal_leaves_checkpoint_intact():
     w = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     s = torch.full((256, 4), 127, dtype=torch.uint8)
     before = w.clone(), s.clone()
-    reason = gemm.prepare_mxfp8_linear(w.view(torch.float8_e4m3fn), s, max_rows=32)
+    reason = gemm.prepare(w.view(torch.float8_e4m3fn), s, max_rows=32)
     assert "coverage" in reason
     assert torch.equal(w, before[0]) and torch.equal(s, before[1])

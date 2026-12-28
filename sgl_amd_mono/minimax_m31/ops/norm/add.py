@@ -154,7 +154,7 @@ def gemma_add_rmsnorm_mxfp8_row_major(
 def code_tile_rows_for(rows: int, gemm_weight: torch.Tensor) -> int:
     """The code layout the MXFP8 GEMM of ``gemm_weight`` (gemm.common.gemm, preshuffled) reads at ``rows`` rows: its
     decode row's tile, or 0 for row-major codes."""
-    from ..gemm import linear as G
+    from .. import mxfp8_linear as G
 
     n, k = gemm_weight.shape
     return G.prequant_code_tile_rows(rows, n, k, torch.bfloat16)

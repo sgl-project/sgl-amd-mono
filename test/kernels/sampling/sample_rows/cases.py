@@ -7,7 +7,7 @@ CASES = {"broadcast": (3, True), "per_request": (17, False)}
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.sampling import sample_rows
+    from sgl_amd_mono.minimax_m31.ops import sample_rows
 
     from .reference import draw
 

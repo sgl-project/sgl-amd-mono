@@ -6,14 +6,14 @@ from dataclasses import dataclass
 
 import torch
 
-from .chain import MoeWeights, mxfp4_moe, warm_up_mxfp4_moe
-from .kernels.shared_dense import (
+from .moe.chain import MoeWeights, mxfp4_moe, warm_up_mxfp4_moe
+from .moe.kernels.shared_dense import (
     SharedFullWeights,
     shared_dense_full,
     warm_up_shared_dense_full,
 )
-from .prepared_input import MoeInput, MoeInputCompact, prepare_mxfp4_moe
-from .shared_expert import SharedWeights, set_dbo_query
+from .moe.prepared_input import MoeInput, MoeInputCompact, prepare_mxfp4_moe
+from .moe.shared_expert import SharedWeights, set_dbo_query
 
 __all__ = [
     "prepare",

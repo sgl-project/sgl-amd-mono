@@ -18,11 +18,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
+from ... import mxfp8_linear as mx_gemm
 from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr, _pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
-from ...gemm import linear as mx_gemm
 from .decode import (
     _K_SC_OFF,
     _LOG2E,

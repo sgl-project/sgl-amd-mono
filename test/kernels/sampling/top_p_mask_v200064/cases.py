@@ -13,7 +13,7 @@ CASES = {
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.sampling import top_p
+    from sgl_amd_mono.minimax_m31.ops import top_p
 
     from .reference import probabilities
 

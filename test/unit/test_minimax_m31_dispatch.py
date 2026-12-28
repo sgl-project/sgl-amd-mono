@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops.gemm import linear as gemm
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as gemm
 from sgl_amd_mono.minimax_m31.ops.gemm import tables as mxfp8
 
 
@@ -76,7 +76,7 @@ def test_reject_overlap_and_keep_gaps_on_original_layout(monkeypatch):
     assert mxfp8.covers(key.n, key.k, row.last)
     weight = torch.empty((key.n, key.k), dtype=torch.float8_e4m3fn, device="meta")
     scale = torch.empty((key.n, key.k // 32), dtype=torch.uint8, device="meta")
-    result = gemm.prepare_mxfp8_linear(weight, scale, max_rows=32, inplace=True)
+    result = gemm.prepare(weight, scale, max_rows=32, inplace=True)
     assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result
 
 

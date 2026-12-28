@@ -6,11 +6,11 @@ import functools
 
 import torch
 
-from ..common.launch import run_compiled
-from ..common.warm_up import entry
-from . import draft_head
-from .kernels.lm_head import MT_MAX, compile_head
-from .lm_head_constants import K, N
+from .common.launch import run_compiled
+from .common.warm_up import entry
+from .gemm import draft_head
+from .gemm.kernels.lm_head import MT_MAX, compile_head
+from .gemm.lm_head_constants import K, N
 
 MAX_M = 2048
 

@@ -4,10 +4,10 @@
 import pytest
 import torch
 
+from sgl_amd_mono.minimax_m31.ops import draft_verify as attention_draft
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as linear
 from sgl_amd_mono.minimax_m31.ops.attention import api as attention
-from sgl_amd_mono.minimax_m31.ops.attention import draft as attention_draft
-from sgl_amd_mono.minimax_m31.ops.comm import concat
-from sgl_amd_mono.minimax_m31.ops.gemm import linear
+from sgl_amd_mono.minimax_m31.ops.comm import concat_gather as concat
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
@@ -70,7 +70,7 @@ def test_uncovered_local_shape_preserves_checkpoint_bytes():
     weights = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     scales = torch.arange(256 * 4, dtype=torch.uint8).view(256, 4)
     original = weights.clone(), scales.clone()
-    result = linear.prepare_mxfp8_linear(
+    result = linear.prepare(
         weights.view(torch.float8_e4m3fn), scales, max_rows=1, inplace=True
     )
     assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result
@@ -79,7 +79,7 @@ def test_uncovered_local_shape_preserves_checkpoint_bytes():
 
 
 def test_sample_rows_rejects_an_unsupported_index_before_launch():
-    from sgl_amd_mono.minimax_m31.ops.sampling import sample_rows
+    from sgl_amd_mono.minimax_m31.ops import sample_rows
 
     op = sample_rows.prepare("cpu")
     probabilities = torch.empty(2, 8, 200064, device="meta")

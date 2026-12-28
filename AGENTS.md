@@ -61,14 +61,19 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   this layout, and copy the nearest existing model rather than starting blank
   (`deepseek_v41/` splits a layer into two launches, `glm53/` and `glm53_flash/`
   run a whole layer as one).
-- For a standalone operator, follow the [add-kernel skill](.agents/skills/add-kernel/SKILL.md).
-  Register its public `<model>.<op>` factory in `sgl_amd_mono/__init__.py`. The plugin
-  loads names and paths only. Keep additional implementations private to mono.
-  A simple operation can live in `<model>/ops/<op>.py`. For a family, keep host
-  dispatch and row tables in `<model>/ops/<family>/` and device code under
-  `kernels/`. Reading a table must not load device code. Only communication
-  depends on a peer group or rank. Select local kernels by shape, dtype, layout,
-  physical rows and execution mode.
+- Start with the [standalone operator design](docs/operator-api.md) and the
+  [add-kernel skill](.agents/skills/add-kernel/SKILL.md). Register a local
+  `<model>.<op>` at `sgl_amd_mono.<model>.ops.<op>:prepare`. Only peer
+  operators take a group or rank and use `ops.comm.<op>:prepare`.
+  Define the factory in the named file. Keep small builders and their
+  schedules there, as in `minimax_m31/ops/concat_linear.py`. Larger operators
+  may use private helpers and tables in `ops/<family>/` and device code in
+  `ops/<family>/kernels/`. Discovery loads names and paths only.
+- Keep variants behind the existing name. Use local shape, dtype, layout,
+  physical rows and execution mode for selection. Use the ISA for hardware
+  eligibility. Share gfx950 schedules across MI350X and MI355X.
+  Trace all consumers before editing shared schedule ranges. Check launches
+  on both sides of each changed boundary and preserve unaffected routes.
 - A factory returns a `Prepared` handle or a nonempty reason before it changes
   a weight. Check all required operations before packing. Never retry via
   another backend after a write or a launch. Expose metadata checks in

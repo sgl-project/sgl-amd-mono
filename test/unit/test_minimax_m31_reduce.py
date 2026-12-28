@@ -5,7 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from sgl_amd_mono.minimax_m31.ops.comm import reduce_residual as ar
+from sgl_amd_mono.minimax_m31.ops.comm import residual as ar
 from sgl_amd_mono.minimax_m31.ops.common import hip_runtime, peers
 
 

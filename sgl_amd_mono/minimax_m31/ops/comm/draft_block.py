@@ -5,10 +5,10 @@ import torch
 import torch.distributed as dist
 
 from ..gemm.gate_up import mxfp8_gateup_swiglu_bf16
-from ..gemm.linear import prequant_code_tile_rows
+from ..mxfp8_linear import prequant_code_tile_rows
 from ..norm.swiglu import swiglu_oai_mxfp8, warmup_swiglu_oai_mxfp8
 from .reduce_norm import Bf16ArNormComm
-from .reduce_residual import peer_blocker
+from .residual import peer_blocker
 
 
 def prepare(group, weight, eps, gate, *, eligible):

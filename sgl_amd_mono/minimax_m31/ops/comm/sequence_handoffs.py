@@ -81,14 +81,14 @@ def _shard_compute(kind, x, scales=None, o_weight=None, o_scale=None, residual=N
     """``input``: bf16 rows ``x`` -> MXFP8 codes + shuffled scales. ``dense``: o_proj_full of the unpacked codes ``x``
     + ``scales`` -> bf16. ``moe``: that o_proj, the bf16 add + Gemma RMSNorm with ``residual``, the MoE preparation ->
     (compact payload, new residual)."""
-    from ..gemm.linear import mxfp8_e4m3_quantize_aiter, mxfp8_gemm
+    from ..mxfp8_linear import mxfp8_e4m3_quantize_aiter, mxfp8_gemm
 
     if kind == "input":
         return mxfp8_e4m3_quantize_aiter(x)
     h = mxfp8_gemm(x, scales, o_weight, o_scale, torch.bfloat16)
     if kind == "dense":
         return h
-    from ..moe.api import prepare_mxfp4_moe
+    from ..mxfp4_moe import prepare_mxfp4_moe
     from ..norm.add import gemma_add_rmsnorm
 
     y, r = gemma_add_rmsnorm(h, residual, norm_weight, eps)
@@ -111,7 +111,7 @@ def _shard_mode(kind, *args, moe_weights=None, **kwargs):
 def _gemm_rows() -> tuple[int, ...]:
     """One row count per o_proj_full variant (``mxfp8_gemm``'s table row and its four-wave remainder plan) over the
     served rows: what ``warmup_mxfp8_gemm_weight`` walks, for this one shape and row-major codes."""
-    from ..gemm.linear import _FOURWAVE_KERNELS, _fourwave_plan, _select_config
+    from ..mxfp8_linear import _FOURWAVE_KERNELS, _fourwave_plan, _select_config
 
     seen = {}
     for m in range(MIN_ROWS, MAX_ROWS + 1, ROW_ALIGN):
@@ -329,7 +329,7 @@ class SeqParallelHandoffs:
         shard_compute("dense", codes, sc, o_weight, o_scale)
         pack(torch.zeros((ROW_ALIGN, Q), dtype=torch.bfloat16, device=dev))
         if moe_weights is not None:
-            from ..moe.api import mxfp4_moe
+            from ..mxfp4_moe import mxfp4_moe
 
             w = torch.zeros(H, dtype=torch.bfloat16, device=dev)
             compact, _ = shard_compute(
@@ -337,7 +337,7 @@ class SeqParallelHandoffs:
             )
             # the consumer of the gathered payload: its compact partials mode
             mxfp4_moe(compact, moe_weights, return_partials=True)
-            from ..moe.api import MoeInput
+            from ..mxfp4_moe import MoeInput
 
             local_m, _ = shard_compute(
                 "moe_local_shared",
@@ -401,7 +401,7 @@ class SeqParallelHandoffs:
     ):
         """The o_proj, the post-attention norm and the MoE input preparation of this rank's rows (``residual`` its
         ``[rows, H]`` residual shard) -> (``MoeInputCompact`` or routed-only ``MoeInput`` + ``shared_local``, new residual)."""
-        from ..moe.api import MoeInput, MoeInputCompact
+        from ..mxfp4_moe import MoeInput, MoeInputCompact
 
         rows = residual.shape[0]
         xq, xs = self._unpacked(attn_output, rows)

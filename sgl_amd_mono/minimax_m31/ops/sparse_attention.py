@@ -3,10 +3,10 @@
 
 import torch
 
-from . import index_prefill_top16, prefill
-from .api import SparseDecodePlan
-from .pack import pack_nvfp4_prefill
-from .pages import index_pages, main_slab, page_table, score_width
+from .attention import index_prefill_top16, prefill
+from .attention.api import SparseDecodePlan
+from .attention.pack import pack_nvfp4_prefill
+from .attention.pages import index_pages, main_slab, page_table, score_width
 
 
 def unit_scale(value):

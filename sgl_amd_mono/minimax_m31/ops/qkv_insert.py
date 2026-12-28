@@ -11,14 +11,14 @@ import threading
 
 import torch
 
-from ..common.hip_runtime import load_hip_runtime
-from ..common.launch import run_compiled
-from ..gemm import linear as _gemm
-from . import pages
-from .kernels import qkv as _kernel
-from .kernels import qkv_fused_large as _fused_large
-from .kernels import qkv_reduce_insert as _reduce_insert
-from .kernels import qkv_writer as writer
+from . import mxfp8_linear as _gemm
+from .attention import pages
+from .attention.kernels import qkv as _kernel
+from .attention.kernels import qkv_fused_large as _fused_large
+from .attention.kernels import qkv_reduce_insert as _reduce_insert
+from .attention.kernels import qkv_writer as writer
+from .common.hip_runtime import load_hip_runtime
+from .common.launch import run_compiled
 
 N, K = _kernel.N, _kernel.K
 # One launch through 64 rows: the last arriver at 1-16, cooperative eight-row owners at 17-64.

@@ -72,7 +72,7 @@ class VocabGather:
         dist.barrier(group=group)
 
     def normalized(self, ids, weight, eps, projection):
-        from ..gemm.linear import prequant_code_tile_rows
+        from ..mxfp8_linear import prequant_code_tile_rows
         from .vocab_norm import vocab_gather_gemma_mxfp8
 
         tile = prequant_code_tile_rows(ids.numel(), *projection.weight.shape)

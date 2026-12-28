@@ -16,7 +16,7 @@ def test_score_strip_width_includes_every_page():
 
 
 def test_verify_refuses_more_rows_than_the_exchange_holds():
-    from sgl_amd_mono.minimax_m31.ops.comm.verify import IndexPool
+    from sgl_amd_mono.minimax_m31.ops.comm.verify_index import IndexPool
 
     pool = object.__new__(IndexPool)
     pool.bound = 1 << 21

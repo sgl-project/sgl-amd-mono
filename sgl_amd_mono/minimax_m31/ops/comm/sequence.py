@@ -437,7 +437,7 @@ class SdmaSeqParallelHandoffs:
         shared_full=None,
     ):
         from ..common.launch import run_compiled
-        from ..moe.api import MoeInput, MoeInputCompact
+        from ..mxfp4_moe import MoeInput, MoeInputCompact
 
         rows = residual.shape[0]
         xq, xs = self._unpacked(attn_output, rows, between)

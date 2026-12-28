@@ -3,9 +3,9 @@
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.sample_rows import compile_sample_rows
-from .top_p_constants import V
+from .common.launch import run_compiled
+from .sampling.kernels.sample_rows import compile_sample_rows
+from .sampling.top_p_constants import V
 
 
 class SampleRows:

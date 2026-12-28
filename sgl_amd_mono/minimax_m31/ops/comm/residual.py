@@ -68,7 +68,7 @@ class DecoderArNorm:
         self.staged.warm_up(weight, eps)
         self.slots.warm_up(weight, eps)
         if moe is not None:
-            from ..moe.api import warm_up_mxfp4_moe
+            from ..mxfp4_moe import warm_up_mxfp4_moe
 
             warm_up_mxfp4_moe(moe, partials=True)
         torch.accelerator.synchronize(weight.device)

@@ -50,7 +50,7 @@ For the single-node MiniMax M3.1 Flash Quark recipe on four gfx950 GPUs, use
 Leave `--enable-amd-monokernel` off. Look for
 `MiniMax-M3.1 TP4 using sgl_amd_mono operators with packed NVFP4 KV` at startup.
 
-SGLang checks the required [operators](sgl_amd_mono/minimax_m31/ops) before
+SGLang checks the required [operators](docs/operator-api.md) before
 packing weights. Unsupported configurations keep the ordinary SGLang path.
 Optional fusions may decline before writing output. An execution error
 propagates to the caller.

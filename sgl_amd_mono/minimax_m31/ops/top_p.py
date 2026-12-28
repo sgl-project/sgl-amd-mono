@@ -6,11 +6,11 @@ import functools
 
 import torch
 
-from ..common.launch import run_compiled
-from ..common.warm_up import entry
-from .kernels import top_p as _kernel
-from .kernels import top_p_fused_temp_softmax as _fused_top_p
-from .top_p_constants import SPLIT_MAX_BATCH, V, splits_for
+from .common.launch import run_compiled
+from .common.warm_up import entry
+from .sampling.kernels import top_p as _kernel
+from .sampling.kernels import top_p_fused_temp_softmax as _fused_top_p
+from .sampling.top_p_constants import SPLIT_MAX_BATCH, V, splits_for
 
 
 @functools.cache

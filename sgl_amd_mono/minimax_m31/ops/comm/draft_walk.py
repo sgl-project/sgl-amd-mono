@@ -14,7 +14,7 @@ from .sampler_walk import MarkovTP4Walker
 from .sampler_walk_constants import V_SHARD as WIDTH
 from .sampler_walk_constants import V_TOTAL as VOCAB
 from .tokens import I64C7AllGather
-from .vocab_exchange import RowAllToAll
+from .verify_exchange import RowAllToAll
 
 GAMMA = 7
 WORLD = 4
