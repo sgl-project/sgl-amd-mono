@@ -19,13 +19,23 @@ def check(case):
         bits = torch.arange(176 * (K // 32), device="cuda") % 0x7F80
         x = bits.short().view(torch.bfloat16).repeat_interleave(32).view(-1, K)
         codes, scales = quantize(x)
-        q = torch.empty_like(x, dtype=torch.uint8)
-        s = torch.empty((11, 12, 64), device="cuda", dtype=torch.int32)
-        op.quantize_k6144(x, q, s)
-        assert torch.equal(q, codes.view(torch.uint8))
-        # Each lane reads the four scales for one row and one K-group.
-        packed = scales.view(11, 16, 12, 4, 4).permute(0, 2, 4, 1, 3)
-        assert torch.equal(s.view(torch.uint8), packed.reshape(11, 12, 256))
+        # Exercise the dense path and both index widths in the same process.
+        # The final partial tile must zero all of its unused scale bytes.
+        for dtype in (None, torch.int32, torch.int64):
+            ids = None
+            if dtype is not None:
+                ids = torch.arange(17, dtype=dtype, device="cuda") * 13 % 173
+            rows = x.size(0) if ids is None else ids.numel()
+            tiles = (rows + 15) // 16
+            q = torch.empty((rows, K), dtype=torch.uint8, device="cuda")
+            s = torch.full((tiles, 12, 64), -1, dtype=torch.int32, device="cuda")
+            op.quantize_k6144(x, q, s, ids)
+            expected = codes.view(torch.uint8)
+            assert torch.equal(q, expected if ids is None else expected[ids])
+            padded = scales.new_zeros((tiles * 16, K // 32))
+            padded[:rows] = scales if ids is None else scales[ids]
+            packed = padded.view(tiles, 16, 12, 4, 4).permute(0, 2, 4, 1, 3)
+            assert torch.equal(s.view(torch.uint8), packed.reshape(tiles, 12, 256))
         return
 
     gen = torch.Generator(device="cuda").manual_seed(403)
