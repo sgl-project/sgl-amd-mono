@@ -45,13 +45,11 @@ class ConcatLinearComm:
     def blocker(self, taps, out=None):
         if reason := self.linear.blocker(taps):
             return reason
-        if out is not None and (
-            out.shape != taps[0].shape
-            or not out.is_contiguous()
-            or out.dtype != torch.bfloat16
-            or out.device != self.device
-        ):
-            return "expected contiguous BF16 output with the local tap shape and device"
+        if out is not None:
+            from ..concat_linear import HIDDEN, _check_output
+
+            if reason := _check_output(taps, out, HIDDEN):
+                return reason
         if torch.cuda.is_current_stream_capturing():
             return (
                 "concat gather rotates peer buffers on the host and requires eager mode"

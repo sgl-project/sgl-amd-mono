@@ -29,6 +29,7 @@ def check(case):
                 torch.randint(-5, 6, (m, 6144), device="cuda", generator=gen).bfloat16()
                 for _ in range(5)
             )
+            assert op.blocker(taps, taps[-1]) == "out overlaps tap 4"
             result = op(taps, torch.empty_like(taps[0]))
             torch.testing.assert_close(result, project(taps), atol=0, rtol=0)
     finally:
