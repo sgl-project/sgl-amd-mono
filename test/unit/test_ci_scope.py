@@ -80,21 +80,6 @@ def test_anything_else_runs_every_model(tmp_path, extra, change):
     assert set(models) == {*scope.PR_MODELS, "common"}
 
 
-def test_a_model_left_out_of_the_pr_test_is_named(tmp_path):
-    models = scope_of(tmp_path, BEFORE.replace("qwen38_a95b_mxfp4", "new"))
-    assert models["common"][0].startswith("qwen38_a95b_mxfp4 not in the PR test")
-
-
-def test_the_registry_reads_as_its_two_tables():
-    specs, _ = scope.registry_entries((ROOT / scope.REGISTRY).read_text())
-    tables = {"": sgl_amd_mono.SPECS, **sgl_amd_mono.IMPLEMENTATIONS}
-    assert specs == {
-        (n, *key): path for n, t in tables.items() for key, path in t.items()
-    }
-    for key, m in scope.MODELS.items():
-        assert m["archs"][0] in {arch for _, arch, _ in specs}, key
-
-
 @pytest.mark.parametrize(
     "packages, expected",
     [
@@ -109,3 +94,18 @@ def test_shared_code_runs_server_accuracy_on_one_model(tmp_path, packages, expec
     files = [{"filename": f"sgl_amd_mono/{p}/x.py"} for p in packages]
     models = scope.models_for(files, tmp_path)
     assert {k for k, (_, _, accuracy) in models.items() if accuracy} == expected
+
+
+def test_a_model_left_out_of_the_pr_test_is_named(tmp_path):
+    models = scope_of(tmp_path, BEFORE.replace("qwen38_a95b_mxfp4", "new"))
+    assert models["common"][0].startswith("qwen38_a95b_mxfp4 not in the PR test")
+
+
+def test_the_registry_reads_as_its_two_tables():
+    specs, _ = scope.registry_entries((ROOT / scope.REGISTRY).read_text())
+    tables = {"": sgl_amd_mono.SPECS, **sgl_amd_mono.IMPLEMENTATIONS}
+    assert specs == {
+        (n, *key): path for n, t in tables.items() for key, path in t.items()
+    }
+    for key, m in scope.MODELS.items():
+        assert m["archs"][0] in {arch for _, arch, _ in specs}, key
