@@ -262,6 +262,31 @@ def _packed_view(w: torch.Tensor) -> torch.Tensor:
     return w.reshape(OUT // 16, 16, K // 32, 4, 8).transpose(1, 2).transpose(2, 3)
 
 
+def _check_output(
+    taps: Sequence[torch.Tensor], out: torch.Tensor, width: int
+) -> str | None:
+    rows = taps[0].size(0)
+    if out.shape != (rows, width) or out.dtype != torch.bfloat16:
+        return f"out is {tuple(out.shape)}, expected bf16 {(rows, width)}"
+    if out.device != taps[0].device or not out.is_contiguous():
+        return f"expected contiguous output on {taps[0].device}"
+    if not rows or out.is_meta:
+        return None
+
+    # Check every tap before writing the first chunk. Rows can be padded, so
+    # test the last row starting before the output ends, including its offset.
+    start = out.data_ptr()
+    end = start + out.nbytes
+    itemsize = out.element_size()
+    for i, tap in enumerate(taps):
+        base = tap.data_ptr()
+        pitch = tap.stride(0) * itemsize
+        last = min(rows - 1, (end - 1 - base) // pitch)
+        if last >= 0 and base + last * pitch + HIDDEN * itemsize > start:
+            return f"out overlaps tap {i}"
+    return None
+
+
 class ConcatLinear(Prepared):
     """Compute cat(taps, -1) @ weight.T, accumulating in FP32 in split order."""
 
@@ -301,12 +326,7 @@ class ConcatLinear(Prepared):
                 or stride * min(rows, MAX_ROWS) >= 2**31
             ):
                 return f"unsupported tap {i} strides {tap.stride()}"
-        if out is not None:
-            if out.shape != (rows, OUT) or out.dtype != torch.bfloat16:
-                return f"out is {tuple(out.shape)}, expected bf16 {(rows, OUT)}"
-            if out.device != device or not out.is_contiguous():
-                return f"expected contiguous output on {device}"
-        return None
+        return _check_output(taps, out, OUT) if out is not None else None
 
     def _partials(self, tile: Tile, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """Expose FP32 panels to the optional fused peer gather."""
@@ -350,7 +370,9 @@ class ConcatLinear(Prepared):
             self._run(lookup(SCHEDULE, n).config, taps, out)
         else:
             for i in range(0, n, MAX_ROWS):
-                self([x[i : i + MAX_ROWS] for x in taps], out[i : i + MAX_ROWS])
+                part = slice(i, i + MAX_ROWS)
+                tile = lookup(SCHEDULE, min(MAX_ROWS, n - i)).config
+                self._run(tile, [x[part] for x in taps], out[part])
         return out
 
 
