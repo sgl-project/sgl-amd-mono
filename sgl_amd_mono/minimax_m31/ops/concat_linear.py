@@ -15,7 +15,7 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -31,32 +31,49 @@ TAP_STEPS = HIDDEN // 32
 
 
 class Tile(NamedTuple):
+    """One wave produces row_tiles by col_tiles 16×16 output tiles."""
+
     waves: int
+    row_tiles: int
     col_tiles: int
     splits: int
+    direct: bool = False
+    lookahead: int = 1
 
 
-# MI350X, BF16 projection and sum. Changing the K boundaries changes the
-# rounding of the answer, so tune the panel geometry at fixed split counts.
+# MI350X, BF16 projection and sum. K boundaries fix the accumulation order.
+# Tune only the workgroup shape, tap staging and load distance.
 SCHEDULE = (
-    Rows(1, 128, Tile(4, 3, 32), "32 partitions keep small batches parallel"),
-    Rows(129, 256, Tile(4, 3, 16), "16 partitions reduce intermediate storage"),
-    Rows(257, 320, Tile(4, 2, 8), "narrow panels for five row blocks"),
-    Rows(321, 512, Tile(4, 3, 8), "three column tiles per wave"),
-    Rows(513, 640, Tile(4, 4, 8), "reuse each load across four column tiles"),
-    Rows(641, 1024, Tile(8, 3, 8), "share tap data across eight waves"),
-    Rows(1025, 2048, Tile(8, 3, 4), "four partials for long prefills"),
+    Rows(1, 56, Tile(4, 4, 3, 32, direct=True), "skip the LDS round trip"),
+    Rows(57, 64, Tile(4, 4, 3, 32), "share all 64 rows across four waves"),
+    Rows(65, 96, Tile(6, 6, 2, 32), "one 96-row block"),
+    Rows(97, 128, Tile(4, 8, 3, 32, lookahead=2), "one 128-row block"),
+    Rows(129, 192, Tile(6, 6, 2, 16), "two 96-row blocks"),
+    Rows(193, 256, Tile(4, 8, 3, 16, lookahead=2), "two 128-row blocks"),
+    Rows(257, 448, Tile(4, 4, 3, 8), "reuse taps across three column tiles"),
+    Rows(449, 512, Tile(8, 7, 2, 8, lookahead=2), "keep five row blocks in flight"),
+    Rows(513, 640, Tile(4, 4, 4, 8), "reuse each load across four column tiles"),
+    Rows(641, 1024, Tile(8, 8, 3, 8), "share tap data across eight waves"),
+    Rows(1025, 2048, Tile(8, 8, 3, 4), "four partials for long prefills"),
 )
 MAX_ROWS = SCHEDULE[-1].last
 
 
 @cache
-def build_gemm(waves: int, col_tiles: int, splits: int):
-    keyed = key_tuple(locals(), SOURCES)
-    tiles = waves * col_tiles
+def build_gemm(tile: Tile):
+    keyed = key_tuple(tile._asdict(), SOURCES)
+    waves, row_tiles, col_tiles, splits, direct, lookahead = tile
+    assert lookahead in (1, 2)
+    tiles = row_tiles * col_tiles
+    loads = row_tiles if direct else (row_tiles + waves - 1) // waves
+    # LDS stores a 16 x 32 BF16 tile per wave. Pad the 256 dwords
+    # to shift consecutive tiles to different banks.
+    plane_stride = 256 + 16
+    row_step = 8 if direct else 8 * waves
     steps = K // (32 * splits)
-    col_groups = OUT // (16 * tiles)
-    assert col_groups * 16 * tiles == OUT
+    operands = loads + col_tiles
+    col_groups = OUT // (16 * waves * col_tiles)
+    assert col_groups * 16 * waves * col_tiles == OUT
     assert steps * splits == TAPS * TAP_STEPS and steps % 2 == 0
     # The two-stage loop operates on pairs of MFMA steps and visits
     # at most two adjacent taps. Check both assumptions at build time.
@@ -68,10 +85,12 @@ def build_gemm(waves: int, col_tiles: int, splits: int):
 
     @fx.struct
     class Shared:
-        a: fx.Array[fx.Int32, 2 * waves * 256, 16]
+        a: fx.Array[fx.Int32, 2 * loads * waves * plane_stride, 16]
+
+    name = f"m31_tap_w{waves}_m{row_tiles}_n{col_tiles}_k{splits}"
 
     @flyc.kernel(
-        name=f"m31_tap_w{waves}_n{col_tiles}_k{splits}",
+        name=f"{name}_d{int(direct)}_p{lookahead}",
         known_block_size=[64 * waves, 1, 1],
     )
     def project(
@@ -97,13 +116,20 @@ def build_gemm(waves: int, col_tiles: int, splits: int):
         block = cta // (splits * col_groups)
         part = cta % splits
         col0 = (panel * waves + wave) * col_tiles
-        row0 = block * (waves * 16)
+        row0 = block * (row_tiles * 16)
         w = rsrc(weight, K * OUT * 2)
-        sm = fx.SharedAllocator().allocate(Shared).peek().a.ptr
-        reads = lane * 4
-        # A coalesced load brings in 4 adjacent chunks of 8 BF16 per row.
-        # Transpose each 16 x 4 lane rectangle in shared memory for MFMA.
-        write = (wave * 64 + (lane % 4) * 16 + lane // 4) * 4
+        weight_lane = lane * 4
+        if const_expr(direct):
+            # The lane reads its own eight BF16 values for each 16-row tile.
+            row, segment = row0 + lane % 16, lane // 16
+        else:
+            # Four adjacent lanes load a row, then transpose for MFMA in LDS.
+            row, segment = row0 + t // 4, lane % 4
+            sm = fx.SharedAllocator().allocate(Shared).peek().a.ptr
+            # XOR each row with twice its column group to spread writes
+            # over LDS banks. MFMA lanes apply the same XOR on read.
+            write = (wave * 64 + segment * 16 + ((lane // 4) ^ (segment * 2))) * 4
+            pad = wave * (plane_stride - 256)
 
         # A K partition can cross at most one boundary of the five taps.
         # Bind its two possible descriptors once outside the MFMA loop.
@@ -124,58 +150,93 @@ def build_gemm(waves: int, col_tiles: int, splits: int):
             first = start + (fx.Int32(0), boundary)[side]
             count = (boundary, steps - boundary)[side]
             a = rsrc(base, fx.Int64(rows) * fx.Int64(stride) * 2)
-            a_offset = (row0 + t // 4) * (stride // 2) + (lane % 4) * 4
+            a_offset = row * (stride // 2) + segment * 4
             a_offset = a_offset + (first - which * TAP_STEPS) * 16
-            w_offset = (col0 * (K // 32) + first) * 256 + reads
+            w_offset = (col0 * (K // 32) + first) * 256 + weight_lane
 
+            def load_inputs(i):
+                return [
+                    bo.buffer_load(
+                        a,
+                        a_offset + i * 16 + j * row_step * stride,
+                        vec_width=4,
+                        dtype=fx.Int32,
+                    )
+                    for j in range_constexpr(loads)
+                ]
+
+            # Load taps first when the next iteration immediately needs them
+            # in LDS. With two iterations in flight, issue the weights first.
             def issue(i):
-                a4 = bo.buffer_load(a, a_offset + i * 16, vec_width=4, dtype=fx.Int32)
+                if const_expr(lookahead == 1):
+                    inputs = load_inputs(i)
                 weights = [
                     bo.buffer_load(
                         w, w_offset + i * 256 + j * (K * 8), vec_width=4, dtype=fx.Int32
                     )
                     for j in range_constexpr(col_tiles)
                 ]
-                return [fx.as_ir_value(x) for x in [a4] + weights]
+                if const_expr(lookahead == 2):
+                    inputs = load_inputs(i)
+                return [fx.as_ir_value(x) for x in inputs + weights]
 
             if count > 0:
-                initial = [fx.as_ir_value(v) for v in acc] + issue(fx.Int32(0))
+                initial = [fx.as_ir_value(v) for v in acc]
+                for i in range_constexpr(lookahead):
+                    initial = initial + issue(fx.Int32(i))
                 final = initial
                 for iteration, reg in range(
                     fx.Index(0), fx.Index(count // 2), fx.Index(1), init=initial
                 ):
-                    # Ping-pong between halves of LDS. Each barrier publishes
-                    # this phase and retires all reads of the preceding phase.
+                    # Each staged phase publishes one LDS half and retires
+                    # reads of the other. The register queue also covers
+                    # direct loads, which need no cross-wave barrier.
                     with written_order():
                         for phase in range_constexpr(2):
-                            lds = sm + phase * (waves * 256)
-                            fx.generic_store(lds + write, Vec(reg[tiles]))
-                            nxt = fx.Int32(iteration) * 2 + phase + 1
+                            if const_expr(not direct):
+                                lds = sm + phase * (waves * loads * plane_stride)
+                                for i in range_constexpr(loads):
+                                    fx.generic_store(
+                                        lds + i * (waves * plane_stride) + write + pad,
+                                        Vec(reg[tiles + i]),
+                                    )
+                            nxt = fx.Int32(iteration) * 2 + phase + lookahead
                             preload = issue((nxt < count).select(nxt, fx.Int32(0)))
-                            fx.gpu.barrier()
-                            xrows = [
-                                fx.generic_load(
-                                    lds + (i * 256) + reads, count=4
-                                ).bitcast(fx.BFloat16)
-                                for i in range_constexpr(waves)
-                            ]
+                            if const_expr(direct):
+                                xrows = [
+                                    Vec(reg[tiles + i]).bitcast(fx.BFloat16)
+                                    for i in range_constexpr(row_tiles)
+                                ]
+                            else:
+                                fx.gpu.barrier()
+                                read = (lane ^ ((lane // 16) * 2)) * 4
+                                xrows = [
+                                    fx.generic_load(
+                                        lds + i * plane_stride + read, count=4
+                                    ).bitcast(fx.BFloat16)
+                                    for i in range_constexpr(row_tiles)
+                                ]
                             weights = [
-                                Vec(reg[tiles + 1 + j]).bitcast(fx.BFloat16)
+                                Vec(reg[tiles + loads + j]).bitcast(fx.BFloat16)
                                 for j in range_constexpr(col_tiles)
                             ]
                             vals = [
                                 mfma_bf16(
                                     weights[j], xrows[i], Vec(reg[i * col_tiles + j])
                                 )
-                                for i in range_constexpr(waves)
+                                for i in range_constexpr(row_tiles)
                                 for j in range_constexpr(col_tiles)
                             ]
-                            reg = [fx.as_ir_value(v) for v in vals] + preload
+                            reg = (
+                                [fx.as_ir_value(v) for v in vals]
+                                + list(reg[tiles + operands :])
+                                + preload
+                            )
                     final = yield reg
                 acc = [Vec(final[i]) for i in range_constexpr(tiles)]
 
         dst = rsrc(partials, fx.Int64(rows) * (splits * OUT * 4))
-        for i in range_constexpr(waves):
+        for i in range_constexpr(row_tiles):
             out_row = row0 + 16 * i + lane % 16
             begin = (part * rows + out_row) * OUT + col0 * 16 + (lane // 16) * 4
             for j in range_constexpr(col_tiles):
@@ -201,7 +262,7 @@ def build_gemm(waves: int, col_tiles: int, splits: int):
         stream: fx.Stream,
     ):
         _ = keyed
-        groups = (rows + 16 * waves - 1) // (16 * waves)
+        groups = (rows + 16 * row_tiles - 1) // (16 * row_tiles)
         project(
             weight, partials, rows, x0, sx0, x1, sx1, x2, sx2, x3, sx3, x4, sx4
         ).launch(
@@ -333,7 +394,7 @@ class ConcatLinear(Prepared):
         rows = taps[0].size(0)
         parts = self._packed.new_empty((tile.splits, rows, OUT), dtype=torch.float32)
         _run_compiled(
-            build_gemm(*tile),
+            build_gemm(tile),
             self._packed.data_ptr(),
             parts.data_ptr(),
             rows,
