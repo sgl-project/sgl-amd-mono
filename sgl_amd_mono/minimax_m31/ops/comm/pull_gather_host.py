@@ -7,9 +7,9 @@ import functools
 import torch
 
 from ..common.launch import run_compiled
+from .kernels.pull import compile_fence_publish
 from .kernels.pull_byte_stage import compile_byte_stage
 from .kernels.pull_device_sequence import (
-    compile_device_fence_publish,
     compile_device_pull,
 )
 from .kernels.pull_multi import (
@@ -31,7 +31,7 @@ SIX_MAX_BYTES = 4096 * 7328
 def _gather_kernels():
     return (
         compile_byte_stage(),
-        compile_device_fence_publish(),
+        compile_fence_publish(device_counter=True),
         compile_device_pull(),
     )
 

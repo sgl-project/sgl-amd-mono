@@ -51,11 +51,9 @@ def _small_slots(oneshot, wave_handoffs, scoped_ftz, reducer_only):
 
 @functools.lru_cache(maxsize=None)
 def _slots4_int8_kernel(owned_res: bool = True):
-    from .kernels.reduce_residual_slots4_int8 import (
-        compile_slots4_ar_add_rmsnorm_mxfp8_int8,
-    )
+    from .kernels.reduce_residual_mxfp8_int8 import compile_ar_mxfp8_reg_int8
 
-    return compile_slots4_ar_add_rmsnorm_mxfp8_int8(owned_res=owned_res)
+    return compile_ar_mxfp8_reg_int8(owned_res=owned_res, slots=True)
 
 
 @functools.lru_cache(maxsize=None)

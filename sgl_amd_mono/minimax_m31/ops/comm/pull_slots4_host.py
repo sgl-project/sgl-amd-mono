@@ -17,10 +17,9 @@ from ..common import hip_runtime as ops
 from ..common import peers as ipc
 from ..common.launch import run_compiled
 from ..common.peers import exchange
-from .kernels.pull import compile_sum4
-from .kernels.pull_bf16_stage import compile_bf16_stage
+from .kernels.pull import compile_fence_publish, compile_sum4
+from .kernels.pull_byte_stage import compile_byte_stage
 from .kernels.pull_device_sequence import (
-    compile_device_fence_publish,
     compile_device_pull,
 )
 from .kernels.pull_slots4_direct_push_norm import compile_slots4_direct_push_norm
@@ -39,7 +38,7 @@ MAX_ROWS = 32768
 def _slots4_kernels():
     return (
         compile_slots4_stage_pull_unroll4(),
-        compile_device_fence_publish(),
+        compile_fence_publish(device_counter=True),
         compile_device_pull(),
     )
 
@@ -170,12 +169,12 @@ class SlotsReduceScatterComm:
         assert x.is_contiguous() and x.device == self.device
         p = self.pools
         run_compiled(
-            _dense_stage(),
+            compile_byte_stage(),
             x.data_ptr(),
             p.pool_ptrs[p.rank],
             self.counter,
             p.slot_bytes,
-            rows,
+            rows * H * 2,
             torch.cuda.current_stream(self.device),
         )
         return self._sum(self._pull_staged(rows), rows, out)
@@ -258,11 +257,6 @@ class SlotsReduceScatterComm:
         if self.max_rows >= 4096:
             self._run_direct(self.direct_push_256, s, r, r, r[0], 1e-6)
         torch.cuda.synchronize(self.device)
-
-
-@functools.cache
-def _dense_stage():
-    return compile_bf16_stage()
 
 
 @functools.cache

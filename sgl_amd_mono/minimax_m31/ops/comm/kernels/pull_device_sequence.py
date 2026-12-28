@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Graph-safe form of ``pull.py``'s fence and persistent pull.
+"""Persistent pull using a device counter for graph replay.
 
 The stage reads counter c and writes slot c%2. The last fence workgroup
 increments the local counter and publishes c+1. The pull reads c+1, waits
@@ -19,7 +19,6 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import (
-    FENCE_WGS,
     NT,
     PER_PEER,
     PULL_WGS,
@@ -29,42 +28,9 @@ from .pull import (
     WORLD,
     _flag_read,
 )
-from .shared import _flag_add, _sel4
+from .shared import _sel4
 
 SOURCES = kernel_sources(__name__)
-
-
-def compile_device_fence_publish():
-    """Fence + publish in one launch: every workgroup releases its XCD's L2 (the
-    producers' dirty lines reach memory), takes a ticket on the counter word next
-    to the flag; the last arriver resets the counter and stores ``seq`` into the
-    flag. Run on the stream that produced the data (the comm stream, after its
-    wait for the compute stream)."""
-    keyed = key_tuple(locals(), SOURCES)
-
-    @flyc.kernel(
-        name="pull_collectives_ranks4_device_fence_publish", known_block_size=[64, 1, 1]
-    )
-    def kernel(arg_flag: fx.Int64, counter: fx.Tensor):
-        i32_seq = fx.Int32(counter[0]) + 1
-        _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="")
-        if fx.thread_idx.x == 0:
-            t = _flag_add(arg_flag + 4, 1)
-            if t == FENCE_WGS - 1:
-                _flag_add(arg_flag + 4, -FENCE_WGS)
-                fr = bo.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
-                counter[0] = i32_seq
-                bo.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
-
-    @flyc.jit
-    def launch(arg_flag: fx.Int64, counter: fx.Tensor, stream: fx.Stream):
-        _ = keyed
-        kernel(arg_flag, counter).launch(
-            grid=(FENCE_WGS, 1, 1), block=(64, 1, 1), stream=stream
-        )
-
-    launch.kernel_name = "pull_collectives_ranks4_device_fence_publish"
-    return launch
 
 
 def compile_device_pull(pull_wgs: int = PULL_WGS):

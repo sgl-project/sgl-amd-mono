@@ -24,7 +24,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -70,34 +70,43 @@ def _flag_read(addr_i64):
 
 
 @functools.cache
-def compile_fence_publish():
-    """Fence + publish in one launch: every workgroup releases its XCD's L2 (the
-    producers' dirty lines reach memory), takes a ticket on the counter word next
-    to the flag; the last arriver resets the counter and stores ``seq`` into the
-    flag. Run on the stream that produced the data (the comm stream, after its
-    wait for the compute stream)."""
-    keyed = key_tuple(locals(), SOURCES)
+def compile_fence_publish(*, device_counter: bool = False):
+    """Release each XCD's L2 and have the last workgroup publish completion.
 
-    @flyc.kernel(
-        name="pull_collectives_ranks4_fence_publish", known_block_size=[64, 1, 1]
+    Graphs increment a device counter on every replay. Eager sends pass
+    their sequence directly. Both paths use the same system-scope fence.
+    """
+    keyed = key_tuple(locals(), SOURCES)
+    Sequence = fx.Tensor if device_counter else fx.Int32
+    name = (
+        "pull_collectives_ranks4_device_fence_publish"
+        if device_counter
+        else "pull_collectives_ranks4_fence_publish"
     )
-    def kernel(arg_flag: fx.Int64, i32_seq: fx.Int32):
+
+    @flyc.kernel(name=name, known_block_size=[64, 1, 1])
+    def kernel(flag: fx.Int64, sequence: Sequence):
+        if const_expr(device_counter):
+            value = fx.Int32(sequence[0]) + 1
+        else:
+            value = sequence
         _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="")
         if fx.thread_idx.x == 0:
-            t = _flag_add(arg_flag + 4, 1)
-            if t == FENCE_WGS - 1:
-                _flag_add(arg_flag + 4, -FENCE_WGS)
-                fr = bo.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
-                bo.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
+            if _flag_add(flag + 4, 1) == FENCE_WGS - 1:
+                _flag_add(flag + 4, -FENCE_WGS)
+                dst = bo.create_buffer_resource_from_addr(flag, num_records_bytes=64)
+                if const_expr(device_counter):
+                    sequence[0] = value
+                bo.buffer_store(value, dst, 0, cache_modifier=SYS)
 
     @flyc.jit
-    def launch(arg_flag: fx.Int64, i32_seq: fx.Int32, stream: fx.Stream):
+    def launch(flag: fx.Int64, sequence: Sequence, stream: fx.Stream):
         _ = keyed
-        kernel(arg_flag, i32_seq).launch(
+        kernel(flag, sequence).launch(
             grid=(FENCE_WGS, 1, 1), block=(64, 1, 1), stream=stream
         )
 
-    launch.kernel_name = "pull_collectives_ranks4_fence_publish"
+    launch.kernel_name = name
     return launch
 
 

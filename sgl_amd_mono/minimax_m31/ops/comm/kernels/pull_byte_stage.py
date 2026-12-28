@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 """16-byte-aligned input staging into alternating IPC slots."""
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr.typing import Vector as Vec
@@ -13,9 +15,10 @@ from ...common import buffer_ops as bo
 SOURCES = kernel_sources(__name__)
 
 NT = 256
-WGS = 256  # Same grid-stride staging as the dense BF16 reduce-scatter.
+WGS = 256
 
 
+@functools.cache
 def compile_byte_stage():
     keyed = key_tuple(locals(), SOURCES)
 

@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dense FFN all-reduce + residual + RMSNorm with an INT8 first phase and an exact MXFP8 second phase, 128 to 1024 rows.
+"""TP reduction, Gemma residual RMSNorm and MXFP8 output.
 
-Each rank keeps the residual of the rows it owns."""
+All ranks contribute INT8 blocks to the reducer. If the reducer owns the
+residual it returns lossless MXFP8 codes and scales. Capture layers need
+the full residual on every rank, so they exchange BF16 before quantizing.
+"""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -29,14 +32,30 @@ from ...common.h6144_layout import H, _code_off, _scale_off
 from ...common.launch import PRELOAD_HINTS
 from ...norm.kernels.add_mxfp8 import NT as CODE_NT
 from ...norm.kernels.add_mxfp8 import _block_sum
-from .reduce_residual_common import SYS, WORLD, arrive, wait_pullers
+from .reduce_residual_common import (
+    MAX_Q,
+    MAX_ROWS,
+    RED_OFF,
+    SYS,
+    WORLD,
+    arrive,
+    wait_pullers,
+)
 from .reduce_residual_int8_b32 import (
     int8_b32_fetch_wave,
     int8_b32_store,
     norm_quant_rows,
     sum4_int8_to_f32,
 )
-from .reduce_residual_register import MAX_ROWS as REG_MAX_ROWS
+from .reduce_residual_mxfp8 import (
+    SLOTS,
+    STG_OFF,
+    arrive_wave,
+    local_sum,
+    publish_wave,
+    wait_pullers_wave,
+    wait_reduced_wave,
+)
 from .reduce_residual_register import RED_OFF as REG_RED_OFF
 from .reduce_residual_register import STG_OFF as REG_STG_OFF
 from .reduce_residual_register import (
@@ -58,11 +77,26 @@ NT = 64 * NW
 ROWB = H * 2
 
 
-def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
+def compile_ar_mxfp8_reg_int8(
+    rpw: int = 1, owned_res: bool = True, *, slots: bool = False
+):
+    """One row group per workgroup. Experts push partials, dense layers pull them."""
     keyed = key_tuple(locals(), SOURCES)
     R = rpw
     mode = "own" if owned_res else "fullres"
-    name = f"ar_mxfp8_reg_int8_bf16s_{mode}_r{R}_h6144_ranks4"
+    # The first argument after the residual stride is either the four-slot
+    # base pointer or the dense row stride. Keep the host ABI for each.
+    Input = fx.Int64 if slots else fx.Int32
+    reduced_offset = RED_OFF if slots else REG_RED_OFF
+    signal = arrive_wave if slots else register_arrive
+    wait_inputs = wait_pullers_wave if slots else register_wait_pullers
+    signal_result = publish_wave if slots else register_publish
+    wait_result = wait_reduced_wave if slots else register_wait_reduced
+    if slots:
+        assert R == 1
+        name = f"slots4_int8_bf16s_{mode}_r{R}_wave_dp_hl_pe_h6144_ranks4"
+    else:
+        name = f"ar_mxfp8_reg_int8_bf16s_{mode}_r{R}_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -74,7 +108,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
         i32_q: fx.Int32,
         i32_me: fx.Int32,
         i32_sr: fx.Int32,
-        i32_sx: fx.Int32,
+        arg_slots_or_stride: Input,
         arg_x: fx.Int64,
         arg_b0: fx.Int64,
         arg_b1: fx.Int64,
@@ -110,7 +144,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
             cr = bo.create_buffer_resource_from_addr(
-                arg_cnt, num_records_bytes=REG_MAX_ROWS * 4
+                arg_cnt, num_records_bytes=MAX_ROWS * 4
             )
             e = (
                 fx.Int32(
@@ -159,10 +193,29 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                         cache_modifier=cm,
                     )
 
-            local = [
-                row(arg_x + fx.Int64(rws[r]) * fx.Int64(i32_sx * 2), 0, oks[r])
-                for r in range_constexpr(R)
-            ]
+            if const_expr(slots):
+
+                def local_row(r):
+                    sbase = arg_slots_or_stride + fx.Int64(rws[r]) * (SLOTS * ROWB)
+                    sl = [
+                        row(sbase + k * ROWB, 0, oks[r]) for k in range_constexpr(SLOTS)
+                    ]
+                    sh = row(arg_x + rowoffs[r], 0, oks[r])
+                    return [
+                        local_sum([sl[k][h] for k in range_constexpr(SLOTS)], sh[h])
+                        for h in range_constexpr(2)
+                    ]
+
+                local = [local_row(r) for r in range_constexpr(R)]
+            else:
+                local = [
+                    row(
+                        arg_x + fx.Int64(rws[r]) * fx.Int64(arg_slots_or_stride * 2),
+                        0,
+                        oks[r],
+                    )
+                    for r in range_constexpr(R)
+                ]
             qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
@@ -172,21 +225,24 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
 
             if puller:
                 for r in range_constexpr(R):
+                    if const_expr(slots):
+                        stg_dst = (
+                            sel4(c, *bs)
+                            + STG_OFF
+                            + fx.Int64(me * MAX_Q + j0 + r) * ROWB
+                        )
+                    else:
+                        stg_dst = mine + REG_STG_OFF + rowoffs[r]
                     for h in range_constexpr(2):
                         m_st = oks[r] if h == 0 else (oks[r] & has1)
-                        int8_b32_store(
-                            local[r][h],
-                            mine + REG_STG_OFF + rowoffs[r],
-                            tx + 512 * h,
-                            m_st,
-                        )
+                        int8_b32_store(local[r][h], stg_dst, tx + 512 * h, m_st)
                 fx.rocdl.s_waitcnt(vmcnt=0)
-                register_arrive(*bs, c, me, rw0, wave, e, always)
+                signal(*bs, c, me, rw0, wave, e, always)
                 if const_expr(owned_res):
-                    register_wait_reduced(mine, rw0, wave, e)
+                    wait_result(mine, rw0, wave, e)
                     for r in range_constexpr(R):
                         src_rs = bo.create_buffer_resource_from_addr(
-                            sel4(c, *bs) + REG_RED_OFF + fx.Int64(j0 + r) * ROWB,
+                            sel4(c, *bs) + reduced_offset + fx.Int64(j0 + r) * ROWB,
                             num_records_bytes=ROWB,
                         )
                         piece = Vec(
@@ -199,14 +255,28 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                                 cache_modifier=SYS,
                             )
                         )
-                        sc = bo.buffer_load(
-                            src_rs,
-                            fx.Int32(6144) + g_col,
-                            vec_width=1,
-                            dtype=fx.Uint8,
-                            mask=m_s & oks[r],
-                            cache_modifier=SYS,
-                        )
+                        if const_expr(slots):
+                            # Pack four scale bytes per xGMI transaction.
+                            m_pack = oks[r] & ((lane < 4) | ((lane < 8) & has1))
+                            sdw = fx.Int32(
+                                bo.buffer_load(
+                                    src_rs,
+                                    fx.Int32(1536) + wave * 32 + lane,
+                                    vec_width=1,
+                                    dtype=fx.Int32,
+                                    mask=m_pack,
+                                    cache_modifier=SYS,
+                                )
+                            )
+                        else:
+                            sc = bo.buffer_load(
+                                src_rs,
+                                fx.Int32(6144) + g_col,
+                                vec_width=1,
+                                dtype=fx.Uint8,
+                                mask=m_s & oks[r],
+                                cache_modifier=SYS,
+                            )
                         bo.buffer_store(
                             piece,
                             qr,
@@ -214,6 +284,13 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                             mask=m_q & oks[r],
                             cache_modifier=CODE_NT,
                         )
+                        if const_expr(slots):
+                            w_sc = fx.Int32(
+                                fx.rocdl.ds_bpermute(
+                                    T.i32, (q4 * 4 + (lane // 16)) * 4, sdw
+                                )
+                            )
+                            sc = ((w_sc >> (((lane // 4) % 4) * 8)) & 0xFF).to(fx.Uint8)
                         bo.buffer_store(
                             sc,
                             sr,
@@ -224,11 +301,11 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                 else:
                     wv = row(arg_w, 0, always)
                     wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
-                    register_wait_reduced(mine, rw0, wave, e)
+                    wait_result(mine, rw0, wave, e)
                     s_list = []
                     for r in range_constexpr(R):
                         res_pk = row(
-                            sel4(c, *bs) + REG_RED_OFF + fx.Int64(j0 + r) * ROWB,
+                            sel4(c, *bs) + reduced_offset + fx.Int64(j0 + r) * ROWB,
                             SYS,
                             oks[r],
                         )
@@ -261,15 +338,21 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                 ]
                 wv = row(arg_w, 0, always)
                 wvf = [bf16x8(wv[h]) for h in range_constexpr(2)]
-                register_wait_pullers(mine, me, rw0, wave, e, always)
+                wait_inputs(mine, me, rw0, wave, e, always)
                 rot = wave % (WORLD - 1)
+
+                def peer_row(t, r):
+                    src = (me + 1 + (t + rot) % (WORLD - 1)) % WORLD
+                    if const_expr(slots):
+                        return mine + STG_OFF + fx.Int64(src * MAX_Q + j0 + r) * ROWB
+                    else:
+                        return sel4(src, *bs) + REG_STG_OFF + rowoffs[r]
+
                 peers = [
                     [
                         [
                             int8_b32_fetch_wave(
-                                sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs)
-                                + REG_STG_OFF
-                                + rowoffs[r],
+                                peer_row(t, r),
                                 tx + 512 * h,
                                 oks[r] if h == 0 else (oks[r] & has1),
                             )
@@ -306,7 +389,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                     )
                     for r in range_constexpr(R):
                         dst_rs = bo.create_buffer_resource_from_addr(
-                            mine + REG_RED_OFF + fx.Int64(j0 + r) * ROWB,
+                            mine + reduced_offset + fx.Int64(j0 + r) * ROWB,
                             num_records_bytes=ROWB,
                         )
                         bo.buffer_store(
@@ -316,15 +399,47 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                             mask=m_q & oks[r],
                             cache_modifier=SYS,
                         )
-                        bo.buffer_store(
-                            scs[r],
-                            dst_rs,
-                            fx.Int32(6144) + g_col,
-                            mask=m_s & oks[r],
-                            cache_modifier=SYS,
-                        )
+                        if const_expr(slots):
+                            sc32 = scs[r].to(fx.Int32) & 0xFF
+                            l4 = lane & 3
+                            q_sel = (lane >= 4).select(fx.Int32(1), fx.Int32(0))
+                            b0 = fx.Int32(
+                                fx.rocdl.ds_bpermute(T.i32, (l4 * 16 + q_sel) * 4, sc32)
+                            )
+                            b1 = fx.Int32(
+                                fx.rocdl.ds_bpermute(
+                                    T.i32, (l4 * 16 + 4 + q_sel) * 4, sc32
+                                )
+                            )
+                            b2 = fx.Int32(
+                                fx.rocdl.ds_bpermute(
+                                    T.i32, (l4 * 16 + 8 + q_sel) * 4, sc32
+                                )
+                            )
+                            b3 = fx.Int32(
+                                fx.rocdl.ds_bpermute(
+                                    T.i32, (l4 * 16 + 12 + q_sel) * 4, sc32
+                                )
+                            )
+                            sdw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+                            m_pack = oks[r] & ((lane < 4) | ((lane < 8) & has1))
+                            bo.buffer_store(
+                                sdw,
+                                dst_rs,
+                                fx.Int32(1536) + wave * 32 + lane,
+                                mask=m_pack,
+                                cache_modifier=SYS,
+                            )
+                        else:
+                            bo.buffer_store(
+                                scs[r],
+                                dst_rs,
+                                fx.Int32(6144) + g_col,
+                                mask=m_s & oks[r],
+                                cache_modifier=SYS,
+                            )
                     fx.rocdl.s_waitcnt(vmcnt=0)
-                    register_publish(*bs, me, rw0, wave, e, always)
+                    signal_result(*bs, me, rw0, wave, e, always)
                     for r in range_constexpr(R):
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)
                         bo.buffer_store(
@@ -345,12 +460,12 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                     for r in range_constexpr(R):
                         store_row(
                             res_pks[r],
-                            mine + REG_RED_OFF + fx.Int64(j0 + r) * ROWB,
+                            mine + reduced_offset + fx.Int64(j0 + r) * ROWB,
                             oks[r],
                             SYS,
                         )
                     fx.rocdl.s_waitcnt(vmcnt=0)
-                    register_publish(*bs, me, rw0, wave, e, always)
+                    signal_result(*bs, me, rw0, wave, e, always)
                     s_bf16 = [
                         [bf16x8(res_pks[r][h]) for h in range_constexpr(2)]
                         for r in range_constexpr(R)
@@ -382,7 +497,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
         i32_q: fx.Int32,
         i32_me: fx.Int32,
         i32_sr: fx.Int32,
-        i32_sx: fx.Int32,
+        arg_slots_or_stride: Input,
         arg_x: fx.Int64,
         arg_b0: fx.Int64,
         arg_b1: fx.Int64,
@@ -406,7 +521,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
             i32_q,
             i32_me,
             i32_sr,
-            i32_sx,
+            arg_slots_or_stride,
             arg_x,
             arg_b0,
             arg_b1,

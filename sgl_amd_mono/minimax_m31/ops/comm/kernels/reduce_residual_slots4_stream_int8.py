@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The streamed form of ``reduce_residual_slots4_int8``, 385 to 1024 rows.
+"""Stream INT8 expert partials and return MXFP8 or BF16 for 161 to 1024 rows.
 
 Rows are handed over wave by wave (``NW * WORLD = 32 = LINE``) and normalized in one batch, which leaves one reducer
 barrier and no puller barrier when ``R == S``."""

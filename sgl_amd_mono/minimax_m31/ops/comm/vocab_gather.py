@@ -11,8 +11,8 @@ import torch.distributed as dist
 from ..common.hip_runtime import allocation_handle, load_hip_runtime, open_mem_handle
 from ..common.launch import run_compiled
 from ..common.peers import exchange
+from .kernels.pull import compile_fence_publish
 from .kernels.vocab_gather import H, compile_vocab_gather
-from .kernels.vocab_gather_publish import GROUPS, compile_vocab_weight_publish
 
 
 @functools.cache
@@ -46,8 +46,11 @@ class VocabGather:
         self.shard_vocab = weight.shape[0]
         # A prior GPU load/preshuffle may leave dirty owner L2 lines. Publish
         # every XCD once before exposing these immutable weights to peers.
-        done = torch.empty(GROUPS, dtype=torch.int32, device=weight.device)
-        run_compiled(compile_vocab_weight_publish(), done, torch.cuda.current_stream())
+        # The arrival counter is local, only the weight allocation is exported.
+        ready = torch.zeros(16, dtype=torch.int32, device=weight.device)
+        run_compiled(
+            compile_fence_publish(), ready.data_ptr(), 1, torch.cuda.current_stream()
+        )
         base, handle = allocation_handle(weight.data_ptr())
         torch.cuda.synchronize(weight.device)
         every = exchange(
