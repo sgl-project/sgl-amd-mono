@@ -89,8 +89,8 @@ SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.t
 
 # A PR whose code changes in more model packages (sgl_amd_mono/<pkg>/) than this (a refactor or an
 # API move across packages) runs them as a shared-code change does: server-speed,
-# no server-accuracy, whose benchmarks on every model would hold the two GPU
-# runners for most of a day. A maintainer can dispatch the PR test with `models`
+# no server-accuracy, whose benchmarks on every model would add hours of runner
+# time. A maintainer can dispatch the PR test with `models`
 # to run server-accuracy on a PR.
 MAX_PACKAGES_MEASURED = 3
 
@@ -505,7 +505,7 @@ MODELS = {
     },
     "qwen35_a17b_fp8": {
         "name": "Qwen3.5-397B-A17B (FP8)",
-        # the weekly run only (Saturdays), to keep the nightly's two nodes free
+        # the weekly run only (Saturdays), to keep the nodes free on other nights
         "weekly": True,
         # set from the first weekly report
         "baseline": {},

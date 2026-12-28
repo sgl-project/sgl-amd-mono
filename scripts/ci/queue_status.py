@@ -2,7 +2,7 @@
 
     python scripts/ci/queue_status.py [--run RUN_ID] [--models "a, b"] [--dry-run]
 
-The PR test's GPU jobs share the four runners labelled ``sgl-amd-mono-mi355x`` with
+The PR test's GPU jobs share the runners labelled ``sgl-amd-mono-mi355x`` with
 the nightly, and a run's status otherwise reads "Running: <models>" from the moment
 it is planned to the moment its last job ends, which can be most of a day: it looks
 hung while it waits. This rewrites the pending description of every PR test still
@@ -24,8 +24,8 @@ pass also cancels the scheduled nightly run when a GPU job of it has waited for 
 runner more than ``NIGHTLY_MAX_QUEUE_HOURS`` and none of its GPU jobs is running
 (GitHub cancels a whole run, and a running job would lose its hours): the nightly
 should end the day it starts, and the next one tests a newer image. A nightly a
-maintainer dispatches (to validate a branch) and the weekly run, whose nine jobs
-queue behind each other for most of a day by design, are never cancelled. Reads ``GITHUB_TOKEN``
+maintainer dispatches (to validate a branch) and the weekly run, whose jobs queue
+behind each other for hours by design, are never cancelled. Reads ``GITHUB_TOKEN``
 (actions: read, statuses: write; actions: write to cancel) and
 ``GITHUB_REPOSITORY``.
 """
@@ -46,8 +46,8 @@ PR_TEST = "pr-test-amd.yml"
 NIGHTLY = "nightly-amd.yml"
 GPU_WORKFLOWS = (PR_TEST, NIGHTLY)
 # A nightly GPU job still waiting for a runner after this long cancels its run. The
-# nightly's jobs take ~4.5 GPU hours (about 2.5 h on the two runners), so a job
-# that starts by then still ends well inside the day.
+# nightly's longest job takes up to ~5 h, so one that starts by then still ends
+# well inside the day.
 NIGHTLY_MAX_QUEUE_HOURS = float(os.environ.get("NIGHTLY_MAX_QUEUE_HOURS", "12"))
 
 

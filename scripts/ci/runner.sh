@@ -3,8 +3,8 @@
 # submit Slurm jobs (a login node or a runner VM).
 #
 # Each runner instance (rN) takes one job at a time, and slurm_launch.sh submits
-# it as a whole-node job to whichever of the two dedicated nodes is free, so two
-# runners keep both nodes busy and never put two jobs on one node. The runner
+# it as a whole-node job to whichever of the CI's nodes is free, so one runner per
+# node keeps them all busy and never puts two jobs on one node. The runner
 # does no GPU work: it checks out the CI scripts and runs sbatch/squeue
 # (slurm_launch.sh). Each instance is a systemd --user service; the host reaps a
 # user's sessions at logout, so this needs `loginctl enable-linger`.
