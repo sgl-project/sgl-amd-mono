@@ -1,6 +1,6 @@
 # Standalone AMD operators in SGLang and Mono
 
-**Operator API v3.0** · [Contract](../sgl_amd_mono/common/operators.py) · [Registry](../sgl_amd_mono/__init__.py) · [Contributor guide](../.agents/skills/add-kernel/SKILL.md)
+**Operator API 1.0** · [Contract](../sgl_amd_mono/common/operators.py) · [Registry](../sgl_amd_mono/__init__.py) · [Contributor guide](../.agents/skills/add-kernel/SKILL.md)
 
 SGLang decides how to shard a model and when to call an operation. Mono chooses
 the implementation for the tensors on each GPU. A faster implementation of the
