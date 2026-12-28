@@ -54,9 +54,8 @@ def hsa() -> ctypes.CDLL:
     lib.hsa_agent_get_info.argtypes = [Agent, ctypes.c_int, ctypes.c_void_p]
     lib.hsa_amd_signal_create.argtypes = [ctypes.c_int64, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint64,
                                           ctypes.POINTER(Signal)]  # fmt: skip
-    lib.hsa_signal_store_relaxed.argtypes = [Signal, ctypes.c_int64]
-    lib.hsa_signal_load_relaxed.argtypes = [Signal]
-    lib.hsa_signal_load_relaxed.restype = ctypes.c_int64
+    lib.hsa_signal_store_screlease.argtypes = [Signal, ctypes.c_int64]
+    lib.hsa_signal_store_screlease.restype = None
     lib.hsa_signal_wait_scacquire.argtypes = [
         Signal,
         ctypes.c_int,

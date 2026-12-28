@@ -203,7 +203,7 @@ class SdmaPush:
         ]
         self._stream_write64 = self._hip.hipStreamWriteValue64
         self._async_copy = self._hsa.hsa_amd_memory_async_copy_on_engine
-        self._sig_store = self._hsa.hsa_signal_store_relaxed
+        self._sig_store = self._hsa.hsa_signal_store_screlease
         self._sig_wait = self._hsa.hsa_signal_wait_scacquire
         self._wait3_fn = compile_wait3_u64_gte()
         # Warm compile with already-satisfied local dummy flags (0 >= 0)
@@ -287,6 +287,14 @@ class SdmaPush:
         sig_store = self._sig_store
         async_copy = self._async_copy
         sig_store(slot.trigger, 1)
+        # Queue the release before touching the copy engines. A blocking
+        # submission must never hold up its own dependency.
+        s = ctypes.c_void_p(stream.cuda_stream)
+        if not use_table:
+            if self._stream_write64(s, word, seq, 0):
+                raise RuntimeError("SDMA sequence write failed")
+        if self._stream_write64(s, slot.trigger_ptr, 0, 0):
+            raise RuntimeError("SDMA trigger write failed")
         trigger = slot.trigger_arr
         me = self.agents[my_rank]
         dst_base = self._dst_base[k]
@@ -319,12 +327,6 @@ class SdmaPush:
             if rc:
                 raise RuntimeError(f"SDMA flag copy to rank {p} failed: {rc:#x}")
         slot.used = list(by_peer)
-        s = ctypes.c_void_p(stream.cuda_stream)
-        if not use_table:
-            if self._stream_write64(s, word, seq, 0):
-                raise RuntimeError("SDMA sequence write failed")
-        if self._stream_write64(s, slot.trigger_ptr, 0, 0):
-            raise RuntimeError("SDMA trigger write failed")
         self._held.append(tuple(keep))
         return seq
 

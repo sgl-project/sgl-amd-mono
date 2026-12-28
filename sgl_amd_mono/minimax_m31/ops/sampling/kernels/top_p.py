@@ -24,8 +24,9 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common.device import _fbits
 from ...common.warm_up import launcher
-from ..top_p_constants import ROUNDS, V
+from ..top_p_constants import ROUNDS
 from ..top_p_constants import F as NF
+from ..top_p_constants import V
 from .shared import (
     _bf,
     _bi,
