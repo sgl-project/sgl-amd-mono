@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""scripts/ci/scope.py: the models a PR that changes the spec registry runs."""
+"""scripts/ci/scope.py: the models a PR that changes shared code runs."""
 
 import difflib
 import hashlib
@@ -93,3 +93,19 @@ def test_the_registry_reads_as_its_two_tables():
     }
     for key, m in scope.MODELS.items():
         assert m["archs"][0] in {arch for _, arch, _ in specs}, key
+
+
+@pytest.mark.parametrize(
+    "packages, expected",
+    [
+        (["common"], {"deepseek_v41"}),
+        (["common", "ergo"], {"deepseek_v41", "ergo"}),
+        # a refactor
+        (["common", "ergo", "glm53", "glm53_flash", "muse_spark"], {"deepseek_v41"}),
+        (["deepseek_v41", "ergo", "glm53", "muse_spark"], {"deepseek_v41"}),
+    ],
+)
+def test_shared_code_runs_server_accuracy_on_one_model(tmp_path, packages, expected):
+    files = [{"filename": f"sgl_amd_mono/{p}/x.py"} for p in packages]
+    models = scope.models_for(files, tmp_path)
+    assert {k for k, (_, _, accuracy) in models.items() if accuracy} == expected

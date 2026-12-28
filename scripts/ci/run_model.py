@@ -57,6 +57,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from models import (  # noqa: E402
     CHECKS,
     COMMON_KERNEL_TESTS,
+    EVALS,
     GPU,
     ISL,
     MODELS,
@@ -74,6 +75,7 @@ from report import (  # noqa: E402
     SKIP,
     WARN,
     accuracy_result,
+    is_low,
     speed_result,
     tests_result,
 )
@@ -93,7 +95,7 @@ CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
 
 def per_question(run_dir):
     """{question id: fraction of its repeats answered right}, from sgl-eval's
-    per-sample dumps (output-rs<repeat>.jsonl), for the paired GSM8K test."""
+    per-sample dumps (output-rs<repeat>.jsonl), for the paired tests."""
     right, seen = {}, {}
     for f in run_dir.glob("output-rs*.jsonl"):
         for line in f.read_text(errors="replace").splitlines():
@@ -658,6 +660,9 @@ class Run:
                 score = agg.get("pass@1", agg.get("score"))
                 if d.get("partial") or not d.get("total_completion_tokens"):
                     res[name] = {"error": "no completions (partial or empty run)"}
+                elif failed := agg.get("error_rate"):
+                    # sgl-eval counts them as wrong: after a crash the score is no score
+                    res[name] = {"error": f"{failed:.1%} of the requests failed"}
                 else:
                     res[name] = {
                         "score": score,
@@ -738,6 +743,15 @@ class Run:
                 "image": self.result["image"],
                 "measured": time.strftime("%Y-%m-%d"),
             }
+            if "warn" in EVALS.get(name, {}):
+                # a second low score in a row fails (report.py): the reference keeps
+                # whether this run's on score is low, for the next run to read here
+                last = json.loads(path.read_text()) if path.is_file() else {}
+                got["low_before"] = last.get("low", False)
+                on = self.result["accuracy"].get("on", {}).get(name, {})
+                stamp["low"] = (
+                    is_low(name, on, got) if "score" in on else got["low_before"]
+                )
             # write then rename: a job on the other node may be reading it
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps({**got, **stamp}))

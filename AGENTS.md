@@ -237,11 +237,11 @@ A reviewer checks each of these on every kernel PR:
 run when, which models a PR runs (`scripts/ci/models.py`), the nightly and weekly
 runs, and the gate. In short, with `run-ci` the PR test runs `unit-tests` and the shared
 `kernel-tests` (the `common` job), then, for each model the PR touches: `server-startup`, `server-tests`, `kernel-tests` and `kernel-speed`,
-then `server-accuracy` (GSM8K with the monokernels on and off) when the model's own
-code changed, and `server-speed` against the base branch when the model's or the
+then `server-accuracy` (GSM8K, on some models GPQA too, with the monokernels on and off) when the
+model's own code changed (shared code: on DeepSeek-V4.1-Flash alone), and `server-speed` against the base branch when the model's or the
 shared code changed. It stops at the first
 check that fails. It fails on a failing test, a server that logs no routing, a significant
-GSM8K loss with the monokernels on, or a median ITL more than 3% or a median TPOT
+GSM8K or GPQA loss with the monokernels on, or a median ITL more than 3% or a median TPOT
 more than 5% worse than the base branch at a covered concurrency.
 
 ### What a change must add

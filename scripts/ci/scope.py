@@ -25,6 +25,7 @@ from models import (  # noqa: E402
     GAIN_TYPES,
     MAX_PACKAGES_MEASURED,
     MODELS,
+    SHARED_ACCURACY_MODEL,
     SHARED_PATHS,
     checks_for,
 )
@@ -120,6 +121,13 @@ TESTS_ONLY = (
 SPEED_ONLY = "no server-accuracy"
 
 
+def shared_change(key, why):
+    """What ``models_for`` gives a model that runs because shared code changed."""
+    if key == SHARED_ACCURACY_MODEL:
+        return why, True, True
+    return f"{why}; {SPEED_ONLY}", True, False
+
+
 def models_for(files, pr_dir: Path):
     """The models a file list runs: {model: (why, speed, accuracy)}, the last two
     as ``models.checks_for`` takes them. Every model job runs server-startup,
@@ -128,7 +136,8 @@ def models_for(files, pr_dir: Path):
     * its own package code (``sgl_amd_mono/<pkg>/``) changed: server-speed and
       server-accuracy;
     * shared code changed (every model runs, and ``common``), or code changed in
-      more than ``MAX_PACKAGES_MEASURED`` model packages (a refactor): server-speed;
+      more than ``MAX_PACKAGES_MEASURED`` model packages (a refactor): server-speed,
+      and server-accuracy for ``SHARED_ACCURACY_MODEL`` alone;
     * a registry entry it uses (one of its ``archs``, or of its packages) changed, and
       nothing else in the registry: server-speed;
     * only its tests changed: neither, which would measure the same kernels as
@@ -160,23 +169,14 @@ def models_for(files, pr_dir: Path):
                 models[key] = (f"{why}; {SPEED_ONLY}", True, False)
     if shared:
         why = f"shared code changed ({', '.join(sorted(shared)[:3])})"
-        models = {k: (f"{why}; {SPEED_ONLY}", True, False) for k in PR_MODELS}
+        models = {k: shared_change(k, why) for k in PR_MODELS}
         models["common"] = (why, False, False)
     touched = {key: m for key, m in PR_MODELS.items() if set(m["packages"]) & code}
     pkgs = code & {p for m in touched.values() for p in m["packages"]}
     if len(pkgs) > MAX_PACKAGES_MEASURED:
         why = f"code changed in {len(pkgs)} model packages, more than {MAX_PACKAGES_MEASURED}"
         models.setdefault("common", (why, False, False))
-        models.update(
-            {
-                key: (
-                    f"{why}; {SPEED_ONLY}",
-                    True,
-                    False,
-                )
-                for key in touched
-            }
-        )
+        models.update({key: shared_change(key, why) for key in touched})
     else:
         models.update(
             {

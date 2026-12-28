@@ -14,9 +14,9 @@ gated dataset) is a warning: its numbers come from the author, as the PR review
 guideline asks until the CI covers them.
 
 server-accuracy compares the monokernels on and off, on the same build and server
-recipe. GSM8K gates: an exact one-sided McNemar test on the questions the two runs
-answer differently fails a significant loss with the monokernels on. The other
-benchmarks only warn.
+recipe. GSM8K and GPQA gate: an exact one-sided McNemar test on the questions the two
+runs answer differently fails a significant loss with the monokernels on. The other
+benchmarks fail when their score is low in two weekly runs in a row.
 """
 
 import argparse
@@ -34,7 +34,6 @@ from models import (  # noqa: E402
     BASELINE_MARGIN,
     CHECKS,
     EVALS,
-    EXTRA_EVALS,
     ITL_LOSS,
     MODELS,
     PERF_LOSS,
@@ -74,39 +73,43 @@ def mcnemar(off, on):
     return lost, gained, p
 
 
+def is_low(name, on, off):
+    """Whether benchmark ``name`` scores more than its ``warn`` margin below off."""
+    return on["score"] < off["score"] - EVALS[name]["warn"]
+
+
 def accuracy_result(key, r):
     """server-accuracy: each benchmark's on score against the off score (or, in
-    the nightly, the model's fixed ``baseline``)."""
+    the nightly, the model's fixed ``baseline``), what failed first."""
     m = MODELS.get(key, {})
-    pr = r.get("mode", "pr") == "pr"
     acc = r.get("accuracy", {})
     states, parts = [], []
     for name in evals_for(m, r.get("mode", "pr"), r.get("extra")):
         on = acc.get("on", {}).get(name, {})
         off = acc.get("off", {}).get(name, {})
         spec = EVALS[name]
-        # in a PR run, the run-ci-extra benchmarks gate like GSM8K
-        gate = spec.get("gate") or (pr and name in EXTRA_EVALS)
+        gate = spec.get("gate")
+        loss = FAIL if gate and name not in m.get("warn_only", []) else WARN
         if "skipped" in on:
             states.append(WARN)
             parts.append(f"{name}: not run ({on['skipped']})")
             continue
         if "score" not in on:
-            states.append(FAIL if gate else WARN)
+            states.append(loss)
             parts.append(f"{name}: monokernels on: {on.get('error', 'no result')}")
             continue
         # the nightly holds the on score to the model's fixed baseline, if it has one
         floor = m.get("baseline", {}).get(name)
         if r.get("mode") == "nightly" and floor is not None:
             low = on["score"] < floor
-            states.append((FAIL if spec.get("gate") else WARN) if low else PASS)
+            states.append(loss if low else PASS)
             parts.append(
                 f"{name}: on {on['score']:.4f}, baseline {floor:.4f}"
                 + (" (below the baseline)" if low else "")
             )
             continue
         if "score" not in off:
-            states.append(FAIL if gate else WARN)
+            states.append(loss)
             why = off.get(
                 "error", off.get("skipped", "no monokernel-off reference yet")
             )
@@ -121,26 +124,29 @@ def accuracy_result(key, r):
                 f" {off.get('measured', 'an earlier weekly run')})"
             )
         if gate and not (off.get("per_question") and on.get("per_question")):
-            states.append(FAIL)
+            states.append(loss)
             parts.append(f"{head}; no per-question results to compare")
         elif gate:
             lost, gained, p = mcnemar(
                 off.get("per_question", {}), on.get("per_question", {})
             )
             bad = lost > gained and p < ALPHA
-            states.append(FAIL if bad else PASS)
+            states.append(loss if bad else PASS)
             parts.append(
                 f"{head}; {lost} lost / {gained} gained, p={p:.3f}"
                 + (f" < {ALPHA}: significant loss" if bad else "")
+                + (" (warning)" if bad and loss == WARN else "")
             )
         else:
-            low = on["score"] < off["score"] - spec["warn"]
-            states.append(WARN if low else PASS)
+            low = is_low(name, on, off)
+            again = low and off.get("low_before")
+            states.append(FAIL if again else WARN if low else PASS)
+            then = "as in the last weekly run" if again else "warning"
             parts.append(
-                f"{head}"
-                + (f" (more than {spec['warn']} lower; warning)" if low else "")
+                head + (f" (more than {spec['warn']} lower; {then})" if low else "")
             )
-    return worst(*states), " · ".join(parts)
+    order = sorted(zip(states, parts), key=lambda x: x[0] != FAIL)
+    return worst(*states), " · ".join(text for _, text in order)
 
 
 def speed_result(key, r):

@@ -20,7 +20,7 @@ log, the report, `result.json` and the log files (`CHECKS` in `models.py`).
 | `kernel-speed` | the kernel timing scripts (`microbench`); the timings are shown, not judged |
 | `server-startup` | the server with the monokernels on: it starts, logs its routing lines and answers 8 requests |
 | `server-tests` | the model's `test/e2e/test_*_server.py` (`e2e_tests`) |
-| `server-accuracy` | sgl-eval (GSM8K; GPQA too with `run-ci-extra`; every benchmark weekly), monokernels on against off |
+| `server-accuracy` | sgl-eval (GSM8K; GPQA too on four models, or with `run-ci-extra`; every benchmark weekly), monokernels on against off |
 | `server-speed` | median ITL and TPOT of a fixed-length load (InferenceX 8k/1k) at every `concurrency` of the model (a loss gates at its `gate_concurrency`): a PR against its base, main against monokernels off |
 
 The nightly and weekly run two more, on the sgl-amd-mono commit baked into the
@@ -35,9 +35,9 @@ after, on that commit: `image-baked-mono-unit-tests` (in `common`) and
 | `unit-tests (CPU)`, every push | ✓ | | | | | | |
 | `common`, in every run | ✓ | ✓ | | | | | |
 | PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
-| PR: shared code changed, or code of more than 3 models | | ✓ | ✓ | ✓ | ✓ | | ✓ |
+| PR: shared code changed, or code of more than 3 models | | ✓ | ✓ | ✓ | ✓ | `deepseek_v41` only | ✓ |
 | PR: the model's own code changed | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| nightly | | ✓ | ✓ | ✓ | ✓ | ✓ (GSM8K) | |
+| nightly | | ✓ | ✓ | ✓ | ✓ | ✓ (GSM8K, GPQA) | |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 - `common` runs the same two checks in the PR test, the nightly and the weekly: all
@@ -77,7 +77,7 @@ PR CI
         ├─ server-tests ................ test/e2e/test_<model>_server.py
         ├─ kernel-tests ................ test/kernels/test_<model>_*.py
         ├─ kernel-speed ................ test/kernels/<model>/ timing scripts
-        ├─ server-accuracy ............. no test file: GSM8K, monokernels on vs off (the model's own code changed)
+        ├─ server-accuracy ............. no test file: GSM8K, on some models GPQA too, monokernels on vs off (the model's own code changed; shared code: deepseek_v41 only)
         └─ server-speed ................ no test file: load test against the base branch (code changed)
 
 Nightly CI                   main + the newest SGLang image; a failed check stops nothing
@@ -91,7 +91,7 @@ Nightly CI                   main + the newest SGLang image; a failed check stop
      ├─ server-tests ................... test/e2e/test_<model>_server.py
      ├─ kernel-tests ................... test/kernels/test_<model>_*.py
      ├─ kernel-speed
-     └─ server-accuracy ................ GSM8K, monokernels on, against the monokernel-off reference (or an off side when it lacks the recipe)
+     └─ server-accuracy ................ GSM8K (GPQA too on deepseek_v41 and qwen38_flash_next), monokernels on, against the monokernel-off reference (or an off side when it lacks the recipe)
 
 Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + every benchmark, on and off
 ```
@@ -113,16 +113,19 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   ("Not run"), from a GitHub-hosted runner, so a PR cannot merge without the test
   once the branch rules require it. Adding the label starts a new run; re-running a
   "Not run" one does not test (the runners check the labels the run started with).
-- `run-ci-extra` runs the same and adds GPQA to `server-accuracy` (or tick `extra`
-  when running the workflow by hand). GSM8K's short answers cannot show a loss at
-  long context; GPQA's long ones can. Use it for a PR that touches attention, the
-  KV cache or long sequences.
+- GSM8K's short answers cannot show a loss at long context; GPQA's long ones can. The
+  models marked `gpqa` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3-Flash,
+  Qwen3.5-397B-A17B, Qwen3.8-Flash-Next) run it whenever they run `server-accuracy`, in
+  11 to 28 minutes. `run-ci-extra` (or `extra` when running the workflow by hand) runs the
+  same test and adds GPQA on the other models, where it takes an hour or more (GLM-5.3,
+  Kimi-K3.1). Use it for a PR that touches their attention, KV cache or long sequences.
 - Or run the workflow (Actions, "PR Test (AMD)", "Run workflow") with the PR number.
   `models` runs the named models instead of the PR's scope, each with every check;
   `image` pins the SGLang image.
 - **Nightly**: Sunday to Friday, on main and the newest SGLang ROCm image: `common`
   and the models marked `nightly` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3,
-  Qwen3.8-Flash-Next). Its `server-accuracy` runs GSM8K with the monokernels on
+  Qwen3.8-Flash-Next). Its `server-accuracy` runs GSM8K (GPQA too on the models marked
+  `gpqa`) with the monokernels on
   against the monokernel-off reference, which catches a loss from a PR that ran no
   `server-accuracy` (more than 3 changed model packages) or from a new image the
   day it lands. It does not run `server-speed`: that runs on every PR that changes
@@ -242,7 +245,7 @@ oldest first, so it is an estimate.
 The same scheduled pass cancels the scheduled nightly run when a GPU job of it has
 waited for a runner more than 12 hours (`NIGHTLY_MAX_QUEUE_HOURS` in
 `queue_status.py`) and none of its GPU jobs is running: the nightly's jobs take
-about 4.5 GPU hours, so it should end the day it starts, and the next one tests a
+about 5 GPU hours, so it should end the day it starts, and the next one tests a
 newer image. GitHub cancels a whole run, so it waits for a running job to end
 rather than kill it. A nightly dispatched by hand and the weekly run are never
 cancelled this way.
@@ -286,8 +289,8 @@ stay in; their server checks warn. A dispatch with
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs every check;
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or
-  `pyproject.toml` runs every model, with `server-speed` and no
-  `server-accuracy` (a model whose own code also changed keeps every check). When
+  `pyproject.toml` runs every model, with `server-speed`, and `server-accuracy` on
+  DeepSeek-V4.1-Flash alone (a model whose own code also changed keeps every check). When
   all it changes in `sgl_amd_mono/__init__.py` is entries of `SPECS` and
   `IMPLEMENTATIONS`, such as a new model's, that file runs, with the same checks,
   only the models that use those entries (`archs` and `packages` in `models.py`);
@@ -318,7 +321,7 @@ these sides:
   the nightly compare their on scores against it until the next weekly run. The PR
   test and the nightly run the off side themselves only when the reference has
   no entry for the model's recipe (a new model, or a recipe changed since the
-  weekly run), and never write the reference. GSM8K with neither a `baseline`
+  weekly run), and never write the reference. GSM8K or GPQA with neither a `baseline`
   nor an off score to compare against fails. The reference is on
   shared storage (`$CI_SHARED_DIR/monokernel_off_ref`), since a job can land on
   either node, and the container mounts it directly: writable in the weekly run
@@ -374,10 +377,12 @@ A PR's two statuses fail when a check fails. `unit-tests (CPU)`, its own status:
   a base side without a result. Every run of `server-speed` measures the
   model's whole `concurrency` list, so the report shows a [Perf] PR's gain where
   it is, often outside the gate list;
-- `server-accuracy`: GSM8K (and GPQA, with `run-ci-extra`) loses significantly with
+- `server-accuracy`: GSM8K or GPQA loses significantly with
   the monokernels on: of the questions the on and off runs answer differently, the
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05; or
-  a side has no per-question results to compare;
+  requests of a run fail, or a side has no per-question results to compare. GLM-5.3's
+  GPQA only warns (`warn_only`): with the monokernels off, half of its answers hit the
+  token limit;
 - a check raised an error, a check did not run with no failed check before it,
   the job ended before its checks finished, or a job
   never started because `test (common)` failed;
@@ -394,14 +399,14 @@ the same job (`unit-tests`) was fixed after the image's commit: it warns, and
 stays until SGLang's image takes a newer sgl-amd-mono.
 
 The nightly and weekly fail the same way on their checks. The nightly holds the
-GSM8K on score to the model's `baseline` in `models.py` (below it fails); a model
-without one is compared with the monokernel-off reference question by question,
+GSM8K and GPQA on scores to the model's `baseline` in `models.py` (below it fails); one
+without is compared with the monokernel-off reference question by question,
 as in the PR test. Each weekly report suggests
 baselines (the off score less the benchmark's margin) to copy into `models.py`.
-The weekly run gates on GSM8K's on and off test like the PR test; in the weekly,
-GPQA, AIME26 and MMMU-Pro have too few questions to gate on (GPQA gates only in a
-PR with `run-ci-extra`), so a score more than its `warn` margin below the off
-run's is a warning, as is a slowdown with the monokernels on.
+The weekly run gates on GSM8K and GPQA like the PR test. AIME26 and MMMU-Pro have too
+few questions for that test: a score more than its `warn` margin below the off run's is a
+warning, and fails when the last weekly run's was too (it keeps that in the monokernel-off
+reference). A slowdown with the monokernels on is a warning.
 
 Warnings do not fail it: a GPU the nodes do not have, a model whose SGLang support
 has not merged (`blocked`), a benchmark the CI cannot run yet, a model package without
