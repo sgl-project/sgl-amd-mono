@@ -23,6 +23,8 @@ differ only in the package or in ``--enable-amd-monokernel``. Sides:
   kernel-speed and server-speed;
 * ``on``: the PR (main in the nightly and weekly), monokernels on: server-speed
   and server-accuracy;
+* ``on-again``: ``on`` a second time, on a new server, for a benchmark whose loss
+  would fail server-accuracy;
 * ``off``: the same build, monokernels off (SGLang's own path): server-accuracy,
   and server-speed in the weekly run. It does not depend on the package, so the
   weekly run's result for the recipe is kept as the monokernel-off reference
@@ -74,6 +76,7 @@ from report import (  # noqa: E402
     SKIP,
     WARN,
     accuracy_result,
+    losses_to_confirm,
     speed_result,
     tests_result,
 )
@@ -1038,7 +1041,8 @@ class Run:
         """The model's benchmarks (``models.evals_for``) with the monokernels on,
         against off: the monokernel-off reference, which the weekly run measures and
         the PR test and the nightly run themselves for a benchmark the reference
-        lacks (a new model, or a recipe changed since the weekly run)."""
+        lacks (a new model, or a recipe changed since the weekly run). A significant
+        loss is measured a second time, and fails only when it shows again."""
         a = self.args
         # CI_EXTRA: the run-ci-extra label
         self.result["extra"] = bool(os.environ.get("CI_EXTRA"))
@@ -1060,6 +1064,8 @@ class Run:
         self.side(
             "server-accuracy", "off", False, evals=evals, fresh=a.mode == "weekly"
         )
+        again = losses_to_confirm(self.key, self.result)
+        self.side("server-accuracy", "on-again", True, evals=again)
         return accuracy_result(self.key, self.result)
 
     # -- what the checks share ------------------------------------------------

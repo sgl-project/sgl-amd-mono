@@ -101,10 +101,10 @@ ISL, OSL, RANGE_RATIO, PROMPTS_PER_SLOT = 8192, 1024, 0.8, 10
 # Accuracy, sgl-eval benchmarks, each scored with the monokernels on and off on
 # the same build and server recipe. GSM8K (all 1319 questions) gates: the two runs
 # are compared question by question (exact McNemar test), and a significant loss
-# with the monokernels on fails. The others have too few questions to gate on;
-# a score more than ``warn`` below the off run's is a warning. A PR and the nightly
-# run GSM8K (a PR GPQA too with the `run-ci-extra` label), and the weekly run
-# (Saturdays) runs all of them. AIME26 x4 is the costliest (~23K tokens an answer).
+# with the monokernels on fails if a second on run shows it too. The others have too
+# few questions to gate on; a score more than ``warn`` below the off run's is a
+# warning. A PR and the nightly run GSM8K (a PR GPQA too with the `run-ci-extra`
+# label), and the weekly run (Saturdays) runs all of them. AIME26 x4 is the costliest (~23K tokens an answer).
 EVALS = {
     # max tokens: room for a thinking model's whole answer. Repeats are explicit:
     # sgl-eval's own defaults are 8 for GPQA and 16 for AIME.

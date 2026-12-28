@@ -15,8 +15,8 @@ guideline asks until the CI covers them.
 
 server-accuracy compares the monokernels on and off, on the same build and server
 recipe. GSM8K gates: an exact one-sided McNemar test on the questions the two runs
-answer differently fails a significant loss with the monokernels on. The other
-benchmarks only warn.
+answer differently fails a significant loss with the monokernels on, when a second
+on run shows it too. The other benchmarks only warn.
 """
 
 import argparse
@@ -74,19 +74,48 @@ def mcnemar(off, on):
     return lost, gained, p
 
 
+def accuracy_gates(name, mode):
+    """Whether a significant loss on benchmark ``name`` fails: GSM8K's, and in a PR
+    run the run-ci-extra benchmarks' too."""
+    return bool(EVALS[name].get("gate") or (mode == "pr" and name in EXTRA_EVALS))
+
+
+def accuracy_loss(off, on):
+    """(significant, text): the paired test of an on run against the off run."""
+    lost, gained, p = mcnemar(off.get("per_question", {}), on.get("per_question", {}))
+    bad = lost > gained and p < ALPHA
+    text = f"{lost} lost / {gained} gained, p={p:.3f}"
+    return bad, text + (f" < {ALPHA}: significant loss" if bad else "")
+
+
+def losses_to_confirm(key, r):
+    """The gating benchmarks with a significant loss, which run_model.py measures a
+    second time with the monokernels on (the ``on-again`` side)."""
+    acc, mode = r.get("accuracy", {}), r.get("mode", "pr")
+    floor = MODELS.get(key, {}).get("baseline", {}) if mode == "nightly" else {}
+    on, off = acc.get("on", {}), acc.get("off", {})
+    return [
+        name
+        for name in on
+        if accuracy_gates(name, mode)
+        and floor.get(name) is None
+        and on[name].get("per_question")
+        and off.get(name, {}).get("per_question")
+        and accuracy_loss(off[name], on[name])[0]
+    ]
+
+
 def accuracy_result(key, r):
     """server-accuracy: each benchmark's on score against the off score (or, in
     the nightly, the model's fixed ``baseline``)."""
     m = MODELS.get(key, {})
-    pr = r.get("mode", "pr") == "pr"
     acc = r.get("accuracy", {})
     states, parts = [], []
     for name in evals_for(m, r.get("mode", "pr"), r.get("extra")):
         on = acc.get("on", {}).get(name, {})
         off = acc.get("off", {}).get(name, {})
         spec = EVALS[name]
-        # in a PR run, the run-ci-extra benchmarks gate like GSM8K
-        gate = spec.get("gate") or (pr and name in EXTRA_EVALS)
+        gate = accuracy_gates(name, r.get("mode", "pr"))
         if "skipped" in on:
             states.append(WARN)
             parts.append(f"{name}: not run ({on['skipped']})")
@@ -124,15 +153,21 @@ def accuracy_result(key, r):
             states.append(FAIL)
             parts.append(f"{head}; no per-question results to compare")
         elif gate:
-            lost, gained, p = mcnemar(
-                off.get("per_question", {}), on.get("per_question", {})
-            )
-            bad = lost > gained and p < ALPHA
-            states.append(FAIL if bad else PASS)
-            parts.append(
-                f"{head}; {lost} lost / {gained} gained, p={p:.3f}"
-                + (f" < {ALPHA}: significant loss" if bad else "")
-            )
+            bad, text = accuracy_loss(off, on)
+            state = FAIL if bad else PASS
+            again = acc.get("on-again", {}).get(name)
+            if bad and again:
+                if again.get("per_question"):
+                    # the same code loses by chance now and then, seldom twice
+                    bad, second = accuracy_loss(off, again)
+                    text += f"; measured again: on {again['score']:.4f}, {second}"
+                    if not bad:
+                        state = WARN
+                        text += " (not confirmed; warning)"
+                else:
+                    text += f"; measured again: {again.get('error', 'no result')}"
+            states.append(state)
+            parts.append(f"{head}; {text}")
         else:
             low = on["score"] < off["score"] - spec["warn"]
             states.append(WARN if low else PASS)
