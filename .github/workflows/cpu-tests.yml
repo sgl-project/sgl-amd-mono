@@ -13,6 +13,8 @@ name: CPU Tests
 # It runs the PR's code: keep the token read-only, and use no secret and no cache.
 on:
   pull_request_target:
+  pull_request:
+    paths: [.github/workflows/cpu-tests.yml, scripts/ci/cpu_tests.py]
   push:
     branches: [main]
 
@@ -20,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cpu-tests-${{ github.event.pull_request.number || github.ref }}
+  group: cpu-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -37,7 +39,8 @@ jobs:
       # tests run against this one
       SGLANG_FALLBACK_REF: 352956dc34f60d5be06cda7a2a8838034ed5b6de
     steps:
-      # The script that judges, from main
+      # The script that judges, from the event's commit: main, or in a `pull_request`
+      # run the PR merged into its base
       - uses: actions/checkout@v4
         with:
           path: harness

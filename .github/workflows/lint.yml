@@ -3,17 +3,19 @@ name: Lint
 # pull_request_target: a `pull_request` run of an outside contributor waits for a
 # maintainer's approval on every push. It runs the PR's hooks, so the job has a
 # read-only token, no secret and no cache (it would be main's).
+# pull_request_target runs main's copy of this file; a PR that changes it runs its own too.
 on:
   pull_request_target:
+  pull_request:
+    paths: [.github/workflows/lint.yml]
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: lint-${{ github.event.pull_request.number || github.ref }}
+  group: lint-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
