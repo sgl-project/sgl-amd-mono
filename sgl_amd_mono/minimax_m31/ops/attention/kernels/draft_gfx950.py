@@ -52,7 +52,6 @@ def _global_load_v4_i32(addr_i64):
 
 
 def _global_store_v4_f32(addr_i64, vec4_f32):
-    ty = Vec.make_type(4, fx.Float32)
     ptr_ty = fx.PointerType.get(
         T.i32, address_space=fx.AddressSpace.Global, alignment=16
     )

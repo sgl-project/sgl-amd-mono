@@ -19,12 +19,9 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common.device import _global_swizzle
+from ...common.operands import G2SLoader, S2RLoader, _Buf, _pack8
 from .four_wave import (
-    G2SLoaderAsm,
     MfmaRowStationary,
-    S2RLoader,
-    _Buf,
-    _pack8,
     _s2r_thunks,
 )
 from .shared import _pin_accumulators
@@ -83,7 +80,7 @@ def compile_mxfp8_gemm_n6144_k2048_astage():
         out_r = bo.create_buffer_resource(
             C, max_size=False, num_records_bytes=m * N * 2
         )
-        ag = G2SLoaderAsm(a_r, _global_swizzle(lane, wave, K, 2, True), 2, wave)
+        ag = G2SLoader(a_r, _global_swizzle(lane, wave, K, 2, True), 2, wave)
         ag.set_wave_base(sm.a.ptr)
         for z in range_constexpr(SW):
             ag.load(_Buf(sm.a.ptr, z * AB), ar * K + z * 2048)

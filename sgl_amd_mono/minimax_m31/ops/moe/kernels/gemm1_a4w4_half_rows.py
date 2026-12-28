@@ -20,17 +20,21 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _g2s_thunks, _riffle, wait_barrier
+from ...common.operands import G2SLoader, S2RLoader, _Buf
 from ...common.warm_up import launcher
 from ..tile_map import CLAIM_COUNTERS
 from .a16w4_utils import READY_STRIDE, SC1, global_atomic_add_agent
 from .epilogue import _maxf_nn
-from .gemm1_prefill_h6144_i3072_persistent import (
+from .fp4 import (
+    _MFMA_RESULT_WAIT,
+    BLOCK_K,
     N_XCDS,
     MfmaRowStationaryFp4,
     _buffer_atomic_add,
     _cu_count,
     _cvt_pk_fp4,
     _e8m0_pair,
+    _fmax3_abs,
     _swiglu_oai_x4,
 )
 from .loaders import (
@@ -39,11 +43,8 @@ from .loaders import (
     _SCALE_B_REGION,
     _SCALE_LDS_BYTES,
     _SCALE_SLOTS,
-    G2SLoaderAsm,
-    S2RLoader128B,
     ScaleGatherMoE,
     ScaleLoaderLDS,
-    _Buf,
     _flat_frag,
     _min,
     _permlane16_swap,
@@ -51,12 +52,6 @@ from .loaders import (
     _swizzled_col,
     _unflat_frag,
     packed_w4_offset,
-)
-from .mxfp8_gemm1_prefill_h6144_i3072 import (
-    _G2SCM,
-    _MFMA_RESULT_WAIT,
-    BLOCK_K,
-    _fmax3_abs,
 )
 
 SOURCES = kernel_sources(__name__)
@@ -75,7 +70,6 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
     keyed = key_tuple(locals(), SOURCES)
     H, I = 6144, 768  # noqa: E741
     _w13_nt = False if w13_nt is None else bool(w13_nt)
-    _w13_cm = " nt" if _w13_nt else ""
     assert BLOCK_M in (128, 256)
     N_CTAS = _cu_count()
     assert N_CTAS % N_XCDS == 0, N_CTAS
@@ -278,16 +272,20 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                     num_records_bytes=fx.Int32(W_BYTES) * live,
                     base_byte_offset=fx.Int64(expert) * W_BYTES,
                 )
-                self.a0 = G2SLoaderAsm(a_rsrc, a_offs[:N_TILES_A], N_TILES_A, wave_id)
-                self.a1 = G2SLoaderAsm(a_rsrc, a_offs[N_TILES_A:], N_TILES_A, wave_id)
-                self.b0 = _G2SCM(b_rsrc, _b_offsets(0), N_TILES_B, wave_id, cm=_w13_cm)
-                self.b1 = _G2SCM(b_rsrc, _b_offsets(1), N_TILES_B, wave_id, cm=_w13_cm)
+                self.a0 = G2SLoader(a_rsrc, a_offs[:N_TILES_A], N_TILES_A, wave_id)
+                self.a1 = G2SLoader(a_rsrc, a_offs[N_TILES_A:], N_TILES_A, wave_id)
+                self.b0 = G2SLoader(
+                    b_rsrc, _b_offsets(0), N_TILES_B, wave_id, non_temporal=_w13_nt
+                )
+                self.b1 = G2SLoader(
+                    b_rsrc, _b_offsets(1), N_TILES_B, wave_id, non_temporal=_w13_nt
+                )
                 for ld in (self.a0, self.a1, self.b0, self.b1):
                     ld.set_wave_base(_base_ptr)
 
             def prologue_groups(self):
                 """Scale blocks 0-2 and K steps 0, 1 into the cur / next buffers as groups of thunks, in the issue order
-                the loop-top waits count (a loader's steps stay together: they chain m0)."""
+                the loop-top waits count."""
                 sg = self.scale_gather
                 return [
                     [
@@ -363,17 +361,17 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
             b_scale_ld = ScaleLoaderLDS(
                 N_TILES_B, lane_id, wave_j, _scale_base_ptr, _SCALE_B_REGION
             )
-            a_s2r = S2RLoader128B(wave_i, N_TILES_A)
-            b_s2r = S2RLoader128B(wave_j, N_TILES_B)
+            a_s2r = S2RLoader(wave_i, N_TILES_A)
+            b_s2r = S2RLoader(wave_j, N_TILES_B)
             mfma = MfmaRowStationaryFp4(N_TILES_A, N_TILES_B)
 
             # gathers + a_cur0 landed: b0/b1/a1 + the 4 next batches may fly
             wait_barrier((3 * N_TILES_A) + (4 * N_TILES_B))
-            a0_frag = a_s2r.load(a_cur0)
+            a0_frag = a_s2r.load_halves(a_cur0)
             # b_cur0 and b_cur1 landed: a1 + the 4 next batches may fly
             wait_barrier((3 * N_TILES_A) + (2 * N_TILES_B))
-            b0_frag = b_s2r.load(b_cur0, preshuffled=True)
-            b1_frag = b_s2r.load(b_cur1, preshuffled=True)
+            b0_frag = b_s2r.load_halves(b_cur0, preshuffled=True)
+            b1_frag = b_s2r.load_halves(b_cur1, preshuffled=True)
 
             sc0_saR0, sc0_saR1 = a_scale_ld.read(_slot(0))
             sc0_sbC0, sc0_sbC1 = b_scale_ld.read(_slot(0))

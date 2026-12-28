@@ -14,8 +14,9 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _asm_void, _global_swizzle, _uniform_i32
-from .four_wave import G2SLoaderAsm, MfmaRowStationary, S2RLoader, _Buf, _s2r_thunks
+from ...common.device import _global_swizzle, _uniform_i32
+from ...common.operands import G2SLoader, S2RLoader, _Buf, _issue_load
+from .four_wave import MfmaRowStationary, _s2r_thunks
 
 SOURCES = kernel_sources(__name__)
 
@@ -73,13 +74,13 @@ def compile_tile(n: int, K: int):
         lds = fx.SharedAllocator().allocate(Shared).peek()
         a0, a1 = _Buf(lds.data.ptr, 0), _Buf(lds.data.ptr, AB)
         b0, b1 = _Buf(lds.data.ptr, A_SLOTS * AB), _Buf(lds.data.ptr, A_SLOTS * AB + BB)
-        ag = G2SLoaderAsm(
+        ag = G2SLoader(
             bo.create_buffer_resource(A, max_size=False, num_records_bytes=m * K),
             _global_swizzle(lane, wid, K, NA, False),
             NA,
             wid,
         )
-        bg = G2SLoaderAsm(
+        bg = G2SLoader(
             bo.create_buffer_resource(B, max_size=False, num_records_bytes=n * K),
             _global_swizzle(lane, wid, K, NB, True),
             NB,
@@ -104,17 +105,11 @@ def compile_tile(n: int, K: int):
         swb = _uniform_i32(fx.Int32(fx.ptrtoint(lds.scales.ptr)) + wid * 1024)
 
         def gather(blk, slot):
-            # Async G2S asm avoids LLVM alias waits before unrelated operand LDS reads.
-            _asm_void(
-                [
-                    fx.as_ir_value(fx.Int32(swb) + slot * 4096),
-                    fx.as_ir_value(svoff),
-                    fx.as_ir_value(sr),
-                    _uniform_i32(blk * 256),
-                ],
-                "s_mov_b32 m0, $0\nbuffer_load_dwordx4 $1, $2, $3 offen lds",  # codespell:ignore offen
-                "s,v,s,s",
-                "~{m0}",
+            _issue_load(
+                fx.as_ir_value(fx.Int32(swb) + slot * 4096),
+                fx.as_ir_value(svoff),
+                fx.as_ir_value(sr),
+                _uniform_i32(blk * 256),
             )
 
         def scales(kt):

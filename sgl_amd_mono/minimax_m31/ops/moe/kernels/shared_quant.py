@@ -19,8 +19,7 @@ from ...common import buffer_ops as bo
 from ...common.device import _as_f32
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
-from .gemm1_prefill_h6144_i3072_persistent import _cvt_pk_fp4, _e8m0_even_e2m1
-from .mxfp8_gemm1_prefill_h6144_i3072 import _fmax3_abs
+from .fp4 import _cvt_pk_fp4, _e8m0_even_e2m1, _fmax3_abs
 
 SOURCES = kernel_sources(__name__)
 

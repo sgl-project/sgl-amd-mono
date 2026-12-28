@@ -22,7 +22,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
-from .gemm1_prefill_h6144_i3072_persistent import _cvt_pk_fp4
+from .fp4 import _cvt_pk_fp4
 
 SOURCES = kernel_sources(__name__)
 

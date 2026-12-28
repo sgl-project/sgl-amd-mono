@@ -41,7 +41,6 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
-    _asm_void,
     _ceildiv,
     _cvt_pk_bf16,
     _divmod_nonneg,
@@ -49,11 +48,11 @@ from ...common.device import (
     _global_swizzle,
     _lds_ptr_t,
     _riffle,
-    _swizzle_128,
     _uniform_i32,
     wait_barrier,
 )
 from ...common.mfma_order import row_stationary_order
+from ...common.operands import G2SLoader, S2RLoader, _Buf, _issue_load, _pack8
 
 SOURCES = kernel_sources(__name__)
 
@@ -65,105 +64,7 @@ _PACK = 2  # 16-row tiles per 32-row scale group
 _LDS_BUF_BYTES = 16384
 
 
-class _Buf:
-    def __init__(self, base_ptr, byte_off):
-        self.base_ptr = base_ptr
-        self.byte_off = byte_off
-
-
 _gep = bo.get_element_ptr
-
-
-_M0_CLOBBER = "~{m0}"
-
-
-class G2SLoaderAsm:
-    """Global -> LDS through ``buffer_load_dwordx4 ... lds`` (m0 = the LDS destination):
-    one instruction per wave moves 1 KB (64 lanes x 16 B); a buffer of 128 rows x 128 B
-    takes 16 of them = 4 per wave x 4 rounds."""
-
-    def __init__(self, rsrc, gl_offsets, n_load_steps, wave_id):
-        self.rsrc = fx.as_ir_value(rsrc)
-        self.gl_offsets = gl_offsets
-        self.n_load_steps = n_load_steps
-        self.wave_id = wave_id
-
-    @property
-    def _step_stride(self):
-        return _N_WAVES * 1024
-
-    def set_wave_base(self, base_ptr):
-        wb = fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(self.wave_id * 1024)
-        self._wave_base_s = _rocdl.readfirstlane(_T.i32, fx.as_ir_value(wb))
-
-    def _emit(self, lds_dst, k_offset, step):
-        voff = fx.as_ir_value(fx.Int32(self.gl_offsets[step]))
-        soff = _uniform_i32(k_offset)
-        stride = self._step_stride
-        if step == 0:
-            m0 = fx.as_ir_value(
-                fx.Int32(self._wave_base_s) + fx.Int32(lds_dst.byte_off)
-            )
-            asm = "s_mov_b32 m0, $0\nbuffer_load_dwordx4 $1, $2, $3 offen lds"  # codespell:ignore offen
-            _asm_void([m0, voff, self.rsrc, soff], asm, "s,v,s,s", _M0_CLOBBER)
-        else:
-            # s_add_u32 writes SCC: without the clobber the compiler keeps a loop compare's
-            # SCC live across the asm (the tile loop then exits after one tile)
-            asm = f"s_add_u32 m0, {stride}, m0\nbuffer_load_dwordx4 $0, $1, $2 offen lds"  # codespell:ignore offen
-            _asm_void([voff, self.rsrc, soff], asm, "v,s,s", "~{scc}")
-
-    def load(self, lds_dst, k_offset):
-        for step in range_constexpr(self.n_load_steps):
-            self._emit(lds_dst, k_offset, step)
-
-    def load_one(self, lds_dst, k_offset, step):
-        self._emit(lds_dst, k_offset, step)
-
-
-class S2RLoader:
-    """LDS -> the 32-byte MFMA operand of lane (row lane % 16, klane lane // 16): the two
-    16-byte K segments at 16 * klane and 64 + 16 * klane of the 128-byte row."""
-
-    def __init__(self, wave_idx, n_tiles):
-        self.lane_id = fx.thread_idx.x % 64
-        self.wave_idx = wave_idx
-        self.n_tiles = n_tiles
-
-    def _vec_load_16(self, lds_src, dyn_offset, const_offset):
-        total_off = lds_src.byte_off + const_offset
-        window_base = (total_off // 0x10000) * 0x10000
-        imm = total_off - window_base
-        assert 0 <= imm <= 0xFFFF
-        vaddr = fx.Int32(fx.ptrtoint(lds_src.base_ptr)) + fx.Int32(
-            window_base + dyn_offset
-        )
-        lds_ptr = _llvm.inttoptr(_lds_ptr_t(), fx.as_ir_value(vaddr))
-        if imm != 0:
-            lds_ptr = _gep(lds_ptr, static_byte_offset=imm)
-        vec4_i32 = _ir.VectorType.get([4], fx.Int32.ir_type)
-        return Vec(_llvm.LoadOp(vec4_i32, lds_ptr, alignment=16).result)
-
-    def _dyn_offset(self, seg, preshuffled):
-        row = self.wave_idx * (self.n_tiles * 16) + self.lane_id % 16
-        col = (self.lane_id // 16) * 16 + seg * 64
-        if const_expr(preshuffled):
-            return (row // 8) * 1024 + (row % 8) * 16 + (col // 16) * 128
-        row_swz, col_swz = _swizzle_128(row, col)
-        return row_swz * 128 + col_swz
-
-    def load_seg(self, lds_src, i, seg, preshuffled=False):
-        """One 16-byte segment (tile i, K segment seg) as i32x4."""
-        return self._vec_load_16(
-            lds_src, self._dyn_offset(seg, preshuffled), i * 2048
-        ).bitcast(fx.Int32)
-
-    def load(self, lds_src, preshuffled=False):
-        return [_pack8(self.load_seg(lds_src, i, 0, preshuffled), self.load_seg(lds_src, i, 1, preshuffled))
-                for i in range_constexpr(self.n_tiles)]  # fmt: skip
-
-
-def _pack8(lo, hi):
-    return lo.shuffle(hi, list(range(8)))
 
 
 def _s2r_thunks(s2r, src, holder, n, pre):
@@ -378,13 +279,9 @@ class ScaleGatherLDS:
     def gather_soff(self, m0_s, soff):
         """The gather of one scale block: the K-block byte offset in the uniform soffset,
         the slot's LDS address precomputed (m0_s)."""
-        asm = "s_mov_b32 m0, $0\nbuffer_load_dwordx4 $1, $2, $3 offen lds"  # codespell:ignore offen
         soff_v = fx.Int32(soff) if isinstance(soff, int) else soff
-        _asm_void(
-            [fx.as_ir_value(m0_s), self._voff_g, self._rsrc, _uniform_i32(soff_v)],
-            asm,
-            "s,v,s,s",
-            _M0_CLOBBER,
+        _issue_load(
+            fx.as_ir_value(m0_s), self._voff_g, self._rsrc, _uniform_i32(soff_v)
         )
 
 
@@ -919,8 +816,8 @@ def four_wave_tile(
         b_rsrc = bo.create_buffer_resource(
             B_T, max_size=False, num_records_bytes=c_n * K
         )
-        a_g2s = G2SLoaderAsm(a_rsrc, gl_off_a, N_TILES_A, wave_id)
-        b_g2s = G2SLoaderAsm(b_rsrc, gl_off_b, N_TILES_B, wave_id)
+        a_g2s = G2SLoader(a_rsrc, gl_off_a, N_TILES_A, wave_id)
+        b_g2s = G2SLoader(b_rsrc, gl_off_b, N_TILES_B, wave_id)
         a_g2s.set_wave_base(_base_ptr)
         b_g2s.set_wave_base(_base_ptr)
         a_s2r = S2RLoader(wave_i, N_TILES_A)
@@ -992,7 +889,7 @@ def four_wave_tile(
             """One K-step: this step's 64 MFMAs with, interleaved, the LDS reads for the next
             step, the global loads ``load`` of the step after (the resolved (a0, a1, b0,
             b1) soffsets), at even steps the gather ``gather`` of the next scale block (the
-            precomputed (m0, soff)), at odd steps the read of scale block ``read_block``
+            precomputed (LDS address, byte offset)), at odd steps the read of scale block ``read_block``
             (the LDS slot itself) into the VGPR carry;
             ``extra(g, c00f, c01f)`` (called before group g = 0..3 with the accumulators
             finished so far, None before) returns more thunks for that group: the stores

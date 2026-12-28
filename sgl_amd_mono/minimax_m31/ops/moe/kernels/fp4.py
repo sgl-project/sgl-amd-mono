@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""Helpers the I 768 GEMM1s and the router / quant kernels import (gfx950): the row-stationary FP4 MFMA class, the
-e2m1 / e8m0 converters, the SwiGLU-OAI epilogue, the per-XCD claim helpers and ``interleave_w13_scales``."""
+"""Scaled MXFP4 tile math, work assignment and SwiGLU for MiniMax experts."""
 
 import flydsl.expr as fx
 import torch
@@ -17,18 +16,73 @@ from ...common.mfma_order import row_stationary_order
 from ..tile_map import CLAIM_COUNTERS
 from .epilogue import _maxf_nn
 from .loaders import _bits, _permlane16_swap
-from .mxfp8_gemm1_prefill_h6144_i3072 import (
-    SWIGLU_ALPHA,
-    SWIGLU_LIMIT,
-    Mfma16x16x128Fp8,
-    _fmed3,
-)
+
+SWIGLU_ALPHA = 1.702
+SWIGLU_LIMIT = 7.0
+
+BLOCK_K = 128  # K per pipeline step (128 B per row)
 
 
-class Mfma16x16x128Fp4(Mfma16x16x128Fp8):
+def _fmed3(a, b, c):
+    """v_med3_f32 (rocdl.fmed3): the exact median of finite inputs, so max(min(u, lim), -lim) in one op."""
+    return fx.Float32(
+        _rocdl.fmed3(_T.f32, *[fx.as_ir_value(fx.Float32(v)) for v in (a, b, c)])
+    )
+
+
+def _fmax3_abs(a, b, c):
+    """Max of 3 absolute values by v_max3_f32 with |.| source modifiers (asm: the MLIR bridge lacks amdgcn.fmax3)."""
+    return fx.Float32(
+        _llvm.inline_asm(
+            _T.f32,
+            [fx.as_ir_value(fx.Float32(v)) for v in (a, b, c)],
+            "v_max3_f32 $0, |$1|, |$2|, |$3|",
+            "=v,v,v,v",
+            has_side_effects=False,
+        )
+    )
+
+
+# The MFMAs are inline asm, so LLVM's hazard recognizer misses the XDL write -> v_accvgpr_read hazard and may copy a
+# final accumulator out of the AGPRs before its last MFMA wrote it (BLOCK_M 256 with VGPR spills lost the last
+# K-step). The last step hands each group's accumulators to the epilogue through ``Mfma16x16x128Fp4.hold`` only after
+# the next group's 16 MFMAs (the last group after these wait states: 24 cover a 16x16x128 fp8 MFMA).
+_MFMA_RESULT_WAIT = "s_nop 7\n s_nop 7\n s_nop 7"
+
+
+class Mfma16x16x128Fp4:
     """e2m1 x e2m1 16x16x128 scaled MFMAs (``cbsz:4 blgp:4``, 4-VGPR operands): two per tile pair and 128-B step, on
     half h of the fragments (``a[i][h]``) with scale byte (row half, h); every pair's half 0 goes first, then half 1, so
     a pair's two dependent accumulates are a whole quadrant of MFMAs apart."""
+
+    def __init__(self, n_tiles_a, n_tiles_b):
+        assert n_tiles_a % 2 == 0
+        self.n_tiles_a = n_tiles_a
+        self.n_tiles_b = n_tiles_b
+        self.res_ty = Vec.make_type(4, fx.Float32)
+
+    def idx(self, i, j):
+        return i * self.n_tiles_b + j
+
+    def _order(self):
+        order = []
+        j0s = list(range(0, self.n_tiles_b, 2))
+        for n, i0 in enumerate(range(0, self.n_tiles_a, 2)):
+            for j0 in reversed(j0s) if n % 2 else j0s:
+                order += [(i0 + di, j0 + dj) for di in range(2) for dj in range(2)]
+        return order
+
+    def hold(self, c, wait=""):
+        """``c`` through a side-effecting asm that ties each AGPR quad in place (``wait``: asm run first, e.g. wait
+        states), so reads of the results cannot move above this point of the MFMA stream."""
+        if wait:
+            _llvm.inline_asm(None, [], wait, "", has_side_effects=True)
+        return [
+            _llvm.inline_asm(
+                self.res_ty, [fx.as_ir_value(v)], "", "=a,0", has_side_effects=True
+            )
+            for v in c
+        ]
 
     def call(
         self,

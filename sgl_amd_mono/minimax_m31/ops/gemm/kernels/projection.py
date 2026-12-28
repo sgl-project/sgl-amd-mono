@@ -28,6 +28,7 @@ from ...common.device import (
     _riffle,
     wait_barrier,
 )
+from ...common.operands import G2SLoader, S2RLoader, _Buf
 from .four_wave import (
     _LDS_BUF_BYTES,
     _N_WAVES,
@@ -36,11 +37,8 @@ from .four_wave import (
     _SCALE_SLOT_BYTES,
     _SCALE_SLOTS,
     BLOCK_K,
-    G2SLoaderAsm,
     MfmaRowStationary,
-    S2RLoader,
     StoreCLds,
-    _Buf,
     _min,
     _s2r_thunks,
     _xcd_swizzle,
@@ -235,8 +233,8 @@ def compile_projection(
             b_rsrc = bo.create_buffer_resource(
                 B_T, max_size=False, num_records_bytes=c_n * K
             )
-        a_g2s = G2SLoaderAsm(a_rsrc, gl_off_a, N_TILES_A, wave_id)
-        b_g2s = G2SLoaderAsm(b_rsrc, gl_off_b, N_TILES_B, wave_id)
+        a_g2s = G2SLoader(a_rsrc, gl_off_a, N_TILES_A, wave_id)
+        b_g2s = G2SLoader(b_rsrc, gl_off_b, N_TILES_B, wave_id)
         a_g2s.set_wave_base(_base_ptr)
         b_g2s.set_wave_base(_base_ptr)
         a_s2r = S2RLoader(wave_i, N_TILES_A)
@@ -303,7 +301,7 @@ def compile_projection(
             """One K-step: this step's 48 MFMAs with, interleaved, the LDS reads for the next
             step, the global loads ``load`` of the step after (the resolved (a0, a1, b0,
             b1) soffsets), at even steps the gather ``gather`` of the next scale block (the
-            precomputed (m0, soff)), at odd steps the read of scale block ``read_block``
+            precomputed (LDS address, byte offset)), at odd steps the read of scale block ``read_block``
             (the LDS slot itself) into the VGPR carry;
             ``extra(g, c00f, c01f)`` (called before group g = 0..3 with the accumulators
             finished so far, None before) returns more thunks for that group: the stores

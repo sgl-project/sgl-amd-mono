@@ -17,7 +17,7 @@ the persistent GEMM1s use them as per-XCD claim counters (the others see idle bl
 _MAX_BLOCKS = (
     4096  # >= max_sorted / BM: 1409 at 32768 tokens (BM 128) and at 65536 (BM 256)
 )
-CLAIM_COUNTERS = 8  # one per XCD (gemm1_prefill_h6144_i3072_persistent)
+CLAIM_COUNTERS = 8  # one per XCD (fp4)
 
 
 def tile_map_grid(num_m_blocks: int, I: int) -> int:  # noqa: E741

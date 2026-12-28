@@ -25,7 +25,7 @@ def gemm2_grid(num_m_blocks: int, n_split: int) -> int:
 @dataclass
 class Mxfp4PrefillScales:
     """A layer's routed-expert e8m0 scales for the FP4 kernels: W13 gate / up interleaved and aiter-shuffled
-    (``i3072.gemm1_prefill_h6144_i3072_persistent.interleave_w13_scales``), W2 aiter-shuffled (``e8m0_shuffle``)."""
+    (``i3072.fp4.interleave_w13_scales``), W2 aiter-shuffled (``e8m0_shuffle``)."""
 
     w13: torch.Tensor
     w2: torch.Tensor
@@ -36,7 +36,7 @@ class Mxfp4PrefillScales:
     ) -> "Mxfp4PrefillScales":
         """From the checkpoint's row-major e8m0 ``[E, 2I, H/32]`` (gate rows, then up rows) and ``[E, H, I/32]``."""
         from ..common.shuffle import e8m0_shuffle
-        from .kernels.gemm1_prefill_h6144_i3072_persistent import interleave_w13_scales
+        from .kernels.fp4 import interleave_w13_scales
 
         e = w13_scale.shape[0]
         w13 = e8m0_shuffle(w13_scale.reshape(e * 2 * I, -1)).view(e, 2 * I, -1)

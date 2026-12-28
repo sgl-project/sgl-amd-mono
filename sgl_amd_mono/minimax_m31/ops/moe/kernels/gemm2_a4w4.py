@@ -17,6 +17,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common.device import _asm_void, _g2s_thunks, _riffle, wait_barrier
+from ...common.operands import G2SLoader, S2RLoader, _Buf
 from ...common.warm_up import launcher
 from .a16w4_utils import READY_STRIDE, poll_ready, wait_ready_from
 from .epilogue import (
@@ -27,24 +28,20 @@ from .epilogue import (
     _lds_store_vec,
     _v2i32,
 )
-from .gemm1_prefill_h6144_i3072_persistent import Mfma16x16x128Fp4
+from .fp4 import BLOCK_K, Mfma16x16x128Fp4
 from .loaders import (
     _N_WAVES,
     _SCALE_A_REGION,
     _SCALE_B_REGION,
     _SCALE_SLOT_BYTES,
-    G2SLoaderAsm,
-    S2RLoader128B,
     ScaleGatherMoE,
     ScaleLoaderLDS,
-    _Buf,
     _divmod_nonneg,
     _flat_frag,
     _s2r_thunks,
     _unflat_frag,
     down_offsets,
 )
-from .mxfp8_gemm1_prefill_h6144_i3072 import _G2SCM, BLOCK_K
 
 SOURCES = kernel_sources(__name__)
 
@@ -318,18 +315,22 @@ def build_tile(
                             fx.Int32(nt) * fx.Int32(SCALE_BLOCKS) + fx.Int32(g)
                         ) % fx.Int32(scale_slots)
 
-                    a0_g2s = G2SLoaderAsm(a_rsrc, gl_off_a0, N_TILES_A, wave_id)
-                    a1_g2s = G2SLoaderAsm(a_rsrc, gl_off_a1, N_TILES_A, wave_id)
+                    a0_g2s = G2SLoader(a_rsrc, gl_off_a0, N_TILES_A, wave_id)
+                    a1_g2s = G2SLoader(a_rsrc, gl_off_a1, N_TILES_A, wave_id)
                     if const_expr(short):
-                        b0_g2s = _G2SCM(b_rsrc, gl_off_b0, N_TILES_B, wave_id, cm=" nt")
-                        b1_g2s = _G2SCM(b_rsrc, gl_off_b1, N_TILES_B, wave_id, cm=" nt")
+                        b0_g2s = G2SLoader(
+                            b_rsrc, gl_off_b0, N_TILES_B, wave_id, non_temporal=True
+                        )
+                        b1_g2s = G2SLoader(
+                            b_rsrc, gl_off_b1, N_TILES_B, wave_id, non_temporal=True
+                        )
                     else:
-                        b0_g2s = G2SLoaderAsm(b_rsrc, gl_off_b0, N_TILES_B, wave_id)
-                        b1_g2s = G2SLoaderAsm(b_rsrc, gl_off_b1, N_TILES_B, wave_id)
+                        b0_g2s = G2SLoader(b_rsrc, gl_off_b0, N_TILES_B, wave_id)
+                        b1_g2s = G2SLoader(b_rsrc, gl_off_b1, N_TILES_B, wave_id)
                     for ld in (a0_g2s, a1_g2s, b0_g2s, b1_g2s):
                         ld.set_wave_base(_base_ptr)
-                    a_s2r = S2RLoader128B(wave_i, N_TILES_A)
-                    b_s2r = S2RLoader128B(wave_j, N_TILES_B)
+                    a_s2r = S2RLoader(wave_i, N_TILES_A)
+                    b_s2r = S2RLoader(wave_j, N_TILES_B)
 
                     # ---- output rows / weights of the 4 rows this lane writes ----
                     def _orow(sid):
@@ -407,9 +408,9 @@ def build_tile(
 
                     # g0, B(0) and a0(0) landed: a1(0), g1, B(1), a0(1), g2, a1(1) may fly
                     wait_barrier(NA + 1 + 2 * NB + NA + 1 + NA)
-                    a0_frag = a_s2r.load(a_cur0)
-                    b0_frag = b_s2r.load(b_st[0][0], preshuffled=True)
-                    b1_frag = b_s2r.load(b_st[0][1], preshuffled=True)
+                    a0_frag = a_s2r.load_halves(a_cur0)
+                    b0_frag = b_s2r.load_halves(b_st[0][0], preshuffled=True)
+                    b1_frag = b_s2r.load_halves(b_st[0][1], preshuffled=True)
                     sc0_saR0, sc0_saR1 = a_scale_ld.read(_slot(0, 0))
                     sc0_sbC0, sc0_sbC1 = b_scale_ld.read(_slot(0, 0))
                     sc0 = (sc0_saR0, sc0_saR1, sc0_sbC0, sc0_sbC1)
@@ -521,8 +522,7 @@ def build_tile(
                             zero_acc=zero_acc,
                             sb_index=sb_index,
                         )
-                        # two G2S loaders are never riffled: each one's steps share m0 (s_mov, then s_add per step), so
-                        # interleaving them corrupts the LDS destinations. a0's loads go with c10f.
+                        # Keep a0's loads with c10f so the wait counts still match.
                         if const_expr(half and raw_ids):
                             wait_barrier(_mid_vmcnt(kc))
                             il = (
