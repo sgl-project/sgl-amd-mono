@@ -13,7 +13,7 @@ from functools import partial
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
@@ -23,10 +23,7 @@ from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _ceildiv,
-    _g2s_thunks,
     _global_swizzle,
-    _riffle,
-    wait_barrier,
 )
 from ...common.operands import G2SLoader, S2RLoader, _Buf
 from .four_wave import (
@@ -39,10 +36,11 @@ from .four_wave import (
     BLOCK_K,
     MfmaRowStationary,
     StoreCLds,
+    _g2s_bases,
     _min,
-    _s2r_thunks,
     _xcd_swizzle,
     make_k_loop,
+    make_k_step,
 )
 from .rectangular import ScaleGatherLDS, ScaleLoaderLDS
 from .rectangular import StoreCLds as PaddedStore
@@ -152,8 +150,6 @@ def compile_projection(
         my_tiles = (fx.Int32(n_work) - wg + grid - fx.Int32(1)) // grid
         wave_i = wave_id // 2
         wave_j = wave_id % 2
-        A_K_STEP = BLOCK_K
-        B_K_STEP = 2 * 1024  # preshuffled (16, 16): a 16-row block spans 2 KB per 128 K
 
         def tile_coords(t):
             return _xcd_swizzle(n_pid_m, n_blocks, fx.Int32(tile_off) + t)
@@ -251,142 +247,12 @@ def compile_projection(
             nt=True,
         )
 
-        # a step issues [ac0 (n_a) | bc0 (n_b) | bc1 (n_b) | ac1 (n_a)] loads per wave: at a
-        # step's top the previous step's may all be in flight; mid-step the previous step's
-        # ac1 and this step's first two batches
-        _MAIN_VMCNT = 2 * N_TILES_A + 2 * N_TILES_B
-        _SEG2_VMCNT = 2 * N_TILES_A + N_TILES_B
-
-        def _read_scale_thunks(block, holder):
-            # the caller passes the LDS slot itself (the block's K offset rides the
-            # uniform soffset, so no block -> slot math is left)
-            s = block
-
-            def _r(dst, ld, half, _s=s):
-                holder[dst] = ld.read_half(_s, half)
-
-            return [
-                lambda: _r(0, a_scale_ld, 0),
-                lambda: _r(1, a_scale_ld, 1),
-                lambda: _r(2, b_scale_ld, 0),
-                lambda: _r(3, b_scale_ld, 1),
-            ]
-
-        def _g2s_bases(bases, step):
-            a0, a1, b0, b1 = bases
-            st = fx.Int32(step)
-            return (
-                fx.Int32(a0) + st * fx.Int32(A_K_STEP),
-                fx.Int32(a1) + st * fx.Int32(A_K_STEP),
-                fx.Int32(b0) + st * fx.Int32(B_K_STEP),
-                fx.Int32(b1) + st * fx.Int32(B_K_STEP),
-            )
-
-        def _one_step(
-            parity,
-            a0f,
-            b0f,
-            b1f_in,
-            sc,
-            accs,
-            bufs,
-            load,
-            gather,
-            read_block,
-            zero_acc=False,
-            extra=None,
-            load_next=True,
-            read_next=True,
-        ):
-            """One K-step: this step's 48 MFMAs with, interleaved, the LDS reads for the next
-            step, the global loads ``load`` of the step after (the resolved (a0, a1, b0,
-            b1) soffsets), at even steps the gather ``gather`` of the next scale block (the
-            precomputed (LDS address, byte offset)), at odd steps the read of scale block ``read_block``
-            (the LDS slot itself) into the VGPR carry;
-            ``extra(g, c00f, c01f)`` (called before group g = 0..3 with the accumulators
-            finished so far, None before) returns more thunks for that group: the stores
-            of this tile's c00 / c01 in the last step, of the previous tile's c10 / c11
-            in the first."""
-            ac0, ac1, an0, an1, bc0, bc1, bn0, bn1 = bufs
-            saR0, saR1, sbC0, sbC1 = sc
-            c00f, c01f, c10f, c11f = accs
-            _a1 = [None] * N_TILES_A
-            _a0n = [None] * N_TILES_A
-            _b0n = [None] * N_TILES_B
-            _b1n = [None] * N_TILES_B
-            a0_off, a1_off, b0_off, b1_off = load
-            _scn = [None, None, None, None]
-            _rd_scn = (
-                _read_scale_thunks(read_block, _scn)
-                if parity == 1 and read_next
-                else []
-            )
-            _sc_gather = (
-                []
-                if parity == 1 or not load_next
-                else [lambda: scale_gather.gather_soff(gather[0], gather[1])]
-            )
-            ex = extra if extra is not None else (lambda g, c00, c01: ())
-
-            wait_barrier(_MAIN_VMCNT if load_next else 0)
-            il = _riffle(
-                (_g2s_thunks(a_g2s, ac0, a0_off, N_TILES_A) if load_next else []),
-                _s2r_thunks(a_s2r, ac1, _a1, N_TILES_A, False),
-            ) + list(ex(0, None, None))
-            c00f = mfma.call(
-                a0f, b0f, c00f, saR0, sbC0, parity, interleave=il, zero_acc=zero_acc
-            )
-            il = _riffle(
-                (_g2s_thunks(b_g2s, bc0, b0_off, N_TILES_B) if load_next else []),
-                list(ex(1, c00f, None)),
-            )
-            c01f = mfma.call(
-                a0f, b1f_in, c01f, saR0, sbC1, parity, interleave=il, zero_acc=zero_acc
-            )
-            a1f = _a1
-
-            if const_expr(load_next):
-                wait_barrier(_SEG2_VMCNT)
-            else:
-                # Every operand DMA completed at this tail step's first barrier.
-                # No future writer reuses these immutable LDS slots.
-                rocdl.s_waitcnt(lgkmcnt=0)
-            il = (_riffle((_g2s_thunks(b_g2s, bc1, b1_off, N_TILES_B) if load_next else []), (_s2r_thunks(a_s2r, an0, _a0n, N_TILES_A, False) if read_next else []))
-                  + _sc_gather + _rd_scn[:2] + list(ex(2, c00f, c01f)))  # fmt: skip
-            c10f = mfma.call(
-                a1f, b0f, c10f, saR1, sbC0, parity, interleave=il, zero_acc=zero_acc
-            )
-            a0nf = _a0n if read_next else a0f
-            il = (
-                _riffle(
-                    (_g2s_thunks(a_g2s, ac1, a1_off, N_TILES_A) if load_next else []),
-                    (
-                        _s2r_thunks(b_s2r, bn0, _b0n, N_TILES_B, True)
-                        if read_next
-                        else []
-                    )
-                    + (
-                        _s2r_thunks(b_s2r, bn1, _b1n, N_TILES_B, True)
-                        if read_next
-                        else []
-                    ),
-                )
-                + _rd_scn[2:]
-                + list(ex(3, c00f, c01f))
-            )
-            c11f = mfma.call(
-                a1f, b1f_in, c11f, saR1, sbC1, parity, interleave=il, zero_acc=zero_acc
-            )
-            b0nf, b1nf = (_b0n, _b1n) if read_next else (b0f, b1f_in)
-
-            sc_next = (
-                (_scn[0], _scn[1], _scn[2], _scn[3])
-                if parity == 1 and read_next
-                else sc
-            )
-            new_bufs = (an0, an1, ac0, ac1, bn0, bn1, bc0, bc1)
-            return a0nf, b0nf, b1nf, sc_next, (c00f, c01f, c10f, c11f), new_bufs
-
+        _one_step = make_k_step(
+            mfma,
+            (a_g2s, a_s2r, a_scale_ld),
+            (b_g2s, b_s2r, b_scale_ld),
+            scale_gather,
+        )
         bufs0 = (a_cur0, a_cur1, a_next0, a_next1, b_cur0, b_cur1, b_next0, b_next1)
 
         tile_state = layout.first(
