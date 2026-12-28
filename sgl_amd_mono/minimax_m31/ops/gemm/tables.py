@@ -19,6 +19,10 @@ from sgl_amd_mono.common.operators import lookup as lookup_rows
 
 FOURWAVE_GRID_MAX = 256
 DECODE_KERNEL = "decode"
+_PROJECTION_128 = "projection_128"
+_PROJECTION = "projection"
+_PROJECTION_SINGLE = "projection_single"
+_PROJECTION_SPLIT2 = "projection_split2"
 
 
 class Key(NamedTuple):
@@ -44,12 +48,20 @@ class Config:
     # decode kernel only: W steps / A blocks in flight ahead of the MFMAs
     la_w: int = 0
     la_a: int = 0
-    min_m: int = 0
     w_cm: int | None = None
 
 
 def _inherited(first: int, last: int, config: Config) -> Rows:
     return Rows(first, last, config, "mono 2c266983, gfx950, inherited")
+
+
+def _measured(first: int, last: int, config: Config) -> Rows:
+    return Rows(
+        first,
+        last,
+        config,
+        "MI350X gfx950, warm and rotating MXFP8 weights, FlyDSL 0.5 and 0.6.1.dev",
+    )
 
 
 def _from_row(table: tuple[Rows, ...], first: int) -> tuple[Rows, ...]:
@@ -66,7 +78,7 @@ def _from_row(table: tuple[Rows, ...], first: int) -> tuple[Rows, ...]:
 _BF16_1280_6144 = (
     _inherited(1, 16, Config(32, 64, 128, 0, 0, 24)),
     _inherited(17, 64, Config(64, 64, 128, 0, 0, 24)),
-    _inherited(65, 80, Config(16, 64, 128, 0, 0, 8, "decode", 1, 0, min_m=65, w_cm=0)),
+    _inherited(65, 80, Config(16, 64, 128, 0, 0, 8, "decode", 1, 0, w_cm=0)),
     _inherited(81, 128, Config(32, 32, 128, 0, 0, 8, "decode", 1, 0, w_cm=0)),
     _inherited(129, 192, Config(48, 64, 128, 0, 0, 6, "decode", 1, 0, w_cm=0)),
     _inherited(193, 256, Config(48, 64, 128, 0, 0, 4, "decode", 1, 0, w_cm=0)),
@@ -128,7 +140,7 @@ _BF16_2304_6144 = (
     _inherited(385, 448, Config(64, 64, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
     _inherited(449, 512, Config(128, 48, 128, 0, 0, 1, "decode", 3, 0)),
     _inherited(513, 768, Config(128, 128, 256, 2, 4, 1)),
-    _inherited(769, 896, Config(32, 128, 256, 2, 4, 1, min_m=769)),
+    _inherited(769, 896, Config(32, 128, 256, 2, 4, 1)),
     _inherited(897, 1024, Config(128, 128, 256, 2, 4, 1)),
     _inherited(1025, 8192, Config(128, 128, 256, 0, 0, 1)),
     _inherited(8193, 8224, Config(128, 256, 128, 2, 4, 1)),
@@ -166,9 +178,9 @@ _BF16_2560_6144 = (
     _inherited(1153, 1280, Config(160, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
     _inherited(1281, 1408, Config(176, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
     _inherited(1409, 1536, Config(192, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
-    _inherited(1537, 2048, Config(128, 160, 128, 1, 1, 1, "rect_n2560_k6144", 2, 2)),
+    _inherited(1537, 2048, Config(128, 160, 128, 1, 1, 1, _PROJECTION_128, 2, 2)),
     _inherited(2049, 3072, Config(128, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
-    _inherited(3073, 4800, Config(192, 256, 128, 1, 1, 1, "prefill_n2560_k6144_192x256", 2, 2)),
+    _inherited(3073, 4800, Config(192, 256, 128, 1, 1, 1, _PROJECTION, 2, 2)),
     _inherited(4801, 12288, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
     _inherited(12289, 32768, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2)),
 )
@@ -249,11 +261,14 @@ _BF16_6144_2048 = (
     _inherited(321, 384, Config(96, 96, 128, 0, 0, 1, "decode", 2, 0)),
     _inherited(385, 448, Config(112, 96, 128, 0, 0, 1, "decode", 2, 0)),
     _inherited(449, 512, Config(128, 96, 128, 0, 0, 1, "decode", 2, 0)),
-    _inherited(513, 1024, Config(128, 192, 128, 1, 1, 1, "n6144_k2048_128x192", 2, 2)),
+    _inherited(513, 1024, Config(128, 192, 128, 1, 1, 1, _PROJECTION_128, 2, 2)),
     _inherited(1025, 1280, Config(256, 128, 128, 1, 1, 1, "4wave_nt", 2, 2)),
-    _inherited(1281, 3328, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
-    _inherited(3329, 3968, Config(256, 192, 128, 1, 1, 1, "prefill_n6144_k8192_256x192", 2, 2)),
-    _inherited(3969, 4096, Config(128, 256, 128, 2, 4, 1)),
+    _measured(1281, 1792, Config(256, 192, 128, 1, 1, 1, _PROJECTION, 2, 2)),
+    _inherited(1793, 2560, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    # At 21 x 24 tiles the 128-row AITER grid avoids a small tail launch.
+    _measured(2561, 2688, Config(128, 256, 128, 2, 4, 1)),
+    _inherited(2689, 3328, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _measured(3329, 4096, Config(256, 192, 128, 1, 1, 1, _PROJECTION, 2, 2)),
     _inherited(4097, 12288, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
     _inherited(12289, 16384, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2)),
     _inherited(16385, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
@@ -351,15 +366,15 @@ _BF16_6144_8192 = (
     _inherited(97, 128, Config(64, 48, 128, 0, 0, 1, "decode", 4, 0)),
     _inherited(129, 192, Config(96, 48, 128, 0, 0, 1, "decode", 4, 0)),
     _inherited(193, 256, Config(128, 48, 128, 0, 0, 1, "decode", 2, 0)),
-    _inherited(257, 288, Config(96, 64, 128, 0, 0, 1, "decode", 2, 1, min_m=257, w_cm=0)),
+    _inherited(257, 288, Config(96, 64, 128, 0, 0, 1, "decode", 2, 1, w_cm=0)),
     _inherited(289, 384, Config(96, 96, 128, 0, 0, 1, "decode", 4, 1)),
     _inherited(385, 416, Config(112, 96, 128, 0, 0, 1, "decode", 4, 1)),
-    _inherited(417, 1024, Config(256, 192, 128, 1, 1, 1, "prefill_n6144_k8192_256x192_split2", 2, 2)),
-    _inherited(1025, 1280, Config(128, 256, 128, 1, 1, 1, "4wave_nt", 2, 2, min_m=417)),
-    _inherited(1281, 1536, Config(256, 192, 128, 1, 1, 1, "prefill_n6144_k8192_256x192_one_tile", 2, 2)),
-    _inherited(1537, 3072, Config(256, 192, 128, 1, 1, 1, "prefill_n6144_k8192_256x192", 2, 2)),
-    _inherited(3073, 4608, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2, min_m=1281)),
-    _inherited(4609, 16384, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2, min_m=4609)),
+    _inherited(417, 1024, Config(256, 192, 128, 1, 1, 1, _PROJECTION_SPLIT2, 2, 2)),
+    _inherited(1025, 1280, Config(128, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    # 8 x 32 tiles fit one round. Then switch to 256-column tiles.
+    _measured(1281, 2048, Config(256, 192, 128, 1, 1, 1, _PROJECTION_SINGLE, 2, 2)),
+    _measured(2049, 4608, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _inherited(4609, 16384, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2)),
     _inherited(16385, 32768, Config(128, 256, 128, 2, 4, 1)),
 )
 
@@ -485,8 +500,6 @@ def warmup_rows(n: int, k: int, max_rows: int, mode: str) -> list[int]:
 
 
 # Bind launchers once. Device builders load only when their route warms up.
-_RECT_N2560_K6144_KERNEL = "rect_n2560_k6144"
-_PREFILL_N2560_K6144_192_KERNEL = "prefill_n2560_k6144_192x256"
 
 
 @functools.cache
@@ -518,9 +531,6 @@ def _launch_projection_128(
     )
 
 
-_N6144_K2048_128_KERNEL = "n6144_k2048_128x192"
-
-
 def _decode_output(config: Config, a_bf16: bool):
     """The decode row whose activation stages through LDS, or None (the common decode kernel)."""
     if (
@@ -537,11 +547,6 @@ def _decode_output(config: Config, a_bf16: bool):
 
         return compile_mxfp8_gemm_n6144_k2048_astage()
     return None
-
-
-_PREFILL_N6144_K8192_192_KERNEL = "prefill_n6144_k8192_256x192"
-_PREFILL_N6144_K8192_192_ONE_KERNEL = "prefill_n6144_k8192_256x192_one_tile"
-_PREFILL_N6144_K8192_192_SPLIT2_KERNEL = "prefill_n6144_k8192_256x192_split2"
 
 
 @functools.cache
@@ -573,8 +578,8 @@ def _launch_projection(config, activation, activation_scale, weight, weight_scal
     k = activation.shape[1]
     rows, cols = (192, 256) if n == 2560 else (256, 192)
     tiles = ((m + rows - 1) // rows) * (n // cols)
-    split_k = config.kernel == _PREFILL_N6144_K8192_192_SPLIT2_KERNEL
-    single = config.kernel == _PREFILL_N6144_K8192_192_ONE_KERNEL
+    split_k = config.kernel == _PROJECTION_SPLIT2
+    single = config.kernel == _PROJECTION_SINGLE
     workgroups = tiles * (2 if split_k else 1)
     if (single or split_k) and (k != 8192 or workgroups > FOURWAVE_GRID_MAX):
         raise ValueError(
@@ -615,12 +620,10 @@ def _launch_projection(config, activation, activation_scale, weight, weight_scal
 
 
 LAUNCHERS = {
-    _PREFILL_N2560_K6144_192_KERNEL: _launch_projection,
-    _RECT_N2560_K6144_KERNEL: _launch_projection_128,
-    _N6144_K2048_128_KERNEL: _launch_projection_128,
-    _PREFILL_N6144_K8192_192_KERNEL: _launch_projection,
-    _PREFILL_N6144_K8192_192_ONE_KERNEL: _launch_projection,
-    _PREFILL_N6144_K8192_192_SPLIT2_KERNEL: _launch_projection,
+    _PROJECTION_128: _launch_projection_128,
+    _PROJECTION: _launch_projection,
+    _PROJECTION_SINGLE: _launch_projection,
+    _PROJECTION_SPLIT2: _launch_projection,
 }
 
 DECODE_OVERRIDES = {(6144, 2048): _decode_output}
