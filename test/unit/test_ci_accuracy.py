@@ -83,9 +83,12 @@ def test_each_benchmark_is_a_failure_of_its_own():
     for mode, scores in (
         ("weekly", {"gsm8k": loss}),
         ("nightly", {"gsm8k": loss, "gpqa": loss}),
-        ("nightly", {"gpqa": loss}),
+        ("nightly", {"gpqa": None}),  # not run: its dataset is gated
+        ("nightly", {"gsm8k": loss, "gpqa": loss}),
     ):
-        r = result("deepseek_v41", mode, **scores)
+        skipped = [n for n, x in scores.items() if x is None]
+        r = result("deepseek_v41", mode, **{n: x for n, x in scores.items() if x})
+        r["accuracy"]["on"].update({n: {"skipped": "gated"} for n in skipped})
         if mode == "nightly":
             ref = {"from_monokernel_off_ref": True, "measured": "2026-12-26"}
             r["accuracy"]["off"] = {n: x | ref for n, x in r["accuracy"]["off"].items()}
@@ -99,7 +102,8 @@ def test_each_benchmark_is_a_failure_of_its_own():
     assert seen == [
         {"gsm8k": "new"},
         {"gsm8k": "old", "gpqa": "new"},
-        {"gpqa": "old"},
+        {},
+        {"gsm8k": "new", "gpqa": "old"},
     ]
 
 
@@ -107,6 +111,7 @@ def test_each_benchmark_is_a_failure_of_its_own():
 def run(tmp_path, monkeypatch):
     """Makes the ``Run`` of a weekly server-accuracy, without its servers."""
     monkeypatch.setenv("DEEPSEEK_V41_FLASH_MODEL_PATH", "")  # Run sets it
+    monkeypatch.setattr(run_model, "NUM_EXAMPLES", None)  # (a trial run's)
     (tmp_path / "monokernel_off_ref").mkdir()
     args = SimpleNamespace(
         model="deepseek_v41", mode="weekly", checks="server-accuracy", pr=ROOT
@@ -122,12 +127,14 @@ def run(tmp_path, monkeypatch):
     return make
 
 
-def test_a_bad_aime26_fails_the_second_week(run):
-    def week(off, on):
+def test_a_bad_aime26_fails_the_second_week(run, monkeypatch):
+    def week(commit, score):
+        """The verdict with ``score`` on, 0.95 off; a commit again is a run again."""
+        monkeypatch.setenv("CI_PR_SHA", commit)
         r = run()
 
         def evals(side, threads, names):
-            sides = {n: SAME for n in names} | {"aime26": (off, on)}
+            sides = {n: SAME for n in names} | {"aime26": (0.95, score)}
             r.result["accuracy"][side] = {
                 n: scored(x[side == "on"]) for n, x in sides.items()
             }
@@ -135,14 +142,11 @@ def test_a_bad_aime26_fails_the_second_week(run):
         r.evals = evals
         return r.server_accuracy(None)
 
-    assert week(0.95, 0.90)[0] == "warn"
-    state, text = week(0.95, 0.91)
-    assert state == "fail" and text.startswith("aime26: off 0.9500 → on 0.9100")
-    assert week(0.95, 0.93)[0] == "pass"
-    # the server stopped with the monokernels on
-    assert week(0.95, None)[0] == "warn"
-    assert week(0.95, None)[0] == "fail"
-    assert week(0.95, 0.93)[0] == "pass"
+    assert [week(c, 0.90)[0] for c in "aabb"] == ["warn", "warn", "fail", "fail"]
+    assert week("c", 0.91)[1].startswith("aime26: off 0.9500 → on 0.9100 (more than")
+    assert [week(c, 0.93)[0] for c in "de"] == ["pass", "pass"]
+    # no score: the server stopped with the monokernels on
+    assert [week(c, None)[0] for c in "ffg"] == ["warn", "warn", "fail"]
 
 
 @pytest.mark.parametrize(

@@ -404,9 +404,9 @@ without is compared with the monokernel-off reference question by question,
 as in the PR test. Each weekly report suggests
 baselines (the off score less the benchmark's margin) to copy into `models.py`.
 The weekly run gates on GSM8K and GPQA like the PR test. AIME26 and MMMU-Pro have too
-few questions for that test: a score more than its `warn` margin below the off run's is a
-warning, and fails when the last weekly run's was too (it keeps that in the monokernel-off
-reference). A slowdown with the monokernels on is a warning.
+few questions for that test: a score more than its `warn` margin below the off run's, or
+none with the monokernels on, is a warning, and fails when the last weekly run's was too (it
+keeps that in the monokernel-off reference). A slowdown with the monokernels on is a warning.
 
 Warnings do not fail it: a GPU the nodes do not have, a model whose SGLang support
 has not merged (`blocked`), a benchmark the CI cannot run yet, a model package without

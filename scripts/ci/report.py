@@ -569,6 +569,16 @@ def _words(error):
     return " ".join(re.findall(r"[A-Za-z_]{2,}", error))
 
 
+def accuracy_tests(key, r, detail):
+    """server-accuracy as ``result["tests"]`` has a pytest run, for ``new_failures``: a
+    test for each benchmark that passed or failed."""
+    parts = [x for x in accuracy_parts(key, r) if x[1] != WARN and x[2] in detail]
+    failed = {name: text for name, state, text in parts if state == FAIL}
+    # (only a nightly's text names the reference)
+    failed = {n: re.sub(r" \(off: [^()]*\)", "", x) for n, x in failed.items()}
+    return {"ran": [name for name, *_ in parts], "failed_msgs": failed}
+
+
 def new_failures(jobs, before, date, url, run):
     """Tonight's failures against the last report's: (the report's lines, what the next
     report compares with). ``before``, as this returned it: {model: {check: {failed test,
@@ -582,18 +592,16 @@ def new_failures(jobs, before, date, url, run):
         for check, c in [("job", job), *r.get("checks", {}).items()]:
             had = after.setdefault(key, {}).get(check, {})
             t = r.get("tests", {}).get(check, {})
-            if c["state"] not in (PASS, FAIL):
+            judged = c["state"] in (PASS, FAIL)
+            if check == "server-accuracy":
+                t = accuracy_tests(key, r, c["detail"])
+                judged = judged or t["ran"]
+            if not judged:
                 continue
-            if check == "server-accuracy":  # each benchmark is a failure of its own
-                ran = [x for x in accuracy_parts(key, r) if x[2] in c["detail"]]
-                bad = {n: text for n, state, text in ran if state == FAIL}
-                # (only a nightly's text names the reference)
-                bad = {n: re.sub(r" \(off: [^()]*\)", "", x) for n, x in bad.items()}
-                t = {"ran": [n for n, *_ in ran], "failed_msgs": bad}
             # a test the weekly run alone has, or one after pytest stopped, did not run
             now = {i: f for i, f in had.items() if i and i not in t.get("ran", had)}
             after[key][check] = now
-            if c["state"] == PASS:
+            if c["state"] != FAIL:
                 continue
             failed = dict(t.get("failed_msgs") or {})
             if not failed:  # (an image-baked check's detail starts with the image)

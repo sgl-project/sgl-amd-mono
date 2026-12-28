@@ -747,7 +747,10 @@ class Run:
                 # a second low score in a row fails (report.py): the reference keeps
                 # whether this run's on score is low, or none, for the next run to read
                 last = json.loads(path.read_text()) if path.is_file() else {}
-                got["low_before"] = last.get("low", False)
+                stamp["commit"] = self.result["pr_sha"]
+                # (a run on the same commit is the last one, run again)
+                rerun = last.get("commit") == stamp["commit"]
+                got["low_before"] = last.get("low_before" if rerun else "low", False)
                 on = self.result["accuracy"].get("on", {}).get(name, {})
                 stamp["low"] = "score" not in on or is_low(name, on, got)
             # write then rename: a job on the other node may be reading it
