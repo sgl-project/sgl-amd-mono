@@ -120,7 +120,7 @@ EVALS = {
 }
 PR_EVALS = ["gsm8k"]
 # GSM8K's short answers cannot show a loss at long context, GPQA's long ones can. The
-# models marked ``gpqa`` take 11 to 28 minutes for it and run it in the PR test and the
+# models marked ``gpqa`` take 10 to 32 minutes for it and run it in the PR test and the
 # nightly; a PR runs it on the others (GLM-5.3 takes 110) with the `run-ci-extra` label.
 EXTRA_EVALS = ["gpqa"]
 # The nightly holds each on score to the model's fixed ``baseline`` ({benchmark:

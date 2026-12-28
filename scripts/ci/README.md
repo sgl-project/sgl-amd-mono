@@ -116,7 +116,7 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
 - GSM8K's short answers cannot show a loss at long context; GPQA's long ones can. The
   models marked `gpqa` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3-Flash,
   Qwen3.5-397B-A17B, Qwen3.8-Flash-Next) run it whenever they run `server-accuracy`, in
-  11 to 28 minutes. `run-ci-extra` (or `extra` when running the workflow by hand) runs the
+  10 to 32 minutes. `run-ci-extra` (or `extra` when running the workflow by hand) runs the
   same test and adds GPQA on the other models, where it takes an hour or more (GLM-5.3,
   Kimi-K3.1). Use it for a PR that touches their attention, KV cache or long sequences.
 - Or run the workflow (Actions, "PR Test (AMD)", "Run workflow") with the PR number.
