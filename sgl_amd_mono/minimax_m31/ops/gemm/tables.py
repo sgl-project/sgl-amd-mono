@@ -179,7 +179,7 @@ _BF16_2560_6144 = (
     _inherited(1281, 1408, Config(176, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
     _inherited(1409, 1536, Config(192, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
     _inherited(1537, 2048, Config(128, 160, 128, 1, 1, 1, _PROJECTION_128, 2, 2)),
-    _inherited(2049, 3072, Config(128, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _measured(2049, 3072, Config(128, 256, 128, 1, 0, 1, "4wave_nt", 2, 2)),
     _inherited(3073, 4800, Config(192, 256, 128, 1, 1, 1, _PROJECTION, 2, 2)),
     _inherited(4801, 12288, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
     _inherited(12289, 32768, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2)),
@@ -244,7 +244,8 @@ _ROW_MAJOR_6144_768 = (
     _inherited(8193, 32768, Config(128, 128, 256, 2, 4, 1)),
 )
 
-# The o_proj tables. Two kernels cover one range each: 128x192 for 513-1024 rows, 256x192 for 3329-3968.
+# Output projection. At 1025-1280 rows, consecutive workgroup IDs process
+# the two 256x128 halves of each 256x256 tile.
 _BF16_6144_2048 = (
     _inherited(1, 8, Config(8, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
     _inherited(9, 16, Config(16, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
@@ -262,7 +263,7 @@ _BF16_6144_2048 = (
     _inherited(385, 448, Config(112, 96, 128, 0, 0, 1, "decode", 2, 0)),
     _inherited(449, 512, Config(128, 96, 128, 0, 0, 1, "decode", 2, 0)),
     _inherited(513, 1024, Config(128, 192, 128, 1, 1, 1, _PROJECTION_128, 2, 2)),
-    _inherited(1025, 1280, Config(256, 128, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _measured(1025, 1280, Config(256, 128, 128, 1, 0, 1, "4wave_nt", 2, 2)),
     _measured(1281, 1792, Config(256, 192, 128, 1, 1, 1, _PROJECTION, 2, 2)),
     _inherited(1793, 2560, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
     # At 21 x 24 tiles the 128-row AITER grid avoids a small tail launch.
@@ -305,7 +306,7 @@ _BF16_6144_3072 = (
     _inherited(385, 512, Config(128, 96, 128, 0, 0, 1, "decode", 3, 0)),
     _inherited(513, 640, Config(128, 128, 128, 2, 4, 1, "staged_ab", 2, 4)),
     _inherited(641, 768, Config(96, 96, 128, 0, 0, 1, "decode", 1, 0)),
-    _inherited(769, 1280, Config(256, 128, 128, 1, 1, 1, "4wave", 2, 2)),
+    _measured(769, 1280, Config(256, 128, 128, 1, 0, 1, "4wave", 2, 2)),
     _inherited(1281, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
 )
 
@@ -317,8 +318,7 @@ _ROW_MAJOR_6144_3072 = (
     _inherited(257, 512, Config(128, 64, 256, 2, 4, 1)),
     _inherited(513, 640, Config(128, 128, 128, 2, 4, 1, "staged_ab", 2, 4)),
     _inherited(641, 768, Config(64, 128, 256, 2, 4, 1)),
-    _inherited(769, 1280, Config(256, 128, 128, 1, 1, 1, "4wave", 2, 2)),
-    _inherited(1281, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    *_from_row(_BF16_6144_3072, 769),
 )
 
 _BF16_6144_6144 = (
@@ -336,7 +336,7 @@ _BF16_6144_6144 = (
     _inherited(385, 512, Config(128, 96, 128, 0, 0, 1, "decode", 4, 0)),
     _inherited(513, 640, Config(160, 96, 128, 0, 0, 1, "decode", 3, 0)),
     _inherited(641, 768, Config(96, 96, 128, 0, 0, 1, "decode", 1, 0)),
-    _inherited(769, 1280, Config(128, 256, 128, 1, 1, 1, "4wave", 2, 2)),
+    _measured(769, 1280, Config(128, 256, 128, 1, 0, 1, "4wave", 2, 2)),
     _inherited(1281, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
 )
 
@@ -352,8 +352,7 @@ _ROW_MAJOR_6144_6144 = (
     _inherited(385, 512, Config(64, 128, 256, 2, 4, 1)),
     _inherited(513, 640, Config(128, 128, 256, 2, 4, 1)),
     _inherited(641, 768, Config(64, 128, 256, 2, 4, 1)),
-    _inherited(769, 1280, Config(128, 256, 128, 1, 1, 1, "4wave", 2, 2)),
-    _inherited(1281, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    *_from_row(_BF16_6144_6144, 769),
 )
 
 _BF16_6144_8192 = (
