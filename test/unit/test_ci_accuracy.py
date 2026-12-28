@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 import run_model  # noqa: E402
 from models import MODELS, evals_for  # noqa: E402
-from report import accuracy_result  # noqa: E402
+from report import accuracy_result, new_failures  # noqa: E402
 
 SAME = (0.9, 0.9)
 
@@ -25,14 +25,18 @@ def scored(score):
     return {"score": score, "per_question": right}
 
 
-def judged(model, mode, **scores):
-    """The verdict of a run; ``scores``: {benchmark: (off, on)}, the others the same."""
+def result(model, mode, **scores):
+    """A run's result; ``scores``: {benchmark: (off, on)}, the others the same."""
     names = evals_for(MODELS[model], mode, extra=True)
     acc = {
         side: {n: scored(scores.get(n, SAME)[i]) for n in names}
         for i, side in enumerate(("off", "on"))
     }
-    return accuracy_result(model, {"mode": mode, "extra": True, "accuracy": acc})
+    return {"mode": mode, "extra": True, "accuracy": acc}
+
+
+def judged(model, mode, **scores):
+    return accuracy_result(model, result(model, mode, **scores))
 
 
 @pytest.mark.parametrize(
@@ -60,10 +64,43 @@ def test_gpqa_gates_in_every_run(mode):
     assert state == "fail" and text.startswith("gpqa: ")
 
 
-def test_glm53_gpqa_only_warns():
-    for on in (0.85, None):
-        assert judged("glm53", "weekly", gpqa=(0.9, on))[0] == "warn"
-    assert judged("glm53", "weekly", gsm8k=(0.9, 0.85))[0] == "fail"
+@pytest.mark.parametrize(
+    "scores, expected",
+    [
+        ({"gpqa": (0.9, 0.85)}, "warn"),
+        # the server stopped: on both sides (2026-12-12), or with the monokernels alone
+        ({"gpqa": (None, None)}, "warn"),
+        ({"gpqa": (0.9, None)}, "fail"),
+        ({"gsm8k": (0.9, 0.85)}, "fail"),
+    ],
+)
+def test_a_loss_of_glm53_on_gpqa_only_warns(scores, expected):
+    assert judged("glm53", "weekly", **scores)[0] == expected
+
+
+def test_each_benchmark_is_a_failure_of_its_own():
+    loss, kept, seen = (0.9, 0.85), {}, []
+    for mode, scores in (
+        ("weekly", {"gsm8k": loss}),
+        ("nightly", {"gsm8k": loss, "gpqa": loss}),
+        ("nightly", {"gpqa": loss}),
+    ):
+        r = result("deepseek_v41", mode, **scores)
+        if mode == "nightly":
+            ref = {"from_monokernel_off_ref": True, "measured": "2026-12-26"}
+            r["accuracy"]["off"] = {n: x | ref for n, x in r["accuracy"]["off"].items()}
+        state, text = accuracy_result("deepseek_v41", r)
+        r["checks"] = {"server-accuracy": {"state": state, "detail": text}}
+        jobs = [("deepseek_v41", r, "")]
+        lines, kept = new_failures(jobs, kept, "12-26", "url", mode)
+        rows = [x.split("`") for x in lines if x.startswith("| `")]
+        # (an earlier failure's row ends with the night it began)
+        seen.append({x[5]: "old" if "[12-26]" in x[-1] else "new" for x in rows})
+    assert seen == [
+        {"gsm8k": "new"},
+        {"gsm8k": "old", "gpqa": "new"},
+        {"gpqa": "old"},
+    ]
 
 
 @pytest.fixture
@@ -85,7 +122,7 @@ def run(tmp_path, monkeypatch):
     return make
 
 
-def test_a_low_aime26_fails_the_second_week(run):
+def test_a_bad_aime26_fails_the_second_week(run):
     def week(off, on):
         r = run()
 
@@ -102,25 +139,31 @@ def test_a_low_aime26_fails_the_second_week(run):
     state, text = week(0.95, 0.91)
     assert state == "fail" and text.startswith("aime26: off 0.9500 → on 0.9100")
     assert week(0.95, 0.93)[0] == "pass"
-    assert week(0.95, 0.90)[0] == "warn"
-    assert week(0.95, None)[0] == "warn"  # no score: the week before still counts
-    assert week(0.95, 0.90)[0] == "fail"
+    # the server stopped with the monokernels on
+    assert week(0.95, None)[0] == "warn"
+    assert week(0.95, None)[0] == "fail"
+    assert week(0.95, 0.93)[0] == "pass"
 
 
-def test_a_run_with_failed_requests_has_no_score(run):
+@pytest.mark.parametrize(
+    "failed, expected",
+    [
+        # GLM-5.3's monokernel-off GPQA of 2026-12-12: the server stopped halfway
+        (149 / 198, {"error": "75.3% of the requests failed"}),
+        (1 / 198, {"score": 0.8}),
+    ],
+)
+def test_a_run_with_failed_requests_has_no_score(run, failed, expected):
     r = run()
 
     def sgl_eval(cmd, name, **_):
-        """GLM-5.3's monokernel-off GPQA of 2026-12-12: the server stopped halfway."""
         (r.logs / f"{name}.log").write_text("")
         (r.logs / name / "run").mkdir(parents=True)
-        d = {"total_completion_tokens": 9, "aggregate": {"score": 0.23}}
-        d["aggregate"]["error_rate"] = 149 / 198
+        agg = {"score": 0.8, "error_rate": failed}
+        d = {"total_completion_tokens": 9, "aggregate": agg}
         (r.logs / name / "run/metrics.json").write_text(json.dumps(d))
         return 0
 
     r.sh = sgl_eval
     r.evals("off", 16, ["gpqa"])
-    assert r.result["accuracy"]["off"]["gpqa"] == {
-        "error": "75.3% of the requests failed"
-    }
+    assert expected.items() <= r.result["accuracy"]["off"]["gpqa"].items()

@@ -660,7 +660,7 @@ class Run:
                 score = agg.get("pass@1", agg.get("score"))
                 if d.get("partial") or not d.get("total_completion_tokens"):
                     res[name] = {"error": "no completions (partial or empty run)"}
-                elif failed := agg.get("error_rate"):
+                elif (failed := agg.get("error_rate") or 0) >= 0.01:
                     # sgl-eval counts them as wrong: after a crash the score is no score
                     res[name] = {"error": f"{failed:.1%} of the requests failed"}
                 else:
@@ -745,13 +745,11 @@ class Run:
             }
             if "warn" in EVALS.get(name, {}):
                 # a second low score in a row fails (report.py): the reference keeps
-                # whether this run's on score is low, for the next run to read here
+                # whether this run's on score is low, or none, for the next run to read
                 last = json.loads(path.read_text()) if path.is_file() else {}
                 got["low_before"] = last.get("low", False)
                 on = self.result["accuracy"].get("on", {}).get(name, {})
-                stamp["low"] = (
-                    is_low(name, on, got) if "score" in on else got["low_before"]
-                )
+                stamp["low"] = "score" not in on or is_low(name, on, got)
             # write then rename: a job on the other node may be reading it
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps({**got, **stamp}))

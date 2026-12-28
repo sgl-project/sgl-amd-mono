@@ -78,24 +78,28 @@ def is_low(name, on, off):
     return on["score"] < off["score"] - EVALS[name]["warn"]
 
 
-def accuracy_result(key, r):
-    """server-accuracy: each benchmark's on score against the off score (or, in
-    the nightly, the model's fixed ``baseline``), what failed first."""
+def accuracy_parts(key, r):
+    """server-accuracy, [(benchmark, state, text)]: each on score against the off score
+    (or, in the nightly, the model's fixed ``baseline``)."""
     m = MODELS.get(key, {})
     acc = r.get("accuracy", {})
     states, parts = [], []
-    for name in evals_for(m, r.get("mode", "pr"), r.get("extra")):
+    names = evals_for(m, r.get("mode", "pr"), r.get("extra"))
+    for name in names:
         on = acc.get("on", {}).get(name, {})
         off = acc.get("off", {}).get(name, {})
         spec = EVALS[name]
         gate = spec.get("gate")
-        loss = FAIL if gate and name not in m.get("warn_only", []) else WARN
+        # a benchmark that does not gate warns the first time and fails the second
+        broken = FAIL if gate or off.get("low_before") else WARN
+        loss = WARN if name in m.get("warn_only", []) else broken
         if "skipped" in on:
             states.append(WARN)
             parts.append(f"{name}: not run ({on['skipped']})")
             continue
         if "score" not in on:
-            states.append(loss)
+            # (an error with the monokernels off too is not theirs: no worse than a loss)
+            states.append(loss if "error" in off else broken)
             parts.append(f"{name}: monokernels on: {on.get('error', 'no result')}")
             continue
         # the nightly holds the on score to the model's fixed baseline, if it has one
@@ -139,14 +143,18 @@ def accuracy_result(key, r):
             )
         else:
             low = is_low(name, on, off)
-            again = low and off.get("low_before")
-            states.append(FAIL if again else WARN if low else PASS)
-            then = "as in the last weekly run" if again else "warning"
+            states.append(loss if low else PASS)
+            then = "the second bad week in a row" if loss == FAIL else "warning"
             parts.append(
                 head + (f" (more than {spec['warn']} lower; {then})" if low else "")
             )
-    order = sorted(zip(states, parts), key=lambda x: x[0] != FAIL)
-    return worst(*states), " · ".join(text for _, text in order)
+    return list(zip(names, states, parts))
+
+
+def accuracy_result(key, r):
+    """server-accuracy: its verdict, and each benchmark's text, what failed first."""
+    parts = sorted(accuracy_parts(key, r), key=lambda x: x[1] != FAIL)
+    return worst(*(s for _, s, _ in parts)), " · ".join(text for *_, text in parts)
 
 
 def speed_result(key, r):
@@ -576,6 +584,12 @@ def new_failures(jobs, before, date, url, run):
             t = r.get("tests", {}).get(check, {})
             if c["state"] not in (PASS, FAIL):
                 continue
+            if check == "server-accuracy":  # each benchmark is a failure of its own
+                ran = [x for x in accuracy_parts(key, r) if x[2] in c["detail"]]
+                bad = {n: text for n, state, text in ran if state == FAIL}
+                # (only a nightly's text names the reference)
+                bad = {n: re.sub(r" \(off: [^()]*\)", "", x) for n, x in bad.items()}
+                t = {"ran": [n for n, *_ in ran], "failed_msgs": bad}
             # a test the weekly run alone has, or one after pytest stopped, did not run
             now = {i: f for i, f in had.items() if i and i not in t.get("ran", had)}
             after[key][check] = now
