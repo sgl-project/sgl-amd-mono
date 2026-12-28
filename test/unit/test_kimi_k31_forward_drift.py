@@ -16,7 +16,9 @@ import pytest
 from sglang.srt.models import kimi_k3
 
 PINNED = {
-    ("KimiK3LinearModel", "forward"): ("de1b4a8b58f8678a", "wide.Wide.backbone"),
+    # SGLang #52503 changed only a comment here; wide._capture_stream already takes the
+    # prefix capture stream it adds
+    ("KimiK3LinearModel", "forward"): ("a9385e183bdc3ce5", "wide.Wide.backbone"),
     # SGLang #54827 and #57134: only the DWDP hooks changed (on_attn_end, then the
     # _kda_dwdp -> _dense_dwdp rename), which a routed verify step does not run
     # SGLang #54663: only the DWDP hooks again (shared-expert DWDP on pure-TP prefill)

@@ -34,8 +34,10 @@ PINNED = {
         "888cd7741f789536",
         "_Built.language_forward",
     ),
+    # SGLang #52503 changed only a comment here; the prefix capture stream it adds is
+    # in _dspark_capture_stream, which _Built._backbone calls
     ("KimiK3LinearModel", "forward"): (
-        "de1b4a8b58f8678a",
+        "a9385e183bdc3ce5",
         "_Built._backbone",
     ),
     # SGLang #54827 and #57134 changed only the DWDP hooks (on_attn_end, then the
