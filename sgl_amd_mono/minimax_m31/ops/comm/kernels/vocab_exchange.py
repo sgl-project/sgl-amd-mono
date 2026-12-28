@@ -12,7 +12,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import _global_i32_ptr
 from ..owner_exchange import FLAG_BYTES
@@ -88,14 +88,14 @@ def compile_pull(pull_wgs=32, out_fp32=False):
         rows = (c_rows < i32_out_rows).select(c_rows, i32_out_rows)
         ndw = rows * (N // 2)
         slot_off = fx.Int64((seq - 1) & 1) * i64_slot_bytes
-        src = buffer_ops.create_buffer_resource_from_addr(
+        src = bo.create_buffer_resource_from_addr(
             _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3)
             + slot_off
             + fx.Int64(lo) * (N * 2),
             num_records_bytes=fx.Int64(ndw) * 4,
         )
         dst_elem_bytes = 8 if const_expr(out_fp32) else 4
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        dst = bo.create_buffer_resource_from_addr(
             arg_out, num_records_bytes=fx.Int64(ndw) * (WORLD * dst_elem_bytes)
         )
         hi_mask = fx.Int32(-65536)  # 0xFFFF0000
@@ -103,7 +103,7 @@ def compile_pull(pull_wgs=32, out_fp32=False):
         while off < ndw:
             vals = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         src,
                         off + u * NT * 4,
                         vec_width=4,
@@ -129,10 +129,10 @@ def compile_pull(pull_wgs=32, out_fp32=False):
                     hi_v = Vec.from_elements(
                         [w2 << 16, w2 & hi_mask, w3 << 16, w3 & hi_mask], fx.Int32
                     )
-                    buffer_ops.buffer_store(lo_v, dst, dst_off * 2, mask=o < ndw)
-                    buffer_ops.buffer_store(hi_v, dst, dst_off * 2 + 4, mask=o < ndw)
+                    bo.buffer_store(lo_v, dst, dst_off * 2, mask=o < ndw)
+                    bo.buffer_store(hi_v, dst, dst_off * 2 + 4, mask=o < ndw)
                 else:
-                    buffer_ops.buffer_store(vals[u], dst, dst_off, mask=o < ndw)
+                    bo.buffer_store(vals[u], dst, dst_off, mask=o < ndw)
             off = off + (PW // WORLD) * STEP
 
     @flyc.jit

@@ -34,7 +34,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import bf16x8, pk_bf16
 from .pull import SYS, _flag_read
@@ -89,11 +89,11 @@ def compile_slots4_stage_pull_unroll4():
         my_c = _sel4(i32_me, arg_c0, arg_c1, arg_c2, arg_c3)
         if bid >= PULLERS:
             sid = bid - PULLERS
-            dst = buffer_ops.create_buffer_resource_from_addr(
+            dst = bo.create_buffer_resource_from_addr(
                 _sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off,
                 num_records_bytes=fx.Int64(i32_rows) * H * 2,
             )
-            hr = buffer_ops.create_buffer_resource_from_addr(
+            hr = bo.create_buffer_resource_from_addr(
                 arg_shared, num_records_bytes=fx.Int64(i32_rows) * H * 2
             )
             k = fx.Int32(0)
@@ -105,14 +105,14 @@ def compile_slots4_stage_pull_unroll4():
                     row = (k % 4) * br + r0 + piece // 3
                     col = (piece % 3) * (NT * 4) + tx * 4
                     off = row * (H // 2) + col
-                    sr = buffer_ops.create_buffer_resource_from_addr(
+                    sr = bo.create_buffer_resource_from_addr(
                         arg_slots + fx.Int64(row) * (4 * H * 2),
                         num_records_bytes=4 * H * 2,
                     )
                     vals = [
                         bf16x8(
                             Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     sr, col + q * (H // 2), vec_width=4, dtype=fx.Int32
                                 )
                             )
@@ -120,9 +120,7 @@ def compile_slots4_stage_pull_unroll4():
                         for q in range_constexpr(4)
                     ]
                     shared = bf16x8(
-                        Vec(
-                            buffer_ops.buffer_load(hr, off, vec_width=4, dtype=fx.Int32)
-                        )
+                        Vec(bo.buffer_load(hr, off, vec_width=4, dtype=fx.Int32))
                     )
                     acc = [
                         (((vals[0][e] + vals[1][e]) + vals[2][e]) + vals[3][e])
@@ -132,7 +130,7 @@ def compile_slots4_stage_pull_unroll4():
                     packed = [
                         pk_bf16(acc[2 * e], acc[2 * e + 1]) for e in range_constexpr(4)
                     ]
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(packed, fx.Int32),
                         dst,
                         off,
@@ -145,22 +143,22 @@ def compile_slots4_stage_pull_unroll4():
                     tk = my_c + TICKETS + fx.Int64(k * 4)
                     if _flag_add(tk, 1) == STAGERS - 1:
                         _flag_add(tk, -STAGERS)
-                        fr = buffer_ops.create_buffer_resource_from_addr(
+                        fr = bo.create_buffer_resource_from_addr(
                             my_c, num_records_bytes=TICKETS
                         )
-                        buffer_ops.buffer_store(i32_seq, fr, k, cache_modifier=SYS)
+                        bo.buffer_store(i32_seq, fr, k, cache_modifier=SYS)
                 k = k + 1
         else:
             src = bid % 4
             fa = _sel4(src, arg_c0, arg_c1, arg_c2, arg_c3)
             block = fx.Int64(br) * (H * 2)
-            srs = buffer_ops.create_buffer_resource_from_addr(
+            srs = bo.create_buffer_resource_from_addr(
                 _sel4(src, arg_p0, arg_p1, arg_p2, arg_p3)
                 + slot_off
                 + fx.Int64(i32_me * br) * (H * 2),
                 num_records_bytes=block,
             )
-            drs = buffer_ops.create_buffer_resource_from_addr(
+            drs = bo.create_buffer_resource_from_addr(
                 arg_dst + fx.Int64(src) * block, num_records_bytes=block
             )
             j = fx.Int32(0)
@@ -178,7 +176,7 @@ def compile_slots4_stage_pull_unroll4():
                         o = off + u * NT * 4
                         vals.append(
                             Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     srs,
                                     o,
                                     vec_width=4,
@@ -190,7 +188,7 @@ def compile_slots4_stage_pull_unroll4():
                         )
                     for u in range_constexpr(unroll):
                         o = off + u * NT * 4
-                        buffer_ops.buffer_store(vals[u], drs, o, mask=o < d1)
+                        bo.buffer_store(vals[u], drs, o, mask=o < d1)
                     off = off + step * pps
                 j = j + 1
         fx.gpu.barrier()

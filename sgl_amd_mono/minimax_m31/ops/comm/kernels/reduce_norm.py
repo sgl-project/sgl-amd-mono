@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     _codes,
@@ -115,12 +115,12 @@ def compile_allreduce_gemma_bf16_mxfp8(
             mine = sel4(i32_me, *bs)
             reducer = grp == 0
             puller = grp != 0
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=MAX_ROWS * 4
             )
             e = (
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         cr, row0, vec_width=1, dtype=fx.Int32, cache_modifier=0x10
                     )
                 )
@@ -131,11 +131,9 @@ def compile_allreduce_gemma_bf16_mxfp8(
             off = tx * 4
 
             def read_row(base, cm, ok):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=nb
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=nb)
                 return Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         rs, off, vec_width=4, dtype=fx.Int32, mask=ok, cache_modifier=cm
                     )
                 )
@@ -170,36 +168,26 @@ def compile_allreduce_gemma_bf16_mxfp8(
 
             def load_rw(row, ok=None):
                 """This lane's 8 residual and 8 norm-weight values of ``row``."""
-                rr = buffer_ops.create_buffer_resource_from_addr(
+                rr = bo.create_buffer_resource_from_addr(
                     arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
                 )
-                wr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_w, num_records_bytes=nb
-                )
-                rv = Vec(
-                    buffer_ops.buffer_load(
-                        rr, off, vec_width=4, dtype=fx.Int32, mask=ok
-                    )
-                )
-                wv = Vec(
-                    buffer_ops.buffer_load(
-                        wr, off, vec_width=4, dtype=fx.Int32, mask=ok
-                    )
-                )
+                wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
+                rv = Vec(bo.buffer_load(rr, off, vec_width=4, dtype=fx.Int32, mask=ok))
+                wv = Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32, mask=ok))
                 return rv, wv
 
             def tail(xv, row, stage, part, rw=None):
                 """add + norm (+ quant) of one row from its 8 reduced fp32 per lane; stores
                 the local outputs and, if ``stage``, the published copy for the peers.
                 ``rw``: the residual / weight packs, if already loaded."""
-                resr = buffer_ops.create_buffer_resource_from_addr(
+                resr = bo.create_buffer_resource_from_addr(
                     arg_res + fx.Int64(row) * nb, num_records_bytes=nb
                 )
                 rvp, wvp = load_rw(row) if rw is None else rw
                 rv, wv = bf16x8(rvp), bf16x8(wvp)
                 s = [xv[i] + rv[i] for i in range_constexpr(8)]
                 res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(4)]
-                buffer_ops.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
+                bo.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
                 acc = wave_sum_lane63(seq_sum_sq(s))
                 if lane == 63:
                     part[wave] = acc
@@ -226,14 +214,14 @@ def compile_allreduce_gemma_bf16_mxfp8(
                         store_s(sbyte, row, tx // 4)
                     if const_expr(stage is not None):
                         # published row: 6144 code bytes, then 192 scale bytes
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             Vec.from_elements(codes, fx.Int32),
                             stage,
                             tx * 2,
                             cache_modifier=SYS,
                         )
                         if (tx % 4) == 0:
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 sbyte.to(fx.Int8),
                                 stage,
                                 H + tx // 4,
@@ -241,15 +229,15 @@ def compile_allreduce_gemma_bf16_mxfp8(
                                 cache_modifier=SYS,
                             )
                 else:
-                    qr = buffer_ops.create_buffer_resource_from_addr(
+                    qr = bo.create_buffer_resource_from_addr(
                         arg_q, num_records_bytes=i64_q_bytes
                     )
-                    buffer_ops.buffer_store(ypack, qr, row * (H // 2) + off)
+                    bo.buffer_store(ypack, qr, row * (H // 2) + off)
                     if const_expr(stage is not None):
-                        buffer_ops.buffer_store(ypack, stage, off, cache_modifier=SYS)
+                        bo.buffer_store(ypack, stage, off, cache_modifier=SYS)
 
             def store_q(codes, row):
-                qr = buffer_ops.create_buffer_resource_from_addr(
+                qr = bo.create_buffer_resource_from_addr(
                     arg_q, num_records_bytes=i64_q_bytes
                 )
                 if const_expr(shuffled):
@@ -259,26 +247,26 @@ def compile_allreduce_gemma_bf16_mxfp8(
                     piece = Vec.from_elements(
                         [codes[0], codes[1], recv[0], recv[1]], fx.Int32
                     )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         piece, qr, _code_off(row, tx // 2) // 4, mask=(tx % 2) == 0
                     )
                 else:
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(codes, fx.Int32),
                         qr,
                         (row * (H // 4)) + tx * 2,
                     )
 
             def store_s(sbyte, row, g):
-                sr = buffer_ops.create_buffer_resource_from_addr(
+                sr = bo.create_buffer_resource_from_addr(
                     arg_s, num_records_bytes=i64_s_bytes
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     sbyte.to(fx.Int8), sr, _scale_off(row, g), offset_is_bytes=True
                 )
 
             def staged(owner_base, j):
-                return buffer_ops.create_buffer_resource_from_addr(
+                return bo.create_buffer_resource_from_addr(
                     owner_base + RED_OFF + fx.Int64(j) * nb, num_records_bytes=nb
                 )
 
@@ -310,14 +298,14 @@ def compile_allreduce_gemma_bf16_mxfp8(
                     sb, rescale = _e8m0(bf16x8(ypack))
                     codes = _codes(bf16x8(ypack), rescale)
                     sbyte = fx.Int32(sb.to(fx.Int32))
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(codes, fx.Int32),
                         stage,
                         tx * 2,
                         cache_modifier=SYS,
                     )
                     if (tx % 4) == 0:
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             sbyte.to(fx.Int8),
                             stage,
                             H + tx // 4,
@@ -325,7 +313,7 @@ def compile_allreduce_gemma_bf16_mxfp8(
                             cache_modifier=SYS,
                         )
                     return res_v, codes, sbyte
-                buffer_ops.buffer_store(ypack, stage, off, cache_modifier=SYS)
+                bo.buffer_store(ypack, stage, off, cache_modifier=SYS)
                 return res_v, ypack, fx.Int32(0)
 
             if const_expr(owner):
@@ -377,21 +365,19 @@ def compile_allreduce_gemma_bf16_mxfp8(
                         publish(*bs, i32_me, row0, e, reducer)
                         for row, ok, res_v, out_v, sb_v in saved:
                             if ok:
-                                resr = buffer_ops.create_buffer_resource_from_addr(
+                                resr = bo.create_buffer_resource_from_addr(
                                     arg_res + fx.Int64(row) * nb, num_records_bytes=nb
                                 )
-                                buffer_ops.buffer_store(res_v, resr, off)
+                                bo.buffer_store(res_v, resr, off)
                                 if const_expr(quantized):
                                     store_q(out_v, row)
                                     if (tx % 4) == 0:
                                         store_s(sb_v, row, tx // 4)
                                 else:
-                                    qr = buffer_ops.create_buffer_resource_from_addr(
+                                    qr = bo.create_buffer_resource_from_addr(
                                         arg_q, num_records_bytes=i64_q_bytes
                                     )
-                                    buffer_ops.buffer_store(
-                                        out_v, qr, row * (H // 2) + off
-                                    )
+                                    bo.buffer_store(out_v, qr, row * (H // 2) + off)
                     else:
                         for ri in range(fx.Int32(0), fx.Int32(R), fx.Int32(1)):
                             row = row0 + ri
@@ -443,7 +429,7 @@ def compile_allreduce_gemma_bf16_mxfp8(
                             src = staged(sel4(c, *bs), j0 + ri)
                             if const_expr(quantized):
                                 cv = Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         src,
                                         tx * 2,
                                         vec_width=2,
@@ -455,7 +441,7 @@ def compile_allreduce_gemma_bf16_mxfp8(
                                 if tx < H // 128:
                                     # lane l copies the scale bytes of groups 4l .. 4l + 3
                                     sw = fx.Int32(
-                                        buffer_ops.buffer_load(
+                                        bo.buffer_load(
                                             src,
                                             H // 4 + tx,
                                             vec_width=1,
@@ -467,7 +453,7 @@ def compile_allreduce_gemma_bf16_mxfp8(
                                         store_s((sw >> (8 * k)) & 0xFF, row, tx * 4 + k)
                             else:
                                 v = Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         src,
                                         off,
                                         vec_width=4,
@@ -475,10 +461,10 @@ def compile_allreduce_gemma_bf16_mxfp8(
                                         cache_modifier=SYS,
                                     )
                                 )
-                                qr = buffer_ops.create_buffer_resource_from_addr(
+                                qr = bo.create_buffer_resource_from_addr(
                                     arg_q, num_records_bytes=i64_q_bytes
                                 )
-                                buffer_ops.buffer_store(v, qr, row * (H // 2) + off)
+                                bo.buffer_store(v, qr, row * (H // 2) + off)
             else:
                 if reducer:
                     for ri in range(fx.Int32(0), fx.Int32(R), fx.Int32(1)):
@@ -520,13 +506,11 @@ def compile_allreduce_gemma_bf16_mxfp8(
                                 sel4(i32_me, *xs) + fx.Int64(row) * nb, 0, ok
                             )
                             red = sum4([own] + unrotate(rot, peer))
-                        dest = buffer_ops.create_buffer_resource_from_addr(
+                        dest = bo.create_buffer_resource_from_addr(
                             mine + RED_OFF + fx.Int64(j0 + ri) * nb,
                             num_records_bytes=nb,
                         )
-                        buffer_ops.buffer_store(
-                            red, dest, off, mask=ok, cache_modifier=SYS
-                        )
+                        bo.buffer_store(red, dest, off, mask=ok, cache_modifier=SYS)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.gpu.barrier()
                     publish(*bs, i32_me, row0, e, reducer)
@@ -542,7 +526,7 @@ def compile_allreduce_gemma_bf16_mxfp8(
                         tail(bf16x8(xv_pack), row, None, part)
                     fx.rocdl.s_waitcnt(lgkmcnt=0)
                     fx.gpu.barrier()
-            buffer_ops.buffer_store(e, cr, row0, mask=tx == 0, cache_modifier=0x10)
+            bo.buffer_store(e, cr, row0, mask=tx == 0, cache_modifier=0x10)
 
     @flyc.jit
     def launch_allreduce_gemma_bf16_mxfp8(

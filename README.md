@@ -10,7 +10,7 @@ The package is an SGLang
 [general plugin](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/plugin.mdx).
 Start SGLang with `--enable-amd-monokernel` and it checks the setup at startup,
 builds the kernels after the model loads, and runs the covered steps with them;
-every other step runs SGLang's own code. Without the flag, SGLang runs untouched.
+every other step runs SGLang's own code. Without the flag, the monokernels stay off.
 Where a model has another implementation of its kernels,
 `--enable-amd-monokernel <name>` (e.g. `gluon`) runs that one instead of the
 model's default; this needs an SGLang whose `--enable-amd-monokernel` takes a
@@ -40,6 +40,20 @@ MI350X and MI355X are gfx950. The details give the exact row widths, the launche
 and what each was validated on. DeepSeek-V4-Pro and Kimi-K3 are still in the
 tree but deprecated: their successors above replaced them, and CI runs them only
 on request.
+
+## Standalone MiniMax M3.1 operators
+
+For the single-node MiniMax M3.1 Flash Quark recipe on four gfx950 GPUs, use
+[SGLang's operator API](https://github.com/sgl-project/sglang/pull/61095) and
+[MiniMax integration](https://github.com/sgl-project/sglang/pull/61126). Set
+`SGLANG_ENABLE_AMD_MONO_RUNTIME_M31_OPTIMIZATION=1` and `SGLANG_USE_AITER=1`.
+Leave `--enable-amd-monokernel` off. Look for
+`MiniMax-M3.1 TP4 using sgl_amd_mono operators with packed NVFP4 KV` at startup.
+
+SGLang checks the required [operators](sgl_amd_mono/minimax_m31/ops) before
+packing weights. Unsupported configurations keep the ordinary SGLang path.
+Optional fusions may decline before writing output. An execution error
+propagates to the caller.
 
 ## Installation
 

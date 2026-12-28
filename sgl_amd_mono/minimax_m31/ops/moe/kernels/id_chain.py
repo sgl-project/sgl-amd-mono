@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -55,8 +55,8 @@ def _swiglu_quant_store_shared(vals, row0, col, l16, q16, tok0, m, qr, ss):
         pk = _fp8(fx.Int32(0), y[ni][0], y[ni][1], scale, False)
         pk = _fp8(pk, y[ni][2], y[ni][3], scale, True)
         off = row * I + col + ni * 16 + q16 * 4
-        buffer_ops.buffer_store(pk, qr, off // 4, mask=tok0 < m, cache_modifier=1)
-    buffer_ops.buffer_store(
+        bo.buffer_store(pk, qr, off // 4, mask=tok0 < m, cache_modifier=1)
+    bo.buffer_store(
         e.to(fx.Int8),
         ss,
         row * (I // 32) + col // 32,
@@ -109,22 +109,22 @@ def _routed_down():
         expert = record & 127
 
         if active:
-            ar = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(
                 A, max_size=False, num_records_bytes=rows * (I // 2)
             )
-            sr = buffer_ops.create_buffer_resource(
+            sr = bo.create_buffer_resource(
                 AS, max_size=False, num_records_bytes=rows * (I // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W,
                 max_size=False,
                 num_records_bytes=H * I // 2,
                 base_byte_offset=fx.Int64(expert) * (H * I // 2),
             )
-            sw = buffer_ops.create_buffer_resource(
+            sw = bo.create_buffer_resource(
                 WS, max_size=False, num_records_bytes=E * H * (I // 32)
             )
-            out = buffer_ops.create_buffer_resource(
+            out = bo.create_buffer_resource(
                 OUT, max_size=False, num_records_bytes=m * 4 * H * 2
             )
             ad = ((mb * bm + l16) * (I // 2) + q16 * 16) // 4
@@ -141,19 +141,15 @@ def _routed_down():
             ]
             q16_8 = q16 * 8
             sa_v4 = Vec(
-                buffer_ops.buffer_load(
-                    sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0
-                )
+                bo.buffer_load(sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
             )
             sa_v2 = Vec(
-                buffer_ops.buffer_load(
-                    sr, sd, vec_width=2, dtype=fx.Int32, soffset_bytes=16
-                )
+                bo.buffer_load(sr, sd, vec_width=2, dtype=fx.Int32, soffset_bytes=16)
             )
             sa_words = [sa_v4[0], sa_v4[1], sa_v4[2], sa_v4[3], sa_v2[0], sa_v2[1]]
             sb_all = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sw,
                         swd_u[jp],
                         vec_width=1,
@@ -167,7 +163,7 @@ def _routed_down():
 
             def load(k):
                 bb = [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         wr,
                         wd[j],
                         vec_width=4,
@@ -177,7 +173,7 @@ def _routed_down():
                     )
                     for j in range_constexpr(ni)
                 ]
-                aa = buffer_ops.buffer_load(
+                aa = bo.buffer_load(
                     ar, ad, vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64
                 )
                 return aa, bb, sb_all[k // 2]
@@ -235,7 +231,7 @@ def _routed_down():
                     Vec((v1 * weight).to(fx.BFloat16).bitcast(fx.Int32)),
                 )
                 pk4 = Vec.from_elements([p0[0], p0[1], p1[0], p1[1]], fx.Int32)
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     pk4,
                     out,
                     ((token * 4 + slot) * H + nb * tn + col) // 2,
@@ -263,19 +259,15 @@ def _shared_down(*, sh_bm=32, sh_tn=256):
         nb_raw = bid % n_nb
         nb = (nb_raw % 8) * (n_nb // 8) + (nb_raw // 8)
         if mb * sh_bm < m:
-            ar = buffer_ops.create_buffer_resource(
-                A, max_size=False, num_records_bytes=m * I
-            )
-            sr = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(A, max_size=False, num_records_bytes=m * I)
+            sr = bo.create_buffer_resource(
                 AS, max_size=False, num_records_bytes=m * (I // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
-                W, max_size=False, num_records_bytes=H * I
-            )
-            sw = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(W, max_size=False, num_records_bytes=H * I)
+            sw = bo.create_buffer_resource(
                 WS, max_size=False, num_records_bytes=H * (I // 32)
             )
-            out = buffer_ops.create_buffer_resource(
+            out = bo.create_buffer_resource(
                 OUT, max_size=False, num_records_bytes=m * H * 2
             )
             ad = [
@@ -298,7 +290,7 @@ def _shared_down(*, sh_bm=32, sh_tn=256):
             q16_8 = q16 * 8
             sa_v4 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0
                     )
                 )
@@ -306,7 +298,7 @@ def _shared_down(*, sh_bm=32, sh_tn=256):
             ]
             sa_v2 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd[mi], vec_width=2, dtype=fx.Int32, soffset_bytes=16
                     )
                 )
@@ -325,7 +317,7 @@ def _shared_down(*, sh_bm=32, sh_tn=256):
             ]
             sb_all = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sw,
                         swd_u[jp],
                         vec_width=1,
@@ -417,7 +409,7 @@ def _shared_down(*, sh_bm=32, sh_tn=256):
                             alignment=16,
                         )
                     )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         pk4,
                         out,
                         (token * H + nb * sh_tn + t16 * 8 + c * 128) // 2,
@@ -447,22 +439,18 @@ def _shared_gate(sh_bm):
         nb = (nb_raw % 8) * 3 + (nb_raw // 8)
         if mb * sh_bm < m:
             col = nb * tn
-            ar = buffer_ops.create_buffer_resource(
-                A, max_size=False, num_records_bytes=m * H
-            )
-            sr = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(A, max_size=False, num_records_bytes=m * H)
+            sr = bo.create_buffer_resource(
                 AS, max_size=False, num_records_bytes=m * (H // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W, max_size=False, num_records_bytes=2 * I * H
             )
-            ws = buffer_ops.create_buffer_resource(
+            ws = bo.create_buffer_resource(
                 WS, max_size=False, num_records_bytes=I * (H // 16)
             )
-            qr = buffer_ops.create_buffer_resource(
-                Q, max_size=False, num_records_bytes=m * I
-            )
-            ss = buffer_ops.create_buffer_resource(
+            qr = bo.create_buffer_resource(Q, max_size=False, num_records_bytes=m * I)
+            ss = bo.create_buffer_resource(
                 S, max_size=False, num_records_bytes=m * (I // 32)
             )
             tok = [mb * sh_bm + mi * 16 + l16 for mi in range_constexpr(mr)]
@@ -496,7 +484,7 @@ def _shared_gate(sh_bm):
 
             def load_sb(c2):
                 return [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         ws, swd[gu], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256
                     )
                     for gu in range_constexpr(2)
@@ -508,7 +496,7 @@ def _shared_gate(sh_bm):
             sb_cur, sb_nxt = load_sb(0), load_sb(1)
             sa_v4 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0
                     )
                 )
@@ -518,7 +506,7 @@ def _shared_gate(sh_bm):
                 if const_expr(k > 0 and k % 4 == 0):
                     sa_v4 = [
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 sr,
                                 sd[mi],
                                 vec_width=4,
@@ -687,10 +675,10 @@ def _routed_gate():
         nb_raw = rb % n_nb
         nb = (nb_raw % 8) * 3 + (nb_raw // 8)
         n_pairs = m * 4
-        ir_ = buffer_ops.create_buffer_resource(
+        ir_ = bo.create_buffer_resource(
             IDS, max_size=False, num_records_bytes=n_pairs * 4
         )
-        v1 = fx.Int32(buffer_ops.buffer_load(ir_, tx, vec_width=1, dtype=fx.Int32))
+        v1 = fx.Int32(bo.buffer_load(ir_, tx, vec_width=1, dtype=fx.Int32))
         p_id = (tx < n_pairs).select(v1, fx.Int32(-1))
         if tx < 128:
             llvm.StoreOp(_raw(fx.Int32(0)), _lds_ptr(base, tx * 4), alignment=4)
@@ -743,25 +731,25 @@ def _routed_gate():
 
         if mb < blocks:
             col = nb * 32
-            ar = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(
                 A, max_size=False, num_records_bytes=m * (H // 2)
             )
-            sr = buffer_ops.create_buffer_resource(
+            sr = bo.create_buffer_resource(
                 AS, max_size=False, num_records_bytes=m * (H // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W,
                 max_size=False,
                 num_records_bytes=I * H,
                 base_byte_offset=fx.Int64(expert) * (I * H),
             )
-            ws = buffer_ops.create_buffer_resource(
+            ws = bo.create_buffer_resource(
                 WS, max_size=False, num_records_bytes=E * I * (H // 16)
             )
-            qr = buffer_ops.create_buffer_resource(
+            qr = bo.create_buffer_resource(
                 Q, max_size=False, num_records_bytes=rows * (I // 2)
             )
-            ss = buffer_ops.create_buffer_resource(
+            ss = bo.create_buffer_resource(
                 S, max_size=False, num_records_bytes=rows * (I // 32)
             )
             wd = [
@@ -783,7 +771,7 @@ def _routed_gate():
             q16_8 = q16 * 8
             bpre = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         wr, wd[ni][gu], vec_width=4, dtype=fx.Int32, cache_modifier=2
                     )
                     for gu in range_constexpr(2)
@@ -791,7 +779,7 @@ def _routed_gate():
                 for ni in range_constexpr(2)
             ]
             spre = [
-                buffer_ops.buffer_load(ws, swd[ni], vec_width=1, dtype=fx.Int32)
+                bo.buffer_load(ws, swd[ni], vec_width=1, dtype=fx.Int32)
                 for ni in range_constexpr(2)
             ]
 
@@ -840,7 +828,7 @@ def _routed_gate():
             ad = (tok * (H // 2) + kk * (kt * 64) + q16 * 16) // 4
             sd = tok * (H // 32) // 4 + kk * kt
             sa_all = [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=c4 * 16
                 )
                 for c4 in range_constexpr(3)
@@ -852,7 +840,7 @@ def _routed_gate():
                     if k == 0
                     else [
                         [
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 wr,
                                 wd[ni][gu],
                                 vec_width=4,
@@ -865,7 +853,7 @@ def _routed_gate():
                         for ni in range_constexpr(2)
                     ]
                 )
-                aa = buffer_ops.buffer_load(
+                aa = bo.buffer_load(
                     ar, ad, vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64
                 )
                 sb = (
@@ -873,7 +861,7 @@ def _routed_gate():
                     if k == 0
                     else (
                         [
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 ws,
                                 swd[ni],
                                 vec_width=1,
@@ -957,7 +945,7 @@ def _routed_gate():
                     pk = _fp4(fx.Int32(0), y[ni][0], y[ni][1], scale, 0)
                     pk = _fp4(pk, y[ni][2], y[ni][3], scale, 1)
                     off = row * (I // 2) + col // 2 + ni * 8 + q16 * 2
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         pk.to(fx.Int16),
                         qr,
                         off,
@@ -965,7 +953,7 @@ def _routed_gate():
                         mask=tok < m,
                         cache_modifier=1,
                     )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     e.to(fx.Int8),
                     ss,
                     row * (I // 32) + col // 32,

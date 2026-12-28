@@ -10,7 +10,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from .pull import SYS
 from .shared import _flag_add
 
@@ -90,10 +90,8 @@ def compile_stage6_publish(workgroups=WGS):
             b5 - b4,
             workgroups - b5,
         )
-        src = buffer_ops.create_buffer_resource_from_addr(
-            src_addr, num_records_bytes=nbytes
-        )
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        src = bo.create_buffer_resource_from_addr(src_addr, num_records_bytes=nbytes)
+        dst = bo.create_buffer_resource_from_addr(
             pool + fx.Int64(seq & 1) * stride + field_off, num_records_bytes=nbytes
         )
         off = (bid - first) * STEP + tx * 4
@@ -103,14 +101,14 @@ def compile_stage6_publish(workgroups=WGS):
                 o = off + u * NT * 4
                 vals.append(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             src, o, vec_width=4, dtype=fx.Int32, mask=o < nbytes // 4
                         )
                     )
                 )
             for u in range_constexpr(UNROLL):
                 o = off + u * NT * 4
-                buffer_ops.buffer_store(vals[u], dst, o, mask=o < nbytes // 4)
+                bo.buffer_store(vals[u], dst, o, mask=o < nbytes // 4)
             off = off + n_wg * STEP
         # gfx950 counts stores in vmcnt. All waves retire their writes before
         # lane 0 releases this workgroup's XCD and contributes its ticket.
@@ -121,11 +119,9 @@ def compile_stage6_publish(workgroups=WGS):
             ticket = _flag_add(flag + 4, 1)
             if ticket == workgroups - 1:
                 _flag_add(flag + 4, -workgroups)
-                fr = buffer_ops.create_buffer_resource_from_addr(
-                    flag, num_records_bytes=64
-                )
+                fr = bo.create_buffer_resource_from_addr(flag, num_records_bytes=64)
                 counter[0] = seq + 1
-                buffer_ops.buffer_store(seq + 1, fr, 0, cache_modifier=SYS)
+                bo.buffer_store(seq + 1, fr, 0, cache_modifier=SYS)
 
     @flyc.jit
     def launch_stage6_publish_ranks4(
@@ -231,10 +227,8 @@ def compile_stage4_publish(workgroups=WGS):
         nbytes = _select_field4(bid, b1, b2, b3, n0, n1, n2, n3)
         first = _select_field4(bid, b1, b2, b3, fx.Int32(0), b1, b2, b3)
         n_wg = _select_field4(bid, b1, b2, b3, b1, b2 - b1, b3 - b2, workgroups - b3)
-        src = buffer_ops.create_buffer_resource_from_addr(
-            src_addr, num_records_bytes=nbytes
-        )
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        src = bo.create_buffer_resource_from_addr(src_addr, num_records_bytes=nbytes)
+        dst = bo.create_buffer_resource_from_addr(
             pool + fx.Int64(seq & 1) * stride + field_off, num_records_bytes=nbytes
         )
         off = (bid - first) * STEP + tx * 4
@@ -244,14 +238,14 @@ def compile_stage4_publish(workgroups=WGS):
                 o = off + u * NT * 4
                 vals.append(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             src, o, vec_width=4, dtype=fx.Int32, mask=o < nbytes // 4
                         )
                     )
                 )
             for u in range_constexpr(UNROLL):
                 o = off + u * NT * 4
-                buffer_ops.buffer_store(vals[u], dst, o, mask=o < nbytes // 4)
+                bo.buffer_store(vals[u], dst, o, mask=o < nbytes // 4)
             off = off + n_wg * STEP
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
@@ -260,11 +254,9 @@ def compile_stage4_publish(workgroups=WGS):
             ticket = _flag_add(flag + 4, 1)
             if ticket == workgroups - 1:
                 _flag_add(flag + 4, -workgroups)
-                fr = buffer_ops.create_buffer_resource_from_addr(
-                    flag, num_records_bytes=64
-                )
+                fr = bo.create_buffer_resource_from_addr(flag, num_records_bytes=64)
                 counter[0] = seq + 1
-                buffer_ops.buffer_store(seq + 1, fr, 0, cache_modifier=SYS)
+                bo.buffer_store(seq + 1, fr, 0, cache_modifier=SYS)
 
     @flyc.jit
     def launch_stage4_publish_ranks4(

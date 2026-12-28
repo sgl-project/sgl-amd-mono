@@ -10,7 +10,7 @@ import torch
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
 from ...gemm.kernels.four_wave import compile_mxfp8_gemm_4w
@@ -33,14 +33,12 @@ def _shuffle_scales(k):
         b = fx.block_idx.x
         row = (b // kt) * 32 + (t // 4) % 16 + (t % 2) * 16
         col = (b % kt) * 8 + (t // 64) + (t % 4 // 2) * 4
-        sr = buffer_ops.create_buffer_resource(
-            S, max_size=False, num_records_bytes=m * sc
-        )
-        out = buffer_ops.create_buffer_resource(
+        sr = bo.create_buffer_resource(S, max_size=False, num_records_bytes=m * sc)
+        out = bo.create_buffer_resource(
             O, max_size=False, num_records_bytes=((m + 31) // 32 * 32) * sc
         )
-        v = buffer_ops.buffer_load(sr, row * sc + col, vec_width=1, dtype=fx.Int8)
-        buffer_ops.buffer_store(v, out, b * 256 + t, offset_is_bytes=True)
+        v = bo.buffer_load(sr, row * sc + col, vec_width=1, dtype=fx.Int8)
+        bo.buffer_store(v, out, b * 256 + t, offset_is_bytes=True)
 
     @flyc.jit
     def launch_shared_scales_to_tiles(

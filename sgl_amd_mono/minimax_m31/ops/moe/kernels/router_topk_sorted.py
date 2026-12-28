@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _maxf_nn
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -83,17 +83,13 @@ def get_sorted(
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
         t = pid * NW + wave
         if t < i32_m:
-            pr = buffer_ops.create_buffer_resource_from_addr(
+            pr = bo.create_buffer_resource_from_addr(
                 arg_part, num_records_bytes=i64_part_bytes
             )
-            br = buffer_ops.create_buffer_resource_from_addr(
-                arg_bias, num_records_bytes=E * 4
-            )
+            br = bo.create_buffer_resource_from_addr(arg_bias, num_records_bytes=E * 4)
             out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=out_bytes
-            )
-            ir = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=out_bytes)
+            ir = bo.create_buffer_resource_from_addr(
                 arg_ids, num_records_bytes=out_bytes
             )
             has = lane < E // 4
@@ -101,7 +97,7 @@ def get_sorted(
             base = t * (S * E if const_expr(token_major) else i32_sm) + el
             parts = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         pr,
                         base + k * (E if const_expr(token_major) else i32_sk),
                         vec_width=2,
@@ -111,9 +107,7 @@ def get_sorted(
                 for k in range_constexpr(S)
             ]
             bias = Vec(
-                buffer_ops.buffer_load(
-                    br, lane * 4, vec_width=4, dtype=fx.Float32, mask=has
-                )
+                bo.buffer_load(br, lane * 4, vec_width=4, dtype=fx.Float32, mask=has)
             )
             neg_inf = fx.Float32(float("-inf"))
             ss = []
@@ -185,8 +179,8 @@ def get_sorted(
             scale = i32_scale.bitcast(fx.Float32)
             factor = scale / total
             off = t * i32_stk + lane
-            buffer_ops.buffer_store(out_val * factor, wr, off, mask=lane < K)
-            buffer_ops.buffer_store(out_id, ir, off, mask=lane < K)
+            bo.buffer_store(out_val * factor, wr, off, mask=lane < K)
+            bo.buffer_store(out_id, ir, off, mask=lane < K)
 
     if quantize:
 

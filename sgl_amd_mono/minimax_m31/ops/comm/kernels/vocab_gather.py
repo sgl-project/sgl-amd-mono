@@ -9,7 +9,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 
 SOURCES = kernel_sources(__name__)
 
@@ -38,11 +38,11 @@ def compile_vocab_gather(id_bits):
         owner = (safe // fx.Int64(shard_vocab)).to(fx.Int32)
         local = safe % fx.Int64(shard_vocab)
         base = fx.Int64(peers[owner]) + local * (H * 2)
-        src = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=H * 2)
+        src = bo.create_buffer_resource_from_addr(base, num_records_bytes=H * 2)
         # Static weights need no system-coherent polling; the ordinary GPU
         # cache also serves repeated token rows in real decode batches.
         v = Vec(
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 src, piece * 1024 + tx * 4, vec_width=4, dtype=fx.Int32, mask=valid
             )
         )
@@ -57,8 +57,8 @@ def compile_vocab_gather(id_bits):
             )
             clean.append(low | high)
         v = Vec.from_elements(clean, fx.Int32)
-        dst = buffer_ops.create_buffer_resource(out, num_records_bytes=rows * H * 2)
-        buffer_ops.buffer_store(v, dst, row * (H // 2) + piece * 1024 + tx * 4)
+        dst = bo.create_buffer_resource(out, num_records_bytes=rows * H * 2)
+        bo.buffer_store(v, dst, row * (H // 2) + piece * 1024 + tx * 4)
 
     @flyc.jit
     def launch_vocab_gather_h6144(

@@ -16,7 +16,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -99,14 +99,12 @@ def compile_ar_add_rmsnorm_oneshot(
         part = smem.part.ptr
         bs = (arg_b0, arg_b1, arg_b2, arg_b3)
         mine = sel4(me, *bs)
-        cr = buffer_ops.create_buffer_resource_from_addr(
+        cr = bo.create_buffer_resource_from_addr(
             arg_cnt, num_records_bytes=MAX_ROWS * 4
         )
         e = (
             fx.Int32(
-                buffer_ops.buffer_load(
-                    cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True
-                )
+                bo.buffer_load(cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True)
             )
             + 1
         )
@@ -114,13 +112,9 @@ def compile_ar_add_rmsnorm_oneshot(
         rowoff = fx.Int64(rw) * ROWB
 
         def load(base, cm=0):
-            rs = buffer_ops.create_buffer_resource_from_addr(
-                base, num_records_bytes=ROWB
-            )
+            rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
             return Vec(
-                buffer_ops.buffer_load(
-                    rs, off, vec_width=4, dtype=fx.Int32, cache_modifier=cm
-                )
+                bo.buffer_load(rs, off, vec_width=4, dtype=fx.Int32, cache_modifier=cm)
             )
 
         if const_expr(registered):
@@ -130,10 +124,10 @@ def compile_ar_add_rmsnorm_oneshot(
                 fx.Int64(STAGE_OFF) + (fx.Int64(e & 1) * capacity + fx.Int64(rw)) * ROWB
             )
             local = load(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2))
-            stg = buffer_ops.create_buffer_resource_from_addr(
+            stg = bo.create_buffer_resource_from_addr(
                 mine + mycopy, num_records_bytes=ROWB
             )
-            buffer_ops.buffer_store(local, stg, off, cache_modifier=SYS)
+            bo.buffer_store(local, stg, off, cache_modifier=SYS)
         rv = load(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2))
         wv = load(arg_w)
         if const_expr(not registered):
@@ -212,11 +206,11 @@ def compile_ar_add_rmsnorm_oneshot(
         rvf = bf16x8(rv)
         wvf = bf16x8(wv)
         s = [xv[n] + rvf[n] for n in range_constexpr(8)]
-        resr = buffer_ops.create_buffer_resource_from_addr(
+        resr = bo.create_buffer_resource_from_addr(
             arg_res + rowoff, num_records_bytes=ROWB
         )
         res = [pk_bf16(s[2 * n], s[2 * n + 1]) for n in range_constexpr(4)]
-        buffer_ops.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
+        bo.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
         acc = wave_sum_lane63(seq_sum_sq(s))
         if lane == 63:
             part[wave] = acc
@@ -227,14 +221,14 @@ def compile_ar_add_rmsnorm_oneshot(
         )
         y = [(s[n] * rstd) * (wvf[n] + fx.Float32(1.0)) for n in range_constexpr(8)]
         out = [pk_bf16(y[2 * n], y[2 * n + 1]) for n in range_constexpr(4)]
-        outr = buffer_ops.create_buffer_resource_from_addr(
+        outr = bo.create_buffer_resource_from_addr(
             arg_out + rowoff, num_records_bytes=ROWB
         )
-        buffer_ops.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
+        bo.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
         if const_expr(registered):
             if lane < WORLD - 1:
                 _spin(mine, mine + wflag + fx.Int64(pl * 4), ready + 1)
-        buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
+        bo.buffer_store(e, cr, rw, mask=tx == 0)
 
     @flyc.jit
     def launch_ar_add_rmsnorm_oneshot(

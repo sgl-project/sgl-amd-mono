@@ -24,7 +24,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _fbits, _imax
 from ...common.warm_up import launcher
 from ..top_p_constants import V
@@ -151,45 +151,43 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
         row_c = row_ok.select(row, I(0))
         req_c = row_c // i32_stride
 
-        tres = buffer_ops.create_buffer_resource_from_addr(
+        tres = bo.create_buffer_resource_from_addr(
             arg_temp + I64(req_c) * 4, num_records_bytes=4
         )
-        pres = buffer_ops.create_buffer_resource_from_addr(
+        pres = bo.create_buffer_resource_from_addr(
             arg_p + I64(req_c) * 4, num_records_bytes=4
         )
         t_raw = _uni(
             row_ok.select(
-                I(buffer_ops.buffer_load(tres, 0, vec_width=1, dtype=I)).bitcast(F),
+                I(bo.buffer_load(tres, 0, vec_width=1, dtype=I)).bitcast(F),
                 F(1.0),
             )
         )
         inv_t = _uni((t_raw > F(0.0)).select(F(1.0) / t_raw, F(1.0)))
         p = _uni(
             row_ok.select(
-                I(buffer_ops.buffer_load(pres, 0, vec_width=1, dtype=I)).bitcast(F),
+                I(bo.buffer_load(pres, 0, vec_width=1, dtype=I)).bitcast(F),
                 F(1.0),
             )
         )
 
         wsr = arg_ws + I64(row_c) * (ROW_WORDS * 4)
         cnt_addr = arg_ws + MAX_ROWS * ROW_WORDS * 4 + I64(row_c) * (CNT_WORDS * 4)
-        ws = buffer_ops.create_buffer_resource_from_addr(
-            wsr, num_records_bytes=ROW_WORDS * 4
-        )
+        ws = bo.create_buffer_resource_from_addr(wsr, num_records_bytes=ROW_WORDS * 4)
         is_t0 = tx == 0
 
         if row_ok:
             if const_expr(in_bf16):
-                xr = buffer_ops.create_buffer_resource_from_addr(
+                xr = bo.create_buffer_resource_from_addr(
                     arg_x + (I64(row_c) * I64(i32_sx) + I64(sl * L)) * 2,
                     num_records_bytes=L * 2,
                 )
             else:
-                xr = buffer_ops.create_buffer_resource_from_addr(
+                xr = bo.create_buffer_resource_from_addr(
                     arg_x + (I64(row_c) * I64(i32_sx) + I64(sl * L)) * 4,
                     num_records_bytes=L * 4,
                 )
-            outr = buffer_ops.create_buffer_resource_from_addr(
+            outr = bo.create_buffer_resource_from_addr(
                 arg_out + (I64(row_c) * I64(V) + I64(sl * L)) * 4,
                 num_records_bytes=L * 4,
             )
@@ -201,14 +199,12 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                 base_col = q * 2048 + tx * 4
                 if const_expr(in_bf16):
                     # 4 bf16 = 2 int32 words; word offset = base_col // 2
-                    v2 = Vec(
-                        buffer_ops.buffer_load(xr, base_col // 2, vec_width=2, dtype=I)
-                    )
+                    v2 = Vec(bo.buffer_load(xr, base_col // 2, vec_width=2, dtype=I))
                     f0, f1 = _bf16_pair_to_f32(I(v2[0]))
                     f2, f3 = _bf16_pair_to_f32(I(v2[1]))
                     vals = (f0, f1, f2, f3)
                 else:
-                    v4 = Vec(buffer_ops.buffer_load(xr, base_col, vec_width=4, dtype=I))
+                    v4 = Vec(bo.buffer_load(xr, base_col, vec_width=4, dtype=I))
                     vals = (
                         I(v4[0]).bitcast(F),
                         I(v4[1]).bitcast(F),
@@ -245,7 +241,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
             es_tot = _uni(es_tot)
 
             if is_t0:
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements([_bi(m), _bi(es_tot), I(0), I(0)], I),
                     ws,
                     STATS_AT + sl * 4,
@@ -260,7 +256,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
 
             # ---- Phase 2: Global (M, Z, inv_Z) + exact register probabilities ----
             sv = Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     ws,
                     STATS_AT + (lane % S) * 4,
                     vec_width=4,
@@ -286,9 +282,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                     base_col = q * 2048 + tx * 4
                     if base_col < L:
                         outv = [_bi(pr[q * 4 + j]) for j in range_constexpr(4)]
-                        buffer_ops.buffer_store(
-                            Vec.from_elements(outv, I), outr, base_col
-                        )
+                        bo.buffer_store(Vec.from_elements(outv, I), outr, base_col)
             else:
                 # Fast Exit #2: single argmax already >= p and > 0.5 (mathematically unique)
                 if (inv_Z >= p) & (inv_Z > F(0.5)):
@@ -299,9 +293,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                                 _bi((x[q * 4 + j] == M).select(F(1.0), F(0.0)))
                                 for j in range_constexpr(4)
                             ]
-                            buffer_ops.buffer_store(
-                                Vec.from_elements(outv, I), outr, base_col
-                            )
+                            bo.buffer_store(Vec.from_elements(outv, I), outr, base_col)
                 else:
                     # ---- Phase 3: Pass 1 dynamic bit-shift 128-bin histogram on [u_lo, u_hi] ----
                     t_floor = _uni(_fmax((F(1.0) - p) * F(INV_V), F(TINY)))
@@ -326,7 +318,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                     fx.gpu.barrier()
 
                     if tx < BINS:
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             Vec.from_elements(
                                 [I(smem.hmass.ptr[tx]), I(smem.hcnt.ptr[tx])], I
                             ),
@@ -347,7 +339,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                         csum = I(0)
                         for s2 in range_constexpr(S):
                             pv2 = Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     ws,
                                     HIST1_AT + (s2 * BINS + tx) * 2,
                                     vec_width=2,
@@ -417,7 +409,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                                     pk = pr[q * 4 + j]
                                     keep = _bi(pk) >= u_cut
                                     outv.append(_bi(keep.select(pk * inv_kept, F(0.0))))
-                                buffer_ops.buffer_store(
+                                bo.buffer_store(
                                     Vec.from_elements(outv, I), outr, base_col
                                 )
                     else:
@@ -443,7 +435,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                         fx.gpu.barrier()
 
                         if tx < BINS:
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 Vec.from_elements(
                                     [I(smem.hmass.ptr[tx]), I(smem.hcnt.ptr[tx])], I
                                 ),
@@ -463,7 +455,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                             csum = I(0)
                             for s2 in range_constexpr(S):
                                 pv2 = Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         ws,
                                         HIST2_AT + (s2 * BINS + tx) * 2,
                                         vec_width=2,
@@ -508,7 +500,7 @@ def compile_fused_temp_top_p_softmax(S: int, in_bf16: bool = False):
                                     pk = pr[q * 4 + j]
                                     keep = _bi(pk) >= u_cut
                                     outv.append(_bi(keep.select(pk * inv_kept, F(0.0))))
-                                buffer_ops.buffer_store(
+                                bo.buffer_store(
                                     Vec.from_elements(outv, I), outr, base_col
                                 )
 

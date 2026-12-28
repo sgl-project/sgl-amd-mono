@@ -18,7 +18,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp
@@ -72,35 +72,31 @@ def compile_router_topk_mxfp4_mxfp8_quant(
             m32 = (i32_m + 31) // 32 * 32
             if t >= i32_m:
                 if t < m32:
-                    zr = buffer_ops.create_buffer_resource_from_addr(
+                    zr = bo.create_buffer_resource_from_addr(
                         arg_s8, num_records_bytes=fx.Int64(m32) * (H // 32)
                     )
                     for b in range_constexpr(BPL):
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             fx.Int32(0).to(fx.Int8),
                             zr,
                             _scale_off(t, lane + 64 * b, H // 256),
                             offset_is_bytes=True,
                         )
         if t < i32_m:
-            pr = buffer_ops.create_buffer_resource_from_addr(
+            pr = bo.create_buffer_resource_from_addr(
                 arg_part, num_records_bytes=i64_part_bytes
             )
-            br = buffer_ops.create_buffer_resource_from_addr(
-                arg_bias, num_records_bytes=E * 4
-            )
+            br = bo.create_buffer_resource_from_addr(arg_bias, num_records_bytes=E * 4)
             out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=out_bytes
-            )
-            ir = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=out_bytes)
+            ir = bo.create_buffer_resource_from_addr(
                 arg_ids, num_records_bytes=out_bytes
             )
             has = lane < E // 4
             base = t * i32_sm + lane * 4
             parts = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         pr, base + k * i32_sk, vec_width=4, dtype=fx.Float32, mask=has
                     )
                 )
@@ -108,13 +104,11 @@ def compile_router_topk_mxfp4_mxfp8_quant(
             ]
             # token t's row, loaded behind the partials: lane l takes 32-value blocks l + 64 b (4 x 16 B each)
             row_bytes = fx.Int64(i32_m) * (H * 2)
-            xr = buffer_ops.create_buffer_resource_from_addr(
-                arg_x, num_records_bytes=row_bytes
-            )
+            xr = bo.create_buffer_resource_from_addr(arg_x, num_records_bytes=row_bytes)
             xv = [
                 [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             xr,
                             (t * BLOCKS + lane + 64 * b) * 16 + j * 4,
                             vec_width=4,
@@ -126,9 +120,7 @@ def compile_router_topk_mxfp4_mxfp8_quant(
                 for b in range_constexpr(BPL)
             ]
             bias = Vec(
-                buffer_ops.buffer_load(
-                    br, lane * 4, vec_width=4, dtype=fx.Float32, mask=has
-                )
+                bo.buffer_load(br, lane * 4, vec_width=4, dtype=fx.Float32, mask=has)
             )
             neg_inf = fx.Float32(float("-inf"))
             sig, choice = [], []
@@ -179,22 +171,22 @@ def compile_router_topk_mxfp4_mxfp8_quant(
             scale = i32_scale.bitcast(fx.Float32)
             factor = scale / total
             off = t * i32_stk + lane
-            buffer_ops.buffer_store(out_val * factor, wr, off, mask=lane < K)
-            buffer_ops.buffer_store(out_id, ir, off, mask=lane < K)
+            bo.buffer_store(out_val * factor, wr, off, mask=lane < K)
+            bo.buffer_store(out_id, ir, off, mask=lane < K)
             # Use the same rounding as the standalone MXFP4 and MXFP8 quantizers.
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=fx.Int64(i32_m) * (H // 2)
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=fx.Int64(i32_m) * (H // 32)
             )
-            q8r = buffer_ops.create_buffer_resource_from_addr(
+            q8r = bo.create_buffer_resource_from_addr(
                 arg_q8, num_records_bytes=fx.Int64(i32_m) * H
             )
             s8_rows = i32_m
             if const_expr(s8_tiles):
                 s8_rows = (i32_m + 31) // 32 * 32
-            s8r = buffer_ops.create_buffer_resource_from_addr(
+            s8r = bo.create_buffer_resource_from_addr(
                 arg_s8, num_records_bytes=fx.Int64(s8_rows) * (H // 32)
             )
             for b in range_constexpr(BPL):

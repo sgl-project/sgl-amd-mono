@@ -193,9 +193,9 @@ def _make_launch_gemm():
             lane_mod_16 = lane % 16
             # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (no-op when xcd_swizzle<=0).
             if const_expr(xcd_swizzle > 0):
-                from ...common.mfma_preshuffle_pipeline import xcd_remap_bx_by
+                from sgl_amd_mono.common.ops import remap_gemm_tiles
 
-                _bx, _by = xcd_remap_bx_by(
+                _bx, _by = remap_gemm_tiles(
                     fx.Index(bid_x),
                     fx.Index(bid_y),
                     fx.Index(i32_m),

@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import FENCE_WGS, NT, SYS, _flag_read
 from .shared import _flag_add, _sel4
@@ -56,10 +56,8 @@ def compile_fence_pull_a2a_3peers():
             ticket = _flag_add(own_flag + 4, 1)
             if ticket == FENCE_WGS - 1:
                 _flag_add(own_flag + 4, -FENCE_WGS)
-                fr = buffer_ops.create_buffer_resource_from_addr(
-                    own_flag, num_records_bytes=64
-                )
-                buffer_ops.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
+                fr = bo.create_buffer_resource_from_addr(own_flag, num_records_bytes=64)
+                bo.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
         # 2. 60 WGs pull only the 3 remote peers (20 WGs per peer).
         if bid < PULL_ACTIVE:
             k = bid % 3
@@ -81,10 +79,10 @@ def compile_fence_pull_a2a_3peers():
                 + fx.Int64(i32_me) * i64_block
             )
             dst_addr = arg_dst + fx.Int64(p) * i64_block
-            src = buffer_ops.create_buffer_resource_from_addr(
+            src = bo.create_buffer_resource_from_addr(
                 src_addr, num_records_bytes=i64_block
             )
-            dst = buffer_ops.create_buffer_resource_from_addr(
+            dst = bo.create_buffer_resource_from_addr(
                 dst_addr, num_records_bytes=i64_block
             )
             n_dw = fx.Int32(i64_block // 4)
@@ -95,7 +93,7 @@ def compile_fence_pull_a2a_3peers():
                     o = off + u * NT * 4
                     vals.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 src,
                                 o,
                                 vec_width=4,
@@ -107,7 +105,7 @@ def compile_fence_pull_a2a_3peers():
                     )
                 for u in range_constexpr(UNROLL):
                     o = off + u * NT * 4
-                    buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
+                    bo.buffer_store(vals[u], dst, o, mask=o < n_dw)
                 off = off + PULL_PER_PEER * STEP
 
     @flyc.jit

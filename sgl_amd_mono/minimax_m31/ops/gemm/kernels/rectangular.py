@@ -8,7 +8,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _cvt_pk_bf16,
@@ -122,7 +122,7 @@ class StoreCLds:
         self.cpol = (
             2 if nt else 0
         )  # gfx950 buffer_store bits: 0x2 = nt (streaming, write-once output)
-        self.rsrc = buffer_ops.create_buffer_resource(
+        self.rsrc = bo.create_buffer_resource(
             C, max_size=False, num_records_bytes=c_rows * c_cols * 2
         )
         lane = fx.thread_idx.x % 64
@@ -178,7 +178,7 @@ class StoreCLds:
         off = (
             (base_row + ti * 16 + h * self.rows_per_read) * self.c_cols + base_col
         ) * 2 + self.st_off
-        buffer_ops.buffer_store(
+        bo.buffer_store(
             data,
             self.rsrc,
             off,

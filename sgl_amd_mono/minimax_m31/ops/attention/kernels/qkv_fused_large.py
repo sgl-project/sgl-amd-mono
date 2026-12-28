@@ -26,7 +26,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, _maxnum, _minnum, _pack8, _pk_bf16, _raw
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -158,16 +158,14 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
         sc_k = wave * (SW // 2 * 64)
 
         a_rows_pad = ((i32_m + 15) // 16) * 16
-        a_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        a_rsrc = bo.create_buffer_resource_from_addr(
             arg_a, num_records_bytes=fx.Int64(a_rows_pad) * K
         )
-        w_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_w, num_records_bytes=N * K
-        )
-        as_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        w_rsrc = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=N * K)
+        as_rsrc = bo.create_buffer_resource_from_addr(
             arg_as, num_records_bytes=a_scale_bytes
         )
-        ws_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        ws_rsrc = bo.create_buffer_resource_from_addr(
             arg_ws, num_records_bytes=(N // 32) * SCB * 256
         )
 
@@ -192,7 +190,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
 
         def load_a_tile(mi, s):
             return _pack8(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     a_rsrc,
                     a_dw[mi],
                     vec_width=4,
@@ -200,7 +198,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                     soffset_bytes=s * 2048,
                     mask=a_masks[mi],
                 ),
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     a_rsrc,
                     a_dw[mi],
                     vec_width=4,
@@ -217,7 +215,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                 dw = w_dw[base + j]
                 out.append(
                     _pack8(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             w_rsrc,
                             dw,
                             vec_width=4,
@@ -225,7 +223,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                             soffset_bytes=s * 2048,
                             cache_modifier=0,
                         ),
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             w_rsrc,
                             dw,
                             vec_width=4,
@@ -240,7 +238,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
         def load_scales(s):
             sw = [
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         ws_rsrc,
                         ws_dw[cp],
                         vec_width=1,
@@ -252,7 +250,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
             ]
             raw = [
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         as_rsrc,
                         as_dw[rp],
                         vec_width=1,
@@ -342,7 +340,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
         fx.rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
 
-        sl_r = buffer_ops.create_buffer_resource_from_addr(
+        sl_r = bo.create_buffer_resource_from_addr(
             arg_slot, num_records_bytes=fx.Int64(i32_m) * 8
         )
 
@@ -375,7 +373,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                     row = tile_row0 + mi_c * 16 + l16
                     live = row < i32_m
                     slot = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sl_r, row * 2, vec_width=1, dtype=fx.Int32, mask=live
                         )
                     )
@@ -404,33 +402,31 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
             w_addr = is_q.select(
                 arg_qw, is_k.select(arg_kw, is_iq.select(arg_iqw, arg_ikw))
             )
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                w_addr, num_records_bytes=D * 2
-            )
+            wr = bo.create_buffer_resource_from_addr(w_addr, num_records_bytes=D * 2)
             nw_vec = [
                 _bf16x4(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             wr, ni * 8 + q16 * 2, vec_width=2, dtype=fx.Int32
                         )
                     )
                 )
                 for ni in range_constexpr(NI)
             ]
-            pos_r = buffer_ops.create_buffer_resource_from_addr(
+            pos_r = bo.create_buffer_resource_from_addr(
                 arg_pos, num_records_bytes=fx.Int64(i32_m) * 8
             )
-            cs_r = buffer_ops.create_buffer_resource_from_addr(
+            cs_r = bo.create_buffer_resource_from_addr(
                 arg_cs, num_records_bytes=fx.Int64(i32_cs_rows) * (ROT * 2)
             )
-            isl_r = buffer_ops.create_buffer_resource_from_addr(
+            isl_r = bo.create_buffer_resource_from_addr(
                 arg_islot, num_records_bytes=fx.Int64(i32_m) * 8
             )
             eps = i32_eps.bitcast(fx.Float32)
-            q_r = buffer_ops.create_buffer_resource_from_addr(
+            q_r = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=fx.Int64(i32_m) * (NQ * D * 2)
             )
-            iq_r = buffer_ops.create_buffer_resource_from_addr(
+            iq_r = bo.create_buffer_resource_from_addr(
                 arg_iq, num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_iq_st)
             )
             ks = fx.Float32(_gptr(arg_ks, T.f32, 4)[0])
@@ -442,21 +438,21 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                     row = tile_row0 + mi_c * 16 + l16
                     live = row < i32_m
                     pos = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             pos_r, row * 2, vec_width=1, dtype=fx.Int32, mask=live
                         )
                     )
                     cs_off0 = pos * (ROT // 2) + q16 * 2
                     cos0 = _bf16x4(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 cs_r, cs_off0, vec_width=2, dtype=fx.Int32, mask=live
                             )
                         )
                     )
                     sin0 = _bf16x4(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 cs_r,
                                 cs_off0 + 16,
                                 vec_width=2,
@@ -467,7 +463,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                     )
                     cos1 = _bf16x4(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 cs_r,
                                 cs_off0 + 8,
                                 vec_width=2,
@@ -478,7 +474,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                     )
                     sin1 = _bf16x4(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 cs_r,
                                 cs_off0 + 24,
                                 vec_width=2,
@@ -536,7 +532,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                     if is_q:
                         q_row_base = row * (NQ * D // 2) + head * (D // 2) + q16 * 2
                         for ni in range_constexpr(NI):
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 qvs[ni],
                                 q_r,
                                 q_row_base + ni * 8,
@@ -556,7 +552,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                                 _iq_fp8(f[0], f[1], fx.Int32(0), False),
                                 True,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 word,
                                 iq_r,
                                 iq_row_base + ni * 16,
@@ -566,7 +562,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                             )
                     if is_k | is_ik:
                         kslot = fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 sl_r,
                                 row * 2,
                                 vec_width=1,
@@ -575,7 +571,7 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                             )
                         )
                         islot = fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 isl_r,
                                 row * 2,
                                 vec_width=1,

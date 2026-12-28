@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import mfma_bf16, written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ..vocab_constants import K, N
 
 SOURCES = kernel_sources(__name__)
@@ -39,22 +39,16 @@ def compile_projection(tiles: int, transpose: bool):
         lane = tid % 64
         wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tid // 64))
         tile = fx.block_idx.x * 64
-        src = buffer_ops.create_buffer_resource_from_addr(
+        src = bo.create_buffer_resource_from_addr(
             state, num_records_bytes=tiles * 16 * K * 2
         )
-        table = buffer_ops.create_buffer_resource_from_addr(
-            weight, num_records_bytes=N * K * 2
-        )
-        dst = buffer_ops.create_buffer_resource_from_addr(
-            out, num_records_bytes=rows * N * 2
-        )
+        table = bo.create_buffer_resource_from_addr(weight, num_records_bytes=N * K * 2)
+        dst = bo.create_buffer_resource_from_addr(out, num_records_bytes=rows * N * 2)
         # The packer has already zeroed inactive rows.
         wbase = (tile + wave * 16 + lane % 16) * (K // 2) + lane // 16 * 4
         weights = [
             Vec(
-                buffer_ops.buffer_load(
-                    table, wbase + k * 16, vec_width=4, dtype=fx.Int32
-                )
+                bo.buffer_load(table, wbase + k * 16, vec_width=4, dtype=fx.Int32)
             ).bitcast(fx.BFloat16)
             for k in range_constexpr(8)
         ]
@@ -63,7 +57,7 @@ def compile_projection(tiles: int, transpose: bool):
             for m in range_constexpr(tiles):
                 x = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             src,
                             m * 2048 + k * 256 + lane * 4,
                             vec_width=4,
@@ -87,7 +81,7 @@ def compile_projection(tiles: int, transpose: bool):
                         i
                     ]
                 else:
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         fx.Int32(rounded[i]),
                         dst,
                         row * (N // 2) + tile // 2 + pair + i,
@@ -105,7 +99,7 @@ def compile_projection(tiles: int, transpose: bool):
                     [fx.Int32(shared.logits.ptr[addr + i]) for i in range_constexpr(4)],
                     fx.Int32,
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     value, dst, row * (N // 2) + tile // 2 + col * 4, mask=row < rows
                 )
 

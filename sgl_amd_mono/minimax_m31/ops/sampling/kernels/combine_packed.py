@@ -21,7 +21,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ..combine_constants import NB, RANK
 from .shared import _imin
 
@@ -77,13 +77,13 @@ def compile_gumbel_combine_markov_embed_packed():
         i32_ids_stride: fx.Int32,
     ):
         lane, row = fx.thread_idx.x, fx.block_idx.x
-        mr = buffer_ops.create_buffer_resource_from_addr(
+        mr = bo.create_buffer_resource_from_addr(
             arg_max + fx.Int64(row) * (NB * 4), num_records_bytes=NB * 4
         )
         vb, blk, ok = [], [], []
         for k in range_constexpr(NK):
             b = lane + 64 * k
-            raw = fx.Int32(buffer_ops.buffer_load(mr, b, vec_width=1, dtype=fx.Int32))
+            raw = fx.Int32(bo.buffer_load(mr, b, vec_width=1, dtype=fx.Int32))
             inb = b < NB
             vb.append(inb.select(raw, fx.Int32(NEG_INF_BITS)))
             blk.append(b)
@@ -106,43 +106,43 @@ def compile_gumbel_combine_markov_embed_packed():
             cand = _imin(cand, pick)
         cand_w = _wave_reduce63(cand, _imin)
         win = (nan_w < BIG).select(nan_w, cand_w)
-        ar = buffer_ops.create_buffer_resource_from_addr(
+        ar = bo.create_buffer_resource_from_addr(
             arg_argmax + fx.Int64(row) * (NB * 8), num_records_bytes=NB * 8
         )
-        tok = Vec(buffer_ops.buffer_load(ar, win * 2, vec_width=2, dtype=fx.Int32))
-        rr = buffer_ops.create_buffer_resource_from_addr(
+        tok = Vec(bo.buffer_load(ar, win * 2, vec_width=2, dtype=fx.Int32))
+        rr = bo.create_buffer_resource_from_addr(
             arg_rows + fx.Int64(row) * 8, num_records_bytes=8
         )
-        lr = fx.Int32(buffer_ops.buffer_load(rr, 0, vec_width=1, dtype=fx.Int32))
+        lr = fx.Int32(bo.buffer_load(rr, 0, vec_width=1, dtype=fx.Int32))
         tok_lo = fx.Int32(
             fx.rocdl.readfirstlane(T.i32, fx.as_ir_value(fx.Int32(tok[0])))
         )
         if lane == 0:
-            idr = buffer_ops.create_buffer_resource_from_addr(
+            idr = bo.create_buffer_resource_from_addr(
                 arg_ids
                 + (fx.Int64(row) * fx.Int64(i32_ids_stride) + fx.Int64(i32_step)) * 8,
                 num_records_bytes=8,
             )
-            buffer_ops.buffer_store(tok, idr, 0)
-            pvr = buffer_ops.create_buffer_resource_from_addr(
+            bo.buffer_store(tok, idr, 0)
+            pvr = bo.create_buffer_resource_from_addr(
                 arg_prev + fx.Int64(lr) * 8, num_records_bytes=8
             )
-            buffer_ops.buffer_store(tok, pvr, 0)
+            bo.buffer_store(tok, pvr, 0)
         if lane < ROW_B // 16:
-            wr = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(
                 arg_w1 + fx.Int64(tok_lo) * ROW_B, num_records_bytes=ROW_B
             )
-            er = buffer_ops.create_buffer_resource_from_addr(
+            er = bo.create_buffer_resource_from_addr(
                 arg_embed, num_records_bytes=(fx.Int64(row // 16) + 1) * 8192
             )
-            w = Vec(buffer_ops.buffer_load(wr, lane * 4, vec_width=4, dtype=fx.Int32))
+            w = Vec(bo.buffer_load(wr, lane * 4, vec_width=4, dtype=fx.Int32))
             packed_off = (
                 (row // 16) * 2048
                 + (lane // 4) * 256
                 + (lane % 4) * 64
                 + (row % 16) * 4
             )
-            buffer_ops.buffer_store(w, er, packed_off)
+            bo.buffer_store(w, er, packed_off)
 
     @flyc.jit
     def launch_gumbel_combine_markov_embed_packed(

@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -198,14 +198,12 @@ def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
             part = smem.part.ptr
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=MAX_ROWS * 4
             )
             e = (
                 fx.Int32(
-                    buffer_ops.buffer_load(
-                        cr, rw0, vec_width=1, dtype=fx.Int32, is_scalar=True
-                    )
+                    bo.buffer_load(cr, rw0, vec_width=1, dtype=fx.Int32, is_scalar=True)
                 )
                 + 1
             )
@@ -219,12 +217,10 @@ def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
             rowoffs = [fx.Int64(rws[r]) * ROWB for r in range_constexpr(R)]
 
             def row(base, cm, m):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 return [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             rs,
                             offs[h],
                             vec_width=4,
@@ -237,11 +233,9 @@ def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
                 ]
 
             def store_row(vs, base, m, cm):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 for h in range_constexpr(2):
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         vs[h],
                         rs,
                         offs[h],
@@ -481,12 +475,12 @@ def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
             fx.gpu.barrier()
             odd = (lane & 1) == 1
             p = tx // 2 + odd.select(fx.Int32(256), fx.Int32(0))  # 16-column piece
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
             q4 = lane % 4
             g = tx // 4 + (q4 == 1).select(fx.Int32(128), fx.Int32(0))
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
             for r in range_constexpr(R):
@@ -516,7 +510,7 @@ def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
                     ],
                     fx.Int32,
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     piece,
                     qr,
                     _code_off(rws[r], p) // 4,
@@ -525,14 +519,14 @@ def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
                 )
                 # one lane per 32-column group stores its scale byte
                 sb = (q4 == 1).select(sbs[1], sbs[0])
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     sb.to(fx.Int8),
                     sr,
                     _scale_off(rws[r], g),
                     mask=((q4 == 0) | ((q4 == 1) & has1)) & oks[r],
                     offset_is_bytes=True,
                 )
-            buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0)
+            bo.buffer_store(e, cr, rw0, mask=tx == 0)
 
     @flyc.jit
     def launch(

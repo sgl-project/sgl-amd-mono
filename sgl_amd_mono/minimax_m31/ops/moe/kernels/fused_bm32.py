@@ -8,7 +8,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ..chain import I
 from .a16w4_utils import READY_STRIDE, SC1
@@ -115,8 +115,8 @@ def _swiglu_quant_store_shared_sc1(vals, row0, col, l16, q16, tok0, m, qr, ss):
         pk = _fp8(fx.Int32(0), y[ni][0], y[ni][1], scale, False)
         pk = _fp8(pk, y[ni][2], y[ni][3], scale, True)
         off = row * I + col + ni * 16 + q16 * 4
-        buffer_ops.buffer_store(pk, qr, off // 4, mask=tok0 < m, cache_modifier=SC1)
-    buffer_ops.buffer_store(
+        bo.buffer_store(pk, qr, off // 4, mask=tok0 < m, cache_modifier=SC1)
+    bo.buffer_store(
         e.to(fx.Int8),
         ss,
         row * (I // 32) + col // 32,
@@ -150,7 +150,7 @@ def _swiglu_quant_store_routed_sc1(vals, row0, col, l16, q16, tok0, m, qr, ss):
         pk = _fp4(fx.Int32(0), y[ni][0], y[ni][1], scale, 0)
         pk = _fp4(pk, y[ni][2], y[ni][3], scale, 1)
         off = row * (I // 2) + col // 2 + ni * 8 + q16 * 2
-        buffer_ops.buffer_store(
+        bo.buffer_store(
             pk.to(fx.Int16),
             qr,
             off,
@@ -158,7 +158,7 @@ def _swiglu_quant_store_routed_sc1(vals, row0, col, l16, q16, tok0, m, qr, ss):
             mask=tok0 < m,
             cache_modifier=SC1,
         )
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         e.to(fx.Int8),
         ss,
         row * (I // 32) + col // 32,

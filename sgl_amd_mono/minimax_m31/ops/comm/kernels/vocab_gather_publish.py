@@ -12,7 +12,7 @@ from flydsl._mlir.dialects import llvm as _llvm
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 
 SOURCES = kernel_sources(__name__)
 
@@ -27,10 +27,8 @@ def compile_vocab_weight_publish():
     def kernel(done: fx.Tensor):
         _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="")
         if fx.thread_idx.x == 0:
-            dst = buffer_ops.create_buffer_resource(done, num_records_bytes=GROUPS * 4)
-            buffer_ops.buffer_store(
-                fx.Int32(1), dst, fx.block_idx.x, cache_modifier=0x11
-            )
+            dst = bo.create_buffer_resource(done, num_records_bytes=GROUPS * 4)
+            bo.buffer_store(fx.Int32(1), dst, fx.block_idx.x, cache_modifier=0x11)
 
     @flyc.jit
     def launch_vocab_weight_publish_h6144(done: fx.Tensor, stream: fx.Stream):

@@ -12,7 +12,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.warm_up import launcher
 
 SOURCES = kernel_sources(__name__)
@@ -28,20 +28,20 @@ def compile_reduce():
         tx = fx.thread_idx.x
         row, chunk = fx.block_idx.x // 3, fx.block_idx.x % 3
         col = chunk * 2048 + tx * 8
-        pr = buffer_ops.create_buffer_resource(
+        pr = bo.create_buffer_resource(
             P, max_size=False, num_records_bytes=m * 4 * 6144 * 2
         )
-        sr = buffer_ops.create_buffer_resource(
+        sr = bo.create_buffer_resource(
             S, max_size=False, num_records_bytes=m * 6144 * 2
         )
-        out = buffer_ops.create_buffer_resource(
+        out = bo.create_buffer_resource(
             O, max_size=False, num_records_bytes=m * 6144 * 2
         )
         acc = Vec.filled(8, 0.0, fx.Float32)
         for k in range_constexpr(4):
             v = (
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         pr,
                         ((row * 4 + k) * 6144 + col) // 2,
                         vec_width=4,
@@ -54,14 +54,12 @@ def compile_reduce():
             acc = acc + v
         sh = (
             Vec(
-                buffer_ops.buffer_load(
-                    sr, (row * 6144 + col) // 2, vec_width=4, dtype=fx.Int32
-                )
+                bo.buffer_load(sr, (row * 6144 + col) // 2, vec_width=4, dtype=fx.Int32)
             )
             .bitcast(fx.BFloat16)
             .to(fx.Float32)
         )
-        buffer_ops.buffer_store(
+        bo.buffer_store(
             (acc + sh).to(fx.BFloat16).bitcast(fx.Int32), out, (row * 6144 + col) // 2
         )
 

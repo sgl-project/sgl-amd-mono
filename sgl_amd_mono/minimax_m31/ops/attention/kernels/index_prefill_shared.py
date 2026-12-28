@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _global_i32_ptr, _maxf_nn
 from .index_prefill import (
     BLK,
@@ -173,10 +173,10 @@ def compile_score_prefill_shared(heads: int):
             blk1e = blk0 + seg_len
             blk1 = (blk1e < nblk).select(blk1e, nblk)
             if blk0 < blk1:
-                qr = buffer_ops.create_buffer_resource_from_addr(
+                qr = bo.create_buffer_resource_from_addr(
                     arg_q, num_records_bytes=fx.Int64(i32_total_q) * (H * D)
                 )
-                sr = buffer_ops.create_buffer_resource_from_addr(
+                sr = bo.create_buffer_resource_from_addr(
                     arg_score,
                     num_records_bytes=(
                         fx.Int64(i32_hs) * (H - 1)
@@ -194,14 +194,14 @@ def compile_score_prefill_shared(heads: int):
                     its group scales 4 h .. 4 h + 3 (one dword) of block blk
                     (past the segment: no memory access, zeros)"""
                     ok = blk < blk1
-                    kr = buffer_ops.create_buffer_resource_from_addr(
+                    kr = bo.create_buffer_resource_from_addr(
                         arg_kv + fx.Int64(page_of(blk)) * i64_page_stride,
                         num_records_bytes=PAGE_BYTES,
                     )
                     w = []
                     for i in range_constexpr(2):
                         v = Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 kr,
                                 (tok * 64 + h * 32 + i * 16) // 4,
                                 vec_width=4,
@@ -211,7 +211,7 @@ def compile_score_prefill_shared(heads: int):
                         )
                         w += [fx.Int32(v[e]) for e in range_constexpr(4)]
                     sc = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             kr,
                             (PAGE_CODES + tok * 8 + h * 4) // 4,
                             vec_width=1,
@@ -277,7 +277,7 @@ def compile_score_prefill_shared(heads: int):
                 d = []
                 for i in range_constexpr(4):
                     v = Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             qr,
                             (qrow + h * 64 + i * 16) // 4,
                             vec_width=4,
@@ -342,7 +342,7 @@ def compile_score_prefill_shared(heads: int):
                     is_local = (blk >= st_nb - i32_local) & (blk < st_nb)
                     is_init = (blk < i32_init) & (blk < st_nb)
                     v = is_local.select(sent_local, is_init.select(sent_init, v))
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         v,
                         sr,
                         st_out + blk,

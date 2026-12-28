@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _imax
 from .index_topk_keys import _ballot, _below, _comp, _fold_nan, _key, _one, _popc, _s32
 
@@ -40,9 +40,7 @@ FIRST_STRIPS = 4
 def _rsrc(base, nbytes):
     """A buffer over ``nbytes`` from the 64-bit address ``base``: every tensor is rebased per row (bases in i64, the
     operands widened before they multiply), so offsets stay small at any tensor size."""
-    return buffer_ops.create_buffer_resource_from_addr(
-        base, num_records_bytes=fx.Int64(nbytes)
-    )
+    return bo.create_buffer_resource_from_addr(base, num_records_bytes=fx.Int64(nbytes))
 
 
 def cand_dwords(strips: int) -> int:
@@ -101,7 +99,7 @@ def row_top16(
         keys, or 0)."""
         return [
             fx.Int32(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     srs,
                     wbase + (j * 64) + pos,
                     vec_width=1,
@@ -330,7 +328,7 @@ def row_top16(
     sync()
     r = lds_get(atom128, fx.slice(sels, (None, at(sbase, lane & (TOPK - 1)))), 4)
     blk = (lane < nrun).select(r[0], fx.Int32(-1))
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         blk,
         _rsrc(out_row, TOPK * 4),
         lane,
@@ -384,7 +382,7 @@ def compile_topk_prefill(strips: int):
         def scalar_at(base, idx64, nbytes):
             """One i32 at ``base[idx64]`` (a scalar load; 0 if ``nbytes`` is 0)"""
             return fx.Int32(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     _rsrc(base + idx64 * 4, nbytes),
                     fx.Int32(0),
                     vec_width=1,

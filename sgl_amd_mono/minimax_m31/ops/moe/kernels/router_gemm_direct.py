@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
 from .router_gemm import _split3
@@ -63,13 +63,11 @@ def direct_router():
         nb = (bid // split_k) % NBLK
         i = lane % 16
         q = lane // 16
-        wr = buffer_ops.create_buffer_resource_from_addr(
-            arg_w, num_records_bytes=E * H * 4
-        )
-        xr = buffer_ops.create_buffer_resource_from_addr(
+        wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=E * H * 4)
+        xr = bo.create_buffer_resource_from_addr(
             arg_x, num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_sx * 2)
         )
-        pr = buffer_ops.create_buffer_resource_from_addr(
+        pr = bo.create_buffer_resource_from_addr(
             arg_p, num_records_bytes=fx.Int64(i32_m) * (split_k * E * 4)
         )
         k0 = s * KC + q * 8
@@ -79,14 +77,12 @@ def direct_router():
             for h in range_constexpr(2):
                 # [k-step, n-block, h, q, i, 4]: k-step s * NK + kk, lane = q * 16 + i
                 off = (s * NK + kk) * (E * SUBK) + nb * (NB * SUBK) + h * 256 + lane * 4
-                wl.append(
-                    Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
-                )
+                wl.append(Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)))
         xl = []
         for kk in range_constexpr(NK):
             xl.append(
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         xr,
                         (i * i32_sx + k0 + kk * SUBK) >> 1,
                         vec_width=4,
@@ -116,7 +112,7 @@ def direct_router():
         out = [
             fx.Float32(acc_hi[e]) + fx.Float32(acc_lo[e]) for e in range_constexpr(4)
         ]
-        buffer_ops.buffer_store(
+        bo.buffer_store(
             Vec.from_elements(out, fx.Float32),
             pr,
             (i * split_k + s) * E + nb * NB + q * 4,

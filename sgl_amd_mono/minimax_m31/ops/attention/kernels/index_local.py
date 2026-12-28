@@ -18,7 +18,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _maxf_nn
 from ...common.warm_up import launcher
 from .index_decode import NT, PAGE_BYTES, PAGE_CODES, SENTINEL_LOCAL, _xlane_max4
@@ -77,13 +77,11 @@ def compile_score(requests: int):
             b0 = (b0 < ((splits >> 8) << 8)).select(remap, b0)
 
         def resource(addr, nbytes):
-            return buffer_ops.create_buffer_resource_from_addr(
-                addr, num_records_bytes=nbytes
-            )
+            return bo.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
 
         # The first table entry is independent of the request length.
         tab = fx.Int32(
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 resource(bt, table_bytes),
                 req * bt_stride + b0,
                 vec_width=1,
@@ -92,7 +90,7 @@ def compile_score(requests: int):
             )
         )
         seq = fx.Int32(
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 resource(seqs + req.to(fx.Int64) * 4, 4),
                 fx.Int32(0),
                 vec_width=1,
@@ -108,7 +106,7 @@ def compile_score(requests: int):
             qs = []
             for h in range_constexpr(2):
                 d = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         qr,
                         ((col * q_stride + kl * 32) >> 2) + h * 4,
                         vec_width=4,
@@ -134,7 +132,7 @@ def compile_score(requests: int):
             atom128 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
             for k in range_constexpr(512 // (64 * NW * 4)):
                 lv = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         lr, tx * 4 + k * 64 * NW * 4, vec_width=4, dtype=fx.Int32
                     )
                 )
@@ -158,7 +156,7 @@ def compile_score(requests: int):
 
             def codes(kr, t):
                 return Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         kr,
                         col * 16 + kl * 4,
                         vec_width=4,
@@ -171,7 +169,7 @@ def compile_score(requests: int):
             def scale(kr, t):
                 return fx.Int32(
                     fx.Int16(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             kr,
                             col * 4 + kl,
                             vec_width=1,
@@ -186,7 +184,7 @@ def compile_score(requests: int):
             if const_expr(not split):
                 # Later entries overlap the first page; one lane holds each entry.
                 future = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         resource(bt, table_bytes),
                         req * bt_stride + b0 + (lane + 1) * splits,
                         vec_width=1,
@@ -243,7 +241,7 @@ def compile_score(requests: int):
                 rb = ((row_len < 0).select(fx.Int32(0), row_len) + 127) >> 7
                 # M3.1 always retains the last visible page.
                 value = (b == rb - 1).select(fx.Float32(SENTINEL_LOCAL), mx)
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     value,
                     sr,
                     (req * QL + col) * score_stride + b,
@@ -258,7 +256,7 @@ def compile_score(requests: int):
                     page = tab
                     if j != 0:
                         page = fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 resource(bt, table_bytes),
                                 req * bt_stride + b,
                                 vec_width=1,

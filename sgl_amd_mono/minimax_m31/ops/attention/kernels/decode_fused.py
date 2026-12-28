@@ -18,7 +18,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr, _pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -175,13 +175,13 @@ def compile_fused_sparse_decode(
         arg_out, i32_rows, i32_stride_ob, i32_stride_oh, row, kvh, lane, words
     ):
         n, g = lane % 16, lane // 16
-        outr = buffer_ops.create_buffer_resource_from_addr(
+        outr = bo.create_buffer_resource_from_addr(
             arg_out, num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_stride_ob) * 2
         )
         o_row = (row * i32_stride_ob + (kvh * HG + n) * i32_stride_oh) // 2 + g * 16
         for e in range_constexpr(4):
             val = Vec.from_elements(words[4 * e : 4 * e + 4], fx.Int32)
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 val, outr, o_row + e * 4, mask=row < i32_rows, cache_modifier=1
             )
 
@@ -193,7 +193,7 @@ def compile_fused_sparse_decode(
         head = kvh * HG + n
         k0 = head * D + g * 32
         rows16 = (i32_rows + 15) // 16 * 16
-        qcr = buffer_ops.create_buffer_resource_from_addr(
+        qcr = bo.create_buffer_resource_from_addr(
             arg_qc, num_records_bytes=fx.Int64(rows16) * fx.Int64(k_row)
         )
         shuffled = i32_tile > 0
@@ -208,7 +208,7 @@ def compile_fused_sparse_decode(
         step = shuffled.select(fx.Int32(64), fx.Int32(4))
         for h in range_constexpr(2):
             val = Vec.from_elements(dws[4 * h : 4 * h + 4], fx.Int32)
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 val, qcr, off + h * step, mask=row < i32_rows, cache_modifier=1
             )
         gi = head * 4 + g
@@ -218,12 +218,10 @@ def compile_fused_sparse_decode(
             + (gi % 8) // 4
         ) * 2 + (row % 32) // 16
         rows32 = (i32_rows + 31) // 32 * 32
-        qsr = buffer_ops.create_buffer_resource_from_addr(
+        qsr = bo.create_buffer_resource_from_addr(
             arg_qs, num_records_bytes=fx.Int64(rows32) * fx.Int64(k_row // 32)
         )
-        buffer_ops.buffer_store(
-            sb_i8, qsr, s_off, mask=row < i32_rows, cache_modifier=1
-        )
+        bo.buffer_store(sb_i8, qsr, s_off, mask=row < i32_rows, cache_modifier=1)
 
     @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
     def kernel(
@@ -328,8 +326,8 @@ def compile_fused_sparse_decode(
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.gpu.barrier()
                     blk_mem = fx.Int32(
-                        buffer_ops.buffer_load(
-                            buffer_ops.create_buffer_resource_from_addr(
+                        bo.buffer_load(
+                            bo.create_buffer_resource_from_addr(
                                 id_row, num_records_bytes=64
                             ),
                             slot_ok.select(lane, fx.Int32(0)),
@@ -379,16 +377,14 @@ def compile_fused_sparse_decode(
             vmask = fx.Int64(fx.rocdl.ballot(T.i64, ok))
             n_v = fx.Int32(fx.math.ctpop(vmask).to(fx.Int32))
 
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q,
                 num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_stride_qb) * 2,
             )
             q_row = (row * i32_stride_qb + (kvh * HG + n) * i32_stride_qh) // 2 + g * 16
             qf = [
                 fx.Vector(
-                    buffer_ops.buffer_load(
-                        qr, q_row + ks * 4, vec_width=4, dtype=fx.Int32
-                    )
+                    bo.buffer_load(qr, q_row + ks * 4, vec_width=4, dtype=fx.Int32)
                 )
                 .bitcast(fx.BFloat16)
                 .to(fx.Float16)
@@ -410,16 +406,16 @@ def compile_fused_sparse_decode(
                 ksc_v = (_K_SC_OFF // 4) + (w * KPW + n) * 2 + g // 2
                 vsc_v = (_V_SC_OFF // 4) + vs_tok0 * 2 + n // 8
             else:
-                kpr = buffer_ops.create_buffer_resource_from_addr(
+                kpr = bo.create_buffer_resource_from_addr(
                     arg_k_pay, num_records_bytes=i64_pay_bytes
                 )
-                ksr = buffer_ops.create_buffer_resource_from_addr(
+                ksr = bo.create_buffer_resource_from_addr(
                     arg_k_sc, num_records_bytes=i64_sc_bytes
                 )
-                vpr = buffer_ops.create_buffer_resource_from_addr(
+                vpr = bo.create_buffer_resource_from_addr(
                     arg_v_pay, num_records_bytes=i64_pay_bytes
                 )
-                vsr = buffer_ops.create_buffer_resource_from_addr(
+                vsr = bo.create_buffer_resource_from_addr(
                     arg_v_sc, num_records_bytes=i64_sc_bytes
                 )
                 k_rows = [w * KPW + 16 * st + n for st in range_constexpr(2)]
@@ -432,7 +428,7 @@ def compile_fused_sparse_decode(
             def load_block(p0, p1):
                 raw = []
                 if const_expr(single_slab):
-                    pr = buffer_ops.create_buffer_resource_from_addr(
+                    pr = bo.create_buffer_resource_from_addr(
                         arg_k_pay + fx.Int64(p0) * fx.Int64(_SLAB_BYTES),
                         num_records_bytes=fx.Int64(_SLAB_BYTES),
                     )
@@ -472,7 +468,7 @@ def compile_fused_sparse_decode(
                     po, so = p0, p1
                     for st in range_constexpr(2):
                         kd = fx.Vector(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 kpr, po + k_load[st], vec_width=4, dtype=fx.Int32
                             )
                         )
@@ -480,7 +476,7 @@ def compile_fused_sparse_decode(
                     for st in range_constexpr(2):
                         raw.append(
                             fx.Int32(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     ksr,
                                     so + k_scale_load[st],
                                     vec_width=1,
@@ -491,21 +487,21 @@ def compile_fused_sparse_decode(
                     for j in range_constexpr(8):
                         raw.append(
                             fx.Int32(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     vpr, po + v_load[j], vec_width=1, dtype=fx.Int32
                                 )
                             )
                         )
                     raw.append(
                         fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 vsr, so + vs_load0, vec_width=1, dtype=fx.Int32
                             )
                         )
                     )
                     raw.append(
                         fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 vsr, so + vs_load1, vec_width=1, dtype=fx.Int32
                             )
                         )
@@ -772,19 +768,19 @@ def compile_fused_sparse_decode(
                             words,
                         )
                 else:
-                    pr_buf = buffer_ops.create_buffer_resource_from_addr(
+                    pr_buf = bo.create_buffer_resource_from_addr(
                         arg_part, num_records_bytes=i64_part_bytes
                     )
                     p_lane = ((row * splits + cid) * 64 + lane) * _PART_STRIDE_DW
                     # Publish each split to the XCD-local L2 before taking a ticket.
                     for e in range_constexpr(4):
                         val = Vec.from_elements(words[4 * e : 4 * e + 4], fx.Int32)
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             val, pr_buf, p_lane + e * 4, cache_modifier=_SC0_L2
                         )
                     big_s = has.select(big, neg_inf)
                     l_s = has.select(l_sum, fx.Float32(0.0))
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(
                             [big_s.bitcast(fx.Int32), l_s.bitcast(fx.Int32)],
                             fx.Int32,
@@ -815,7 +811,7 @@ def compile_fused_sparse_decode(
                         fx.rocdl.sched_barrier(0)
                         mls = [
                             fx.Vector(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     pr_buf,
                                     ((row * splits + sp) * 64 + lane) * _PART_STRIDE_DW
                                     + 16,
@@ -877,7 +873,7 @@ def compile_fused_sparse_decode(
                         for e in range_constexpr(4):
                             chunks_e = [
                                 fx.Vector(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         pr_buf,
                                         ((row * splits + sp) * 64 + lane)
                                         * _PART_STRIDE_DW

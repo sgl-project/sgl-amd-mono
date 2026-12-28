@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import bf16x8, max_dpp, maxnum, minnum, pk_bf16
 
 SOURCES = kernel_sources(__name__)
@@ -56,13 +56,13 @@ def compile_slots4_only_stage_rows_int8(
             row = piece // 3
             p = piece % 3
             col = p * (NT * 4) + tx * 4
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_slots + fx.Int64(row) * (4 * H * 2), num_records_bytes=4 * H * 2
             )
             vals = [
                 bf16x8(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sr,
                             col + k * (H // 2),
                             vec_width=4,
@@ -99,17 +99,17 @@ def compile_slots4_only_stage_rows_int8(
             q0 = bs[0] | (bs[1] << 8) | (bs[2] << 16) | (bs[3] << 24)
             q1 = bs[4] | (bs[5] << 8) | (bs[6] << 16) | (bs[7] << 24)
 
-            dst_row = buffer_ops.create_buffer_resource_from_addr(
+            dst_row = bo.create_buffer_resource_from_addr(
                 arg_dst + fx.Int64(row) * INT8_ROWB, num_records_bytes=INT8_ROWB
             )
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 Vec.from_elements([q0, q1], fx.Int32), dst_row, p * 512 + tx * 2
             )
             s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8) * 4, s16))
             s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8 + 4) * 4, s16))
             s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
             vw = p * 4 + w_in_p
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 s_dw, dst_row, fx.Int32(Q_DW) + vw * 8 + lane, mask=lane < 8
             )
             piece = piece + WGS

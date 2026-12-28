@@ -10,7 +10,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T as _T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _asm_void,
     _lds_ptr_t,
@@ -43,7 +43,7 @@ class _Buf:
         return fx.add_offset(self.base_ptr, self.byte_off)
 
 
-_gep = buffer_ops.get_element_ptr
+_gep = bo.get_element_ptr
 
 
 def _swizzled_col(row, col):
@@ -325,12 +325,12 @@ class ScaleGatherMoE:
         self.row_i32 = (K // 256) * 64  # i32 per 32-row group (32 rows x K/32 bytes)
         self.wave_id = wave_id
         self.a_rsrc = fx.as_ir_value(
-            buffer_ops.create_buffer_resource(
+            bo.create_buffer_resource(
                 a_scale, max_size=False, num_records_bytes=a_scale_bytes
             )
         )
         self.b_rsrc = fx.as_ir_value(
-            buffer_ops.create_buffer_resource(
+            bo.create_buffer_resource(
                 b_scale, max_size=False, num_records_bytes=b_scale_bytes
             )
         )

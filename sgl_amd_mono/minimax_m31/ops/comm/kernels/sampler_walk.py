@@ -23,7 +23,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import _i32, _log_normal, _lshr, _swap
 from ..owner_exchange import FLAG_BYTES
@@ -160,25 +160,25 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
         tok_raw = fx.Int64(tok_ptr[safe_r * i32_tok_stride]).to(I)
         tok = ((tok_raw >= I(0)) & (tok_raw < I(V_TOTAL))).select(tok_raw, I(0))
 
-        w1r = buffer_ops.create_buffer_resource_from_addr(
+        w1r = bo.create_buffer_resource_from_addr(
             arg_w1, num_records_bytes=V_TOTAL * R * 2
         )
         xv = [
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     w1r, tok * 128 + k * 16 + q * 4, vec_width=4, dtype=I, mask=valid_r
                 )
             )
             for k in range_constexpr(8)
         ]
 
-        wr = buffer_ops.create_buffer_resource_from_addr(
+        wr = bo.create_buffer_resource_from_addr(
             arg_w2, num_records_bytes=V_SHARD * R * 2
         )
-        br = buffer_ops.create_buffer_resource_from_addr(
+        br = bo.create_buffer_resource_from_addr(
             arg_base, num_records_bytes=MAX_BS * i32_base_stride * 2
         )
-        cr = buffer_ops.create_buffer_resource_from_addr(
+        cr = bo.create_buffer_resource_from_addr(
             arg_corr if const_expr(store_logits) else arg_base,
             num_records_bytes=MAX_BS
             * (i32_corr_stride if const_expr(store_logits) else i32_base_stride)
@@ -189,10 +189,10 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
         safe_t = F(1.0)
         off32 = I(0)
         if const_expr(sample):
-            tr = buffer_ops.create_buffer_resource_from_addr(
+            tr = bo.create_buffer_resource_from_addr(
                 arg_temp, num_records_bytes=MAX_BS * 4
             )
-            temp = F(buffer_ops.buffer_load(tr, safe_r, vec_width=1, dtype=F))
+            temp = F(bo.buffer_load(tr, safe_r, vec_width=1, dtype=F))
             use_noise = valid_r & (temp != F(0.0))
             safe_t = use_noise.select(temp, F(1.0))
             off_ptr = fx.inttoptr(
@@ -218,7 +218,7 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
                 col0 = n0 + q * 4
                 wv = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             wr, wi * 128 + k * 16 + q * 4, vec_width=4, dtype=I
                         )
                     )
@@ -241,7 +241,7 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
                     )
                 # Load 4 consecutive bf16 base_logits for (safe_r, col0..col0+3)
                 b_raw = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         br,
                         base_row_dw + (col0 // 2),
                         vec_width=2,
@@ -257,7 +257,7 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
                 ]
                 corr_bf = Vec.from_elements(corr_f32, F).to(fx.BFloat16)
                 if const_expr(store_logits):
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         corr_bf.bitcast(I), cr, corr_row_dw + (col0 // 2), mask=valid_r
                     )
                 vals = [fx.BFloat16(corr_bf[j]).to(F) for j in range_constexpr(4)]
@@ -300,14 +300,14 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
                 wv_s = I(smem.val[w * MAX_BS + tx]).bitcast(F)
                 wi_s = I(smem.idx[w * MAX_BS + tx])
                 rv, ri = _comb(rv, ri, wv_s, wi_s)
-            vr = buffer_ops.create_buffer_resource_from_addr(
+            vr = bo.create_buffer_resource_from_addr(
                 arg_wg_val, num_records_bytes=MAX_BS * GRID_WGS * 4
             )
-            ir = buffer_ops.create_buffer_resource_from_addr(
+            ir = bo.create_buffer_resource_from_addr(
                 arg_wg_idx, num_records_bytes=MAX_BS * GRID_WGS * 4
             )
-            buffer_ops.buffer_store(rv.bitcast(I), vr, tx * GRID_WGS + bid)
-            buffer_ops.buffer_store(ri, ir, tx * GRID_WGS + bid)
+            bo.buffer_store(rv.bitcast(I), vr, tx * GRID_WGS + bid)
+            bo.buffer_store(ri, ir, tx * GRID_WGS + bid)
 
     @flyc.jit
     def launch(
@@ -392,10 +392,10 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         lane = tx % 64
         wave = I(fx.rocdl.readfirstlane(T.i32, tx // 64))
         smem = fx.SharedAllocator().allocate(Shared).peek()
-        vr = buffer_ops.create_buffer_resource_from_addr(
+        vr = bo.create_buffer_resource_from_addr(
             arg_wg_val, num_records_bytes=GRID_WGS * MAX_BS * 4
         )
-        ir = buffer_ops.create_buffer_resource_from_addr(
+        ir = bo.create_buffer_resource_from_addr(
             arg_wg_idx, num_records_bytes=GRID_WGS * MAX_BS * 4
         )
 
@@ -404,11 +404,9 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         for b in range_constexpr(MAX_BS):
             if I(b) < i32_bs:
                 v = I(
-                    buffer_ops.buffer_load(vr, b * GRID_WGS + tx, vec_width=1, dtype=I)
+                    bo.buffer_load(vr, b * GRID_WGS + tx, vec_width=1, dtype=I)
                 ).bitcast(F)
-                ix = I(
-                    buffer_ops.buffer_load(ir, b * GRID_WGS + tx, vec_width=1, dtype=I)
-                )
+                ix = I(bo.buffer_load(ir, b * GRID_WGS + tx, vec_width=1, dtype=I))
                 for m in (1, 2, 4, 8):
                     ov = _xor_lane(v.bitcast(I), m, up16).bitcast(F)
                     oi = _xor_lane(ix, m, up16)
@@ -426,7 +424,7 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
 
         seq = I(counter[0]) + I(1)
         slot = fx.Int64((seq - I(1)) & I(1)) * SLOT_BYTES
-        my_slot = buffer_ops.create_buffer_resource_from_addr(
+        my_slot = bo.create_buffer_resource_from_addr(
             _sel4(i32_rank, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
         )
         if tx < i32_bs:
@@ -437,15 +435,15 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
                 wi_s = I(smem.idx[tx * 4 + w])
                 rv, ri = _comb(rv, ri, wv_s, wi_s)
             pair = Vec.from_elements([rv.bitcast(I), ri], I)
-            buffer_ops.buffer_store(pair, my_slot, tx * 2, cache_modifier=SYS)
+            bo.buffer_store(pair, my_slot, tx * 2, cache_modifier=SYS)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
 
         if tx == I(0):
-            fr = buffer_ops.create_buffer_resource_from_addr(
+            fr = bo.create_buffer_resource_from_addr(
                 _sel4(i32_rank, f0, f1, f2, f3), num_records_bytes=4
             )
-            buffer_ops.buffer_store(seq, fr, 0, cache_modifier=SYS)
+            bo.buffer_store(seq, fr, 0, cache_modifier=SYS)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
 
@@ -462,37 +460,29 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")
 
         if tx < i32_bs:
-            pr0 = buffer_ops.create_buffer_resource_from_addr(
+            pr0 = bo.create_buffer_resource_from_addr(
                 p0 + slot, num_records_bytes=SLOT_BYTES
             )
-            pr1 = buffer_ops.create_buffer_resource_from_addr(
+            pr1 = bo.create_buffer_resource_from_addr(
                 p1 + slot, num_records_bytes=SLOT_BYTES
             )
-            pr2 = buffer_ops.create_buffer_resource_from_addr(
+            pr2 = bo.create_buffer_resource_from_addr(
                 p2 + slot, num_records_bytes=SLOT_BYTES
             )
-            pr3 = buffer_ops.create_buffer_resource_from_addr(
+            pr3 = bo.create_buffer_resource_from_addr(
                 p3 + slot, num_records_bytes=SLOT_BYTES
             )
             d0 = Vec(
-                buffer_ops.buffer_load(
-                    pr0, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS
-                )
+                bo.buffer_load(pr0, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS)
             )
             d1 = Vec(
-                buffer_ops.buffer_load(
-                    pr1, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS
-                )
+                bo.buffer_load(pr1, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS)
             )
             d2 = Vec(
-                buffer_ops.buffer_load(
-                    pr2, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS
-                )
+                bo.buffer_load(pr2, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS)
             )
             d3 = Vec(
-                buffer_ops.buffer_load(
-                    pr3, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS
-                )
+                bo.buffer_load(pr3, tx * 2, vec_width=2, dtype=I, cache_modifier=SYS)
             )
             bv, bi = _comb(I(d0[0]).bitcast(F), I(d0[1]), I(d1[0]).bitcast(F), I(d1[1]))
             bv, bi = _comb(bv, bi, I(d2[0]).bitcast(F), I(d2[1]))

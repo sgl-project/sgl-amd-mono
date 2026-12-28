@@ -11,7 +11,7 @@ from flydsl.expr import range_constexpr
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32
 from .shared import _permlane_swap
 
@@ -129,27 +129,19 @@ def _load_page(
 ):
     """This lane's 19 NVFP4 dwords of ``page``: K rows st = 0, 1 (4 + 4), their scales (1), V dims 8 n + dt (8), the
     scales of their keys (2)."""
-    pr = buffer_ops.create_buffer_resource_from_addr(
+    pr = bo.create_buffer_resource_from_addr(
         arg_cache + fx.Int64(page) * fx.Int64(i32_page_byte),
         num_records_bytes=i32_page_byte,
     )
     raw = []
     for st in range_constexpr(2):
-        kd = fx.Vector(
-            buffer_ops.buffer_load(pr, k_load[st], vec_width=4, dtype=fx.Int32)
-        )
+        kd = fx.Vector(bo.buffer_load(pr, k_load[st], vec_width=4, dtype=fx.Int32))
         raw += [kd[i] for i in range_constexpr(4)]
-    raw.append(
-        fx.Int32(buffer_ops.buffer_load(pr, k_scale_load, vec_width=1, dtype=fx.Int32))
-    )
+    raw.append(fx.Int32(bo.buffer_load(pr, k_scale_load, vec_width=1, dtype=fx.Int32)))
     for h in range_constexpr(2):
-        vd = fx.Vector(
-            buffer_ops.buffer_load(pr, v_load + 4 * h, vec_width=4, dtype=fx.Int32)
-        )
+        vd = fx.Vector(bo.buffer_load(pr, v_load + 4 * h, vec_width=4, dtype=fx.Int32))
         raw += [vd[i] for i in range_constexpr(4)]
-    vs = fx.Vector(
-        buffer_ops.buffer_load(pr, v_scale_load, vec_width=2, dtype=fx.Int32)
-    )
+    vs = fx.Vector(bo.buffer_load(pr, v_scale_load, vec_width=2, dtype=fx.Int32))
     raw += [vs[i] for i in range_constexpr(2)]
     return raw
 
@@ -231,18 +223,18 @@ def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack):
             dws.append(dst.bitcast(fx.Int32)[0])
         row_dw = i32_H * (PACK_ROW_PER_HEAD // 4)
         pack_bytes = fx.Int64(i32_T) * fx.Int64(i32_H) * PACK_ROW_PER_HEAD
-        packr = buffer_ops.create_buffer_resource_from_addr(
+        packr = bo.create_buffer_resource_from_addr(
             arg_pack, num_records_bytes=pack_bytes
         )
         p_row = tok * row_dw + (kvh * HG + n) * (D // 4) + g * 8
         for h in range_constexpr(2):
             val = Vec.from_elements(dws[4 * h : 4 * h + 4], fx.Int32)
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 val, packr, p_row + h * 4, mask=tok < i32_T, cache_modifier=2
             )
         # the head's four scale bytes: one dword after the codes
         sdw = _xlane4_or(sb.to(fx.Int32) << (g * 8))
-        buffer_ops.buffer_store(
+        bo.buffer_store(
             sdw,
             packr,
             tok * row_dw + i32_H * (D // 4) + kvh * HG + n,
@@ -250,11 +242,11 @@ def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack):
             cache_modifier=2,
         )
     else:
-        outr = buffer_ops.create_buffer_resource_from_addr(
+        outr = bo.create_buffer_resource_from_addr(
             arg_out,
             num_records_bytes=fx.Int64(i32_T) * fx.Int64(i32_H) * (D * 2),
         )
         o_row = (tok * i32_H + kvh * HG + n) * (D // 2) + g * 16
         for e in range_constexpr(4):
             val = Vec.from_elements(words[e], fx.Int32)
-            buffer_ops.buffer_store(val, outr, o_row + e * 4, mask=tok < i32_T)
+            bo.buffer_store(val, outr, o_row + e * 4, mask=tok < i32_T)

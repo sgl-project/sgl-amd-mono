@@ -18,7 +18,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -159,13 +159,11 @@ def compile_router_gemm(
             x16 = view16(smem.x, 2 * NW * X_SLOT * 4)
             atom16 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
             atom8 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=E * H * 4
-            )
-            xr = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=E * H * 4)
+            xr = bo.create_buffer_resource_from_addr(
                 arg_x, num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_sx * 2)
             )
-            pr = buffer_ops.create_buffer_resource_from_addr(
+            pr = bo.create_buffer_resource_from_addr(
                 arg_p, num_records_bytes=fx.Int64(i32_m) * (split_k * E * 4)
             )
             k_base = s * KC
@@ -181,7 +179,7 @@ def compile_router_gemm(
                     row = t0 + lane % MT
                     xl.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 xr,
                                 (
                                     row * i32_sx
@@ -203,7 +201,7 @@ def compile_router_gemm(
                     row = t0 + r
                     xl.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 xr,
                                 (row * i32_sx + k_base + st * block_k + kp * 8) >> 1,
                                 vec_width=4,
@@ -236,7 +234,7 @@ def compile_router_gemm(
                 for it in range_constexpr(W_PIECES):
                     wl.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 wr,
                                 w_offset(it, st),
                                 vec_width=4,
@@ -329,7 +327,7 @@ def compile_router_gemm(
                 base = (m * split_k + s) if const_expr(token_major) else (s * i32_m + m)
                 for group in range_constexpr(NACC // 4):
                     n = nbg * NB + group * 8 + q * 4
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(out[4 * group : 4 * group + 4], fx.Float32),
                         pr,
                         base * E + n,

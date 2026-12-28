@@ -11,7 +11,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -109,12 +109,12 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
             part = smem.part.ptr
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=REG_MAX_ROWS * 4
             )
             e = (
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         cr, rw0, vec_width=1, dtype=fx.Int32, cache_modifier=0x10
                     )
                 )
@@ -133,12 +133,10 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
             m_s = (q4 == 0) | ((q4 == 1) & has1)
 
             def row(base, cm, m):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 return [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             rs,
                             (tx + 512 * h) * 4,
                             vec_width=4,
@@ -151,11 +149,9 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                 ]
 
             def store_row(vals, base, m, cm):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 for h in range_constexpr(2):
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         vals[h],
                         rs,
                         (tx + 512 * h) * 4,
@@ -167,10 +163,10 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                 row(arg_x + fx.Int64(rws[r]) * fx.Int64(i32_sx * 2), 0, oks[r])
                 for r in range_constexpr(R)
             ]
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
 
@@ -189,12 +185,12 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                 if const_expr(owned_res):
                     register_wait_reduced(mine, rw0, wave, e)
                     for r in range_constexpr(R):
-                        src_rs = buffer_ops.create_buffer_resource_from_addr(
+                        src_rs = bo.create_buffer_resource_from_addr(
                             sel4(c, *bs) + REG_RED_OFF + fx.Int64(j0 + r) * ROWB,
                             num_records_bytes=ROWB,
                         )
                         piece = Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 src_rs,
                                 p * 4,
                                 vec_width=4,
@@ -203,7 +199,7 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                                 cache_modifier=SYS,
                             )
                         )
-                        sc = buffer_ops.buffer_load(
+                        sc = bo.buffer_load(
                             src_rs,
                             fx.Int32(6144) + g_col,
                             vec_width=1,
@@ -211,14 +207,14 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                             mask=m_s & oks[r],
                             cache_modifier=SYS,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             piece,
                             qr,
                             _code_off(rws[r], p) // 4,
                             mask=m_q & oks[r],
                             cache_modifier=CODE_NT,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             sc,
                             sr,
                             _scale_off(rws[r], g_col),
@@ -242,21 +238,21 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                         part, s_list, wvf, i32_eps, lane, wave, odd, q4
                     )
                     for r in range_constexpr(R):
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             pieces[r],
                             qr,
                             _code_off(rws[r], p) // 4,
                             mask=m_q & oks[r],
                             cache_modifier=CODE_NT,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             scs[r],
                             sr,
                             _scale_off(rws[r], g_col),
                             mask=m_s & oks[r],
                             cache_modifier=CODE_NT,
                         )
-                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
+                bo.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
 
             if reducer:
                 rv = [
@@ -309,18 +305,18 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                         part, s_list, wvf, i32_eps, lane, wave, odd, q4
                     )
                     for r in range_constexpr(R):
-                        dst_rs = buffer_ops.create_buffer_resource_from_addr(
+                        dst_rs = bo.create_buffer_resource_from_addr(
                             mine + REG_RED_OFF + fx.Int64(j0 + r) * ROWB,
                             num_records_bytes=ROWB,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             pieces[r],
                             dst_rs,
                             p * 4,
                             mask=m_q & oks[r],
                             cache_modifier=SYS,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             scs[r],
                             dst_rs,
                             fx.Int32(6144) + g_col,
@@ -331,14 +327,14 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                     register_publish(*bs, me, rw0, wave, e, always)
                     for r in range_constexpr(R):
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             pieces[r],
                             qr,
                             _code_off(rws[r], p) // 4,
                             mask=m_q & oks[r],
                             cache_modifier=CODE_NT,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             scs[r],
                             sr,
                             _scale_off(rws[r], g_col),
@@ -364,21 +360,21 @@ def compile_ar_mxfp8_reg_int8(rpw: int = 1, owned_res: bool = True):
                     )
                     for r in range_constexpr(R):
                         store_row(res_pks[r], arg_res + rowoffs[r], oks[r], 0)
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             pieces[r],
                             qr,
                             _code_off(rws[r], p) // 4,
                             mask=m_q & oks[r],
                             cache_modifier=CODE_NT,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             scs[r],
                             sr,
                             _scale_off(rws[r], g_col),
                             mask=m_s & oks[r],
                             cache_modifier=CODE_NT,
                         )
-                buffer_ops.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
+                bo.buffer_store(e, cr, rw0, mask=tx == 0, cache_modifier=0x10)
 
     @flyc.jit
     def launch_ar_mxfp8_reg_int8(
@@ -491,7 +487,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
             part = smem.part.ptr
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=STM_MAX_ROWS * 4
             )
             has1 = tx < 256
@@ -506,12 +502,10 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
             m_s = (q4 == 0) | ((q4 == 1) & has1)
 
             def row(base, cm, m):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 return [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             rs,
                             offs[h],
                             vec_width=4,
@@ -524,11 +518,9 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                 ]
 
             def store_row(vs, base, m, cm):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 for h in range_constexpr(2):
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         vs[h],
                         rs,
                         offs[h],
@@ -539,7 +531,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
             def count(j):
                 return (
                     fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             cr,
                             rw0 + j * S,
                             vec_width=1,
@@ -592,10 +584,10 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
 
             rot = wave % (WORLD - 1)
             n_sub = fx.Int32(R // S)
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
 
@@ -625,12 +617,12 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            src_rs = buffer_ops.create_buffer_resource_from_addr(
+                            src_rs = bo.create_buffer_resource_from_addr(
                                 sel4(c, *bs) + STM_RED_OFF + fx.Int64(j0 + ri) * ROWB,
                                 num_records_bytes=ROWB,
                             )
                             piece = Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     src_rs,
                                     p * 4,
                                     vec_width=4,
@@ -639,7 +631,7 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                                     cache_modifier=SYS,
                                 )
                             )
-                            sc = buffer_ops.buffer_load(
+                            sc = bo.buffer_load(
                                 src_rs,
                                 fx.Int32(6144) + g_col,
                                 vec_width=1,
@@ -647,21 +639,21 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                                 mask=m_s & ok,
                                 cache_modifier=SYS,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 piece,
                                 qr,
                                 _code_off(rw, p) // 4,
                                 mask=m_q & ok,
                                 cache_modifier=CODE_NT,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 sc,
                                 sr,
                                 _scale_off(rw, g_col),
                                 mask=m_s & ok,
                                 cache_modifier=CODE_NT,
                             )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             ej,
                             cr,
                             rw0 + j * S,
@@ -690,21 +682,21 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                                 [bf16x8(res_pk[h]) for h in range_constexpr(2)],
                                 wvf,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 piece,
                                 qr,
                                 _code_off(rw, p) // 4,
                                 mask=m_q & ok,
                                 cache_modifier=CODE_NT,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 sc,
                                 sr,
                                 _scale_off(rw, g_col),
                                 mask=m_s & ok,
                                 cache_modifier=CODE_NT,
                             )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             ej,
                             cr,
                             rw0 + j * S,
@@ -765,14 +757,14 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                                     )
                                 )
                             piece, sc = _norm_quant_one(part, vals, wvf)
-                            dst_rs = buffer_ops.create_buffer_resource_from_addr(
+                            dst_rs = bo.create_buffer_resource_from_addr(
                                 mine + STM_RED_OFF + fx.Int64(j0 + ri) * ROWB,
                                 num_records_bytes=ROWB,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 piece, dst_rs, p * 4, mask=m_q & ok, cache_modifier=SYS
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 sc,
                                 dst_rs,
                                 fx.Int32(6144) + g_col,
@@ -790,14 +782,14 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
                             store_row(res_pks[r], arg_res + fx.Int64(rw) * ROWB, ok, 0)
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 pieces[r],
                                 qr,
                                 _code_off(rw, p) // 4,
                                 mask=m_q & ok,
                                 cache_modifier=CODE_NT,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 scs[r],
                                 sr,
                                 _scale_off(rw, g_col),
@@ -869,21 +861,21 @@ def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
                                 [bf16x8(res_pks[r][h]) for h in range_constexpr(2)],
                                 wvf,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 piece,
                                 qr,
                                 _code_off(rw, p) // 4,
                                 mask=m_q & ok,
                                 cache_modifier=CODE_NT,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 sc,
                                 sr,
                                 _scale_off(rw, g_col),
                                 mask=m_s & ok,
                                 cache_modifier=CODE_NT,
                             )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         ej,
                         cr,
                         rw0 + j * S,

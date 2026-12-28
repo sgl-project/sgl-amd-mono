@@ -20,7 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 
@@ -72,17 +72,13 @@ def compile_router_topk(split_k: int, tokens_per_wave: int):
         lane = tx % 64
         t0 = pid * tpw
         if t0 < i32_m:
-            pr = buffer_ops.create_buffer_resource_from_addr(
+            pr = bo.create_buffer_resource_from_addr(
                 arg_part, num_records_bytes=i64_part_bytes
             )
-            br = buffer_ops.create_buffer_resource_from_addr(
-                arg_bias, num_records_bytes=E * 4
-            )
+            br = bo.create_buffer_resource_from_addr(arg_bias, num_records_bytes=E * 4)
             out_bytes = fx.Int64(i32_m) * fx.Int64(i32_stk) * 4
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=out_bytes
-            )
-            ir = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=out_bytes)
+            ir = bo.create_buffer_resource_from_addr(
                 arg_ids, num_records_bytes=out_bytes
             )
             if const_expr(tpw == 1):
@@ -101,7 +97,7 @@ def compile_router_topk(split_k: int, tokens_per_wave: int):
             with written_order():
                 parts = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             pr,
                             base + k * i32_sk,
                             vec_width=width,
@@ -112,7 +108,7 @@ def compile_router_topk(split_k: int, tokens_per_wave: int):
                     for k in range_constexpr(S)
                 ]
                 bias = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         br, lh * 4, vec_width=4, dtype=fx.Float32, mask=lh < 32
                     )
                 )
@@ -191,8 +187,8 @@ def compile_router_topk(split_k: int, tokens_per_wave: int):
             keep = lh < K
             if const_expr(tpw == 2):
                 keep = keep & (t < i32_m)
-            buffer_ops.buffer_store(out_val * factor, wr, off, mask=keep)
-            buffer_ops.buffer_store(out_id, ir, off, mask=keep)
+            bo.buffer_store(out_val * factor, wr, off, mask=keep)
+            bo.buffer_store(out_id, ir, off, mask=keep)
 
     @flyc.jit
     def launch_router_topk_mxfp4_moe(

@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import bf16x8, pk_bf16
 
 SOURCES = kernel_sources(__name__)
@@ -38,11 +38,11 @@ def compile_slots4_stage_rows():
         i32_rows: fx.Int32,
     ):
         call = fx.Int32(counter[0])
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        dst = bo.create_buffer_resource_from_addr(
             arg_pool + fx.Int64(call & 1) * i64_stride,
             num_records_bytes=fx.Int64(i32_rows) * H * 2,
         )
-        hr = buffer_ops.create_buffer_resource_from_addr(
+        hr = bo.create_buffer_resource_from_addr(
             arg_shared, num_records_bytes=fx.Int64(i32_rows) * H * 2
         )
         piece = fx.block_idx.x
@@ -50,28 +50,26 @@ def compile_slots4_stage_rows():
             row = piece // 3
             col = (piece % 3) * (NT * 4) + fx.thread_idx.x * 4
             off = piece * (NT * 4) + fx.thread_idx.x * 4
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_slots + fx.Int64(row) * (4 * H * 2), num_records_bytes=4 * H * 2
             )
             vals = [
                 bf16x8(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sr, col + k * (H // 2), vec_width=4, dtype=fx.Int32
                         )
                     )
                 )
                 for k in range_constexpr(4)
             ]
-            shared = bf16x8(
-                Vec(buffer_ops.buffer_load(hr, off, vec_width=4, dtype=fx.Int32))
-            )
+            shared = bf16x8(Vec(bo.buffer_load(hr, off, vec_width=4, dtype=fx.Int32)))
             acc = [
                 (((vals[0][j] + vals[1][j]) + vals[2][j]) + vals[3][j]) + shared[j]
                 for j in range_constexpr(8)
             ]
             packed = [pk_bf16(acc[2 * j], acc[2 * j + 1]) for j in range_constexpr(4)]
-            buffer_ops.buffer_store(Vec.from_elements(packed, fx.Int32), dst, off)
+            bo.buffer_store(Vec.from_elements(packed, fx.Int32), dst, off)
             piece = piece + WGS
 
     @flyc.jit

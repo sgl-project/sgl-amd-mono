@@ -31,7 +31,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _global_i32_ptr, _maxf_nn, _pack8
 from .shared import _mfma_fp8_16x16x128, _perm
 
@@ -105,9 +105,7 @@ def page_lookup(arg_bt, bt_row, end):
 
     def page_of(blk):
         bi = (blk < end).select(blk, end - 1)
-        p = buffer_ops.get_element_ptr(
-            bt, byte_offset=_ir((bt_row + bi) * 4), elem_type=T.i8
-        )
+        p = bo.get_element_ptr(bt, byte_offset=_ir((bt_row + bi) * 4), elem_type=T.i8)
         return fx.Int32(llvm.LoadOp(T.i32, p, alignment=4, invariant=True).result)
 
     return page_of
@@ -231,10 +229,10 @@ def compile_score_prefill(heads: int):
             blk1e = blk0 + seg_len
             blk1 = (blk1e < nblk).select(blk1e, nblk)
             if blk0 < blk1:
-                qr = buffer_ops.create_buffer_resource_from_addr(
+                qr = bo.create_buffer_resource_from_addr(
                     arg_q, num_records_bytes=fx.Int64(i32_total_q) * (H * ROW_BYTES)
                 )
-                sr = buffer_ops.create_buffer_resource_from_addr(
+                sr = bo.create_buffer_resource_from_addr(
                     arg_score,
                     num_records_bytes=(
                         fx.Int64(i32_hs) * (H - 1)
@@ -256,7 +254,7 @@ def compile_score_prefill(heads: int):
                 scale_voff = PAGE_CODES + wave * 256 + lane * 4
 
                 def dma_raw(page, st):
-                    kr = buffer_ops.create_buffer_resource_from_addr(
+                    kr = bo.create_buffer_resource_from_addr(
                         arg_kv + fx.Int64(page) * i64_page_stride,
                         num_records_bytes=PAGE_BYTES,
                     )
@@ -319,7 +317,7 @@ def compile_score_prefill(heads: int):
                     halves = []
                     for h in range_constexpr(2):
                         d = Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 qr,
                                 (qrow + h * 64 + q16 * 16) // 4,
                                 vec_width=4,
@@ -505,7 +503,7 @@ def compile_score_prefill(heads: int):
                     def store_now(vals, off, valid):
                         """16 B per row (single dwords for a partial tail)."""
                         if full:
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 fx.Vector.from_elements(vals, fx.Float32),
                                 sr,
                                 off,
@@ -513,7 +511,7 @@ def compile_score_prefill(heads: int):
                             )
                         else:
                             for j in range_constexpr(GROUP):
-                                buffer_ops.buffer_store(
+                                bo.buffer_store(
                                     vals[j], sr, off + j, mask=valid & (g0 + j < blk1)
                                 )
 
@@ -524,7 +522,7 @@ def compile_score_prefill(heads: int):
                             fx.copy(
                                 lds_atom, fx.slice(stage16, (None, stage_tile(k, h))), t
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 Vec(t.load()),
                                 sr,
                                 off - (pos - k) * GROUP,

@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _i32_max
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
@@ -104,27 +104,27 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
         lds = fx.SharedAllocator().allocate(Shared).peek()
         lds_base = fx.Int32(fx.ptrtoint(lds.a_lds.ptr))
         q4st_base = fx.Int32(fx.ptrtoint(lds.q4_lds.ptr)) + wave * Q4ST_WAVE_B
-        y_rsrc = buffer_ops.create_buffer_resource(
+        y_rsrc = bo.create_buffer_resource(
             Y, max_size=False, num_records_bytes=n_rows * (H * 2)
         )
-        w_rsrc = buffer_ops.create_buffer_resource(W, max_size=True)
-        q4_rsrc = buffer_ops.create_buffer_resource(
+        w_rsrc = bo.create_buffer_resource(W, max_size=True)
+        q4_rsrc = bo.create_buffer_resource(
             Q4, max_size=False, num_records_bytes=n_rows * (H // 2)
         )
-        s4_rsrc = buffer_ops.create_buffer_resource(
+        s4_rsrc = bo.create_buffer_resource(
             S4, max_size=False, num_records_bytes=n_rows * SROW_B
         )
         if const_expr(shared):
-            q8_rsrc = buffer_ops.create_buffer_resource(
+            q8_rsrc = bo.create_buffer_resource(
                 Q8, max_size=False, num_records_bytes=n_rows * H
             )
             scale_rows = n_rows
             if const_expr(not row_scales):
                 scale_rows = (n_rows + 31) // 32 * 32
-            s8_rsrc = buffer_ops.create_buffer_resource(
+            s8_rsrc = bo.create_buffer_resource(
                 S8, max_size=False, num_records_bytes=scale_rows * SROW_B
             )
-        l_rsrc = buffer_ops.create_buffer_resource(
+        l_rsrc = bo.create_buffer_resource(
             LOGITS, max_size=False, num_records_bytes=n_rows * (K_SPLIT * E * 4)
         )
         # the A pieces this lane stages: piece p = tx + j * N_THREADS -> row p // SEGS, segment p % SEGS
@@ -159,7 +159,7 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
             """This lane's staged pieces of chunk ``c`` (global -> registers); none past the CTA's last chunk."""
             k_dw = c * (KC * 16)
             return [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     y_rsrc,
                     piece_gdw[j] + k_dw,
                     vec_width=4,
@@ -179,7 +179,7 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
             k_dw = c * (KC * 16) * 2 * E
             return [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         w_rsrc,
                         b_row_dw + k_dw + kt * 32 * E + hf * 256,
                         vec_width=4,
@@ -259,7 +259,7 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
                         z, _as_f32(b << 16), _as_f32(b & fx.Int32(-65536)), scale8, True
                     )
                     pk8.append(z)
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements(pk8, fx.Int32),
                     q8_rsrc,
                     (qrow * H + grp * 32 + g * 8) // 4,
@@ -277,7 +277,7 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
                     )
                 # The separate scale shuffle reads zero outside the valid input rows.
                 e8 = (qrow < n_rows).select(e8, fx.Int32(0))
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     e8.to(fx.Int8),
                     s8_rsrc,
                     scale_off,
@@ -317,7 +317,7 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
                     v = v | (sb_acc[4 * w4 + j] << (8 * j))
                 words.append(v)
             sb_acc.clear()
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 Vec.from_elements(words, fx.Int32).ir_value()
                 if len(words) > 1
                 else words[0],
@@ -334,7 +334,7 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
                 v4 = _lds_load_vec(
                     q4st_base + (ps * RPP + rq) * Q4ST_ROW_B + (lane % QB) * 16, 4
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     v4,
                     q4_rsrc,
                     (row0 + wave * 16 + ps * RPP + rq) * (H // 2)
@@ -426,7 +426,7 @@ def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
             for i in range_constexpr(4):
                 row = row0 + rt * 16 + g * 4 + i
                 # Mask excess rows: buffer bounds alone include the next K slice.
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     fx.Float32(out[i]),
                     l_rsrc,
                     (khalf * n_rows + row) * E + wave * 16 + r16,

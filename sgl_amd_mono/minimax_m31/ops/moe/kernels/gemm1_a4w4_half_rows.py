@@ -18,7 +18,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _g2s_thunks, _riffle, wait_barrier
 from ...common.warm_up import launcher
 from ..tile_map import CLAIM_COUNTERS
@@ -158,20 +158,20 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
         wave_i = wave_id // 2
         wave_j = wave_id % 2
 
-        ids_rsrc = buffer_ops.create_buffer_resource(
+        ids_rsrc = bo.create_buffer_resource(
             sorted_ids, max_size=False, num_records_bytes=num_m_blocks * (BLOCK_M * 4)
         )
-        eid_rsrc = buffer_ops.create_buffer_resource(
+        eid_rsrc = bo.create_buffer_resource(
             sorted_expert_ids, max_size=False, num_records_bytes=num_m_blocks * 4
         )
         # tile_map[grid_size] = valid entries; XCD x (workgroup w runs on XCD w % 8) claims its run [x * per_xcd,
         # min((x + 1) * per_xcd, valid)) through tile_map[grid_size - CLAIM_COUNTERS + x] (-1 from the tile map)
-        tm_rsrc = buffer_ops.create_buffer_resource(
+        tm_rsrc = bo.create_buffer_resource(
             tile_map_t, max_size=False, num_records_bytes=(grid_size + 1) * 4
         )
         xcd = bx % N_XCDS
         n_valid = fx.Int32(
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 tm_rsrc, grid_size, vec_width=1, dtype=fx.Int32, is_scalar=True
             )
         )
@@ -188,7 +188,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
             t = c + fx.Int32(1)
             ok = t < run_n
             e = fx.Int32(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     tm_rsrc,
                     ok.select(run_lo + t, fx.Int32(0)),
                     vec_width=1,
@@ -201,7 +201,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
         def _expert_of(entry):
             tile_i = (entry >= 0).select(entry >> N_BITS, fx.Int32(0))
             return fx.Int32(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     eid_rsrc, tile_i, vec_width=1, dtype=fx.Int32, is_scalar=True
                 )
             )
@@ -215,7 +215,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                     row = lane_id // 8 + wave_id * 8 + rnd * (_N_WAVES * 8)
                     col = (lane_id % 8) * 16
                     sid = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             ids_rsrc,
                             m_base + half * LDS_BLOCK_M + row,
                             vec_width=1,
@@ -269,10 +269,10 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                     B_HALF_GROUPS,
                 )
                 self.scale_gather.set_wave_base(self.m_base, group0 * fx.Int32(32))
-                a_rsrc = buffer_ops.create_buffer_resource(
+                a_rsrc = bo.create_buffer_resource(
                     A, max_size=False, num_records_bytes=n_tokens * K_BYTES * live
                 )
-                b_rsrc = buffer_ops.create_buffer_resource(
+                b_rsrc = bo.create_buffer_resource(
                     W13,
                     max_size=False,
                     num_records_bytes=fx.Int32(W_BYTES) * live,
@@ -322,10 +322,10 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
             """LDS claim word i <- v (thread 0 hands a claimed index to the waves)."""
             claim_slot[i] = v
 
-        out_rsrc = buffer_ops.create_buffer_resource(
+        out_rsrc = bo.create_buffer_resource(
             OUT_Q, max_size=False, num_records_bytes=num_m_blocks * (BLOCK_M * (I // 2))
         )
-        osc_rsrc = buffer_ops.create_buffer_resource(
+        osc_rsrc = bo.create_buffer_resource(
             OUT_scale,
             max_size=False,
             num_records_bytes=num_m_blocks * (BLOCK_M * SCALE_COLS_OUT),
@@ -823,7 +823,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                             col = col_base + (2 * p + (g % 2)) * 16 + (g // 2) * 8
                             stores.append(
                                 functools.partial(
-                                    buffer_ops.buffer_store,
+                                    bo.buffer_store,
                                     pa | (pb << 16),
                                     out_rsrc,
                                     row * (I // 2) + col // 2,
@@ -839,7 +839,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
                         pair16 = fx.Int32(pair).to(fx.Int16)
                         stores.append(
                             functools.partial(
-                                buffer_ops.buffer_store,
+                                bo.buffer_store,
                                 pair16,
                                 osc_rsrc,
                                 blk * 256 + sc_in_block,
@@ -900,7 +900,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
             prev_mb = fx.Int32(-1)
             while entry >= 0:
                 sid128 = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         ids_rsrc,
                         (entry >> N_BITS) * BLOCK_M + BLOCK_M // 2,
                         vec_width=1,
@@ -924,7 +924,7 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
         else:
             while entry >= 0:
                 sid128 = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         ids_rsrc,
                         (entry >> N_BITS) * BLOCK_M + BLOCK_M // 2,
                         vec_width=1,

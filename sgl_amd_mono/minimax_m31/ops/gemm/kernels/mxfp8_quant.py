@@ -32,7 +32,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _amax_bf16, _e8m0_bf16, _i32_max, _quant_bf16, _raw
 from .decode import W_CACHE_MOD
 
@@ -112,13 +112,13 @@ def compile_mxfp8_quant(
             tile = bx  # the workgroup's tile, this wave's rows wrow .. wrow + rpw
             wrow = wave * rpw
         mb, kb = tile // KB, tile % KB
-        x_rsrc = buffer_ops.create_buffer_resource(
+        x_rsrc = bo.create_buffer_resource(
             X, max_size=False, num_records_bytes=i32_m * (2 * K)
         )
-        q_rsrc = buffer_ops.create_buffer_resource(
+        q_rsrc = bo.create_buffer_resource(
             Q, max_size=False, num_records_bytes=q_rows * K
         )
-        s_rsrc = buffer_ops.create_buffer_resource(
+        s_rsrc = bo.create_buffer_resource(
             S, max_size=False, num_records_bytes=n_tiles * 256
         )
         row0 = (
@@ -149,7 +149,7 @@ def compile_mxfp8_quant(
 
         raw = [
             [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     x_rsrc,
                     x_dw,
                     vec_width=4,
@@ -170,7 +170,7 @@ def compile_mxfp8_quant(
                     q_addr = q_off + t * 4096 + (row // 16) * (16 * K) + (row % 16) * 16
                 else:
                     q_addr = q_off + (t * 256 + j * (2 * K))
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     _quant_bf16(vals, scale),
                     q_rsrc,
                     q_addr,
@@ -190,7 +190,7 @@ def compile_mxfp8_quant(
             fx.gpu.barrier()
             if wave == 0:
                 s_val = fx.Int32(llvm.load(T.i32, lds_ptr(lane * 4), alignment=4))
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     s_val, s_rsrc, (tile * 64 + lane) * 4, offset_is_bytes=True
                 )
         else:
@@ -198,7 +198,7 @@ def compile_mxfp8_quant(
                 s_val = fx.Int32(
                     llvm.load(T.i32, lds_ptr(t * 256 + lane * 4), alignment=4)
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     s_val, s_rsrc, ((tile + t) * 64 + lane) * 4, offset_is_bytes=True
                 )
 

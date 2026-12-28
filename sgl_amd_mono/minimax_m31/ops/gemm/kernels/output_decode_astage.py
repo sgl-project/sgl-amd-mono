@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _global_swizzle
 from .four_wave import (
     G2SLoaderAsm,
@@ -70,19 +70,17 @@ def compile_mxfp8_gemm_n6144_k2048_astage():
         mi, ni = (idx % nm, idx // nm)
         ar, br = (mi * BM, ni * BN)
         sm = fx.SharedAllocator().allocate(Shared).peek()
-        a_r = buffer_ops.create_buffer_resource(
+        a_r = bo.create_buffer_resource(
             A, max_size=False, num_records_bytes=nm * BM * K
         )
-        w_r = buffer_ops.create_buffer_resource(
-            W, max_size=False, num_records_bytes=N * K
-        )
-        as_r = buffer_ops.create_buffer_resource(
+        w_r = bo.create_buffer_resource(W, max_size=False, num_records_bytes=N * K)
+        as_r = bo.create_buffer_resource(
             AS, max_size=False, num_records_bytes=(m + 31) // 32 * 32 * (K // 32)
         )
-        ws_r = buffer_ops.create_buffer_resource(
+        ws_r = bo.create_buffer_resource(
             WS, max_size=False, num_records_bytes=N * (K // 32)
         )
-        out_r = buffer_ops.create_buffer_resource(
+        out_r = bo.create_buffer_resource(
             C, max_size=False, num_records_bytes=m * N * 2
         )
         ag = G2SLoaderAsm(a_r, _global_swizzle(lane, wave, K, 2, True), 2, wave)
@@ -99,7 +97,7 @@ def compile_mxfp8_gemm_n6144_k2048_astage():
         for kind in range_constexpr(2):
             src = as_r if kind == 0 else ws_r
             group = ar // 32 if kind == 0 else br // 32
-            value = buffer_ops.buffer_load(
+            value = bo.buffer_load(
                 src,
                 group * SCB * 64 + wave * 256 + lane * 4,
                 vec_width=4,
@@ -136,7 +134,7 @@ def compile_mxfp8_gemm_n6144_k2048_astage():
             def load_w(kt):
                 return _pack8(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             w_r,
                             woff // 4,
                             vec_width=4,
@@ -146,7 +144,7 @@ def compile_mxfp8_gemm_n6144_k2048_astage():
                         )
                     ),
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             w_r,
                             woff // 4 + 256,
                             vec_width=4,
@@ -195,7 +193,7 @@ def compile_mxfp8_gemm_n6144_k2048_astage():
             for i in range_constexpr(NA):
                 row = ar + i * 16 + l16
                 col = br + wave * 16 + q16 * 4
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec(flat[i]).to(fx.BFloat16).bitcast(fx.Int32),
                     out_r,
                     (row * N + col) // 2,

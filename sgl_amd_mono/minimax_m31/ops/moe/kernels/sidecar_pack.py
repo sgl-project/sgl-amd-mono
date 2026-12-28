@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
 from .gemm1_prefill_h6144_i3072_persistent import _cvt_pk_fp4
@@ -52,36 +52,24 @@ def compile_sidecar_pack():
         n: fx.Int32,
     ):
         b = fx.block_idx.x * 256 + fx.thread_idx.x
-        q8r = buffer_ops.create_buffer_resource(
-            Q8, max_size=False, num_records_bytes=n * 32
-        )
-        s8r = buffer_ops.create_buffer_resource(S8, max_size=False, num_records_bytes=n)
-        s4r = buffer_ops.create_buffer_resource(S4, max_size=False, num_records_bytes=n)
-        q4r = buffer_ops.create_buffer_resource(
-            Q4, max_size=False, num_records_bytes=n * 16
-        )
-        mr = buffer_ops.create_buffer_resource(
-            MASK, max_size=False, num_records_bytes=n * 4
-        )
+        q8r = bo.create_buffer_resource(Q8, max_size=False, num_records_bytes=n * 32)
+        s8r = bo.create_buffer_resource(S8, max_size=False, num_records_bytes=n)
+        s4r = bo.create_buffer_resource(S4, max_size=False, num_records_bytes=n)
+        q4r = bo.create_buffer_resource(Q4, max_size=False, num_records_bytes=n * 16)
+        mr = bo.create_buffer_resource(MASK, max_size=False, num_records_bytes=n * 4)
         e8 = (
-            fx.Int32(buffer_ops.buffer_load(s8r, b, vec_width=1, dtype=fx.Int8)).to(
-                fx.Int32
-            )
+            fx.Int32(bo.buffer_load(s8r, b, vec_width=1, dtype=fx.Int8)).to(fx.Int32)
             & 255
         )
         e4 = (
-            fx.Int32(buffer_ops.buffer_load(s4r, b, vec_width=1, dtype=fx.Int8)).to(
-                fx.Int32
-            )
+            fx.Int32(bo.buffer_load(s4r, b, vec_width=1, dtype=fx.Int8)).to(fx.Int32)
             & 255
         )
         # unscaled FP8 values times the FP4 / FP8 scale ratio: midpoint comparisons stay normal for tiny bf16 values
         ratio = ((e4 - e8 + 127) << 23).bitcast(fx.Float32)
         mask = fx.Int32(0)
         for d in range_constexpr(4):
-            words = Vec(
-                buffer_ops.buffer_load(q8r, b * 8 + d * 2, vec_width=2, dtype=fx.Int32)
-            )
+            words = Vec(bo.buffer_load(q8r, b * 8 + d * 2, vec_width=2, dtype=fx.Int32))
             vals = []
             for w in range_constexpr(2):
                 for hi in (False, True):
@@ -92,12 +80,12 @@ def compile_sidecar_pack():
                     candidate, vals[j * 2], vals[j * 2 + 1], ratio, j
                 )
             direct = fx.Int32(
-                buffer_ops.buffer_load(q4r, b * 4 + d, vec_width=1, dtype=fx.Int32)
+                bo.buffer_load(q4r, b * 4 + d, vec_width=1, dtype=fx.Int32)
             )
             for j in range_constexpr(8):
                 diff = ((direct >> (j * 4)) & 15) != ((candidate >> (j * 4)) & 15)
                 mask = mask | diff.select(fx.Int32(1 << (d * 8 + j)), fx.Int32(0))
-        buffer_ops.buffer_store(mask, mr, b)
+        bo.buffer_store(mask, mr, b)
 
     @flyc.jit
     def launch_mxfp4_mxfp8_sidecar_pack_h6144(

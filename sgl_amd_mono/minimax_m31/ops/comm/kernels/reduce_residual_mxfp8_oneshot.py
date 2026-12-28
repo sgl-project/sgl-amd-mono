@@ -16,7 +16,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -107,14 +107,12 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
         part = smem.part.ptr
         bs = (arg_b0, arg_b1, arg_b2, arg_b3)
         mine = sel4(me, *bs)
-        cr = buffer_ops.create_buffer_resource_from_addr(
+        cr = bo.create_buffer_resource_from_addr(
             arg_cnt, num_records_bytes=MAX_ROWS * 4
         )
         e = (
             fx.Int32(
-                buffer_ops.buffer_load(
-                    cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True
-                )
+                bo.buffer_load(cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True)
             )
             + 1
         )
@@ -124,12 +122,10 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
         always = fx.Boolean(True)
 
         def row(base, cm, m):
-            rs = buffer_ops.create_buffer_resource_from_addr(
-                base, num_records_bytes=ROWB
-            )
+            rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
             return [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         rs,
                         offs[h],
                         vec_width=4,
@@ -148,11 +144,11 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
                 fx.Int64(ONE_OFF) + (fx.Int64(e & 1) * capacity + fx.Int64(rw)) * ROWB
             )
             local = row(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), 0, always)
-            stg = buffer_ops.create_buffer_resource_from_addr(
+            stg = bo.create_buffer_resource_from_addr(
                 mine + mycopy, num_records_bytes=ROWB
             )
             for h in range_constexpr(2):
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     local[h],
                     stg,
                     offs[h],
@@ -272,12 +268,12 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
         acc = wave_sum_lane63(seq_sum_sq(s[0] + s[1]))
         if lane == 63:
             part[wave] = acc
-        resr = buffer_ops.create_buffer_resource_from_addr(
+        resr = bo.create_buffer_resource_from_addr(
             arg_res + rowoff, num_records_bytes=ROWB
         )
         for h in range_constexpr(2):
             res = [pk_bf16(s[h][2 * n], s[h][2 * n + 1]) for n in range_constexpr(4)]
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 Vec.from_elements(res, fx.Int32),
                 resr,
                 offs[h],
@@ -312,10 +308,8 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
             fx.Int32,
         )
         pc = tx // 2 + odd.select(fx.Int32(256), fx.Int32(0))  # 16-column piece
-        qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=i64_q_bytes
-        )
-        buffer_ops.buffer_store(
+        qr = bo.create_buffer_resource_from_addr(arg_q, num_records_bytes=i64_q_bytes)
+        bo.buffer_store(
             piece,
             qr,
             _code_off(rw, pc) // 4,
@@ -326,10 +320,8 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
         q4 = lane % 4
         g = tx // 4 + (q4 == 1).select(fx.Int32(128), fx.Int32(0))
         sb = (q4 == 1).select(sbs[1], sbs[0])
-        sr = buffer_ops.create_buffer_resource_from_addr(
-            arg_s, num_records_bytes=i64_s_bytes
-        )
-        buffer_ops.buffer_store(
+        sr = bo.create_buffer_resource_from_addr(arg_s, num_records_bytes=i64_s_bytes)
+        bo.buffer_store(
             sb.to(fx.Int8),
             sr,
             _scale_off(rw, g),
@@ -339,7 +331,7 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
         if const_expr(registered):
             if lane < WORLD - 1:
                 _spin(mine, mine + wflag + fx.Int64(pl * 4), ready + 1)
-        buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
+        bo.buffer_store(e, cr, rw, mask=tx == 0)
 
     @flyc.jit
     def launch_ar_add_rmsnorm_mxfp8_oneshot(

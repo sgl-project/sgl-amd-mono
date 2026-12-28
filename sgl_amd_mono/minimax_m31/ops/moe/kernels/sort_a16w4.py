@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from ..sort import max_sorted_rows
@@ -94,13 +94,13 @@ def compile_a16w4_sort(
             ms_rows = (
                 (n_pairs + active * (block_m - 1) + (block_m - 1)) >> bm_shift
             ) << bm_shift
-            ids_r = buffer_ops.create_buffer_resource(
+            ids_r = bo.create_buffer_resource(
                 sorted_ids, max_size=False, num_records_bytes=ms_rows * 4
             )
-            w_r = buffer_ops.create_buffer_resource(
+            w_r = bo.create_buffer_resource(
                 sorted_w, max_size=False, num_records_bytes=ms_rows * 4
             )
-            e_r = buffer_ops.create_buffer_resource(
+            e_r = bo.create_buffer_resource(
                 sorted_eids, max_size=False, num_records_bytes=(ms_rows >> bm_shift) * 4
             )
 
@@ -275,13 +275,11 @@ def compile_a16w4_sort(
             n_e_out = (
                 fx.Int32(smem.nvs.ptr[1]) if const_expr(pair_meta) else (nv >> bm_shift)
             )
-            buffer_ops.buffer_store(blk_e, e_r, tx, mask=tx < n_e_out, cache_modifier=1)
+            bo.buffer_store(blk_e, e_r, tx, mask=tx < n_e_out, cache_modifier=1)
             for t, vi, vw in tiles:
                 in_rows = t * 4 < nv
-                buffer_ops.buffer_store(
-                    vi, ids_r, t * 4, mask=in_rows, cache_modifier=1
-                )
-                buffer_ops.buffer_store(vw, w_r, t * 4, mask=in_rows, cache_modifier=1)
+                bo.buffer_store(vi, ids_r, t * 4, mask=in_rows, cache_modifier=1)
+                bo.buffer_store(vw, w_r, t * 4, mask=in_rows, cache_modifier=1)
 
     @flyc.jit
     def launch_sort_pairs_mxfp4_a16w4(

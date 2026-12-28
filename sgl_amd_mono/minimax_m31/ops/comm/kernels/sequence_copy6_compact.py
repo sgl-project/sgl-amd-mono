@@ -20,7 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 
 SOURCES = kernel_sources(__name__)
 
@@ -52,68 +52,68 @@ def compile_copy6_compact():
         r64 = fx.Int64(r)
 
         # Pass 1: all 256 threads copy f3[0..4095] (256 x 16B)
-        s3r = buffer_ops.create_buffer_resource_from_addr(
+        s3r = bo.create_buffer_resource_from_addr(
             arg_s3 + r64 * 6144, num_records_bytes=6144
         )
-        d3r = buffer_ops.create_buffer_resource_from_addr(
+        d3r = bo.create_buffer_resource_from_addr(
             arg_d3 + r64 * 6144, num_records_bytes=6144
         )
-        v3a = Vec(buffer_ops.buffer_load(s3r, tid * 4, vec_width=4, dtype=fx.Int32))
-        buffer_ops.buffer_store(v3a, d3r, tid * 4)
+        v3a = Vec(bo.buffer_load(s3r, tid * 4, vec_width=4, dtype=fx.Int32))
+        bo.buffer_store(v3a, d3r, tid * 4)
 
         # Pass 2: waves 0-1 finish f3[4096..6143]; wave 2 copies f5, f0, f1, f2; wave 3 copies f4
         if tid < 128:
             off3b = (256 + tid) * 4
-            v3b = Vec(buffer_ops.buffer_load(s3r, off3b, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v3b, d3r, off3b)
+            v3b = Vec(bo.buffer_load(s3r, off3b, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v3b, d3r, off3b)
         if (tid >= 128) & (tid < 176):
             idx = (tid - 128) * 4
-            s5r = buffer_ops.create_buffer_resource_from_addr(
+            s5r = bo.create_buffer_resource_from_addr(
                 arg_s5 + r64 * 768, num_records_bytes=768
             )
-            d5r = buffer_ops.create_buffer_resource_from_addr(
+            d5r = bo.create_buffer_resource_from_addr(
                 arg_d5 + r64 * 768, num_records_bytes=768
             )
-            v5 = Vec(buffer_ops.buffer_load(s5r, idx, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v5, d5r, idx)
+            v5 = Vec(bo.buffer_load(s5r, idx, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v5, d5r, idx)
         if (tid >= 176) & (tid < 188):
             idx = (tid - 176) * 4
-            s0r = buffer_ops.create_buffer_resource_from_addr(
+            s0r = bo.create_buffer_resource_from_addr(
                 arg_s0 + r64 * 192, num_records_bytes=192
             )
-            d0r = buffer_ops.create_buffer_resource_from_addr(
+            d0r = bo.create_buffer_resource_from_addr(
                 arg_d0 + r64 * 192, num_records_bytes=192
             )
-            v0 = Vec(buffer_ops.buffer_load(s0r, idx, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v0, d0r, idx)
+            v0 = Vec(bo.buffer_load(s0r, idx, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v0, d0r, idx)
         if tid == 188:
-            s1r = buffer_ops.create_buffer_resource_from_addr(
+            s1r = bo.create_buffer_resource_from_addr(
                 arg_s1 + r64 * 16, num_records_bytes=16
             )
-            d1r = buffer_ops.create_buffer_resource_from_addr(
+            d1r = bo.create_buffer_resource_from_addr(
                 arg_d1 + r64 * 16, num_records_bytes=16
             )
-            v1 = Vec(buffer_ops.buffer_load(s1r, 0, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v1, d1r, 0)
+            v1 = Vec(bo.buffer_load(s1r, 0, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v1, d1r, 0)
         if tid == 189:
-            s2r = buffer_ops.create_buffer_resource_from_addr(
+            s2r = bo.create_buffer_resource_from_addr(
                 arg_s2 + r64 * 16, num_records_bytes=16
             )
-            d2r = buffer_ops.create_buffer_resource_from_addr(
+            d2r = bo.create_buffer_resource_from_addr(
                 arg_d2 + r64 * 16, num_records_bytes=16
             )
-            v2 = Vec(buffer_ops.buffer_load(s2r, 0, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v2, d2r, 0)
+            v2 = Vec(bo.buffer_load(s2r, 0, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v2, d2r, 0)
         if (tid >= 192) & (tid < 204):
             idx = (tid - 192) * 4
-            s4r = buffer_ops.create_buffer_resource_from_addr(
+            s4r = bo.create_buffer_resource_from_addr(
                 arg_s4 + r64 * 192, num_records_bytes=192
             )
-            d4r = buffer_ops.create_buffer_resource_from_addr(
+            d4r = bo.create_buffer_resource_from_addr(
                 arg_d4 + r64 * 192, num_records_bytes=192
             )
-            v4 = Vec(buffer_ops.buffer_load(s4r, idx, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v4, d4r, idx)
+            v4 = Vec(bo.buffer_load(s4r, idx, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v4, d4r, idx)
 
     @flyc.jit
     def launch_copy6_compact(
@@ -180,42 +180,42 @@ def compile_copy4_routed():
         tid = fx.thread_idx.x
         r64 = fx.Int64(r)
         if tid < 192:
-            s0r = buffer_ops.create_buffer_resource_from_addr(
+            s0r = bo.create_buffer_resource_from_addr(
                 arg_s0 + r64 * 3072, num_records_bytes=3072
             )
-            d0r = buffer_ops.create_buffer_resource_from_addr(
+            d0r = bo.create_buffer_resource_from_addr(
                 arg_d0 + r64 * 3072, num_records_bytes=3072
             )
-            v0 = Vec(buffer_ops.buffer_load(s0r, tid * 4, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v0, d0r, tid * 4)
+            v0 = Vec(bo.buffer_load(s0r, tid * 4, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v0, d0r, tid * 4)
         if (tid >= 192) & (tid < 204):
             idx = (tid - 192) * 4
-            s1r = buffer_ops.create_buffer_resource_from_addr(
+            s1r = bo.create_buffer_resource_from_addr(
                 arg_s1 + r64 * 192, num_records_bytes=192
             )
-            d1r = buffer_ops.create_buffer_resource_from_addr(
+            d1r = bo.create_buffer_resource_from_addr(
                 arg_d1 + r64 * 192, num_records_bytes=192
             )
-            v1 = Vec(buffer_ops.buffer_load(s1r, idx, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v1, d1r, idx)
+            v1 = Vec(bo.buffer_load(s1r, idx, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v1, d1r, idx)
         if tid == 204:
-            s2r = buffer_ops.create_buffer_resource_from_addr(
+            s2r = bo.create_buffer_resource_from_addr(
                 arg_s2 + r64 * 16, num_records_bytes=16
             )
-            d2r = buffer_ops.create_buffer_resource_from_addr(
+            d2r = bo.create_buffer_resource_from_addr(
                 arg_d2 + r64 * 16, num_records_bytes=16
             )
-            v2 = Vec(buffer_ops.buffer_load(s2r, 0, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v2, d2r, 0)
+            v2 = Vec(bo.buffer_load(s2r, 0, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v2, d2r, 0)
         if tid == 205:
-            s3r = buffer_ops.create_buffer_resource_from_addr(
+            s3r = bo.create_buffer_resource_from_addr(
                 arg_s3 + r64 * 16, num_records_bytes=16
             )
-            d3r = buffer_ops.create_buffer_resource_from_addr(
+            d3r = bo.create_buffer_resource_from_addr(
                 arg_d3 + r64 * 16, num_records_bytes=16
             )
-            v3 = Vec(buffer_ops.buffer_load(s3r, 0, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(v3, d3r, 0)
+            v3 = Vec(bo.buffer_load(s3r, 0, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(v3, d3r, 0)
 
     @flyc.jit
     def launch_copy4_routed(

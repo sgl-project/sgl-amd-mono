@@ -16,7 +16,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -60,27 +60,23 @@ def compile_add_rmsnorm():
         smem = fx.SharedAllocator().allocate(Shared).peek()
         part = smem.part.ptr
         nb = H * 2
-        xr = buffer_ops.create_buffer_resource_from_addr(
+        xr = bo.create_buffer_resource_from_addr(
             arg_x + fx.Int64(row) * fx.Int64(i32_sx * 2), num_records_bytes=nb
         )
-        rr = buffer_ops.create_buffer_resource_from_addr(
+        rr = bo.create_buffer_resource_from_addr(
             arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
         )
-        wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
+        wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
         orow = fx.Int64(row) * nb
-        outr = buffer_ops.create_buffer_resource_from_addr(
-            arg_out + orow, num_records_bytes=nb
-        )
-        resr = buffer_ops.create_buffer_resource_from_addr(
-            arg_res + orow, num_records_bytes=nb
-        )
+        outr = bo.create_buffer_resource_from_addr(arg_out + orow, num_records_bytes=nb)
+        resr = bo.create_buffer_resource_from_addr(arg_res + orow, num_records_bytes=nb)
         off = tx * 4
-        xv = bf16x8(Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32)))
-        rv = bf16x8(Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32)))
-        wv = bf16x8(Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)))
+        xv = bf16x8(Vec(bo.buffer_load(xr, off, vec_width=4, dtype=fx.Int32)))
+        rv = bf16x8(Vec(bo.buffer_load(rr, off, vec_width=4, dtype=fx.Int32)))
+        wv = bf16x8(Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)))
         s = [xv[i] + rv[i] for i in range_constexpr(8)]
         res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(4)]
-        buffer_ops.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
+        bo.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
         acc = wave_sum_lane63(seq_sum_sq(s))
         if lane == 63:
             part[wave] = acc
@@ -91,7 +87,7 @@ def compile_add_rmsnorm():
         )
         y = [(s[i] * rstd) * (wv[i] + fx.Float32(1.0)) for i in range_constexpr(8)]
         out = [pk_bf16(y[2 * i], y[2 * i + 1]) for i in range_constexpr(4)]
-        buffer_ops.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
+        bo.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
 
     @flyc.jit
     def launch(

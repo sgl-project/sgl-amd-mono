@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.minimax_m31 import atomics
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _ceildiv,
@@ -186,14 +186,14 @@ def compile_projection(
         if const_expr(split_k):
             _sa_rows = (c_m + fx.Int32(31)) // fx.Int32(32) * fx.Int32(32)
             scale_gather.a_rsrc = fx.as_ir_value(
-                buffer_ops.create_buffer_resource_from_addr(
+                bo.create_buffer_resource_from_addr(
                     _addr(A_scale) + _sp64 * fx.Int64(KOFF),
                     num_records_bytes=_sa_rows * fx.Int32(K // 32)
                     - split * fx.Int32(KOFF),
                 )
             )
             scale_gather.b_rsrc = fx.as_ir_value(
-                buffer_ops.create_buffer_resource_from_addr(
+                bo.create_buffer_resource_from_addr(
                     _addr(B_scale) + _sp64 * fx.Int64(KOFF),
                     num_records_bytes=c_n * fx.Int32(K // 32) - split * fx.Int32(KOFF),
                 )
@@ -220,19 +220,19 @@ def compile_projection(
         gl_off_a = _global_swizzle(lane_id, wave_id, K, N_TILES_A, False)
         gl_off_b = _global_swizzle(lane_id, wave_id, K, N_TILES_B, True)
         if const_expr(split_k):
-            a_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            a_rsrc = bo.create_buffer_resource_from_addr(
                 _addr(A) + _sp64 * fx.Int64(KOFF),
                 num_records_bytes=c_m * fx.Int32(K) - split * fx.Int32(KOFF),
             )
-            b_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            b_rsrc = bo.create_buffer_resource_from_addr(
                 _addr(B_T) + _sp64 * fx.Int64(16 * KOFF),
                 num_records_bytes=c_n * fx.Int32(K) - split * fx.Int32(16 * KOFF),
             )
         else:
-            a_rsrc = buffer_ops.create_buffer_resource(
+            a_rsrc = bo.create_buffer_resource(
                 A, max_size=False, num_records_bytes=c_m * K
             )
-            b_rsrc = buffer_ops.create_buffer_resource(
+            b_rsrc = bo.create_buffer_resource(
                 B_T, max_size=False, num_records_bytes=c_n * K
             )
         a_g2s = G2SLoaderAsm(a_rsrc, gl_off_a, N_TILES_A, wave_id)

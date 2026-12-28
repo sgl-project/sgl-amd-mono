@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.warm_up import launcher
 from ..sort import SORT_CTAS, THREADS, max_sorted_rows
 from ..tile_map import _MAX_BLOCKS
@@ -119,7 +119,7 @@ def compile_moe_sort_scales_all(*, E: int, topk: int, block_m: int, I: int, tpt:
         # 1. this thread's tokens' ids; histogram of all pairs
         for z in range_constexpr(E * SUB // THREADS):
             hist[tx + z * THREADS] = 0
-        ids_r = buffer_ops.create_buffer_resource(
+        ids_r = bo.create_buffer_resource(
             topk_ids, max_size=False, num_records_bytes=n_tok * (topk * 4)
         )
         toks, ok, cid = [], [], []
@@ -130,9 +130,7 @@ def compile_moe_sort_scales_all(*, E: int, topk: int, block_m: int, I: int, tpt:
             ok.append(v)
             cid.append(
                 Vec(
-                    buffer_ops.buffer_load(
-                        ids_r, t * topk, vec_width=4, dtype=fx.Int32, mask=v
-                    )
+                    bo.buffer_load(ids_r, t * topk, vec_width=4, dtype=fx.Int32, mask=v)
                 )
             )
         fx.gpu.barrier()
@@ -197,11 +195,11 @@ def compile_moe_sort_scales_all(*, E: int, topk: int, block_m: int, I: int, tpt:
         b0 = bx * bpc
         b1 = b0 + bpc
         b1 = (b1 < vb).select(b1, vb)
-        sr = buffer_ops.create_buffer_resource(
+        sr = bo.create_buffer_resource(
             scale, max_size=False, num_records_bytes=n_tok * SCN
         )
-        or_ = buffer_ops.create_buffer_resource(out, max_size=True)
-        w_r = buffer_ops.create_buffer_resource(
+        or_ = bo.create_buffer_resource(out, max_size=True)
+        w_r = bo.create_buffer_resource(
             topk_w, max_size=False, num_records_bytes=n_tok * (topk * 4)
         )
         for blk in range(b0, b1):
@@ -242,7 +240,7 @@ def compile_moe_sort_scales_all(*, E: int, topk: int, block_m: int, I: int, tpt:
             )
             pair = (val & 0x00FFFFFF) * topk + (val >> 24)
             wgt = fx.Float32(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     w_r, pair, vec_width=1, dtype=fx.Float32, mask=~pad & in_b
                 )
             )
@@ -259,7 +257,7 @@ def compile_moe_sort_scales_all(*, E: int, topk: int, block_m: int, I: int, tpt:
                 row_dw = tok * (SCN // 4) + kk4
                 wv = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sr, row_dw + 2 * jj, vec_width=2, dtype=fx.Int32, mask=okr
                         )
                     )
@@ -291,9 +289,7 @@ def compile_moe_sort_scales_all(*, E: int, topk: int, block_m: int, I: int, tpt:
                     q2 = _lds_u8(st, xl * LDS_STRIDE + col_a + 4)
                     q3 = _lds_u8(st, (xl + 16) * LDS_STRIDE + col_a + 4)
                     packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24)
-                    buffer_ops.buffer_store(
-                        packed, or_, tile_dw + y_blk * 64 + c * 16 + xl
-                    )
+                    bo.buffer_store(packed, or_, tile_dw + y_blk * 64 + c * 16 + xl)
                 fx.gpu.barrier()
 
     @flyc.jit

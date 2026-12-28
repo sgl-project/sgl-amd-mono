@@ -21,12 +21,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _fbits
 from ...common.warm_up import launcher
-from ..top_p_constants import ROUNDS
+from ..top_p_constants import ROUNDS, V
 from ..top_p_constants import F as NF
-from ..top_p_constants import V
 from .shared import (
     _bf,
     _bi,
@@ -171,20 +170,18 @@ def compile_top_p_mask(S: int):
         sl = wg // 8 % S
         row_ok = row < i32_n
         row_c = row_ok.select(row, I(0))
-        pres = buffer_ops.create_buffer_resource_from_addr(
+        pres = bo.create_buffer_resource_from_addr(
             arg_p + I64(row_c) * 4, num_records_bytes=4
         )
         p = _uni(
             row_ok.select(
-                I(buffer_ops.buffer_load(pres, 0, vec_width=1, dtype=I)).bitcast(F),
+                I(bo.buffer_load(pres, 0, vec_width=1, dtype=I)).bitcast(F),
                 F(1.0),
             )
         )
         wsr = arg_ws + I64(row_c) * (ROW_WORDS * 4)
         cnt_addr = arg_ws + MAX_ROWS * ROW_WORDS * 4 + I64(row_c) * (CNT_WORDS * 4)
-        ws = buffer_ops.create_buffer_resource_from_addr(
-            wsr, num_records_bytes=ROW_WORDS * 4
-        )
+        ws = bo.create_buffer_resource_from_addr(wsr, num_records_bytes=ROW_WORDS * 4)
         is_t0 = tx == 0
         upper = (
             lane & 8
@@ -203,15 +200,13 @@ def compile_top_p_mask(S: int):
             return out, I(smem.st.ptr[2 * NSTATE])
 
         if p < F(1.0):
-            xr = buffer_ops.create_buffer_resource_from_addr(
+            xr = bo.create_buffer_resource_from_addr(
                 arg_x + (I64(row_c) * I64(i32_sx) + I64(sl * L)) * 4,
                 num_records_bytes=L * 4,
             )
             x = []
             for q in range_constexpr(NQ):
-                v = Vec(
-                    buffer_ops.buffer_load(xr, q * 2048 + tx * 4, vec_width=4, dtype=I)
-                )
+                v = Vec(bo.buffer_load(xr, q * 2048 + tx * 4, vec_width=4, dtype=I))
                 for j in range_constexpr(4):
                     x.append(
                         ((tx * 4 + (q * 2048 + j)) < L).select(
@@ -279,7 +274,7 @@ def compile_top_p_mask(S: int):
                 mn = _fmin(mn, _uni(tm))
                 cnt = cnt + _uni(tcs)
             if is_t0:
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements([_bi(m), _bi(es), _bi(mn), _bi(cnt.to(F))], I),
                     ws,
                     sl * 4,
@@ -293,7 +288,7 @@ def compile_top_p_mask(S: int):
 
             # ---- 2. row stats: lane l holds slice l % S (every wave)
             sv = Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     ws, (lane % S) * 4, vec_width=4, dtype=I, cache_modifier=SC1
                 )
             )
@@ -445,7 +440,7 @@ def compile_top_p_mask(S: int):
                                 tcf, nmin + is_same.select(tcf, F(0.0))
                             )
                             minl = _fmin(minl, tmn)
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             Vec.from_elements(
                                 [_bi(mass), _bi(minl), _bi(nmin), I(0)], I
                             ),
@@ -463,7 +458,7 @@ def compile_top_p_mask(S: int):
                         cmass, cgmin, cnmin = [], [], []
                         for ps in range_constexpr(NF // PPW):
                             pvv = Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     ws,
                                     PARTS_AT
                                     + ((jr * S + lane % S) * NF + lane // S + ps * PPW)
@@ -608,9 +603,7 @@ def compile_top_p_mask(S: int):
                     for r in range_constexpr(4):
                         col = tx + (q * 2048 + 512 * r)
                         drop = simple_t & ~(pr[q * 4 + r] > piv5)
-                        buffer_ops.buffer_store(
-                            _bi(F(-INF)), xr, drop.select(col, I(L))
-                        )
+                        bo.buffer_store(_bi(F(-INF)), xr, drop.select(col, I(L)))
             # the rest (ties, or a pivot at the max probability): Triton's mask on the 4-column layout
             cplx_a = masked_a & ~simple_a
             cplx_b = masked_b & ~simple_b
@@ -629,7 +622,7 @@ def compile_top_p_mask(S: int):
                 prec = F(0.0)
                 for s2 in range_constexpr(S):
                     pvv = Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             ws,
                             PARTS_AT + ((fr * S + s2) * NF + fsl) * 4,
                             vec_width=4,
@@ -643,11 +636,7 @@ def compile_top_p_mask(S: int):
                     prec = prec + (sl > s2).select(dc, F(0.0))
                 xc = []
                 for q in range_constexpr(NQ):
-                    v = Vec(
-                        buffer_ops.buffer_load(
-                            xr, q * 2048 + tx * 4, vec_width=4, dtype=I
-                        )
-                    )
+                    v = Vec(bo.buffer_load(xr, q * 2048 + tx * 4, vec_width=4, dtype=I))
                     for j in range_constexpr(4):
                         xc.append(
                             ((tx * 4 + (q * 2048 + j)) < L).select(
@@ -704,7 +693,7 @@ def compile_top_p_mask(S: int):
                         )
                         outv.append(kd.select(_bi(xc[k_i]), _bi(F(-INF))))
                     chunk_base = chunk_base + tot
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(outv, I),
                         xr,
                         cplx_t.select(q * 2048 + tx * 4, I(L)),

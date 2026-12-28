@@ -18,7 +18,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.warm_up import launcher
 from ..sort import SORT_CTAS, THREADS
 from ..tile_map import _MAX_BLOCKS
@@ -94,13 +94,11 @@ def compile_moe_sort_count_all(*, E: int, topk: int, block_m: int, I: int):  # n
             hist[tx + z * THREADS] = 0
         fx.gpu.barrier()
         sub = tx % SUB
-        ids_r = buffer_ops.create_buffer_resource(
+        ids_r = bo.create_buffer_resource(
             topk_ids, max_size=False, num_records_bytes=n_tok * (topk * 4)
         )
         for ct in range(tx, n_tok, THREADS):
-            cv = Vec(
-                buffer_ops.buffer_load(ids_r, ct * topk, vec_width=4, dtype=fx.Int32)
-            )
+            cv = Vec(bo.buffer_load(ids_r, ct * topk, vec_width=4, dtype=fx.Int32))
             for ck in range_constexpr(topk):
                 cp = ct * topk + ck
                 half = (cp >= start).select(fx.Int32(E), fx.Int32(0))

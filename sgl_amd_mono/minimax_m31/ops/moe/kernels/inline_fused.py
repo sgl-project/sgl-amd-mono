@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from ..chain import E, H, I
@@ -70,22 +70,18 @@ def compile_fused_inline(tn2: int):
         l16, q16 = lane % 16, lane // 16
         kk = wave
         col = nb * 32
-        ar = buffer_ops.create_buffer_resource(
-            A8, max_size=False, num_records_bytes=m * H
-        )
-        sr = buffer_ops.create_buffer_resource(
+        ar = bo.create_buffer_resource(A8, max_size=False, num_records_bytes=m * H)
+        sr = bo.create_buffer_resource(
             AS8, max_size=False, num_records_bytes=m * (H // 32)
         )
-        wr = buffer_ops.create_buffer_resource(
+        wr = bo.create_buffer_resource(
             W13_8, max_size=False, num_records_bytes=2 * I * H
         )
-        ws = buffer_ops.create_buffer_resource(
+        ws = bo.create_buffer_resource(
             WS13_8, max_size=False, num_records_bytes=I * (H // 16)
         )
-        qr = buffer_ops.create_buffer_resource(
-            Q8, max_size=False, num_records_bytes=m * I
-        )
-        ss = buffer_ops.create_buffer_resource(
+        qr = bo.create_buffer_resource(Q8, max_size=False, num_records_bytes=m * I)
+        ss = bo.create_buffer_resource(
             S8, max_size=False, num_records_bytes=m * (I // 32)
         )
         tok0 = l16
@@ -107,7 +103,7 @@ def compile_fused_inline(tn2: int):
 
         sa_v4s = [
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=g4 * 16
                 )
             )
@@ -115,7 +111,7 @@ def compile_fused_inline(tn2: int):
         ]
         sb_all = [
             [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     ws, swd[gu], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256
                 )
                 for gu in range_constexpr(2)
@@ -189,25 +185,25 @@ def compile_fused_inline(tn2: int):
         )
         if owner:
             col = nb * 128 + wave * 32
-            ar = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(
                 A, max_size=False, num_records_bytes=m * (H // 2)
             )
-            sr = buffer_ops.create_buffer_resource(
+            sr = bo.create_buffer_resource(
                 AS, max_size=False, num_records_bytes=m * (H // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W13,
                 max_size=False,
                 num_records_bytes=I * H,
                 base_byte_offset=fx.Int64(expert) * (I * H),
             )
-            ws = buffer_ops.create_buffer_resource(
+            ws = bo.create_buffer_resource(
                 WS13, max_size=False, num_records_bytes=E * I * (H // 16)
             )
-            qr = buffer_ops.create_buffer_resource(
+            qr = bo.create_buffer_resource(
                 Q, max_size=False, num_records_bytes=rows * (I // 2)
             )
-            ss = buffer_ops.create_buffer_resource(
+            ss = bo.create_buffer_resource(
                 S, max_size=False, num_records_bytes=rows * (I // 32)
             )
             wd = [
@@ -227,7 +223,7 @@ def compile_fused_inline(tn2: int):
             # Overlap first W13 & S13 HBM loads with inline_sort_table's barriers
             bpre = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         wr, wd[ni][gu], vec_width=4, dtype=fx.Int32, cache_modifier=w_cm
                     )
                     for gu in range_constexpr(2)
@@ -235,7 +231,7 @@ def compile_fused_inline(tn2: int):
                 for ni in range_constexpr(2)
             ]
             spre0 = [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     ws, swd[ni], vec_width=1, dtype=fx.Int32, cache_modifier=ws_cm
                 )
                 for ni in range_constexpr(2)
@@ -249,7 +245,7 @@ def compile_fused_inline(tn2: int):
                 if const_expr(c2 == 0):
                     return spre0
                 return [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         ws,
                         swd[ni],
                         vec_width=1,
@@ -266,7 +262,7 @@ def compile_fused_inline(tn2: int):
                     if k_idx == 0
                     else [
                         [
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 wr,
                                 wd[ni][gu],
                                 vec_width=4,
@@ -279,15 +275,13 @@ def compile_fused_inline(tn2: int):
                         for ni in range_constexpr(2)
                     ]
                 )
-                aa = buffer_ops.buffer_load(
+                aa = bo.buffer_load(
                     ar, ad, vec_width=4, dtype=fx.Int32, soffset_bytes=k_idx * 64
                 )
                 return aa, bb
 
             sa_v4 = Vec(
-                buffer_ops.buffer_load(
-                    sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0
-                )
+                bo.buffer_load(sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
             )
             sb_cur = load_sb(0)
             sb_nxt = load_sb(1)
@@ -306,7 +300,7 @@ def compile_fused_inline(tn2: int):
                     sa = _ubfe8(sa_v4[k % 4], q16_8)
                     if const_expr(k % 4 == 3 and k + 1 < kt1):
                         sa_v4 = Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 sr,
                                 sd,
                                 vec_width=4,
@@ -343,19 +337,15 @@ def compile_fused_inline(tn2: int):
         l16, q16 = lane % 16, lane // 16
         sh_addr = ready_base + fx.Int64(1024) * READY_STRIDE
         got0 = poll_ready(sh_addr)
-        ar = buffer_ops.create_buffer_resource(
-            Q8, max_size=False, num_records_bytes=m * I
-        )
-        sr = buffer_ops.create_buffer_resource(
+        ar = bo.create_buffer_resource(Q8, max_size=False, num_records_bytes=m * I)
+        sr = bo.create_buffer_resource(
             S8, max_size=False, num_records_bytes=m * (I // 32)
         )
-        wr = buffer_ops.create_buffer_resource(
-            W2_8, max_size=False, num_records_bytes=H * I
-        )
-        sw = buffer_ops.create_buffer_resource(
+        wr = bo.create_buffer_resource(W2_8, max_size=False, num_records_bytes=H * I)
+        sw = bo.create_buffer_resource(
             WS2_8, max_size=False, num_records_bytes=H * (I // 32)
         )
-        out = buffer_ops.create_buffer_resource(
+        out = bo.create_buffer_resource(
             OUT8, max_size=False, num_records_bytes=m * H * 2
         )
         ad = (l16 * I + q16 * 16) // 4
@@ -372,7 +362,7 @@ def compile_fused_inline(tn2: int):
 
         sb_all = [
             [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     sw, swd_u[jp], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256
                 )
                 for jp in range_constexpr(2)
@@ -385,12 +375,10 @@ def compile_fused_inline(tn2: int):
         ]
         wait_ready_from(sh_addr, 24, 24, got0)
         sa_v4 = Vec(
-            buffer_ops.buffer_load(sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
+            bo.buffer_load(sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
         )
         sa_v2 = Vec(
-            buffer_ops.buffer_load(
-                sr, sd, vec_width=2, dtype=fx.Int32, soffset_bytes=16
-            )
+            bo.buffer_load(sr, sd, vec_width=2, dtype=fx.Int32, soffset_bytes=16)
         )
         sa_words = [sa_v4[0], sa_v4[1], sa_v4[2], sa_v4[3], sa_v2[0], sa_v2[1]]
         aa_ring = [_load8_cm(ar, ad, k * 128, 16, 0) for k in range_constexpr(2)]
@@ -429,7 +417,7 @@ def compile_fused_inline(tn2: int):
                     alignment=16,
                 )
             )
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 pk4,
                 out,
                 (row * H + nb * 256 + t16 * 8 + c * 128) // 2,
@@ -450,22 +438,22 @@ def compile_fused_inline(tn2: int):
         )
         if owner:
             got0 = poll_ready(ready_addr)
-            ar = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(
                 Q, max_size=False, num_records_bytes=rows * (I // 2)
             )
-            sr = buffer_ops.create_buffer_resource(
+            sr = bo.create_buffer_resource(
                 S, max_size=False, num_records_bytes=rows * (I // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W2,
                 max_size=False,
                 num_records_bytes=H * I // 2,
                 base_byte_offset=fx.Int64(expert) * (H * I // 2),
             )
-            sw = buffer_ops.create_buffer_resource(
+            sw = bo.create_buffer_resource(
                 WS2, max_size=False, num_records_bytes=E * H * (I // 32)
             )
-            out = buffer_ops.create_buffer_resource(
+            out = bo.create_buffer_resource(
                 OUT, max_size=False, num_records_bytes=m * 4 * H * 2
             )
             ad = ((mb * 16 + l16) * (I // 2) + q16 * 16) // 4
@@ -486,7 +474,7 @@ def compile_fused_inline(tn2: int):
             # Pre-wait streaming of W2 & S2 before build_tab + wait_ready_from (0 touches to Q/S)
             sb_all = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sw,
                         swd_u[jp],
                         vec_width=1,
@@ -500,7 +488,7 @@ def compile_fused_inline(tn2: int):
             ]
             bb_ring = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         wr,
                         wd[j],
                         vec_width=4,
@@ -522,18 +510,14 @@ def compile_fused_inline(tn2: int):
 
             wait_ready_from(ready_addr, GATE_TILES, n_nb2, got0)
             sa_v4 = Vec(
-                buffer_ops.buffer_load(
-                    sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0
-                )
+                bo.buffer_load(sr, sd, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
             )
             sa_v2 = Vec(
-                buffer_ops.buffer_load(
-                    sr, sd, vec_width=2, dtype=fx.Int32, soffset_bytes=16
-                )
+                bo.buffer_load(sr, sd, vec_width=2, dtype=fx.Int32, soffset_bytes=16)
             )
             sa_words = [sa_v4[0], sa_v4[1], sa_v4[2], sa_v4[3], sa_v2[0], sa_v2[1]]
             aa_ring = [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     ar, ad, vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64
                 )
                 for k in range_constexpr(prefetch)
@@ -544,7 +528,7 @@ def compile_fused_inline(tn2: int):
                     if const_expr(k + prefetch < 6):
                         bb_ring.append(
                             [
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     wr,
                                     wd[j],
                                     vec_width=4,
@@ -556,7 +540,7 @@ def compile_fused_inline(tn2: int):
                             ]
                         )
                         aa_ring.append(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 ar,
                                 ad,
                                 vec_width=4,
@@ -601,7 +585,7 @@ def compile_fused_inline(tn2: int):
                             alignment=16,
                         )
                     )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         pk4,
                         out,
                         (dst_base + t16 * 8 + c * 128) // 2,
@@ -652,7 +636,7 @@ def compile_fused_inline(tn2: int):
                             alignment=16,
                         )
                     )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         pk4,
                         out,
                         (dst_base + t16 * 8 + c * 128) // 2,

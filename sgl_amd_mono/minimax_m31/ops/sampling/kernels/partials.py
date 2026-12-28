@@ -20,7 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _i32, _log_normal, _lshr, _swap
 from ..partials_constants import NB, V
 
@@ -142,49 +142,49 @@ def compile_gumbel_partials(blocks_per_wg: int):
         lane = tx % 64
         wave = I(fx.rocdl.readfirstlane(T.i32, tx // 64))
         smem = fx.SharedAllocator().allocate(Shared).peek()
-        sr = buffer_ops.create_buffer_resource_from_addr(
+        sr = bo.create_buffer_resource_from_addr(
             arg_idx + fx.Int64(row) * 4, num_records_bytes=4
         )
-        slot = I(buffer_ops.buffer_load(sr, 0, vec_width=1, dtype=I))
+        slot = I(bo.buffer_load(sr, 0, vec_width=1, dtype=I))
         valid = slot >= 0
         slot0 = valid.select(slot, I(0))
-        tr = buffer_ops.create_buffer_resource_from_addr(
+        tr = bo.create_buffer_resource_from_addr(
             arg_temp + fx.Int64(slot0) * 4, num_records_bytes=4
         )
         temp = valid.select(
-            I(buffer_ops.buffer_load(tr, 0, vec_width=1, dtype=I)).bitcast(F), F(0.0)
+            I(bo.buffer_load(tr, 0, vec_width=1, dtype=I)).bitcast(F), F(0.0)
         )
-        sdr = buffer_ops.create_buffer_resource_from_addr(
+        sdr = bo.create_buffer_resource_from_addr(
             arg_seed + fx.Int64(slot0) * 8, num_records_bytes=8
         )
-        sd = Vec(buffer_ops.buffer_load(sdr, 0, vec_width=2, dtype=I))
+        sd = Vec(bo.buffer_load(sdr, 0, vec_width=2, dtype=I))
         seed_lo = valid.select(I(sd[0]), I(0))
         seed_hi = (
             valid.select(I(sd[1]), I(0)) ^ i32_step
         )  # spec_step_seed: seed ^ (step << 32)
-        pr = buffer_ops.create_buffer_resource_from_addr(
+        pr = bo.create_buffer_resource_from_addr(
             arg_pos + fx.Int64(row) * 8, num_records_bytes=8
         )
         pos_lo = (
-            I(buffer_ops.buffer_load(pr, 0, vec_width=1, dtype=I)) + i32_pos_add
+            I(bo.buffer_load(pr, 0, vec_width=1, dtype=I)) + i32_pos_add
         )  # low word of pos + salt
-        brr = buffer_ops.create_buffer_resource_from_addr(
+        brr = bo.create_buffer_resource_from_addr(
             arg_brows + fx.Int64(row) * 8, num_records_bytes=8
         )
-        brow = I(buffer_ops.buffer_load(brr, 0, vec_width=1, dtype=I))
+        brow = I(bo.buffer_load(brr, 0, vec_width=1, dtype=I))
         h0 = _mix(_mix(_mix(I(0), seed_lo), seed_hi), pos_lo)
         blk0 = wgy * G
         c_wg = blk0 * 1024
         n_wg = ((V - c_wg) < 1024 * G).select(V - c_wg, I(1024 * G))
-        xr = buffer_ops.create_buffer_resource_from_addr(
+        xr = bo.create_buffer_resource_from_addr(
             arg_x + (fx.Int64(row) * fx.Int64(i32_sx) + fx.Int64(c_wg)) * 2,
             num_records_bytes=n_wg * 2,
         )
-        br = buffer_ops.create_buffer_resource_from_addr(
+        br = bo.create_buffer_resource_from_addr(
             arg_bias + (fx.Int64(brow) * V + fx.Int64(c_wg)) * 2,
             num_records_bytes=n_wg * 2,
         )
-        cr = buffer_ops.create_buffer_resource_from_addr(
+        cr = bo.create_buffer_resource_from_addr(
             arg_cache
             + (
                 (fx.Int64(slot0) * fx.Int64(i32_cs0) + fx.Int64(i32_step)) * V
@@ -196,20 +196,20 @@ def compile_gumbel_partials(blocks_per_wg: int):
         upper16 = (lane & 16) != 0
         upper32 = (lane & 32) != 0
         is_t0 = tx == 0
-        lmr = buffer_ops.create_buffer_resource_from_addr(
+        lmr = bo.create_buffer_resource_from_addr(
             arg_lmax + (fx.Int64(row) * NB + fx.Int64(blk0)) * 4,
             num_records_bytes=is_t0.select(I(4 * G), I(0)),
         )
-        lar = buffer_ops.create_buffer_resource_from_addr(
+        lar = bo.create_buffer_resource_from_addr(
             arg_larg + (fx.Int64(row) * NB + fx.Int64(blk0)) * 8,
             num_records_bytes=is_t0.select(I(8 * G), I(0)),
         )
         xw = [
-            Vec(buffer_ops.buffer_load(xr, g * 512 + tx * 2, vec_width=2, dtype=I))
+            Vec(bo.buffer_load(xr, g * 512 + tx * 2, vec_width=2, dtype=I))
             for g in range_constexpr(G)
         ]
         bw = [
-            Vec(buffer_ops.buffer_load(br, g * 512 + tx * 2, vec_width=2, dtype=I))
+            Vec(bo.buffer_load(br, g * 512 + tx * 2, vec_width=2, dtype=I))
             for g in range_constexpr(G)
         ]
         # bf16(base + bias) per column, the cache store, the column ids and the in-range flags
@@ -236,7 +236,7 @@ def compile_gumbel_partials(blocks_per_wg: int):
                 )
                 for i in range_constexpr(2)
             ]
-            buffer_ops.buffer_store(Vec.from_elements(pk, I), cr, g * 512 + tx * 2)
+            bo.buffer_store(Vec.from_elements(pk, I), cr, g * 512 + tx * 2)
             for k in range_constexpr(4):
                 ys.append(
                     (
@@ -285,12 +285,10 @@ def compile_gumbel_partials(blocks_per_wg: int):
                 m, ci = _comb(a0[0], a0[1], a1[0], a1[1])
                 ms.append(m.bitcast(I))
                 cs.extend([ci, I(0)])
-            buffer_ops.buffer_store(
-                Vec.from_elements(ms, I) if G > 1 else ms[0], lmr, 0
-            )
+            bo.buffer_store(Vec.from_elements(ms, I) if G > 1 else ms[0], lmr, 0)
             for q in range_constexpr((2 * G + 3) // 4):
                 part = cs[4 * q : 4 * q + 4]
-                buffer_ops.buffer_store(Vec.from_elements(part, I), lar, 4 * q)
+                bo.buffer_store(Vec.from_elements(part, I), lar, 4 * q)
 
         if temp == F(0.0):
             body(False, False)

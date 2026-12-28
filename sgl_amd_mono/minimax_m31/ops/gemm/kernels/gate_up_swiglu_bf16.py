@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _pack8,
     _raw,
@@ -68,19 +68,15 @@ def compile_mxfp8_gateup_swiglu_bf16():
         l16, q16 = lane % 16, lane // 16
         lane_off = q16 * 256 + l16 * 16
         k_base = wave * (SW * 2048)
-        a_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_a, num_records_bytes=16 * K
-        )
-        w_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_w, num_records_bytes=N * K
-        )
-        as_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        a_rsrc = bo.create_buffer_resource_from_addr(arg_a, num_records_bytes=16 * K)
+        w_rsrc = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=N * K)
+        as_rsrc = bo.create_buffer_resource_from_addr(
             arg_as, num_records_bytes=a_scale_bytes
         )
-        ws_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        ws_rsrc = bo.create_buffer_resource_from_addr(
             arg_ws, num_records_bytes=(N // 32) * SCB * 256
         )
-        out_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        out_rsrc = bo.create_buffer_resource_from_addr(
             arg_out, num_records_bytes=i32_m * ((N // 2) * 2)
         )
 
@@ -99,14 +95,12 @@ def compile_mxfp8_gateup_swiglu_bf16():
             if const_expr(weight):
                 kw["cache_modifier"] = 2  # read each weight once
             return _pack8(
-                buffer_ops.buffer_load(rsrc, dw, soffset_bytes=step * 2048, **kw),
-                buffer_ops.buffer_load(
-                    rsrc, dw, soffset_bytes=step * 2048 + 1024, **kw
-                ),
+                bo.buffer_load(rsrc, dw, soffset_bytes=step * 2048, **kw),
+                bo.buffer_load(rsrc, dw, soffset_bytes=step * 2048 + 1024, **kw),
             )
 
         def scale(rsrc, dw, step):
-            v = buffer_ops.buffer_load(
+            v = bo.buffer_load(
                 rsrc, dw, vec_width=1, dtype=fx.Int32, soffset_bytes=step // 2 * 256
             )
             return fx.Int32(v)
@@ -188,7 +182,7 @@ def compile_mxfp8_gateup_swiglu_bf16():
             row = l16
             col = bx * 16 + q16 * 4
             packed = Vec.from_elements(ys, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 packed, out_rsrc, (row * (N // 2) + col) // 2, mask=row < i32_m
             )
 

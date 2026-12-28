@@ -23,7 +23,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
 from .epilogue import _lds_ptr
@@ -153,24 +153,22 @@ def compile_scale_sort_tile_map(
                 kk4 = (tx % 8) * 6  # 24 bytes = 6 dwords; kk4 = kk / 4
                 row = tile * 32 + i
                 # masked: rows >= num_valid (past capacity too) load 0, which the row < nv term excludes again
-                idr = buffer_ops.create_buffer_resource(
+                idr = bo.create_buffer_resource(
                     sorted_ids, max_size=False, num_records_bytes=i32_sid_dw * 4
                 )
                 in_nv = row < nv
                 sid = fx.Int32(
-                    buffer_ops.buffer_load(
-                        idr, row, vec_width=1, dtype=fx.Int32, mask=in_nv
-                    )
+                    bo.buffer_load(idr, row, vec_width=1, dtype=fx.Int32, mask=in_nv)
                 )
                 tok = sid & 0x00FFFFFF
                 ok = in_nv & (tok < n_tok)
-                sr = buffer_ops.create_buffer_resource(
+                sr = bo.create_buffer_resource(
                     scale, max_size=False, num_records_bytes=n_tok * SCN
                 )
                 row_dw = tok * (SCN // 4) + kk4
                 w = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sr,
                             row_dw + 2 * j,
                             vec_width=2,
@@ -190,7 +188,7 @@ def compile_scale_sort_tile_map(
                 fx.rocdl.s_waitcnt(lgkmcnt=0)
                 fx.gpu.barrier()
                 # store phase: 1536 dwords; thread tx takes d = tx + 256*j
-                or_ = buffer_ops.create_buffer_resource(out, max_size=True)
+                or_ = bo.create_buffer_resource(out, max_size=True)
                 tile_dw = tile * (TILE_B // 4)
                 for j in range_constexpr(6):
                     d = tx + 256 * j
@@ -204,9 +202,7 @@ def compile_scale_sort_tile_map(
                     b2 = _lds_u8(base, xl * LDS_STRIDE + col_a + 4)
                     b3 = _lds_u8(base, (xl + 16) * LDS_STRIDE + col_a + 4)
                     packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-                    buffer_ops.buffer_store(
-                        packed, or_, tile_dw + y_blk * 64 + c * 16 + xl
-                    )
+                    bo.buffer_store(packed, or_, tile_dw + y_blk * 64 + c * 16 + xl)
 
     @flyc.jit
     def launch_scale_sort_tile_map_mxfp4_i768(

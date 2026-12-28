@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -145,14 +145,12 @@ def compile_ar_add_rmsnorm_register(
             part = smem.part.ptr
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=MAX_ROWS * 4
             )
             e = (
                 fx.Int32(
-                    buffer_ops.buffer_load(
-                        cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True
-                    )
+                    bo.buffer_load(cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True)
                 )
                 + 1
             )
@@ -160,11 +158,9 @@ def compile_ar_add_rmsnorm_register(
             rowoff = fx.Int64(rw) * ROWB
 
             def row(base, cm, m):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 return Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         rs, off, vec_width=4, dtype=fx.Int32, mask=m, cache_modifier=cm
                     )
                 )
@@ -177,12 +173,10 @@ def compile_ar_add_rmsnorm_register(
                 local = row(
                     arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), 0, fx.Boolean(True)
                 )
-                stg = buffer_ops.create_buffer_resource_from_addr(
+                stg = bo.create_buffer_resource_from_addr(
                     mine + STG_OFF + rowoff, num_records_bytes=ROWB
                 )
-                buffer_ops.buffer_store(
-                    local, stg, off, mask=puller, cache_modifier=SYS
-                )
+                bo.buffer_store(local, stg, off, mask=puller, cache_modifier=SYS)
                 fx.rocdl.s_waitcnt(vmcnt=0)
             if const_expr(wave_handoffs):
                 register_arrive(*bs, c, me, rw, wave, e, puller)
@@ -208,16 +202,12 @@ def compile_ar_add_rmsnorm_register(
                 )
                 for t in range_constexpr(WORLD - 1)
             ]
-            rr = buffer_ops.create_buffer_resource_from_addr(
+            rr = bo.create_buffer_resource_from_addr(
                 arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB
             )
-            rvraw = Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32))
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=ROWB
-            )
-            wv = bf16x8(
-                Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
-            )
+            rvraw = Vec(bo.buffer_load(rr, off, vec_width=4, dtype=fx.Int32))
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=ROWB)
+            wv = bf16x8(Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)))
             if const_expr(scoped_ftz):
                 packs, mode = _enter_fp32_ftz([local] + unrotate(rot, peer))
                 reduced, rvpack = _restore_fp32_denorm_mode(
@@ -226,12 +216,10 @@ def compile_ar_add_rmsnorm_register(
             else:
                 reduced = sum4([local] + unrotate(rot, peer))
                 rvpack = rvraw
-            slot = buffer_ops.create_buffer_resource_from_addr(
+            slot = bo.create_buffer_resource_from_addr(
                 mine + RED_OFF + fx.Int64(j) * ROWB, num_records_bytes=ROWB
             )
-            buffer_ops.buffer_store(
-                reduced, slot, off, mask=reducer, cache_modifier=SYS
-            )
+            bo.buffer_store(reduced, slot, off, mask=reducer, cache_modifier=SYS)
             fx.rocdl.s_waitcnt(vmcnt=0)
             if const_expr(wave_handoffs):
                 register_publish(*bs, me, rw, wave, e, reducer)
@@ -261,10 +249,10 @@ def compile_ar_add_rmsnorm_register(
             acc = wave_sum_lane63(seq_sum_sq(s))
             if lane == 63:
                 part[wave] = acc
-            resr = buffer_ops.create_buffer_resource_from_addr(
+            resr = bo.create_buffer_resource_from_addr(
                 arg_res + rowoff, num_records_bytes=ROWB
             )
-            buffer_ops.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
+            bo.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
             fx.gpu.barrier()
             rstd = rsqrt_rn(
                 _block_sum([part[i] for i in range_constexpr(NW)]),
@@ -272,11 +260,11 @@ def compile_ar_add_rmsnorm_register(
             )
             y = [(s[i] * rstd) * (wv[i] + fx.Float32(1.0)) for i in range_constexpr(8)]
             out = [pk_bf16(y[2 * i], y[2 * i + 1]) for i in range_constexpr(4)]
-            outr = buffer_ops.create_buffer_resource_from_addr(
+            outr = bo.create_buffer_resource_from_addr(
                 arg_out + rowoff, num_records_bytes=ROWB
             )
-            buffer_ops.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
-            buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
+            bo.buffer_store(Vec.from_elements(out, fx.Int32), outr, off)
+            bo.buffer_store(e, cr, rw, mask=tx == 0)
 
     @flyc.jit
     def launch_ar_add_rmsnorm_register(

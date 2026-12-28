@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -78,22 +78,20 @@ def compile_add_rmsnorm_mxfp8(tiled: bool):
             smem = fx.SharedAllocator().allocate(Shared).peek()
             part = smem.part.ptr
             nb = H * 2
-            xr = buffer_ops.create_buffer_resource_from_addr(
+            xr = bo.create_buffer_resource_from_addr(
                 arg_x + fx.Int64(row) * fx.Int64(i32_sx * 2), num_records_bytes=nb
             )
-            rr = buffer_ops.create_buffer_resource_from_addr(
+            rr = bo.create_buffer_resource_from_addr(
                 arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
             )
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=nb
-            )
-            resr = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
+            resr = bo.create_buffer_resource_from_addr(
                 arg_res + fx.Int64(row) * fx.Int64(i32_so * 2), num_records_bytes=nb
             )
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
             has1 = tx < 256  # second chunk (columns 4096 + 8 t) inside the row
@@ -103,7 +101,7 @@ def compile_add_rmsnorm_mxfp8(tiled: bool):
             def ld(rs, c):
                 return bf16x8(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             rs, offs[c], vec_width=4, dtype=fx.Int32, mask=masks[c]
                         )
                     )
@@ -120,7 +118,7 @@ def compile_add_rmsnorm_mxfp8(tiled: bool):
                 res = [
                     pk_bf16(s[c][2 * i], s[c][2 * i + 1]) for i in range_constexpr(4)
                 ]
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements(res, fx.Int32), resr, offs[c], mask=masks[c]
                 )
             acc = wave_sum_lane63(seq_sum_sq(s[0] + s[1]))
@@ -157,7 +155,7 @@ def compile_add_rmsnorm_mxfp8(tiled: bool):
                 )
                 p = tx // 2 + odd.select(fx.Int32(256), fx.Int32(0))  # 16-column piece
                 # nt: these 16-byte pieces of 16 rows' lines are read by the next GEMM only
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     piece,
                     qr,
                     _code_off(row, p) // 4,
@@ -166,7 +164,7 @@ def compile_add_rmsnorm_mxfp8(tiled: bool):
                 )
             else:
                 for c in range_constexpr(2):
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(codes[c], fx.Int32),
                         qr,
                         row * (H // 4) + tx * 2 + c * 1024,
@@ -176,7 +174,7 @@ def compile_add_rmsnorm_mxfp8(tiled: bool):
             q4 = lane % 4
             g = tx // 4 + (q4 == 1).select(fx.Int32(128), fx.Int32(0))
             sb = (q4 == 1).select(sbs[1], sbs[0])
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 sb.to(fx.Int8),
                 sr,
                 _scale_off(row, g),

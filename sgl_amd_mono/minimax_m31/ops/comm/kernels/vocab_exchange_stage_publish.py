@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from .shared import _flag_add
 
 SOURCES = kernel_sources(__name__)
@@ -43,26 +43,18 @@ def compile_stage_publish(stage_wgs):
         arg_flag: fx.Int64,
     ):
         slot = fx.Int32(counter[0]) & 1
-        src = buffer_ops.create_buffer_resource_from_addr(
-            arg_x, num_records_bytes=i32_ndw * 4
-        )
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        src = bo.create_buffer_resource_from_addr(arg_x, num_records_bytes=i32_ndw * 4)
+        dst = bo.create_buffer_resource_from_addr(
             arg_pool + fx.Int64(slot) * i64_slot_bytes, num_records_bytes=i32_ndw * 4
         )
         off = fx.block_idx.x * STEP + fx.thread_idx.x * 4
         while off < i32_ndw:
             vals = [
-                Vec(
-                    buffer_ops.buffer_load(
-                        src, off + u * NT * 4, vec_width=4, dtype=fx.Int32
-                    )
-                )
+                Vec(bo.buffer_load(src, off + u * NT * 4, vec_width=4, dtype=fx.Int32))
                 for u in range_constexpr(UNROLL)
             ]
             for u in range_constexpr(UNROLL):
-                buffer_ops.buffer_store(
-                    vals[u], dst, off + u * NT * 4, cache_modifier=SYS
-                )
+                bo.buffer_store(vals[u], dst, off + u * NT * 4, cache_modifier=SYS)
             off = off + SW * STEP
 
         # All producing waves complete their system stores before lane 0
@@ -75,10 +67,8 @@ def compile_stage_publish(stage_wgs):
                 _flag_add(arg_flag + 4, -SW)
                 seq = fx.Int32(counter[0]) + 1
                 counter[0] = seq
-                fr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_flag, num_records_bytes=64
-                )
-                buffer_ops.buffer_store(seq, fr, 0, cache_modifier=SYS)
+                fr = bo.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
+                bo.buffer_store(seq, fr, 0, cache_modifier=SYS)
 
     @flyc.jit
     def launch_all_to_all_bf16_stage_publish(

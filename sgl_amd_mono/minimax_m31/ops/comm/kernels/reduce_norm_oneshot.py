@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     _codes,
@@ -76,14 +76,12 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
         part = smem.part.ptr
         bs = (arg_b0, arg_b1, arg_b2, arg_b3)
         mine = sel4(me, *bs)
-        cr = buffer_ops.create_buffer_resource_from_addr(
+        cr = bo.create_buffer_resource_from_addr(
             arg_cnt, num_records_bytes=ONESHOT_ROWS * 4
         )
         e = (
             fx.Int32(
-                buffer_ops.buffer_load(
-                    cr, row, vec_width=1, dtype=fx.Int32, is_scalar=True
-                )
+                bo.buffer_load(cr, row, vec_width=1, dtype=fx.Int32, is_scalar=True)
             )
             + 1
         )
@@ -102,11 +100,9 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
 
         # Phase 2: single-hop pull of 3 peers' x[row] + overlapped local x, residual, weight loads
         def read_row(base, cm):
-            rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=nb)
+            rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=nb)
             return Vec(
-                buffer_ops.buffer_load(
-                    rs, off, vec_width=4, dtype=fx.Int32, cache_modifier=cm
-                )
+                bo.buffer_load(rs, off, vec_width=4, dtype=fx.Int32, cache_modifier=cm)
             )
 
         rot = wave % 3
@@ -117,12 +113,12 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
             for t in range_constexpr(WORLD - 1)
         ]
         own = read_row(sel4(me, *xs) + fx.Int64(row) * nb, 0)
-        rr = buffer_ops.create_buffer_resource_from_addr(
+        rr = bo.create_buffer_resource_from_addr(
             arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
         )
-        wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
-        rvp = Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32))
-        wvp = Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
+        wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
+        rvp = Vec(bo.buffer_load(rr, off, vec_width=4, dtype=fx.Int32))
+        wvp = Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
         peer = unrotate(rot, peer_rot)
 
         # Cyclic order matching 2-stage reducer rank c = row // q (bit-exact sum4)
@@ -158,11 +154,11 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
         xv = bf16x8(reduced)
         rv, wv = bf16x8(rvp), bf16x8(wvp)
         s = [xv[i] + rv[i] for i in range_constexpr(8)]
-        resr = buffer_ops.create_buffer_resource_from_addr(
+        resr = bo.create_buffer_resource_from_addr(
             arg_res + fx.Int64(row) * nb, num_records_bytes=nb
         )
         res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(4)]
-        buffer_ops.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
+        bo.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
 
         acc = wave_sum_lane63(seq_sum_sq(s))
         if lane == 63:
@@ -190,7 +186,7 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
             sb, rescale = _e8m0(bf16x8(ypack))
             codes = _codes(bf16x8(ypack), rescale)
             sbyte = fx.Int32(sb.to(fx.Int32))
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
             if const_expr(shuffled):
@@ -198,33 +194,33 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
                 piece = Vec.from_elements(
                     [codes[0], codes[1], recv[0], recv[1]], fx.Int32
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     piece, qr, _code_off(row, tx // 2) // 4, mask=(tx % 2) == 0
                 )
             else:
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements(codes, fx.Int32), qr, row * (H // 4) + tx * 2
                 )
             if (tx % 4) == 0:
-                sr = buffer_ops.create_buffer_resource_from_addr(
+                sr = bo.create_buffer_resource_from_addr(
                     arg_s, num_records_bytes=i64_s_bytes
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     sbyte.to(fx.Int8),
                     sr,
                     _scale_off(row, tx // 4),
                     offset_is_bytes=True,
                 )
         else:
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            buffer_ops.buffer_store(ypack, qr, row * (H // 2) + off)
+            bo.buffer_store(ypack, qr, row * (H // 2) + off)
 
         # Phase 4: confirm all peers finished reading our x[row] before returning (overlapped w/ RMSNorm+quant)
         if tx < WORLD - 1:
             _spin(mine, mine + rflag + fx.Int64(pl * 128), e * 2 + 1)
-        buffer_ops.buffer_store(e, cr, row, mask=tx == 0)
+        bo.buffer_store(e, cr, row, mask=tx == 0)
 
     @flyc.jit
     def launch_oneshot_pull_ack(

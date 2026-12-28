@@ -25,7 +25,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _set_fp16_ovfl,
@@ -77,24 +77,18 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
         row = item // pieces
         tx = tx + (item % pieces) * threads
         if live:
-            xr = buffer_ops.create_buffer_resource_from_addr(
+            xr = bo.create_buffer_resource_from_addr(
                 arg_x + fx.Int64(row) * fx.Int64(i32_sx * 2), num_records_bytes=4 * I
             )
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
-            gv = _unpack8(
-                Vec(buffer_ops.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32))
-            )
+            gv = _unpack8(Vec(bo.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32)))
             uv = _unpack8(
-                Vec(
-                    buffer_ops.buffer_load(
-                        xr, I // 2 + tx * 4, vec_width=4, dtype=fx.Int32
-                    )
-                )
+                Vec(bo.buffer_load(xr, I // 2 + tx * 4, vec_width=4, dtype=fx.Int32))
             )
             alpha = i32_alpha.bitcast(fx.Float32)
             beta = i32_beta.bitcast(fx.Float32)
@@ -110,15 +104,15 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
                 piece = Vec.from_elements(
                     [codes[0], codes[1], recv[0], recv[1]], fx.Int32
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     piece, qr, _code_off(row, tx // 2) // 4, mask=(tx % 2) == 0
                 )
             else:
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements(codes, fx.Int32), qr, row * (I // 4) + tx * 2
                 )
             if (tx % 4) == 0:
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     fx.Int32(sb.to(fx.Int32)).to(fx.Int8),
                     sr,
                     _scale_off(row, tx // 4),

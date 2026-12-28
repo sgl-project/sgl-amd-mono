@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _asm_void, _g2s_thunks, _riffle, wait_barrier
 from ...common.warm_up import launcher
 from .a16w4_utils import READY_STRIDE, poll_ready, wait_ready_from
@@ -165,11 +165,11 @@ def build_tile(
         r16 = lane_id % 16
 
         # ---- work item: (m-tile, n-chunk); consecutive m-tiles share an XCD ----
-        nv_rsrc = buffer_ops.create_buffer_resource(
+        nv_rsrc = bo.create_buffer_resource(
             num_valid_ids, max_size=False, num_records_bytes=4
         )
         num_valid = fx.Int32(
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 nv_rsrc, fx.Int32(0), vec_width=1, dtype=fx.Int32, is_scalar=True
             )
         )
@@ -189,11 +189,11 @@ def build_tile(
             else:
                 tile_i, chunk = _divmod_nonneg(work_safe, n_split)
             m_base = tile_i * BM
-            eid_rsrc = buffer_ops.create_buffer_resource(
+            eid_rsrc = bo.create_buffer_resource(
                 sorted_expert_ids, max_size=False, num_records_bytes=num_m_blocks * 4
             )
             expert = fx.Int32(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     eid_rsrc,
                     tile_i,
                     vec_width=1,
@@ -201,7 +201,7 @@ def build_tile(
                     is_scalar=True,
                 )
             )
-            ids_rsrc = buffer_ops.create_buffer_resource(
+            ids_rsrc = bo.create_buffer_resource(
                 sorted_ids, max_size=False, num_records_bytes=num_m_blocks * (BM * 4)
             )
             chunk_n0 = chunk * nt_count
@@ -218,7 +218,7 @@ def build_tile(
                 if const_expr(not scalar_probe):
                     # Sorted padding is a suffix. Probe the first row in each group of 16.
                     probe_sid = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             ids_rsrc,
                             m_base + (lane_id % (BM // 16)) * 16,
                             vec_width=1,
@@ -240,7 +240,7 @@ def build_tile(
                     m_active = fx.Int32(0)
                     for g in range_constexpr(BM // 16):
                         sid_g = fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 ids_rsrc,
                                 m_base + g * 16,
                                 vec_width=1,
@@ -253,17 +253,17 @@ def build_tile(
                         ).select(fx.Int32(16), fx.Int32(0))
 
                 def compute(half_block=False):
-                    sw_rsrc = buffer_ops.create_buffer_resource(
+                    sw_rsrc = bo.create_buffer_resource(
                         sorted_weights,
                         max_size=False,
                         num_records_bytes=num_m_blocks * (BM * 4),
                     )
-                    a_rsrc = buffer_ops.create_buffer_resource(
+                    a_rsrc = bo.create_buffer_resource(
                         A,
                         max_size=False,
                         num_records_bytes=num_m_blocks * (BM * K_BYTES),
                     )
-                    b_rsrc = buffer_ops.create_buffer_resource(
+                    b_rsrc = bo.create_buffer_resource(
                         W2,
                         max_size=False,
                         num_records_bytes=W2_BYTES,
@@ -271,7 +271,7 @@ def build_tile(
                     )
                     # padded sorted rows (tok == n_tokens) fall outside the resource: dropped
                     out_rows = n_tokens * fx.Int32(topk)
-                    out_rsrc = buffer_ops.create_buffer_resource(
+                    out_rsrc = bo.create_buffer_resource(
                         OUT, max_size=False, num_records_bytes=out_rows * OUT_ROW_BYTES
                     )
 
@@ -349,7 +349,7 @@ def build_tile(
                             row = wave_row0 + fx.Int32(h * LDS_BLOCK_M + ti * 16) + r16
                             row_w.append(
                                 fx.Float32(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         sw_rsrc, row, vec_width=1, dtype=fx.Float32
                                     )
                                 )
@@ -358,7 +358,7 @@ def build_tile(
                     sid_t = fx.thread_idx.x % BM if small else fx.thread_idx.x
                     sid_slot = sids_ptr
                     sid_value = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             ids_rsrc, m_base + sid_t, vec_width=1, dtype=fx.Int32
                         )
                     )
@@ -653,7 +653,7 @@ def build_tile(
                             row_byte = fx.Int32(sids[k])
                             if const_expr(raw_ids):
                                 row_byte = _orow(row_byte) * fx.Int32(OUT_ROW_BYTES)
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 datas[k],
                                 out_rsrc,
                                 row_byte

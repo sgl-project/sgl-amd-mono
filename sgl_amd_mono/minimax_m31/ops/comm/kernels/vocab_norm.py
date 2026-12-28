@@ -10,7 +10,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     _codes,
@@ -34,43 +34,35 @@ WAVES = H // (8 * 64)
 
 
 def _lookup_source(arg_ids, arg_peers, row, rows, shard_vocab, id_bits):
-    ir = buffer_ops.create_buffer_resource_from_addr(
+    ir = bo.create_buffer_resource_from_addr(
         arg_ids, num_records_bytes=rows * (id_bits // 8)
     )
     if id_bits == 32:
         token = fx.Int64(
-            buffer_ops.buffer_load(ir, row, vec_width=1, dtype=fx.Int32, is_scalar=True)
+            bo.buffer_load(ir, row, vec_width=1, dtype=fx.Int32, is_scalar=True)
         )
     else:
         lo = fx.Int64(
-            buffer_ops.buffer_load(
-                ir, row * 2, vec_width=1, dtype=fx.Int32, is_scalar=True
-            )
+            bo.buffer_load(ir, row * 2, vec_width=1, dtype=fx.Int32, is_scalar=True)
         )
         hi = fx.Int64(
-            buffer_ops.buffer_load(
-                ir, row * 2 + 1, vec_width=1, dtype=fx.Int32, is_scalar=True
-            )
+            bo.buffer_load(ir, row * 2 + 1, vec_width=1, dtype=fx.Int32, is_scalar=True)
         )
         token = (lo & fx.Int64(0xFFFFFFFF)) | (hi << 32)
     valid = (token >= 0) & (token < fx.Int64(shard_vocab * 4))
     safe = valid.select(token, fx.Int64(0))
     owner = (safe // fx.Int64(shard_vocab)).to(fx.Int32)
     local = safe % fx.Int64(shard_vocab)
-    pr = buffer_ops.create_buffer_resource_from_addr(arg_peers, num_records_bytes=32)
-    # buffer_ops' scalar load returns raw i32 dwords regardless of dtype.
+    pr = bo.create_buffer_resource_from_addr(arg_peers, num_records_bytes=32)
+    # AITER's scalar buffer load returns raw i32 dwords regardless of dtype.
     lo = fx.Int64(
-        buffer_ops.buffer_load(
-            pr, owner * 2, vec_width=1, dtype=fx.Int32, is_scalar=True
-        )
+        bo.buffer_load(pr, owner * 2, vec_width=1, dtype=fx.Int32, is_scalar=True)
     )
     hi = fx.Int64(
-        buffer_ops.buffer_load(
-            pr, owner * 2 + 1, vec_width=1, dtype=fx.Int32, is_scalar=True
-        )
+        bo.buffer_load(pr, owner * 2 + 1, vec_width=1, dtype=fx.Int32, is_scalar=True)
     )
     base = (lo & fx.Int64(0xFFFFFFFF)) | (hi << 32)
-    return buffer_ops.create_buffer_resource_from_addr(
+    return bo.create_buffer_resource_from_addr(
         base + local * (H * 2), num_records_bytes=H * 2
     ), valid
 
@@ -116,16 +108,14 @@ def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32, compact=False):
             xr, valid = _lookup_source(
                 arg_ids, arg_peers, row, i32_m, shard_vocab, id_bits
             )
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=nb
-            )
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
-            residual_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            residual_rsrc = bo.create_buffer_resource_from_addr(
                 arg_residual + fx.Int64(row) * nb, num_records_bytes=nb
             )
             xv = []
@@ -134,11 +124,7 @@ def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32, compact=False):
                 off = tx * 4 + c * (threads * 4)
                 xv.append(bf16x8(_load_clean(xr, off, valid)))
                 wv.append(
-                    bf16x8(
-                        Vec(
-                            buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)
-                        )
-                    )
+                    bf16x8(Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)))
                 )
             for c in range_constexpr(groups):
                 v = xv[c]
@@ -166,7 +152,7 @@ def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32, compact=False):
                         fx.Int32,
                     )
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements(
                         [
                             pk_bf16(xv[c][2 * i], xv[c][2 * i + 1])
@@ -186,21 +172,21 @@ def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32, compact=False):
                     piece = Vec.from_elements(
                         [codes[0], codes[1], recv[0], recv[1]], fx.Int32
                     )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         piece,
                         qr,
                         _code_off(row, tx // 2 + c * (threads // 2)) // 4,
                         mask=(tx % 2) == 0,
                     )
                 else:
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         Vec.from_elements(codes, fx.Int32),
                         qr,
                         (row * (H // 4)) + tx * 2 + c * (threads * 2),
                     )
                 if (tx % 4) == 0:
                     # one lane per 32-column group stores its scale byte
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         fx.Int32(sb.to(fx.Int32)).to(fx.Int8),
                         sr,
                         _scale_off(row, tx // 4 + c * (threads // 4)),

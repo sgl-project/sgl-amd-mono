@@ -16,7 +16,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import (
     FENCE_WGS,
@@ -52,11 +52,9 @@ def compile_device_fence_publish():
             t = _flag_add(arg_flag + 4, 1)
             if t == FENCE_WGS - 1:
                 _flag_add(arg_flag + 4, -FENCE_WGS)
-                fr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_flag, num_records_bytes=64
-                )
+                fr = bo.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
                 counter[0] = i32_seq
-                buffer_ops.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
+                bo.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
 
     @flyc.jit
     def launch(arg_flag: fx.Int64, counter: fx.Tensor, stream: fx.Stream):
@@ -112,10 +110,8 @@ def compile_device_pull(pull_wgs: int = PULL_WGS):
         fx.gpu.barrier()
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
         src_a = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off
-        src = buffer_ops.create_buffer_resource_from_addr(
-            src_a, num_records_bytes=i64_block
-        )
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        src = bo.create_buffer_resource_from_addr(src_a, num_records_bytes=i64_block)
+        dst = bo.create_buffer_resource_from_addr(
             arg_dst + fx.Int64(p) * i64_block, num_records_bytes=i64_block
         )
         n_dw = fx.Int32(i64_block // 4)
@@ -132,7 +128,7 @@ def compile_device_pull(pull_wgs: int = PULL_WGS):
                     o = off + u * NT * 4
                     vals.append(
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 src,
                                 o,
                                 vec_width=4,
@@ -144,7 +140,7 @@ def compile_device_pull(pull_wgs: int = PULL_WGS):
                     )
                 for u in range_constexpr(UNROLL):
                     o = off + u * NT * 4
-                    buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
+                    bo.buffer_store(vals[u], dst, o, mask=o < n_dw)
                 off = off + STEP
             pb = pb + (pull_wgs // WORLD)
 

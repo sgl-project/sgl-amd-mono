@@ -14,7 +14,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from .index_prefill import _permlane_swap
 from .index_topk import (
     BOUND_BITS,
@@ -98,7 +98,7 @@ def _window(strips, rank_owned):
                 if const_expr(j < len(pre)):
                     # the first window's strips arrived with the kernel's start
                     raw = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             srs,
                             wbase + (j * 4 + wave) * 64 + pos,
                             vec_width=1,
@@ -109,7 +109,7 @@ def _window(strips, rank_owned):
                     raw = (wbase == 0).select(pre[j], raw)
                 else:
                     raw = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             srs,
                             wbase + (j * 4 + wave) * 64 + pos,
                             vec_width=1,
@@ -215,7 +215,7 @@ def _window(strips, rank_owned):
         if bad == 0:
             if tx < 16:
                 blk = (tx < nrun).select(fx.Int32(sel[4 * tx]), fx.Int32(-1))
-                buffer_ops.buffer_store(blk, _rsrc(out_row, 64), tx)
+                bo.buffer_store(blk, _rsrc(out_row, 64), tx)
         sync()
         return bad
 
@@ -352,7 +352,7 @@ def row_top16_w4_one(tx, score_row, width, nblk, cand, tmp, out_row, pre):
             tmp[rank] = mi
         sync()
         if tx < 16:
-            buffer_ops.buffer_store(fx.Int32(tmp[tx]), _rsrc(out_row, 64), tx)
+            bo.buffer_store(fx.Int32(tmp[tx]), _rsrc(out_row, 64), tx)
     return bad
 
 
@@ -368,9 +368,7 @@ def first_window(tx, score_row, width):
     prs = _rsrc(score_row, span.to(fx.Int64) * 4)
     return [
         fx.Int32(
-            buffer_ops.buffer_load(
-                prs, (j * 4 + wave) * 64 + pos, vec_width=1, dtype=fx.Int32
-            )
+            bo.buffer_load(prs, (j * 4 + wave) * 64 + pos, vec_width=1, dtype=fx.Int32)
         )
         for j in range_constexpr(SHORT_STRIPS)
     ]
@@ -434,7 +432,7 @@ def row_top16_prologue_ids(
     """
     pre = first_window(tx, score_row, width)
     seq = fx.Int32(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             _rsrc(arg_seq + (n // ql).to(fx.Int64) * 4, 4),
             fx.Int32(0),
             vec_width=1,

@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import (
     _global_i32_ptr,
@@ -74,8 +74,8 @@ def _agent_flag_add(addr, val):
 
 
 def _flag_store_agent(addr, val):
-    fr = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=4)
-    buffer_ops.buffer_store(fx.Int32(val), fr, fx.Int32(0), cache_modifier=SYS)
+    fr = bo.create_buffer_resource_from_addr(addr, num_records_bytes=4)
+    bo.buffer_store(fx.Int32(val), fr, fx.Int32(0), cache_modifier=SYS)
 
 
 def _flag_read_agent(addr):
@@ -98,23 +98,19 @@ def _load_rank_slab(xr, tx, sc_off, m_sc, is_local):
     sdw = fx.Int32(0)
     if is_local:
         qv = Vec(
-            buffer_ops.buffer_load(
-                xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=0
-            )
+            bo.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=0)
         )
         sdw = fx.Int32(
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 xr, sc_off, vec_width=1, dtype=fx.Int32, mask=m_sc, cache_modifier=0
             )
         )
     else:
         qv = Vec(
-            buffer_ops.buffer_load(
-                xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS
-            )
+            bo.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS)
         )
         sdw = fx.Int32(
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 xr, sc_off, vec_width=1, dtype=fx.Int32, mask=m_sc, cache_modifier=SYS
             )
         )
@@ -131,7 +127,7 @@ def _quant_push_row(
     store_cm: int,
 ):
     """Combine 4 routed slots for one full H=6144 row, quantize INT8-b32, store 16B dwordx4 + scales."""
-    sr = buffer_ops.create_buffer_resource_from_addr(
+    sr = bo.create_buffer_resource_from_addr(
         arg_slots + fx.Int64(row) * (4 * H * 2), num_records_bytes=4 * H * 2
     )
     col0 = tx * 8  # 16 bf16 = 8 dwords per thread
@@ -140,7 +136,7 @@ def _quant_push_row(
         c_v = col0 + v * 4
         v0 = bf16x8(
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     sr,
                     c_v + 0 * (H // 2),
                     vec_width=4,
@@ -151,7 +147,7 @@ def _quant_push_row(
         )
         v1 = bf16x8(
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     sr,
                     c_v + 1 * (H // 2),
                     vec_width=4,
@@ -162,7 +158,7 @@ def _quant_push_row(
         )
         v2 = bf16x8(
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     sr,
                     c_v + 2 * (H // 2),
                     vec_width=4,
@@ -173,7 +169,7 @@ def _quant_push_row(
         )
         v3 = bf16x8(
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     sr,
                     c_v + 3 * (H // 2),
                     vec_width=4,
@@ -210,10 +206,10 @@ def _quant_push_row(
         for d in range_constexpr(4)
     ]
 
-    dst_r = buffer_ops.create_buffer_resource_from_addr(
+    dst_r = bo.create_buffer_resource_from_addr(
         dst_row_addr, num_records_bytes=INT8_ROWB
     )
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         Vec.from_elements(qs, fx.Int32), dst_r, tx * 4, cache_modifier=store_cm
     )
     # 32 blocks per wave -> 16 dwords packed by lanes 0..15
@@ -221,7 +217,7 @@ def _quant_push_row(
     s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l_s * 4) * 4, s16))
     s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l_s * 4 + 2) * 4, s16))
     s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         s_dw,
         dst_r,
         fx.Int32(Q_DW) + wave * 16 + lane,
@@ -307,10 +303,8 @@ def compile_slots4_direct_push_norm(nwg: int = 224):
                 for r_off in range_constexpr(1, 4):
                     peer = (i32_me + r_off) % 4
                     pc = _sel4(peer, arg_c0, arg_c1, arg_c2, arg_c3) + DP_FLAGS_OFF
-                    fr = buffer_ops.create_buffer_resource_from_addr(
-                        pc, num_records_bytes=16
-                    )
-                    buffer_ops.buffer_store(i32_seq, fr, i32_me, cache_modifier=SYS)
+                    fr = bo.create_buffer_resource_from_addr(pc, num_records_bytes=16)
+                    bo.buffer_store(i32_seq, fr, i32_me, cache_modifier=SYS)
 
         # ---- Phase 1B: Local rank combine (overlapped with remote peers' xGMI tail) ----
         my_local_pool = my_pool + fx.Int64(i32_me) * block
@@ -353,18 +347,12 @@ def compile_slots4_direct_push_norm(nwg: int = 224):
         smem = fx.SharedAllocator().allocate(Shared).peek()
         part = smem.part.ptr
         nb_row = H * 2
-        wr = buffer_ops.create_buffer_resource_from_addr(
-            arg_w, num_records_bytes=nb_row
-        )
+        wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb_row)
         wv = bf16x8(
-            Vec(buffer_ops.buffer_load(wr, tx * 8, vec_width=4, dtype=fx.Int32))
-        ) + bf16x8(
-            Vec(buffer_ops.buffer_load(wr, tx * 8 + 4, vec_width=4, dtype=fx.Int32))
-        )
-        qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=i64_q_bytes
-        )
-        sr_out = buffer_ops.create_buffer_resource_from_addr(
+            Vec(bo.buffer_load(wr, tx * 8, vec_width=4, dtype=fx.Int32))
+        ) + bf16x8(Vec(bo.buffer_load(wr, tx * 8 + 4, vec_width=4, dtype=fx.Int32)))
+        qr = bo.create_buffer_resource_from_addr(arg_q, num_records_bytes=i64_q_bytes)
+        sr_out = bo.create_buffer_resource_from_addr(
             arg_s, num_records_bytes=i64_s_bytes
         )
         srcs = (
@@ -382,21 +370,19 @@ def compile_slots4_direct_push_norm(nwg: int = 224):
         lrow = bid
         while lrow < br:
             row_off = fx.Int64(lrow) * _INT8_ROWB
-            rr = buffer_ops.create_buffer_resource_from_addr(
+            rr = bo.create_buffer_resource_from_addr(
                 arg_r + fx.Int64(lrow) * nb_row, num_records_bytes=nb_row
             )
-            resr = buffer_ops.create_buffer_resource_from_addr(
+            resr = bo.create_buffer_resource_from_addr(
                 arg_res + fx.Int64(lrow) * nb_row, num_records_bytes=nb_row
             )
             rv = bf16x8(
-                Vec(buffer_ops.buffer_load(rr, tx * 8, vec_width=4, dtype=fx.Int32))
-            ) + bf16x8(
-                Vec(buffer_ops.buffer_load(rr, tx * 8 + 4, vec_width=4, dtype=fx.Int32))
-            )
+                Vec(bo.buffer_load(rr, tx * 8, vec_width=4, dtype=fx.Int32))
+            ) + bf16x8(Vec(bo.buffer_load(rr, tx * 8 + 4, vec_width=4, dtype=fx.Int32)))
             # Load all 4 rank slabs (cm=0 L1/L2 hit for local rank written by same WG in Ph1B; SYS for peer xGMI)
             qvs, sdws = [], []
             for rank in range_constexpr(4):
-                xr = buffer_ops.create_buffer_resource_from_addr(
+                xr = bo.create_buffer_resource_from_addr(
                     srcs[rank] + row_off, num_records_bytes=_INT8_ROWB
                 )
                 qv_r, sdw_r = _load_rank_slab(xr, tx, sc_off, m_sc, i32_me == rank)
@@ -420,20 +406,18 @@ def compile_slots4_direct_push_norm(nwg: int = 224):
                         )
             packed = [pk_bf16(acc[2 * i], acc[2 * i + 1]) for i in range_constexpr(8)]
             xv = bf16x8(packed[:4]) + bf16x8(packed[4:])
-            shr = buffer_ops.create_buffer_resource_from_addr(
+            shr = bo.create_buffer_resource_from_addr(
                 arg_shared + fx.Int64(lrow) * nb_row, num_records_bytes=nb_row
             )
             shv = bf16x8(
-                Vec(buffer_ops.buffer_load(shr, tx * 8, vec_width=4, dtype=fx.Int32))
+                Vec(bo.buffer_load(shr, tx * 8, vec_width=4, dtype=fx.Int32))
             ) + bf16x8(
-                Vec(
-                    buffer_ops.buffer_load(shr, tx * 8 + 4, vec_width=4, dtype=fx.Int32)
-                )
+                Vec(bo.buffer_load(shr, tx * 8 + 4, vec_width=4, dtype=fx.Int32))
             )
             s = [(xv[i] + shv[i]) + rv[i] for i in range_constexpr(16)]
             res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(8)]
             for v in range_constexpr(2):
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements(res[v * 4 : v * 4 + 4], fx.Int32),
                     resr,
                     tx * 8 + v * 4,

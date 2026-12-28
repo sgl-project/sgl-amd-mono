@@ -11,7 +11,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _global_i32_ptr
 from .shared import _permlane_swap
 
@@ -202,7 +202,7 @@ def _global_i64_i32_load(addr_i64, idx_i64):
 
 
 def _buf_load_off(rsrc, v_elem_off, *, vec_width, soffset_bytes=0):
-    return buffer_ops.buffer_load(
+    return bo.buffer_load(
         rsrc,
         v_elem_off,
         vec_width=vec_width,

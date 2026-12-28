@@ -20,7 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _acc_read, _cvt_pk_bf16, _pack8
 from ..draft_head_constants import K, N
 from .lm_head_publish import SYS_CM, flag_add
@@ -121,19 +121,19 @@ def compile_mxfp8_gemm_n50016_k6144(
         l16 = lane % 16
         r8 = lane // 8
 
-        xr = buffer_ops.create_buffer_resource_from_addr(
+        xr = bo.create_buffer_resource_from_addr(
             arg_x, num_records_bytes=fx.Int64(i32_m) * fx.Int64(K)
         )
-        xsr = buffer_ops.create_buffer_resource_from_addr(
+        xsr = bo.create_buffer_resource_from_addr(
             arg_xs, num_records_bytes=fx.Int64(i32_m16) * fx.Int64(K4_BLOCKS * 256)
         )
-        wr = buffer_ops.create_buffer_resource_from_addr(
+        wr = bo.create_buffer_resource_from_addr(
             arg_w, num_records_bytes=fx.Int64(N) * fx.Int64(K)
         )
-        wsr = buffer_ops.create_buffer_resource_from_addr(
+        wsr = bo.create_buffer_resource_from_addr(
             arg_ws, num_records_bytes=fx.Int64(G16) * fx.Int64(K4_BLOCKS * 256)
         )
-        yr = buffer_ops.create_buffer_resource_from_addr(
+        yr = bo.create_buffer_resource_from_addr(
             arg_y, num_records_bytes=fx.Int64(i32_m) * fx.Int64(N * 2)
         )
         lds_base = fx.Int32(fx.ptrtoint(smem.buf.ptr))
@@ -202,7 +202,7 @@ def compile_mxfp8_gemm_n50016_k6144(
         def load_scales(k4):
             w_sc = [
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         wsr,
                         ws_base[i] + k4 * 64,
                         vec_width=1,
@@ -214,7 +214,7 @@ def compile_mxfp8_gemm_n50016_k6144(
             ]
             x_sc = [
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         xsr, xs_base[m] + k4 * 64, vec_width=1, dtype=fx.Int32
                     )
                 )
@@ -415,7 +415,7 @@ def compile_mxfp8_gemm_n50016_k6144(
                 rmem = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
                 fx.copy(atom16, fx.slice(out16, (None, phys // 4)), rmem)
                 val = Vec(rmem.load())
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     val,
                     yr,
                     (m0 + r) * (N // 2) + (n0 + c) // 2,
@@ -432,7 +432,7 @@ def compile_mxfp8_gemm_n50016_k6144(
                     pk0 = _cvt_pk_bf16(_acc_read(a, 0), _acc_read(a, 1))
                     pk1 = _cvt_pk_bf16(_acc_read(a, 2), _acc_read(a, 3))
                     pk = Vec.from_elements([pk0, pk1], fx.Int32)
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         pk,
                         yr,
                         r * (N // 2) + n // 2,
@@ -477,10 +477,10 @@ def compile_mxfp8_gemm_n50016_k6144(
                     flag_add(arg_flag + 4, -nwg)
                     seq = fx.Int32(counter[0]) + 1
                     counter[0] = seq
-                    fr = buffer_ops.create_buffer_resource_from_addr(
+                    fr = bo.create_buffer_resource_from_addr(
                         arg_flag, num_records_bytes=64
                     )
-                    buffer_ops.buffer_store(seq, fr, 0, cache_modifier=SYS_CM)
+                    bo.buffer_store(seq, fr, 0, cache_modifier=SYS_CM)
 
         @flyc.jit
         def launch_pub(

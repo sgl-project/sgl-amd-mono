@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import (
     TINY,
@@ -78,7 +78,7 @@ def _tail_rowq(tx, row, lane, s, wv, rstd, has, qr, sr):
     y = [(s[i] * rstd) * (wv[i] + fx.Float32(1.0)) for i in range_constexpr(16)]
     sb, rescale = _e8m0_rowq(y)
     codes = _codes16(y, rescale)
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         Vec.from_elements(codes, fx.Int32),
         qr,
         row * (H // 4) + tx * 4,
@@ -86,7 +86,7 @@ def _tail_rowq(tx, row, lane, s, wv, rstd, has, qr, sr):
     )
     # the even lane of each pair stores group tx // 2's scale byte (both compute it)
     sbi = fx.Int32(sb.to(fx.Int32))
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         sbi.to(fx.Int8),
         sr,
         _scale_off(row, tx // 2),
@@ -116,19 +116,19 @@ def _slab_acc_ptrs_int8_w6(tx, lane, wave, row, arg_srcs, slab_cm: int = 0):
     m_sc = lane < 16
     sc_off = fx.Int32(_INT8_Q_DW) + wave * 16 + lane
     for rank in range_constexpr(4):
-        xr = buffer_ops.create_buffer_resource_from_addr(
+        xr = bo.create_buffer_resource_from_addr(
             arg_srcs[rank] + row_off, num_records_bytes=_INT8_ROWB
         )
         qvs.append(
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     xr, tx * 4, vec_width=4, dtype=fx.Int32, cache_modifier=slab_cm
                 )
             )
         )
         sdws.append(
             fx.Int32(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     xr,
                     sc_off,
                     vec_width=1,
@@ -162,13 +162,13 @@ def _tail_rowq_w6(tx, row, s, wv1, rstd, qr, sr):
     y = [(s[i] * rstd) * wv1[i] for i in range_constexpr(16)]
     sb, rescale = _e8m0_rowq(y)
     codes = _codes16(y, rescale)
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         Vec.from_elements(codes, fx.Int32),
         qr,
         row * (H // 4) + tx * 4,
     )
     sbi = fx.Int32(sb.to(fx.Int32))
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         sbi.to(fx.Int8),
         sr,
         _scale_off(row, tx // 2),
@@ -178,16 +178,14 @@ def _tail_rowq_w6(tx, row, s, wv1, rstd, qr, sr):
 
 
 def _ld_bf16_w6(rs, tx, v):
-    return bf16x8(
-        Vec(buffer_ops.buffer_load(rs, tx * 8 + v * 4, vec_width=4, dtype=fx.Int32))
-    )
+    return bf16x8(Vec(bo.buffer_load(rs, tx * 8 + v * 4, vec_width=4, dtype=fx.Int32)))
 
 
 def _pre_row_int8_shared_w6(
     tx, lane, wave, row, rv, shv, arg_srcs, arg_res, i32_so, scm: int
 ):
     nb = H * 2
-    resr = buffer_ops.create_buffer_resource_from_addr(
+    resr = bo.create_buffer_resource_from_addr(
         arg_res + fx.Int64(row) * fx.Int64(i32_so * 2), num_records_bytes=nb
     )
     acc = _slab_acc_ptrs_int8_w6(tx, lane, wave, row, arg_srcs, scm)
@@ -199,7 +197,7 @@ def _pre_row_int8_shared_w6(
     s = [xv[i] + rv[i] for i in range_constexpr(16)]
     res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(8)]
     for v in range_constexpr(2):
-        buffer_ops.buffer_store(
+        bo.buffer_store(
             Vec.from_elements(res[v * 4 : v * 4 + 4], fx.Int32),
             resr,
             tx * 8 + v * 4,
@@ -270,13 +268,11 @@ def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(
             lane = tx % 64
             wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
             nb = H * 2
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=nb
-            )
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
             arg_srcs = (arg_s0, arg_s1, arg_s2, arg_s3)
@@ -284,10 +280,10 @@ def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(
             # Issue norm weight (reused across all rows in this WG) + row0 local residual & shared loads before RS wait
             wv = _ld_bf16_w6(wr, tx, 0) + _ld_bf16_w6(wr, tx, 1)
             wv1 = [wv[i] + fx.Float32(1.0) for i in range_constexpr(16)]
-            rr0 = buffer_ops.create_buffer_resource_from_addr(
+            rr0 = bo.create_buffer_resource_from_addr(
                 arg_r + fx.Int64(row0) * fx.Int64(i32_sr * 2), num_records_bytes=nb
             )
-            shr0 = buffer_ops.create_buffer_resource_from_addr(
+            shr0 = bo.create_buffer_resource_from_addr(
                 arg_sh + fx.Int64(row0) * fx.Int64(nb), num_records_bytes=nb
             )
             rv0 = _ld_bf16_w6(rr0, tx, 0) + _ld_bf16_w6(rr0, tx, 1)
@@ -315,10 +311,10 @@ def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(
 
             row = row0 + i32_wpx
             while row < x_end:
-                rr = buffer_ops.create_buffer_resource_from_addr(
+                rr = bo.create_buffer_resource_from_addr(
                     arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
                 )
-                shr = buffer_ops.create_buffer_resource_from_addr(
+                shr = bo.create_buffer_resource_from_addr(
                     arg_sh + fx.Int64(row) * fx.Int64(nb), num_records_bytes=nb
                 )
                 rv = _ld_bf16_w6(rr, tx, 0) + _ld_bf16_w6(rr, tx, 1)

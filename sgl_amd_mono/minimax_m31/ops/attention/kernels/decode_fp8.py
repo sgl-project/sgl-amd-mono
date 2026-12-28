@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _global_i32_ptr, _pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -87,7 +87,7 @@ def _store_out_sglang(
     arg_out, i32_rows, i32_stride_ob, i32_stride_oh, row, kvh, lane, acc, inv
 ):
     n, g = lane % 16, lane // 16
-    outr = buffer_ops.create_buffer_resource_from_addr(
+    outr = bo.create_buffer_resource_from_addr(
         arg_out, num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_stride_ob) * 2
     )
     o_row = (row * i32_stride_ob + (kvh * HG + n) * i32_stride_oh) // 2 + g * 16
@@ -99,9 +99,7 @@ def _store_out_sglang(
             ],
             fx.Int32,
         )
-        buffer_ops.buffer_store(
-            val, outr, o_row + e * 4, mask=row < i32_rows, cache_modifier=1
-        )
+        bo.buffer_store(val, outr, o_row + e * 4, mask=row < i32_rows, cache_modifier=1)
 
 
 def _store_q_sglang(arg_qc, arg_qs, i32_rows, i32_tile, row, kvh, lane, acc, inv):
@@ -117,7 +115,7 @@ def _store_q_sglang(arg_qc, arg_qs, i32_rows, i32_tile, row, kvh, lane, acc, inv
     head = kvh * HG + n
     k0 = head * D + g * 32
     rows16 = (i32_rows + 15) // 16 * 16
-    qcr = buffer_ops.create_buffer_resource_from_addr(
+    qcr = bo.create_buffer_resource_from_addr(
         arg_qc, num_records_bytes=fx.Int64(rows16) * fx.Int64(k_row)
     )
     shuffled = i32_tile > 0
@@ -132,19 +130,17 @@ def _store_q_sglang(arg_qc, arg_qs, i32_rows, i32_tile, row, kvh, lane, acc, inv
     step = shuffled.select(fx.Int32(64), fx.Int32(4))
     for h in range_constexpr(2):
         val = Vec.from_elements(dws[4 * h : 4 * h + 4], fx.Int32)
-        buffer_ops.buffer_store(
-            val, qcr, off + h * step, mask=row < i32_rows, cache_modifier=1
-        )
+        bo.buffer_store(val, qcr, off + h * step, mask=row < i32_rows, cache_modifier=1)
     gi = head * 4 + g
     s_off = (
         ((((row // 32) * (k_row // 256) + gi // 8) * 4 + gi % 4) * 16 + row % 16) * 2
         + (gi % 8) // 4
     ) * 2 + (row % 32) // 16
     rows32 = (i32_rows + 31) // 32 * 32
-    qsr = buffer_ops.create_buffer_resource_from_addr(
+    qsr = bo.create_buffer_resource_from_addr(
         arg_qs, num_records_bytes=fx.Int64(rows32) * fx.Int64(k_row // 32)
     )
-    buffer_ops.buffer_store(sb_i8, qsr, s_off, mask=row < i32_rows, cache_modifier=1)
+    bo.buffer_store(sb_i8, qsr, s_off, mask=row < i32_rows, cache_modifier=1)
 
 
 @functools.cache
@@ -309,16 +305,14 @@ def compile_sglang_fp8_sparse_decode(
                 n_v = fx.Int32(fx.math.ctpop(vmask).to(fx.Int32))
 
             # Load Q (BF16 -> E4M3 pair order)
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q,
                 num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_stride_qb) * 2,
             )
             q_row = (row * i32_stride_qb + (kvh * HG + n) * i32_stride_qh) // 2 + g * 16
             qf = [
                 fx.Vector(
-                    buffer_ops.buffer_load(
-                        qr, q_row + ks * 4, vec_width=4, dtype=fx.Int32
-                    )
+                    bo.buffer_load(qr, q_row + ks * 4, vec_width=4, dtype=fx.Int32)
                 )
                 for ks in range_constexpr(NKS)
             ]
@@ -340,7 +334,7 @@ def compile_sglang_fp8_sparse_decode(
             v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
 
             def load_block(pg, live_flag):
-                pg_r = buffer_ops.create_buffer_resource_from_addr(
+                pg_r = bo.create_buffer_resource_from_addr(
                     arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
                     num_records_bytes=live_flag.select(
                         fx.Int64(_SLAB_BYTES), fx.Int64(0)
@@ -616,18 +610,18 @@ def compile_sglang_fp8_sparse_decode(
                         zsp = fx.block_idx.z
                         split_on = True
                     if split_on:
-                        part_r = buffer_ops.create_buffer_resource_from_addr(
+                        part_r = bo.create_buffer_resource_from_addr(
                             arg_part, num_records_bytes=i64_part_bytes
                         )
                         row_f = (tid * SPLITS + zsp) * 64 + lane
                         for dt in range_constexpr(NDT):
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 acc[dt].bitcast(fx.Int32),
                                 part_r,
                                 row_f * PART_F + dt * 4,
                                 cache_modifier=PART_SCOPE,
                             )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             Vec.from_elements([_bits(big_raw), _bits(l_tot)], fx.Int32),
                             part_r,
                             row_f * PART_F + NDT * 4,
@@ -653,7 +647,7 @@ def compile_sglang_fp8_sparse_decode(
                             ]
                             mls = [
                                 Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         part_r,
                                         rf * PART_F + NDT * 4,
                                         vec_width=2,
@@ -681,7 +675,7 @@ def compile_sglang_fp8_sparse_decode(
                                 wv = Vec.filled(4, ws[sp], fx.Float32)
                                 for dt in range_constexpr(NDT):
                                     pvec = Vec(
-                                        buffer_ops.buffer_load(
+                                        bo.buffer_load(
                                             part_r,
                                             rows_f[sp] * PART_F + dt * 4,
                                             vec_width=4,
@@ -933,7 +927,7 @@ def compile_sglang_fp8_sparse_group(*, quant: bool, xcds: int):
                 fx.make_layout(4, 1),
             )
             lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q,
                 num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_stride_qb) * 2,
             )
@@ -982,7 +976,7 @@ def compile_sglang_fp8_sparse_group(*, quant: bool, xcds: int):
                 for ks in range_constexpr(NKS):
                     vals = (
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 qr, q_row + ks * 4, vec_width=4, dtype=fx.Int32
                             )
                         )
@@ -1013,7 +1007,7 @@ def compile_sglang_fp8_sparse_group(*, quant: bool, xcds: int):
             v_sel = ((n // 4) % 2) * 0x02020202 + 0x05010400
 
             def load_page_g(pg, live_flag):
-                pr = buffer_ops.create_buffer_resource_from_addr(
+                pr = bo.create_buffer_resource_from_addr(
                     arg_k_pay + fx.Int64(pg) * fx.Int64(_SLAB_BYTES),
                     num_records_bytes=live_flag.select(
                         fx.Int64(_SLAB_BYTES), fx.Int64(0)

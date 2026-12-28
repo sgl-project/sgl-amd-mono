@@ -12,7 +12,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import NT, SYS, WORLD, _flag_read
 from .shared import _sel4
@@ -33,7 +33,7 @@ def _copy_field(src, dst, n_dw, pb0, tx, stride_w, is_local):
                 o = off + u * NT * 4
                 vals.append(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             src,
                             o,
                             vec_width=4,
@@ -45,7 +45,7 @@ def _copy_field(src, dst, n_dw, pb0, tx, stride_w, is_local):
                 )
             for u in range_constexpr(UNROLL):
                 o = off + u * NT * 4
-                buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
+                bo.buffer_store(vals[u], dst, o, mask=o < n_dw)
             off = off + stride_w * STEP
     else:
         while off < n_dw:
@@ -54,7 +54,7 @@ def _copy_field(src, dst, n_dw, pb0, tx, stride_w, is_local):
                 o = off + u * NT * 4
                 vals.append(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             src,
                             o,
                             vec_width=4,
@@ -66,7 +66,7 @@ def _copy_field(src, dst, n_dw, pb0, tx, stride_w, is_local):
                 )
             for u in range_constexpr(UNROLL):
                 o = off + u * NT * 4
-                buffer_ops.buffer_store(vals[u], dst, o, mask=o < n_dw)
+                bo.buffer_store(vals[u], dst, o, mask=o < n_dw)
             off = off + stride_w * STEP
 
 
@@ -130,10 +130,10 @@ def compile_device_pull6(pull_wgs: int = 64):
         ns = (arg_n0, arg_n1, arg_n2, arg_n3, arg_n4, arg_n5)
         for fi in range_constexpr(6):
             n_bytes = ns[fi]
-            src = buffer_ops.create_buffer_resource_from_addr(
+            src = bo.create_buffer_resource_from_addr(
                 src_base + offs[fi], num_records_bytes=n_bytes
             )
-            dst = buffer_ops.create_buffer_resource_from_addr(
+            dst = bo.create_buffer_resource_from_addr(
                 ds[fi] + fx.Int64(p) * n_bytes, num_records_bytes=n_bytes
             )
             n_dw = fx.Int32(n_bytes // 4)
@@ -263,10 +263,10 @@ def compile_device_pull4(pull_wgs: int = 64):
         ns = (arg_n0, arg_n1, arg_n2, arg_n3)
         for fi in range_constexpr(4):
             n_bytes = ns[fi]
-            src = buffer_ops.create_buffer_resource_from_addr(
+            src = bo.create_buffer_resource_from_addr(
                 src_base + offs[fi], num_records_bytes=n_bytes
             )
-            dst = buffer_ops.create_buffer_resource_from_addr(
+            dst = bo.create_buffer_resource_from_addr(
                 ds[fi] + fx.Int64(p) * n_bytes, num_records_bytes=n_bytes
             )
             n_dw = fx.Int32(n_bytes // 4)

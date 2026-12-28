@@ -48,7 +48,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _amax_bf16,
@@ -296,23 +296,21 @@ def compile_mxfp8_gemm_decode(
         k_base = kwave * (SW * 2048)  # this K-wave's first block pair (bytes)
 
         if const_expr(A_BF16):
-            a_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            a_rsrc = bo.create_buffer_resource_from_addr(
                 arg_a, num_records_bytes=i32_m * (2 * K)
             )
         else:
-            a_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            a_rsrc = bo.create_buffer_resource_from_addr(
                 arg_a, num_records_bytes=n_mb * (BM * K)
             )
-        w_rsrc = buffer_ops.create_buffer_resource_from_addr(
-            arg_w, num_records_bytes=N * K
-        )
-        as_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        w_rsrc = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=N * K)
+        as_rsrc = bo.create_buffer_resource_from_addr(
             arg_as, num_records_bytes=a_scale_bytes
         )
-        ws_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        ws_rsrc = bo.create_buffer_resource_from_addr(
             arg_ws, num_records_bytes=(N // 32) * SCB * 256
         )
-        out_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        out_rsrc = bo.create_buffer_resource_from_addr(
             arg_out, num_records_bytes=i32_m * (N * (2 if KS == 1 else 4 * KS))
         )
 
@@ -374,14 +372,14 @@ def compile_mxfp8_gemm_decode(
             if const_expr(nt):
                 kw["cache_modifier"] = w_cm
             return _pack8(
-                buffer_ops.buffer_load(rsrc, dw, soffset_bytes=s * 2048, **kw),
-                buffer_ops.buffer_load(rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw),
+                bo.buffer_load(rsrc, dw, soffset_bytes=s * 2048, **kw),
+                bo.buffer_load(rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw),
             )
 
         def load_scales(rsrc, dws, s, shift):
             vals = [
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         rsrc,
                         dw,
                         vec_width=1,
@@ -425,7 +423,7 @@ def compile_mxfp8_gemm_decode(
             if const_expr(A_BF16):
                 # the two 16-K segments (K 16q and 64 + 16q of the step), 32 B each, bf16
                 return [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         a_rsrc,
                         a_dw[rt],
                         vec_width=4,
@@ -570,7 +568,7 @@ def compile_mxfp8_gemm_decode(
             valid = row < i32_m if FOLD == 1 else (row < i32_m) & (l16 < RPT)
             col = (nb * NI + ni) * 16 + q16 * 4
             if const_expr(KS == 1):
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     v.to(fx.BFloat16).bitcast(fx.Int32),
                     out_rsrc,
                     (row * N + col) * 2,
@@ -579,7 +577,7 @@ def compile_mxfp8_gemm_decode(
                     **out_kw,
                 )
             else:
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     v.bitcast(fx.Int32),
                     out_rsrc,
                     ((kz * i32_m + row) * N + col) * 4,
@@ -602,7 +600,7 @@ def compile_mxfp8_gemm_decode(
             data = (
                 v.to(fx.BFloat16).bitcast(fx.Int32) if KS == 1 else v.bitcast(fx.Int32)
             )
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 data,
                 out_rsrc,
                 lane_out,

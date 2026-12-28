@@ -11,7 +11,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -94,8 +94,8 @@ def int8_b32_store(bf16_pack, base, tid, mask):
     lane, vwave = tid % 64, tid // 64
     words, s16, scale = _quantize(bf16x8(bf16_pack))
     q0, q1 = words
-    rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
-    buffer_ops.buffer_store(
+    rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
+    bo.buffer_store(
         Vec.from_elements([q0, q1], fx.Int32),
         rs,
         tid * 2,
@@ -106,7 +106,7 @@ def int8_b32_store(bf16_pack, base, tid, mask):
     s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8) * 4, s16))
     s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8 + 4) * 4, s16))
     s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         s_dw,
         rs,
         Q_DW + vwave * _SCALE_STRIDE + lane,
@@ -120,14 +120,14 @@ def int8_b32_store(bf16_pack, base, tid, mask):
 def int8_b32_fetch_wave(base, tid, mask):
     """Zero-LDS fetch (compatible with wave_handoffs=True). Returns (q0, q1, sdw)."""
     lane, vwave = tid % 64, tid // 64
-    rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
+    rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
     qv = Vec(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rs, tid * 2, vec_width=2, dtype=fx.Int32, mask=mask, cache_modifier=SYS
         )
     )
     sdw = fx.Int32(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rs,
             Q_DW + vwave * _SCALE_STRIDE + lane,
             vec_width=1,
@@ -191,13 +191,13 @@ def int8_b32_decode16_f32(qv, scale):
 def int8_b32_store16(bf16_pair, base, tx, lane, wave, mask):
     """Encode & write 16 contiguous cols via one 16B dwordx4 SYS store + 64B/wave contiguous scales."""
     qv, s16, scale = int8_b32_encode16(bf16_pair)
-    rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
-    buffer_ops.buffer_store(qv, rs, tx * 4, mask=mask, cache_modifier=SYS)
+    rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
+    bo.buffer_store(qv, rs, tx * 4, mask=mask, cache_modifier=SYS)
     l16 = lane & 15
     s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l16 * 4) * 4, s16))
     s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l16 * 4 + 2) * 4, s16))
     s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         s_dw, rs, Q_DW + wave * 16 + lane, mask=mask & (lane < 16), cache_modifier=SYS
     )
     return qv, scale
@@ -228,25 +228,25 @@ def int8_b32_store16_3peers(
     soff = Q_DW + wave * 16 + lane
     for t in range_constexpr(3):
         p = (me + 1 + (t + rot) % 3) % 4
-        rs = buffer_ops.create_buffer_resource_from_addr(
+        rs = bo.create_buffer_resource_from_addr(
             sel4(p, b0, b1, b2, b3) + slot_off_bytes, num_records_bytes=ROWB
         )
-        buffer_ops.buffer_store(qv, rs, tx * 4, mask=mask, cache_modifier=SYS)
-        buffer_ops.buffer_store(s_dw, rs, soff, mask=smask, cache_modifier=SYS)
+        bo.buffer_store(qv, rs, tx * 4, mask=mask, cache_modifier=SYS)
+        bo.buffer_store(s_dw, rs, soff, mask=smask, cache_modifier=SYS)
     return qv, scale
 
 
 @flyc.jit
 def int8_b32_fetch16(base, tx, lane, wave, mask):
     """Single 16B dwordx4 SYS fetch + 1 scale dword fetch -> (q0, q1, q2, q3, sdw)."""
-    rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
+    rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
     qv = Vec(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rs, tx * 4, vec_width=4, dtype=fx.Int32, mask=mask, cache_modifier=SYS
         )
     )
     sdw = fx.Int32(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rs,
             Q_DW + wave * 16 + lane,
             vec_width=1,

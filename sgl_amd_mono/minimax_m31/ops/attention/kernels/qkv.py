@@ -10,7 +10,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _pack8
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -110,21 +110,19 @@ def compile_qkv_insert(pairs: int):
         head = nb // TILES_PER_HEAD
         lane_off = q16 * 256 + l16 * 16
         k_base = kz * (SW * 2048)
-        slab = buffer_ops.create_buffer_resource_from_addr(
+        slab = bo.create_buffer_resource_from_addr(
             arg_slab, num_records_bytes=i32_m * (N * 4 * KS)
         )
 
         def gemm():
-            a_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            a_rsrc = bo.create_buffer_resource_from_addr(
                 arg_a, num_records_bytes=16 * K
             )
-            w_rsrc = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=N * K
-            )
-            as_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            w_rsrc = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=N * K)
+            as_rsrc = bo.create_buffer_resource_from_addr(
                 arg_as, num_records_bytes=a_scale_bytes
             )
-            ws_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            ws_rsrc = bo.create_buffer_resource_from_addr(
                 arg_ws, num_records_bytes=(N // 32) * SCB * 256
             )
             n16 = [nb * NI + ni for ni in range_constexpr(NI)]
@@ -149,15 +147,13 @@ def compile_qkv_insert(pairs: int):
                 else:
                     kw["mask"] = a_live
                 return _pack8(
-                    buffer_ops.buffer_load(rsrc, dw, soffset_bytes=s * 2048, **kw),
-                    buffer_ops.buffer_load(
-                        rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw
-                    ),
+                    bo.buffer_load(rsrc, dw, soffset_bytes=s * 2048, **kw),
+                    bo.buffer_load(rsrc, dw, soffset_bytes=s * 2048 + 1024, **kw),
                 )
 
             def load_scale(rsrc, dw, s):
                 return fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         rsrc,
                         dw,
                         vec_width=1,
@@ -206,7 +202,7 @@ def compile_qkv_insert(pairs: int):
             valid = l16 < i32_m
             for ni in range_constexpr(NI):
                 col = (nb * NI + ni) * 16 + q16 * 4
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec(flat[ni]).bitcast(fx.Int32),
                     slab,
                     ((kz * i32_m + l16) * N + col) * 4,

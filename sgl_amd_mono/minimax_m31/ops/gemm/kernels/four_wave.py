@@ -38,7 +38,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as _buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _asm_void,
@@ -71,7 +71,7 @@ class _Buf:
         self.byte_off = byte_off
 
 
-_gep = _buffer_ops.get_element_ptr
+_gep = bo.get_element_ptr
 
 
 _M0_CLOBBER = "~{m0}"
@@ -325,12 +325,12 @@ class ScaleGatherLDS:
         a_rows = (a_rows + 31) // 32 * 32
         # aiter's create_buffer_resource returns the raw !llvm.ptr<8> resource
         self.a_rsrc = fx.as_ir_value(
-            _buffer_ops.create_buffer_resource(
+            bo.create_buffer_resource(
                 a_scale, max_size=False, num_records_bytes=a_rows * row_bytes
             )
         )
         self.b_rsrc = fx.as_ir_value(
-            _buffer_ops.create_buffer_resource(
+            bo.create_buffer_resource(
                 b_scale, max_size=False, num_records_bytes=b_rows * row_bytes
             )
         )
@@ -466,7 +466,7 @@ class StoreCLds:
             self.peers = C
             self.peer_bytes = fx.Int64(c_rows) * fx.Int64(peer_cols * 2)
         else:
-            self.rsrc = _buffer_ops.create_buffer_resource(
+            self.rsrc = bo.create_buffer_resource(
                 C, max_size=False, num_records_bytes=c_rows * c_cols * 2
             )
         lane = fx.thread_idx.x % 64
@@ -522,9 +522,7 @@ class StoreCLds:
         off = (
             (base_row + ti * 16 + h * self.rows_per_read) * self.c_cols + base_col
         ) * 2 + self.st_off
-        _buffer_ops.buffer_store(
-            data, rsrc, off, offset_is_bytes=True, cache_modifier=self.cpol
-        )
+        bo.buffer_store(data, rsrc, off, offset_is_bytes=True, cache_modifier=self.cpol)
 
     def thunks(self, c_frag, base_row, base_col):
         """n_a (1 + slabs) thunks per quadrant: the blocks through the two buffers -- W0 W1
@@ -541,7 +539,7 @@ class StoreCLds:
             address = (peer == 0).select(
                 a, (peer == 1).select(b, (peer == 2).select(c, d))
             )
-            rsrc = _buffer_ops.create_buffer_resource_from_addr(
+            rsrc = bo.create_buffer_resource_from_addr(
                 address, num_records_bytes=self.peer_bytes
             )
         else:
@@ -917,10 +915,8 @@ def four_wave_tile(
 
         gl_off_a = _global_swizzle(lane_id, wave_id, K, N_TILES_A, False)
         gl_off_b = _global_swizzle(lane_id, wave_id, K, N_TILES_B, True)
-        a_rsrc = _buffer_ops.create_buffer_resource(
-            A, max_size=False, num_records_bytes=c_m * K
-        )
-        b_rsrc = _buffer_ops.create_buffer_resource(
+        a_rsrc = bo.create_buffer_resource(A, max_size=False, num_records_bytes=c_m * K)
+        b_rsrc = bo.create_buffer_resource(
             B_T, max_size=False, num_records_bytes=c_n * K
         )
         a_g2s = G2SLoaderAsm(a_rsrc, gl_off_a, N_TILES_A, wave_id)

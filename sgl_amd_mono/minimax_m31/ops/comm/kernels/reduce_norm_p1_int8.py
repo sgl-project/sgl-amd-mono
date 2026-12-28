@@ -13,7 +13,7 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import bf16x8, max_dpp, maxnum, minnum, pk_bf16
 from ...common.h6144_layout import H
 from .reduce_norm_common import P1_ROWB, SYS
@@ -57,8 +57,8 @@ def p1_int8_store(bf16_pack, base, tid, mask):
         bs.append((clamped + fx.Float32(MAGIC_RNE)).bitcast(fx.Int32) & 0xFF)
     q0 = bs[0] | (bs[1] << 8) | (bs[2] << 16) | (bs[3] << 24)
     q1 = bs[4] | (bs[5] << 8) | (bs[6] << 16) | (bs[7] << 24)
-    rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=P1_ROWB)
-    buffer_ops.buffer_store(
+    rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=P1_ROWB)
+    bo.buffer_store(
         Vec.from_elements([q0, q1], fx.Int32),
         rs,
         tid * 2,
@@ -69,7 +69,7 @@ def p1_int8_store(bf16_pack, base, tid, mask):
     s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8) * 4, s16))
     s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8 + 4) * 4, s16))
     s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
-    buffer_ops.buffer_store(
+    bo.buffer_store(
         s_dw, rs, Q_DW + vwave * 8 + lane, mask=mask & (lane < 8), cache_modifier=SYS
     )
 
@@ -78,14 +78,14 @@ def p1_int8_store(bf16_pack, base, tid, mask):
 def p1_int8_fetch(base, tid, mask):
     """Fetch 1 peer's Phase-1 INT8-b32 slot -> (q0, q1, sdw)."""
     lane, vwave = tid % 64, tid // 64
-    rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=P1_ROWB)
+    rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=P1_ROWB)
     qv = Vec(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rs, tid * 2, vec_width=2, dtype=fx.Int32, mask=mask, cache_modifier=SYS
         )
     )
     sdw = fx.Int32(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rs,
             Q_DW + vwave * 8 + lane,
             vec_width=1,

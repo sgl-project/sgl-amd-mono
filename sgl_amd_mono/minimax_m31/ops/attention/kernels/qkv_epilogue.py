@@ -13,7 +13,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import BFloat16, Float32, T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, _maxnum, _minnum, _pk_bf16
 from .qkv_nvfp4 import (
     BLK,
@@ -67,27 +67,25 @@ def tail_pre(
     is_q = s < NQ
     is_k = (s >= NQ) & (s < NQ + NKV)
     is_ik = s == NQ + NKV
-    sl_r = buffer_ops.create_buffer_resource_from_addr(
+    sl_r = bo.create_buffer_resource_from_addr(
         arg_slot, num_records_bytes=fx.Int64(i32_m) * 8
     )
-    pos_r = buffer_ops.create_buffer_resource_from_addr(
+    pos_r = bo.create_buffer_resource_from_addr(
         arg_pos, num_records_bytes=fx.Int64(i32_m) * 8
     )
-    isl_r = buffer_ops.create_buffer_resource_from_addr(
+    isl_r = bo.create_buffer_resource_from_addr(
         arg_islot, num_records_bytes=fx.Int64(i32_m) * 8
     )
-    cs_r = buffer_ops.create_buffer_resource_from_addr(
+    cs_r = bo.create_buffer_resource_from_addr(
         arg_cs, num_records_bytes=fx.Int64(i32_cs_rows) * (ROT * 2)
     )
     w_addr = is_q.select(arg_qw, is_k.select(arg_kw, is_ik.select(arg_ikw, arg_iqw)))
-    wr = buffer_ops.create_buffer_resource_from_addr(w_addr, num_records_bytes=D * 2)
+    wr = bo.create_buffer_resource_from_addr(w_addr, num_records_bytes=D * 2)
     pos = fx.Int32(
-        buffer_ops.buffer_load(
-            pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live & is_n
-        )
+        bo.buffer_load(pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live & is_n)
     )
     mslot = fx.Int32(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             sl_r,
             tok * 2,
             vec_width=1,
@@ -96,17 +94,15 @@ def tail_pre(
         )
     )
     islot = fx.Int32(
-        buffer_ops.buffer_load(
-            isl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live & is_ik
-        )
+        bo.buffer_load(isl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live & is_ik)
     )
-    wv = Vec(buffer_ops.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
+    wv = Vec(bo.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
     first = dim0 < HALF
     in_rope = dim0 < ROT
     ib = first.select(dim0, dim0 - HALF)
     cs_off = (pos * ROT + ib) // 2
     cosv = Vec(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             cs_r,
             cs_off,
             vec_width=2,
@@ -115,7 +111,7 @@ def tail_pre(
         )
     )
     sinv = Vec(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             cs_r,
             cs_off + HALF // 2,
             vec_width=2,
@@ -172,7 +168,7 @@ def tail_post(
     def load4(tok, col_elem, live):
         return [
             Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     slab,
                     (k * i32_m + tok) * ROW + col_elem + dim0,
                     vec_width=4,
@@ -226,18 +222,18 @@ def tail_post(
             lo, hi = _pk_bf16(out[0], out[1]), _pk_bf16(out[2], out[3])
             qvs.append(Vec.from_elements([lo, hi], fx.Int32))
         if is_q:
-            q_r = buffer_ops.create_buffer_resource_from_addr(
+            q_r = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=fx.Int64(i32_m) * (NQ * D * 2)
             )
             for t in range_constexpr(TP):
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     qvs[t],
                     q_r,
                     toks[t] * (NQ * D // 2) + s * (D // 2) + hl * 2,
                     mask=lives[t],
                 )
         if s > NQ + NKV:
-            iq_r = buffer_ops.create_buffer_resource_from_addr(
+            iq_r = bo.create_buffer_resource_from_addr(
                 arg_iq,
                 num_records_bytes=fx.Int64(i32_m) * fx.Int64(i32_iq_st),
             )
@@ -250,7 +246,7 @@ def tail_post(
                 word = _iq_fp8(
                     f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     word,
                     iq_r,
                     toks[t] * i32_iq_st + iq_col + dim0,

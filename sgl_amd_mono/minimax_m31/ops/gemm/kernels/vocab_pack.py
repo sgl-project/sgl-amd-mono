@@ -9,7 +9,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 
 SOURCES = kernel_sources(__name__)
 
@@ -27,26 +27,18 @@ def compile_pack_bf16_rows(mt):
         i32_nr: fx.Int32,
     ):
         tx = fx.thread_idx.x
-        rr = buffer_ops.create_buffer_resource_from_addr(
-            arg_rows, num_records_bytes=i32_n * 8
-        )
-        xr = buffer_ops.create_buffer_resource_from_addr(
-            arg_x, num_records_bytes=i32_nr * 512
-        )
-        dst = buffer_ops.create_buffer_resource_from_addr(
-            arg_out, num_records_bytes=MT * 8192
-        )
+        rr = bo.create_buffer_resource_from_addr(arg_rows, num_records_bytes=i32_n * 8)
+        xr = bo.create_buffer_resource_from_addr(arg_x, num_records_bytes=i32_nr * 512)
+        dst = bo.create_buffer_resource_from_addr(arg_out, num_records_bytes=MT * 8192)
         for it in range_constexpr(MT * 2):
             v = tx + it * 256
             mb = v // 512
             ks = (v % 512) // 64
             lane = v % 64
             r = mb * 16 + lane % 16
-            src = fx.Int32(
-                buffer_ops.buffer_load(rr, r * 2, vec_width=1, dtype=fx.Int32)
-            )
+            src = fx.Int32(bo.buffer_load(rr, r * 2, vec_width=1, dtype=fx.Int32))
             val = Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     xr,
                     src * 128 + ks * 16 + (lane // 16) * 4,
                     vec_width=4,
@@ -54,7 +46,7 @@ def compile_pack_bf16_rows(mt):
                     mask=r < i32_n,
                 )
             )
-            buffer_ops.buffer_store(val, dst, v * 4)
+            bo.buffer_store(val, dst, v * 4)
 
     @flyc.jit
     def launch_pack_bf16_rows(

@@ -11,7 +11,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import _global_i32_ptr
 from ..owner_exchange import FLAG_BYTES
@@ -59,49 +59,45 @@ def compile_token_gather(decision):
         tx = fx.thread_idx.x
         seq = fx.Int32(counter[0]) + 1
         slot = fx.Int64((seq - 1) & 1) * SLOT_BYTES
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        dst = bo.create_buffer_resource_from_addr(
             _sel4(rank, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
         )
         if tx < nlocal:
-            xr = buffer_ops.create_buffer_resource_from_addr(
+            xr = bo.create_buffer_resource_from_addr(
                 arg_x, num_records_bytes=((nlocal - 1) * x_stride + cols) * 8
             )
             if const_expr(decision):
-                bonus = Vec(
-                    buffer_ops.buffer_load(xr, tx * 2, vec_width=2, dtype=fx.Int32)
-                )
+                bonus = Vec(bo.buffer_load(xr, tx * 2, vec_width=2, dtype=fx.Int32))
                 length = fx.Int32(_global_i32_ptr(arg_lengths)[tx])
                 packet = Vec.from_elements(
                     [fx.Int32(bonus[0]), fx.Int32(bonus[1]), length, fx.Int32(0)],
                     fx.Int32,
                 )
-                buffer_ops.buffer_store(packet, dst, tx * 4, cache_modifier=SYS)
+                bo.buffer_store(packet, dst, tx * 4, cache_modifier=SYS)
             else:
                 vals = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             xr, tx * x_stride * 2 + j * 4, vec_width=4, dtype=fx.Int32
                         )
                     )
                     for j in range_constexpr(3)
                 ]
                 tail = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         xr, tx * x_stride * 2 + 12, vec_width=2, dtype=fx.Int32
                     )
                 )
                 for j in range_constexpr(3):
-                    buffer_ops.buffer_store(
-                        vals[j], dst, tx * 14 + j * 4, cache_modifier=SYS
-                    )
-                buffer_ops.buffer_store(tail, dst, tx * 14 + 12, cache_modifier=SYS)
+                    bo.buffer_store(vals[j], dst, tx * 14 + j * 4, cache_modifier=SYS)
+                bo.buffer_store(tail, dst, tx * 14 + 12, cache_modifier=SYS)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx == 0:
-            fr = buffer_ops.create_buffer_resource_from_addr(
+            fr = bo.create_buffer_resource_from_addr(
                 _sel4(rank, f0, f1, f2, f3), num_records_bytes=4
             )
-            buffer_ops.buffer_store(seq, fr, 0, cache_modifier=SYS)
+            bo.buffer_store(seq, fr, 0, cache_modifier=SYS)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx < 4:
@@ -125,28 +121,28 @@ def compile_token_gather(decision):
             src = fx.Int64(ptr[tx]).to(fx.Int32)
             peer = src // src_stride
             local = src % src_stride
-            rr = buffer_ops.create_buffer_resource_from_addr(
+            rr = bo.create_buffer_resource_from_addr(
                 _sel4(peer, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
             )
-            out_tokens = buffer_ops.create_buffer_resource_from_addr(
+            out_tokens = bo.create_buffer_resource_from_addr(
                 arg_out, num_records_bytes=nout * cols * 8
             )
             if const_expr(decision):
                 data = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         rr, local * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS
                     )
                 )
                 pair = Vec.from_elements(
                     [fx.Int32(data[0]), fx.Int32(data[1])], fx.Int32
                 )
-                buffer_ops.buffer_store(pair, out_tokens, tx * 2)
+                bo.buffer_store(pair, out_tokens, tx * 2)
                 _global_i32_ptr(arg_out_lengths)[tx] = fx.Int32(data[2])
                 _global_i32_ptr(arg_trim)[tx] = fx.Int32(0)
             else:
                 vals = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             rr,
                             local * 14 + j * 4,
                             vec_width=4,
@@ -157,7 +153,7 @@ def compile_token_gather(decision):
                     for j in range_constexpr(3)
                 ]
                 tail = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         rr,
                         local * 14 + 12,
                         vec_width=2,
@@ -166,8 +162,8 @@ def compile_token_gather(decision):
                     )
                 )
                 for j in range_constexpr(3):
-                    buffer_ops.buffer_store(vals[j], out_tokens, tx * 14 + j * 4)
-                buffer_ops.buffer_store(tail, out_tokens, tx * 14 + 12)
+                    bo.buffer_store(vals[j], out_tokens, tx * 14 + j * 4)
+                bo.buffer_store(tail, out_tokens, tx * 14 + 12)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
         if tx == 0:

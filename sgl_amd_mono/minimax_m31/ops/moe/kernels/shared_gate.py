@@ -8,7 +8,7 @@ from flydsl.expr import const_expr, range_constexpr
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as _buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _acc_read
 from ...common.warm_up import launcher
 from ...gemm.kernels.four_wave import _min, four_wave_tile
@@ -43,10 +43,10 @@ class _StoreGateUp:
         self.cache_modifier = 16 if schedule == "write_through" else 0
         self.qg = lane_id // 16  # the lane's 4-column quarter of a 16-column tile row
         self.r = lane_id % 16
-        self.q_rsrc = _buffer_ops.create_buffer_resource(
+        self.q_rsrc = bo.create_buffer_resource(
             Q, max_size=False, num_records_bytes=c_m * out_n
         )
-        self.s_rsrc = _buffer_ops.create_buffer_resource(
+        self.s_rsrc = bo.create_buffer_resource(
             S, max_size=False, num_records_bytes=((c_m + 31) // 32 * 32) * (out_n // 32)
         )
 
@@ -80,13 +80,13 @@ class _StoreGateUp:
             for j in range_constexpr(2):
                 pk = _fp8(fx.Int32(0), v[j * 4], v[j * 4 + 1], scale, False)
                 pk = _fp8(pk, v[j * 4 + 2], v[j * 4 + 3], scale, True)
-                _buffer_ops.buffer_store(
+                bo.buffer_store(
                     pk,
                     self.q_rsrc,
                     (row * self.out_n + col + j * 16) // 4,
                     cache_modifier=self.cache_modifier,
                 )
-            _buffer_ops.buffer_store(
+            bo.buffer_store(
                 e.to(fx.Int8),
                 self.s_rsrc,
                 _scale_off(row, base_col // 32 + h, self.scale_k1),

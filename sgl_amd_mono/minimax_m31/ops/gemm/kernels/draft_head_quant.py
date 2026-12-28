@@ -21,7 +21,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _amax_bf16, _e8m0_bf16, _i32_max, _quant_bf16, _raw
 from ...common.launch import run_compiled
 from ..draft_head_constants import K
@@ -81,13 +81,13 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
             g = group % 4
             quad = lane % 4
 
-            x_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            x_rsrc = bo.create_buffer_resource_from_addr(
                 arg_x, num_records_bytes=fx.Int64(i32_xrows) * fx.Int64(K * 2)
             )
-            q_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            q_rsrc = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=fx.Int64(i32_m) * fx.Int64(K)
             )
-            s_rsrc = buffer_ops.create_buffer_resource_from_addr(
+            s_rsrc = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=fx.Int64(i32_m16) * fx.Int64(K4_BLOCKS * 256)
             )
             lds_base = fx.Int32(fx.ptrtoint(smem.sc.ptr))
@@ -105,7 +105,7 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
                 src_row = fx.Int32(arg_indices[safe_row])
                 x_dw = (src_row * (K * 2) + k4 * 1024 + lane * 16) // 4
                 raw_loads.append(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         x_rsrc, x_dw, vec_width=4, dtype=fx.Int32, cache_modifier=2
                     )
                 )
@@ -118,9 +118,7 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
                 sb, scale = _e8m0_bf16(_quad_max(_amax_bf16(vals)))
                 codes = _quant_bf16(vals, scale)
                 q_off = row * K + k4 * 512 + lane * 8
-                buffer_ops.buffer_store(
-                    codes, q_rsrc, q_off, mask=ok, offset_is_bytes=True
-                )
+                bo.buffer_store(codes, q_rsrc, q_off, mask=ok, offset_is_bytes=True)
                 sb_out = ok.select(sb, fx.Int32(0))
                 if quad == 0:
                     llvm.StoreOp(
@@ -137,7 +135,7 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
                     llvm.load(T.i32, _lds_ptr(lds_base + lane * 4), alignment=4)
                 )
                 s_off = ((mb * K4_BLOCKS + k4) * 64 + lane) * 4
-                buffer_ops.buffer_store(s_dw, s_rsrc, s_off, offset_is_bytes=True)
+                bo.buffer_store(s_dw, s_rsrc, s_off, offset_is_bytes=True)
 
         @flyc.jit
         def launch_idx(
@@ -182,13 +180,13 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
         g = group % 4
         quad = lane % 4
 
-        x_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        x_rsrc = bo.create_buffer_resource_from_addr(
             arg_x, num_records_bytes=fx.Int64(i32_xrows) * fx.Int64(K * 2)
         )
-        q_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        q_rsrc = bo.create_buffer_resource_from_addr(
             arg_q, num_records_bytes=fx.Int64(i32_m) * fx.Int64(K)
         )
-        s_rsrc = buffer_ops.create_buffer_resource_from_addr(
+        s_rsrc = bo.create_buffer_resource_from_addr(
             arg_s, num_records_bytes=fx.Int64(i32_m16) * fx.Int64(K4_BLOCKS * 256)
         )
         lds_base = fx.Int32(fx.ptrtoint(smem.sc.ptr))
@@ -205,7 +203,7 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
             safe_row = ok.select(row, i32_m - 1)
             x_dw = (safe_row * (K * 2) + k4 * 1024 + lane * 16) // 4
             raw_loads.append(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     x_rsrc, x_dw, vec_width=4, dtype=fx.Int32, cache_modifier=2
                 )
             )
@@ -218,7 +216,7 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
             sb, scale = _e8m0_bf16(_quad_max(_amax_bf16(vals)))
             codes = _quant_bf16(vals, scale)
             q_off = row * K + k4 * 512 + lane * 8
-            buffer_ops.buffer_store(codes, q_rsrc, q_off, mask=ok, offset_is_bytes=True)
+            bo.buffer_store(codes, q_rsrc, q_off, mask=ok, offset_is_bytes=True)
             sb_out = ok.select(sb, fx.Int32(0))
             if quad == 0:
                 llvm.StoreOp(
@@ -235,7 +233,7 @@ def compile_mxfp8_quant_k6144(indexed: bool = False):
                 llvm.load(T.i32, _lds_ptr(lds_base + lane * 4), alignment=4)
             )
             s_off = ((mb * K4_BLOCKS + k4) * 64 + lane) * 4
-            buffer_ops.buffer_store(s_dw, s_rsrc, s_off, offset_is_bytes=True)
+            bo.buffer_store(s_dw, s_rsrc, s_off, offset_is_bytes=True)
 
     @flyc.jit
     def launch_plain(

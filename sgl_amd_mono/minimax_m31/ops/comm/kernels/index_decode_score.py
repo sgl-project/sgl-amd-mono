@@ -44,7 +44,7 @@ from ...attention.kernels.index_select import (
 )
 from ...attention.kernels.index_topk import SEL_DWORDS
 from ...attention.kernels.shared import _mfma_fp8_16x16x128, _perm
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr, _maxf_nn, _pack8
 from ...common.guards import check_peer
 from ...common.launch import PRELOAD_HINTS
@@ -164,18 +164,18 @@ def compile_score_push(ql: int, small: bool):
         wave = _uni(tx // 64)
         incl_l, seq_l = smem.incl.ptr, smem.seq.ptr
 
-        cr = buffer_ops.create_buffer_resource_from_addr(
+        cr = bo.create_buffer_resource_from_addr(
             arg_cnt, num_records_bytes=CNT_WORDS * 4
         )
         calls = (
             _uni(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     cr, CNT_SC, vec_width=1, dtype=fx.Int32, cache_modifier=SC1
                 )
             )
             + 1
         )
-        btr = buffer_ops.create_buffer_resource_from_addr(
+        btr = bo.create_buffer_resource_from_addr(
             arg_bt, num_records_bytes=i64_bt_bytes
         )
         qbytes = fx.Int64(i32_rmax) * (HEADS * D)
@@ -189,7 +189,7 @@ def compile_score_push(ql: int, small: bool):
         )
         fs = (arg_f0, arg_f1, arg_f2, arg_f3)
         mine = _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
-        qr = buffer_ops.create_buffer_resource_from_addr(
+        qr = bo.create_buffer_resource_from_addr(
             _sel4(i32_me, qs[0], qs[1], qs[2], qs[3]), num_records_bytes=qbytes
         )
         d_slot_off = fx.Int64(pp_slot) * i64_d_bytes
@@ -201,12 +201,12 @@ def compile_score_push(ql: int, small: bool):
         )
 
         # Start IQ broadcast SYS stores early so they drain in parallel with LUT load + wave scan
-        ir = buffer_ops.create_buffer_resource_from_addr(
+        ir = bo.create_buffer_resource_from_addr(
             arg_iq, num_records_bytes=fx.Int64(i32_num_reqs) * (QL * D)
         )
         rs = pid
         while (wave == 0) & (rs < i32_num_reqs):
-            v = buffer_ops.buffer_load(
+            v = bo.buffer_load(
                 ir,
                 (rs * QL * D + lane * 16) // 4,
                 vec_width=4,
@@ -214,9 +214,9 @@ def compile_score_push(ql: int, small: bool):
                 mask=lane < QL * D // 16,
             )
             for p in range_constexpr(WORLD):
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     v,
-                    buffer_ops.create_buffer_resource_from_addr(
+                    bo.create_buffer_resource_from_addr(
                         qs[p], num_records_bytes=qbytes
                     ),
                     ((i32_me * i32_rmax + rs * QL) * D + lane * 16) // 4,
@@ -234,10 +234,8 @@ def compile_score_push(ql: int, small: bool):
         lut_atom = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
 
         # Vectorized 64-bit LUT load (1 dwordx2 load + 1 ds_write_b64 per thread)
-        lut_r = buffer_ops.create_buffer_resource_from_addr(
-            arg_lut, num_records_bytes=2048
-        )
-        lv = Vec(buffer_ops.buffer_load(lut_r, tx * 2, vec_width=2, dtype=fx.Int32))
+        lut_r = bo.create_buffer_resource_from_addr(arg_lut, num_records_bytes=2048)
+        lv = Vec(bo.buffer_load(lut_r, tx * 2, vec_width=2, dtype=fx.Int32))
         r_lv = fx.make_rmem_tensor(fx.make_layout(2, 1), fx.Int32)
         r_lv.store(lv)
         fx.copy(lut_atom, r_lv, fx.slice(lut8, (None, tx)))
@@ -272,9 +270,9 @@ def compile_score_push(ql: int, small: bool):
             rs = pid
             while rs < i32_num_reqs:
                 for p in range_constexpr(WORLD):
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         calls,
-                        buffer_ops.create_buffer_resource_from_addr(
+                        bo.create_buffer_resource_from_addr(
                             fs[p], num_records_bytes=FLAG_BYTES
                         ),
                         SC_IQ + i32_me * SC_MAX_REQS + rs,
@@ -324,7 +322,7 @@ def compile_score_push(ql: int, small: bool):
         sc_ptr = smem.sc.ptr
 
         def page_rsrc(page):
-            return buffer_ops.create_buffer_resource_from_addr(
+            return bo.create_buffer_resource_from_addr(
                 arg_kv + fx.Int64(page) * i64_page_stride, num_records_bytes=PAGE_BYTES
             )
 
@@ -339,7 +337,7 @@ def compile_score_push(ql: int, small: bool):
 
         def load_code(kr, ok, t):
             return Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     kr,
                     code_off,
                     vec_width=4,
@@ -380,15 +378,9 @@ def compile_score_push(ql: int, small: bool):
                 okg = ok
                 if const_expr(4 * g + 4 > QL):
                     okg = ok & (4 * g + _q_qoff < QL)
-                a = Vec(
-                    buffer_ops.buffer_load(
-                        qr, off, vec_width=4, dtype=fx.Int32, mask=okg
-                    )
-                )
+                a = Vec(bo.buffer_load(qr, off, vec_width=4, dtype=fx.Int32, mask=okg))
                 b = Vec(
-                    buffer_ops.buffer_load(
-                        qr, off + 4, vec_width=4, dtype=fx.Int32, mask=okg
-                    )
+                    bo.buffer_load(qr, off + 4, vec_width=4, dtype=fx.Int32, mask=okg)
                 )
                 halves = []
                 for v in (a, b):
@@ -428,7 +420,7 @@ def compile_score_push(ql: int, small: bool):
             t = fx.Int32(0)
             while t < MT:
                 c = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         krc,
                         code_off + t * 256,
                         vec_width=4,
@@ -437,7 +429,7 @@ def compile_score_push(ql: int, small: bool):
                     )
                 )
                 sc = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         krc,
                         (PAGE_CODES // 4) + scale_off + t * 32,
                         vec_width=1,
@@ -587,7 +579,7 @@ def compile_score_push(ql: int, small: bool):
                     qsel = ((b % CHUNK) // (2 * NW * WORLD)) * 2 + (_s_kl & 1)
                 else:
                     qsel = _s_kl
-                dr_w = buffer_ops.create_buffer_resource_from_addr(
+                dr_w = bo.create_buffer_resource_from_addr(
                     _sel4(wave, ds[0], ds[1], ds[2], ds[3]),
                     num_records_bytes=i64_d_bytes,
                 )
@@ -625,7 +617,7 @@ def compile_score_push(ql: int, small: bool):
                         ok_h = _s_head == wave
                     if const_expr(4 * g + 4 > QL):
                         ok_h = ok_h & (4 * g + _s_qoff < QL)
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         got.load(), dr_w, off, mask=ok_h, cache_modifier=SYS
                     )
 
@@ -772,7 +764,7 @@ def compile_score_push(ql: int, small: bool):
                 skip = (bj < i32_init) | (bj >= loc_last)
                 need = valid & (bj < nblkj) & ~skip
                 pgj = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         btr,
                         need.select(rj * i32_bt_stride + bj, fx.Int32(0)),
                         vec_width=1,
@@ -794,12 +786,8 @@ def compile_score_push(ql: int, small: bool):
         # the SC_DONE / SC_FLAGS / CNT_SC system-scope handshake
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
-        own = buffer_ops.create_buffer_resource_from_addr(
-            mine, num_records_bytes=FLAG_BYTES
-        )
-        buffer_ops.buffer_store(
-            calls, own, SC_DONE + pid, mask=tx == 0, cache_modifier=SYS
-        )
+        own = bo.create_buffer_resource_from_addr(mine, num_records_bytes=FLAG_BYTES)
+        bo.buffer_store(calls, own, SC_DONE + pid, mask=tx == 0, cache_modifier=SYS)
 
         def collect():
             def done_min():
@@ -836,13 +824,13 @@ def compile_score_push(ql: int, small: bool):
             collect()
             _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="workgroup")
             for p in range_constexpr(WORLD):
-                fr = buffer_ops.create_buffer_resource_from_addr(
+                fr = bo.create_buffer_resource_from_addr(
                     fs[p], num_records_bytes=FLAG_BYTES
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     calls, fr, SC_FLAGS + i32_me, mask=tx == 0, cache_modifier=SYS
                 )
-            buffer_ops.buffer_store(calls, cr, CNT_SC, mask=tx == 0, cache_modifier=SYS)
+            bo.buffer_store(calls, cr, CNT_SC, mask=tx == 0, cache_modifier=SYS)
 
         rows = i32_num_reqs * QL
         ktk = _min(i32_nwg, _min(rows, fx.Int32(512)))

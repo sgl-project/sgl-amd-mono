@@ -26,7 +26,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import hip_runtime as ops
 from ...common import peers as ipc
 from ...common.device import (
@@ -107,22 +107,20 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
             shared = fx.SharedAllocator().allocate(Shared).peek()
             part = shared.part.ptr
             pool = _sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 pool, num_records_bytes=fx.Int64(i32_m) * H
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 pool + i64_scale_off, num_records_bytes=fx.Int64(i32_m) * (H // 32)
             )
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_w, num_records_bytes=H * 2
-            )
+            wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=H * 2)
             has1 = tx < 256
             offs = [tx * 4, tx * 4 + 2048]
             masks = [None, has1]
             wv = [
                 bf16x8(
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             wr, offs[c], vec_width=4, dtype=fx.Int32, mask=masks[c]
                         )
                     )
@@ -135,21 +133,21 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                 last = ((k + 1) * (i32_m // 32) // parts) * 32
                 row = first + sid
                 while row < last:
-                    xr = buffer_ops.create_buffer_resource_from_addr(
+                    xr = bo.create_buffer_resource_from_addr(
                         arg_x + fx.Int64(row) * fx.Int64(i32_sx * 2),
                         num_records_bytes=H * 2,
                     )
-                    rr = buffer_ops.create_buffer_resource_from_addr(
+                    rr = bo.create_buffer_resource_from_addr(
                         arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2),
                         num_records_bytes=H * 2,
                     )
-                    resr = buffer_ops.create_buffer_resource_from_addr(
+                    resr = bo.create_buffer_resource_from_addr(
                         arg_res + fx.Int64(row) * (H * 2), num_records_bytes=H * 2
                     )
                     xv = [
                         bf16x8(
                             Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     xr,
                                     offs[c],
                                     vec_width=4,
@@ -163,7 +161,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                     rv = [
                         bf16x8(
                             Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     rr,
                                     offs[c],
                                     vec_width=4,
@@ -186,7 +184,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                             ],
                             fx.Int32,
                         )
-                        buffer_ops.buffer_store(packed, resr, offs[c], mask=masks[c])
+                        bo.buffer_store(packed, resr, offs[c], mask=masks[c])
                     acc = wave_sum_lane63(seq_sum_sq(vals[0] + vals[1]))
                     if lane == 63:
                         part[wave] = acc
@@ -203,14 +201,14 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                         ]
                         sb, rescale = _e8m0(y)
                         words = _codes(y, rescale)
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             Vec.from_elements(words, fx.Int32),
                             qr,
                             row * (H // 4) + tx * 2 + c * 1024,
                             mask=masks[c],
                             cache_modifier=SYS,
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             sb.to(fx.Int32).to(fx.Int8),
                             sr,
                             _scale_off(row, tx // 4 + c * 128),
@@ -227,26 +225,26 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                     flag = own + fx.Int64(k * FLAG_STRIDE)
                     if _flag_add(flag + 4, 1) == stagers - 1:
                         _flag_add(flag + 4, -stagers)
-                        fr = buffer_ops.create_buffer_resource_from_addr(
+                        fr = bo.create_buffer_resource_from_addr(
                             flag, num_records_bytes=4
                         )
-                        buffer_ops.buffer_store(seq, fr, 0, cache_modifier=SYS)
+                        bo.buffer_store(seq, fr, 0, cache_modifier=SYS)
                 k = k + 1
         else:
             peer = bid % 4
             flags = _sel4(peer, arg_f0, arg_f1, arg_f2, arg_f3)
             src = _sel4(peer, arg_p0, arg_p1, arg_p2, arg_p3) + slot
-            qsrc = buffer_ops.create_buffer_resource_from_addr(
+            qsrc = bo.create_buffer_resource_from_addr(
                 src, num_records_bytes=fx.Int64(i32_m) * H
             )
-            ssrc = buffer_ops.create_buffer_resource_from_addr(
+            ssrc = bo.create_buffer_resource_from_addr(
                 src + i64_scale_off, num_records_bytes=fx.Int64(i32_m) * (H // 32)
             )
-            qdst = buffer_ops.create_buffer_resource_from_addr(
+            qdst = bo.create_buffer_resource_from_addr(
                 arg_q + fx.Int64(peer) * fx.Int64(i32_m) * H,
                 num_records_bytes=fx.Int64(i32_m) * H,
             )
-            sdst = buffer_ops.create_buffer_resource_from_addr(
+            sdst = bo.create_buffer_resource_from_addr(
                 arg_s + fx.Int64(peer) * fx.Int64(i32_m) * (H // 32),
                 num_records_bytes=fx.Int64(i32_m) * (H // 32),
             )
@@ -267,7 +265,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                 while off < r1 * (H // 4):
                     qs = [
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 qsrc,
                                 off + u * NT * 4,
                                 vec_width=4,
@@ -279,7 +277,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                         for u in range_constexpr(4)
                     ]
                     for u in range_constexpr(4):
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             qs[u],
                             qdst,
                             off + u * NT * 4,
@@ -289,7 +287,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                 soff = r0 * (H // 128) + (bid // 4) * NT * 4 + tx * 4
                 while soff < r1 * (H // 128):
                     sv = Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             ssrc,
                             soff,
                             vec_width=4,
@@ -298,7 +296,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                             cache_modifier=SYS,
                         )
                     )
-                    buffer_ops.buffer_store(sv, sdst, soff, mask=soff < r1 * (H // 128))
+                    bo.buffer_store(sv, sdst, soff, mask=soff < r1 * (H // 128))
                     soff = soff + NT * 4 * (pullers // 4)
                 j = j + 1
         fx.rocdl.s_waitcnt(vmcnt=0)

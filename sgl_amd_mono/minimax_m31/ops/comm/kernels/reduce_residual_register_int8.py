@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -94,12 +94,12 @@ def compile_ar_add_rmsnorm_register_int8(owned_res=True):
             part = smem.part.ptr
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=MAX_ROWS * 4
             )
             e = (
                 fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         cr, rw, vec_width=1, dtype=fx.Int32, cache_modifier=0x10
                     )
                 )
@@ -109,10 +109,10 @@ def compile_ar_add_rmsnorm_register_int8(owned_res=True):
             rowoff = fx.Int64(rw) * ROWB
             always = fx.Boolean(True)
 
-            xr = buffer_ops.create_buffer_resource_from_addr(
+            xr = bo.create_buffer_resource_from_addr(
                 arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), num_records_bytes=ROWB
             )
-            local = Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32))
+            local = Vec(bo.buffer_load(xr, off, vec_width=4, dtype=fx.Int32))
 
             def _norm_only(part_arr, s, wv):
                 acc = wave_sum_lane63(seq_sum_sq(s))
@@ -152,53 +152,45 @@ def compile_ar_add_rmsnorm_register_int8(owned_res=True):
                         ],
                         fx.Int32,
                     )
-                    outr = buffer_ops.create_buffer_resource_from_addr(
+                    outr = bo.create_buffer_resource_from_addr(
                         arg_out + rowoff, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(ypk, outr, off)
+                    bo.buffer_store(ypk, outr, off)
                 else:
-                    wr = buffer_ops.create_buffer_resource_from_addr(
+                    wr = bo.create_buffer_resource_from_addr(
                         arg_w, num_records_bytes=ROWB
                     )
                     wv = bf16x8(
-                        Vec(
-                            buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)
-                        )
+                        Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
                     )
                     register_wait_reduced(mine, rw, wave, e)
-                    src_rs = buffer_ops.create_buffer_resource_from_addr(
+                    src_rs = bo.create_buffer_resource_from_addr(
                         sel4(c, *bs) + RED_OFF + fx.Int64(j) * ROWB,
                         num_records_bytes=ROWB,
                     )
                     res_pk = Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             src_rs, off, vec_width=4, dtype=fx.Int32, cache_modifier=SYS
                         )
                     )
-                    resr = buffer_ops.create_buffer_resource_from_addr(
+                    resr = bo.create_buffer_resource_from_addr(
                         arg_res + rowoff, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(res_pk, resr, off)
+                    bo.buffer_store(res_pk, resr, off)
                     ypk = _norm_only(part, bf16x8(res_pk), wv)
-                    outr = buffer_ops.create_buffer_resource_from_addr(
+                    outr = bo.create_buffer_resource_from_addr(
                         arg_out + rowoff, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(ypk, outr, off)
-                buffer_ops.buffer_store(e, cr, rw, mask=tx == 0, cache_modifier=0x10)
+                    bo.buffer_store(ypk, outr, off)
+                bo.buffer_store(e, cr, rw, mask=tx == 0, cache_modifier=0x10)
 
             if reducer:
-                rr = buffer_ops.create_buffer_resource_from_addr(
+                rr = bo.create_buffer_resource_from_addr(
                     arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB
                 )
-                rv = bf16x8(
-                    Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32))
-                )
-                wr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_w, num_records_bytes=ROWB
-                )
-                wv = bf16x8(
-                    Vec(buffer_ops.buffer_load(wr, off, vec_width=4, dtype=fx.Int32))
-                )
+                rv = bf16x8(Vec(bo.buffer_load(rr, off, vec_width=4, dtype=fx.Int32)))
+                wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=ROWB)
+                wv = bf16x8(Vec(bo.buffer_load(wr, off, vec_width=4, dtype=fx.Int32)))
                 register_wait_pullers(mine, me, rw, wave, e, always)
                 rot = wave % (WORLD - 1)
                 peers = [
@@ -229,10 +221,10 @@ def compile_ar_add_rmsnorm_register_int8(owned_res=True):
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     register_publish(*bs, me, rw, wave, e, always)
                     # Hide local residual + exact decoded out stores behind pullers' xGMI reads
-                    resr = buffer_ops.create_buffer_resource_from_addr(
+                    resr = bo.create_buffer_resource_from_addr(
                         arg_res + rowoff, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(res_pk, resr, off)
+                    bo.buffer_store(res_pk, resr, off)
                     y_red = int8_b32_decode_f32(q0, q1, sc)
                     ypk_q = Vec.from_elements(
                         [
@@ -241,27 +233,27 @@ def compile_ar_add_rmsnorm_register_int8(owned_res=True):
                         ],
                         fx.Int32,
                     )
-                    outr = buffer_ops.create_buffer_resource_from_addr(
+                    outr = bo.create_buffer_resource_from_addr(
                         arg_out + rowoff, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(ypk_q, outr, off)
+                    bo.buffer_store(ypk_q, outr, off)
                 else:
-                    dst_rs = buffer_ops.create_buffer_resource_from_addr(
+                    dst_rs = bo.create_buffer_resource_from_addr(
                         mine + RED_OFF + fx.Int64(j) * ROWB, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(res_pk, dst_rs, off, cache_modifier=SYS)
+                    bo.buffer_store(res_pk, dst_rs, off, cache_modifier=SYS)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     register_publish(*bs, me, rw, wave, e, always)
-                    resr = buffer_ops.create_buffer_resource_from_addr(
+                    resr = bo.create_buffer_resource_from_addr(
                         arg_res + rowoff, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(res_pk, resr, off)
+                    bo.buffer_store(res_pk, resr, off)
                     ypk = _norm_only(part, bf16x8(res_pk), wv)
-                    outr = buffer_ops.create_buffer_resource_from_addr(
+                    outr = bo.create_buffer_resource_from_addr(
                         arg_out + rowoff, num_records_bytes=ROWB
                     )
-                    buffer_ops.buffer_store(ypk, outr, off)
-                buffer_ops.buffer_store(e, cr, rw, mask=tx == 0, cache_modifier=0x10)
+                    bo.buffer_store(ypk, outr, off)
+                bo.buffer_store(e, cr, rw, mask=tx == 0, cache_modifier=0x10)
 
     @flyc.jit
     def launch_ar_reg_int8(

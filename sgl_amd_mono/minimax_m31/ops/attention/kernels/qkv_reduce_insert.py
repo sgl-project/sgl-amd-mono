@@ -14,7 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, _maxnum, _minnum, _pk_bf16
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -89,10 +89,10 @@ def compile_reduce_insert(tp: int, sk: int):
         toks = [(wid // SN) * TPW + t * 2 + lane // 32 for t in range_constexpr(tp)]
         lives = [(tk < i32_n) & (s < NR) for tk in toks]
 
-        slab = buffer_ops.create_buffer_resource_from_addr(
+        slab = bo.create_buffer_resource_from_addr(
             arg_slab, num_records_bytes=fx.Int64(i32_n) * (sk * ROW * 4)
         )
-        sl_r = buffer_ops.create_buffer_resource_from_addr(
+        sl_r = bo.create_buffer_resource_from_addr(
             arg_slot, num_records_bytes=fx.Int64(i32_n) * 8
         )
 
@@ -101,7 +101,7 @@ def compile_reduce_insert(tp: int, sk: int):
             element base)."""
             return [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         slab,
                         (k * i32_n + tok) * ROW + col_elem + dim0,
                         vec_width=4,
@@ -139,16 +139,14 @@ def compile_reduce_insert(tp: int, sk: int):
             w_addr = is_q.select(
                 arg_qw, is_k.select(arg_kw, is_ik.select(arg_ikw, arg_iqw))
             )
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                w_addr, num_records_bytes=D * 2
-            )
-            pos_r = buffer_ops.create_buffer_resource_from_addr(
+            wr = bo.create_buffer_resource_from_addr(w_addr, num_records_bytes=D * 2)
+            pos_r = bo.create_buffer_resource_from_addr(
                 arg_pos, num_records_bytes=fx.Int64(i32_n) * 8
             )
-            isl_r = buffer_ops.create_buffer_resource_from_addr(
+            isl_r = bo.create_buffer_resource_from_addr(
                 arg_islot, num_records_bytes=fx.Int64(i32_n) * 8
             )
-            cs_r = buffer_ops.create_buffer_resource_from_addr(
+            cs_r = bo.create_buffer_resource_from_addr(
                 arg_cs, num_records_bytes=fx.Int64(i32_cs_rows) * (rotary_dim * 2)
             )
             es, poss, slots = [], [], []
@@ -157,7 +155,7 @@ def compile_reduce_insert(tp: int, sk: int):
                     es.append(row4(toks[t], col * D, lives[t]))
                 poss.append(
                     fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             pos_r,
                             toks[t] * 2,
                             vec_width=1,
@@ -171,7 +169,7 @@ def compile_reduce_insert(tp: int, sk: int):
                     # Most norm waves are q/index-q and need no slot loads or address arithmetic.
                     if is_kq:
                         kslot = fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 sl_r,
                                 toks[t] * 2,
                                 vec_width=1,
@@ -180,7 +178,7 @@ def compile_reduce_insert(tp: int, sk: int):
                             )
                         )
                         islot = fx.Int32(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 isl_r,
                                 toks[t] * 2,
                                 vec_width=1,
@@ -191,7 +189,7 @@ def compile_reduce_insert(tp: int, sk: int):
                         slot_value = is_k.select(kslot, islot)
                 else:
                     kslot = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sl_r,
                             toks[t] * 2,
                             vec_width=1,
@@ -200,7 +198,7 @@ def compile_reduce_insert(tp: int, sk: int):
                         )
                     )
                     islot = fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             isl_r,
                             toks[t] * 2,
                             vec_width=1,
@@ -210,9 +208,7 @@ def compile_reduce_insert(tp: int, sk: int):
                     )
                     slot_value = is_k.select(kslot, islot)
                 slots.append(slot_value)
-            w = _bf16x4(
-                Vec(buffer_ops.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
-            )
+            w = _bf16x4(Vec(bo.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32)))
             first = dim0 < HALF
             in_rope = dim0 < rotary_dim
             ib = first.select(dim0, dim0 - HALF)
@@ -222,7 +218,7 @@ def compile_reduce_insert(tp: int, sk: int):
                     # NeoX pairs (lanes h and h^8) share a cache row. Read cosine in one lane, sine in its
                     # partner, then exchange raw bf16 words; the arithmetic and its rounding remain unchanged.
                     raw = Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             cs_r,
                             (poss[t] * rotary_dim + dim0) // 2,
                             vec_width=2,
@@ -248,7 +244,7 @@ def compile_reduce_insert(tp: int, sk: int):
                         (
                             _bf16x4(
                                 Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         cs_r,
                                         cs_off,
                                         vec_width=2,
@@ -259,7 +255,7 @@ def compile_reduce_insert(tp: int, sk: int):
                             ),
                             _bf16x4(
                                 Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         cs_r,
                                         cs_off + HALF // 2,
                                         vec_width=2,
@@ -296,18 +292,18 @@ def compile_reduce_insert(tp: int, sk: int):
                 lo, hi = _pk_bf16(out[0], out[1]), _pk_bf16(out[2], out[3])
                 qvs.append(Vec.from_elements([lo, hi], fx.Int32))
             if is_q:
-                q_r = buffer_ops.create_buffer_resource_from_addr(
+                q_r = bo.create_buffer_resource_from_addr(
                     arg_q, num_records_bytes=fx.Int64(i32_n) * (nq * D * 2)
                 )
                 for t in range_constexpr(tp):
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         qvs[t],
                         q_r,
                         toks[t] * (nq * D // 2) + s * (D // 2) + hl * 2,
                         mask=lives[t],
                     )
             if s > nq + nkv:
-                iq_r = buffer_ops.create_buffer_resource_from_addr(
+                iq_r = bo.create_buffer_resource_from_addr(
                     arg_iq, num_records_bytes=fx.Int64(i32_n) * fx.Int64(i32_iq_st)
                 )
                 iq_col = (s - (nq + nkv + 1)) * D
@@ -319,7 +315,7 @@ def compile_reduce_insert(tp: int, sk: int):
                     word = _iq_fp8(
                         f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
                     )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         word,
                         iq_r,
                         toks[t] * i32_iq_st + iq_col + dim0,
@@ -366,9 +362,7 @@ def compile_reduce_insert(tp: int, sk: int):
             inv_vs = fx.Float32(1.0) / vs
             fr_own = load4(tok, vcol, live)
             slot = fx.Int32(
-                buffer_ops.buffer_load(
-                    sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
-                )
+                bo.buffer_load(sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live)
             )
             nib_o, sf_o = _quant4(sum4(fr_own), vs, inv_vs)
             tp_ = slot & (BLK - 1)

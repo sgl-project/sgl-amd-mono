@@ -30,7 +30,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _global_i32_ptr, _pk_bf16
 from .shared import _flag_add
 
@@ -87,10 +87,8 @@ def compile_fence_publish():
             t = _flag_add(arg_flag + 4, 1)
             if t == FENCE_WGS - 1:
                 _flag_add(arg_flag + 4, -FENCE_WGS)
-                fr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_flag, num_records_bytes=64
-                )
-                buffer_ops.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
+                fr = bo.create_buffer_resource_from_addr(arg_flag, num_records_bytes=64)
+                bo.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
 
     @flyc.jit
     def launch(arg_flag: fx.Int64, i32_seq: fx.Int32, stream: fx.Stream):
@@ -121,12 +119,10 @@ def compile_sum4():
         tx = fx.thread_idx.x
         bid = fx.block_idx.x
         srcs = [
-            buffer_ops.create_buffer_resource_from_addr(a, num_records_bytes=i64_block)
+            bo.create_buffer_resource_from_addr(a, num_records_bytes=i64_block)
             for a in (arg_s0, arg_s1, arg_s2, arg_s3)
         ]
-        out = buffer_ops.create_buffer_resource_from_addr(
-            arg_out, num_records_bytes=i64_block
-        )
+        out = bo.create_buffer_resource_from_addr(arg_out, num_records_bytes=i64_block)
         n_dw = fx.Int32(i64_block // 4)
         per_block = (n_dw + (SUM_WGS - 1)) // SUM_WGS
         per_block = (per_block + (STEP - 1)) // STEP * STEP
@@ -140,7 +136,7 @@ def compile_sum4():
                 words.append(
                     [
                         Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 srcs[r],
                                 o,
                                 vec_width=4,
@@ -162,7 +158,7 @@ def compile_sum4():
                         lo = lo + _as_f32(w << 16)
                         hi = hi + _as_f32(w & fx.Int32(-65536))
                     packed.append(_pk_bf16(lo, hi))
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     Vec.from_elements(packed, fx.Int32), out, o, mask=o < n_dw
                 )
             off = off + STEP

@@ -8,7 +8,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 
 SOURCES = kernel_sources(__name__)
 
@@ -27,17 +27,15 @@ def compile_byte_stage():
         i64_stride: fx.Int64,
         i32_bytes: fx.Int32,
     ):
-        dst = buffer_ops.create_buffer_resource_from_addr(
+        dst = bo.create_buffer_resource_from_addr(
             arg_pool + fx.Int64(fx.Int32(counter[0]) & 1) * i64_stride,
             num_records_bytes=i32_bytes,
         )
-        src = buffer_ops.create_buffer_resource_from_addr(
-            arg_x, num_records_bytes=i32_bytes
-        )
+        src = bo.create_buffer_resource_from_addr(arg_x, num_records_bytes=i32_bytes)
         off = fx.block_idx.x * NT * 4 + fx.thread_idx.x * 4
         while off < i32_bytes // 4:
-            val = Vec(buffer_ops.buffer_load(src, off, vec_width=4, dtype=fx.Int32))
-            buffer_ops.buffer_store(val, dst, off)
+            val = Vec(bo.buffer_load(src, off, vec_width=4, dtype=fx.Int32))
+            bo.buffer_store(val, dst, off)
             off = off + WGS * NT * 4
 
     @flyc.jit

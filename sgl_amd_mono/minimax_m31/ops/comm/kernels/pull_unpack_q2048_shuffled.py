@@ -27,7 +27,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import _global_i32_ptr
 from ...common.launch import run_compiled
@@ -97,10 +97,10 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                 ticket = _flag_add(own_flag + 4, 1)
                 if ticket == FENCE_WGS - 1:
                     _flag_add(own_flag + 4, -FENCE_WGS)
-                    fr = buffer_ops.create_buffer_resource_from_addr(
+                    fr = bo.create_buffer_resource_from_addr(
                         own_flag, num_records_bytes=64
                     )
-                    buffer_ops.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
+                    bo.buffer_store(i32_seq, fr, 0, cache_modifier=SYS)
         if bid < wgs:
             p = bid % WORLD
             # The local block also waits (fence: for all XCD releases).
@@ -117,13 +117,13 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
             n_units = i32_rows * ROW_UNITS
             groups = (i32_rows + 31) // 32
             src_a = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off
-            src = buffer_ops.create_buffer_resource_from_addr(
+            src = bo.create_buffer_resource_from_addr(
                 src_a, num_records_bytes=fx.Int64(n_units) * 16
             )
-            codes = buffer_ops.create_buffer_resource_from_addr(
+            codes = bo.create_buffer_resource_from_addr(
                 arg_codes, num_records_bytes=fx.Int64(i32_rows) * (D * WORLD)
             )
-            scales = buffer_ops.create_buffer_resource_from_addr(
+            scales = bo.create_buffer_resource_from_addr(
                 arg_scales, num_records_bytes=fx.Int64(groups) * (32 * K1 * 8)
             )
             # codes: the packed rows' first 128 units, 16-byte copies
@@ -148,7 +148,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                         c = u - row * CODE_UNITS
                         vals.append(
                             Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     src,
                                     (row * ROW_UNITS + c) * 4,
                                     vec_width=4,
@@ -163,7 +163,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                         row = u // CODE_UNITS
                         c = u - row * CODE_UNITS
                         off_c = (row * (D * WORLD) + p * D) // 4 + c * 4
-                        buffer_ops.buffer_store(vals[k], codes, off_c, mask=u < n_code)
+                        bo.buffer_store(vals[k], codes, off_c, mask=u < n_code)
                     u0 = u0 + step
                 pb = pb + per_src
             # scales: task = (32-row group, lane row 0..15, unit j 0..3)
@@ -179,7 +179,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                 ok0 = r0 < i32_rows
                 ok1 = r1 < i32_rows
                 la = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         src,
                         (r0 * ROW_UNITS + CODE_UNITS + j) * 4,
                         vec_width=4,
@@ -189,7 +189,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                     )
                 )
                 lb = Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         src,
                         (r1 * ROW_UNITS + CODE_UNITS + j) * 4,
                         vec_width=4,
@@ -211,7 +211,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
                             | (((b[2 * h + 1] >> sh) & 0xFF) << 24)
                         )
                         off = ((m1 * K1 + k1) * 4 + kl) * 16 + mlane
-                        buffer_ops.buffer_store(w, scales, off)
+                        bo.buffer_store(w, scales, off)
                 t = t + per_src * NT
 
     @flyc.jit

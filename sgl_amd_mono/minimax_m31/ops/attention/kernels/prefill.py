@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr, _pk_bf16
 from .prefill_flydsl_utils import (
     LAZY_LOG2,
@@ -104,7 +104,7 @@ def compile_prefill(*, pack: bool):
             fx.make_layout(4, 1),
         )
         lds_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
-        qr = buffer_ops.create_buffer_resource_from_addr(
+        qr = bo.create_buffer_resource_from_addr(
             arg_q, num_records_bytes=fx.Int64(i32_T) * fx.Int64(i32_H) * (D * 2)
         )
         # every independent prologue load goes before the Q staging writes; the values are used below in serial order
@@ -127,7 +127,7 @@ def compile_prefill(*, pack: bool):
         tok_q = (tok_q < i32_T).select(tok_q, fx.Int32(0))
         q_src = (tok_q * i32_H + kvh * HG + hq) * (D // 2) + qq * 16
         pre_q4 = [
-            buffer_ops.buffer_load(qr, q_src + 4 * i, vec_width=4, dtype=fx.Int32)
+            bo.buffer_load(qr, q_src + 4 * i, vec_width=4, dtype=fx.Int32)
             for i in range_constexpr(4)
         ]
         # dependent page-table gathers (need the pos / req / topk values)

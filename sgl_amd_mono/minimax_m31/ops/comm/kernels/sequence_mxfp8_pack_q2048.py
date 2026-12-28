@@ -27,7 +27,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     _amax_bf16,
     _e8m0_bf16,
@@ -85,16 +85,16 @@ def compile_mxfp8_pack_q2048(waves: int = WAVES):
             lane % 32,
         )  # row of the pair, 16-byte piece of a 512-byte block
         group = piece // 4  # 32-value group of the 256-value block (0..7)
-        x_rsrc = buffer_ops.create_buffer_resource(
+        x_rsrc = bo.create_buffer_resource(
             X, max_size=False, num_records_bytes=i32_m * (2 * D)
         )
-        p_rsrc = buffer_ops.create_buffer_resource(
+        p_rsrc = bo.create_buffer_resource(
             P, max_size=False, num_records_bytes=i32_m * ROW_BYTES
         )
         row = (bx * waves + wave) * 2 + half
         x_dw = (row * (2 * D) + piece * 16) // 4
         raw = [
-            buffer_ops.buffer_load(
+            bo.buffer_load(
                 x_rsrc, x_dw, vec_width=4, dtype=fx.Int32, soffset_bytes=kb * 512
             )  # fmt: skip
             for kb in range_constexpr(KB)
@@ -111,7 +111,7 @@ def compile_mxfp8_pack_q2048(waves: int = WAVES):
         for kb in range_constexpr(KB):
             vals = [Vec(raw[kb])[i] for i in range(4)]
             sb, scale = _e8m0_bf16(_quad_max(_amax_bf16(vals)))
-            buffer_ops.buffer_store(_quant_bf16(vals, scale), p_rsrc, out + piece * 8, offset_is_bytes=True,
+            bo.buffer_store(_quant_bf16(vals, scale), p_rsrc, out + piece * 8, offset_is_bytes=True,
                                     soffset_bytes=kb * 256, cache_modifier=NT_STORE)  # fmt: skip
             if piece % 4 == 0:
                 llvm.StoreOp(
@@ -124,7 +124,7 @@ def compile_mxfp8_pack_q2048(waves: int = WAVES):
         ):  # lane l: scale dword l % 16 of the pair's row l // 16, both rows in one store
             s_val = fx.Int32(llvm.load(T.i32, lds_ptr(lane * 4), alignment=4))
             s_row = (bx * waves + wave) * 2 + lane // 16
-            buffer_ops.buffer_store(
+            bo.buffer_store(
                 s_val,
                 p_rsrc,
                 s_row * ROW_BYTES + D + (lane % 16) * 4,

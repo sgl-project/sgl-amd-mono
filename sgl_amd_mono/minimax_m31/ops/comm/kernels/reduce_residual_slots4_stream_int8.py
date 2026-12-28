@@ -12,7 +12,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _set_fp16_ovfl
 from ...common.h6144_layout import _code_off, _scale_off
 from ...norm.kernels.add_mxfp8 import NT as CODE_NT
@@ -143,7 +143,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
             part = smem.part.ptr
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=MAX_ROWS * 4
             )
             offs = [tx * 4, tx * 4 + 1536]
@@ -157,12 +157,10 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
             m_s = (q4 == 0) | (q4 == 1)
 
             def row(base, cm, m):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 return [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             rs,
                             offs[h],
                             vec_width=4,
@@ -175,18 +173,14 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                 ]
 
             def store_row(vs, base, m, cm):
-                rs = buffer_ops.create_buffer_resource_from_addr(
-                    base, num_records_bytes=ROWB
-                )
+                rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
                 for h in range_constexpr(2):
-                    buffer_ops.buffer_store(
-                        vs[h], rs, offs[h], mask=m, cache_modifier=cm
-                    )
+                    bo.buffer_store(vs[h], rs, offs[h], mask=m, cache_modifier=cm)
 
             def count(j):
                 return (
                     fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             cr,
                             rw0 + j * S,
                             vec_width=1,
@@ -217,10 +211,10 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                 return result
 
             rot = wave % (WORLD - 1)
-            qr = buffer_ops.create_buffer_resource_from_addr(
+            qr = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=i64_q_bytes
             )
-            sr = buffer_ops.create_buffer_resource_from_addr(
+            sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
             e_list = [count(j) for j in range_constexpr(N_SUB)]
@@ -280,12 +274,12 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                                 if const_expr(p2_push)
                                 else sel4(c, *bs) + red_off + fx.Int64(j0 + ri) * ROWB
                             )
-                            src_rs = buffer_ops.create_buffer_resource_from_addr(
+                            src_rs = bo.create_buffer_resource_from_addr(
                                 src_base, num_records_bytes=ROWB
                             )
                             p_pieces.append(
                                 Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         src_rs,
                                         p * 4,
                                         vec_width=4,
@@ -297,7 +291,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             )
                             m_pack = ok & (lane < 8)
                             sdw = fx.Int32(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     src_rs,
                                     fx.Int32(1536) + wave * 8 + lane,
                                     vec_width=1,
@@ -311,7 +305,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 p_pieces[r],
                                 qr,
                                 _code_off(rw, p) // 4,
@@ -326,14 +320,14 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             sc_u8 = ((w_sc >> (((lane // 4) % 4) * 8)) & 0xFF).to(
                                 fx.Uint8
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 sc_u8,
                                 sr,
                                 _scale_off(rw, g_col),
                                 mask=m_s & ok,
                                 cache_modifier=CODE_NT,
                             )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             ej,
                             cr,
                             rw0 + j * S,
@@ -370,21 +364,21 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 pieces[r],
                                 qr,
                                 _code_off(rw, p) // 4,
                                 mask=m_q & ok,
                                 cache_modifier=CODE_NT,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 scs[r],
                                 sr,
                                 _scale_off(rw, g_col),
                                 mask=m_s & ok,
                                 cache_modifier=CODE_NT,
                             )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             ej,
                             cr,
                             rw0 + j * S,
@@ -514,20 +508,18 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                                 )
                                 for t in range_constexpr(WORLD - 1):
                                     pr = (me + 1 + (t + rot) % (WORLD - 1)) % WORLD
-                                    dst_rs = (
-                                        buffer_ops.create_buffer_resource_from_addr(
-                                            sel4(pr, *bs) + slot_off,
-                                            num_records_bytes=ROWB,
-                                        )
+                                    dst_rs = bo.create_buffer_resource_from_addr(
+                                        sel4(pr, *bs) + slot_off,
+                                        num_records_bytes=ROWB,
                                     )
-                                    buffer_ops.buffer_store(
+                                    bo.buffer_store(
                                         pieces[r],
                                         dst_rs,
                                         p * 4,
                                         mask=m_q & ok,
                                         cache_modifier=SYS,
                                     )
-                                    buffer_ops.buffer_store(
+                                    bo.buffer_store(
                                         sdw,
                                         dst_rs,
                                         fx.Int32(1536) + wave * 8 + lane,
@@ -535,18 +527,18 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                                         cache_modifier=SYS,
                                     )
                             else:
-                                dst_rs = buffer_ops.create_buffer_resource_from_addr(
+                                dst_rs = bo.create_buffer_resource_from_addr(
                                     mine + red_off + fx.Int64(j0 + ri) * ROWB,
                                     num_records_bytes=ROWB,
                                 )
-                                buffer_ops.buffer_store(
+                                bo.buffer_store(
                                     pieces[r],
                                     dst_rs,
                                     p * 4,
                                     mask=m_q & ok,
                                     cache_modifier=SYS,
                                 )
-                                buffer_ops.buffer_store(
+                                bo.buffer_store(
                                     sdw,
                                     dst_rs,
                                     fx.Int32(1536) + wave * 8 + lane,
@@ -564,14 +556,14 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
                             store_row(res_pks[r], arg_res + fx.Int64(rw) * ROWB, ok, 0)
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 pieces[r],
                                 qr,
                                 _code_off(rw, p) // 4,
                                 mask=m_q & ok,
                                 cache_modifier=CODE_NT,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 scs[r],
                                 sr,
                                 _scale_off(rw, g_col),
@@ -644,21 +636,21 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
                             store_row(res_pks[r], arg_res + fx.Int64(rw) * ROWB, ok, 0)
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 pieces[r],
                                 qr,
                                 _code_off(rw, p) // 4,
                                 mask=m_q & ok,
                                 cache_modifier=CODE_NT,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 scs[r],
                                 sr,
                                 _scale_off(rw, g_col),
                                 mask=m_s & ok,
                                 cache_modifier=CODE_NT,
                             )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10
                     )
 

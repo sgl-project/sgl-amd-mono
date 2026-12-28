@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _block_sum as _block_sum12
 from ...common.device import (
     _codes,
@@ -98,14 +98,12 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_oneshot_nw12_pull():
         part = smem.part.ptr
         bs = (arg_b0, arg_b1, arg_b2, arg_b3)
         mine = sel4(me, *bs)
-        cr = buffer_ops.create_buffer_resource_from_addr(
+        cr = bo.create_buffer_resource_from_addr(
             arg_cnt, num_records_bytes=MAX_ROWS * 4
         )
         e = (
             fx.Int32(
-                buffer_ops.buffer_load(
-                    cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True
-                )
+                bo.buffer_load(cr, rw, vec_width=1, dtype=fx.Int32, is_scalar=True)
             )
             + 1
         )
@@ -114,23 +112,17 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_oneshot_nw12_pull():
         mycopy = fx.Int64(ONE_OFF) + (fx.Int64(e & 1) * capacity + fx.Int64(rw)) * ROWB
 
         def load(base, cm=0):
-            rs = buffer_ops.create_buffer_resource_from_addr(
-                base, num_records_bytes=ROWB
-            )
+            rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
             return Vec(
-                buffer_ops.buffer_load(
-                    rs, off, vec_width=4, dtype=fx.Int32, cache_modifier=cm
-                )
+                bo.buffer_load(rs, off, vec_width=4, dtype=fx.Int32, cache_modifier=cm)
             )
 
         sbase = arg_slots + fx.Int64(rw) * (SLOTS * ROWB)
         sl = [load(sbase + k * ROWB, 0) for k in range_constexpr(SLOTS)]
         sh = load(arg_sh + rowoff, 0)
         local = local_sum(sl, sh)
-        stg = buffer_ops.create_buffer_resource_from_addr(
-            mine + mycopy, num_records_bytes=ROWB
-        )
-        buffer_ops.buffer_store(local, stg, off, cache_modifier=SYS)
+        stg = bo.create_buffer_resource_from_addr(mine + mycopy, num_records_bytes=ROWB)
+        bo.buffer_store(local, stg, off, cache_modifier=SYS)
         # Overlap local residual + weight loads while our 1-copy local stage retires
         rv = load(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), 0)
         wv = load(arg_w, 0)
@@ -167,11 +159,11 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_oneshot_nw12_pull():
         rvf = bf16x8(rv)
         wvf = bf16x8(wv)
         s = [xv[n] + rvf[n] for n in range_constexpr(8)]
-        resr = buffer_ops.create_buffer_resource_from_addr(
+        resr = bo.create_buffer_resource_from_addr(
             arg_res + rowoff, num_records_bytes=ROWB
         )
         res = [pk_bf16(s[2 * n], s[2 * n + 1]) for n in range_constexpr(4)]
-        buffer_ops.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
+        bo.buffer_store(Vec.from_elements(res, fx.Int32), resr, off)
         acc = wave_sum_lane63(seq_sum_sq(s))
         if lane == 63:
             part[wave] = acc
@@ -185,27 +177,23 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_oneshot_nw12_pull():
         codes = _codes(y, rescale)
         recv = swap_xor1(codes)
         piece = Vec.from_elements([codes[0], codes[1], recv[0], recv[1]], fx.Int32)
-        qr = buffer_ops.create_buffer_resource_from_addr(
-            arg_q, num_records_bytes=i64_q_bytes
-        )
-        buffer_ops.buffer_store(
+        qr = bo.create_buffer_resource_from_addr(arg_q, num_records_bytes=i64_q_bytes)
+        bo.buffer_store(
             piece,
             qr,
             _code_off(rw, tx // 2) // 4,
             mask=(lane & 1) == 0,
             cache_modifier=CODE_NT,
         )
-        sr = buffer_ops.create_buffer_resource_from_addr(
-            arg_s, num_records_bytes=i64_s_bytes
-        )
-        buffer_ops.buffer_store(
+        sr = bo.create_buffer_resource_from_addr(arg_s, num_records_bytes=i64_s_bytes)
+        bo.buffer_store(
             fx.Int32(sb.to(fx.Int32)).to(fx.Int8),
             sr,
             _scale_off(rw, tx // 4),
             mask=(lane % 4) == 0,
             offset_is_bytes=True,
         )
-        buffer_ops.buffer_store(e, cr, rw, mask=tx == 0)
+        bo.buffer_store(e, cr, rw, mask=tx == 0)
 
     @flyc.jit
     def launch_slots4_oneshot_nw12_pull(

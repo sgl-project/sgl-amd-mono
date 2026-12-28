@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -150,22 +150,18 @@ def compile_fused_bm32_kw(
             sh_mb = xcd * sh_per_xcd + (pos % sh_per_xcd)
         if (nb < sh_nt1) & (sh_mb < n_sh_mb):
             col = nb * sh_tn1 + nk * 32
-            ar = buffer_ops.create_buffer_resource(
-                A8, max_size=False, num_records_bytes=m * H
-            )
-            sr = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(A8, max_size=False, num_records_bytes=m * H)
+            sr = bo.create_buffer_resource(
                 AS8, max_size=False, num_records_bytes=m * (H // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W13_8, max_size=False, num_records_bytes=2 * I * H
             )
-            ws = buffer_ops.create_buffer_resource(
+            ws = bo.create_buffer_resource(
                 WS13_8, max_size=False, num_records_bytes=I * (H // 16)
             )
-            qr = buffer_ops.create_buffer_resource(
-                Q8, max_size=False, num_records_bytes=m * I
-            )
-            ss = buffer_ops.create_buffer_resource(
+            qr = bo.create_buffer_resource(Q8, max_size=False, num_records_bytes=m * I)
+            ss = bo.create_buffer_resource(
                 S8, max_size=False, num_records_bytes=m * (I // 32)
             )
             tok = [sh_mb * sh_bm + mi * 16 + l16 for mi in range_constexpr(sh_mr)]
@@ -202,7 +198,7 @@ def compile_fused_bm32_kw(
 
             def load_sb(c2):
                 return [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         ws, swd[gu], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256
                     )
                     for gu in range_constexpr(2)
@@ -214,7 +210,7 @@ def compile_fused_bm32_kw(
             sb_cur, sb_nxt = load_sb(0), load_sb(1)
             sa_v4 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0
                     )
                 )
@@ -234,7 +230,7 @@ def compile_fused_bm32_kw(
                     sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
                     if const_expr(k % 4 == 3 and k + 1 < sh_kt1):
                         sa_v4[mi] = Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 sr,
                                 sd[mi],
                                 vec_width=4,
@@ -371,25 +367,25 @@ def compile_fused_bm32_kw(
             l16, q16 = lane % 16, lane // 16
             nk, kk = wave % nw1, wave // nw1
             col = nb * tn1 + nk * 32
-            ar = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(
                 A, max_size=False, num_records_bytes=m * (H // 2)
             )
-            sr = buffer_ops.create_buffer_resource(
+            sr = bo.create_buffer_resource(
                 AS, max_size=False, num_records_bytes=m * (H // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W13,
                 max_size=False,
                 num_records_bytes=I * H,
                 base_byte_offset=fx.Int64(expert) * (I * H),
             )
-            ws = buffer_ops.create_buffer_resource(
+            ws = bo.create_buffer_resource(
                 WS13, max_size=False, num_records_bytes=E * I * (H // 16)
             )
-            qr = buffer_ops.create_buffer_resource(
+            qr = bo.create_buffer_resource(
                 Q, max_size=False, num_records_bytes=rows * (I // 2)
             )
-            ss = buffer_ops.create_buffer_resource(
+            ss = bo.create_buffer_resource(
                 S, max_size=False, num_records_bytes=rows * (I // 32)
             )
             wd0 = (
@@ -406,7 +402,7 @@ def compile_fused_bm32_kw(
             def load_w(k_idx):
                 return [
                     [
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             wr,
                             wd0,
                             vec_width=4,
@@ -421,7 +417,7 @@ def compile_fused_bm32_kw(
 
             def load_sb(c2):
                 return [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         ws,
                         swd0,
                         vec_width=1,
@@ -444,12 +440,12 @@ def compile_fused_bm32_kw(
                 for mi in range_constexpr(active_mr)
             ]
             sd = [tok[mi] * 48 + kk * kt1 for mi in range_constexpr(active_mr)]
-            aa_next0 = buffer_ops.buffer_load(
+            aa_next0 = bo.buffer_load(
                 ar, ad[0], vec_width=4, dtype=fx.Int32, soffset_bytes=0
             )
             sa_v4 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0
                     )
                 )
@@ -465,7 +461,7 @@ def compile_fused_bm32_kw(
                 aa_cur = aa_next0
                 for mi in range_constexpr(active_mr):
                     if const_expr(mi + 1 < active_mr):
-                        aa_step = buffer_ops.buffer_load(
+                        aa_step = bo.buffer_load(
                             ar,
                             ad[mi + 1],
                             vec_width=4,
@@ -473,7 +469,7 @@ def compile_fused_bm32_kw(
                             soffset_bytes=k * 64,
                         )
                     elif const_expr(k + 1 < kt1):
-                        aa_next0 = buffer_ops.buffer_load(
+                        aa_next0 = bo.buffer_load(
                             ar,
                             ad[0],
                             vec_width=4,
@@ -483,7 +479,7 @@ def compile_fused_bm32_kw(
                     sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
                     if const_expr(k % 4 == 3 and k + 1 < kt1):
                         sa_v4[mi] = Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 sr,
                                 sd[mi],
                                 vec_width=4,
@@ -505,7 +501,7 @@ def compile_fused_bm32_kw(
                             if const_expr(
                                 pf2_g1 and mi == active_mr - 1 and k + 2 < kt1
                             ):
-                                bb_cur[ni][gu] = buffer_ops.buffer_load(
+                                bb_cur[ni][gu] = bo.buffer_load(
                                     wr,
                                     wd0,
                                     vec_width=4,
@@ -517,7 +513,7 @@ def compile_fused_bm32_kw(
                             elif const_expr(
                                 (not pf2_g1) and mi == active_mr - 1 and k + 1 < kt1
                             ):
-                                bb_cur[ni][gu] = buffer_ops.buffer_load(
+                                bb_cur[ni][gu] = bo.buffer_load(
                                     wr,
                                     wd0,
                                     vec_width=4,
@@ -659,19 +655,17 @@ def compile_fused_bm32_kw(
         if (nb < sh_nt2) & (sh_mb < n_sh_mb):
             sh_addr = ready_base + fx.Int64(1024 + sh_mb) * READY_STRIDE
             got0 = poll_ready(sh_addr)
-            ar = buffer_ops.create_buffer_resource(
-                Q8, max_size=False, num_records_bytes=m * I
-            )
-            sr = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(Q8, max_size=False, num_records_bytes=m * I)
+            sr = bo.create_buffer_resource(
                 S8, max_size=False, num_records_bytes=m * (I // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W2_8, max_size=False, num_records_bytes=H * I
             )
-            sw = buffer_ops.create_buffer_resource(
+            sw = bo.create_buffer_resource(
                 WS2_8, max_size=False, num_records_bytes=H * (I // 32)
             )
-            out = buffer_ops.create_buffer_resource(
+            out = bo.create_buffer_resource(
                 OUT8, max_size=False, num_records_bytes=m * H * 2
             )
             ad = [
@@ -697,7 +691,7 @@ def compile_fused_bm32_kw(
             q16_8 = q16 * 8
             sb_all = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sw,
                         swd_u[jp],
                         vec_width=1,
@@ -714,7 +708,7 @@ def compile_fused_bm32_kw(
             wait_ready_from(sh_addr, sh_nt1, sh_nt2, got0)
             sa_v4 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0
                     )
                 )
@@ -722,7 +716,7 @@ def compile_fused_bm32_kw(
             ]
             sa_v2 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd[mi], vec_width=2, dtype=fx.Int32, soffset_bytes=16
                     )
                 )
@@ -796,7 +790,7 @@ def compile_fused_bm32_kw(
                             alignment=16,
                         )
                     )
-                    buffer_ops.buffer_store(
+                    bo.buffer_store(
                         pk4,
                         out,
                         (token * H + nb * sh_tn2 + t16 * 8 + c * 128) // 2,
@@ -818,22 +812,22 @@ def compile_fused_bm32_kw(
                 l16, q16 = lane % 16, lane // 16
                 ready_addr = ready_base + fx.Int64(mb) * READY_STRIDE
                 got0 = poll_ready(ready_addr)
-                ar = buffer_ops.create_buffer_resource(
+                ar = bo.create_buffer_resource(
                     Q, max_size=False, num_records_bytes=rows * (I // 2)
                 )
-                sr = buffer_ops.create_buffer_resource(
+                sr = bo.create_buffer_resource(
                     S, max_size=False, num_records_bytes=rows * (I // 32)
                 )
-                wr = buffer_ops.create_buffer_resource(
+                wr = bo.create_buffer_resource(
                     W2,
                     max_size=False,
                     num_records_bytes=H * I // 2,
                     base_byte_offset=fx.Int64(expert) * (H * I // 2),
                 )
-                sw = buffer_ops.create_buffer_resource(
+                sw = bo.create_buffer_resource(
                     WS2, max_size=False, num_records_bytes=E * H * (I // 32)
                 )
-                out = buffer_ops.create_buffer_resource(
+                out = bo.create_buffer_resource(
                     OUT, max_size=False, num_records_bytes=m * 4 * H * 2
                 )
                 ad0 = ((mb * bm + l16) * (I // 2) + q16 * 16) // 4
@@ -857,7 +851,7 @@ def compile_fused_bm32_kw(
                 )
                 sb_h0 = [
                     [
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sw,
                             swd_h0,
                             vec_width=1,
@@ -870,7 +864,7 @@ def compile_fused_bm32_kw(
                     for c2 in range_constexpr(3)
                 ]
                 bb_h0 = [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         wr,
                         wd_h0,
                         vec_width=4,
@@ -895,7 +889,7 @@ def compile_fused_bm32_kw(
                 ]
                 sa_v4 = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sr, sd0, vec_width=4, dtype=fx.Int32, soffset_bytes=mi * 384
                         )
                     )
@@ -903,7 +897,7 @@ def compile_fused_bm32_kw(
                 ]
                 sa_v2 = [
                     Vec(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             sr,
                             sd0,
                             vec_width=2,
@@ -938,7 +932,7 @@ def compile_fused_bm32_kw(
                         bb_cur = bb_next
                     bb_nxt = (
                         [
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 wr,
                                 wd_h,
                                 vec_width=4,
@@ -951,7 +945,7 @@ def compile_fused_bm32_kw(
                         if const_expr(pf2_g2)
                         else None
                     )
-                    aa_next0 = buffer_ops.buffer_load(
+                    aa_next0 = bo.buffer_load(
                         ar, ad0, vec_width=4, dtype=fx.Int32, soffset_bytes=0
                     )
                     acc = [[None] * ni_sub for _ in range(active_mr)]
@@ -960,7 +954,7 @@ def compile_fused_bm32_kw(
                         aa_cur = aa_next0
                         for mi in range_constexpr(active_mr):
                             if const_expr(mi + 1 < active_mr):
-                                aa_step = buffer_ops.buffer_load(
+                                aa_step = bo.buffer_load(
                                     ar,
                                     ad0,
                                     vec_width=4,
@@ -968,7 +962,7 @@ def compile_fused_bm32_kw(
                                     soffset_bytes=(mi + 1) * 6144 + k * 64,
                                 )
                             elif const_expr(k + 1 < 6):
-                                aa_next0 = buffer_ops.buffer_load(
+                                aa_next0 = bo.buffer_load(
                                     ar,
                                     ad0,
                                     vec_width=4,
@@ -992,7 +986,7 @@ def compile_fused_bm32_kw(
                                 if const_expr(
                                     pf2_g2 and mi == active_mr - 1 and k + 2 < 6
                                 ):
-                                    bb_cur[j] = buffer_ops.buffer_load(
+                                    bb_cur[j] = bo.buffer_load(
                                         wr,
                                         wd_h,
                                         vec_width=4,
@@ -1003,7 +997,7 @@ def compile_fused_bm32_kw(
                                 elif const_expr(
                                     (not pf2_g2) and mi == active_mr - 1 and k + 1 < 6
                                 ):
-                                    bb_cur[j] = buffer_ops.buffer_load(
+                                    bb_cur[j] = bo.buffer_load(
                                         wr,
                                         wd_h,
                                         vec_width=4,
@@ -1018,7 +1012,7 @@ def compile_fused_bm32_kw(
                     if const_expr(half == 0):
                         sb_next = [
                             [
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     sw,
                                     swd_h1,
                                     vec_width=1,
@@ -1031,7 +1025,7 @@ def compile_fused_bm32_kw(
                             for c2 in range_constexpr(3)
                         ]
                         bb_next = [
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 wr,
                                 wd_h1,
                                 vec_width=4,
@@ -1072,7 +1066,7 @@ def compile_fused_bm32_kw(
                                     alignment=16,
                                 )
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 pk4,
                                 out,
                                 (
@@ -1097,22 +1091,22 @@ def compile_fused_bm32_kw(
             l16, q16 = lane % 16, lane // 16
             ready_addr = ready_base + fx.Int64(mb) * READY_STRIDE
             got0 = poll_ready(ready_addr)
-            ar = buffer_ops.create_buffer_resource(
+            ar = bo.create_buffer_resource(
                 Q, max_size=False, num_records_bytes=rows * (I // 2)
             )
-            sr = buffer_ops.create_buffer_resource(
+            sr = bo.create_buffer_resource(
                 S, max_size=False, num_records_bytes=rows * (I // 32)
             )
-            wr = buffer_ops.create_buffer_resource(
+            wr = bo.create_buffer_resource(
                 W2,
                 max_size=False,
                 num_records_bytes=H * I // 2,
                 base_byte_offset=fx.Int64(expert) * (H * I // 2),
             )
-            sw = buffer_ops.create_buffer_resource(
+            sw = bo.create_buffer_resource(
                 WS2, max_size=False, num_records_bytes=E * H * (I // 32)
             )
-            out = buffer_ops.create_buffer_resource(
+            out = bo.create_buffer_resource(
                 OUT, max_size=False, num_records_bytes=m * 4 * H * 2
             )
             ad0 = ((mb * bm + l16) * (I // 2) + q16 * 16) // 4
@@ -1129,7 +1123,7 @@ def compile_fused_bm32_kw(
 
             sb_all = [
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sw,
                         swd0,
                         vec_width=1,
@@ -1142,7 +1136,7 @@ def compile_fused_bm32_kw(
                 for c2 in range_constexpr(3)
             ]
             bb_cur = [
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     wr,
                     wd0,
                     vec_width=4,
@@ -1154,7 +1148,7 @@ def compile_fused_bm32_kw(
             ]
             bb_nxt = (
                 [
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         wr,
                         wd0,
                         vec_width=4,
@@ -1171,14 +1165,14 @@ def compile_fused_bm32_kw(
 
             sa_v4 = [
                 Vec(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sr, sd0, vec_width=4, dtype=fx.Int32, soffset_bytes=mi * 384
                     )
                 )
                 for mi in range_constexpr(active_mr)
             ]
             sa_v2 = [None] * active_mr
-            aa_next0 = buffer_ops.buffer_load(
+            aa_next0 = bo.buffer_load(
                 ar, ad0, vec_width=4, dtype=fx.Int32, soffset_bytes=0
             )
             acc = [[None] * ni2 for _ in range(active_mr)]
@@ -1196,7 +1190,7 @@ def compile_fused_bm32_kw(
                     ]
                 for mi in range_constexpr(active_mr):
                     if const_expr(mi + 1 < active_mr):
-                        aa_step = buffer_ops.buffer_load(
+                        aa_step = bo.buffer_load(
                             ar,
                             ad0,
                             vec_width=4,
@@ -1204,7 +1198,7 @@ def compile_fused_bm32_kw(
                             soffset_bytes=(mi + 1) * 6144 + k * 64,
                         )
                     elif const_expr(k + 1 < 6):
-                        aa_next0 = buffer_ops.buffer_load(
+                        aa_next0 = bo.buffer_load(
                             ar,
                             ad0,
                             vec_width=4,
@@ -1216,7 +1210,7 @@ def compile_fused_bm32_kw(
                     )
                     if const_expr(k == 3):
                         sa_v2[mi] = Vec(
-                            buffer_ops.buffer_load(
+                            bo.buffer_load(
                                 sr,
                                 sd0,
                                 vec_width=2,
@@ -1235,7 +1229,7 @@ def compile_fused_bm32_kw(
                             False,
                         )
                         if const_expr(pf2_g2 and mi == active_mr - 1 and k + 2 < 6):
-                            bb_cur[j] = buffer_ops.buffer_load(
+                            bb_cur[j] = bo.buffer_load(
                                 wr,
                                 wd0,
                                 vec_width=4,
@@ -1246,7 +1240,7 @@ def compile_fused_bm32_kw(
                         elif const_expr(
                             (not pf2_g2) and mi == active_mr - 1 and k + 1 < 6
                         ):
-                            bb_cur[j] = buffer_ops.buffer_load(
+                            bb_cur[j] = bo.buffer_load(
                                 wr,
                                 wd0,
                                 vec_width=4,
@@ -1298,7 +1292,7 @@ def compile_fused_bm32_kw(
                                 alignment=16,
                             )
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             pk4,
                             out,
                             ((token * 4 + slot) * H + nb * tn2 + t16 * 8 + c * 128)
@@ -1339,7 +1333,7 @@ def compile_fused_bm32_kw(
                                 alignment=16,
                             )
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             pk4,
                             out,
                             ((token * 4 + slot) * H + nb * tn2 + t16 * 8 + c * 128)
@@ -1381,7 +1375,7 @@ def compile_fused_bm32_kw(
                                 alignment=16,
                             )
                         )
-                        buffer_ops.buffer_store(
+                        bo.buffer_store(
                             pk4,
                             out,
                             ((token * 4 + slot) * H + nb * tn2 + t16 * 8 + c * 128)

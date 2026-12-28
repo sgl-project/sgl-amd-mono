@@ -10,7 +10,7 @@ from flydsl.expr.typing import T, Vector
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as buf
+from ...common import buffer_ops as bo
 from ...common.warm_up import launcher
 from ..top_p_constants import V
 
@@ -38,9 +38,9 @@ def _max_pair(score, token):
 
 
 def _load(addr, index, size):
-    res = buf.create_buffer_resource_from_addr(addr, num_records_bytes=size)
+    res = bo.create_buffer_resource_from_addr(addr, num_records_bytes=size)
     return fx.Int32(
-        buf.buffer_load(res, index, vec_width=1, dtype=fx.Int32, is_scalar=True)
+        bo.buffer_load(res, index, vec_width=1, dtype=fx.Int32, is_scalar=True)
     )
 
 
@@ -75,7 +75,7 @@ def compile_sample_rows():
         row = (row < fx.Int32(0)).select(fx.Int32(0), row)
         row = (row >= stride).select(stride - 1, row)
         addr = probs + fx.Int64(b * stride + row) * fx.Int64(V * 4)
-        dist = buf.create_buffer_resource_from_addr(addr, num_records_bytes=V * 4)
+        dist = bo.create_buffer_resource_from_addr(addr, num_records_bytes=V * 4)
         key = _mix(
             b * fx.Int32(0x9E3779B9) + fx.Int32(0x7F4A7C15), _load(seed, fx.Int32(0), 4)
         )
@@ -84,7 +84,7 @@ def compile_sample_rows():
         score, token = fx.Float32(-1.0), fx.Int32(0)
         i = tid * fx.Int32(4)
         while i < fx.Int32(V):
-            v = Vector(buf.buffer_load(dist, i, vec_width=4, dtype=fx.Float32))
+            v = Vector(bo.buffer_load(dist, i, vec_width=4, dtype=fx.Float32))
             if fx.Float32(v[0]) + fx.Float32(v[1]) + fx.Float32(v[2]) + fx.Float32(
                 v[3]
             ) > fx.Float32(0):
@@ -117,9 +117,9 @@ def compile_sample_rows():
             token = fx.Int32(shared.tokens[slot])
             score, token = _max_pair(score, token)
             if lane == fx.Int32(0):
-                dst = buf.create_buffer_resource_from_addr(out, num_records_bytes=n * 8)
-                buf.buffer_store(token, dst, b * 2)
-                buf.buffer_store(fx.Int32(0), dst, b * 2 + 1)
+                dst = bo.create_buffer_resource_from_addr(out, num_records_bytes=n * 8)
+                bo.buffer_store(token, dst, b * 2)
+                bo.buffer_store(fx.Int32(0), dst, b * 2 + 1)
 
     @flyc.jit
     def launch(

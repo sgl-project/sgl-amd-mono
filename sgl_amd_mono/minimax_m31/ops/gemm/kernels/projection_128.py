@@ -13,7 +13,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _asm_void, _global_swizzle, _uniform_i32
 from .four_wave import G2SLoaderAsm, MfmaRowStationary, S2RLoader, _Buf, _s2r_thunks
 
@@ -74,17 +74,13 @@ def compile_tile(n: int, K: int):
         a0, a1 = _Buf(lds.data.ptr, 0), _Buf(lds.data.ptr, AB)
         b0, b1 = _Buf(lds.data.ptr, A_SLOTS * AB), _Buf(lds.data.ptr, A_SLOTS * AB + BB)
         ag = G2SLoaderAsm(
-            buffer_ops.create_buffer_resource(
-                A, max_size=False, num_records_bytes=m * K
-            ),
+            bo.create_buffer_resource(A, max_size=False, num_records_bytes=m * K),
             _global_swizzle(lane, wid, K, NA, False),
             NA,
             wid,
         )
         bg = G2SLoaderAsm(
-            buffer_ops.create_buffer_resource(
-                B, max_size=False, num_records_bytes=n * K
-            ),
+            bo.create_buffer_resource(B, max_size=False, num_records_bytes=n * K),
             _global_swizzle(lane, wid, K, NB, True),
             NB,
             wid,
@@ -92,12 +88,12 @@ def compile_tile(n: int, K: int):
         ag.set_wave_base(lds.data.ptr)
         bg.set_wave_base(lds.data.ptr)
         al, bl = S2RLoader(wi, NA), S2RLoader(wj, NB)
-        sar = buffer_ops.create_buffer_resource(
+        sar = bo.create_buffer_resource(
             AS,
             max_size=False,
             num_records_bytes=((m + 31) // 32 * 32) * (K // 32),
         )
-        sbr = buffer_ops.create_buffer_resource(
+        sbr = bo.create_buffer_resource(
             BS, max_size=False, num_records_bytes=n * (K // 32)
         )
         sp = fx.recast_iter(fx.Int32, lds.scales.ptr)
@@ -245,9 +241,7 @@ def compile_tile(n: int, K: int):
                         p16[rr * BN + (cc ^ ((rr % 8) * 8))] = a[z]
         rocdl.s_waitcnt(lgkmcnt=0)
         rocdl.s_barrier()
-        out = buffer_ops.create_buffer_resource(
-            C, max_size=False, num_records_bytes=m * n * 2
-        )
+        out = bo.create_buffer_resource(C, max_size=False, num_records_bytes=m * n * 2)
         p32 = fx.recast_iter(fx.Int32, lds.data.ptr)
         for z in range_constexpr(BM * BN // 2048):
             lin = (tid + z * 256) * 8
@@ -258,7 +252,7 @@ def compile_tile(n: int, K: int):
             else:
                 read = (rr * BN + (cc ^ ((rr % 8) * 8))) // 2
             v = Vec.from_elements([p32[read + i] for i in range(4)], fx.Int32)
-            buffer_ops.buffer_store(v, out, off, cache_modifier=CPOL)
+            bo.buffer_store(v, out, off, cache_modifier=CPOL)
 
     @flyc.jit
     def launch(

@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, _maxnum, _minnum, _pk_bf16
 from ...common.launch import PRELOAD_HINTS as NR_PRELOAD_HINTS
 from ...common.launch import run_compiled
@@ -109,19 +109,19 @@ def compile_writer():
         n_pairs = (i32_n + 1) // 2
         n_nonq_wgs = (n_pairs * 4 + (nw - 1)) // nw
 
-        slab = buffer_ops.create_buffer_resource_from_addr(
+        slab = bo.create_buffer_resource_from_addr(
             arg_slab, num_records_bytes=fx.Int64(i32_n) * (ROW * 2)
         )
-        pos_r = buffer_ops.create_buffer_resource_from_addr(
+        pos_r = bo.create_buffer_resource_from_addr(
             arg_pos, num_records_bytes=fx.Int64(i32_n) * 8
         )
-        cs_r = buffer_ops.create_buffer_resource_from_addr(
+        cs_r = bo.create_buffer_resource_from_addr(
             arg_cs, num_records_bytes=fx.Int64(i32_cs_rows) * (ROTARY_DIM * 2)
         )
 
         def load_bf16x4(tok, col_elem, live):
             raw = Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     slab,
                     (tok * ROW + col_elem + dim0) // 2,
                     vec_width=2,
@@ -133,7 +133,7 @@ def compile_writer():
 
         def load_paired_cs(pos32, live):
             raw = Vec(
-                buffer_ops.buffer_load(
+                bo.buffer_load(
                     cs_r,
                     (pos32 * ROTARY_DIM + dim0) // 2,
                     vec_width=2,
@@ -199,20 +199,20 @@ def compile_writer():
             role = wid % 4
             tok = pair_id * 2 + lane // 32
             live = tok < i32_n
-            sl_r = buffer_ops.create_buffer_resource_from_addr(
+            sl_r = bo.create_buffer_resource_from_addr(
                 arg_slot, num_records_bytes=fx.Int64(i32_n) * 8
             )
-            isl_r = buffer_ops.create_buffer_resource_from_addr(
+            isl_r = bo.create_buffer_resource_from_addr(
                 arg_islot, num_records_bytes=fx.Int64(i32_n) * 8
             )
-            aux = buffer_ops.create_buffer_resource_from_addr(
+            aux = bo.create_buffer_resource_from_addr(
                 arg_q + fx.Int64(i32_n) * (2048 * 2),
                 num_records_bytes=fx.Int64(i32_n) * (3 * D * 2),
             )
             if role == 0:
                 # V head: no norm/RoPE, write BF16 to aux[1] and NVFP4 to main KV side 1 (skip slot <= 0)
                 slot = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
                     )
                 )
@@ -221,24 +221,22 @@ def compile_writer():
                 vo = Vec.from_elements(
                     [_pk_bf16(xs[0], xs[1]), _pk_bf16(xs[2], xs[3])], fx.Int32
                 )
-                buffer_ops.buffer_store(
-                    vo, aux, (i32_n + tok) * (D // 2) + hl * 2, mask=live
-                )
+                bo.buffer_store(vo, aux, (i32_n + tok) * (D // 2) + hl * 2, mask=live)
                 codes, sf = _quant4(xs, vs, fx.Float32(1.0) / vs)
                 page_v = arg_kv + fx.Int64(slot >> 7) * i64_kv_st + fx.Int64(SIDE)
                 store_nvfp4_page(page_v, slot & (BLK - 1), codes, sf, live & (slot > 0))
             elif role == 3:
                 # Index-Q head: norm + RoPE + clamp[-448, 448] + E4M3 store
                 pos32 = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
                     )
                 )
-                wr = buffer_ops.create_buffer_resource_from_addr(
+                wr = bo.create_buffer_resource_from_addr(
                     arg_iqw, num_records_bytes=D * 2
                 )
                 w = _bf16x4(
-                    Vec(buffer_ops.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
+                    Vec(bo.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
                 )
                 cos, sin = load_paired_cs(pos32, live)
                 e = load_bf16x4(tok, (NQ + 2 * NKV) * D, live)
@@ -247,27 +245,27 @@ def compile_writer():
                 word = _iq_fp8(
                     f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
                 )
-                iq_r = buffer_ops.create_buffer_resource_from_addr(
+                iq_r = bo.create_buffer_resource_from_addr(
                     arg_iq, num_records_bytes=fx.Int64(i32_n) * fx.Int64(i32_iq_st)
                 )
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     word, iq_r, tok * i32_iq_st + dim0, mask=live, offset_is_bytes=True
                 )
             else:
                 # K (role == 1) or IK (role == 2)
                 is_k = role == 1
                 pos32 = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
                     )
                 )
                 kslot = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         sl_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live & is_k
                     )
                 )
                 islot = fx.Int32(
-                    buffer_ops.buffer_load(
+                    bo.buffer_load(
                         isl_r,
                         tok * 2,
                         vec_width=1,
@@ -277,11 +275,11 @@ def compile_writer():
                 )
                 slot = is_k.select(kslot, islot)
                 w_addr = is_k.select(arg_kw, arg_ikw)
-                wr = buffer_ops.create_buffer_resource_from_addr(
+                wr = bo.create_buffer_resource_from_addr(
                     w_addr, num_records_bytes=D * 2
                 )
                 w = _bf16x4(
-                    Vec(buffer_ops.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
+                    Vec(bo.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
                 )
                 cos, sin = load_paired_cs(pos32, live)
                 col_elem = is_k.select(
@@ -290,7 +288,7 @@ def compile_writer():
                 e = load_bf16x4(tok, col_elem, live)
                 qv = norm_rope_bf16(e, w, cos, sin)
                 plane = is_k.select(fx.Int32(0), fx.Int32(2))
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     qv, aux, (plane * i32_n + tok) * (D // 2) + hl * 2, mask=live
                 )
                 gs = is_k.select(
@@ -316,27 +314,21 @@ def compile_writer():
             live = tok < i32_n
 
             pos32 = fx.Int32(
-                buffer_ops.buffer_load(
-                    pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
-                )
+                bo.buffer_load(pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live)
             )
-            wr = buffer_ops.create_buffer_resource_from_addr(
-                arg_qw, num_records_bytes=D * 2
-            )
-            w = _bf16x4(
-                Vec(buffer_ops.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32))
-            )
+            wr = bo.create_buffer_resource_from_addr(arg_qw, num_records_bytes=D * 2)
+            w = _bf16x4(Vec(bo.buffer_load(wr, hl * 2, vec_width=2, dtype=fx.Int32)))
             cos, sin = load_paired_cs(pos32, live)
             # Issue all q_hpw BF16 loads back-to-back to maximize MLP
             es = [
                 load_bf16x4(tok, (h0 + hi) * D, live) for hi in range_constexpr(q_hpw)
             ]
-            q_r = buffer_ops.create_buffer_resource_from_addr(
+            q_r = bo.create_buffer_resource_from_addr(
                 arg_q, num_records_bytes=fx.Int64(i32_n) * (NQ * D * 2)
             )
             for hi in range_constexpr(q_hpw):
                 qv = norm_rope_bf16(es[hi], w, cos, sin)
-                buffer_ops.buffer_store(
+                bo.buffer_store(
                     qv,
                     q_r,
                     tok * (NQ * D // 2) + (h0 + hi) * (D // 2) + hl * 2,

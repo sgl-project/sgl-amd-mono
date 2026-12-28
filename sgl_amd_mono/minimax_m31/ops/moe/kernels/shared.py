@@ -8,7 +8,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 
 
 def _fp4(old, a, b, scale, sel):
@@ -55,7 +55,7 @@ def _lds_ptr(base, off):
 
 def _load8_cm(rsrc, off, soff, plane=16, cm=0):
     lo = Vec(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rsrc,
             off,
             vec_width=4,
@@ -65,7 +65,7 @@ def _load8_cm(rsrc, off, soff, plane=16, cm=0):
         )
     )
     hi = Vec(
-        buffer_ops.buffer_load(
+        bo.buffer_load(
             rsrc,
             off + plane,
             vec_width=4,

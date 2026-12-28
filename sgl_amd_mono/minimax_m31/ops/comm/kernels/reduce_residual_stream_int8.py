@@ -12,7 +12,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops
+from ...common import buffer_ops as bo
 from ...common.device import (
     bf16x8,
     pk_bf16,
@@ -45,9 +45,8 @@ from .reduce_residual_register import (
 from .reduce_residual_stream import MAX_ROWS as STM_MAX_ROWS
 from .reduce_residual_stream import RED2_OFF as STM_RED2_OFF
 from .reduce_residual_stream import RED_OFF as STM_RED_OFF
-from .reduce_residual_stream import ROWB
+from .reduce_residual_stream import ROWB, publish_stream, wait_reduced_stream
 from .reduce_residual_stream import STG_OFF as STM_STG_OFF
-from .reduce_residual_stream import publish_stream, wait_reduced_stream
 from .shared import _block_sum6, sel4, sub_rows
 
 SOURCES = kernel_sources(__name__)
@@ -132,7 +131,7 @@ def compile_ar_add_rmsnorm_stream_int8(
             part = smem.part.ptr
             bs = (arg_b0, arg_b1, arg_b2, arg_b3)
             mine = sel4(me, *bs)
-            cr = buffer_ops.create_buffer_resource_from_addr(
+            cr = bo.create_buffer_resource_from_addr(
                 arg_cnt, num_records_bytes=BUF_MAX_ROWS * 4
             )
             offs = [tx * 8, tx * 8 + 4]
@@ -140,7 +139,7 @@ def compile_ar_add_rmsnorm_stream_int8(
             def count(j):
                 return (
                     fx.Int32(
-                        buffer_ops.buffer_load(
+                        bo.buffer_load(
                             cr,
                             rw0 + j * S,
                             vec_width=1,
@@ -201,7 +200,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                         ri = j * S + r
                         rw = rw0 + ri
                         ok = (j0 + ri < q) & (rw < i32_rows)
-                        xr = buffer_ops.create_buffer_resource_from_addr(
+                        xr = bo.create_buffer_resource_from_addr(
                             arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2),
                             num_records_bytes=ROWB,
                         )
@@ -212,7 +211,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                         )
                         lv = [
                             Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     xr,
                                     offs[h],
                                     vec_width=4,
@@ -258,7 +257,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            outr = buffer_ops.create_buffer_resource_from_addr(
+                            outr = bo.create_buffer_resource_from_addr(
                                 arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
                             y_pul = int8_b32_finish16(fetches[r], lane)
@@ -276,9 +275,9 @@ def compile_ar_add_rmsnorm_stream_int8(
                                 ],
                                 fx.Int32,
                             )
-                            buffer_ops.buffer_store(y0, outr, offs[0], mask=ok)
-                            buffer_ops.buffer_store(y1, outr, offs[1], mask=ok)
-                        buffer_ops.buffer_store(
+                            bo.buffer_store(y0, outr, offs[0], mask=ok)
+                            bo.buffer_store(y1, outr, offs[1], mask=ok)
+                        bo.buffer_store(
                             ej,
                             cr,
                             rw0 + j * S,
@@ -286,21 +285,13 @@ def compile_ar_add_rmsnorm_stream_int8(
                             cache_modifier=0x10,
                         )
                 else:
-                    wr = buffer_ops.create_buffer_resource_from_addr(
+                    wr = bo.create_buffer_resource_from_addr(
                         arg_w, num_records_bytes=ROWB
                     )
                     wv = bf16x8(
-                        Vec(
-                            buffer_ops.buffer_load(
-                                wr, offs[0], vec_width=4, dtype=fx.Int32
-                            )
-                        )
+                        Vec(bo.buffer_load(wr, offs[0], vec_width=4, dtype=fx.Int32))
                     ) + bf16x8(
-                        Vec(
-                            buffer_ops.buffer_load(
-                                wr, offs[1], vec_width=4, dtype=fx.Int32
-                            )
-                        )
+                        Vec(bo.buffer_load(wr, offs[1], vec_width=4, dtype=fx.Int32))
                     )
                     for j in range_constexpr(N_SUB):
                         ej = e_list[j]
@@ -315,15 +306,15 @@ def compile_ar_add_rmsnorm_stream_int8(
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            src_rs = buffer_ops.create_buffer_resource_from_addr(
+                            src_rs = bo.create_buffer_resource_from_addr(
                                 sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB,
                                 num_records_bytes=ROWB,
                             )
-                            resr = buffer_ops.create_buffer_resource_from_addr(
+                            resr = bo.create_buffer_resource_from_addr(
                                 arg_res + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
                             p0 = Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     src_rs,
                                     offs[0],
                                     vec_width=4,
@@ -333,7 +324,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                                 )
                             )
                             p1 = Vec(
-                                buffer_ops.buffer_load(
+                                bo.buffer_load(
                                     src_rs,
                                     offs[1],
                                     vec_width=4,
@@ -342,20 +333,20 @@ def compile_ar_add_rmsnorm_stream_int8(
                                     cache_modifier=SYS,
                                 )
                             )
-                            buffer_ops.buffer_store(p0, resr, offs[0], mask=ok)
-                            buffer_ops.buffer_store(p1, resr, offs[1], mask=ok)
+                            bo.buffer_store(p0, resr, offs[0], mask=ok)
+                            bo.buffer_store(p1, resr, offs[1], mask=ok)
                             s_list.append(bf16x8(p0) + bf16x8(p1))
                         ypks = _norm_all(part, s_list, wv)
                         for r in range_constexpr(S):
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            outr = buffer_ops.create_buffer_resource_from_addr(
+                            outr = bo.create_buffer_resource_from_addr(
                                 arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
-                            buffer_ops.buffer_store(ypks[r][0], outr, offs[0], mask=ok)
-                            buffer_ops.buffer_store(ypks[r][1], outr, offs[1], mask=ok)
-                        buffer_ops.buffer_store(
+                            bo.buffer_store(ypks[r][0], outr, offs[0], mask=ok)
+                            bo.buffer_store(ypks[r][1], outr, offs[1], mask=ok)
+                        bo.buffer_store(
                             ej,
                             cr,
                             rw0 + j * S,
@@ -364,17 +355,11 @@ def compile_ar_add_rmsnorm_stream_int8(
                         )
 
             if reducer:
-                wr = buffer_ops.create_buffer_resource_from_addr(
-                    arg_w, num_records_bytes=ROWB
-                )
+                wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=ROWB)
                 wv = bf16x8(
-                    Vec(
-                        buffer_ops.buffer_load(wr, offs[0], vec_width=4, dtype=fx.Int32)
-                    )
+                    Vec(bo.buffer_load(wr, offs[0], vec_width=4, dtype=fx.Int32))
                 ) + bf16x8(
-                    Vec(
-                        buffer_ops.buffer_load(wr, offs[1], vec_width=4, dtype=fx.Int32)
-                    )
+                    Vec(bo.buffer_load(wr, offs[1], vec_width=4, dtype=fx.Int32))
                 )
                 for j in range_constexpr(N_SUB):
                     ej = e_list[j]
@@ -384,18 +369,18 @@ def compile_ar_add_rmsnorm_stream_int8(
                         ri = j * S + r
                         rw = rw0 + ri
                         ok = (j0 + ri < q) & (rw < i32_rows)
-                        xr = buffer_ops.create_buffer_resource_from_addr(
+                        xr = bo.create_buffer_resource_from_addr(
                             arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2),
                             num_records_bytes=ROWB,
                         )
-                        rr = buffer_ops.create_buffer_resource_from_addr(
+                        rr = bo.create_buffer_resource_from_addr(
                             arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2),
                             num_records_bytes=ROWB,
                         )
                         locs_h.append(
                             [
                                 Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         xr,
                                         offs[h],
                                         vec_width=4,
@@ -410,7 +395,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                         rvs_h.append(
                             bf16x8(
                                 Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         rr,
                                         offs[0],
                                         vec_width=4,
@@ -421,7 +406,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             )
                             + bf16x8(
                                 Vec(
-                                    buffer_ops.buffer_load(
+                                    bo.buffer_load(
                                         rr,
                                         offs[1],
                                         vec_width=4,
@@ -526,18 +511,14 @@ def compile_ar_add_rmsnorm_stream_int8(
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            resr = buffer_ops.create_buffer_resource_from_addr(
+                            resr = bo.create_buffer_resource_from_addr(
                                 arg_res + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
-                            outr = buffer_ops.create_buffer_resource_from_addr(
+                            outr = bo.create_buffer_resource_from_addr(
                                 arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
-                            buffer_ops.buffer_store(
-                                res_pks[r][0], resr, offs[0], mask=ok
-                            )
-                            buffer_ops.buffer_store(
-                                res_pks[r][1], resr, offs[1], mask=ok
-                            )
+                            bo.buffer_store(res_pks[r][0], resr, offs[0], mask=ok)
+                            bo.buffer_store(res_pks[r][1], resr, offs[1], mask=ok)
                             y_red = int8_b32_decode16_f32(*red_qs[r])
                             y0 = Vec.from_elements(
                                 [
@@ -553,8 +534,8 @@ def compile_ar_add_rmsnorm_stream_int8(
                                 ],
                                 fx.Int32,
                             )
-                            buffer_ops.buffer_store(y0, outr, offs[0], mask=ok)
-                            buffer_ops.buffer_store(y1, outr, offs[1], mask=ok)
+                            bo.buffer_store(y0, outr, offs[0], mask=ok)
+                            bo.buffer_store(y1, outr, offs[1], mask=ok)
                     else:
                         res_pks = []
                         for r in range_constexpr(S):
@@ -580,7 +561,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                                 )
                                 for t in range_constexpr(WORLD - 1)
                             ]
-                            dst_rs = buffer_ops.create_buffer_resource_from_addr(
+                            dst_rs = bo.create_buffer_resource_from_addr(
                                 mine + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB,
                                 num_records_bytes=ROWB,
                             )
@@ -600,10 +581,10 @@ def compile_ar_add_rmsnorm_stream_int8(
                                 ],
                                 fx.Int32,
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 rpk0, dst_rs, offs[0], mask=ok, cache_modifier=SYS
                             )
-                            buffer_ops.buffer_store(
+                            bo.buffer_store(
                                 rpk1, dst_rs, offs[1], mask=ok, cache_modifier=SYS
                             )
                             res_pks.append([rpk0, rpk1])
@@ -625,21 +606,17 @@ def compile_ar_add_rmsnorm_stream_int8(
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            resr = buffer_ops.create_buffer_resource_from_addr(
+                            resr = bo.create_buffer_resource_from_addr(
                                 arg_res + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
-                            outr = buffer_ops.create_buffer_resource_from_addr(
+                            outr = bo.create_buffer_resource_from_addr(
                                 arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB
                             )
-                            buffer_ops.buffer_store(
-                                res_pks[r][0], resr, offs[0], mask=ok
-                            )
-                            buffer_ops.buffer_store(
-                                res_pks[r][1], resr, offs[1], mask=ok
-                            )
-                            buffer_ops.buffer_store(ypks[r][0], outr, offs[0], mask=ok)
-                            buffer_ops.buffer_store(ypks[r][1], outr, offs[1], mask=ok)
-                    buffer_ops.buffer_store(
+                            bo.buffer_store(res_pks[r][0], resr, offs[0], mask=ok)
+                            bo.buffer_store(res_pks[r][1], resr, offs[1], mask=ok)
+                            bo.buffer_store(ypks[r][0], outr, offs[0], mask=ok)
+                            bo.buffer_store(ypks[r][1], outr, offs[1], mask=ok)
+                    bo.buffer_store(
                         ej, cr, rw0 + j * S, mask=(tx == 0) & sok, cache_modifier=0x10
                     )
 
