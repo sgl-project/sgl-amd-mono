@@ -10,7 +10,7 @@ from operator import attrgetter
 from typing import Any, NamedTuple, Protocol
 
 # A breaking change bumps the major version. Additions bump the minor.
-API = (3, 0)
+API = (1, 0)
 
 
 class Prepared(Protocol):
