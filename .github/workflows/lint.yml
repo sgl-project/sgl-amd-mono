@@ -1,9 +1,13 @@
 name: Lint
 
+# pull_request_target: a `pull_request` run of an outside contributor waits for a
+# maintainer's approval on every push. It runs the PR's hooks, so the job has a
+# read-only token, no secret and no cache (it would be main's).
 on:
-  pull_request:
+  pull_request_target:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,22 +21,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: .pre-commit-config.yaml
 
       - name: Install pre-commit
         run: python -m pip install pre-commit
-
-      - name: Cache pre-commit environments
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pre-commit
-          key: pre-commit|${{ env.pythonLocation }}|${{ hashFiles('.pre-commit-config.yaml') }}
 
       # no-commit-to-branch guards local commits; CI also runs on pushes to main.
       - name: Run pre-commit checks

@@ -250,11 +250,10 @@ cancelled this way.
 ## The PR test
 
 The CPU job and the GPU jobs are two workflows. `cpu-tests.yml` runs
-`unit-tests (CPU)` on every push to a PR, with no label (a `pull_request` run: no
-secret, a read-only token; a first-time contributor's run waits for a maintainer's
-approval in the Actions tab). It tests against the SGLang commit inside the newest
-ROCm image (`image_sglang.py`; `SGLANG_FALLBACK_REF` if Docker Hub cannot be read),
-without AITER.
+`unit-tests (CPU)` on every push to a PR, with no label and no approval (a
+`pull_request_target` run of main's workflow file: no secret, a read-only token).
+It tests against the SGLang commit inside the newest ROCm image (`image_sglang.py`;
+`SGLANG_FALLBACK_REF` if Docker Hub cannot be read), without AITER.
 
 The PR test does not look at it: a PR's status is both checks, `unit-tests (CPU)`
 and `AMD PR test`. `unit-tests` in `test (common)` gives the verdict on the unit

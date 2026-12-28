@@ -9,8 +9,10 @@ name: CPU Tests
 # A test that fails on the PR's merge-base too, the same way, is the base branch's
 # and does not fail it (scripts/ci/cpu_tests.py). See scripts/ci/README.md.
 
+# pull_request_target, as in lint.yml: no approval per push for outside contributors.
+# It runs the PR's code: keep the token read-only, and use no secret and no cache.
 on:
-  pull_request:
+  pull_request_target:
   push:
     branches: [main]
 
@@ -35,7 +37,7 @@ jobs:
       # tests run against this one
       SGLANG_FALLBACK_REF: 352956dc34f60d5be06cda7a2a8838034ed5b6de
     steps:
-      # The script that judges, from the event's commit (the PR merged into its base)
+      # The script that judges, from main
       - uses: actions/checkout@v4
         with:
           path: harness
@@ -48,6 +50,7 @@ jobs:
           path: pr
           fetch-depth: 0
           persist-credentials: false
+          allow-unsafe-pr-checkout: true
 
       - name: Check out the base branch
         # (a new branch's first push has no commit before it: 000...0)
