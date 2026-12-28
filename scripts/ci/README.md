@@ -124,11 +124,10 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   `image` pins the SGLang image.
 - **Nightly**: Sunday to Friday, on main and the newest SGLang ROCm image: `common`
   and the models marked `nightly` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3,
-  Qwen3.8-Flash-Next). Its `server-accuracy` runs GSM8K (GPQA too on the models marked
-  `gpqa`) with the monokernels on
+  Qwen3.8-Flash-Next). Its `server-accuracy` runs GSM8K with the monokernels on
   against the monokernel-off reference, which catches a loss from a PR that ran no
   `server-accuracy` (more than 3 changed model packages) or from a new image the
-  day it lands. It does not run `server-speed`: that runs on every PR that changes
+  day it lands; the models marked `gpqa` run GPQA too. It does not run `server-speed`: that runs on every PR that changes
   a model, and in the weekly run. Run by hand, `models` picks the models
   (list `common` for `image-baked-mono-unit-tests`, `unit-tests` and the common
   `kernel-tests`), and `speed` adds `server-speed`. A run from a branch other than `main`, unless
