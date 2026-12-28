@@ -64,6 +64,23 @@ def _taps(rows, **kw):
     return [torch.empty(rows, 6144, dtype=torch.bfloat16, **kw) for _ in range(5)]
 
 
+def test_output_cannot_overwrite_a_later_chunk():
+    n = op.MAX_ROWS + 1
+    weight = torch.zeros(op.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda")
+    weight[0, 0] = 1
+    linear = op.prepare(weight)
+    buf = weight.new_zeros(n * (op.HIDDEN + op.OUT))
+    tap = buf[: n * op.HIDDEN].view(n, op.HIDDEN)
+    tap[-1, 0] = 1
+    taps = [tap] * op.TAPS
+    out = buf.narrow(0, op.MAX_ROWS * op.HIDDEN, n * op.OUT).view(n, op.OUT)
+    assert linear.blocker(taps, out) == "out overlaps tap 0"
+    with pytest.raises(ValueError, match="overlaps"):
+        linear(taps, out)
+    assert tap[-1, 0] == 1
+    assert linear.blocker(taps, buf[tap.numel() :].view_as(out)) is None
+
+
 def test_preserves_split_order():
     # Combining the last two terms separately rounds the unit away in FP32.
     weight = torch.zeros(op.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda")
