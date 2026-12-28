@@ -103,6 +103,14 @@ def test_refuses_a_weight_without_touching_it():
     assert (weight == 1).all()
 
 
+def test_warm_up_and_empty_batch():
+    weight = torch.zeros(op.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda")
+    linear = op.prepare(weight)
+    linear.warm_up()
+    out = linear(_taps(0, device="cuda"))
+    assert out.shape == (0, op.OUT) and out.dtype == torch.bfloat16
+
+
 def test_says_why_a_call_cannot_run():
     linear = op.prepare(torch.empty(1536, 30720, dtype=torch.bfloat16, device="meta"))
     assert isinstance(linear, op.ConcatLinear)
@@ -116,6 +124,10 @@ def test_says_why_a_call_cannot_run():
     assert "contiguous" in linear.blocker(taps, _wide(3, 6144)[0][:, :1536])
     with pytest.raises(ValueError, match="4 taps"):
         linear(taps[:4])
+    with pytest.raises(ValueError, match="meta"):
+        linear.warm_up()
+    with pytest.raises(ValueError, match="meta"):
+        linear(taps)
 
 
 def _wide(rows, width):

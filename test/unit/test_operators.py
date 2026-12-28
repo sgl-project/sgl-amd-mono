@@ -47,14 +47,33 @@ def test_plugin_registers_lazy_factories(monkeypatch):
 
 def test_operators_import_neither_sglang_nor_another_model():
     for path in ROOT.glob("sgl_amd_mono/*/ops/*.py"):
-        model = path.relative_to(ROOT).parts[1]
-        for node in ast.walk(ast.parse(path.read_text())):
+        rel_parts = path.relative_to(ROOT).parts
+        model = rel_parts[1]
+        pkg_parts = rel_parts[:-1]
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
             names = []
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and not node.level:
-                names = [node.module]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    anchor = pkg_parts[: max(0, len(pkg_parts) - node.level + 1)]
+                    base = ".".join(
+                        (*anchor, *(node.module.split(".") if node.module else ()))
+                    )
+                    names = [base] + [f"{base}.{a.name}" for a in node.names]
+                elif node.module:
+                    names = [node.module]
+            elif isinstance(node, ast.ClassDef):
+                bases = [
+                    b.id if isinstance(b, ast.Name) else b.attr
+                    for b in node.bases
+                    if isinstance(b, (ast.Name, ast.Attribute))
+                ]
+                assert "Prepared" not in bases, (path, node.name)
             for name in names:
                 assert name.split(".")[0] != "sglang", (path, name)
                 if name.startswith("sgl_amd_mono."):
-                    assert name.split(".")[1] in ("common", model), (path, name)
+                    parts = name.split(".")
+                    if len(parts) > 1:
+                        assert parts[1] in ("common", model), (path, name)

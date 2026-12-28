@@ -20,7 +20,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from sgl_amd_mono.common.operators import Prepared, Rows, lookup
+from sgl_amd_mono.common.operators import Rows, lookup
 from sgl_amd_mono.common.ops import mfma_bf16, rsrc, written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
@@ -351,7 +351,7 @@ def _check_output(
     return None
 
 
-class ConcatLinear(Prepared):
+class ConcatLinear:
     """Compute cat(taps, -1) @ weight.T, accumulating in FP32 in split order."""
 
     def __init__(self, weight: torch.Tensor):
@@ -394,6 +394,8 @@ class ConcatLinear(Prepared):
 
     def _partials(self, tile: Tile, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """Expose FP32 panels to the optional fused peer gather."""
+        if self._packed.is_meta:
+            raise ValueError("cannot execute ConcatLinear prepared on a meta device")
         rows = taps[0].size(0)
         parts = self._packed.new_empty((tile.splits, rows, OUT), dtype=torch.float32)
         _run_compiled(
@@ -402,7 +404,7 @@ class ConcatLinear(Prepared):
             parts.data_ptr(),
             rows,
             *(v for x in taps for v in (x.data_ptr(), x.stride(0))),
-            torch.cuda.current_stream(),
+            torch.cuda.current_stream(self._packed.device),
         )
         return parts
 
@@ -413,10 +415,12 @@ class ConcatLinear(Prepared):
             parts.data_ptr(),
             out.data_ptr(),
             out.size(0),
-            torch.cuda.current_stream(),
+            torch.cuda.current_stream(self._packed.device),
         )
 
     def warm_up(self) -> None:
+        if self._packed.is_meta:
+            raise ValueError("cannot warm up ConcatLinear prepared on a meta device")
         taps = [self._packed.new_zeros((1, HIDDEN))] * TAPS
         out = self._packed.new_empty((1, OUT))
         for row in SCHEDULE:
