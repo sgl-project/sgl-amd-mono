@@ -60,6 +60,7 @@ from models import (  # noqa: E402
     EVALS,
     GPU,
     ISL,
+    LONG_EVALS,
     MODELS,
     OSL,
     PR_COMMON_KERNEL_SELECT,
@@ -75,19 +76,22 @@ from report import (  # noqa: E402
     SKIP,
     WARN,
     accuracy_result,
+    comparable,
     is_low,
     speed_result,
     tests_result,
+    typical_kl,
 )
 
 PORT = 31000
 LAUNCH_TIMEOUT = 3600
-SGL_EVAL = "sgl-eval==0.1.3"
+SGL_EVAL = "sgl-eval[longcontext]==0.1.3"
 # Trial runs of the CI itself: fewer examples a benchmark, other concurrencies.
 NUM_EXAMPLES = os.environ.get("MONO_CI_NUM_EXAMPLES")
 # The sgl-amd-mono SGLang's ROCm image installs (docker/rocm.Dockerfile names
 # the commit).
 IMAGE_BAKED_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
+LONG_CONTEXT = Path(__file__).with_name("long_context.py")
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
@@ -106,7 +110,7 @@ def per_question(run_dir):
             if ok is None:
                 continue
             q = str(row["id"])
-            right[q] = right.get(q, 0) + bool(ok)
+            right[q] = right.get(q, 0) + (ok == 1)  # (RULER2 gives parts of a point)
             seen[q] = seen.get(q, 0) + 1
     return {q: right[q] / seen[q] for q in seen}
 
@@ -622,8 +626,14 @@ class Run:
         for name in names:
             log_name = f"server-accuracy-{side}-{name}"
             out = self.logs / log_name
+            if name == "prefill_kl":
+                res[name] = self.prefill_kl(log_name)
+                self.log(f"{side} {name}: {res[name]}")
+                self.save()
+                continue
+            # (RULER2 takes its documents from a set: a fixed order, the same in every job)
             cmd = (
-                f"sgl-eval run {name} --base-url http://127.0.0.1:{PORT}/v1 "
+                f"PYTHONHASHSEED=0 sgl-eval run {name} --base-url http://127.0.0.1:{PORT}/v1 "
                 f"--num-threads {threads} --out-dir {out} "
                 + shlex.join(eval_args(self.m, name))
             )
@@ -674,6 +684,22 @@ class Run:
             self.log(f"{side} {name}: {res[name]}")
             self.save()
 
+    def prefill_kl(self, log_name):
+        """Decode against prefill after long prompts (long_context.py)."""
+        out, model = self.logs / f"{log_name}.json", self.recipe()[0]
+        cmd = [
+            *("python3", LONG_CONTEXT),
+            *("--base-url", f"http://127.0.0.1:{PORT}", "--model", model, "--out", out),
+            *eval_args(self.m, "prefill_kl"),
+            *["--prompts", "90000:4:4"] * bool(NUM_EXAMPLES),
+        ]
+        rc = self.sh(shlex.join(map(str, cmd)), log_name, timeout=3600)
+        if rc:
+            return {"error": f"exit {rc}"}
+        kls = json.loads(out.read_text())
+        every = [x for rows in kls.values() for row in rows for x in row]
+        return {"score": typical_kl(every), "kl": kls}
+
     def timing(self, side, src):
         """The model's kernel timing scripts on the checkout ``src``."""
         for i, cmd in enumerate(self.m.get("microbench", [])):
@@ -695,14 +721,16 @@ class Run:
         model and server recipe: the latest weekly run's off-side result. The
         weekly run writes it, the PR test and the nightly read it. None on a trial
         run (MONO_CI_NUM_EXAMPLES): its few examples neither read nor write it.
-        For a benchmark the model has ``eval_args`` for, all of the benchmark's
-        sgl-eval arguments are part of the key: a reference measured with others
-        is not read."""
+        For a benchmark the model has ``eval_args`` for, and for the long-context
+        ones, all of the benchmark's arguments are part of the key (and the script,
+        for prefill_kl): a reference measured with others is not read."""
         if NUM_EXAMPLES:
             return None
         key = self.recipe()
-        if self.m.get("eval_args", {}).get(name):
+        if self.m.get("eval_args", {}).get(name) or name in LONG_EVALS:
             key = [key, eval_args(self.m, name)]
+        if name == "prefill_kl":
+            key = [key, LONG_CONTEXT.read_text()]
         recipe = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
         return (
             Path(self.args.cache)
@@ -722,9 +750,10 @@ class Run:
             if not (path and path.is_file()):
                 continue
             got = {**json.loads(path.read_text()), "from_monokernel_off_ref": True}
+            on = self.result["accuracy"].get("on", {}).get(name, {})
             if name == "perf":
                 self.result["perf"]["off"] = got
-            else:
+            elif comparable(on, got):  # (else this job runs the off side itself)
                 self.result["accuracy"].setdefault("off", {})[name] = got
                 found.append(name)
         self.save()
@@ -825,7 +854,7 @@ class Run:
         a = self.args
         self.trust_checkouts()
         # (its dependencies may move a package the versions below name)
-        self.sh(f"pip install -q {SGL_EVAL}", "setup")
+        self.sh(f"pip install -q '{SGL_EVAL}'", "setup")
         try:
             self.result["versions"] = versions(a.pr, a.base, a.mode)
         except Exception as e:  # never the job's failure
