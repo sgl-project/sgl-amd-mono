@@ -7,6 +7,7 @@ or table of device pointers is needed, including for strided inputs.
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from functools import cache
 from typing import NamedTuple
 
@@ -64,6 +65,8 @@ def build_gemm(tile: Tile):
     keyed = key_tuple(tile._asdict(), SOURCES)
     waves, row_tiles, col_tiles, splits, direct, lookahead = tile
     assert lookahead in (1, 2)
+    # On MI350X six-wave tiles run faster with compiler scheduling.
+    issue_order = nullcontext if waves == 6 else written_order
     tiles = row_tiles * col_tiles
     loads = row_tiles if direct else (row_tiles + waves - 1) // waves
     # LDS stores a 16 x 32 BF16 tile per wave. Pad the 256 dwords
@@ -191,7 +194,7 @@ def build_gemm(tile: Tile):
                     # Each staged phase publishes one LDS half and retires
                     # reads of the other. The register queue also covers
                     # direct loads, which need no cross-wave barrier.
-                    with written_order():
+                    with issue_order():
                         for phase in range_constexpr(2):
                             if const_expr(not direct):
                                 lds = sm + phase * (waves * loads * plane_stride)
