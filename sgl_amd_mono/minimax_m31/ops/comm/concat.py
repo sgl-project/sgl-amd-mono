@@ -63,7 +63,11 @@ class ConcatLinearComm:
             raise ValueError(reason)
         if out is None:
             out = taps[0].new_empty(taps[0].shape)
-        for start in range(0, out.shape[0], MAX_ROWS):
+        rows = out.size(0)
+        if 0 < rows <= MAX_ROWS:
+            self._gather(taps, out)
+            return out
+        for start in range(0, rows, MAX_ROWS):
             part = slice(start, start + MAX_ROWS)
             self._gather([x[part] for x in taps], out[part])
         return out
