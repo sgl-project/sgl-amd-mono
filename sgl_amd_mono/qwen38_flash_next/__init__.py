@@ -48,4 +48,4 @@ LAYER_PATTERN = ("linear_attention",) * 3 + ("full_attention",)
 # segments of 8192 compressed blocks of 4 (``gfx950/layout.MAX_CTX``)
 MAX_CTX = 294912
 # Larger block-FP8 batches run stock SGLang.
-FP8_MAX_R = 2
+FP8_MAX_R = 4

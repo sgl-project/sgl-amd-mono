@@ -5,7 +5,7 @@ with the PLE, [4-7], [8-11] with the final mixer) and the MTP head, on pools of
 SGLang's shapes with random state, with an 8-slot and SGLang's 4-slot index-key
 ring (``RINGS``). Verify steps (prelude, PLE, middle, final-mixer
 launches, MRoPE positions) and both draft modes cover 1–8 MXFP4
-requests (1, 2, 4 and 8 in quick CI; 1 and 2 also deep in long contexts) and 1–2
+requests (1, 2, 4 and 8 in quick CI; 1 and 2 also deep in long contexts) and 1–4
 FP8 requests, with a padded verify case per format. Every step leaves the
 error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's

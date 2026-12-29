@@ -338,7 +338,7 @@ def test_fp8_draft_routes_and_passes_shared_buffers(monkeypatch, shared):
     lm, runner = _wrapped()
     runner.block_fp8 = True
     runner.max_reqs = q38._serving_max_reqs(_replace(VL, quantization_config=FP8_QUANT))
-    R = 2
+    R = q38.FP8_MAX_R
     state = SimpleNamespace(indices=object(), captured_len=object())
     buffers = (state.indices, state.captured_len) if shared else None
     get_state = mock.Mock(return_value=state if shared else None)

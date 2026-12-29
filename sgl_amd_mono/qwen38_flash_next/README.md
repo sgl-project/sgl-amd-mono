@@ -16,9 +16,10 @@ interface is the one of RFC sgl-project/sglang#43949.
 
 GPU: gfx950 (MI355X), TP 1 only. The stages below describe the Quark checkpoint
 `amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8` (up to 8 requests).
-`Qwen/Qwen3.8-Flash-Next-FP8` uses the same schedule at up to 2 requests:
-GDN/QSA linears are BF16 (`stage_in_proj` also computes GDN b/a), and the MoE
-quantizes activations in groups of 128 and sums scaled f32 partials. Both
+`Qwen/Qwen3.8-Flash-Next-FP8` uses the same schedule at up to 4 requests:
+GDN/QSA linears are BF16 (`stage_in_proj` also computes GDN b/a), the MoE
+quantizes activations in groups of 128 and sums scaled f32 partials, and the GDN
+and QSA out projections stage their BF16 input in 2 K parts above 8 rows. Both
 formats use BF16 KV, the FP8 PLE table and AITER shared-expert fusion.
 
 | file | contents |
@@ -280,7 +281,7 @@ a warmup builds are the ones its graph capture finds.
 - **Kernel test** (`test/kernels/test_qwen38_flash_next_launches.py`, one gfx950 GPU, no checkpoint: 12 layers and an
   MTP head of random weights in SGLang's post-load layouts): every launch kind (prelude, PLE, middle, final mixer, MTP
   draft extend and decode) at 1–8 requests for MXFP4 (1, 2, 4 and 8 in quick CI; 1 and 2 also deep in a long context,
-  where the hoisted index chain's scores spill past its CTAs) and 1–2 for FP8, with a padded verify case per format
+  where the hoisted index chain's scores spill past its CTAs) and 1–4 for FP8, with a padded verify case per format
   and MRoPE verify positions, each on an 8-slot and on SGLang's 4-slot index-key ring. Each step leaves
   the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
   and a padded one's layer 0-3 states but KV slot 0 (see Limitations); the prelude's n-gram embedding and context are
@@ -304,13 +305,13 @@ a warmup builds are the ones its graph capture finds.
 
 ## 9. Batch size
 
-The kernel builds for at most 8 requests on MXFP4 and 2 on FP8. As the batch grows,
+The kernel builds for at most 8 requests on MXFP4 and 4 on FP8. As the batch grows,
 the union of routed experts covers more of the 512 experts (up to 321 slots at 32 rows), so the MoE weight stream
-of a step grows with it. Stock is faster above 2 native FP8 requests and keeps its wider graph buckets.
+of a step grows with it. Above 4 native FP8 requests SGLang's own forward runs and keeps its wider graph buckets.
 
 ## 10. Limitations
 
-- monokernel concurrency: up to 8 for MXFP4 and 2 for block FP8
+- monokernel concurrency: up to 8 for MXFP4 and 4 for block FP8
 - NEXTN with topk = 1, 3 draft steps, 4 draft tokens
 - TP = 1
 - bf16 KV cache; `triton` or `aiter` attention backend
