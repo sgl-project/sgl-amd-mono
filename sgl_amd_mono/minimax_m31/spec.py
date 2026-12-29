@@ -101,17 +101,14 @@ SGLANG_READS = {
     ),
     "srt/mem_cache/minimax_m3_nvfp4_pool.py": ("MiniMaxM3Nvfp4KVPool",),
     "srt/model_executor/forward_context.py": ("get_forward_context", "attn_backend"),
-    "srt/layers/attention/minimax_sparse_backend.py": (
-        "sparse",
+    "srt/layers/attention/minimax_sparse/hybrid_backend.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": ("sparse",),
+    "srt/layers/attention/minimax_sparse/base.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": (
         "_linear_verify_meta",
-        "kv_is_nvfp4",
         "speculative_num_draft_tokens",
-        "use_dense_sparse_decode",
-        "_use_msa_decode",
         "hisparse_coordinator",
-        "indexer_cp",
         "fp8_attn_gemm",
-        "index_cache_enabled",
         "score_type",
         "block_size_k",
         "page_size",
@@ -119,10 +116,19 @@ SGLANG_READS = {
         "init_blocks",
         "local_blocks",
         "req_to_token",
-        "_max_seqlen_k",
         "seq_lens",
         "req_pool_indices",
     ),
+    "srt/layers/attention/minimax_sparse/bf16_backend.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": (
+        "use_dense_sparse_decode",
+        "_use_msa_decode",
+        "indexer_cp",
+        "index_cache_enabled",
+        "_max_seqlen_k",
+    ),
+    "srt/layers/attention/minimax_sparse/rocm_backend.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": ("kv_is_nvfp4",),
     "srt/layers/attention/minimax_sparse_ops/minimax_sparse.py": (
         "minimax_sparse_decode",
     ),
