@@ -312,7 +312,7 @@ def build_glm5_monokernel(
     # the activation and mid scales: one a 32 values (MXFP8 or MXFP4), else one a 128
     PER32 = native_fp4_mfma or act_fp4
     attention_k_chunks_per_unit = 1 if attention_bf16 else 2
-    SPLIT_KEYS = sparse_keys_per_task(S, heads, dcp_size > 1)
+    SPLIT_KEYS = sparse_keys_per_task(S, heads, dcp_size, topk)
     assert topk % SPLIT_KEYS == 0 and 1 <= S <= 16
     # above 4 rows only even rows are built: the expert jobs' first weights go out
     # under the activations' poll, which takes every row at once in pairs of rows
@@ -613,7 +613,7 @@ def build_glm5_monokernel(
         uv_tasks=DCP_UV_TASKS,
         q_heads=HQ,
         dcp_lists=DCP_LISTS,
-        dcp=D > 1,
+        dcp=D,
     ):
         first[name] = acc
         acc += n
@@ -628,7 +628,7 @@ def build_glm5_monokernel(
         uv_tasks=DCP_UV_TASKS,
         q_heads=HQ,
         dcp_lists=DCP_LISTS,
-        dcp=D > 1,
+        dcp=D,
     )
     # the embedding push runs ahead of qkv_a on the CTAs from 0; the tail's stages
     # start at CTA 0
