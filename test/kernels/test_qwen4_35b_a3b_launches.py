@@ -376,8 +376,8 @@ def _after_each_launch(runner, check):
     def kernel(key):
         launch = build(key)
 
-        def run(*args, stream):
-            launch(*args, stream=stream)
+        def run(*args):
+            launch(*args)
             torch.cuda.synchronize()
             try:
                 check(key, int(runner.epoch[0]) * LY.LAUNCH_SLOTS + args[5] + 1)
