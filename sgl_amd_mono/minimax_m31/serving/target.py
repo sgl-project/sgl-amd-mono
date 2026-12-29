@@ -192,9 +192,8 @@ def _boundaries(model, text):
 
 
 class TargetLoader:
-    """Add Mono weight preparation to the ordinary SRT checkpoint loader."""
-
-    """Project all five target taps once before a sequence-parallel gather."""
+    """Prepare Mono weights after SGLang loads the checkpoint, and project the
+    five target taps once before a sequence-parallel gather."""
 
     _dspark_target_hidden_projector = None
     _dspark_num_context_features = 0

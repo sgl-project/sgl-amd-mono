@@ -33,6 +33,8 @@ from dataclasses import dataclass
 
 import torch
 
+from sgl_amd_mono.common.precompile import compile_only_mode
+
 log = logging.getLogger(__name__)
 
 
@@ -108,22 +110,12 @@ def entry(name: str, *, mode: Callable, sizes: Callable, inputs: Callable):
     return wrap
 
 
-def _flydsl_compile_only() -> bool:
-    from flydsl.utils import env
-
-    return bool(env.compile.compile_only)
-
-
 @contextlib.contextmanager
 def _compile_only():
     from flydsl.compiler.jit_function import CompiledFunction
 
-    prev = os.environ.get("COMPILE_ONLY")
-    os.environ["COMPILE_ONLY"] = (
-        "1"  # FlyDSL reads it at every @flyc.jit call (flydsl.utils.env)
-    )
     # A CompiledFunction (what flyc.compile returned to an earlier real call, ``run_compiled``'s ``exe._cf``) does
-    # not read it: in a warm-up it would launch on buffers whose producer was only compiled (M3.1-Flash TP4 SP
+    # not read COMPILE_ONLY: in a warm-up it would launch on buffers whose producer was only compiled (M3.1-Flash TP4 SP
     # prefill: the compact MoE mode's warm-up at 17 rows runs the GEMM2 that the BF16 mode loaded at 97-128 rows on
     # a sort it has not, and faults with HSA_STATUS_ERROR_MEMORY_FAULT on every rank). Only the warm-up's own calls
     # skip: another thread's held handles keep launching.
@@ -134,13 +126,10 @@ def _compile_only():
 
     CompiledFunction.__call__ = call
     try:
-        yield
+        with compile_only_mode(True):
+            yield
     finally:
         CompiledFunction.__call__ = launch
-        if prev is None:
-            os.environ.pop("COMPILE_ONLY", None)
-        else:
-            os.environ["COMPILE_ONLY"] = prev
 
 
 def _warm(spec: Entry, key, args, kwargs) -> None:
@@ -152,19 +141,18 @@ def _warm(spec: Entry, key, args, kwargs) -> None:
     with _lock:
         if key in _warmed:
             return
+        from flydsl.utils import env as flydsl_env
+
         t0 = time.perf_counter()
         sizes = list(spec.sizes(key[1]))
         stats = {}
         # A process already in compile-only mode keeps no handles.
-        load = not _flydsl_compile_only()
+        load = not flydsl_env.compile.compile_only
         token = _in_warm_up.set(True)
         try:
             with _compile_only(), torch.no_grad():
                 workers = _max_workers()
-                if (
-                    workers > 1
-                    and os.environ.get("FLYDSL_RUNTIME_ENABLE_CACHE", "1") != "0"
-                ):
+                if workers > 1 and flydsl_env.runtime.enable_cache:
                     stats = _compile_in_workers(
                         spec, key[1], sizes, args, kwargs, workers, load
                     )
@@ -257,12 +245,8 @@ class _HandleMaker:
         real = self.real[self.hints] if self.hints else self.real
         if not args:
             return real(func)
-        prev = os.environ.get("COMPILE_ONLY")
-        os.environ["COMPILE_ONLY"] = "0"  # read at every call (flydsl.utils.env)
-        try:
+        with compile_only_mode(False):
             return real(func, *[_placeholder(a) for a in args])
-        finally:
-            os.environ["COMPILE_ONLY"] = prev if prev is not None else "1"
 
 
 def _module_level(func):

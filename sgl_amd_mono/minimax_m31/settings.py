@@ -59,7 +59,6 @@ def _packed_defaults(server_args, cfg, envs):
     # and acceptance RNG streams synchronized across the four ranks.
     os.environ.setdefault("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
     for field, value in (
-        (envs.SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4, False),
         (envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP, True),
         (envs.SGLANG_SPEC_TP_SYNC, "rng"),
         (envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM, False),
