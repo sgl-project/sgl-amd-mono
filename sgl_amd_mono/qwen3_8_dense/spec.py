@@ -62,7 +62,12 @@ SGLANG_READS = {
     "srt/layers/attention/hybrid_linear_attn_backend.py": (
         "linear_attn_backend",
         "state_layer_cache",
-        "_track_mamba_state_decode",
+        "track_mamba_state_decode",
+        "track_mamba_state_decode(forward_batch)",
+        "track_mamba_state_decode(conv_states)",
+        "track_mamba_state_decode(ssm_states)",
+        "track_mamba_state_decode(cache_indices)",
+        "track_mamba_state_decode(layer_id)",
     ),
     "srt/layers/attention/mamba/mamba2_metadata.py": ("mamba_cache_indices",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
@@ -265,7 +270,7 @@ class _Built:
         core, res, out = self.rt.gdn(self.gdn[i], state, idx, h, residual, layer=i)
         if ref is not None:
             check.compare_gdn(i, ref, core, res, state, idx)
-        lab._track_mamba_state_decode(
+        lab.track_mamba_state_decode(
             forward_batch, state.conv_state, state.rstate, idx, a.layer_id
         )
         return core, res, out
