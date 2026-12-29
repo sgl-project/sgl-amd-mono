@@ -59,7 +59,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.precompile import compile_only
-from sgl_amd_mono.qwen38_a95b_mxfp4 import HF_CONFIG
+from sgl_amd_mono.qwen38_a95b_mxfp4.config import HF_CONFIG
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as ML
 

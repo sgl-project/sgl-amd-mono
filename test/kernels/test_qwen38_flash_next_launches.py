@@ -38,7 +38,7 @@ if (
 from aiter.utility.fp4_utils import mxfp4_to_f32  # noqa: E402
 
 from sgl_amd_mono.common import guard  # noqa: E402
-from sgl_amd_mono.qwen38_flash_next import FP8_MAX_R  # noqa: E402
+from sgl_amd_mono.qwen38_flash_next.config import FP8_MAX_R  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import packing  # noqa: E402
 from sgl_amd_mono.qwen38_flash_next.gfx950 import weights as W  # noqa: E402

@@ -11,11 +11,11 @@ import importlib.util
 
 import torch
 
-from sgl_amd_mono.glm53_flash import (
+from sgl_amd_mono.glm53_flash import wide
+from sgl_amd_mono.glm53_flash.config import (
     checkpoint_reasons,
     state_dtypes,
     state_reasons,
-    wide,
 )
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)

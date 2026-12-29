@@ -53,8 +53,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.common.arch import GFX1250
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.muse_spark import DRAFT_TOKENS, TP
 from sgl_amd_mono.muse_spark import spec as target
+from sgl_amd_mono.muse_spark.config import DRAFT_TOKENS, TP
 from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
 
 _PKG = "sgl_amd_mono.muse_spark." + ("gfx1250" if GFX1250 else "gfx950")

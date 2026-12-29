@@ -57,12 +57,11 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53_flash import (
+from sgl_amd_mono.glm53_flash import wide, wide_spec
+from sgl_amd_mono.glm53_flash.config import (
     checkpoint_reasons,
     state_dtypes,
     state_reasons,
-    wide,
-    wide_spec,
 )
 
 # kernel widths; a step of fewer rows runs at the next width, the rest pad rows
