@@ -108,7 +108,6 @@ SGLANG_READS = {
         "max_bs",
         "with_phase",
     ),
-    # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46625).
     "srt/arg_groups/resolution_hooks.py": ("register_resolution_hook",),
 }
 
@@ -281,7 +280,11 @@ def _model_forward_api():
     return providers
 
 
+_FORWARD_HOOK_INSTALLED = False
+
+
 def _register_model_forward() -> None:
+    global _FORWARD_HOOK_INSTALLED
     providers = _model_forward_api()
     if providers is None:
         return
@@ -296,6 +299,14 @@ def _register_model_forward() -> None:
             backend="mono",
             path="sgl_amd_mono.minimax_m31.forward:SPEC",
         )
+
+    if not _FORWARD_HOOK_INSTALLED:
+        from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
+
+        from .minimax_m31.settings import resolve_defaults
+
+        register_resolution_hook("handle_model_specific_adjustments")(resolve_defaults)
+        _FORWARD_HOOK_INSTALLED = True
 
 
 def register_specs() -> None:

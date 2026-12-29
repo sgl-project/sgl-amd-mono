@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+"""Single-workgroup exchange for draft IDs or verification decisions."""
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
+
+from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+
+from ...common import buffer_ops as bo
+from ...common import peers as ipc
+from ...common.device import _global_i32_ptr
+from ..owner_exchange import FLAG_BYTES
+from .shared import SYS, _read_sequence, _sel4
+
+SOURCES = kernel_sources(__name__)
+NT = 256
+
+
+def slot_bytes(decision):
+    # A decision packs one int64 bonus, one int32 length and four bytes of padding.
+    return NT * (16 if decision else 56)
+
+
+def compile_token_gather(decision):
+    keyed = key_tuple(locals(), SOURCES)
+
+    cols = 1 if decision else 7
+    SLOT_BYTES = slot_bytes(decision)
+    name = "m31_verify_gather" if decision else "all_gather_i64_c7_ranks4"
+
+    @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
+    def kernel(
+        arg_x: fx.Int64,
+        arg_src: fx.Int64,
+        arg_out: fx.Int64,
+        arg_lengths: fx.Int64,
+        arg_out_lengths: fx.Int64,
+        arg_trim: fx.Int64,
+        p0: fx.Int64,
+        p1: fx.Int64,
+        p2: fx.Int64,
+        p3: fx.Int64,
+        f0: fx.Int64,
+        f1: fx.Int64,
+        f2: fx.Int64,
+        f3: fx.Int64,
+        counter: fx.Tensor,
+        nlocal: fx.Int32,
+        nout: fx.Int32,
+        src_stride: fx.Int32,
+        x_stride: fx.Int32,
+        rank: fx.Int32,
+    ):
+        tx = fx.thread_idx.x
+        seq = fx.Int32(counter[0]) + 1
+        slot = fx.Int64((seq - 1) & 1) * SLOT_BYTES
+        dst = bo.create_buffer_resource_from_addr(
+            _sel4(rank, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
+        )
+        if tx < nlocal:
+            xr = bo.create_buffer_resource_from_addr(
+                arg_x, num_records_bytes=((nlocal - 1) * x_stride + cols) * 8
+            )
+            if const_expr(decision):
+                bonus = Vec(bo.buffer_load(xr, tx * 2, vec_width=2, dtype=fx.Int32))
+                length = fx.Int32(_global_i32_ptr(arg_lengths)[tx])
+                packet = Vec.from_elements(
+                    [fx.Int32(bonus[0]), fx.Int32(bonus[1]), length, fx.Int32(0)],
+                    fx.Int32,
+                )
+                bo.buffer_store(packet, dst, tx * 4, cache_modifier=SYS)
+            else:
+                vals = [
+                    Vec(
+                        bo.buffer_load(
+                            xr, tx * x_stride * 2 + j * 4, vec_width=4, dtype=fx.Int32
+                        )
+                    )
+                    for j in range_constexpr(3)
+                ]
+                tail = Vec(
+                    bo.buffer_load(
+                        xr, tx * x_stride * 2 + 12, vec_width=2, dtype=fx.Int32
+                    )
+                )
+                for j in range_constexpr(3):
+                    bo.buffer_store(vals[j], dst, tx * 14 + j * 4, cache_modifier=SYS)
+                bo.buffer_store(tail, dst, tx * 14 + 12, cache_modifier=SYS)
+        fx.rocdl.s_waitcnt(vmcnt=0)
+        fx.gpu.barrier()
+        if tx == 0:
+            fr = bo.create_buffer_resource_from_addr(
+                _sel4(rank, f0, f1, f2, f3), num_records_bytes=4
+            )
+            bo.buffer_store(seq, fr, 0, cache_modifier=SYS)
+        fx.rocdl.s_waitcnt(vmcnt=0)
+        fx.gpu.barrier()
+        if tx < 4:
+            flag = _sel4(tx, f0, f1, f2, f3)
+            ipc.wait_until(
+                _sel4(rank, f0, f1, f2, f3) + fx.Int64(FLAG_BYTES),
+                flag,
+                _read_sequence,
+                seq,
+                signed=True,
+            )
+        fx.gpu.barrier()
+        llvm.FenceOp(llvm.AtomicOrdering.acquire, syncscope="")
+        if tx < nout:
+            ptr = fx.inttoptr(
+                fx.PointerType.get(
+                    T.i64, address_space=fx.AddressSpace.Global, alignment=8
+                ),
+                arg_src,
+            )
+            src = fx.Int64(ptr[tx]).to(fx.Int32)
+            peer = src // src_stride
+            local = src % src_stride
+            rr = bo.create_buffer_resource_from_addr(
+                _sel4(peer, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
+            )
+            out_tokens = bo.create_buffer_resource_from_addr(
+                arg_out, num_records_bytes=nout * cols * 8
+            )
+            if const_expr(decision):
+                data = Vec(
+                    bo.buffer_load(
+                        rr, local * 4, vec_width=4, dtype=fx.Int32, cache_modifier=SYS
+                    )
+                )
+                pair = Vec.from_elements(
+                    [fx.Int32(data[0]), fx.Int32(data[1])], fx.Int32
+                )
+                bo.buffer_store(pair, out_tokens, tx * 2)
+                _global_i32_ptr(arg_out_lengths)[tx] = fx.Int32(data[2])
+                _global_i32_ptr(arg_trim)[tx] = fx.Int32(0)
+            else:
+                vals = [
+                    Vec(
+                        bo.buffer_load(
+                            rr,
+                            local * 14 + j * 4,
+                            vec_width=4,
+                            dtype=fx.Int32,
+                            cache_modifier=SYS,
+                        )
+                    )
+                    for j in range_constexpr(3)
+                ]
+                tail = Vec(
+                    bo.buffer_load(
+                        rr,
+                        local * 14 + 12,
+                        vec_width=2,
+                        dtype=fx.Int32,
+                        cache_modifier=SYS,
+                    )
+                )
+                for j in range_constexpr(3):
+                    bo.buffer_store(vals[j], out_tokens, tx * 14 + j * 4)
+                bo.buffer_store(tail, out_tokens, tx * 14 + 12)
+        fx.rocdl.s_waitcnt(vmcnt=0)
+        fx.gpu.barrier()
+        if tx == 0:
+            counter[0] = seq
+
+    @flyc.jit
+    def launch_gather(
+        arg_x: fx.Int64,
+        arg_src: fx.Int64,
+        arg_out: fx.Int64,
+        arg_lengths: fx.Int64,
+        arg_out_lengths: fx.Int64,
+        arg_trim: fx.Int64,
+        p0: fx.Int64,
+        p1: fx.Int64,
+        p2: fx.Int64,
+        p3: fx.Int64,
+        f0: fx.Int64,
+        f1: fx.Int64,
+        f2: fx.Int64,
+        f3: fx.Int64,
+        counter: fx.Tensor,
+        nlocal: fx.Int32,
+        nout: fx.Int32,
+        src_stride: fx.Int32,
+        x_stride: fx.Int32,
+        rank: fx.Int32,
+        stream: fx.Stream,
+    ):
+        _ = keyed
+        kernel(
+            arg_x,
+            arg_src,
+            arg_out,
+            arg_lengths,
+            arg_out_lengths,
+            arg_trim,
+            p0,
+            p1,
+            p2,
+            p3,
+            f0,
+            f1,
+            f2,
+            f3,
+            counter,
+            nlocal,
+            nout,
+            src_stride,
+            x_stride,
+            rank,
+        ).launch(grid=(1, 1, 1), block=(NT, 1, 1), stream=stream)
+
+    return launch_gather

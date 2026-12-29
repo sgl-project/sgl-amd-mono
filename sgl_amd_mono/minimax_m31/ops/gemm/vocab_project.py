@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+"""Original bf16 weights and a compact, bit-exact activation layout."""
+
+import functools
+
+import torch
+
+from ..common.launch import run_compiled
+from .kernels.vocab import compile_projection
+from .kernels.vocab_pack import compile_pack_bf16_rows
+from .vocab_constants import K, N
+
+# Each local request has one Markov state, even with seven draft positions.
+MAX_ROWS = 32
+DIRECT_MAX_ROWS = 7
+
+
+def padded_rows(n: int) -> int:
+    assert 0 <= n <= MAX_ROWS
+    return 16 if n <= 16 else 32
+
+
+_gemm = functools.cache(compile_projection)
+
+
+@functools.cache
+def _pack(mt: int):
+    return compile_pack_bf16_rows(mt)
+
+
+def pack_bf16_rows(
+    x: torch.Tensor, row_indices: torch.Tensor, packed: torch.Tensor
+) -> None:
+    """Gather selected rows and pad them into the MFMA layout, with no rounding.
+
+    Indices must be in [0, x.shape[0]); checking their values would synchronize.
+    The caller owns the packed tensor. This function is CUDA-graph safe.
+    """
+    n = row_indices.numel()
+    pad = padded_rows(n)
+    assert (
+        x.ndim == 2
+        and x.shape[1] == K
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    )
+    assert x.shape[0] <= N
+    assert (
+        row_indices.dtype == torch.int64
+        and row_indices.ndim == 1
+        and row_indices.is_contiguous()
+    )
+    assert (
+        packed.shape == (pad, K) and packed.dtype == x.dtype and packed.is_contiguous()
+    )
+    assert x.device == row_indices.device == packed.device
+    run_compiled(
+        _pack(pad // 16),
+        x.data_ptr(),
+        row_indices.data_ptr(),
+        packed.data_ptr(),
+        n,
+        x.shape[0],
+        torch.cuda.current_stream(),
+    )
+
+
+def bf16_gemm_packed_rows(
+    packed: torch.Tensor,
+    weight: torch.Tensor,
+    n: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """FP32-accumulated bf16 projection of 0-32 packed rows; original weight layout."""
+    pad = padded_rows(n)
+    assert (
+        packed.shape == (pad, K)
+        and packed.dtype == torch.bfloat16
+        and packed.is_contiguous()
+    )
+    assert (
+        weight.shape == (N, K)
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+    )
+    assert out.shape == (n, N) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    assert packed.device == weight.device == out.device
+    if n:
+        run_compiled(
+            _gemm(pad // 16, n > DIRECT_MAX_ROWS),
+            packed.data_ptr(),
+            weight.data_ptr(),
+            out.data_ptr(),
+            n,
+            torch.cuda.current_stream(),
+        )
+    return out
+
+
+def warmup_bf16_gemm_packed_rows(device: torch.device) -> None:
+    """Compile the three projection variants and both row layouts before graph capture."""
+    w = torch.zeros(N, K, dtype=torch.bfloat16, device=device)
+    x = torch.zeros(MAX_ROWS, K, dtype=torch.bfloat16, device=device)
+    for n in (1, 8, 17):
+        p = torch.empty(padded_rows(n), K, dtype=torch.bfloat16, device=device)
+        indices = torch.arange(n, device=device)
+        pack_bf16_rows(x, indices, p)
+        out = torch.empty(n, N, dtype=torch.bfloat16, device=device)
+        bf16_gemm_packed_rows(p, w, n, out)
+    torch.cuda.synchronize(device)

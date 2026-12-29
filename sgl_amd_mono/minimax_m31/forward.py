@@ -61,6 +61,7 @@ SGLANG_READS = {
     "srt/models/dspark.py": ("forward_embed",),
     "srt/layers/logits_processor.py": ("LogitsProcessorOutput",),
     "srt/layers/aux_hidden_states.py": ("AuxHiddenStateList", "capture"),
+    "srt/runtime_context.py": ("get_spec",),
 }
 
 
@@ -81,6 +82,10 @@ def config_disable_reasons(cfg, hf_config):
         cfg.speculative_algorithm != "DSPARK" or cfg.page_size != 128
     ):
         reasons.append("packed NVFP4 KV requires DSpark and --page-size 128")
+    if cfg.speculative_algorithm == "DSPARK" and fmt in ("auto", "nvfp4"):
+        from .settings import packed_disable_reasons
+
+        reasons.extend(packed_disable_reasons(cfg))
     if fmt not in ("auto", "fp8", "nvfp4"):
         reasons.append(f"unsupported MiniMax KV format {fmt!r}")
     if cfg.cuda_graph_config.decode.backend not in ("full", "disabled"):
@@ -107,6 +112,24 @@ def model_disable_reasons(model, hf_config):
     if hasattr(model, "language_model_only") and not model.language_model_only:
         reasons.append("only the text tower is supported")
     return reasons
+
+
+def model_class(cls, *, draft):
+    """Choose the checkpoint loader once, before any weight conversion."""
+    from sglang.srt.runtime_context import get_spec
+
+    if get_spec().speculative_algorithm != "DSPARK" or _cache_format() == "fp8":
+        return cls
+    if draft:
+        from .serving.draft import DraftModel
+
+        return DraftModel
+    from .serving.target import TargetLoader
+
+    class PackedMiniMax(TargetLoader, cls):
+        pass
+
+    return PackedMiniMax
 
 
 def _rows(hidden):
@@ -159,6 +182,10 @@ class MiniMaxForward:
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 
         backbone = self.model.model
+        if hasattr(backbone, "_m31_sp"):
+            from .serving.layers import body
+
+            return body(backbone, input_ids, positions, forward_batch, input_embeds)
         batch = forward_batch
         hidden = input_embeds
         if hidden is None:
@@ -183,6 +210,8 @@ class MiniMaxForward:
         aux = None
         if self.model.capture_aux_hidden_states and isinstance(hidden, tuple):
             hidden, aux = hidden
+            if getattr(self.model, "_dspark_target_hidden_projector", None) is not None:
+                aux = self.model._project_dspark_taps(aux, batch)
         if get_embedding:
             return hidden
         return self.model.logits_processor(
@@ -243,6 +272,12 @@ class DraftForward:
             raise ValueError(f"unexpected DSpark draft {type(model).__name__}")
         self.model = model
 
+    def prepare(self, *, token_to_kv_pool, req_to_token_pool, attn_backend):
+        if getattr(self.model, "_m31_draft_ready", False):
+            from .serving.draft_attention import install
+
+            install(attn_backend)
+
     @torch.no_grad()
     def forward(
         self,
@@ -256,6 +291,16 @@ class DraftForward:
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
+        if getattr(self.model, "_m31_draft_ready", False):
+            from .serving.draft_layers import forward_fused
+
+            fused = forward_fused(
+                self.model, input_ids, positions, forward_batch, input_embeds
+            )
+            if fused is not None:
+                return LogitsProcessorOutput(
+                    next_token_logits=None, hidden_states=fused
+                )
         hidden = (
             self.model.forward_embed(input_ids)
             if input_embeds is None
@@ -275,10 +320,15 @@ def build(model, hf_config, context):
         TextTowerForward if hasattr(model, "language_model_only") else MiniMaxForward
     )
     built = forward(model)
-    if _cache_format() == "nvfp4":
+    if hasattr(model.model, "_m31_sp"):
         from .kv import packed_layout
+        from .serving.attention import wrap
 
         built.pool_layout = packed_layout(hf_config)
+        built.wrap_attention_backend = wrap
+        built.dspark_runtime = "sgl_amd_mono.minimax_m31.serving.runtime:DSparkRuntime"
+    elif _cache_format() == "nvfp4":
+        raise RuntimeError("the packed MiniMax checkpoint loader was not installed")
     return built
 
 
@@ -315,6 +365,7 @@ def _spec():
         model_disable_reasons=model_disable_reasons,
         build=build,
         build_draft=DraftForward,
+        model_class=model_class,
     )
 
 

@@ -1,0 +1,628 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+"""MXFP8 schedules for local (N, K) and the M actually presented to the kernel.
+
+The same gfx950 selection is legal for graph capture and eager execution.
+The four input paths are distinct. A tiled producer may use the decode rows.
+Row-major codes may not. A deferred QKV reduction can choose a different
+split from the standalone projection. No online search runs in serving.
+"""
+
+from __future__ import annotations
+
+import functools
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from sgl_amd_mono.common.operators import Rows, gap
+from sgl_amd_mono.common.operators import lookup as lookup_rows
+
+FOURWAVE_GRID_MAX = 256
+DECODE_KERNEL = "decode"
+_PROJECTION_128 = "projection_128"
+_PROJECTION = "projection"
+_PROJECTION_SINGLE = "projection_single"
+_PROJECTION_SPLIT2 = "projection_split2"
+
+
+class Key(NamedTuple):
+    n: int
+    k: int
+    x: str = "bf16"
+    arch: str = "gfx950"
+    weight: str = "mfma_packed"
+    mode: str = "graph"
+
+
+@dataclass(frozen=True)
+class Config:
+    tile_m: int
+    tile_n: int
+    tile_k: int
+    waves_per_eu: int
+    xcd_swizzle: int
+    split_k: int
+    kernel: str = "aiter"
+    waves_m: int = 0
+    waves_n: int = 0
+    # decode kernel only: W steps / A blocks in flight ahead of the MFMAs
+    la_w: int = 0
+    la_a: int = 0
+    w_cm: int | None = None
+
+
+def _inherited(first: int, last: int, config: Config) -> Rows:
+    return Rows(first, last, config, "mono 2c266983, gfx950, inherited")
+
+
+def _measured(first: int, last: int, config: Config) -> Rows:
+    return Rows(
+        first,
+        last,
+        config,
+        "MI350X gfx950, warm and rotating MXFP8 weights, FlyDSL 0.5 and 0.6.1.dev",
+    )
+
+
+def _from_row(table: tuple[Rows, ...], first: int) -> tuple[Rows, ...]:
+    """Reuse a schedule from an explicit row boundary, independent of its position."""
+    for i, row in enumerate(table):
+        if row.first == first:
+            return table[i:]
+    raise ValueError(f"Missing MXFP8 schedule boundary at row {first}")
+
+
+# AITER entries use the bundled schedule derived from ROCm/aiter.
+# Row ranges include both ends after padding.
+# fmt: off
+_BF16_1280_6144 = (
+    _inherited(1, 16, Config(32, 64, 128, 0, 0, 24)),
+    _inherited(17, 64, Config(64, 64, 128, 0, 0, 24)),
+    _inherited(65, 80, Config(16, 64, 128, 0, 0, 8, "decode", 1, 0, w_cm=0)),
+    _inherited(81, 128, Config(32, 32, 128, 0, 0, 8, "decode", 1, 0, w_cm=0)),
+    _inherited(129, 192, Config(48, 64, 128, 0, 0, 6, "decode", 1, 0, w_cm=0)),
+    _inherited(193, 256, Config(48, 64, 128, 0, 0, 4, "decode", 1, 0, w_cm=0)),
+    _inherited(257, 512, Config(80, 32, 128, 0, 0, 1, "decode", 1, 0, w_cm=0)),
+    _inherited(513, 1024, Config(176, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(1025, 2048, Config(32, 128, 128, 2, 4, 1)),
+    _inherited(2049, 32768, Config(128, 256, 128, 2, 4, 1)),
+)
+
+_ROW_MAJOR_1280_6144 = (
+    _inherited(1, 16, Config(32, 64, 128, 0, 0, 24)),
+    _inherited(17, 64, Config(64, 64, 128, 0, 0, 24)),
+    _inherited(65, 128, Config(64, 64, 128, 0, 0, 8)),
+    _inherited(129, 192, Config(64, 64, 128, 0, 0, 6)),
+    _inherited(193, 256, Config(64, 64, 128, 0, 0, 4)),
+    _inherited(257, 1024, Config(128, 128, 128, 2, 4, 1)),
+    _inherited(1025, 2048, Config(32, 128, 128, 2, 4, 1)),
+    _inherited(2049, 32768, Config(128, 256, 128, 2, 4, 1)),
+)
+
+_BF16_1536_6144 = (
+    _inherited(1, 4, Config(4, 16, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(5, 8, Config(8, 16, 128, 0, 0, 1, "decode_fq", 3, 0, la_w=4, la_a=2)),
+    _inherited(9, 16, Config(16, 32, 128, 0, 0, 3, "decode_fq", 2, 0, la_w=3, la_a=4)),
+    _inherited(17, 32, Config(16, 16, 128, 0, 0, 1, "decode", 3, 0, la_w=16, la_a=4)),
+    _inherited(33, 64, Config(16, 16, 128, 0, 0, 1, "decode", 1, 0, w_cm=0)),
+    _inherited(65, 80, Config(16, 32, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(81, 96, Config(32, 16, 128, 0, 0, 1, "decode", 1, 0, w_cm=0)),
+    _inherited(97, 128, Config(16, 32, 128, 0, 0, 1, "decode", 1, 0, w_cm=0)),
+    _inherited(129, 192, Config(32, 32, 128, 0, 0, 1, "decode", 1, 0, w_cm=0)),
+    _inherited(193, 256, Config(64, 32, 128, 0, 0, 1, "decode", 4, 0, la_w=12, la_a=6, w_cm=0)),
+    _inherited(257, 1024, Config(128, 128, 256, 0, 0, 2)),
+    _inherited(1025, 4096, Config(128, 128, 256, 0, 0, 1)),
+    _inherited(4097, 8192, Config(128, 128, 128, 0, 0, 1)),
+    _inherited(8193, 10240, Config(128, 256, 128, 2, 4, 1)),
+    _inherited(10241, 14336, Config(128, 128, 128, 2, 4, 1)),
+    _inherited(14337, 20480, Config(128, 256, 128, 2, 4, 1)),
+    _inherited(20481, 22528, Config(128, 128, 128, 2, 4, 1)),
+    _inherited(22529, 32768, Config(128, 256, 128, 2, 4, 1)),
+)
+
+_ROW_MAJOR_1536_6144 = (
+    _inherited(1, 16, Config(32, 64, 256, 2, 0, 8)),
+    _inherited(17, 256, Config(64, 64, 256, 0, 0, 4)),
+    *_from_row(_BF16_1536_6144, 257),
+)
+
+_BF16_2304_6144 = (
+    _inherited(1, 8, Config(8, 16, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(9, 16, Config(8, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
+    _inherited(17, 32, Config(8, 48, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(33, 96, Config(32, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(97, 112, Config(32, 32, 128, 0, 0, 1, "decode", 2, 0, w_cm=0)),
+    _inherited(113, 160, Config(32, 48, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(161, 192, Config(64, 32, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(193, 224, Config(80, 32, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(225, 320, Config(64, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(321, 384, Config(128, 32, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(385, 448, Config(64, 64, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(449, 512, Config(128, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(513, 768, Config(128, 128, 256, 2, 4, 1)),
+    _inherited(769, 896, Config(32, 128, 256, 2, 4, 1)),
+    _inherited(897, 1024, Config(128, 128, 256, 2, 4, 1)),
+    _inherited(1025, 8192, Config(128, 128, 256, 0, 0, 1)),
+    _inherited(8193, 8224, Config(128, 256, 128, 2, 4, 1)),
+    _inherited(8225, 10240, Config(128, 128, 256, 0, 0, 1)),
+    _inherited(10241, 14336, Config(128, 256, 128, 0, 0, 1)),
+    _inherited(14337, 16384, Config(128, 256, 128, 2, 4, 1)),
+    _inherited(16385, 32768, Config(128, 256, 128, 0, 0, 1)),
+)
+
+_ROW_MAJOR_2304_6144 = (
+    _inherited(1, 16, Config(32, 64, 128, 0, 0, 12)),
+    _inherited(17, 256, Config(64, 64, 256, 0, 0, 4)),
+    _inherited(257, 768, Config(128, 128, 256, 2, 4, 1)),
+    *_from_row(_BF16_2304_6144, 769),
+)
+
+_BF16_2560_6144 = (
+    _inherited(1, 4, Config(4, 16, 128, 0, 0, 1, "decode_fq", 3, 0, la_w=8, la_a=2)),
+    _inherited(5, 8, Config(8, 16, 128, 0, 0, 1, "decode_fq", 2, 0, la_w=8, la_a=4)),
+    _inherited(9, 16, Config(16, 16, 128, 0, 0, 1, "decode", 4, 0, la_w=11, la_a=11)),
+    _inherited(17, 32, Config(32, 32, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(33, 64, Config(32, 64, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(65, 96, Config(32, 32, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(97, 128, Config(64, 32, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(129, 192, Config(64, 32, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(193, 288, Config(96, 32, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(289, 384, Config(64, 64, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(385, 512, Config(64, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(513, 576, Config(96, 64, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(577, 640, Config(80, 80, 128, 0, 0, 1, "decode", 4, 0, w_cm=0)),
+    _inherited(641, 768, Config(96, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(769, 896, Config(112, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(897, 1024, Config(128, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(1025, 1152, Config(144, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(1153, 1280, Config(160, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(1281, 1408, Config(176, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(1409, 1536, Config(192, 80, 128, 0, 0, 1, "decode", 3, 0, w_cm=0)),
+    _inherited(1537, 2048, Config(128, 160, 128, 1, 1, 1, _PROJECTION_128, 2, 2)),
+    _measured(2049, 3072, Config(128, 256, 128, 1, 0, 1, "4wave_nt", 2, 2)),
+    _inherited(3073, 4800, Config(192, 256, 128, 1, 1, 1, _PROJECTION, 2, 2)),
+    _inherited(4801, 12288, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _inherited(12289, 32768, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2)),
+)
+
+_ROW_MAJOR_2560_6144 = (
+    _inherited(1, 4, Config(32, 64, 128, 0, 0, 12)),
+    _inherited(5, 16, Config(32, 32, 256, 0, 0, 4)),
+    _inherited(17, 64, Config(64, 64, 256, 0, 0, 4)),
+    _inherited(65, 128, Config(64, 64, 256, 0, 0, 6)),
+    _inherited(129, 192, Config(64, 64, 256, 2, 4, 4)),
+    _inherited(193, 256, Config(64, 64, 256, 2, 4, 3)),
+    _inherited(257, 384, Config(128, 64, 256, 2, 4, 4)),
+    _inherited(385, 512, Config(128, 64, 256, 2, 4, 3)),
+    _inherited(513, 768, Config(128, 64, 256, 2, 4, 2)),
+    _inherited(769, 1024, Config(128, 64, 256, 2, 4, 1)),
+    _inherited(1025, 1536, Config(128, 128, 128, 0, 0, 1)),
+    *_from_row(_BF16_2560_6144, 1537),
+)
+
+_PREQUANT_2560_6144 = (
+    _inherited(1, 4, Config(4, 16, 128, 0, 0, 1, "decode_fq", 3, 0, la_w=8, la_a=2)),
+    _inherited(5, 8, Config(8, 16, 128, 0, 0, 1, "decode_fq", 2, 0, la_w=8, la_a=4)),
+    _inherited(9, 16, Config(16, 16, 128, 0, 0, 1, "decode", 1, 0)),
+    *_from_row(_BF16_2560_6144, 17),
+)
+
+_DEFERRED_2560_6144 = (
+    _inherited(1, 16, Config(16, 32, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(17, 32, Config(32, 32, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(33, 48, Config(48, 32, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(49, 64, Config(64, 32, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(65, 80, Config(80, 32, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(81, 96, Config(48, 64, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(97, 128, Config(64, 64, 128, 0, 0, 3, "decode", 1, 0)),
+    _inherited(129, 144, Config(48, 64, 128, 0, 0, 2, "decode", 3, 0)),
+    _inherited(145, 192, Config(64, 64, 128, 0, 0, 2, "decode", 3, 0)),
+    _inherited(193, 256, Config(64, 80, 128, 0, 0, 2, "decode", 4, 0, w_cm=0)),
+    _inherited(257, 288, Config(96, 64, 128, 0, 0, 2, "decode", 4, 0, w_cm=0)),
+    *_from_row(_BF16_2560_6144, 289),
+)
+
+_BF16_6144_768 = (
+    _inherited(1, 8, Config(8, 32, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(9, 32, Config(16, 48, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(33, 64, Config(16, 96, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(65, 80, Config(16, 64, 128, 0, 0, 1, "decode_fq", 1, 0)),
+    _inherited(81, 128, Config(32, 96, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(129, 160, Config(32, 64, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(161, 192, Config(48, 64, 128, 0, 0, 1, "decode", 1, 0, w_cm=0)),
+    _inherited(193, 256, Config(64, 96, 128, 0, 0, 1, "decode_fq", 3, 0)),
+    _inherited(257, 1024, Config(128, 128, 256, 2, 4, 1)),
+    _inherited(1025, 8192, Config(128, 128, 256, 0, 0, 1)),
+    _inherited(8193, 32768, Config(128, 128, 256, 2, 4, 1)),
+)
+
+_ROW_MAJOR_6144_768 = (
+    _inherited(1, 16, Config(32, 16, 128, 0, 0, 1)),
+    _inherited(17, 64, Config(64, 128, 256, 0, 0, 1)),
+    _inherited(65, 1024, Config(128, 128, 256, 2, 4, 1)),
+    _inherited(1025, 8192, Config(128, 128, 256, 0, 0, 1)),
+    _inherited(8193, 32768, Config(128, 128, 256, 2, 4, 1)),
+)
+
+# Output projection. At 1025-1280 rows, consecutive workgroup IDs process
+# the two 256x128 halves of each 256x256 tile.
+_BF16_6144_2048 = (
+    _inherited(1, 8, Config(8, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
+    _inherited(9, 16, Config(16, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
+    _inherited(17, 32, Config(16, 64, 128, 0, 0, 1, "decode_fq", 2, 0)),
+    _inherited(33, 48, Config(48, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(49, 64, Config(32, 48, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(65, 80, Config(80, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(81, 96, Config(96, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(97, 128, Config(64, 48, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(129, 160, Config(80, 48, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(161, 192, Config(96, 48, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(193, 256, Config(64, 96, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(257, 320, Config(80, 96, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(321, 384, Config(96, 96, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(385, 448, Config(112, 96, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(449, 512, Config(128, 96, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(513, 1024, Config(128, 192, 128, 1, 1, 1, _PROJECTION_128, 2, 2)),
+    _measured(1025, 1280, Config(256, 128, 128, 1, 0, 1, "4wave_nt", 2, 2)),
+    _measured(1281, 1792, Config(256, 192, 128, 1, 1, 1, _PROJECTION, 2, 2)),
+    _inherited(1793, 2560, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    # At 21 x 24 tiles the 128-row AITER grid avoids a small tail launch.
+    _measured(2561, 2688, Config(128, 256, 128, 2, 4, 1)),
+    _inherited(2689, 3328, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _measured(3329, 4096, Config(256, 192, 128, 1, 1, 1, _PROJECTION, 2, 2)),
+    _inherited(4097, 12288, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _inherited(12289, 16384, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2)),
+    _inherited(16385, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+)
+
+_ROW_MAJOR_6144_2048 = (
+    _inherited(1, 16, Config(32, 32, 256, 0, 0, 4)),
+    _inherited(17, 64, Config(64, 128, 256, 0, 0, 1)),
+    _inherited(65, 192, Config(64, 64, 256, 2, 4, 1)),
+    _inherited(193, 256, Config(128, 64, 256, 2, 4, 1)),
+    _inherited(257, 320, Config(64, 64, 256, 2, 4, 1)),
+    _inherited(321, 512, Config(128, 64, 256, 2, 4, 1)),
+    *_from_row(_BF16_6144_2048, 513),
+)
+
+_PREQUANT_6144_2048 = (
+    _inherited(1, 16, Config(16, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(17, 32, Config(32, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    *_from_row(_BF16_6144_2048, 33),
+)
+
+_BF16_6144_3072 = (
+    _inherited(1, 8, Config(8, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
+    _inherited(9, 16, Config(16, 32, 128, 0, 0, 1, "decode_fq", 2, 0)),
+    _inherited(17, 32, Config(32, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(33, 64, Config(64, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(65, 80, Config(48, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(81, 128, Config(64, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(129, 192, Config(96, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(193, 224, Config(112, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(225, 256, Config(128, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(257, 320, Config(96, 96, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(321, 384, Config(96, 96, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(385, 512, Config(128, 96, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(513, 640, Config(128, 128, 128, 2, 4, 1, "staged_ab", 2, 4)),
+    _inherited(641, 768, Config(96, 96, 128, 0, 0, 1, "decode", 1, 0)),
+    _measured(769, 1280, Config(256, 128, 128, 1, 0, 1, "4wave", 2, 2)),
+    _inherited(1281, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+)
+
+_ROW_MAJOR_6144_3072 = (
+    _inherited(1, 16, Config(32, 64, 128, 0, 0, 4)),
+    _inherited(17, 64, Config(64, 64, 256, 0, 0, 2)),
+    _inherited(65, 192, Config(64, 64, 256, 2, 4, 1)),
+    _inherited(193, 256, Config(128, 128, 256, 2, 4, 1)),
+    _inherited(257, 512, Config(128, 64, 256, 2, 4, 1)),
+    _inherited(513, 640, Config(128, 128, 128, 2, 4, 1, "staged_ab", 2, 4)),
+    _inherited(641, 768, Config(64, 128, 256, 2, 4, 1)),
+    *_from_row(_BF16_6144_3072, 769),
+)
+
+_BF16_6144_6144 = (
+    _inherited(1, 8, Config(8, 32, 128, 0, 0, 1, "decode_fq", 2, 0, la_w=6, la_a=3)),
+    _inherited(9, 16, Config(16, 32, 128, 0, 0, 1, "decode", 1, 0, la_w=7, la_a=7)),
+    _inherited(17, 32, Config(32, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(33, 64, Config(64, 32, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(65, 80, Config(48, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(81, 96, Config(96, 32, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(97, 128, Config(64, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(129, 192, Config(96, 48, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(193, 224, Config(112, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(225, 256, Config(128, 48, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(257, 384, Config(96, 96, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(385, 512, Config(128, 96, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(513, 640, Config(160, 96, 128, 0, 0, 1, "decode", 3, 0)),
+    _inherited(641, 768, Config(96, 96, 128, 0, 0, 1, "decode", 1, 0)),
+    _measured(769, 1280, Config(128, 256, 128, 1, 0, 1, "4wave", 2, 2)),
+    _inherited(1281, 32768, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+)
+
+_ROW_MAJOR_6144_6144 = (
+    _inherited(1, 1, Config(32, 64, 128, 0, 0, 12)),
+    _inherited(2, 4, Config(32, 32, 256, 0, 0, 4)),
+    _inherited(5, 16, Config(32, 64, 256, 0, 0, 8)),
+    _inherited(17, 64, Config(64, 64, 256, 0, 0, 4)),
+    _inherited(65, 128, Config(128, 64, 256, 2, 4, 4)),
+    _inherited(129, 192, Config(64, 128, 256, 2, 4, 3)),
+    _inherited(193, 256, Config(128, 128, 256, 0, 0, 2)),
+    _inherited(257, 384, Config(128, 64, 256, 2, 4, 1)),
+    _inherited(385, 512, Config(64, 128, 256, 2, 4, 1)),
+    _inherited(513, 640, Config(128, 128, 256, 2, 4, 1)),
+    _inherited(641, 768, Config(64, 128, 256, 2, 4, 1)),
+    *_from_row(_BF16_6144_6144, 769),
+)
+
+_BF16_6144_8192 = (
+    _inherited(1, 3, Config(16, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(4, 4, Config(8, 32, 128, 0, 0, 1, "decode_fq", 2, 0, la_w=6, la_a=3)),
+    _inherited(5, 16, Config(16, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(17, 32, Config(32, 32, 128, 0, 0, 1, "decode", 1, 0)),
+    _inherited(33, 64, Config(32, 48, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(65, 96, Config(96, 32, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(97, 128, Config(64, 48, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(129, 192, Config(96, 48, 128, 0, 0, 1, "decode", 4, 0)),
+    _inherited(193, 256, Config(128, 48, 128, 0, 0, 1, "decode", 2, 0)),
+    _inherited(257, 288, Config(96, 64, 128, 0, 0, 1, "decode", 2, 1, w_cm=0)),
+    _inherited(289, 384, Config(96, 96, 128, 0, 0, 1, "decode", 4, 1)),
+    _inherited(385, 416, Config(112, 96, 128, 0, 0, 1, "decode", 4, 1)),
+    _inherited(417, 1024, Config(256, 192, 128, 1, 1, 1, _PROJECTION_SPLIT2, 2, 2)),
+    _inherited(1025, 1280, Config(128, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    # 8 x 32 tiles fit one round. Then switch to 256-column tiles.
+    _measured(1281, 2048, Config(256, 192, 128, 1, 1, 1, _PROJECTION_SINGLE, 2, 2)),
+    _measured(2049, 4608, Config(256, 256, 128, 1, 1, 1, "4wave_nt", 2, 2)),
+    _inherited(4609, 16384, Config(256, 256, 128, 1, 1, 1, "4wave", 2, 2)),
+    _inherited(16385, 32768, Config(128, 256, 128, 2, 4, 1)),
+)
+
+_ROW_MAJOR_6144_8192 = (
+    _inherited(1, 1, Config(32, 64, 128, 0, 0, 16)),
+    _inherited(2, 4, Config(32, 128, 256, 0, 0, 8)),
+    _inherited(5, 16, Config(32, 64, 128, 0, 0, 16)),
+    _inherited(17, 64, Config(64, 64, 256, 0, 0, 4)),
+    _inherited(65, 256, Config(128, 128, 256, 0, 0, 2)),
+    _inherited(257, 416, Config(128, 128, 128, 2, 4, 1)),
+    *_from_row(_BF16_6144_8192, 417),
+)
+
+# fmt: on
+_ROUTES = {
+    (1280, 6144): (
+        _BF16_1280_6144,
+        _ROW_MAJOR_1280_6144,
+        _BF16_1280_6144,
+        _BF16_1280_6144,
+    ),
+    (1536, 6144): (
+        _BF16_1536_6144,
+        _ROW_MAJOR_1536_6144,
+        _BF16_1536_6144,
+        _BF16_1536_6144,
+    ),
+    (2304, 6144): (
+        _BF16_2304_6144,
+        _ROW_MAJOR_2304_6144,
+        _BF16_2304_6144,
+        _BF16_2304_6144,
+    ),
+    (2560, 6144): (
+        _BF16_2560_6144,
+        _ROW_MAJOR_2560_6144,
+        _PREQUANT_2560_6144,
+        _DEFERRED_2560_6144,
+    ),
+    (6144, 768): (
+        _BF16_6144_768,
+        _ROW_MAJOR_6144_768,
+        _BF16_6144_768,
+        _BF16_6144_768,
+    ),
+    (6144, 2048): (
+        _BF16_6144_2048,
+        _ROW_MAJOR_6144_2048,
+        _PREQUANT_6144_2048,
+        _PREQUANT_6144_2048,
+    ),
+    (6144, 3072): (
+        _BF16_6144_3072,
+        _ROW_MAJOR_6144_3072,
+        _BF16_6144_3072,
+        _BF16_6144_3072,
+    ),
+    (6144, 6144): (
+        _BF16_6144_6144,
+        _ROW_MAJOR_6144_6144,
+        _BF16_6144_6144,
+        _BF16_6144_6144,
+    ),
+    (6144, 8192): (
+        _BF16_6144_8192,
+        _ROW_MAJOR_6144_8192,
+        _BF16_6144_8192,
+        _BF16_6144_8192,
+    ),
+}
+
+
+def validate(rows):
+    """Reject overlaps and malformed intervals. A gap is a deliberate fallback."""
+    previous = 0
+    for first, last, *_ in rows:
+        if first <= previous or last < first:
+            raise ValueError(f"Invalid or overlapping MXFP8 range {first}..{last}")
+        previous = last
+
+
+MAX_ROWS = 32768
+SHAPES = frozenset(_ROUTES)
+INPUTS = ("bf16", "row_major", "prequant", "deferred")
+ROUTES = {
+    Key(n, k, x, mode=mode): rows
+    for (n, k), choices in _ROUTES.items()
+    for x, rows in zip(INPUTS, choices, strict=True)
+    for mode in ("eager", "graph")
+}
+for _rows in set(ROUTES.values()):
+    validate(_rows)
+
+
+def lookup(key: Key, m: int) -> Rows | None:
+    """Return the selected row for a physical batch, including any padding."""
+    return lookup_rows(ROUTES.get(key, ()), m)
+
+
+def covers(n: int, k: int, max_rows: int = MAX_ROWS) -> bool:
+    """Check every input producer before repacking an immutable weight."""
+    return 1 <= max_rows <= MAX_ROWS and all(
+        gap(ROUTES.get(Key(n, k, x, mode=mode), ()), max_rows) is None
+        for x in INPUTS
+        for mode in ("eager", "graph")
+    )
+
+
+def warmup_rows(n: int, k: int, max_rows: int, mode: str) -> list[int]:
+    """Only row starts and four-wave parent-tile transitions can change a launcher."""
+    if not covers(n, k, max_rows):
+        raise ValueError(
+            f"Incomplete packed MXFP8 coverage for {n}x{k} through {max_rows}"
+        )
+    starts = set(range(1, max_rows + 1, 256))
+    for x in INPUTS:
+        starts.update(
+            row.first
+            for row in ROUTES[Key(n, k, x, mode=mode)]
+            if row.first <= max_rows
+        )
+    return sorted(starts)
+
+
+# Bind launchers once. Device builders load only when their route warms up.
+
+
+@functools.cache
+def _projection_128(n, k):
+    from .kernels.projection_128 import compile_tile
+
+    return compile_tile(n, k)
+
+
+def _launch_projection_128(
+    config, activation, activation_scale, weight, weight_scale, out
+):
+    import torch
+
+    from ..common.launch import run_compiled
+
+    n, k = out.shape[1], activation.shape[1]
+    assert out.dtype == torch.bfloat16
+    run_compiled(
+        _projection_128(n, k),
+        activation.view(torch.int8).view(-1),
+        weight.view(torch.int8).view(-1),
+        out.view(-1),
+        activation_scale.view(torch.uint8).view(-1),
+        weight_scale.view(torch.uint8).view(-1),
+        activation.shape[0],
+        n,
+        torch.cuda.current_stream(),
+    )
+
+
+def _decode_output(config: Config, a_bf16: bool):
+    """The decode row whose activation stages through LDS, or None (the common decode kernel)."""
+    if (
+        not a_bf16
+        and config.kernel == DECODE_KERNEL
+        and (config.tile_m, config.tile_n, config.waves_m, config.split_k)
+        == (64, 48, 1, 1)
+        and not config.la_w
+        and not config.la_a
+        and config.w_cm is None
+    ):
+        # M97-128 keeps its producer's 64-row code tile and deterministic K order.
+        from .kernels.output_decode_astage import compile_mxfp8_gemm_n6144_k2048_astage
+
+        return compile_mxfp8_gemm_n6144_k2048_astage()
+    return None
+
+
+@functools.cache
+def _projection(n, k, single, split_k):
+    from .kernels.projection import compile_projection
+
+    return compile_projection(n, k, FOURWAVE_GRID_MAX, single=single, split_k=split_k)
+
+
+def _split_flags(device):
+    import torch
+
+    # One flag per tile, spaced a cache line apart. The consumer re-arms each
+    # word before that stream can submit another split projection.
+    return torch.zeros(FOURWAVE_GRID_MAX * 32, dtype=torch.int32, device=device)
+
+
+@functools.cache
+def _stream_flags(device, stream_id):
+    return _split_flags(device)
+
+
+def _launch_projection(config, activation, activation_scale, weight, weight_scale, out):
+    import torch
+
+    from ..common.launch import run_compiled
+
+    m, n = out.shape
+    k = activation.shape[1]
+    rows, cols = (192, 256) if n == 2560 else (256, 192)
+    tiles = ((m + rows - 1) // rows) * (n // cols)
+    split_k = config.kernel == _PROJECTION_SPLIT2
+    single = config.kernel == _PROJECTION_SINGLE
+    workgroups = tiles * (2 if split_k else 1)
+    if (single or split_k) and (k != 8192 or workgroups > FOURWAVE_GRID_MAX):
+        raise ValueError(
+            "single-round projection requires K=8192 and at most 256 workgroups"
+        )
+
+    stream = torch.cuda.current_stream(out.device)
+    scratch_addr = flag_addr = 0
+    if split_k:
+        # Captures can replay on any stream. Never borrow eager flags here.
+        flags = (
+            _split_flags(out.device)
+            if torch.cuda.is_current_stream_capturing()
+            else _stream_flags(out.device, stream.cuda_stream)
+        )
+        partials = torch.empty(
+            tiles * rows * cols, dtype=torch.float32, device=out.device
+        )
+        # Keep both allocations alive through launch. Each pair of workgroups
+        # shares one FP32 tile and one cache-line-aligned ready flag.
+        scratch_addr, flag_addr = partials.data_ptr(), flags.data_ptr()
+
+    run_compiled(
+        _projection(n, k, single, split_k),
+        activation.view(torch.int8).view(-1),
+        weight.view(torch.int8).view(-1),
+        out.view(-1),
+        activation_scale.view(torch.uint8).view(-1),
+        weight_scale.view(torch.uint8).view(-1),
+        m,
+        n,
+        0,
+        workgroups,
+        scratch_addr,
+        flag_addr,
+        stream,
+    )
+
+
+LAUNCHERS = {
+    _PROJECTION_128: _launch_projection_128,
+    _PROJECTION: _launch_projection,
+    _PROJECTION_SINGLE: _launch_projection,
+    _PROJECTION_SPLIT2: _launch_projection,
+}
+
+DECODE_OVERRIDES = {(6144, 2048): _decode_output}

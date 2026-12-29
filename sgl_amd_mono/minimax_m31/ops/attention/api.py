@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MiniMax M3.1 local attention operations."""
+
+from .kernels import decode
+from .kernels import decode_fp8 as fp8
+from .kernels import decode_fused as fused
+
+
+class SparseDecodePlan:
+    is_contiguous_slab = staticmethod(decode.is_contiguous_slab)
+    can_use_sparse_decode = staticmethod(decode.can_use_sparse_decode)
+
+    def __init__(self, rows: int):
+        self.rows = rows
+        self.chunks = fused.stock_chunks_for(rows)
+        self.scratch = None
+
+    @staticmethod
+    def warmup(q, k, v, table, lengths, slots, ids, scores):
+        for splits in (4, 8):
+            for out_quant in ("", "mxfp8_o"):
+                fused.flash_decode_nvfp4_fused(
+                    q,
+                    k,
+                    v,
+                    table,
+                    lengths,
+                    slots,
+                    128,
+                    ids,
+                    128**-0.5,
+                    1.0,
+                    out_quant,
+                    splits=splits,
+                    index_score=scores,
+                    final_seq_lens=lengths[-1:],
+                )
+
+    def __call__(self, q, *metadata, index_score=None, final_lengths=None):
+        rows = self.rows
+        if q.size(0) != rows:
+            raise ValueError("Sparse decode plan and query batch sizes differ")
+        device = q.device
+        if self.chunks == 1:
+            # The FP8 path is tuned for the second half of a 256-row tile.
+            if rows >= 257:
+                if self.scratch is None:
+                    self.scratch = fp8.maybe_alloc_fp8_scratch(rows, device)
+                return fp8.flash_decode_nvfp4_fp8(
+                    q, *metadata, scratch_bufs=self.scratch
+                )
+            return fused.flash_decode_nvfp4_fused(q, *metadata, splits=1)
+
+        splits = self.chunks
+        if self.scratch is None:
+            self.scratch = fused.alloc_fused_scratch(rows, splits, device)
+        return fused.flash_decode_nvfp4_fused(
+            q,
+            *metadata,
+            scratch_bufs=self.scratch,
+            splits=splits,
+            index_score=index_score,
+            final_seq_lens=final_lengths,
+        )
