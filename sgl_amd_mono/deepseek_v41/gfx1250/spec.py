@@ -3,8 +3,8 @@
 (RFC #43949).
 
 The step kernel (ROCm/ATOM #4540, from karverma-amd/vllm's port, ``kernels/``) runs one
-DSpark decode step of one request as one persistent launch a TP rank (TP4, or TP8 on one
-host or over two hosts of one UALink pod): Engram, the 40
+DSpark decode step of 1 .. ``config.MAX_REQUESTS`` requests as one persistent launch a TP
+rank (TP4, or TP8 on one host or over two hosts of one UALink pod): Engram, the 40
 layers, the LM head, sampling and verification, then a draft launch. SGLang's monokernel
 contract replaces the model's forward only, so this spec serves no step yet: its forward
 is SGLang's, and the spec is the point where the kernel is admitted, where its checkpoint
@@ -50,7 +50,7 @@ from . import ckpt, config
 
 logger = logging.getLogger(__name__)
 
-WIDTHS = (config.ROWS_PER_REQ,)  # one request's verify rows
+WIDTHS = config.WIDTHS  # the verify rows of 1 .. config.MAX_REQUESTS requests
 RUNTIME = __package__ + ".dspark_runtime:Gfx1250DSparkRuntime"
 RESIDENT_BLOCKS = 256  # the launch grid: kernels/dims.CTAS, one workgroup a CU
 
@@ -282,7 +282,9 @@ def _build(model, hf_config, ctx) -> _Built:
             ctx.copies[(*key, name)] = t
     if serving:
         logger.info(
-            "gfx1250 step: serving c1 decode rounds (forced acceptance %s)", forced
+            "gfx1250 step: serving decode rounds of up to %d requests (forced acceptance %s)",
+            runner.max_requests,
+            forced,
         )
         return _Built(model, runner, serving=True)
     check.install(runner, model)

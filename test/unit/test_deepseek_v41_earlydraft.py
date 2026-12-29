@@ -492,6 +492,8 @@ class _Runner:
     rank = 0
     serving = True
 
+    max_requests = 1
+
     def __init__(self, log):
         self.log, self._pending, self._steps = log, None, 1
 

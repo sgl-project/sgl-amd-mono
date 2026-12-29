@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The gfx1250 step kernel serving SGLang's DSpark decode rounds of one request
+"""The gfx1250 step kernel serving SGLang's DSpark decode rounds of 1 .. N requests
 (``--enable-amd-monokernel`` without ``SGLANG_AMD_MONO_CHECK``).
 
 SGLang's DSpark worker asks ``Gfx1250DSparkRuntime.decode_round`` to run each decode
 round (``bind_dspark_runtime``). A round of one request with static 6-row verify and
-sampling the kernel holds (temperature, top-p) is the kernel's:
+sampling the kernel holds (temperature, top-p) is the kernel's (several requests: below):
 
 1. SGLang allocates the verify window as in its own round (``alloc_verify_window``):
    the 6 rows' positions and KV locations.
@@ -26,6 +26,12 @@ launch then follows at once, and the next round skips steps 1-3. The test hook
 ``SGLANG_AMD_MONO_EARLY_DRAFT_CHECK=1`` also checks each such round against steps 1-3
 (with host syncs; for tests only).
 
+A round of 2 .. ``config.MAX_REQUESTS`` requests (``_round_multi``) does steps 1-5 for the
+whole batch, 6 rows a request in batch order, without the early draft launch. The held
+draft launch serves the next round only when that round has the same requests in the same
+order; otherwise (one joined or left) ``prime_draft`` draws every request's drafts again,
+from the draft context each request's last target launch or prefill left in SGLang's pool.
+
 Any other round returns None and SGLang's round runs on the same caches; the next
 round the kernel serves takes its drafts from SGLang's proposal.
 """
@@ -40,7 +46,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .config import ROWS_PER_REQ
+from .config import MAX_REQUESTS, ROWS_PER_REQ
 from .inputs import (
     FILL_BLOCK,
     StepPages,
@@ -147,6 +153,12 @@ class Gfx1250DSparkRuntime:
             )
         self._ready = False
         self._rid = None  # the request the kernel served the last round of
+        # a round of several requests: their (id, slot) in batch order, or None
+        self._batch: Optional[tuple] = None
+        self.multi = [0] * (MAX_REQUESTS + 1)  # rounds served, by requests
+        self.multi_acc = [0] * (MAX_REQUESTS + 1)  # their tokens (read rounds)
+        self.multi_read = [0] * (MAX_REQUESTS + 1)  # request-rounds behind them
+        self._acc_owed: list = []  # (out slot, requests, round) not read yet
         self._req_slot = None
         self.served = self.declined = 0
         self.kernel_drafted = 0
@@ -186,11 +198,22 @@ class Gfx1250DSparkRuntime:
             return "the draft pool has no full-to-SWA mapping"
         self.pool, self.dpool = pool, dpool
         self.req_to_token = target.req_to_token_pool.req_to_token
-        self.ids = torch.zeros(ROWS, dtype=torch.int32, device=dev)
-        self.verify_ids = torch.zeros(1, ROWS, dtype=torch.int64, device=dev)
-        self.positions = torch.zeros(ROWS, dtype=torch.int64, device=dev)
-        self.win_pos = torch.zeros(ROWS, dtype=torch.int64, device=dev)
+        # sized for the widest batch; a round of one request takes the first request's part
+        # (the same addresses: one binding of the step's pointer tables for every width)
+        most = self.runner.max_requests
+        rows = most * ROWS
+        self.all_ids = torch.zeros(rows, dtype=torch.int32, device=dev)
+        self.all_verify_ids = torch.zeros(most, ROWS, dtype=torch.int64, device=dev)
+        self.all_positions = torch.zeros(rows, dtype=torch.int64, device=dev)
+        self.all_win_pos = torch.zeros(rows, dtype=torch.int64, device=dev)
+        self.ids = self.all_ids[:ROWS]
+        self.verify_ids = self.all_verify_ids[:1]
+        self.positions = self.all_positions[:ROWS]
+        self.win_pos = self.all_win_pos[:ROWS]
         self.win_loc = torch.zeros(ROWS, dtype=torch.int64, device=dev)
+        # a round of several requests: its results, as the slots below
+        self.all_out = torch.zeros(OUT_SLOTS, rows, dtype=torch.int64, pin_memory=True)
+        self.all_acc = torch.zeros(OUT_SLOTS, most, dtype=torch.int32, pin_memory=True)
         # fused rounds: the epilogue writes the tokens and accept length here, so
         # copy_to_cpu copies nothing and frees no pinned block (a free records an event)
         self.out_slots = torch.zeros(
@@ -202,17 +225,22 @@ class Gfx1250DSparkRuntime:
         self._window_fill = torch.equal(
             offsets, torch.arange(ROWS, dtype=offsets.dtype)
         )
-        self.table_rows = torch.zeros(ROWS, dtype=torch.int32, device=dev)
+        self.all_table_rows = torch.arange(
+            most, dtype=torch.int32, device=dev
+        ).repeat_interleave(ROWS)
+        self.table_rows = self.all_table_rows[:ROWS]
         tables = self.runner.tables
-        self.lookback = torch.zeros(
-            1, tables.lookup["depth"], dtype=torch.int32, device=dev
+        self.all_lookback = torch.zeros(
+            most, tables.lookup["depth"], dtype=torch.int32, device=dev
         )
-        self.states = {
-            i: torch.zeros(1, 1, dtype=torch.int32, device=dev)
+        self.lookback = self.all_lookback[:1]
+        self.all_states = {
+            i: torch.zeros(most, 1, dtype=torch.int32, device=dev)
             for i in tables.state_layers
         }
+        self.states = {i: t[:1] for i, t in self.all_states.items()}
         self.pages = StepPages(
-            -(-(1 << 20) // (1 << D.WBLK_SH)) + 1, 1 << D.WBLK_SH, dev
+            -(-(1 << 20) // (1 << D.WBLK_SH)) + 1, 1 << D.WBLK_SH, dev, most
         )
         why = None
         try:
@@ -291,9 +319,10 @@ class Gfx1250DSparkRuntime:
             )
         if self.runner.rank == 0:
             logger.info(
-                "gfx1250 step: serving c1 decode rounds on SGLang's caches "
+                "gfx1250 step: serving decode rounds of up to %d requests on SGLang's caches "
                 "(draft SWA mapping %s the target's; relay buffers %s, window fill %s, "
                 "Engram commit in the epilogue %s)",
+                most if self._multi_ok() else 1,
                 "is"
                 if dpool.full_to_swa_index_mapping is pool.full_to_swa_index_mapping
                 else "is not",
@@ -303,13 +332,18 @@ class Gfx1250DSparkRuntime:
             )
         return None
 
+    def _multi_ok(self) -> bool:
+        """Whether a round may hold several requests: its glue launches write the windows
+        and commit the Engram history."""
+        return self._window_fill and self._commit_in_epilogue
+
     # ------------------------------------------------------------ a round
     def _refusal(self, batch) -> Optional[str]:
         """Why the kernel does not serve this round, from host state every TP rank
         shares."""
         if self.off is not None:
             return self.off
-        if len(batch.reqs) != 1:
+        if not 1 <= len(batch.reqs) <= self.runner.max_requests:
             return f"{len(batch.reqs)} requests"
         if batch.return_logprob:
             return "logprobs"
@@ -330,11 +364,12 @@ class Gfx1250DSparkRuntime:
             return "a logits stage (grammar, penalties, logit bias, custom processor)"
         if info.facts.seeded:
             return "a sampling seed"
-        p = batch.reqs[0].sampling_params
-        if p.min_p > 0:
-            return "min_p"
-        if p.top_k not in (1, TOP_K_ALL, -1):
-            return f"top_k {p.top_k}"
+        for req in batch.reqs:
+            p = req.sampling_params
+            if p.min_p > 0:
+                return "min_p"
+            if p.top_k not in (1, TOP_K_ALL, -1):
+                return f"top_k {p.top_k}"
         return None
 
     def _length_refusal(self, prefix: int) -> Optional[str]:
@@ -355,7 +390,7 @@ class Gfx1250DSparkRuntime:
                 logger.info("gfx1250 step: a round runs SGLang's path: %s", why)
         self._why[why] += 1
         self.runner.drop_draft()
-        self._rid = None
+        self._rid = self._batch = None
         self._early = None
 
     def decode_round(self, batch, *, on_publish):
@@ -368,10 +403,16 @@ class Gfx1250DSparkRuntime:
                     logger.warning(
                         "gfx1250 step: off, SGLang's path serves decode: %s", why
                     )
+        several = len(batch.reqs) > 1
+        if why is None and several and not self._multi_ok():
+            why = f"{len(batch.reqs)} requests without the glue launches"
         if why is not None:
             self._decline(why)
             return None
         try:
+            if several:
+                return self._round_multi(batch, on_publish)
+            self._batch = None
             return self._round(batch, on_publish)
         except MonoUnsupported as err:  # identical on every rank
             self.off = str(err)
@@ -724,6 +765,255 @@ class Gfx1250DSparkRuntime:
             new_seq_lens=new_seq_lens,
         )
 
+    def _count_accepted(self) -> None:
+        """Adds the accept lengths of the rounds SGLang has read (as ``_first_slot``)."""
+        while self._acc_owed and self.served >= self._acc_owed[0][2] + 2:
+            k, n, _ = self._acc_owed.pop(0)
+            self.multi_acc[n] += int(self.all_acc[k, :n].sum())
+            self.multi_read[n] += n
+
+    def _round_multi(self, batch, on_publish):
+        """A round of several requests: ``_round`` for each of them in the same launches,
+        without its early draft launch. Request q has rows ``6 q .. 6 q + 5`` of the step
+        and row q of the page tables, ring states and lookback."""
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.managers.utils import GenerationBatchResult
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            make_next_draft_input,
+        )
+
+        b, runner = self.binding, self.runner
+        n = len(batch.reqs)
+        rows = n * ROWS
+        draft_input = batch.spec_info
+        bound = (
+            batch.seq_lens_cpu
+            if batch.seq_lens_cpu is not None
+            else draft_input.nxt_kv_lens_cpu
+        )
+        prefix_bound = int(bound.max())
+        why = self._length_refusal(prefix_bound)
+        if why is not None:
+            self._decline(why)
+            return None
+        self._count_accepted()
+        self._early = None
+        rids = [req.rid for req in batch.reqs]
+        slots = [int(req.kv.req_pool_idx) for req in batch.reqs]
+        members = tuple(zip(rids, slots))
+        held = runner.draft_held and members == self._batch
+        if not held:
+            runner.drop_draft()
+        # the first launch of the server has no step to prime from: SGLang's proposal
+        prime = not held and runner._steps > 0
+        batch.seq_lens.record_stream(torch.cuda.current_stream())
+        slots_dev = batch.req_pool_indices
+        ids, positions = self.all_ids[:rows], self.all_positions[:rows]
+        lookback = self.all_lookback[:n]
+        states = {i: t[:n] for i, t in self.all_states.items()}
+        if members != self._batch:
+            for t in states.values():
+                t[:, 0].copy_(slots_dev)
+            self._req_slot = None  # the ring of ``_round``'s one request
+        window, anchor_ids = None, None
+        if not held and not prime:
+            window, anchor_ids = self._proposal_window(batch, n, bound)
+        win_pos = self.all_win_pos[:rows]
+        win_loc = torch.empty(rows, dtype=torch.int64, device=positions.device)
+        self.pages.fill_windows(
+            self.req_to_token,
+            slots_dev,
+            prefix_bound,
+            batch.seq_lens,
+            self.pool.full_to_swa_index_mapping,
+            self.dpool.full_to_swa_index_mapping,
+            win_pos,
+            win_loc,
+        )
+        batch.out_cache_loc = win_loc
+        temps, top_ps = [], []
+        for req in batch.reqs:
+            p = req.sampling_params
+            greedy = p.top_k == 1 or p.temperature == 0.0
+            temps.append(0.0 if greedy else float(p.temperature))
+            top_ps.append(1.0 if greedy else float(p.top_p))
+        kernel_drafts = held or prime
+        proposed = None
+        if held:
+            runner.launch_draft()  # the pages of its block rows are mapped above
+            self.kernel_drafted += 1
+        elif prime:
+            # row 0 of each request at its anchor; the prologue below writes this round's rows
+            torch.sub(win_pos, 1, out=positions)
+            runner.prime_draft(
+                ids,
+                positions,
+                self.all_table_rows[:rows],
+                self.pages,
+                states,
+                lookback,
+                rids,
+                temps,
+                top_ps,
+                draft_input.bonus_tokens,
+            )
+            self.primed += 1
+        else:
+            proposed = self._propose(batch, n, window, anchor_ids)
+        verify_ids = self.all_verify_ids[:n]
+        _round_prologue_multi[(n,)](
+            draft_input.bonus_tokens,
+            runner.draft_ids(n),
+            verify_ids if kernel_drafts else proposed.reshape(-1),
+            win_pos,
+            self.history,
+            slots_dev,
+            verify_ids,
+            ids,
+            positions,
+            lookback,
+            self.history.stride(0),
+            lookback.stride(0),
+            KERNEL_DRAFTS=kernel_drafts,
+            ROWS=ROWS,
+            DEPTH=self.history.shape[1],
+            DEPTH_P2=triton.next_power_of_2(self.history.shape[1]),
+        )
+        runner.step(
+            ids,
+            positions,
+            self.all_table_rows[:rows],
+            self.pages,
+            states,
+            lookback,
+            rids,
+            temps,
+            top_ps,
+            end=prefix_bound + ROWS,
+            kernel_drafts=kernel_drafts,
+        )
+        self._rid, self._batch = None, members
+        tokens, verdict = runner.verify_outputs(n, copy=False)
+        k = self.out_slot % OUT_SLOTS
+        self.out_slot += 1
+        accept_lens, out_tokens = self.all_acc[k, :n], self.all_out[k, :rows]
+        self._acc_owed.append((k, n, self.served))
+        bonus = torch.empty(n, dtype=torch.int64, device=positions.device)
+        new_seq_lens = torch.empty_like(batch.seq_lens)
+        relay = self.relay if new_seq_lens.dtype == torch.int64 else None
+        stop, stamps, stop_dst, stamps_dst = runner.status_slot()
+        _round_epilogue_multi[(n,)](
+            tokens,
+            verdict,
+            batch.seq_lens,
+            accept_lens,
+            out_tokens,
+            bonus,
+            new_seq_lens,
+            self.history,
+            ids,
+            slots_dev,
+            new_seq_lens if relay is None else relay.new_seq_lens,
+            bonus if relay is None else relay.output_tokens,
+            stop,
+            stamps,
+            stop_dst,
+            stamps_dst,
+            self.history.stride(0),
+            ROWS=ROWS,
+            DEPTH=self.history.shape[1],
+            RELAY=relay is not None,
+            NSTOP=stop.numel(),
+            NSTAMP=stamps.numel(),
+            NSTAMP_P2=triton.next_power_of_2(stamps.numel()),
+        )
+        if relay is not None:
+            relay.published_seq_lens = new_seq_lens
+        if on_publish is not None:
+            on_publish(new_seq_lens)
+        self.served += 1
+        self.multi[n] += 1
+        if runner.rank == 0 and (self.served + self.declined) % STATS_ROUNDS == 0:
+            logger.info(
+                "gfx1250 step: %d rounds served (%d on kernel drafts, %d primed), %d "
+                "declined %s; by requests: %s",
+                self.served,
+                self.kernel_drafted,
+                self.primed,
+                self.declined,
+                self._why,
+                ", ".join(
+                    f"{q}: {c} rounds, {self.multi_acc[q] / max(self.multi_read[q], 1):.2f} "
+                    "tokens a request"
+                    for q, c in enumerate(self.multi)
+                    if c
+                ),
+            )
+        next_draft_input = make_next_draft_input(
+            bonus_tokens=bonus, new_seq_lens=new_seq_lens
+        )
+        if relay is not None:
+            relay.published_bonus = next_draft_input.bonus_tokens
+        return GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=out_tokens,
+            accept_lens=accept_lens,
+            block_accept_lens=accept_lens,
+            can_run_cuda_graph=True,
+            next_draft_input=next_draft_input,
+            speculative_num_draft_tokens=ROWS,
+            new_seq_lens=new_seq_lens,
+        )
+
+    def _proposal_window(self, batch, n: int, bound):
+        """The verify window SGLang's proposal reads, and its anchor ids (as its own round)."""
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            alloc_verify_window,
+        )
+
+        b = self.binding
+        anchor_ids = None
+        if b.pull("prepare_inputs_once"):
+            anchor_ids = b.pull("proposer").draft_block_ids_view(
+                bs=n, device=batch.seq_lens.device
+            )
+        window = alloc_verify_window(
+            batch=batch,
+            bs=n,
+            device=b.pull("device"),
+            verify_num_draft_tokens=ROWS,
+            block_pos_offsets=b.pull("block_pos_offsets"),
+            model_runner=b.pull("target_model_runner"),
+            seq_lens_cpu=bound,
+            bonus=(
+                batch.spec_info.bonus_tokens.view(-1)
+                if anchor_ids is not None
+                else None
+            ),
+            anchor_ids=anchor_ids,
+        )
+        return window, anchor_ids
+
+    def _propose(self, batch, n: int, window, anchor_ids) -> torch.Tensor:
+        """SGLang's DSpark proposal: the verify ids ``[n, 6]``."""
+        b = self.binding
+        with b.pull("draft_context")():
+            proposal = b.pull("proposer").propose(
+                batch=batch,
+                draft_input=batch.spec_info,
+                verify_window=window,
+                bs=n,
+                device=b.pull("device"),
+                target_model=b.pull("target_model_runner").model,
+                sampling_info=batch.sampling_info,
+                anchor_prepared=anchor_ids is not None,
+            )
+        if proposal.verify_ids is not None:
+            return proposal.verify_ids
+        return torch.cat(
+            [proposal.draft_block_ids[:, :1], proposal.draft_block.draft_tokens], dim=1
+        )
+
     def _early_bound(self, req, prefix_bound: int) -> Optional[int]:
         """A host bound on the next round's sequence length when SGLang has already
         allocated the next round's rows (its decode-ahead), else None. The same on every
@@ -856,7 +1146,7 @@ class Gfx1250DSparkRuntime:
         """SGLang freed every KV slot: no held draft launch may write into them (an
         early one was issued before, in stream order)."""
         self.runner.drop_draft()
-        self._rid = None
+        self._rid = self._batch = None
         self._early = None
 
 
@@ -961,6 +1251,107 @@ def _round_epilogue(
         row = tl.where(j < DEPTH, old, new)
         tl.debug_barrier()  # every read of the row before any write to it
         tl.store(HIST + k, row, mask=keep)
+
+
+@triton.jit
+def _round_prologue_multi(
+    BONUS,
+    MIDS,
+    VIN,
+    POS_IN,
+    HIST,
+    SLOTS,
+    VIDS,
+    IDS,
+    POS,
+    LOOK,
+    hstride,
+    lstride,
+    KERNEL_DRAFTS: tl.constexpr,
+    ROWS: tl.constexpr,
+    DEPTH: tl.constexpr,
+    DEPTH_P2: tl.constexpr,
+):
+    """``_round_prologue`` for request ``program_id`` of a batch: its rows of every input,
+    its history row ``SLOTS[q]``."""
+    q = tl.program_id(0)
+    r = tl.arange(0, 8)
+    on = r < ROWS
+    at = q * ROWS + r
+    if KERNEL_DRAFTS:
+        mids = tl.load(MIDS + q * (ROWS - 1) + r - 1, mask=on & (r > 0), other=0).to(
+            tl.int64
+        )
+        v = tl.where(r == 0, tl.load(BONUS + q).to(tl.int64), mids)
+        tl.store(VIDS + at, v, mask=on)
+    else:
+        v = tl.load(VIN + at, mask=on, other=0).to(tl.int64)
+    tl.store(IDS + at, v.to(tl.int32), mask=on)
+    tl.store(POS + at, tl.load(POS_IN + at, mask=on, other=0).to(tl.int64), mask=on)
+    hist = HIST + tl.load(SLOTS + q).to(tl.int64) * hstride
+    k = tl.arange(0, DEPTH_P2)
+    h = tl.load(hist + (DEPTH - 1 - k), mask=k < DEPTH, other=0)
+    tl.store(LOOK + q * lstride + k, h.to(tl.int32), mask=k < DEPTH)
+
+
+@triton.jit
+def _round_epilogue_multi(
+    TOK,
+    VERDICT,
+    SEQ,
+    ACC,
+    OUT,
+    BONUS,
+    NEWSEQ,
+    HIST,
+    IDS,
+    SLOTS,
+    RSEQ,
+    RBONUS,
+    STOP,
+    STAMPS,
+    STOP_DST,
+    STAMPS_DST,
+    hstride,
+    ROWS: tl.constexpr,
+    DEPTH: tl.constexpr,
+    RELAY: tl.constexpr,
+    NSTOP: tl.constexpr,
+    NSTAMP: tl.constexpr,
+    NSTAMP_P2: tl.constexpr,
+):
+    """``_round_epilogue`` with ``COMMIT`` for request ``program_id`` of a batch. ``HIST``,
+    ``RSEQ`` and ``RBONUS`` are whole buffers, a row a slot (``SLOTS[q]``); program 0 also
+    writes the STOP area and the stamps to their page-locked slots."""
+    q = tl.program_id(0)
+    slot = tl.load(SLOTS + q).to(tl.int64)
+    r = tl.arange(0, 8)
+    on = r < ROWS
+    acc = tl.load(VERDICT + q).to(tl.int64)
+    t = tl.maximum(tl.load(TOK + q * ROWS + r, mask=on, other=0).to(tl.int64), 0)
+    tl.store(OUT + q * ROWS + r, t, mask=on)
+    tl.store(BONUS + q + r * 0, t, mask=on & (r == acc))
+    tl.store(ACC + q, (acc + 1).to(tl.int32))
+    seq = tl.load(SEQ + q)
+    new = seq + (acc + 1).to(seq.dtype)
+    tl.store(NEWSEQ + q, new)
+    if q == 0:
+        w = tl.arange(0, NSTOP)
+        tl.store(STOP_DST + w, tl.load(STOP + w, volatile=True))
+        c = tl.arange(0, NSTAMP_P2)
+        tl.store(STAMPS_DST + c, tl.load(STAMPS + c, mask=c < NSTAMP), mask=c < NSTAMP)
+    if RELAY:
+        tl.store(RSEQ + slot, new.to(tl.int64))
+        tl.store(RBONUS + slot + r * 0, t, mask=on & (r == acc))
+    hist = HIST + slot * hstride
+    k = tl.arange(0, 8)
+    j = k + acc + 1  # index into (history, then the verify ids)
+    keep = k < DEPTH
+    old = tl.load(hist + j, mask=keep & (j < DEPTH), other=0)
+    ids = tl.load(IDS + q * ROWS + (j - DEPTH), mask=keep & (j >= DEPTH), other=0)
+    row = tl.where(j < DEPTH, old, ids)
+    tl.debug_barrier()  # every read of the row before any write to it
+    tl.store(hist + k, row, mask=keep)
 
 
 @triton.jit

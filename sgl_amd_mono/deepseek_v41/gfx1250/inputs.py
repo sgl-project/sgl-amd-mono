@@ -311,8 +311,8 @@ class SamplingRows:
 
 
 class StepPages:
-    """One request's page tables, int32 `[1, pages]` at fixed addresses (a step graph
-    replays them): the full pool's (`full`: page of position p is entry p >> log2 P,
+    """The requests' page tables, int32 `[requests, pages]` at fixed addresses (a step graph
+    replays them), a row a request in batch order; `fill` and `fill_window` write row 0: the full pool's (`full`: page of position p is entry p >> log2 P,
     the compressed and index caches' too), the SWA pool's (`window`) and, when serving,
     the DSpark draft's SWA pool's (`draft`), from SGLang's `req_to_token` row and each
     pool's full -> SWA location mapping (`P`: SGLang's page size).
@@ -322,11 +322,11 @@ class StepPages:
     are taken from their locations (`out_cache_loc`), which `req_to_token` may not hold
     yet. Pages past the request's end keep stale entries; the kernel reads none."""
 
-    def __init__(self, pages: int, page_size: int, device) -> None:
+    def __init__(self, pages: int, page_size: int, device, requests: int = 1) -> None:
         self.page = page_size
-        self.full = torch.zeros(1, pages, dtype=torch.int32, device=device)
-        self.window = torch.zeros(1, pages, dtype=torch.int32, device=device)
-        self.draft = torch.zeros(1, pages, dtype=torch.int32, device=device)
+        self.full = torch.zeros(requests, pages, dtype=torch.int32, device=device)
+        self.window = torch.zeros(requests, pages, dtype=torch.int32, device=device)
+        self.draft = torch.zeros(requests, pages, dtype=torch.int32, device=device)
 
     def fill(
         self,
@@ -421,6 +421,46 @@ class StepPages:
             WINDOW=True,
         )
 
+    def fill_windows(
+        self,
+        req_to_token: torch.Tensor,
+        slots: torch.Tensor,
+        prefix: int,
+        seq_lens: torch.Tensor,
+        swa_mapping: torch.Tensor,
+        draft_mapping: torch.Tensor,
+        positions: torch.Tensor,
+        locs: torch.Tensor,
+    ) -> None:
+        """`fill_window` for each request of a batch, in one launch: row q from
+        `req_to_token[slots[q]]` at `seq_lens[q]`. `prefix`: a host bound on every
+        length. `positions` and `locs`: `[requests * ROWS]`, request by request."""
+        P = self.page
+        requests = seq_lens.numel()
+        if requests > self.full.shape[0]:
+            raise MonoUnsupported(f"{requests} requests past the page tables")
+        if -(-prefix // P) + 1 >= self.full.shape[1]:
+            raise MonoUnsupported(f"a request of {prefix} tokens past the page tables")
+        blocks = triton.cdiv((prefix + ROWS - 1) // P + 1, FILL_BLOCK)
+        _fill_windows[(blocks * requests,)](
+            req_to_token,
+            slots,
+            seq_lens,
+            swa_mapping,
+            draft_mapping,
+            self.full,
+            self.window,
+            self.draft,
+            positions,
+            locs,
+            blocks,
+            req_to_token.stride(0),
+            self.full.stride(0),
+            P=P,
+            ROWS=ROWS,
+            BLOCK=FILL_BLOCK,
+        )
+
 
 FILL_BLOCK = 256
 
@@ -486,6 +526,56 @@ def _fill_pages(
     tl.store(WIN + i, w, mask=keep)
     if HAS_DRAFT:
         tl.store(DRAFT + i, d, mask=keep)
+
+
+@triton.jit
+def _fill_windows(
+    R2T,
+    SLOTS,
+    SEQ,
+    SWA,
+    DSWA,
+    FULL,
+    WIN,
+    DRAFT,
+    POS,
+    LOC,
+    blocks,
+    rstride,
+    pstride,
+    P: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """`_fill_pages` with `WINDOW` for request `program // blocks` of a batch: the pages
+    below its own length (device), then the pages of its rows."""
+    q = tl.program_id(0) // blocks
+    b = tl.program_id(0) % blocks
+    row = R2T + tl.load(SLOTS + q).to(tl.int64) * rstride
+    seq = tl.load(SEQ + q).to(tl.int64)
+    i = b * BLOCK + tl.arange(0, BLOCK)
+    at = q.to(tl.int64) * pstride + i
+    known = i.to(tl.int64) * P < seq
+    first = tl.load(row + i.to(tl.int64) * P, mask=known, other=0).to(tl.int64)
+    f = _page_of(first, P)
+    w = _page_of(tl.load(SWA + first, mask=known, other=0).to(tl.int64), P)
+    d = _page_of(tl.load(DSWA + first, mask=known, other=0).to(tl.int64), P)
+    hit = i < 0
+    for r in tl.static_range(ROWS):
+        pos = seq + r
+        loc = tl.load(row + pos).to(tl.int64)
+        if b == 0:
+            tl.store(POS + q * ROWS + r, pos)
+            tl.store(LOC + q * ROWS + r, loc)
+        on = i == pos // P
+        hit = hit | on
+        f = tl.where(on, _page_of(loc, P), f)
+        w = tl.where(on, _page_of(tl.load(SWA + loc).to(tl.int64), P), w)
+        d = tl.where(on, _page_of(tl.load(DSWA + loc).to(tl.int64), P), d)
+    keep = known | hit
+    tl.store(FULL + at, f, mask=keep)
+    tl.store(WIN + at, w, mask=keep)
+    tl.store(DRAFT + at, d, mask=keep)
 
 
 def engram_lookback(

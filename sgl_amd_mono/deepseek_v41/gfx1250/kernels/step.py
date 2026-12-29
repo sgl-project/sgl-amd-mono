@@ -176,7 +176,8 @@ MA_OFF, MF_OFF, MC_ZERO, MA_KB, MF_KB, MAL_OFF, _ = _mc_layout(8)
 def configure_mc(TR):
     """(c2) The selection's scratch for a TR-row build: the row slots topk.mc_rows(TR); 8 rows use mchist from byte 0 (c1's
     layout, unchanged), wider builds their own layout past it (the kept anchors of the two layouts never alias)."""
-    global MCBASE, MA_OFF, MF_OFF, MC_ZERO, MA_KB, MF_KB, MAL_OFF
+    global MCBASE, MA_OFF, MF_OFF, MC_ZERO, MA_KB, MF_KB, MAL_OFF, CODE_END_OFF
+    CODE_END_OFF = code_end_off(TR)
     TK.configure(TR)
     hx.set_wide_step(TR > 8)   # (the cold poll back-off applies to wide steps only: TR <= 8 keeps the head's hot polls)
     rows = TK.mc_rows(TR)
@@ -203,6 +204,8 @@ def assert_trace_state(TR):
         bad.append("MCBASE %d" % MCBASE)
     if (MA_OFF, MF_OFF, MC_ZERO, MA_KB, MF_KB, MAL_OFF) != tuple(exp[:6]):
         bad.append("MC layout %r != %r" % ((MA_OFF, MF_OFF, MC_ZERO, MA_KB, MF_KB, MAL_OFF), tuple(exp[:6])))
+    if CODE_END_OFF != code_end_off(TR):
+        bad.append("CODE_END_OFF %d" % CODE_END_OFF)
     if bad:
         raise AssertionError("trace state of the wrong width (tracing TR %d): %s" % (TR, "; ".join(bad)))
 
@@ -623,7 +626,14 @@ assert max(L20_BLK_SLOT, L20_OC_SLOT, MC_OC_SLOT) < MC_SLOTS, "mchist: a slot pa
 assert 2 * TK.OC_BYTES <= TK.MC_LAYER and TK.MC_ROWS * 64 * 4 <= TK.MC_LAYER, "mchist: a slot's ordered / tie counts do not fit its layer"
 assert TK.MC_ROWS * 32 + TK.MC_ROWS * 4 <= TK.MC_CTR, "mchist: a layer's per-row counters (+ the group's tie count) past MC_CTR"
 assert MC_BYTES >= MC_SLOTS * TK.MC_LAYER and MC_ZERO <= MC_BYTES, "mchist: the layout is larger than its allocation"
-CODE_END_OFF = 131024   # cyc scratch: the target / draft launches' end PCs (hx.code_end)
+def code_end_off(TR):
+    """The cyc scratch's 32 B of a TR-row build's code addresses: the target / draft launches' end PCs (hx.code_end), +24 a
+    stage's PC. A slot a width: one launch prefetches its code up to the end the last one recorded, and another width's end
+    is another code object's (the draft's prefetch then ran through unmapped pages: a memory fault). 131024 at TR <= 6."""
+    return 131024 - 32 * ((TR - 1) // 6)
+
+
+CODE_END_OFF = code_end_off(6)   # (configure_mc: the build's)
 L0_MID_KB, L0_MID_ONE_IN = 96, 16   # layer 0's mid-layer L2 code prefetch (target_layer): E4 .. the layer's end (86.5 KB)
 CODE_PF_KB = 160   # the target entry's L2 code prefetch: the layer loop's hot code (layout checked: inside .text)
 

@@ -34,7 +34,6 @@ stamps, the verdict in page-locked memory): no wait, no launch.
 from __future__ import annotations
 
 import collections
-import contextlib
 import importlib
 import logging
 import os
@@ -44,7 +43,7 @@ import numpy as np
 import torch
 
 from . import buffers
-from .config import ROWS_PER_REQ, TP, admission_refusal
+from .config import ROWS_PER_REQ, TP, WIDTHS, admission_refusal
 from .inputs import NGRAM, OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
 from .kernels import dims as D
 from .numa_opt_out import opt_out_of_numa_balancing
@@ -357,21 +356,6 @@ class StepStats:
         return line
 
 
-@contextlib.contextmanager
-def compile_only():
-    """Launcher calls inside compile and keep the binary, and do not launch (FlyDSL reads
-    the switch at every call)."""
-    old = os.environ.get("COMPILE_ONLY")
-    os.environ["COMPILE_ONLY"] = "1"
-    try:
-        yield
-    finally:
-        if old is None:
-            os.environ.pop("COMPILE_ONLY", None)
-        else:
-            os.environ["COMPILE_ONLY"] = old
-
-
 class StepRunner:
     """Args:
     ck: this rank's checkpoint copies (``weights.Checkpoint``).
@@ -539,10 +523,12 @@ class StepRunner:
         )
         # the verify's accepted drafts of the last step, in the page-locked copy of its outputs (slot 0's verdict)
         self._accepted = self.scratch["outh"][
-            2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4
+            2 * SP.OUT_SLOT_BYTES : 2 * SP.OUT_SLOT_BYTES + 4 * D.MAX_REQ
         ].view(torch.int32)
         self._accepted_np = self._accepted.numpy()
-        self._accepted_last = 0  # read once the last target launch is done
+        self._emitted_last = (
+            1  # the last step's tokens, read once its target launch is done
+        )
         self.tables = StepTables(
             self.K,
             ck,
@@ -562,21 +548,27 @@ class StepRunner:
             len(self._prep_keys), dtype=torch.int64, device=self.device
         )
         self._prep_bound = None
-        self._graph: tuple | None = None  # (key, {rotation: the step's CUDA graph})
-        self._seen = None
+        # by the step's rows: (key, {rotation: the step's CUDA graph}), and the last eager step's key
+        self._graph: dict[int, tuple] = {}
+        self._seen: dict[int, tuple] = {}
         # the step event without the system-scope fence (no L2 writeback and invalidate in the
         # window): the host reads page-locked outputs only after SGLang's copy_done, which has it
         self._ev_target = NoFenceEvent()
         self.verify_ready = torch.cuda.Event()
         self.output_stream = torch.cuda.Stream()
         self._steps = 0
+        self._rows = ROWS_PER_REQ  # the last step's rows
         t0 = time.perf_counter()
+        # the rows a step may have: a target and a draft launch each
+        self.widths = WIDTHS
+        self.max_requests = self.widths[-1] // ROWS_PER_REQ
+        self._fast: list = []  # the launchers' compiled functions (``_build``)
         self.launchers = self._build()
-        self._fast: list = [None, None, None]
         self.scratch_mb = sum(t.numel() for t in self.scratch.values()) / 2**20
         self.recv_mb = nbytes / 2**20
         logger.info(
-            "gfx1250 step: built in %.1f s, %.1f MB scratch, %.1f MB receive, pages of %d tokens, %d serve rows%s%s (rank %d)",
+            "gfx1250 step: built %s rows in %.1f s, %.1f MB scratch, %.1f MB receive, pages of %d tokens, %d serve rows%s%s (rank %d)",
+            self.widths,
             time.perf_counter() - t0,
             self.scratch_mb,
             self.recv_mb,
@@ -593,17 +585,19 @@ class StepRunner:
         the first launch and admitted on this device; then every rank waits for the
         others. The kernel's cross-rank polls give up after 2 s: ranks compiling seconds
         apart would time out the first launch."""
+        import flydsl.compiler as flyc
+
         from .code_objects import launcher_code_objects
         from .device_query import blocks_per_cu, code_object_target, entry_symbol
 
         M = self.K["step"]
         built = [
             M.build(
-                ROWS_PER_REQ,
+                rows,
                 self.rank,
                 NL=NL,
                 ndr=NDR,
-                trd=D.DSPARK_W,
+                trd=rows // ROWS_PER_REQ * D.DSPARK_W,
                 part=part,
                 sources=M.SOURCES,
                 kv_rec="fp8",
@@ -611,7 +605,11 @@ class StepRunner:
                 rotate=True,
                 layer_stamps=self._layer_stamps,
             )
-            for part in ("target", "draft")
+            for rows in self.widths
+            for part in (
+                "target",
+                "draft",
+            )  # launchers TARGET, DRAFT, then the next width's
         ]
         look, S = self.tables.lookup, self.scratch
         prep = self.K["prep"].build(
@@ -631,15 +629,15 @@ class StepRunner:
         launchers = (prep, *(b[0] for b in built))
         why = None
         try:
-            with compile_only():
-                prep(
-                    self._ptab.data_ptr(),
-                    ROWS_PER_REQ,
-                    1,
-                    stream=torch.cuda.current_stream(),
-                )
-                for launch in launchers[1:]:
-                    launch(*self._launch_args(), stream=torch.cuda.current_stream())
+            # compiled, not launched. The compiled functions are kept (``_launch``): a
+            # first call would trace its launcher again, seconds of a served round
+            stream = torch.cuda.current_stream()
+            args = [(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream)]
+            args += [(*self._launch_args(), stream)] * (len(launchers) - 1)
+            self._fast = [
+                flyc.compile(launch, *x, compile_only=True)
+                for launch, x in zip(launchers, args)
+            ]
             props = torch.cuda.get_device_properties(self.device)
             binaries = [
                 (elf, entry_symbol(elf), D.CTAS, info["BLOCK"], info["SMEM"], D.CL)
@@ -680,20 +678,14 @@ class StepRunner:
             self._vote.rot,
         )
 
-    def _launch(self, i: int, args: tuple) -> None:
-        """Launcher ``i``. Its first call goes through ``flyc.compile``, which launches it
-        and returns the compiled function called from then on: no signature binding or
-        cache key a call (host time on every call)."""
-        import flydsl.compiler as flyc
+    def _launcher(self, part: int, rows: int) -> int:
+        """The launcher index of a step of ``rows`` rows: ``TARGET`` or ``DRAFT`` of its width."""
+        return part + 2 * self.widths.index(rows)
 
-        fast = self._fast[i]
-        if fast is not None:
-            fast(*args)
-            return
-        fn = flyc.compile(self.launchers[i], *args)
-        if fn is None:
-            raise MonoUnsupported("the step kernel has no compiled launcher")
-        self._fast[i] = fn
+    def _launch(self, i: int, args: tuple) -> None:
+        """Launcher ``i``, through the compiled function ``_build`` kept: no trace,
+        signature binding or cache key a call (host time on every call)."""
+        self._fast[i](*args)
 
     # ------------------------------------------------------------ a step
     def _report_failure(self, stop: list[int]) -> None:
@@ -765,7 +757,7 @@ class StepRunner:
                 "its outputs are invalid"
             )
         self.last_ms = ms
-        line = self._stats.add(int(stamps[0]), ms, self._accepted_last + 1)
+        line = self._stats.add(int(stamps[0]), ms, self._emitted_last)
         if line is not None and self.rank == 0:
             logger.info("gfx1250 step: %s", line)
         return ms
@@ -934,7 +926,7 @@ class StepRunner:
 
         Args:
             input_ids, positions, table_rows: ``[rows]``, as ``inputs.fill_step``.
-            pages: the request's ``inputs.StepPages``.
+            pages: the requests' ``inputs.StepPages`` (a row a request, in batch order).
             state_tables: ratio-2 kv source layer -> ``[requests, 1]`` its ring.
             lookback: ``[requests, depth]`` the tokens before each request's first row.
             req_ids, temperatures, top_ps, seeds: the requests' sampling
@@ -948,10 +940,10 @@ class StepRunner:
         with the same addresses captures them as a CUDA graph, replayed from then on.
         """
         rows = input_ids.numel()
-        if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
+        if rows != len(req_ids) * ROWS_PER_REQ or rows not in self.widths:
             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
         if end is None:
-            end = int(positions[-1]) + 1
+            end = int(positions.max()) + 1
         why = step_refusal(rows, end, pages.full.shape[1])
         if why is not None:
             raise MonoUnsupported(why)
@@ -971,7 +963,9 @@ class StepRunner:
         # the previous preparation launch read the pinned sampling rows before its target
         # launch ran
         self._ev_target.synchronize()
-        self._accepted_last = int(self._accepted_np[0])
+        n = self._rows // ROWS_PER_REQ  # the previous step's requests
+        self._emitted_last = int(self._accepted_np[:n].sum()) + n
+        self._rows = rows
         self.sampling.stage(words)
         vote = self._vote
         vote.begin(tuple(req_ids))
@@ -980,17 +974,16 @@ class StepRunner:
             vote.add(self._lite_host.numpy())
         self._lite_owed = None
 
+        target = self._launcher(TARGET, rows)
+
         def first() -> None:
             self._prepare(rows)
-            self._launch(TARGET, (*self._launch_args(), torch.cuda.current_stream()))
+            self._launch(target, (*self._launch_args(), torch.cuda.current_stream()))
 
-        if self._graph is not None and self._graph[0] == key:
-            self._graph[1][vote.rot].replay()
-        elif (
-            self._seen == key
-            and self._fast[PREP] is not None
-            and self._fast[TARGET] is not None
-        ):
+        graph = self._graph.get(rows)
+        if graph is not None and graph[0] == key:
+            graph[1][vote.rot].replay()
+        elif self._seen.get(rows) == key:
             # the same addresses as the previous eager step: capture, then replay. A key change
             # (another page table or state ring) captures again. Voting: one graph a rotation
             # (the launch's rot argument is baked into it), all of them now, so a later vote
@@ -1002,15 +995,16 @@ class StepRunner:
                 with torch.cuda.graph(graphs[rot], capture_error_mode="thread_local"):
                     first()
             vote.rot = cur
-            self._graph = (key, graphs)
+            self._graph[rows] = (key, graphs)
             logger.info(
-                "gfx1250 step: captured the step graph, %d rotations (rank %d)",
+                "gfx1250 step: captured the step graph of %d rows, %d rotations (rank %d)",
+                rows,
                 len(graphs),
                 self.rank,
             )
             graphs[cur].replay()
         else:
-            self._seen = key
+            self._seen[rows] = key
             first()
         if vote.left > 0:
             # only while the request votes: 1 KB, before the event the next step waits on
@@ -1018,7 +1012,10 @@ class StepRunner:
             self._lite_owed = vote.request
         self._ev_target.record()
         if self.serving:
-            self._draft_pending = (*self._launch_args(), torch.cuda.current_stream())
+            self._draft_pending = (
+                self._launcher(DRAFT, rows),
+                (*self._launch_args(), torch.cuda.current_stream()),
+            )
         # the previous launch's STOP area: after this launch was issued, so the wait is
         # off the GPU's path (a STOP is final, and this launch's outputs are checked at
         # the next step)
@@ -1063,10 +1060,10 @@ class StepRunner:
         reads that step's verdict, positions and taps, and writes its block rows' draft
         KV at the positions past the step's accepted tokens: the caller maps their pages
         (the next step's rows) first."""
-        args, self._draft_pending = self._draft_pending, None
-        if args is None:
+        pending, self._draft_pending = self._draft_pending, None
+        if pending is None:
             return
-        self._launch(DRAFT, args)
+        self._launch(*pending)
         self.sampling.launched()
 
     def prime_draft(
@@ -1091,7 +1088,7 @@ class StepRunner:
         the caller maps the block rows' pages first, and the step passes
         ``kernel_drafts=True``."""
         rows = input_ids.numel()
-        if rows != len(req_ids) * ROWS_PER_REQ or rows != ROWS_PER_REQ:
+        if rows != len(req_ids) * ROWS_PER_REQ or rows not in self.widths:
             raise MonoUnsupported(f"{rows} rows for {len(req_ids)} requests")
         self.drop_draft()
         words = self.sampling.words(req_ids, temperatures, top_ps, seeds)
@@ -1101,9 +1098,13 @@ class StepRunner:
         self.sampling.stage(words)
         self._prepare(rows)
         # what a target launch leaves for its draft launch: accepted drafts, the bonus
-        self.scratch["verdict"].view(torch.int32)[:1].zero_()
-        self.scratch["anc"].view(torch.int32)[:1].copy_(bonus.view(-1)[:1])
-        self._launch(DRAFT, (*self._launch_args(), torch.cuda.current_stream()))
+        n = len(req_ids)
+        self.scratch["verdict"].view(torch.int32)[:n].zero_()
+        self.scratch["anc"].view(torch.int32)[:n].copy_(bonus.view(-1)[:n])
+        self._launch(
+            self._launcher(DRAFT, rows),
+            (*self._launch_args(), torch.cuda.current_stream()),
+        )
         self.sampling.launched()
 
     def drop_draft(self) -> None:
