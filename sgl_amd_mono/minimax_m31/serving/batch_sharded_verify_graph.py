@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any, NamedTuple
+
 import torch
 from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
@@ -21,7 +24,7 @@ from .batch_sharded_verify import (
     WORLD,
 )
 
-SGLANG_REQUIRES = ("kernels/plugin_kernels/megakernel/spec.py", "KVPoolLayout")
+SGLANG_REQUIRES = ("kernels/plugin_kernels/megakernel/spec.py", "DSparkVerification")
 SGLANG_READS = {
     "kernels/ops/sampling/softmax_triton.py": ("temperature_softmax",),
     "kernels/ops/speculative/dspark/dspark_accept.py": (
@@ -42,16 +45,27 @@ def verify_graph_key(bs: int) -> tuple[int, int]:
     return bucket, softmax_temp_split_count(bs * GAMMA)
 
 
+class SimulatedBonus(NamedTuple):
+    """SGLANG_SIMULATE_ACC_LEN for benchmarks. The production kernels all still run;
+    only the published length and its bonus token are replaced."""
+
+    correct_len: torch.Tensor
+    sampler: Any
+    step_seed: Callable[[], int]
+
+    def rank_seed(self, rank: int) -> int:
+        return (self.step_seed() * 1_000_003 + rank * 97 + 1) & 0x7FFFFFFF
+
+
 class LocalVerifyGraphs:
     """The exchange and Markov walk write directly into the captured inputs."""
 
-    def __init__(self, device, bonus_rows=None, bonus_sampler=None):
+    def __init__(self, device, simulated: SimulatedBonus | None = None):
         self.top_p = prepare(top_p.prepare, device, temperature_softmax)
         self.top_p.warm_up()
-        self.bonus_rows = bonus_rows
-        self.bonus_sampler = bonus_sampler
-        if bonus_sampler is not None:
-            bonus_sampler.warm_up()
+        self.simulated = simulated
+        if simulated is not None:
+            simulated.sampler.warm_up()
             self.seed = torch.zeros(1, device=device, dtype=torch.int32)
         self.device = device
         capacity = MAX_BATCH // WORLD
@@ -100,11 +114,11 @@ class LocalVerifyGraphs:
             uniform_samples=self.accept[:n],
             uniform_samples_final=self.final[:n],
         )
-        if self.bonus_sampler is not None:
+        if self.simulated is not None:
             # A forced length changes the bonus row, not the verification.
             # Reuse its distribution here while the graph still owns it.
-            lengths = self.bonus_rows.expand(n)
-            bonus = self.bonus_sampler(target_probs, lengths, self.seed)
+            lengths = self.simulated.correct_len.expand(n)
+            bonus = self.simulated.sampler(target_probs, lengths, self.seed)
         self.lens[:n].copy_(lengths)
         self.bonus[:n].copy_(bonus)
 

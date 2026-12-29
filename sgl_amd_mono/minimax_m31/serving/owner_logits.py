@@ -34,9 +34,7 @@ from .batch_sharded_verify import (
     RequestLayout,
     supports_batch_sharded_verify,
 )
-from .batch_sharded_verify_graph import (
-    LocalVerifyGraphs,
-)
+from .batch_sharded_verify_graph import LocalVerifyGraphs, SimulatedBonus
 
 SGLANG_READS = {
     "srt/distributed/device_communicators/vocab_exchange.py": ("gather_full_logits",),
@@ -125,12 +123,15 @@ def maybe_create_owner(binding, parallel):
         return None
     device = target.lm_head.weight.device
     rows = binding.pull("simulated_correct_len")
-    sampler = None
+    simulated = None
     if rows is not None:
         sampler = optional(sample_rows.prepare, device)
         if sampler is None:
             return None
-    owner = Tp4OwnerLogits(shard.gather.group, device, draft, rows, sampler)
+        simulated = SimulatedBonus(
+            rows, sampler, partial(binding.pull, "simulated_bonus_seed")
+        )
+    owner = Tp4OwnerLogits(shard.gather.group, device, draft, simulated)
     target.logits_processor._m31_owner = owner
     target._m31_verification = owner
     draft._m31_verification = owner
@@ -140,7 +141,7 @@ def maybe_create_owner(binding, parallel):
 class Tp4OwnerLogits:
     """Each rank gathers just its requests, verifies them, then shares the decisions."""
 
-    def __init__(self, group, device, draft, rows, sampler):
+    def __init__(self, group, device, draft, simulated=None):
         self.draft = draft
 
         self.device = device
@@ -159,8 +160,7 @@ class Tp4OwnerLogits:
         )
         group.on_destroy(self.target.close)
         self.target.warm_up()
-        self.bonus_rows = rows
-        self.bonus_sampler = sampler
+        self.simulated = simulated
         self.graphs = None
         self.walk = None
         self.begin_step()
@@ -176,11 +176,12 @@ class Tp4OwnerLogits:
         else:
             self.target_batch = bs
 
-    def init_draft(self):
-        self.target.reset_after_capture()
-        self.graphs = LocalVerifyGraphs(
-            self.device, self.bonus_rows, self.bonus_sampler
-        )
+    def begin_draft_capture(self):
+        """Once the target has captured and before the draft does. Collective. The
+        folded sampler needs the graph inputs first; otherwise the draft runner does."""
+        if self.graphs is None:
+            self.target.reset_after_capture()
+            self.graphs = LocalVerifyGraphs(self.device, self.simulated)
 
     def draft_sampler(
         self,
@@ -196,6 +197,7 @@ class Tp4OwnerLogits:
         """Bind a step to SRT's graph buffers. Decline a width before any launch."""
         if greedy_draft or gamma != GAMMA or not _supports_walk(self.draft):
             return lambda bs: None
+        self.begin_draft_capture()
         head = self.draft.markov_head
         self.walk = prepare(
             draft_walk.prepare,
@@ -341,7 +343,7 @@ class Tp4OwnerLogits:
             )
         )
 
-    def accept(self, layout, ids, draft, info, accept, final, bonus_seed):
+    def accept(self, layout, ids, draft, info, accept, final):
         bs = ids.shape[0]
         # A padded cyclic publication contains padding on every rank. Pull the
         # entire captured rank slice into the capacity-sized input, then replay
@@ -365,8 +367,8 @@ class Tp4OwnerLogits:
                 layout.draft.counts,
                 self.graphs.draft[:n].flatten(0, 1),
             )
-        if bonus_seed is not None and n:
-            self.graphs.seed.fill_(bonus_seed)
+        if self.simulated is not None and n:
+            self.graphs.seed.fill_(self.simulated.rank_seed(self.rank))
         owned = layout.local
         lengths, bonus = self.graphs.replay(
             bs,

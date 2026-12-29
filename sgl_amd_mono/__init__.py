@@ -278,7 +278,7 @@ def _model_forward_api():
         ):
             raise
         return None
-    return providers if hasattr(providers, "KVPoolLayout") else None
+    return providers if hasattr(providers, "DSparkVerification") else None
 
 
 _FORWARD_HOOK_INSTALLED = False

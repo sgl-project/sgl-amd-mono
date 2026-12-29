@@ -99,9 +99,10 @@ Use `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8` to keep the ordinary SGLang
 weight and cache layouts. Omit the speculative flags for ordinary decoding.
 
 The entry point registers one `MegakernelSpec` for each supported model
-architecture on ROCm. The loader hook prepares the target and draft classes.
-SGLang calls the same builder on both workers and captures the provider's
-transformer body for breakable prefill graphs.
+architecture on ROCm. Its hooks prepare the target and draft classes, select
+SGLang's packed NVFP4 pool for the target and install the packed attention
+backends. SGLang calls the same builder on both workers and captures the
+provider's transformer body for breakable prefill graphs.
 
 The [serving code](sgl_amd_mono/minimax_m31/serving) calls the
 [model-local operators](sgl_amd_mono/minimax_m31/ops) directly. An optional

@@ -22,7 +22,10 @@ SGLANG_READS = {
         "Requirements",
         "Step",
     ),
-    "srt/plugins/hook_registry.py": ("plugin_hook",),
+    "srt/plugins/hook_registry.py": ("HookType", "plugin_hook"),
+    "srt/configs/model_config.py": ("uses_minimax_m3_packed_nvfp4_kv",),
+    "srt/layers/attention/attention_registry.py": ("attn_backend_wrapper",),
+    "srt/model_loader/loader.py": ("get_model_architecture",),
     "srt/arg_groups/model_overrides/minimax_m3_hip.py": ("is_m31_quark_export",),
     "srt/kernel_plugins/amd/binding.py": ("device_isa", "features_in_use"),
     "srt/models/minimax_m3.py": (
@@ -95,6 +98,8 @@ def config_disable_reasons(cfg, hf_config):
         from .settings import packed_disable_reasons
 
         reasons.extend(packed_disable_reasons(cfg))
+        if text.num_key_value_heads % cfg.tp_size:
+            reasons.append("packed NVFP4 KV requires whole local KV heads")
     if fmt not in ("auto", "fp8", "nvfp4"):
         reasons.append(f"unsupported MiniMax KV format {fmt!r}")
     if cfg.cuda_graph_config.decode.backend not in ("full", "disabled"):
@@ -331,11 +336,6 @@ class DraftForward(_Forward):
             raise RuntimeError("the packed MiniMax draft loader was not installed")
         self.model = model
 
-        if getattr(model, "_m31_draft_ready", False):
-            from .serving.draft_attention import wrap
-
-            self.wrap_attention_backend = wrap
-
     @torch.no_grad()
     def forward(
         self,
@@ -386,19 +386,26 @@ def build(model, hf_config, context):
     )
     built = forward(model)
     if hasattr(model.model, "_m31_sp"):
-        from .kv import packed_layout
-        from .serving.attention import wrap
-
-        built.pool_layout = packed_layout(hf_config)
-        built.wrap_attention_backend = wrap
         built.dspark_runtime = "sgl_amd_mono.minimax_m31.serving.runtime:DSparkRuntime"
     elif _packed_requested():
         raise RuntimeError("the packed MiniMax checkpoint loader was not installed")
     return built
 
 
-def loader_hooks():
-    from sglang.srt.plugins.hook_registry import plugin_hook
+def _attention_wrap(model):
+    """The packed attention backend of a model our loader prepared, else None."""
+    if getattr(model, "_m31_draft_ready", False):
+        from .serving.draft_attention import wrap
+    elif hasattr(getattr(model, "model", None), "_m31_sp"):
+        from .serving.attention import wrap
+    else:
+        return None
+    return wrap
+
+
+def register_hooks():
+    """Load packed weights, then give the target packed KV and both models our attention."""
+    from sglang.srt.plugins.hook_registry import HookType, plugin_hook
 
     @plugin_hook("sglang.srt.model_loader.loader.get_model_architecture")
     def select(result, model_config):
@@ -410,6 +417,20 @@ def loader_hooks():
         }:
             return result
         return model_class(cls, draft=model_config.is_draft_model), name
+
+    # SGLang picks the target's pool class and its bytes per token from this one
+    # answer. It reads the quantization name, which the Quark checkpoint does not set.
+    @plugin_hook("sglang.srt.configs.model_config.uses_minimax_m3_packed_nvfp4_kv")
+    def packed_kv(result, quantization, *, speculative_algorithm):
+        return result or _packed_requested()
+
+    @plugin_hook(
+        "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
+        HookType.AROUND,
+    )
+    def attention(original, runner, backend):
+        wrap = _attention_wrap(getattr(runner, "model", None))
+        return (original if wrap is None else wrap)(runner, backend)
 
 
 def _spec():
@@ -446,7 +467,7 @@ def _spec():
         model_disable_reasons=model_disable_reasons,
         build=build,
         prefill_graph=True,
-        register_hooks=loader_hooks,
+        register_hooks=register_hooks,
     )
 
 

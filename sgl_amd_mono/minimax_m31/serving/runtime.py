@@ -13,7 +13,15 @@ from sglang.srt.runtime_context import get_parallel
 
 from .owner_logits import maybe_create_owner
 
+SGLANG_REQUIRES = ("kernels/plugin_kernels/megakernel/spec.py", "DSparkVerification")
 SGLANG_READS = {
+    "srt/kernel_plugins/nvidia/dspark_runtime_binding.py": (
+        '"decode_graph_allowed"',
+        '"simulate_acc_greedy"',
+        '"simulated_bonus_seed"',
+        '"simulated_correct_len"',
+        '"verify_epilogue"',
+    ),
     "srt/model_executor/runner/decode_cuda_graph_runner.py": ("DecodeCudaGraphRunner",),
     "srt/runtime_context.py": ("get_parallel",),
 }
@@ -40,6 +48,18 @@ class VerifyRunner(DecodeCudaGraphRunner):
         return super()._process_output_after_replay(output, forward_batch)
 
 
+class DraftRunner(VerifyRunner):
+    """The draft captures last, so its runner also captures the verification graphs."""
+
+    def __init__(self, model_runner, *args, **kwargs):
+        owner = getattr(model_runner.model, "_m31_verification", None)
+        if owner is not None:
+            owner.begin_draft_capture()
+        super().__init__(model_runner, *args, **kwargs)
+        if owner is not None:
+            owner.finish_capture()
+
+
 class DSparkRuntime:
     """Bind before either graph captures. Keep SRT's proposal and commit order."""
 
@@ -55,10 +75,11 @@ class DSparkRuntime:
             "verify_planner",
             "simulate_acc_greedy",
             "simulated_correct_len",
+            "simulated_bonus_seed",
         }
     )
     target_graph_runner = VerifyRunner
-    draft_graph_runner = VerifyRunner
+    draft_graph_runner = DraftRunner
 
     def __init__(self, binding, built):
         parallel = get_parallel()
