@@ -21,6 +21,7 @@ from sgl_amd_mono.common.ops import (
     rsrc,
 )
 from sgl_amd_mono.common.plan import THREADS, WAVES
+from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 
 ROWS = 16
 KCH = 128
@@ -64,9 +65,10 @@ def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0, nbytes=None):
     return out
 
 
-def mfmas(lane, wave, xl, xrow, k, s, ops):
-    """``loads``' operands against token rows 0 .. s - 1 of the LDS rows ``xl``
-    (``xrow`` bf16 a row) -> this wave's 16x16 accumulator."""
+def mfmas(lane, wave, xl, xrow, k, s, ops, fmt=wfmt.BF16):
+    """``loads``' operands (bf16, or FP8 in ``fmt`` as ``wfmt.fp8_loads`` gives them)
+    against token rows 0 .. s - 1 of the LDS rows ``xl`` (``xrow`` bf16 a row) -> this
+    wave's 16x16 accumulator."""
     per, n = chunks(k)
     g = lane // ROWS
     t = fx.min(lane % ROWS, s - 1)
@@ -87,7 +89,7 @@ def mfmas(lane, wave, xl, xrow, k, s, ops):
                     [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
                 )
             acc = mfma_bf16(
-                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
+                wfmt.operand(fmt=fmt, w=ops[i][q]), xb.bitcast(fx.BFloat16), acc
             )
     return acc
 
@@ -103,11 +105,12 @@ def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0):
     ``src`` -> LDS (``xrow`` a row), 16 B a lane."""
     ldk = k if ldk is None else ldk
     words = s * k // 8
-    for i in range_constexpr((words + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, words - 1)
-        t = e // (k // 8)
-        kk = e % (k // 8) * 8
-        v = fx.Vector(
+    rounds = (words + THREADS - 1) // THREADS
+    es = [fx.min(tid + THREADS * i, words - 1) for i in range(rounds)]
+    tk = [(e // (k // 8), e % (k // 8) * 8) for e in es]
+    # every round's load before any LDS store, so none waits for an earlier one
+    vs = [
+        fx.Vector(
             bo.buffer_load(
                 rsrc(src),
                 (t * ldk + k0 + kk) // 2,
@@ -116,8 +119,12 @@ def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0):
                 cache_modifier=cm,
             )
         )
+        for t, kk in tk
+    ]
+    for i in range_constexpr(rounds):
+        t, kk = tk[i]
         if tid + THREADS * i < words:
-            fx.ptr_store(v, xl + (t * xrow + kk) // 2)
+            fx.ptr_store(vs[i], xl + (t * xrow + kk) // 2)
     gpu.barrier()
 
 

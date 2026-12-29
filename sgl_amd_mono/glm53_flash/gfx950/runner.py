@@ -8,7 +8,6 @@ holding its weights; the tail launch's op."""
 
 from __future__ import annotations
 
-import inspect
 import os
 from functools import partial
 from pathlib import Path
@@ -17,18 +16,23 @@ from typing import Optional, Union
 import msgspec
 import torch
 
+from sgl_amd_mono.common.precompile import compile_only
+
 from .config import HC_MULT, HIDDEN, KPOOL, VOCAB
 from .layout import DSA_TAB, ROW_WORDS, STEP_TAB
 
 
 class FlashFfnWeights(msgspec.Struct, frozen=True):
     """One layer's MoE-side tensors as the kernel reads them; ``*_sh_*`` is the
-    shared expert, a slice of the routed tensors or a packed copy."""
+    shared expert, a slice of the routed tensors, the unfused tensors or a packed
+    copy."""
 
     w_r: torch.Tensor  # router [288, HIDDEN] bf16, packed in 16 x 64 MFMA tiles
     bias: torch.Tensor  # [288] f32
-    w_ug: torch.Tensor  # routed gate | up, MXFP4 bytes in AITER's (16, 16) shuffle
-    s_ug: torch.Tensor  # their E8M0 scales, AITER's e8m0_shuffle
+    # routed gate | up in AITER's (16, 16) shuffle: MXFP4 bytes, or FP8 E4M3 (``fp8``)
+    w_ug: torch.Tensor
+    # their scales: E8M0 in AITER's e8m0_shuffle, or f32 128 x 128 blocks
+    s_ug: torch.Tensor
     w_dn: torch.Tensor
     s_dn: torch.Tensor
     w_sh_ug: torch.Tensor
@@ -39,6 +43,7 @@ class FlashFfnWeights(msgspec.Struct, frozen=True):
     hc_scale: torch.Tensor  # [3] f32
     hc_base: torch.Tensor  # [24] f32
     g_norm: torch.Tensor  # [HIDDEN] bf16: post_attention_layernorm
+    fp8: bool = False
 
 
 class FlashDenseWeights(msgspec.Struct, frozen=True):
@@ -133,10 +138,10 @@ class FlashDsaWeights(msgspec.Struct, frozen=True):
 
 
 class FlashDsaCaches(msgspec.Struct, frozen=True):
-    """One sparse-attention layer's SGLang caches: the bf16 MLA latent cache
-    [slots, row] (``row`` >= 512 elements), the uint8 index cache [index pages,
-    64 pools x 132 B] (the pools' FP8 values in 16-pool x 16-byte tiles, then their
-    f32 scales), and the bf16 kpool k and gate rings [request slots, 4, 128]."""
+    """One sparse-attention layer's SGLang caches: the MLA latent cache [slots, row]
+    (``row`` >= 512 elements; bf16 or raw per-tensor E4M3), the uint8 index cache
+    [index pages, 64 pools x 132 B] (the pools' FP8 values in 16-pool x 16-byte tiles,
+    then their f32 scales), and the bf16 kpool k and gate rings [request slots, 4, 128]."""
 
     kv_cache: torch.Tensor
     idx_cache: torch.Tensor
@@ -145,11 +150,12 @@ class FlashDsaCaches(msgspec.Struct, frozen=True):
 
 
 class FlashKdaState(msgspec.Struct, frozen=True):
-    """One KDA layer's decode state: bf16 conv state [slots, 3, 3P] and f32
-    recurrent state [slots, H, 128 (v), 128 (k)], slot strides in elements. A verify
-    launch also writes SGLang's verify scratch: the f32 recurrent state
-    [rows, steps, H, 128, 128] and the bf16 conv window [rows, steps, 3, 3P] after
-    each draft token (a scratch row a request, its batch position)."""
+    """One KDA layer's decode state: bf16 conv state [slots, 3, 3P] and f32 (bf16
+    with ``FlashBuild.state_bf16``) recurrent state [slots, H, 128 (v), 128 (k)],
+    slot strides in elements. A verify launch also writes SGLang's verify scratch:
+    the recurrent state [rows, steps, H, 128, 128], in the recurrent state's dtype,
+    and the bf16 conv window [rows, steps, 3, 3P] after each draft token (a scratch
+    row a request, its batch position)."""
 
     conv_state: torch.Tensor
     rec_state: torch.Tensor
@@ -165,15 +171,6 @@ IDX_BT_GROUP = INDEX_BLOCK_POOLS * KPOOL // PAGE_TOKENS
 # the KDA launch arguments: the attention-side mHC and KDA weights, the state
 # and its indices and strides, the verify scratch and its strides
 KDA_ARGS = 21
-
-
-def compile_only(launch) -> None:
-    """Build the launcher without dispatching its kernels."""
-    # AITER probes the GPU when imported; test/unit imports this module on CPU
-    from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    _preload_compiled(launch, *([0] * len(names)), torch.cuda.current_stream())
 
 
 def ensure_writable_flydsl_cache() -> None:
@@ -290,6 +287,8 @@ class FlashLayerOp:
             raise ValueError(
                 f"dense weights (shuffled {weights.shuffled}) on another runtime"
             )
+        if isinstance(weights, FlashFfnWeights) and weights.fp8 != key.expert_fp8:
+            raise ValueError(f"experts (fp8 {weights.fp8}) on another runtime")
         if (embedding is None) == key.tokens:
             raise ValueError(
                 "a launch from the tokens needs the embedding, and only it"
@@ -464,11 +463,22 @@ class FlashLayerOp:
             n = step["ids"].shape[0] if self.embedding is not None else S
             _check("state_idx", state_idx, (n,), torch.int32)
             k = self.kda
+            rec_dtype = torch.bfloat16 if self.rt.key.state_bf16 else torch.float32
+            if state.rec_state.dtype != rec_dtype:
+                raise ValueError(
+                    f"this launch was built for a {rec_dtype} KDA state, got "
+                    f"{state.rec_state.dtype}"
+                )
             inter = [0, 0, 0, 0]
             if self.rt.key.verify > 1:
                 ir, ic = state.inter_rec, state.inter_conv
                 if ir is None or ic is None:
                     raise ValueError("a verify launch needs the verify scratch")
+                if ir.dtype != rec_dtype:
+                    raise ValueError(
+                        f"this launch was built for a {rec_dtype} verify scratch, "
+                        f"got {ir.dtype}"
+                    )
                 inter = [p(ir), p(ic), ir.stride(0), ic.stride(0)]
             kda_args = [
                 *map(p, (k.hc_fn, k.hc_scale, k.hc_base, k.g_norm, k.w_in, k.w_fb)),

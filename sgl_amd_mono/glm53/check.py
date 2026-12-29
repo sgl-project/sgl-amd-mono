@@ -328,7 +328,16 @@ REPORTED = {
         "topk_own",
         "topk_exact",
     ),
-    "dense": ("attn", "mlp_in", "mid", "x", "x_vs_fp32", "stock_vs_fp32", "excess"),
+    "dense": (
+        "attn",
+        "attn_long",
+        "mlp_in",
+        "mid",
+        "x",
+        "x_vs_fp32",
+        "stock_vs_fp32",
+        "excess",
+    ),
     "head": ("logits", "logits_vs_fp32", "stock_vs_fp32", "normed", "top1"),
     # the MTP draft's NextN layer (as ``layer``) and its entry, seed and tokens
     "nextn": (
@@ -351,6 +360,8 @@ REPORTED = {
     ),
 }
 METRICS = ("cosine", "rel", "max_abs", "agree")
+# past this many keys (8 times the top-k's) a row's top-k leaves most of them out
+LONG_KEYS = 16384
 
 
 def _bounds(where: str, values: dict) -> None:
@@ -486,8 +497,16 @@ def _pairs_raw_f32(runtime, name: str, n: int) -> torch.Tensor:
 def launch_o_proj(op, S: int) -> torch.Tensor:
     """A launch's o_proj output, f32 [S, HIDDEN]: every rank's bf16 partial in its
     symmetric buffer (the slot of this launch's parity), summed in rank order as the
-    launch sums them. Read before the step advances."""
+    launch sums them. Through owner ranks only a 32-column tile's owner holds its
+    partials: each rank sums the tiles it owns and the TP group adds them up. Read
+    before the step advances."""
+    from sglang.srt.distributed.communication_op import (
+        tensor_model_parallel_all_reduce,
+    )
+
     from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.layout import peer_two_shot
+    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
 
     rt = op.rt
     slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
@@ -498,12 +517,27 @@ def launch_o_proj(op, S: int) -> torch.Tensor:
     total = torch.zeros(S, HIDDEN, device=parts.device)
     for part in parts[:, :S].float():
         total += part
+    if peer_two_shot(rt.width, rt.key.tp):
+        tile = torch.arange(HIDDEN, device=total.device) // ROW_TILE
+        total = torch.where(tile % rt.key.tp == rt.rank, total, 0.0)
+        total = tensor_model_parallel_all_reduce(total.contiguous())
     return total
 
 
-def dense(L, op, ref: dict, out: torch.Tensor, S: int) -> None:
+def attn_values(o: torch.Tensor, ref: torch.Tensor, positions: torch.Tensor) -> dict:
+    """A dense launch's o_proj output against SGLang's, the rows of more than
+    ``LONG_KEYS`` keys apart from the others."""
+    long = positions >= LONG_KEYS
+    return {
+        f"dense.{name}.rel": _rel(o[rows], ref[rows])
+        for name, rows in (("attn", ~long), ("attn_long", long))
+        if rows.any()
+    }
+
+
+def dense(L, op, ref: dict, out: torch.Tensor, positions: torch.Tensor) -> None:
     """A dense launch's attention: its o_proj output against SGLang's
-    (``dense.attn.rel``). Its MLP: its input (the post-attention norm of its FFN input)
+    (``attn_values``). Its MLP: its input (the post-attention norm of its FFN input)
     against SGLang's MLP's input in ``ref`` (``dense.mlp_in.rel``), its mid against an
     f32 gate | up on its own FP8 activations (``dense.mid.rel``), its output (output
     minus FFN input) against the f32 down projection of its own quantized mid
@@ -518,7 +552,7 @@ def dense(L, op, ref: dict, out: torch.Tensor, S: int) -> None:
     )
     from sglang.srt.runtime_context import get_parallel
 
-    runtime, mlp = op.rt, L.module.mlp
+    runtime, mlp, S = op.rt, L.module.mlp, len(positions)
     o_ref = ref["o_proj"]
     if not L.module.self_attn.o_proj.reduce_results:
         o_ref = tensor_model_parallel_all_reduce(o_ref.contiguous())
@@ -560,7 +594,7 @@ def dense(L, op, ref: dict, out: torch.Tensor, S: int) -> None:
             stock = tensor_model_parallel_all_reduce(stock.contiguous())
     mine = out.float() - a.float()
     values = {
-        "dense.attn.rel": _rel(launch_o_proj(op, S), o_ref),
+        **attn_values(launch_o_proj(op, S), o_ref, positions),
         "dense.mlp_in.rel": _rel(x.to(torch.bfloat16), ref["mlp_in"]),
         "dense.x_vs_fp32.rel": _rel(mine, f32),
         "dense.stock_vs_fp32.rel": _rel(stock, f32),

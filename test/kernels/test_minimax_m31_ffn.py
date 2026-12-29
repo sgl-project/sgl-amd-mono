@@ -136,6 +136,19 @@ def _native_oproj(attn, w):
     return ((q.float() @ w.oproj.float().T) * xs * w.wos.T).bfloat16()
 
 
+def _rounding_misses(got, q, xs, w, rounds=256):
+    """How many elements of bf16 ``got`` are NaN or further from the exact o_proj
+    product of the quantized rows, (q @ w.T) * xs * ws in f64, than half their bf16 ulp
+    plus ``rounds`` f32 roundings of a partial sum (2^-24 sum_k |q_k w_k| xs ws each):
+    the bound for any f32 order of the K products and the two scale multiplies with at
+    most ``rounds`` roundings on a product's path."""
+    qd, wd, g = q.double(), w.oproj.double(), got.double()
+    sc = xs.double() * w.wos.double().T
+    slack = rounds * 2.0**-24 * (qd.abs() @ wd.abs().T) * sc
+    half_ulp = torch.ldexp(torch.ones_like(g), torch.frexp(g).exponent - 9) * (g != 0)
+    return int(((qd @ wd.T) * sc - g).abs().le(slack + half_ulp).logical_not().sum())
+
+
 def _native_norm(part, residual, weight):
     total = part.float() + residual.float()
     var = total.pow(2).mean(-1, keepdim=True)
@@ -241,16 +254,26 @@ def test_ffn_stages_match_native(weights, s):
 
 
 @pytest.mark.parametrize("s", [8, 16])
-def test_o_proj_is_sglangs_to_the_bit(weights, s):
-    """The launch's o_proj partial is SGLang's decode-sized o_proj on the rowwise-FP8
-    copy (``apply_fp8_ptpc_linear``) bit for bit."""
-    from sglang.srt.layers.quantization.fp8_utils import apply_fp8_ptpc_linear
+def test_o_proj_is_sglangs_to_rounding(weights, s):
+    """The launch's o_proj partial against SGLang's (``apply_fp8_ptpc_linear`` on the
+    rowwise-FP8 weight: AITER's per-token FP8 quant, then ``gemm_a8w8_bpreshuffle``,
+    which runs the kernel AITER's tables pick for the shape; SGLang's
+    ``smallm_fp8_gemm`` has no config for (N, K) = (HIDDEN, ATTN_K)). That kernel sums
+    K and applies the two scales in its own f32 order, which need not be the launch's,
+    so the two can round to different bf16: each must be the exact product to within
+    its bf16 rounding and 256 f32 roundings of a partial sum (``_rounding_misses``)."""
+    import aiter
 
     r = _run(weights, s)
-    want = apply_fp8_ptpc_linear(
-        input=r.attn, weight=weights.wo, weight_scale=weights.wos, bias=None
+    q, xs = aiter.per_token_quant_hip(r.attn, quant_dtype=aiter.dtypes.fp8)
+    want = aiter.gemm_a8w8_bpreshuffle(
+        q, weights.wo, xs, weights.wos, dtype=torch.bfloat16
     )
-    assert torch.equal(r.part, want)
+    misses = (
+        _rounding_misses(r.part, q, xs, weights),
+        _rounding_misses(want, q, xs, weights),
+    )
+    assert misses == (0, 0), (misses, int((r.part != want).sum()))
 
 
 _STALLED_LAUNCH = """

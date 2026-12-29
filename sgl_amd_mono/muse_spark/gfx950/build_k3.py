@@ -7,12 +7,13 @@ context)."""
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
+from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr
-from flydsl.expr.typing import Int32, Int64
+from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.epoch import kernel_symbol
-from sgl_amd_mono.common.ops import peer_bases
+from sgl_amd_mono.common.ops import peer_bases, read_lane_i32, rsrc
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
 from sgl_amd_mono.muse_spark.gfx950 import compat
@@ -47,6 +48,30 @@ class K3Build(msgspec.Struct, frozen=True):
     defer_k1: bool = False  # the boundary publishes a token's two norm scalars (``k3_nscal``) for the next K1
     xq_pre: bool = False  # the expert input's MXFP4 blocks come from K2 (``xinq`` arg), staged once for every token
     ug_dyn: bool = False  # the ug items past each CTA's first from a launch-wide queue (``k3_ugq``; merged + xq_pre)
+    bf16_exp: bool = False  # bf16 experts in place (layers 0 and 61: w13 [E, 2I, H], w2 [E, H, I] bf16)
+
+
+class _LazyPeers:
+    """Every rank's region ``off`` of the peer buffers (``preg``), the base read at the
+    use from the table loaded a 32-bit half a lane at K3's entry (``k3_context``): its
+    round trip is never waited for at the entry (the users, the fin / unpool pushes,
+    run long after it landed)."""
+
+    def __init__(self, pv, npes, off, region):
+        self.pv, self.npes, self.off, self.region = pv, npes, off, region
+
+    def __len__(self):
+        return self.npes
+
+    def __getitem__(self, p):
+        assert isinstance(p, int) and 0 <= p < self.npes, p
+        lo = read_lane_i32(self.pv, 2 * p)
+        hi = read_lane_i32(self.pv, 2 * p + 1)
+        base = (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo))
+        return preg(base, self.off, self.region)
+
+    def __iter__(self):
+        return (self[p] for p in range(self.npes))
 
 
 def k3_context(
@@ -68,8 +93,31 @@ def k3_context(
     s, npes = key.tokens, key.npes
     tid = fx.thread_idx.x
     mb = Mailbox(tag)
-    bases = peer_bases(peers, npes)
-    ffn_off, unp_off = sym_layout["ffn"][0], sym_layout["unp"][0]
+    unp_name = "unp" if key.defer_k1 else "unp_zs"
+    ffn_off, unp_off, bnd_st_off = (
+        sym_layout["ffn"][0],
+        sym_layout[unp_name][0],
+        sym_layout["bnd_st"][0],
+    )
+    bnd64 = ffn.is_bnd_64(s, npes, key.defer_k1, key.fp8_unpool)
+    if not key.tpx and 2 * npes <= 64:
+        # the peer bases a lane each, read at their use; lane i: word i of the bases table (no wait here: see ``_LazyPeers``)
+        pv = fx.Int32(
+            bo.buffer_load(
+                rsrc(peers),
+                fx.min(tid % 64, fx.Int32(2 * npes - 1)),
+                vec_width=1,
+                dtype=T.i32,
+            )
+        )
+        peer_ffn = _LazyPeers(pv, npes, ffn_off, "ffn")
+        peer_unp = _LazyPeers(pv, npes, unp_off, unp_name)
+        peer_bnd_st = _LazyPeers(pv, npes, bnd_st_off, "bnd_st")
+    else:
+        bases = peer_bases(peers, npes)
+        peer_ffn = [preg(base, ffn_off, "ffn") for base in bases]
+        peer_unp = [preg(base, unp_off, unp_name) for base in bases]
+        peer_bnd_st = [preg(base, bnd_st_off, "bnd_st") for base in bases]
     c = {
         "S": s,
         "W": npes,
@@ -89,22 +137,31 @@ def k3_context(
         "put_bf": mb.put_bf,
         "put_words": mb.put_words,
         "poll": mb.poll,
+        "poll_masked": mb.poll_masked,
+        "poll_issue": mb.poll_issue,
+        "poll_wait": mb.poll_wait,
+        "tag": tag,
         "args": args,
         "rank": rank,
         "last": key.last,
         "trace_on": key.trace,
         "layer": layer,
         "fp8_unpool": key.fp8_unpool,
-        "bases": ffn.k3_bases(s, npes),
+        "bnd64": bnd64,
+        "bases": ffn.k3_bases(s, npes, bnd64),
         "ar_parts": ffn.ar_parts(s),
         "own_ffn": preg(sym, ffn_off, "ffn"),
-        "own_unp": preg(sym, unp_off, "unp"),
-        "peer_ffn": [preg(base, ffn_off, "ffn") for base in bases],
-        "peer_unp": [preg(base, unp_off, "unp") for base in bases],
+        "own_unp": preg(sym, unp_off, unp_name),
+        "own_bnd_st": preg(sym, bnd_st_off, "bnd_st"),
+        "peer_ffn": peer_ffn,
+        "peer_unp": peer_unp,
+        "peer_bnd_st": peer_bnd_st,
         "tpx": key.tpx,
         "defer_k1": key.defer_k1,
         "xq_pre": key.xq_pre,
         "ug_dyn": key.ug_dyn,
+        "bf16_exp": key.bf16_exp,
+        "ring": lds.ring.ptr,
         "start_of": lds.start_of.ptr,
     }
     if key.tpx:
@@ -153,13 +210,15 @@ def build_k3(key: K3Build):
         d=int(key.defer_k1),
         xq=int(key.xq_pre),
         u=int(key.ug_dyn),
+        **({"bf": 1} if key.bf16_exp else {}),
+        **({"b64": 1} if ffn.is_bnd_64(S, npes, key.defer_k1, key.fp8_unpool) else {}),
     )
     keyed = key_tuple(key, SOURCES)
     fault_site, fault_after = key.fault_site, key.fault_after
     layout = ffn.k3_scratch_layout()
     sym_layout = ffn.k3_sym_layout(npes)
     sym_bytes = scratch_bytes(sym_layout)
-    Lds = ffn.k3_lds(S)
+    Lds = ffn.k3_lds(S, bf16_exp=key.bf16_exp)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k3(

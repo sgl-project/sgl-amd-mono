@@ -28,20 +28,38 @@ PINNED = {
         "e35d07d1e2292cff",
         "_Built.forward",
     ),
+    # SGLang a841149815: the multimodal sequence-parallel gather also needs
+    # pp world size 1 and embeds; routed steps never take that branch
     ("KimiK3LinearForCausalLM", "forward"): (
-        "e30a51aa0f01f5a0",
+        "888cd7741f789536",
         "_Built.language_forward",
     ),
+    # SGLang #52503 changed only a comment here; the prefix capture stream it adds is
+    # in _dspark_capture_stream, which _Built._backbone calls
     ("KimiK3LinearModel", "forward"): (
-        "9a6d94921969be24",
+        "a9385e183bdc3ce5",
         "_Built._backbone",
     ),
+    # SGLang #54827 and #57134 changed only the DWDP hooks (on_attn_end, then the
+    # _kda_dwdp -> _dense_dwdp rename); _Built._layer does not reproduce them
+    # SGLang #54663: only the DWDP hooks again (shared-expert DWDP on pure-TP prefill)
     ("KimiK3DecoderLayer", "forward"): (
-        "04f140797269349c",
+        "e35e8f7cc99c5b6a",
         "_Built._layer",
     ),
+    # SGLang #56850 changed only the sequence-parallel gather, which decode and
+    # verify never run
+    # SGLang #54663: an after_gather DWDP hook, None unless DWDP is on
     ("KimiK3DecoderLayer", "_run_self_attn"): (
-        "d0d26643498322e1",
+        "b1a68fb6aa0e511f",
+        "_Built._pre_o_proj",
+    ),
+    # what _run_self_attn runs outside a sequence-parallel prefill
+    ("KimiK3DecoderLayer", "_attend"): (
+        # SGLang #53323 ends it with an NPU-only KV prefetch (a no-op on ROCm)
+        # SGLang #48371: the idle skip also reads _original_forward_mode, which only
+        # prepare_mlp_sync_batch sets; the spec refuses mlp-sync
+        "2502f3af841cdb7a",
         "_Built._pre_o_proj",
     ),
 }

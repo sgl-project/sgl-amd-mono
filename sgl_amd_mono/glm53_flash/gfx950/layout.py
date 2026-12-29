@@ -29,8 +29,28 @@ from .tiles import (
     BLOCKS,
     ROUTER_TILE,
     ROW_TILE,
+    THREADS,
     WAVES,
 )
+
+# the pool select's radix digits: a 256-bin histogram a slice a digit
+ISEL_DIGITS = 4
+ISEL_COUNTS = 8
+# rows with at most this many complete pools (100K tokens) select on one CTA: below
+# it the slices' histogram and count exchanges cost more than they split
+ISEL_ONE_POOLS = 25_000
+
+
+def isel_slices(samples: int, max_pools: int) -> tuple[int, int]:
+    """(keys a thread, slices a row) of the pool select: a row's scored pools in
+    slices of THREADS x keys, one CTA a slice, at most 32 slices a row and one task
+    a CTA."""
+    per_row = min(32, BLOCKS // samples)
+    n = max(max_pools, 1)
+    items = max(2, -(-n // (THREADS * per_row)))
+    items += items % 2
+    return items, -(-n // (THREADS * items))
+
 
 # rows of a projection task: one MFMA tile, or one tile a wave when K is 128
 IN_TILE = 16
@@ -50,6 +70,14 @@ QB_TILE = 32
 UK_TILE = 128
 UV_TILE = 64
 POOLS_PER_TASK = 256
+
+
+def fp8_kv_upper_pair_lane(lane):
+    """Lane holding the high fp8 pair when packing four consecutive E4M3 values
+    into one i32 (same as glm53's atom FP8 MLA store)."""
+    return (lane & -4) + 2
+
+
 # a row attends to its 2048 selected pool tokens plus the tail past its last complete
 # pool (up to KPOOL - 1 tokens), as SGLang's top-k appends it; a row of at most
 # MAX_KEYS tokens attends to every token
@@ -156,6 +184,23 @@ def grouped_units_max(samples: int) -> int:
     return min(N_EXPERTS, routed) + routed // UNIT_ROWS + (samples + 15) // 16
 
 
+def grouped_split(cta, n_ug, n_dn, ctas: int):
+    """``(ug lo, ug hi, down lo, down hi)``: CTA ``cta``'s grouped MoE up/gate and down
+    tasks (equal bytes). The two stages' tasks, interleaved evenly, are cut into
+    ``ctas`` equal ranges, so a CTA's two ranges add up to an equal share and each
+    stage's ranges partition its tasks in CTA order. Plain ints, or the kernel's
+    run-time ones."""
+    n_all = n_ug + n_dn
+
+    def at(b):
+        t = b * n_all // ctas
+        u = t * n_ug // n_all
+        return u, t - u
+
+    (ug_lo, dn_lo), (ug_hi, dn_hi) = at(cta), at(cta + 1)
+    return ug_lo, ug_hi, dn_lo, dn_hi
+
+
 def sample_wave_batches(samples: int) -> int:
     return (samples + WAVES - 1) // WAVES
 
@@ -258,6 +303,19 @@ def layout(
             ("q_lat", samples * H * KV_LORA // 2 * pair_bytes),
             ("kv_ready", samples * pair_bytes),
             ("iscores", samples * max(max_pools, 1) * pair_bytes),
+            # the select's slice histograms [row][digit][slice][256] and counts
+            (
+                "isel_h",
+                samples
+                * ISEL_DIGITS
+                * isel_slices(samples, max_pools)[1]
+                * 256
+                * pair_bytes,
+            ),
+            (
+                "isel_c",
+                samples * isel_slices(samples, max_pools)[1] * ISEL_COUNTS * pair_bytes,
+            ),
             ("tok_sel", samples * SEL_STRIDE * pair_bytes),
             ("sp_acc", samples * N_SPLIT * H * KV_LORA // 2 * pair_bytes),
             ("sp_m", samples * N_SPLIT * H * pair_bytes),

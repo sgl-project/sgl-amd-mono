@@ -1,4 +1,4 @@
-"""Qwen3.5-397B-A17B block-FP8 with --monokernel-backend amd on MI355X, TP4.
+"""Qwen3.5-397B-A17B block-FP8 with --enable-amd-monokernel on MI355X, TP4.
 
 Decode steps of 1 to 8 rows run the new kernels. A 12-way GSM8K run steps past
 that and back onto the standard path. Covered decode rows are scored again by
@@ -11,6 +11,7 @@ import re
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import requests
@@ -26,10 +27,11 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-from sgl_amd_mono import BACKEND
-
 LAUNCH_TIMEOUT = 3600
 GSM8K_BOUND = 0.90
+# With thinking off the model often answers with the number alone, which is right about
+# three times in four, on the normal path too: the prompt asks for the steps.
+GSM8K_PROMPT = Path(__file__).with_name("gsm8k_steps.yaml")
 KL_BOUND = 0.06
 
 
@@ -73,7 +75,7 @@ def _launch(extra_env=None, extra_args=(), log=None):
         MODEL,
         DEFAULT_URL_FOR_TEST,
         timeout=LAUNCH_TIMEOUT,
-        other_args=ARGS + ["--monokernel-backend", BACKEND, *extra_args],
+        other_args=ARGS + ["--enable-amd-monokernel", *extra_args],
         env=env,
         return_stdout_stderr=log,
     )
@@ -101,8 +103,10 @@ class TestMonokernelDecode(CustomTestCase):
                 temperature=1.0,
                 top_p=0.95,
                 seed=42,
-                sgl_eval_thinking=True,
-            )
+                # 12 requests decode without a CUDA graph: thinking takes over an hour
+                sgl_eval_thinking=False,
+            ),
+            prompt_yaml=GSM8K_PROMPT,
         )
         print(f"{metrics=}")
         self.assertGreater(metrics["score"], GSM8K_BOUND)
@@ -167,6 +171,8 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
         with (
             tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
