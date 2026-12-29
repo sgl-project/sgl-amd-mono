@@ -97,6 +97,7 @@ SGLANG_READS = {
         '"target_verify"',
     ),
     "srt/arg_groups/fields/*.py": (
+        "enable_unified_memory",
         "speculative_algorithm",
         "speculative_eagle_topk",
         "speculative_num_steps",
@@ -277,6 +278,13 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         getattr(cfg, "context_length", None)
         or getattr(t, "max_position_embeddings", None)  # fmt: skip
     )
+    if getattr(cfg, "speculative_algorithm", None) is not None and getattr(
+        cfg, "enable_unified_memory", False
+    ):
+        reasons.append(
+            "MTP with --enable-unified-memory keeps the verify scratch per request "
+            "unit; a verify launch writes it at the request's batch position"
+        )
     if not _has_flydsl():
         reasons.append("needs FlyDSL")
     return reasons

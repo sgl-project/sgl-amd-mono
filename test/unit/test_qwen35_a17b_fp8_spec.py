@@ -247,6 +247,19 @@ def test_config_accepts_the_mtp_chain_and_refuses_other_drafts():
     )
 
 
+def test_config_refuses_mtp_on_unified_memory():
+    # unified memory keeps the verify scratch per request unit; the verify step
+    # writes it at the static pool's row
+    reasons = fp8.SPEC.config_disable_reasons(_mtp(enable_unified_memory=True), _hf())
+    assert any("per request unit" in r for r in reasons), reasons
+    assert (
+        fp8.SPEC.config_disable_reasons(
+            _cfg(speculative_algorithm=None, enable_unified_memory=True), _hf()
+        )
+        == []
+    )
+
+
 class _Fallback:
     """A model whose own forward records the steps the monokernel hands back."""
 

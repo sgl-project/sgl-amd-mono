@@ -1610,6 +1610,29 @@ def test_unified_memory_replayssm_refused_in_wide_config(monkeypatch):
     assert k3._config_disable_reasons(narrow_cfg, K3) == []
 
 
+@pytest.mark.parametrize(
+    "algo, ring, refused",
+    [("DSPARK", False, True), ("DSPARK", True, True), (None, False, False)],
+)
+def test_unified_memory_refused_with_speculative_decoding(
+    monkeypatch, algo, ring, refused
+):
+    """--enable-unified-memory keeps the verify scratch and the ReplaySSM ring per
+    request unit: the launches write the scratch at the static pool's row and decline
+    the request-scoped ring."""
+    monkeypatch.setattr(k3, "WIDE", False)
+    monkeypatch.setattr(k3, "_k3_aiter_opt", lambda: True)
+    monkeypatch.setattr(k3, "_cfg_needs_attn_tp_gather", lambda cfg: False)
+    cfg = _plain_decode_cfg(
+        speculative_algorithm=algo,
+        speculative_num_draft_tokens=4 if algo else None,
+        enable_linear_replayssm_spec=ring,
+        enable_unified_memory=True,
+    )
+    reasons = k3._config_disable_reasons(cfg, K3)
+    assert (k3.UNIFIED_SCRATCH_REASON in reasons) == refused, reasons
+
+
 def test_mla_build_skips_layers_without_indexer_or_weight(monkeypatch):
     """Narrow mla_pre skips incomplete indexer-free layers and indexed layers
     whose fused/q_b projections lack a plain .weight attribute."""
