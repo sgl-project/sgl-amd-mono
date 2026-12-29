@@ -142,3 +142,52 @@ def test_short_prefill_uses_real_rows_before_padding(monkeypatch):
         )
         torch.testing.assert_close(out, q)
     assert seen == [torch.float16, torch.bfloat16, torch.bfloat16]
+
+
+def test_packed_prefill_cutoff_is_independent_of_index_dtype(monkeypatch):
+    from sgl_amd_mono.minimax_m31.serving import attention
+
+    backend = object.__new__(attention.SparseAttention)
+    backend.req_to_token = None
+    backend._tp4_workspace = SimpleNamespace(meta=object())
+    backend._get_prefill_meta = lambda b: (b, None, None, None, b.rows, None, None)
+    backend._get_layer_caches = lambda *_: (None,) * 4
+    scores = object()
+    backend._prefill_topk = lambda *_: scores
+    mode = SimpleNamespace(is_target_verify=lambda: False)
+    layer = SimpleNamespace(layer_id=0, k_scale_float=None, v_scale_float=None)
+
+    def ordinary(self, q, *args, **kwargs):
+        assert self._prefill_top is scores
+        return None, torch.zeros_like(q)
+
+    monkeypatch.setattr(
+        attention.MiniMaxROCmSparseAttnBackend, "forward_extend", ordinary
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(attention.packed, "try_prefill", lambda q, *args: q)
+    for n, use_fp8 in (
+        (1537, True),
+        (2047, True),
+        (2048, False),
+        (4096, False),
+        (4097, True),
+    ):
+        batch = SimpleNamespace(
+            forward_mode=mode, rows=n, seq_lens_cpu=[n], req_pool_indices=None
+        )
+        backend._prefill_indexer = object() if use_fp8 else None
+        q = torch.ones(n, 1, dtype=torch.bfloat16)
+        _, result = backend.forward_extend(
+            q,
+            None,
+            None,
+            layer,
+            batch,
+            save_kv_cache=False,
+            idx_q=torch.empty(n, 1, 128),
+            idx_k=None,
+            idx_v=None,
+        )
+        assert backend._prefill_top is None
+        torch.testing.assert_close(result, q if n >= 2048 else torch.zeros_like(q))

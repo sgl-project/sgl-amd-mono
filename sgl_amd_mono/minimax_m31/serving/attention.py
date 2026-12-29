@@ -25,6 +25,8 @@ SGLANG_READS = {
     "kernels/ops/attention/minimax_sparse/common/nvfp4.py": ("Nvfp4Cache",),
     "kernels/ops/attention/minimax_sparse/prefill/index_topk_gfx950.py": (
         "_merge_partial_topk",
+        "can_fuse_index_topk",
+        "fused_index_topk",
     ),
     "kernels/ops/attention/minimax_sparse/prefill/gluon_prefill.py": (
         "_build_gluon_prefill_meta",
@@ -268,6 +270,43 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
     def _prepare_prefill_topk_reuse(self, forward_batch, layer_id, disable_value):
         return self._prefill_top, False, None
 
+    def _prefill_topk(self, query, cache, batch, cu, prefix):
+        if self._prefill_indexer is not None:
+            return self._prefill_indexer(
+                query, cache, self.init_blocks, self.local_blocks
+            )
+
+        # Short contexts still use SRT's BF16 index scorer. Its top-16 page
+        # list is also valid input for the packed attention kernel.
+        from sglang.kernels.ops.attention.minimax_sparse.prefill.index_topk_gfx950 import (
+            can_fuse_index_topk,
+            fused_index_topk,
+        )
+
+        if not can_fuse_index_topk(
+            query,
+            cache,
+            self.topk_blocks,
+            self.local_blocks,
+            self.page_size,
+            self.block_size_k,
+        ):
+            return None
+        return fused_index_topk(
+            query,
+            cache,
+            self.req_to_token,
+            batch.req_pool_indices,
+            cu,
+            prefix,
+            self._max_seqlen_q,
+            self._max_seqlen_k,
+            self.topk_blocks,
+            self.init_blocks,
+            self.local_blocks,
+            self.block_size_k,
+        )
+
     def forward_extend(
         self,
         q,
@@ -283,32 +322,37 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
         out_quant="",
     ):
         batch = forward_batch
-        short_prefill = False
+        fp16_dot = False
         if not batch.forward_mode.is_target_verify():
             meta = self._get_prefill_meta(batch)
             self._prefill_seqblock_meta = meta
             _, cu, seq, prefix, rows, _, _ = meta
-            # Below the two-query kernel threshold the NVFP4 path uses the
-            # query dtype for both its KV scratch and dot products. Match the
-            # FP16 prefill convention even when a graph pads 2046 rows to 2048.
-            short_prefill = rows < 2048 and q.dtype == torch.bfloat16 and not out_quant
-            index = self._prefill_indexer
-            if index is not None and not save_kv_cache and idx_q.shape[1:] == (1, 128):
+            # Match the two-query prefill cutoff. Below it, Gluon uses the
+            # query dtype for the NVFP4 scratch and products. Keep the output
+            # in BF16 for the following projection.
+            short = rows < 2048
+            fp16_dot = short and q.dtype == torch.bfloat16 and not out_quant
+            use_packed = (
+                not short
+                and rows <= 32768
+                and not save_kv_cache
+                and rows == q.shape[0]
+                and not out_quant
+                and batch.seq_lens_cpu is not None
+                and not torch.cuda.is_current_stream_capturing()
+                and layer.k_scale_float in (None, 1.0)
+                and layer.v_scale_float in (None, 1.0)
+            )
+            if (
+                not save_kv_cache
+                and idx_q.shape[1:] == (1, 128)
+                and (self._prefill_indexer is not None or use_packed)
+            ):
                 cache_k, cache_v, cache_idx, _ = self._get_layer_caches(
                     layer.layer_id, True
                 )
-                top = index(
-                    idx_q[:rows], cache_idx, self.init_blocks, self.local_blocks
-                )
-                if (
-                    1537 <= rows <= 32768
-                    and rows == q.shape[0]
-                    and not out_quant
-                    and batch.seq_lens_cpu is not None
-                    and not torch.cuda.is_current_stream_capturing()
-                    and layer.k_scale_float in (None, 1.0)
-                    and layer.v_scale_float in (None, 1.0)
-                ):
+                top = self._prefill_topk(idx_q[:rows], cache_idx, batch, cu, prefix)
+                if use_packed and top is not None:
                     workspace = self._tp4_workspace
                     if workspace.meta is None:
                         workspace.meta = _build_gluon_prefill_meta(
@@ -330,7 +374,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
                 self._prefill_top = top
         try:
             aux, out = super().forward_extend(
-                q.half() if short_prefill else q,
+                q.half() if fp16_dot else q,
                 k,
                 v,
                 layer,
@@ -341,7 +385,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
                 idx_v=idx_v,
                 out_quant=out_quant,
             )
-            return aux, out.bfloat16() if short_prefill else out
+            return aux, out.bfloat16() if fp16_dot else out
         finally:
             self._prefill_top = None
 
