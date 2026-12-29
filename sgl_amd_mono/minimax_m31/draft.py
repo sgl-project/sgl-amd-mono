@@ -197,6 +197,22 @@ class _Draft:
 
     def __init__(self, model, original, runner=None):
         self.model, self.original, self.runner = model, original, runner
+        self.seen = set()
+
+    def report(self, key) -> None:
+        """Log each routed step's key in its first graph capture: SGLang reports
+        the target's captured steps, not a draft runner's (sgl-project/sglang#53137)."""
+        if key in self.seen or not torch.cuda.is_current_stream_capturing():
+            return  # the runner's warmup runs, and any recapture
+        self.seen.add(key)
+        logger.info(
+            "monokernel %s on gfx950 runs %s steps of batch size %d x %d tokens in a "
+            "captured graph",
+            SPEC.name,
+            key.forward_mode,
+            key.batch_size,
+            key.tokens_per_request,
+        )
 
     def forward(
         self,
@@ -216,6 +232,7 @@ class _Draft:
             return self.original(
                 input_ids, positions, forward_batch, input_embeds, *args, **kwargs
             )
+        self.report(plan.key)
         x = (
             self.model.forward_embed(input_ids)
             if input_embeds is None

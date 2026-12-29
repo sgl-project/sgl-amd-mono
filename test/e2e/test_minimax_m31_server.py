@@ -129,11 +129,12 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
     def test_the_draft_runs_its_launches(self):
         # the DSpark draft's layers and its sampled Markov block; else SGLang's run
         log = _logs(self.logs)
-        self.assertIn(
-            "monokernel minimax_m31_dspark_draft_hip on gfx950 runs target_verify steps "
-            "of batch size [1, 2] x 7 tokens",
-            log,
-        )
+        for requests_ in (1, 2):
+            self.assertIn(
+                "monokernel minimax_m31_dspark_draft_hip on gfx950 runs target_verify "
+                f"steps of batch size {requests_} x 7 tokens",
+                log,
+            )
         self.assertIn(
             "M3.1 DSpark draft: the sampled Markov block in the gfx950 kernels", log
         )
