@@ -10,7 +10,7 @@ The package is an SGLang
 [general plugin](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/plugin.mdx).
 Start SGLang with `--enable-amd-monokernel` and it checks the setup at startup,
 builds the kernels after the model loads, and runs the covered steps with them;
-every other step runs SGLang's own code. Without the flag, SGLang runs untouched.
+every other step runs SGLang's own code. With both plugin flags off, SGLang runs its own forward.
 Where a model has another implementation of its kernels,
 `--enable-amd-monokernel <name>` (e.g. `gluon`) runs that one instead of the
 model's default; this needs an SGLang whose `--enable-amd-monokernel` takes a
@@ -74,6 +74,31 @@ Each model's launch flags are its recipe under `test/e2e/` (`<model>_server.py`)
 the server its serving tests and CI run. An unsupported setup stops the server
 at startup and names every reason. For PD disaggregation, enable the monokernels
 on the decode server only.
+
+### MiniMax M3.1 Flash on ROCm
+
+With SGLang's model-forward API 1.0, `--model-forward-backend mono` selects the
+[MiniMax text forward](sgl_amd_mono/minimax_m31/forward.py) on four gfx950
+GPUs. Omit it for the built-in SGLang forward. Leave both
+`--enable-megakernel` and `--enable-amd-monokernel` off.
+
+```sh
+SGLANG_USE_AITER=1 sglang serve \
+  --model-path amd/MiniMax-M3.1-Flash-Quark-MXFP4 \
+  --trust-remote-code --language-model-only --tp-size 4 --fp8-gemm-backend aiter \
+  --speculative-algorithm DSPARK --speculative-dspark-block-size 7 \
+  --speculative-draft-kv-cache-dtype fp8_e4m3 \
+  --speculative-use-block-verification --model-forward-backend mono
+```
+
+Omit the speculative flags for ordinary decoding. Mono runs the target and
+draft layer loops, including the target verification forward. Both use the
+loaded SGLang attention and expert modules. SGLang handles graph replay,
+KV allocation, sampling and DSpark acceptance.
+
+The default Quark path uses SGLang’s FP8 cache. To use the packed target
+cache with DSpark, set `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=nvfp4` and add
+`--page-size 128`. The draft cache stays FP8.
 
 ## Repository structure
 

@@ -268,6 +268,36 @@ def _install_monokernel_resolution_hook() -> None:
             continue
 
 
+def _model_forward_api():
+    # An older host can still use the independent --enable-amd-monokernel specs.
+    try:
+        import sglang.kernels.plugin_kernels.model_forward as providers
+    except ModuleNotFoundError as exc:
+        if not exc.name or not "sglang.kernels.plugin_kernels.model_forward".startswith(
+            exc.name
+        ):
+            raise
+        return None
+    return providers
+
+
+def _register_model_forward() -> None:
+    providers = _model_forward_api()
+    if providers is None:
+        return
+
+    for architecture in (
+        "MiniMaxM3SparseForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+    ):
+        providers.register(
+            architecture=architecture,
+            target="rocm",
+            backend="mono",
+            path="sgl_amd_mono.minimax_m31.forward:SPEC",
+        )
+
+
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
     try:
@@ -294,6 +324,7 @@ def register_specs() -> None:
                 model_type=model_type,
             )
     _install_monokernel_resolution_hook()
+    _register_model_forward()
 
     # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this
     # package's kernels with that LLVM instead of FlyDSL's bundled one (common/rocm_codegen.py)
