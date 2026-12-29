@@ -12,7 +12,6 @@ own norm."""
 
 from __future__ import annotations
 
-import inspect
 import os
 from functools import partial
 from pathlib import Path
@@ -20,6 +19,8 @@ from typing import Optional
 
 import msgspec
 import torch
+
+from sgl_amd_mono.common.precompile import compile_only
 
 from .config import (
     GLM5_GLOBAL_HEADS,
@@ -37,6 +38,13 @@ TOPK = 2048
 INDEX_PAGE_TOKENS = 64
 INDEX_PAGE_BYTES = INDEX_PAGE_TOKENS * (INDEX_DIM + 4)
 KV_ROW = KV_LORA + PE_DIM
+
+
+def topk_words(rows: int, dcp: int = 1) -> int:
+    """The int32 entries of a step's top-k buffer: each row's list, the entry past the
+    lists that takes the copies of a row's unused keys, then, under DCP, each row's
+    count of this rank's keys."""
+    return rows * TOPK + 1 + (rows if dcp > 1 else 0)
 
 
 class Glm53Build(msgspec.Struct, frozen=True):
@@ -164,15 +172,6 @@ class Glm53Step(msgspec.Struct, frozen=True):
     req_ids: torch.Tensor
     page_table: torch.Tensor
     topk: torch.Tensor
-
-
-def compile_only(launch) -> None:
-    """Build the launcher without dispatching its kernels."""
-    # AITER probes the GPU when imported; test/unit imports this module on CPU
-    from aiter.ops.flydsl.kernels.tensor_shim import _preload_compiled
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    _preload_compiled(launch, *([0] * len(names)), torch.cuda.current_stream())
 
 
 def ensure_writable_flydsl_cache() -> None:
@@ -419,8 +418,16 @@ class Glm53LayerOp:
         _check("slots", step.slots, (W,), torch.int64)
         _check("indptr", step.indptr, (W + 1,), torch.int32)
         _check("req_ids", step.req_ids, (W,), torch.int32)
-        if step.topk.dtype != torch.int32 or step.topk.numel() < W * TOPK:
-            raise ValueError("needs an int32 top-k buffer of W x 2048 entries")
+        need = topk_words(W, rt.key.dcp)
+        if (
+            step.topk.dtype != torch.int32
+            or step.topk.numel() < need
+            or not step.topk.is_contiguous()
+        ):
+            raise ValueError(
+                f"needs a contiguous int32 top-k buffer of {need} entries, got "
+                f"{step.topk.dtype} {tuple(step.topk.shape)}"
+            )
         pt = step.page_table
         if pt.dtype != torch.int32 or pt.dim() != 2 or pt.stride(1) != 1:
             raise ValueError("needs an int32 page table with contiguous rows")

@@ -8,8 +8,6 @@ MODEL = os.environ.get(
 )
 ENV = {
     "SGLANG_USE_AITER": "1",
-    # bf16 GDN projections: SGLang quantizes them to MXFP4 by default
-    "SGLANG_ROCM_GDN_ONLINE_MXFP4": "0",
     "SGLANG_USE_AITER_UNIFIED_ATTN": "1",
     "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION": "1",
     "AITER_USE_FLYDSL_MOE_SORTING": "1",
@@ -17,7 +15,7 @@ ENV = {
     "SAFETENSORS_FAST_GPU": "1",
 }
 # The benchmark server of the PR, with up to 16 running requests and graphs to 16.
-# Without --monokernel-backend, so a test can launch the normal path too.
+# Without --enable-amd-monokernel, so a test can launch the normal path too.
 ARGS = [
     "--trust-remote-code",
     "--tp-size",
@@ -44,7 +42,8 @@ ARGS = [
     "--reasoning-parser",
     "qwen3",
 ]
-# NEXTN as benchmarked: verify steps of up to 2 requests (8 rows) run K2
+# NEXTN as benchmarked: verify steps of up to 2 requests (8 rows) run K2, of 4
+# requests (16 rows) layer_block with the fused shared expert
 NEXTN = [
     "--speculative-algorithm",
     "NEXTN",
