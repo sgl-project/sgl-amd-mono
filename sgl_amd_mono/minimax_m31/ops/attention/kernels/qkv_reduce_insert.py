@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/mxfp8_qkv_norm_rope_nvfp4_insert_n2560_k6144_rot64_p128/reduce_insert.py
 """Reduce the deferred MXFP8 projection and insert NVFP4 K, V and index K.
 
 One workgroup covers eight V rows. Separate waves handle Q, K, index Q
@@ -15,9 +16,10 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _bits, _f32, _maxnum, _minnum, _pk_bf16
+from ...common.device import _bits, _f32, maxnum, minnum, pk_bf16
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
+from .decode import _pk_fp8
 from .qkv_nvfp4 import (
     BLK,
     F448,
@@ -25,7 +27,6 @@ from .qkv_nvfp4 import (
     D,
     _bf16x4,
     _gptr,
-    _iq_fp8,
     _quant4,
     _rsq,
     _xor_lane,
@@ -289,7 +290,7 @@ def compile_reduce_insert(tp: int, sk: int):
                     ps = pr * sin[i]
                     roped = fx.math.fma(nrm[i], cos[i], first.select(-ps, ps))
                     out.append(in_rope.select(roped, nrm[i]))
-                lo, hi = _pk_bf16(out[0], out[1]), _pk_bf16(out[2], out[3])
+                lo, hi = pk_bf16(out[0], out[1]), pk_bf16(out[2], out[3])
                 qvs.append(Vec.from_elements([lo, hi], fx.Int32))
             if is_q:
                 q_r = bo.create_buffer_resource_from_addr(
@@ -309,11 +310,11 @@ def compile_reduce_insert(tp: int, sk: int):
                 iq_col = (s - (nq + nkv + 1)) * D
                 for t in range_constexpr(tp):
                     f = [
-                        _minnum(_maxnum(x, _f32(F448N)), _f32(F448))
+                        minnum(maxnum(x, _f32(F448N)), _f32(F448))
                         for x in _bf16x4(qvs[t])
                     ]
-                    word = _iq_fp8(
-                        f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
+                    word = _pk_fp8(
+                        f[2], f[3], _pk_fp8(f[0], f[1], fx.Int32(0), False), True
                     )
                     bo.buffer_store(
                         word,

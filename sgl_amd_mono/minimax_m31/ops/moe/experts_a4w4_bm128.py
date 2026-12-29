@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/experts_a4w4_bm128.py
 """The W4A4 expert host on 128-row blocks (513-4096 tokens; 449-3583 with the shared expert): one routing-sort launch
 writes the tile map and, to ``SORT_SCALES_MAX_TOKENS``, the sorted scale tiles (``kernels/sort_scales_all.py``), then
 GEMM1 + GEMM2 run in one launch (``gemm12_a4w4``; with the shared expert ``gemm12_a4w4_shared_a8w8``).

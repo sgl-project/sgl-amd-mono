@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_n6144_k4096/prefill_256x192_one_tile.py
 """MXFP8 scale movement for rectangular tiles and the 48-column BF16 epilogue."""
 
 import flydsl.expr as fx

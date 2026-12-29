@@ -27,10 +27,11 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _bits, _f32, _maxnum, _minnum, _pack8, _pk_bf16, _raw
+from ...common.device import _bits, _f32, _pack8, _raw, maxnum, minnum, pk_bf16
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
 from ...gemm.kernels.shared import _mfma, _pin_accumulators, _swap16, _swap32
+from .decode import _pk_fp8
 from .qkv_nvfp4 import (
     BLK,
     F448,
@@ -42,7 +43,6 @@ from .qkv_nvfp4 import (
     _e4m3_byte,
     _e4m3_value,
     _gptr,
-    _iq_fp8,
     _rsq,
 )
 
@@ -72,17 +72,17 @@ def _reduce_sum_q16(x):
 def _reduce_max_q16(x):
     """Maxnum fp32 scalar ``x`` across the 4 lanes q16=0..3 sharing l16 (2 instructions)."""
     a16, b16 = _swap16(_bits(x))
-    m = _maxnum(a16.bitcast(fx.Float32), b16.bitcast(fx.Float32))
+    m = maxnum(a16.bitcast(fx.Float32), b16.bitcast(fx.Float32))
     a32, b32 = _swap32(_bits(m))
-    return _maxnum(a32.bitcast(fx.Float32), b32.bitcast(fx.Float32))
+    return maxnum(a32.bitcast(fx.Float32), b32.bitcast(fx.Float32))
 
 
 def _quant4_q16(xs, gs, inv_gs):
     """NVFP4 block-16 quantization of this lane's 4 fp32 values across q16=0..3 -> (packed i32 16-bit, scale byte)."""
     a = [fx.math.absf(x) for x in xs]
-    m = _maxnum(_maxnum(a[0], a[1]), _maxnum(a[2], a[3]))
+    m = maxnum(maxnum(a[0], a[1]), maxnum(a[2], a[3]))
     m = _reduce_max_q16(m)
-    sf = _minnum((m * _f32(RCP6)) * inv_gs, _f32(F448))
+    sf = minnum((m * _f32(RCP6)) * inv_gs, _f32(F448))
     byte = _e4m3_byte(sf)
     sv = _e4m3_value(byte)
     quant = (sv != 0.0).select(fx.Float32(1.0) / (gs * sv), fx.Float32(0.0))
@@ -360,8 +360,8 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                         )
                     ).bitcast(fx.Float32)
                     p0 = p0 + pw
-                b_lo = _pk_bf16(p0[0], p0[1])
-                b_hi = _pk_bf16(p0[2], p0[3])
+                b_lo = pk_bf16(p0[0], p0[1])
+                b_hi = pk_bf16(p0[2], p0[3])
                 es.append(_bf16x4(Vec.from_elements([b_lo, b_hi], fx.Int32)))
             return es
 
@@ -521,8 +521,8 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                     qvs = [
                         Vec.from_elements(
                             [
-                                _pk_bf16(outs[ni][0], outs[ni][1]),
-                                _pk_bf16(outs[ni][2], outs[ni][3]),
+                                pk_bf16(outs[ni][0], outs[ni][1]),
+                                pk_bf16(outs[ni][2], outs[ni][3]),
                             ],
                             fx.Int32,
                         )
@@ -543,13 +543,13 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
                         iq_row_base = row * i32_iq_st + q16 * 4
                         for ni in range_constexpr(NI):
                             f = [
-                                _minnum(_maxnum(x, _f32(F448N)), _f32(F448))
+                                minnum(maxnum(x, _f32(F448N)), _f32(F448))
                                 for x in _bf16x4(qvs[ni])
                             ]
-                            word = _iq_fp8(
+                            word = _pk_fp8(
                                 f[2],
                                 f[3],
-                                _iq_fp8(f[0], f[1], fx.Int32(0), False),
+                                _pk_fp8(f[0], f[1], fx.Int32(0), False),
                                 True,
                             )
                             bo.buffer_store(

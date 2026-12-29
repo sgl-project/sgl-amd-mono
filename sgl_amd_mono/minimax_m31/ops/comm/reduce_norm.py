@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/allreduce_gemma_bf16_mxfp8_h6144/host.py
 """TP4 graph registration and eager staging for the bf16-row norm rule."""
 
 import functools
 
 import torch
 import torch.distributed as dist
+
+from sgl_amd_mono.common.operators import lookup
 
 from ..common import hip_runtime as ops
 from ..common import peers as ipc
@@ -15,6 +18,7 @@ from .kernels import reduce_norm_common as C
 from .kernels.reduce_norm import compile_allreduce_gemma_bf16_mxfp8
 from .kernels.reduce_norm_oneshot import compile_allreduce_gemma_bf16_oneshot_pull_ack
 from .reduce_norm_ipc import GraphInputs
+from .tables import NORM_ROWS_PER_GROUP
 
 
 @functools.cache
@@ -40,17 +44,6 @@ def owned_rows(rows, rank):
     """[start, stop) of the rows whose sum, residual and norm ``rank`` owns."""
     q = (rows + 3) // 4
     return min(rank * q, rows), min((rank + 1) * q, rows)
-
-
-def rows_per_group(rows):
-    # Keep <=256 workgroups (64 * 4 = 256) with 100% CU residency across 1..2048 rows
-    if rows <= 256:
-        return 1
-    if rows <= 512:
-        return 2
-    if rows <= 1024:
-        return 4
-    return 8
 
 
 class Bf16ArNormComm(GraphInputs):
@@ -190,7 +183,13 @@ class Bf16ArNormComm(GraphInputs):
             )
             return (out, scales, res) if quantized else (out, res)
         run_compiled(
-            _kernel(rows_per_group(m), tile > 0, quantized, owner, _use_int8_p1(m)),
+            _kernel(
+                lookup(NORM_ROWS_PER_GROUP, m).config,
+                tile > 0,
+                quantized,
+                owner,
+                _use_int8_p1(m),
+            ),
             m,
             self.rank,
             xs,

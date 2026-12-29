@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/mxfp8_gemm_decode.py
 """gfx950 MXFP8 x MXFP8 GEMM for decode-size M, one launch, no LDS staging of A or W:
 
     out[m, n] = sum_k A[m, k] * W[n, k]          (E4M3 codes, per-32 E8M0 scales, bf16 out)

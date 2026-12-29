@@ -4,22 +4,10 @@
 import torch.distributed as dist
 
 from .sampler_walk import MarkovTP4Walker
-from .sampler_walk_constants import V_SHARD, V_TOTAL, R
+from .sampler_walk_constants import V_SHARD, R
 
 GAMMA = 7
 WORLD = 4
-
-
-def prepare(group, key, w1, w2):
-    """Sample seven draft tokens per request. Each rank scores its own shard.
-
-    comm/draft_walk_ranks4 checks the tokens and corrected logits exactly
-    on integer products, through graph capture and replay."""
-    if dist.get_world_size(group) != WORLD:
-        return "the draft walk needs four peers"
-    if w1.shape != (V_TOTAL, R) or w2.shape != (V_TOTAL, R):
-        return "expected full Markov embedding and projection weights"
-    return DraftWalk(group, int(key), w1, w2)
 
 
 class DraftWalk:

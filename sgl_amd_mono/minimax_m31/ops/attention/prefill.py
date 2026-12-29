@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/host.py
 """NVFP4 sparse prefill for long query batches in the Quark recipe."""
 
 import functools

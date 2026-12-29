@@ -19,11 +19,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ... import mxfp8_linear as mx_gemm
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _global_i32_ptr, _pk_bf16
+from ...common.device import _as_f32, _bits, _global_i32_ptr, pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
+from ...gemm.mxfp8_linear import prequant_buffers
 from .decode import (
     _K_SC_OFF,
     _LOG2E,
@@ -39,14 +39,12 @@ from .decode import (
     NW,
     PART_F,
     D,
-    _bits,
     _buf_load_off,
     _global_atomic_add,
     _global_i64_i32_load,
     _mxfp8_group,
     _pk_fp8,
     _quad_lane,
-    _xlane4,
     is_contiguous_slab,
 )
 from .decode_device import initialize_xcd_topology, nvfp4_e4m3_lut
@@ -58,6 +56,7 @@ from .decode_fp8_math import (
     _pack_fp8x8,
     _q_fp8x8,
 )
+from .prefill_flydsl_utils import _xlane4
 from .shared import _exp2, _maxf_nn, _mfma_fp8_16x16x128, _perm
 
 SOURCES = kernel_sources(__name__)
@@ -188,7 +187,7 @@ def _store_out_sglang(
     for e in range_constexpr(4):
         val = Vec.from_elements(
             [
-                _pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
+                pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
                 for j in range_constexpr(4)
             ],
             fx.Int32,
@@ -199,7 +198,7 @@ def _store_out_sglang(
 def _store_q_sglang(arg_qc, arg_qs, i32_rows, i32_tile, row, kvh, lane, acc, inv):
     n, g = lane % 16, lane // 16
     words = [
-        _pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
+        pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
         for e in range_constexpr(4)
         for j in range_constexpr(4)
     ]
@@ -1355,9 +1354,7 @@ def flash_decode_nvfp4_fp8(
     quant = out_quant == "mxfp8_o"
     if quant:
         if out_bufs is None:
-            codes, scales, tile = mx_gemm.prequant_buffers(
-                batch_size, 6144, 2048, q.device
-            )
+            codes, scales, tile = prequant_buffers(batch_size, 6144, 2048, q.device)
             if not tile:
                 codes = codes[:batch_size]
             codes = codes.view(torch.float8_e4m3fn)

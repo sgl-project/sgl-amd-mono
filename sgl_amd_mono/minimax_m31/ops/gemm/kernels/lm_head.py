@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/bf16_n50016_k6144/large.py
 """BF16 vocabulary projection. Accumulate in FP32 and round only the final sums."""
 
 import flydsl.compiler as flyc

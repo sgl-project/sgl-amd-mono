@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/ar_add_rmsnorm_register.py
 """Post-attention all-reduce + residual + Gemma RMSNorm to BF16 with an INT8 wire, 128 to 384 rows.
 
 ``owned_res=True`` (the 60 post-attention layers): the reducer normalizes its M / 4 rows, publishes the INT8 result and

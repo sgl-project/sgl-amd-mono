@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/staged_host.py
 """The communicator of the staged-partial TP4 all-reduce + add + Gemma RMSNorm kernels (one bf16 partial per rank, the
 attention o_proj's): eager and unregistered graph calls stage the partials into uncached buffers; the optional
 capture context registers peer inputs, which the faster graph tiers read in place."""
@@ -8,32 +9,11 @@ import contextlib
 import functools
 
 import torch
-
-from ..common import peers as ipc
-
-_TWO_PHASE_MIN = 128
-_AR_STREAM_MIN = 225
-
-
-def _int8_stream_rpw(rows: int) -> int:
-    if rows <= 512:
-        return 2
-    if rows <= 768:
-        return 3
-    return 4
-
-
-def _int8_ar_cfg(rows: int) -> tuple[int, int | None, bool]:
-    """(rpw, sub_s, p2_push) for 225 to 1024 rows; the grid stays within 256 workgroups."""
-    if rows <= 384:
-        return 2, 1, False
-    if rows <= 640:
-        return 4, 2, False
-    return 4, 2, True
-
-
 import torch.distributed as dist
 
+from sgl_amd_mono.common.operators import lookup
+
+from ..common import peers as ipc
 from ..common.launch import run_compiled
 from ..common.peers import exchange
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
@@ -42,7 +22,14 @@ from .kernels import reduce_residual_oneshot as _oneshot
 from .kernels import reduce_residual_register as _register
 from .kernels import reduce_residual_stream as _stream
 from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
-from .reduce_residual_host import MAX_DECODE_ROWS, WORLD, ArNormComm, H
+from .reduce_residual_host import WORLD, ArNormComm, H
+from .tables import (
+    MAX_DECODE_ROWS,
+    PARTIAL_MXFP8,
+    PARTIAL_STREAM,
+    PARTIAL_STREAM_FROM,
+    TWO_PHASE_FROM,
+)
 
 # registered graphs: the one-shot reads the peers' inputs in place and acks the reads (below the two-stage crossover)
 ONESHOT_PULL_ACK_MAX_ROWS = 11
@@ -197,8 +184,8 @@ class StagedArNormComm:
 
     oneshot_max_rows = 13
     oneshot_max_rows_mxfp8 = 15
-    register_max_rows = _TWO_PHASE_MIN - 1
-    register_max_rows_mxfp8 = _TWO_PHASE_MIN - 1
+    register_max_rows = TWO_PHASE_FROM - 1
+    register_max_rows_mxfp8 = TWO_PHASE_FROM - 1
     oneshot_pull_ack_max_rows = ONESHOT_PULL_ACK_MAX_ROWS
     oneshot_pull_ack_max_rows_mxfp8 = ONESHOT_PULL_ACK_MAX_ROWS_MXFP8
     oneshot_ack_cached_local_max_rows_mxfp8 = (
@@ -276,7 +263,7 @@ class StagedArNormComm:
         """Warm reachable eager tiers and capture the small registered peer reads."""
         for rows in (4, 8, 12, 16, 32, 100, 128, 228, 260, 388, 516, 644, 772):
             x = torch.zeros((rows, H), dtype=torch.bfloat16, device=self.device)
-            for owned in (False, True) if rows >= _TWO_PHASE_MIN else (False,):
+            for owned in (False, True) if rows >= TWO_PHASE_FROM else (False,):
                 self.ar_add_rmsnorm(x, x, weight, eps, owned_residual=owned)
                 self.ar_add_rmsnorm_mxfp8(x, x, weight, eps, 16, owned_residual=owned)
         # the registered one-shots: outside capture on the mapped buffers, no registration needed
@@ -416,8 +403,8 @@ class StagedArNormComm:
             )
             return out, res_out
         _own = bool(owned_residual)
-        if rows >= _AR_STREAM_MIN:
-            srpw, sub_s, p2p = _int8_ar_cfg(rows)
+        if rows >= PARTIAL_STREAM_FROM:
+            srpw, sub_s, p2p = lookup(PARTIAL_STREAM, rows).config
             run_compiled(
                 _stream_int8_kernel(srpw, _own, sub_s, p2p),
                 rows,
@@ -436,7 +423,7 @@ class StagedArNormComm:
                 torch.cuda.current_stream(),
             )
             return out, res_out
-        if rows >= _TWO_PHASE_MIN:
+        if rows >= TWO_PHASE_FROM:
             run_compiled(
                 _reg_int8_kernel(_own),
                 rows,
@@ -562,12 +549,12 @@ class StagedArNormComm:
             q.numel(),
             scale.numel(),
         )
-        if rows >= _TWO_PHASE_MIN:
+        if rows >= TWO_PHASE_FROM:
             _own = bool(owned_residual)
-            if rows <= 384:
-                irpw = 1 if rows <= 256 else 2
+            path, rows_per_wave = lookup(PARTIAL_MXFP8, rows).config
+            if path == "register":
                 run_compiled(
-                    _mxfp8_reg_int8_kernel(irpw, _own),
+                    _mxfp8_reg_int8_kernel(rows_per_wave, _own),
                     *common,
                     *self.register_bufs,
                     *tail,
@@ -576,9 +563,8 @@ class StagedArNormComm:
                     torch.cuda.current_stream(),
                 )
             else:
-                srpw = _int8_stream_rpw(rows)
                 run_compiled(
-                    _mxfp8_stream_int8_kernel(srpw, _own),
+                    _mxfp8_stream_int8_kernel(rows_per_wave, _own),
                     *common,
                     *self.stream_bufs,
                     *tail,

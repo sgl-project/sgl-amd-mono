@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/utils.py
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 """Kernarg preload hints, raw-pointer and LDS-atomic helpers and the DPP wave scan."""
 

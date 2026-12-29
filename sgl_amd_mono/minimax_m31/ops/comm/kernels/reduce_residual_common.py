@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/common.py
 """The all-reduce half of the fused TP4 all-reduce + add + Gemma RMSNorm kernels: AITER's ``cross_device_reduce_2stage``
 bits (chunk c = rows [c q, (c + 1) q) summed by rank c in fp32 in the order c, c + 1, c + 2, c + 3, denormals flushed,
 one bf16 rounding), and the flag protocol of ``ar_add_rmsnorm`` (rows % 4 == 0).

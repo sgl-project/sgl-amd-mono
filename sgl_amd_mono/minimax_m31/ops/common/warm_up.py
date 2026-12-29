@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/warm_up.py
 """Compile each declared size once on the first eager call for a given mode.
 
 An entry supplies three callbacks.

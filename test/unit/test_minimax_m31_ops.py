@@ -4,10 +4,12 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import draft_verify as attention_draft
-from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as linear
-from sgl_amd_mono.minimax_m31.ops.attention import api as attention
-from sgl_amd_mono.minimax_m31.ops.comm import concat_gather as concat
+from sgl_amd_mono.minimax_m31.ops import comm
+from sgl_amd_mono.minimax_m31.ops.attention import draft_verify as attention_draft
+from sgl_amd_mono.minimax_m31.ops.attention import prepare_draft_verify
+from sgl_amd_mono.minimax_m31.ops.attention import sparse_decode as attention
+from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as linear
+from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
@@ -32,7 +34,7 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
         att_lse=None,
         max_splits=8,
     )
-    assert not attention_draft.prepare()(**(args | {"k_scale": 0.5}))
+    assert not prepare_draft_verify()(**(args | {"k_scale": 0.5}))
     assert torch.all(output == -1)
 
     def partial_write(**kwargs):
@@ -41,7 +43,7 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
 
     monkeypatch.setattr(attention_draft, "draft_prefix_stage1", partial_write)
     with pytest.raises(RuntimeError, match="launch failed"):
-        attention_draft.prepare()(**args)
+        prepare_draft_verify()(**args)
 
 
 def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
@@ -61,16 +63,16 @@ def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
 
 @pytest.mark.parametrize("size", [1, 2, 8])
 def test_local_projection_is_independent_of_peer_support(size, monkeypatch):
-    monkeypatch.setattr(concat.dist, "get_world_size", lambda group: size)
+    monkeypatch.setattr(comm.dist, "get_world_size", lambda group: size)
     assert (6144, 2048) in linear.tuned_shapes()
-    assert "four ranks" in concat.prepare(None, 0, None)
+    assert "four ranks" in comm.prepare_concat_gather(None, 0, None)
 
 
 def test_uncovered_local_shape_preserves_checkpoint_bytes():
     weights = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     scales = torch.arange(256 * 4, dtype=torch.uint8).view(256, 4)
     original = weights.clone(), scales.clone()
-    result = linear.prepare(
+    result = prepare_mxfp8_linear(
         weights.view(torch.float8_e4m3fn), scales, max_rows=1, inplace=True
     )
     assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result

@@ -4,10 +4,9 @@
 import torch
 import torch.distributed as dist
 
-from ..moe.shared_expert import set_dbo_query
 from .kernels.qkv import warmup_qkv_peer_slab
 from .sequence import SdmaSeqParallelHandoffs
-from .sequence_handoffs import WORLD, H, SeqParallelHandoffs, shard
+from .sequence_handoffs import H, SeqParallelHandoffs, shard
 
 
 def _runtime_error(group, device, paired):
@@ -49,20 +48,6 @@ def _runtime_error(group, device, paired):
         error = repr(exc)
     errors = exchange(error, dist.get_rank(group), group)
     return next((error for error in errors if error), None)
-
-
-def prepare(group, projection, experts, max_rows, *, paired, overlap):
-    """Bind a four-rank prefill lane and optionally two staggered lanes.
-
-    Payloads are transferred without conversion. comm/sdma_push_ranks4
-    checks exact rank and generation values after slot reuse."""
-    device = projection.weight.device
-    if dist.get_world_size(group) != WORLD:
-        return f"sequence-parallel handoffs require {WORLD} peers"
-    if error := _runtime_error(group, device, paired):
-        return error
-    set_dbo_query(overlap)
-    return PrefillExchange(group, projection, experts, max_rows, paired)
 
 
 class PrefillExchange:

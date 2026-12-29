@@ -6,58 +6,25 @@ Two tap descriptors suffice for every such slice. No temporary concatenation
 or table of device pointers is needed, including for strided inputs.
 """
 
-from collections.abc import Sequence
 from contextlib import nullcontext
 from functools import cache
-from typing import NamedTuple
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from sgl_amd_mono.common.operators import Prepared, Rows, lookup
 from sgl_amd_mono.common.ops import mfma_bf16, rsrc, written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
+from ..tables import HIDDEN, OUT, TAPS, Tile
+
 SOURCES = kernel_sources(__name__)
-HIDDEN, TAPS, OUT = 6144, 5, 1536
+
 K = TAPS * HIDDEN
-WEIGHT_SHAPE = OUT, K
 TAP_STEPS = HIDDEN // 32
-
-
-class Tile(NamedTuple):
-    """One wave produces row_tiles by col_tiles 16×16 output tiles."""
-
-    waves: int
-    row_tiles: int
-    col_tiles: int
-    splits: int
-    direct: bool = False
-    lookahead: int = 1
-
-
-# MI350X, BF16 projection and sum. K boundaries fix the accumulation order.
-# Tune only the workgroup shape, tap staging and load distance.
-SCHEDULE = (
-    Rows(1, 56, Tile(4, 4, 3, 32, direct=True), "skip the LDS round trip"),
-    Rows(57, 64, Tile(4, 4, 3, 32), "share all 64 rows across four waves"),
-    Rows(65, 96, Tile(6, 6, 2, 32), "one 96-row block"),
-    Rows(97, 128, Tile(4, 8, 3, 32, lookahead=2), "one 128-row block"),
-    Rows(129, 192, Tile(6, 6, 2, 16), "two 96-row blocks"),
-    Rows(193, 256, Tile(4, 8, 3, 16, lookahead=2), "two 128-row blocks"),
-    Rows(257, 448, Tile(4, 4, 3, 8), "reuse taps across three column tiles"),
-    Rows(449, 512, Tile(8, 7, 2, 8, lookahead=2), "keep five row blocks in flight"),
-    Rows(513, 640, Tile(4, 4, 4, 8), "reuse each load across four column tiles"),
-    Rows(641, 1024, Tile(8, 8, 3, 8), "share tap data across eight waves"),
-    Rows(1025, 2048, Tile(8, 8, 3, 4), "four partials for long prefills"),
-)
-MAX_ROWS = SCHEDULE[-1].last
 
 
 @cache
@@ -311,139 +278,3 @@ def build_sum(splits: int):
         )
 
     return launch_sum
-
-
-def _check_weight(w: torch.Tensor) -> str | None:
-    if tuple(w.shape) != WEIGHT_SHAPE or w.dtype != torch.bfloat16:
-        return f"expected bf16 weight {WEIGHT_SHAPE}, got {w.dtype} {tuple(w.shape)}"
-    if w.device.type not in ("cuda", "meta"):
-        return "expected a device weight"
-    return None
-
-
-def _packed_view(w: torch.Tensor) -> torch.Tensor:
-    """One packed weight panel gives each MFMA lane eight consecutive values."""
-    return w.reshape(OUT // 16, 16, K // 32, 4, 8).transpose(1, 2).transpose(2, 3)
-
-
-def _check_output(
-    taps: Sequence[torch.Tensor], out: torch.Tensor, width: int
-) -> str | None:
-    rows = taps[0].size(0)
-    if out.shape != (rows, width) or out.dtype != torch.bfloat16:
-        return f"out is {tuple(out.shape)}, expected bf16 {(rows, width)}"
-    if out.device != taps[0].device or not out.is_contiguous():
-        return f"expected contiguous output on {taps[0].device}"
-    if not rows or out.is_meta:
-        return None
-
-    # Check every tap before writing the first chunk. Rows can be padded, so
-    # test the last row starting before the output ends, including its offset.
-    start = out.data_ptr()
-    end = start + out.nbytes
-    itemsize = out.element_size()
-    for i, tap in enumerate(taps):
-        base = tap.data_ptr()
-        pitch = tap.stride(0) * itemsize
-        last = min(rows - 1, (end - 1 - base) // pitch)
-        if last >= 0 and base + last * pitch + HIDDEN * itemsize > start:
-            return f"out overlaps tap {i}"
-    return None
-
-
-class ConcatLinear(Prepared):
-    """Compute cat(taps, -1) @ weight.T, accumulating in FP32 in split order."""
-
-    def __init__(self, weight: torch.Tensor):
-        self._packed = _packed_view(weight).contiguous().view(OUT, K)
-
-    def reload(self, weight: torch.Tensor) -> None:
-        """Refresh graph-visible storage without replacing its address."""
-        if reason := _check_weight(weight):
-            raise ValueError(reason)
-        if weight.device != self._packed.device:
-            raise ValueError("weight device changed during reload")
-        panel = _packed_view(weight)
-        self._packed.view_as(panel).copy_(panel)
-
-    def blocker(
-        self, taps: Sequence[torch.Tensor], out: torch.Tensor | None = None
-    ) -> str | None:
-        if len(taps) != TAPS:
-            return f"received {len(taps)} taps, expected {TAPS}"
-        if taps[0].ndim != 2:
-            return "tap 0 must have two dimensions"
-        rows = taps[0].size(0)
-        device = self._packed.device
-        for i, tap in enumerate(taps):
-            if (
-                tap.shape != (rows, HIDDEN)
-                or tap.dtype != torch.bfloat16
-                or tap.device != device
-            ):
-                return f"tap {i} must be a bf16 matrix of shape {(rows, HIDDEN)} on {device}"
-            stride = tap.stride(0)
-            if (
-                tap.stride(1) != 1
-                or stride < HIDDEN
-                or stride % 8
-                or stride * min(rows, MAX_ROWS) >= 2**31
-            ):
-                return f"unsupported tap {i} strides {tap.stride()}"
-        return _check_output(taps, out, OUT) if out is not None else None
-
-    def _partials(self, tile: Tile, taps: Sequence[torch.Tensor]) -> torch.Tensor:
-        """Expose FP32 panels to the optional fused peer gather."""
-        rows = taps[0].size(0)
-        parts = self._packed.new_empty((tile.splits, rows, OUT), dtype=torch.float32)
-        _run_compiled(
-            build_gemm(tile),
-            self._packed.data_ptr(),
-            parts.data_ptr(),
-            rows,
-            *(v for x in taps for v in (x.data_ptr(), x.stride(0))),
-            torch.cuda.current_stream(),
-        )
-        return parts
-
-    def _run(self, tile: Tile, taps: Sequence[torch.Tensor], out: torch.Tensor) -> None:
-        parts = self._partials(tile, taps)
-        _run_compiled(
-            build_sum(tile.splits),
-            parts.data_ptr(),
-            out.data_ptr(),
-            out.size(0),
-            torch.cuda.current_stream(),
-        )
-
-    def warm_up(self) -> None:
-        taps = [self._packed.new_zeros((1, HIDDEN))] * TAPS
-        out = self._packed.new_empty((1, OUT))
-        for row in SCHEDULE:
-            self._run(row.config, taps, out)
-
-    def __call__(
-        self, taps: Sequence[torch.Tensor], out: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        if reason := self.blocker(taps, out):
-            raise ValueError(reason)
-        n = taps[0].size(0)
-        if out is None:
-            out = self._packed.new_empty((n, OUT))
-        if 0 < n <= MAX_ROWS:
-            self._run(lookup(SCHEDULE, n).config, taps, out)
-        else:
-            for i in range(0, n, MAX_ROWS):
-                part = slice(i, i + MAX_ROWS)
-                tile = lookup(SCHEDULE, min(MAX_ROWS, n - i)).config
-                self._run(tile, [x[part] for x in taps], out[part])
-        return out
-
-
-def prepare(weight: torch.Tensor) -> ConcatLinear | str:
-    """Project five BF16 taps without changing the input weight.
-
-    Reduce split-K partials in FP32 before the single BF16 rounding.
-    The identity weights in gemm/concat_bf16 require exact sums."""
-    reason = _check_weight(weight)
-    return reason if reason else ConcatLinear(weight)

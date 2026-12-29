@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/embedding/vocab_gather_h6144/kernel.py
 """Read a vocabulary row directly from its owning rank's immutable bf16 weight."""
 
 import flydsl.compiler as flyc

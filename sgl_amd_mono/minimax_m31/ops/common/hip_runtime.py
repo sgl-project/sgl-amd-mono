@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/common/hip_runtime.py
 """Binding to the HIP runtime that torch itself uses.
 
 Images ship several ``libamdhip64.so`` copies (/opt/rocm, ``torch/lib``,

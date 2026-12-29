@@ -4,20 +4,20 @@
 CASES = {"decode": 7, "router_quant": 96, "bm128": 1024, "prefill": 4097}
 
 
-def _weights(moe, torch):
+def _weights(MoeWeights, SharedWeights, torch):
     def packed(value, *shape):
         return torch.full(shape, value, dtype=torch.uint8, device="cuda")
 
     gate = torch.zeros((128, 6144), device="cuda")
     bias = torch.arange(128, device="cuda", dtype=torch.float32)
     # E2M1 nibble 0x2 and E4M3 byte 0x38 both encode +1.
-    shared = moe.SharedWeights.from_row_major(
+    shared = SharedWeights.from_row_major(
         packed(0x38, 1536, 6144),
         packed(115, 1536, 192),
         packed(0x38, 6144, 768),
         packed(115, 6144, 24),
     )
-    return moe.MoeWeights.from_row_major(
+    return MoeWeights.from_row_major(
         gate,
         bias,
         packed(0x22, 128, 1536, 3072),
@@ -31,12 +31,12 @@ def _weights(moe, torch):
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops import mxfp4_moe as moe
     from sgl_amd_mono.minimax_m31.ops.moe import chain
+    from sgl_amd_mono.minimax_m31.ops.moe.shared_expert import SharedWeights
 
     from . import reference
 
-    weights = _weights(moe, torch)
+    weights = _weights(chain.MoeWeights, SharedWeights, torch)
     x = torch.ones((case, 6144), device="cuda", dtype=torch.bfloat16)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -45,10 +45,10 @@ def check(case):
         expected, selected = reference.route(
             x, weights.router_weight, weights.correction_bias
         )
-        warm = moe.mxfp4_moe(x, weights)
+        warm = chain.mxfp4_moe(x, weights)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            actual = moe.mxfp4_moe(x, weights)
+            actual = chain.mxfp4_moe(x, weights)
         graph.replay()
         nonzero = actual.clone()
         x.zero_()

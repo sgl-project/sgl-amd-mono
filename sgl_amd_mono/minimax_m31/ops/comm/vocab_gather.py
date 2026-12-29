@@ -72,7 +72,7 @@ class VocabGather:
         dist.barrier(group=group)
 
     def normalized(self, ids, weight, eps, projection):
-        from ..mxfp8_linear import prequant_code_tile_rows
+        from ..gemm.mxfp8_linear import prequant_code_tile_rows
         from .vocab_norm import vocab_gather_gemma_mxfp8
 
         tile = prequant_code_tile_rows(ids.numel(), *projection.weight.shape)
@@ -123,27 +123,3 @@ class VocabGather:
             rc = hip.hipIpcCloseMemHandle(ctypes.c_void_p(p))
             assert rc == 0, rc
         self.opened.clear()
-
-
-def prepare(group, weight):
-    """Map four BF16 embedding shards without duplicating the weights.
-
-    Gather rows in token order without arithmetic or rounding.
-    comm/vocab_gather checks exact values across shard boundaries."""
-    if dist.get_world_size(group) != 4:
-        return "vocabulary gather requires four peers"
-    rank = dist.get_rank(group)
-    descriptor = None
-    if (
-        weight is not None
-        and weight.ndim == 2
-        and weight.shape[1] == H
-        and weight.is_contiguous()
-        and weight.dtype == torch.bfloat16
-        and weight.device.index == torch.cuda.current_device()
-    ):
-        descriptor = tuple(weight.shape)
-    shapes = exchange(descriptor, rank, group)
-    if None in shapes or len(set(shapes)) != 1:
-        return "expected identical local BF16 embedding shards on all peers"
-    return VocabGather(weight, rank, group)

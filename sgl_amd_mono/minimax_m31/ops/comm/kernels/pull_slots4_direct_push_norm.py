@@ -37,7 +37,7 @@ from .pull_sum4_add_rmsnorm_mxfp8 import (
     _INT8_SIGN_XOR,
     _tail_rowq,
 )
-from .shared import _sel4
+from .shared import sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -270,8 +270,8 @@ def compile_slots4_direct_push_norm(nwg: int = 224):
         slot_off = fx.Int64((i32_seq - 1) & 1) * i64_stride
         br = i32_rows // 4
         block = fx.Int64(br) * INT8_ROWB
-        my_pool = _sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off
-        my_c = _sel4(i32_me, arg_c0, arg_c1, arg_c2, arg_c3)
+        my_pool = sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off
+        my_c = sel4(i32_me, arg_c0, arg_c1, arg_c2, arg_c3)
         # ---- Phase 1A: Direct-push remote destinations (all 3 xGMI links interleaved) ----
         remote_total = br * 3
         idx = bid
@@ -280,7 +280,7 @@ def compile_slots4_direct_push_norm(nwg: int = 224):
             lrow = idx // 3
             dest = (i32_me + 1 + d_off) % 4
             row = dest * br + lrow
-            peer_pool = _sel4(dest, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off
+            peer_pool = sel4(dest, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off
             dst_addr = peer_pool + fx.Int64(i32_me) * block + fx.Int64(lrow) * INT8_ROWB
             _quant_push_row(
                 arg_slots,
@@ -302,7 +302,7 @@ def compile_slots4_direct_push_norm(nwg: int = 224):
                 _agent_flag_add(tk, -nwg)
                 for r_off in range_constexpr(1, 4):
                     peer = (i32_me + r_off) % 4
-                    pc = _sel4(peer, arg_c0, arg_c1, arg_c2, arg_c3) + DP_FLAGS_OFF
+                    pc = sel4(peer, arg_c0, arg_c1, arg_c2, arg_c3) + DP_FLAGS_OFF
                     fr = bo.create_buffer_resource_from_addr(pc, num_records_bytes=16)
                     bo.buffer_store(i32_seq, fr, i32_me, cache_modifier=SYS)
 

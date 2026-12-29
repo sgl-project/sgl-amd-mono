@@ -6,32 +6,14 @@ from dataclasses import dataclass
 
 import torch
 
-from .moe.chain import MoeWeights, mxfp4_moe, warm_up_mxfp4_moe
-from .moe.kernels.shared_dense import (
+from .chain import MoeWeights, mxfp4_moe, warm_up_mxfp4_moe
+from .kernels.shared_dense import (
     SharedFullWeights,
-    shared_dense_full,
     warm_up_shared_dense_full,
 )
-from .moe.prepared_input import MoeInput, MoeInputCompact, prepare_mxfp4_moe
-from .moe.shared_expert import SharedWeights, set_dbo_query
+from .prepared_input import MoeInput, MoeInputCompact
+from .tables import TOPK, E, H, I
 
-__all__ = [
-    "prepare",
-    "MoeWeights",
-    "SharedWeights",
-    "SharedFullWeights",
-    "shared_dense_full",
-    "warm_up_shared_dense_full",
-    "mxfp4_moe",
-    "warm_up_mxfp4_moe",
-    "MoeInput",
-    "MoeInputCompact",
-    "prepare_mxfp4_moe",
-    "set_dbo_query",
-    "unsupported_reason",
-]
-
-H, I, E, TOPK = 6144, 768, 128, 4  # noqa: E741
 SWIGLU_OAI = (1.702, 7.0, 1.0)  # alpha, limit, beta (up + beta)
 
 
@@ -111,34 +93,3 @@ class Experts:
 
     def __call__(self, x, *, return_partials=False):
         return mxfp4_moe(x, self.weights, return_partials=return_partials)
-
-
-def prepare(
-    router,
-    bias,
-    *tensors,
-    swiglu=SWIGLU_OAI,
-    routed_scaling_factor=2.0,
-    full=None,
-) -> Experts | str:
-    """Bind local routed experts and the optional full prefill shared expert.
-
-    Use MXFP4 for routed experts and MXFP8 for the shared expert.
-    moe/h6144_i768_e128_top4 checks exact top-four membership and
-    the rounded sum for constant inputs."""
-    if reason := unsupported_reason(*tensors, swiglu=swiglu):
-        return reason
-    if router.shape != (E, H) or bias.shape != (E,):
-        return f"expected router [{E},{H}] and bias [{E}]"
-    if any(t.device != router.device for t in (*tensors, bias)):
-        return "the router and experts must share a device"
-    packed = [t.detach().view(torch.uint8) for t in tensors]
-    weights = MoeWeights.from_row_major(
-        router.detach().float(),
-        bias.detach(),
-        *packed[:4],
-        shared=SharedWeights.from_row_major(*packed[4:]),
-        routed_scaling_factor=routed_scaling_factor,
-    )
-    shared = None if full is None else SharedFullWeights.from_row_major(*full)
-    return Experts(weights, shared)

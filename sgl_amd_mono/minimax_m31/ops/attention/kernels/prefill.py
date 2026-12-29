@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/f16mfma_gqa16_d128_p128_top16_tq3_dsplit.py
 """Four-query sparse prefill on NVFP4 pages.
 
 Each workgroup shares converted queries in LDS and walks the union of
@@ -16,12 +17,11 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _global_i32_ptr, _pk_bf16
+from ...common.device import _global_i32_ptr, _maxf_nn, pk_bf16
 from .prefill_flydsl_utils import (
     LAZY_LOG2,
     _dequant_f16,
     _load_page,
-    _maxf_nn,
     _mfma_f16,
     _page_offsets,
     _pk_f16,
@@ -338,7 +338,7 @@ def compile_prefill(*, pack: bool):
         tok = bidx * TOK_PER_WG + t
         words = [
             [
-                _pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
+                pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
                 for j in range_constexpr(4)
             ]
             for e in range_constexpr(4)

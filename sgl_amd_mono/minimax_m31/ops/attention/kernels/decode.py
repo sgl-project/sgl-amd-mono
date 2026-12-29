@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/kernel.py
 """Device math and page layout shared by the gfx950 sparse decoders."""
 
 import flydsl.expr as fx
@@ -7,13 +8,11 @@ import torch
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import range_constexpr
-from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _global_i32_ptr
-from .shared import _permlane_swap
+from ...common.device import _global_i32_ptr
 
 BLK = 128  # tokens per block (one page)
 D = 128
@@ -29,18 +28,6 @@ PART_F = 36  # split partials: fp32 per (split, row, lane): O (NDT x 4), max, su
 AGENT_SCOPE = 0x10
 SIGN4 = 0x80808080 - (1 << 32)  # the four bytes' sign bits, as an i32
 MAG4 = 0x07070707  # the four low-nibble magnitudes
-
-
-def _bits(f):
-    return fx.Float32(f).bitcast(fx.Int32)
-
-
-def _xlane4(x, op):
-    """``op`` over lanes L, L^16, L^32, L^48, broadcast to all four (two swaps)."""
-    a, b = _permlane_swap(_rocdl.permlane32_swap, _bits(x), _bits(x))
-    m = op(_as_f32(a), _as_f32(b))
-    a, b = _permlane_swap(_rocdl.permlane16_swap, _bits(m), _bits(m))
-    return op(_as_f32(a), _as_f32(b))
 
 
 def _pk_fp8(a, b, old, hi):

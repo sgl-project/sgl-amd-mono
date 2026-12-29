@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common.device import _as_f32, _global_i32_ptr
+from ...common.device import _as_f32, _bits, _global_i32_ptr
 from ...common.launch import PRELOAD_HINTS
 from .shared import _exp2, _maxf_nn, _perm, _permlane_swap
 
@@ -57,10 +57,6 @@ def _global_store_v4_f32(addr_i64, vec4_f32):
     )
     p = fx.inttoptr(ptr_ty, fx.Int64(addr_i64))
     _llvm.StoreOp(fx.as_ir_value(vec4_f32), p.llvm_ptr, alignment=16)
-
-
-def _bits(f):
-    return fx.Float32(f).bitcast(fx.Int32)
 
 
 def _xlane4(x, op):

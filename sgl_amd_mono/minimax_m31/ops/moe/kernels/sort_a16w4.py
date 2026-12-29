@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/sort_a16w4.py
 """One-workgroup expert sort for up to 768 tokens (16 / 32-row blocks); no output clearing.
 Above 512 tokens it runs 512 threads with 68 KiB of LDS."""
 

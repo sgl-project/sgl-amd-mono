@@ -21,7 +21,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common.device import _acc_read, _cvt_pk_bf16, _pack8
-from ..draft_head_constants import K, N
+from ..lm_head_constants import K, N
 from .shared import _lds_ptr, _pin_accumulators, _sb, head_loader
 
 SOURCES = kernel_sources(__name__)

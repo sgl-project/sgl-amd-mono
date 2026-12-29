@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/ar_add_rmsnorm_register.py
 """Four-rank BF16 all-reduce, residual and Gemma RMSNorm.
 
 Read registered graph inputs directly. Eager calls stage each partial

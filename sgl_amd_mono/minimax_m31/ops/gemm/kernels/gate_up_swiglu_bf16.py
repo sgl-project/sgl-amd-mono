@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_decode_prequant/kernel.py
 """DSpark gate/up projection and SwiGLU for one to eight live rows.
 
 Each workgroup computes a pair of 16-column tiles. Two waves cover disjoint

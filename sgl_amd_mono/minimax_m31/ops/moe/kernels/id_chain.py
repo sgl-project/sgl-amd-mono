@@ -21,7 +21,7 @@ from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
-from ..chain import E, H, I
+from ..tables import E, H, I
 from .shared import _fp4, _hold, _lds_ptr, _load8_cm, _mfma, _raw, _swiglu, _ubfe8
 from .shared_quant import _e8m0_fp8, _fp8
 from .utils import wave_incl_scan_i32

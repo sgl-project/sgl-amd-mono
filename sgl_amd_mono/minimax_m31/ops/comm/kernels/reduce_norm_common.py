@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/allreduce_gemma_bf16_mxfp8_h6144/common.py
 """Bf16 reduction arithmetic and per-batch epoch handshakes.
 
 ARR(row,rank) means that rank's previous read is done and its new input is

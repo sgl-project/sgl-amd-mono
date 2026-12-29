@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/epilogue.py
 """LDS vector access, bf16 / e4m3 packing and the nnan max of the MoE GEMM epilogues."""
 
 import flydsl.expr as fx
 from flydsl._mlir import ir as _ir
-from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr.typing import T as _T
 from flydsl.expr.typing import Vector as Vec
@@ -30,15 +30,6 @@ def _lds_store_vec(vec, addr_i32, n):
 def _bf16x2(a, b):
     """Two f32 -> one i32 of two bf16 (RNE, v_cvt_pk_bf16_f32: the same rounding as ``arith.truncf``)."""
     return Vec.from_elements([a, b], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0]
-
-
-def _maxf_nn(a, b):
-    """v_max_f32 with nnan: without the flag LLVM canonicalizes both inputs first (``v_max x, x, x``, maxnum must
-    quiet sNaNs), 2 extra VALU per max."""
-    fm = _ir.Attribute.parse("#arith.fastmath<nnan>")
-    return fx.Float32(
-        _arith.MaxNumFOp(fx.as_ir_value(a), fx.as_ir_value(b), fastmath=fm).result
-    )
 
 
 def _v2i32(a, b):

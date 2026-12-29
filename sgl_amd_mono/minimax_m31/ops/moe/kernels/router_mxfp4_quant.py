@@ -1,52 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/router_mxfp4_quant.py
 """Packed BF16 conversion, quantization and K-split helpers for the router."""
 
 import flydsl.expr as fx
-from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...common.device import _as_f32, _i32_max
-from .a16w4_utils import _raw
-
-
-def _pk_max_u16(a, b):
-    """v_pk_max_u16, per 16-bit half: on sign-cleared bf16 patterns the unsigned order is the value order."""
-    va = _llvm.BitcastOp(T.i16x2, _raw(fx.Int32(a))).result
-    vb = _llvm.BitcastOp(T.i16x2, _raw(fx.Int32(b))).result
-    return fx.Int32(_llvm.BitcastOp(T.i32, _llvm.intr_umax(va, vb)).result)
-
-
-def _amax_bf16(dwords):
-    """max |x| over the 2 * len(dwords) bf16 values, as a 16-bit bf16 pattern in an i32."""
-    m = None
-    for d in dwords:
-        a = fx.Int32(d) & fx.Int32(0x7FFF7FFF)
-        m = a if m is None else _pk_max_u16(m, a)
-    lo, hi = m & fx.Int32(0xFFFF), m >> 16
-    return (lo > hi).select(lo, hi)
-
-
-def _swap16(v):
-    """(even-row value, odd-row value) of this lane's 16-lane row pair (klane q, q ^ 1)."""
-    pair_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
-    raw = _raw(fx.Int32(v))
-    res = fx.rocdl.permlane16_swap(pair_ty, raw, raw, False, False)
-    return fx.Int32(_llvm.extractvalue(T.i32, res, [0])), fx.Int32(
-        _llvm.extractvalue(T.i32, res, [1])
-    )
-
-
-def _swap32(v):
-    """(low-half value, high-half value): the values of klanes 0/1 and 2/3."""
-    pair_ty = ir.Type.parse("!llvm.struct<(i32, i32)>")
-    raw = _raw(fx.Int32(v))
-    res = fx.rocdl.permlane32_swap(pair_ty, raw, raw, False, False)
-    return fx.Int32(_llvm.extractvalue(T.i32, res, [0])), fx.Int32(
-        _llvm.extractvalue(T.i32, res, [1])
-    )
 
 
 def _cvt_pk_fp4_bf16(old, dword, scale_f32, sel):

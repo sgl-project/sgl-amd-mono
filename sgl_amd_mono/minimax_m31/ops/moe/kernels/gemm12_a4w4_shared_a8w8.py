@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/gemm12_a4w4_shared_a8w8.py
 """Routed MXFP4 and shared MXFP8 GEMM1 / GEMM2 in one persistent launch (BF16-entry rows 449-3583).
 
 Both formats run their own tile bodies and quantization; producers precede consumers and never wait on them, the

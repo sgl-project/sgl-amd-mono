@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/gemm.py
 """Dispatch of every gfx950 MXFP8 linear (``mxfp8_linear``, ``mxfp8_gemm``, ``mxfp8_gemm_shuffled``,
 ``mxfp8_gemm_prequant``) to its table-selected kernel, and the warm-up.
 
@@ -15,9 +16,11 @@ from contextvars import ContextVar
 
 import torch
 
-from .common.launch import PRELOAD_HINTS
-from .gemm import tables as mxfp8
-from .gemm.tables import Config as _Config
+from ..common.launch import PRELOAD_HINTS
+from .projection import DECODE_OVERRIDES, LAUNCHERS
+from .tables import DECODE_KERNEL, FOURWAVE_GRID_MAX, INPUTS, MAX_ROWS, ROUTES, SHAPES
+from .tables import Config as _Config
+from .tables import Key, covers, lookup, warmup_rows
 
 MXFP8_VALUE_DTYPE = torch.float8_e4m3fn
 MXFP8_SCALE_DTYPE = torch.uint8
@@ -27,7 +30,7 @@ MXFP8_SCALE_DTYPE = torch.uint8
 # 16 * column tiles, waves_m = K-waves, split_k = K split over workgroups, waves_n =
 # scheduling barriers on / off, la_w / la_a = the lookahead pair; the activation goes in
 # the weight's (16, 16) layout (mxfp8_e4m3_quantize_shuffled).
-_DECODE_KERNEL = mxfp8.DECODE_KERNEL
+_DECODE_KERNEL = DECODE_KERNEL
 # the same kernel quantizing the bf16 activation itself (no quantizer launch); a
 # pre-quantized activation (mxfp8_gemm) runs such a row as a plain decode row
 _DECODE_FQ_KERNEL = "decode_fq"
@@ -50,12 +53,12 @@ def tuned_shapes(out_dtype: torch.dtype = torch.bfloat16) -> frozenset[tuple[int
     """Only these weights may be converted to the packed MXFP8 layout."""
     if out_dtype != torch.bfloat16:
         return frozenset()
-    return frozenset(shape for shape in mxfp8.SHAPES if mxfp8.covers(*shape))
+    return frozenset(shape for shape in SHAPES if covers(*shape))
 
 
 # A partially installed schedule must decline at plugin resolution, before
 # any in-place packing. The full coverage check also lives on each binding.
-if tuned_shapes() != mxfp8.SHAPES:
+if tuned_shapes() != SHAPES:
     raise ImportError("incomplete MiniMax MXFP8 schedules")
 
 
@@ -65,15 +68,15 @@ _warmup_mode = ContextVar("minimax_m31_warmup_mode", default=None)
 
 
 def _route(m: int, n: int, k: int, x: str) -> _Config:
-    key = mxfp8.Key(n, k, x)
-    eager = mxfp8.Key(n, k, x, mode="eager")
-    if mxfp8.ROUTES.get(key) is not mxfp8.ROUTES.get(eager):
+    key = Key(n, k, x)
+    eager = Key(n, k, x, mode="eager")
+    if ROUTES.get(key) is not ROUTES.get(eager):
         mode = _warmup_mode.get()
         if mode == "eager" or (
             mode is None and not torch.cuda.is_current_stream_capturing()
         ):
             key = eager
-    row = mxfp8.lookup(key, m)
+    row = lookup(key, m)
     if row is None:
         raise ValueError(f"No packed MXFP8 schedule for M={m}, {key}")
     return row.config
@@ -97,11 +100,11 @@ def _gemm_launcher(kernel: str, _constexprs):
     import flydsl.compiler as flyc
 
     if kernel == _STAGED_KERNEL:
-        from .gemm.kernels.staged import launch_gemm
+        from .kernels.staged import launch_gemm
 
         hints = None
     elif kernel == "aiter":
-        from .gemm.kernels.aiter import launch_gemm
+        from .kernels.aiter import launch_gemm
 
         hints = PRELOAD_HINTS
     else:
@@ -121,7 +124,7 @@ def _fourwave_launcher(
     tiles: tuple,
     grid_max: int = 256,
 ):
-    from .gemm.kernels.four_wave import compile_mxfp8_gemm_4w
+    from .kernels.four_wave import compile_mxfp8_gemm_4w
 
     return compile_mxfp8_gemm_4w(
         K=k, use_xcd_remap=xcd_swizzle, store_nt=nt, tiles=tiles, grid_max=grid_max
@@ -129,7 +132,7 @@ def _fourwave_launcher(
 
 
 # The persistent grid contains one workgroup per gfx950 CU.
-_FOURWAVE_GRID_MAX = mxfp8.FOURWAVE_GRID_MAX
+_FOURWAVE_GRID_MAX = FOURWAVE_GRID_MAX
 
 
 def _fourwave_plan(m: int, n: int, config: _Config) -> list[tuple[tuple, int, int]]:
@@ -159,7 +162,7 @@ def _fourwave_plan(m: int, n: int, config: _Config) -> list[tuple[tuple, int, in
 def _launch_fourwave(config, activation, activation_scale, weight, weight_scale, out):
     """The persistent 4-wave kernel on the whole output (M any: rows beyond M read zero
     and their stores are dropped by the buffer bounds; N % 256 == 0 by the row check)."""
-    from .common.launch import run_compiled
+    from ..common.launch import run_compiled
 
     m, k = activation.shape
     n = out.shape[1]
@@ -184,13 +187,13 @@ def _decode_fold(config: _Config) -> int:
 
 @functools.cache
 def _decode_launcher(n, k, config: _Config, a_bf16: bool):
-    override = mxfp8.DECODE_OVERRIDES.get((n, k))
+    override = DECODE_OVERRIDES.get((n, k))
     if override is not None:
         exe = override(config, a_bf16)
         if exe is not None:
             return exe
 
-    from .gemm.kernels.decode import compile_mxfp8_gemm_decode
+    from .kernels.decode import compile_mxfp8_gemm_decode
 
     fold = _decode_fold(config) if a_bf16 else 1
     return compile_mxfp8_gemm_decode(
@@ -221,7 +224,7 @@ def _dummy_i32(device):
 def _reduce_launcher(_constexprs):
     import flydsl.compiler as flyc
 
-    from .gemm.kernels.aiter import launch_splitk_reduce
+    from .kernels.aiter import launch_splitk_reduce
 
     exe = flyc.jit(launch_splitk_reduce.func)
     exe.compile_hints = PRELOAD_HINTS
@@ -239,7 +242,7 @@ class SkPartials:
 def preshuffle_mxfp8_weight(
     weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from .common.shuffle import shuffle_scale_a16w4, shuffle_weight
+    from ..common.shuffle import shuffle_scale_a16w4, shuffle_weight
 
     return (
         shuffle_weight(weight, layout=(16, 16)),
@@ -255,7 +258,7 @@ def _weight_blocker(weight, weight_scale):
         return "expected uint8 E8M0 scales [N, K/32]"
     if weight.device != weight_scale.device:
         return "weight and scales must share a device"
-    if not mxfp8.covers(n, k):
+    if not covers(n, k):
         return f"incomplete packed MXFP8 coverage for N={n}, K={k}"
     return None
 
@@ -265,7 +268,7 @@ def mxfp8_e4m3_quantize_aiter(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Row-major E4M3 codes and E8M0 scales in AITER's shuffled layout, from the FlyDSL
     streaming kernel in ``kernels/mxfp8_quant.py`` with the same rounding as Triton."""
-    from .gemm.kernels import mxfp8_quant
+    from .kernels import mxfp8_quant
 
     m, k = x.shape
     if k % 256 != 0:
@@ -284,7 +287,7 @@ def mxfp8_e4m3_quantize_shuffled(
     """Quantize for the decode-tier GEMM: codes in the weight's (16, 16) preshuffled
     layout, rows padded to ``block_m`` (the padding rows get zero codes, the GEMM masks
     their outputs), scales in AITER's shuffled layout (the FlyDSL kernel)."""
-    from .gemm.kernels import mxfp8_quant
+    from .kernels import mxfp8_quant
 
     m, k = x.shape
     if k % 256 != 0 or block_m % 16 != 0:
@@ -338,7 +341,7 @@ def mxfp8_linear_blocker(
         return reason
     if not weight.is_contiguous() or not weight_scale.is_contiguous():
         return "packed weights and scales must be contiguous"
-    return _input_blocker(x, weight, weight_scale, out_dtype, out, mxfp8.MAX_ROWS)
+    return _input_blocker(x, weight, weight_scale, out_dtype, out, MAX_ROWS)
 
 
 def _input_blocker(x, weight, weight_scale, out_dtype, out, max_rows):
@@ -398,7 +401,7 @@ class _PreparedLinear:
         )
 
     def add_norm(self, x, residual, weight, eps):
-        from .norm.add import add_rmsnorm_ok, gemma_add_rmsnorm_mxfp8_for
+        from ..norm.add import add_rmsnorm_ok, gemma_add_rmsnorm_mxfp8_for
 
         if not add_rmsnorm_ok(x, residual, weight):
             return None
@@ -423,39 +426,6 @@ class _PreparedLinear:
                 codes, scales, self.weight, self.scales, torch.bfloat16, rows
             )
         return mxfp8_linear(x, self.weight, self.scales, out=out)
-
-
-def prepare(
-    weight, weight_scale, *, max_rows: int, inplace: bool = False
-) -> _PreparedLinear | str:
-    """Pack a copy by default, or reuse checkpoint storage with inplace=True.
-
-    Use E4M3 codes and one E8M0 scale per 32 values along K. Accumulate
-    in FP32 and round to BF16. gemm/mxfp8 checks exact power-of-two
-    cases and defines block rounding before packing."""
-    if reason := _weight_blocker(weight, weight_scale):
-        return reason
-    if not 1 <= max_rows <= mxfp8.MAX_ROWS:
-        return f"max_rows must be between 1 and {mxfp8.MAX_ROWS}"
-    if not weight.is_contiguous() or not weight_scale.is_contiguous():
-        return "expected contiguous checkpoint tensors"
-    if getattr(weight, "is_shuffled", False):
-        return "expected checkpoint layout, got shuffled weight"
-    if (
-        weight.device.type != "cuda"
-        or getattr(
-            torch.cuda.get_device_properties(weight.device), "gcnArchName", ""
-        ).split(":")[0]
-        != "gfx950"
-    ):
-        return "requires gfx950"
-    with torch.cuda.device(weight.device):
-        packed, scales = preshuffle_mxfp8_weight(weight, weight_scale)
-        if inplace:
-            weight.copy_(packed)
-            weight_scale.copy_(scales)
-            return _PreparedLinear(weight, weight_scale, max_rows)
-    return _PreparedLinear(packed, scales, max_rows)
 
 
 def mxfp8_linear(
@@ -558,7 +528,7 @@ def mxfp8_gemm(
         if out is None
         else out
     )
-    launch = mxfp8.LAUNCHERS.get(config.kernel)
+    launch = LAUNCHERS.get(config.kernel)
     if launch is not None:
         launch(config, activation, activation_scale, weight, weight_scale, out)
         return out
@@ -717,7 +687,7 @@ def _launch_decode(
     """One launch of the decode kernel over the whole [M, N] output (plus the split-K
     reduce when the row splits K over workgroups); ``a_bf16``: the activation is the bf16
     tensor itself and the kernel quantizes it."""
-    from .common.launch import ptr_arg, run_compiled
+    from ..common.launch import ptr_arg, run_compiled
 
     m, n = out.shape
     k = weight.shape[1]
@@ -748,7 +718,7 @@ def _launch_decode(
 def _launch_tiled(config, activation, activation_scale, weight, weight_scale, out):
     """``out = A @ W^T`` on an AITER or LDS-staged row (``config.tile_n`` divides N), with
     the split-K reduce when the row splits K."""
-    from .common.launch import ptr_arg, run_compiled
+    from ..common.launch import ptr_arg, run_compiled
 
     m, k = activation.shape
     n = out.shape[1]
@@ -825,9 +795,7 @@ def warmup_mxfp8_gemm_weight(
     if _warmed_weights.get(key, 0) >= max_num_tokens:
         return
     distinct = any(
-        mxfp8.ROUTES[mxfp8.Key(n, k, x)]
-        is not mxfp8.ROUTES[mxfp8.Key(n, k, x, mode="eager")]
-        for x in mxfp8.INPUTS
+        ROUTES[Key(n, k, x)] is not ROUTES[Key(n, k, x, mode="eager")] for x in INPUTS
     )
     for mode in ("graph", "eager") if distinct else ("graph",):
         token = _warmup_mode.set(mode)
@@ -836,7 +804,7 @@ def warmup_mxfp8_gemm_weight(
         finally:
             _warmup_mode.reset(token)
     if k == 6144:  # the fused add + norm + quant that writes this GEMM's codes
-        from .norm.add import warmup_for_gemm
+        from ..norm.add import warmup_for_gemm
 
         warmup_for_gemm(weight.device)
     torch.accelerator.synchronize()
@@ -851,7 +819,7 @@ _warmed_weights: dict[tuple, int] = {}
 def _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype) -> None:
     n, k = weight.shape
     representatives = {}
-    for m in mxfp8.warmup_rows(n, k, max_num_tokens, _warmup_mode.get() or "graph"):
+    for m in warmup_rows(n, k, max_num_tokens, _warmup_mode.get() or "graph"):
         for allow_decode in (True, False):
             config = _select_config(m, n, k, out_dtype, allow_decode)
             prequant = _select_prequant_config(m, n, k, out_dtype)
@@ -912,7 +880,7 @@ def _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype) -> None:
                 )
     # the activation quantizer's variants: (K, layout, rows per wave), the row-major
     # codes switch to PREFILL_RPW from PREFILL_ROWS rows
-    from .gemm.kernels.mxfp8_quant import PREFILL_ROWS
+    from .kernels.mxfp8_quant import PREFILL_ROWS
 
     for rows in (1, PREFILL_ROWS):
         if rows > max_num_tokens:
@@ -920,22 +888,3 @@ def _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype) -> None:
         x = weight.new_zeros((rows, k), dtype=out_dtype)
         mxfp8_e4m3_quantize_aiter(x)
         mxfp8_e4m3_quantize_shuffled(x, 16)
-
-
-__all__ = [
-    "SkPartials",
-    "mxfp8_e4m3_quantize_aiter",
-    "mxfp8_e4m3_quantize_shuffled",
-    "mxfp8_gemm",
-    "mxfp8_gemm_prequant",
-    "mxfp8_gemm_shuffled",
-    "mxfp8_linear",
-    "mxfp8_linear_shapes",
-    "mxfp8_linear_blocker",
-    "prepare",
-    "prequant_buffers",
-    "prequant_code_tile_rows",
-    "preshuffle_mxfp8_weight",
-    "tuned_shapes",
-    "warmup_mxfp8_gemm_weight",
-]

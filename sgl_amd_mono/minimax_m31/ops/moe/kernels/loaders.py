@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/loaders.py
 """Global -> LDS and LDS -> register loaders, the scale gathers and the SwiGLU of the MXFP4 MoE GEMMs (gfx950)."""
 
 import flydsl.expr as fx
@@ -23,9 +24,6 @@ _N_WAVES = 4
 def divmod(a, b):
     """Divmod for DSL values (the builtin rejects them)."""
     return (a // b, a % b)
-
-
-_gep = bo.get_element_ptr
 
 
 def _swizzled_col(row, col):
@@ -233,10 +231,6 @@ class ScaleLoaderLDS:
 
     def read(self, slot):
         return self.read_half(slot, 0), self.read_half(slot, 1)
-
-
-def _bits(f):
-    return fx.Float32(f).bitcast(fx.Int32)
 
 
 def _permlane16_swap(d_a, d_b):

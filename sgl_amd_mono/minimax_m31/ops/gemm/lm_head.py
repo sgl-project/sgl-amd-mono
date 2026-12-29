@@ -6,11 +6,11 @@ import functools
 
 import torch
 
-from .common.launch import run_compiled
-from .common.warm_up import entry
-from .gemm import draft_head
-from .gemm.kernels.lm_head import MT_MAX, compile_head
-from .gemm.lm_head_constants import K, N
+from ..common.launch import run_compiled
+from ..common.warm_up import entry
+from . import draft_head
+from .kernels.lm_head import MT_MAX, compile_head
+from .lm_head_constants import K, N
 
 MAX_M = 2048
 
@@ -119,17 +119,6 @@ def _warm_up(w):
     for m in WARMUP_ROWS:
         bf16_gemm_n50016_k6144(x[:m], w)
     torch.cuda.synchronize(w.device)
-
-
-def prepare(weight):
-    """Prepare one vocabulary shard for target and draft scoring.
-
-    The target uses BF16 weights. The draft uses E4M3 with E8M0 scales
-    per 32 values. Both accumulate in FP32. gemm/bf16_n50016_k6144 and
-    gemm/mxfp8_n50016_k6144 check exact results on integer products."""
-    if not supports(weight) or not weight.is_cuda:
-        return f"expected a contiguous BF16 head [{N},{K}] on the active device"
-    return LanguageHead(weight)
 
 
 class LanguageHead:

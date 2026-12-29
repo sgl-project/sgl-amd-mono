@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/slots4_ar_add_rmsnorm_mxfp8.py
 """Shared TP reduction, Gemma residual RMSNorm and tiled MXFP8 output.
 
 Each workgroup reduces one row. Inputs are either four routed expert slots

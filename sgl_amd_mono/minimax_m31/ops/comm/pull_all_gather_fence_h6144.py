@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/all_gather_fence_h6144.py
 """The sequence-parallel attention phase's unpacking all-to-all, as a per-phase-stream communicator: the packed
 2048-code / 64-scale attention rows of every rank -> this rank's o_proj_full input, the scales in the GEMM's layout
 (``pull_unpack_q2048_shuffled``: the release / ticket / publish in the unpack launch up to ``FENCE_MAX_TOKENS``, a

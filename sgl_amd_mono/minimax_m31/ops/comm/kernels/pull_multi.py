@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/pull_bounded.py
 """Pull several fields from every peer in one launch, for sequence-parallel prefill.
 
 One flag wait and one acquire cover all the fields, over a persistent grid of 64 workgroups (16 per
@@ -17,7 +19,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import NT, SYS, WORLD, _flag_read
-from .shared import _sel4
+from .shared import sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -119,16 +121,16 @@ def compile_device_pull_multi(fields: int):
         p = bid % WORLD
         pb0 = bid // WORLD
         if (tx == 0) & (p != i32_me):
-            fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
+            fa = sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
             ipc.wait_until(
-                _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3) + fx.Int64(16),
+                sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3) + fx.Int64(16),
                 fa,
                 _flag_read,
                 i32_seq,
             )
         fx.gpu.barrier()
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
-        src_base = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + slot_off
+        src_base = sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + slot_off
         ds = (arg_d0, arg_d1, arg_d2, arg_d3, arg_d4, arg_d5)
         offs = (arg_off0, arg_off1, arg_off2, arg_off3, arg_off4, arg_off5)
         ns = (arg_n0, arg_n1, arg_n2, arg_n3, arg_n4, arg_n5)

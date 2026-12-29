@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/ar_add_rmsnorm_stream.py
 """The staged bf16 stream's buffer layout and batched two-stage handshake, shared by the streamed TP4 all-reduce + add +
 Gemma RMSNorm kernels (the coded staged stream, the registered stream and batch pulls, the MXFP8 streams).
 
@@ -12,11 +13,9 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 
 from ...common.h6144_layout import H
-from ...norm.kernels.add import NW
 from .reduce_residual_common import LINE, WORLD, _spin
 from .shared import _flag_store, sel4
 
-NT = 64 * NW  # 768 threads
 ROWB = H * 2
 MAX_ROWS = 8192  # rows < MAX_ROWS (the buffer layout the kernels address; the communicator takes 1-4095)
 RED = MAX_ROWS * LINE  # flag word RED + b * LINE: row b's sub-batch is published

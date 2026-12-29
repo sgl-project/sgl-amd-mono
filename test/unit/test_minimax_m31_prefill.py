@@ -3,7 +3,7 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.ops.sparse_attention import SparseAttention
+from sgl_amd_mono.minimax_m31.ops.attention.sparse_attention import SparseAttention
 
 
 def test_short_and_oversized_queries_decline_before_reading_metadata():

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/swa_decode_fp8kv_gqa16_d128/bf16mfma_gqa16_d128_r7_tq2.py
 """Device helpers shared by more than one attention kernel."""
 
 import flydsl.expr as fx

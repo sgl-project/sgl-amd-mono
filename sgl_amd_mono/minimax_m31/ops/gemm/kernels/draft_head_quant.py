@@ -13,21 +13,14 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _amax_bf16, _e8m0_bf16, _i32_max, _quant_bf16, _raw
+from ...common.device import _amax_bf16, _e8m0_bf16, _i32_max, _quant_bf16
 from ...common.launch import run_compiled
-from ..draft_head_constants import K
+from ..lm_head_constants import K
+from .mxfp8_quant import _dpp
 
 SOURCES = kernel_sources(__name__)
 K4_BLOCKS = K // 512
 WAVES = 4
-
-
-def _dpp(v, ctrl):
-    return fx.Int32(
-        fx.rocdl.update_dpp(
-            T.i32, _raw(fx.Int32(0)), _raw(fx.Int32(v)), ctrl, 0xF, 0xF, True
-        )
-    )
 
 
 def _quad_max(v):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/score_decode/score_page_d128_p128_h1.py
 """Score a single local head over the eight DSpark rows.
 
 For one request, two waves split each page. Issue the scales before the

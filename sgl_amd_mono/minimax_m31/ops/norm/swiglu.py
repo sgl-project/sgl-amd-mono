@@ -1,20 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/activation/swiglu_oai_mxfp8_i3072/host.py
 """Compile cache + launch wrapper of the SwiGLU-OAI + MXFP8 quant kernel."""
 
 import functools
-import struct
 
 import torch
 
 from ..common.launch import run_compiled
+from .add import _f32_bits
 from .kernels.swiglu import I, compile_swiglu_oai_mxfp8
 
 _get_kernel = functools.cache(compile_swiglu_oai_mxfp8)
-
-
-def _f32_bits(v: float) -> int:
-    return struct.unpack("<i", struct.pack("<f", v))[0]
 
 
 def swiglu_oai_mxfp8(

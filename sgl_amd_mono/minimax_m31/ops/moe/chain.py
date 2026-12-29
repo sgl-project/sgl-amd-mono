@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/chain.py
 """Routed MXFP4 H6144 I768 E128 top4: one entry, shape-based dispatch."""
 
 import os
@@ -8,18 +9,15 @@ from dataclasses import dataclass
 import torch
 
 from ..common.warm_up import entry
-
-H, I, E, TOPK = 6144, 768, 128, 4
-_SMALL_MAX = 768
-# upper token bound -> expert GEMM variant; one Quark-even MXFP4 activation quant at every M
-DISPATCH = (
-    (_SMALL_MAX, "a4w4_small"),
-    (2047, "a4w4_bm128"),
-    (4096, "a4w4_bm128_router_quant"),
-    (87381, "a4w4_router_quant"),
+from .tables import (
+    ROUTER_QUANT_FROM,
+    SHARED_DUAL_QUANT,
+    TOPK,
+    H,
+    lookup,
+    router_quant_placement,
+    variant_for,
 )
-# fused router + quant from here, every call site: routing prep -3.7..-8.6 us at 1025-2047, +1.0..+4.5 at 513-1024
-ROUTER_QUANT_FROM = 1025
 
 
 @dataclass
@@ -73,13 +71,6 @@ class MoeWeights:
         )
 
 
-def variant_for(n_tokens):
-    for bound, name in DISPATCH:
-        if 0 < n_tokens <= bound:
-            return name
-    raise ValueError(f"unsupported token count {n_tokens}")
-
-
 def _check_weights(w):
     if w.shared_weights is None or w.router_weight_lines is None:
         raise ValueError(
@@ -100,19 +91,16 @@ def _route_parts(parts, w):
 
 def _route_quant_small(x, w, *, s8_tiles=False):
     """Below ``ROUTER_QUANT_FROM`` rows: the split-K router, then the top-4 with the MXFP4 + MXFP8 input quant in one
-    launch (at ``router_dual_quant_for`` rows the quant workgroups join the router launch) -> ((q4, s4), (q8, s8),
+    launch (at ``ROUTER_QUANT`` rows the quant workgroups join the router launch) -> ((q4, s4), (q8, s8),
     topk weights, topk ids); ``s8_tiles``: the FP8 scales in the shared GEMMs' tiled layout."""
     from .kernels.router_gemm import router_gemm_partials
     from .kernels.router_topk_mxfp4_mxfp8_quant import (
         splitk_biased_topk_mxfp4_mxfp8_quant,
     )
-    from .router_gemm_topk_mxfp4_mxfp8_quant import (
-        router_dual_quant_for,
-        router_gemm_topk_mxfp4_mxfp8_quant,
-    )
+    from .router_gemm_topk_mxfp4_mxfp8_quant import router_gemm_topk_mxfp4_mxfp8_quant
 
     n = x.shape[0]
-    if router_dual_quant_for(n):
+    if router_quant_placement(n):
         q4, q8, wt, ids, _ = router_gemm_topk_mxfp4_mxfp8_quant(
             x, w.router_weight, w.correction_bias, w.routed_scaling_factor
         )
@@ -193,8 +181,6 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
     ):
         raise ValueError("expected contiguous BF16 [M,6144]")
     from .shared_expert import (
-        SHARED_QUANT_REDUCED_ONLY,
-        shared_dual_quant_for,
         shared_expert,
         shared_expert_parallel,
         shared_folded_for,
@@ -206,7 +192,10 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
     sw = w.shared_weights
     current = torch.cuda.current_stream(x.device)
     shared_persistent = shared_in_persistent_for(n)
-    dual = shared_dual_quant_for(n) or shared_persistent
+    quant = lookup(SHARED_DUAL_QUANT, n)
+    dual = shared_persistent or (
+        quant is not None and not (return_partials and quant.config == "reduced")
+    )
     # the shared tiles join the routed 16-row launches; otherwise their own launches
     folded = (
         shared_folded_for(n)
@@ -215,12 +204,6 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
         and not shared_persistent
     )
     parallel = shared_parallel_for(n) and not folded and not shared_persistent
-    if (
-        return_partials
-        and not shared_persistent
-        and SHARED_QUANT_REDUCED_ONLY[0] <= n <= SHARED_QUANT_REDUCED_ONLY[1]
-    ):
-        dual = False
     tiled_shared = n >= ROUTER_QUANT_FROM
     if dual:
         if tiled_shared:

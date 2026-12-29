@@ -19,12 +19,17 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common.device import _as_f32, _cvt_pk_fp8, _global_i32_ptr, _set_fp16_ovfl
+from ...common.device import (
+    _as_f32,
+    _bits,
+    _cvt_pk_fp8,
+    _global_i32_ptr,
+    _set_fp16_ovfl,
+)
 from ...common.launch import PRELOAD_HINTS
 from .draft_gfx950 import (
     LOG2E,
     _bf16x2_e4m3,
-    _bits,
     _global_f32_ptr,
     _global_i64_ptr,
     _global_load_v4_i32,

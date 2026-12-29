@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/seq_parallel_handoffs_h6144_q2048_ranks4/mxfp8_pack_q2048.py
 """MXFP8 pack of the attention output for the sequence-parallel all-to-all: bf16 ``[M, 2048]`` row-major ->
 uint8 ``[M, 2112]``, each row its 2048 e4m3 codes, then its 64 e8m0 scale bytes (row-major, one per 32 values). The
 layout ``pull_collectives_ranks4``'s unpacking all-to-alls read (``unpack_reference``).
@@ -31,11 +32,11 @@ from ...common import buffer_ops as bo
 from ...common.device import (
     _amax_bf16,
     _e8m0_bf16,
-    _i32_max,
     _quant_bf16,
     _raw,
 )
 from ...common.warm_up import launcher
+from ...gemm.kernels.mxfp8_quant import _quad_max
 
 SOURCES = kernel_sources(__name__)
 
@@ -47,22 +48,6 @@ WAVES = 4  # one row pair each (its whole 2048 values): 8 rows per workgroup
 # in the caches (one-off timing, MI355X, graph replay, FlyDSL vs vLLM's Triton pack, us: 4096 / 8885 / 15745 /
 # 32768 rows 3.2 / 8.6 / 15.4 / 30.0 vs 3.8 / 9.1 / 15.0 / 28.8; non-temporal loads 3.9 / 9.7 / 16.8 / 32.6)
 NT_STORE = 2
-QUAD_SWAP_ADJ = 0xB1  # dpp quad_perm [1, 0, 3, 2]
-QUAD_SWAP_PAIR = 0x4E  # dpp quad_perm [2, 3, 0, 1]
-
-
-def _dpp(v, ctrl):
-    return fx.Int32(
-        fx.rocdl.update_dpp(
-            T.i32, _raw(fx.Int32(0)), _raw(fx.Int32(v)), ctrl, 0xF, 0xF, True
-        )
-    )
-
-
-def _quad_max(v):
-    """max over the 4 lanes of a quad, in every lane of it"""
-    m = _i32_max(v, _dpp(v, QUAD_SWAP_ADJ))
-    return _i32_max(m, _dpp(m, QUAD_SWAP_PAIR))
 
 
 @launcher

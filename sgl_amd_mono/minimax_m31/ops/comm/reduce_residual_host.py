@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/host.py
 """Graph input registration and four-slot expert reduction for MiniMax decode.
 
 Each captured input gets a stable row in the peer address table. The slot path
@@ -12,6 +13,8 @@ import functools
 import torch
 import torch.distributed as dist
 
+from sgl_amd_mono.common.operators import lookup
+
 from ..common import hip_runtime as ops
 from ..common import peers as ipc
 from ..common.hip_runtime import load_hip_runtime
@@ -22,22 +25,10 @@ from .kernels import reduce_residual_slots4_oneshot as _slots4_1x
 from .kernels import reduce_residual_slots4_stream as _slots4_stream
 from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
 from .reduce_norm_ipc import GraphInputs
+from .tables import MAX_DECODE_ROWS, SLOTS_STREAM, SLOTS_STREAM_FROM
 
 WORLD = _c.WORLD
 H = _c.H
-
-MAX_DECODE_ROWS = 1024
-
-_S4_STREAM_MIN = 161
-
-
-def _int8_s4_cfg(rows: int) -> tuple[int, int | None, bool]:
-    """(rpw, sub_s, p2_push) of the four-slot kernel for 161 to 1024 rows; the grid stays within 224 workgroups."""
-    if rows <= 448:
-        return 2, 1, False
-    if rows <= 832:
-        return 4, 2, False
-    return 4, 2, True
 
 
 @functools.cache
@@ -73,8 +64,8 @@ def _slots4_stream_int8_kernel(
 
 
 def _slot_kernel(rows, owned):
-    if rows >= _S4_STREAM_MIN:
-        rpw, sub_s, push = _int8_s4_cfg(rows)
+    if rows >= SLOTS_STREAM_FROM:
+        rpw, sub_s, push = lookup(SLOTS_STREAM, rows).config
         return _slots4_stream_int8_kernel(rpw, owned, sub_s, push)
     if rows >= 128:
         return _slots4_int8_kernel(owned)
@@ -212,7 +203,7 @@ class SlotsArNormComm:
             scale_out, ((tiled + 31) // 32 * 32, H // 32), torch.uint8, self.device
         )
         res_out = _out_or_empty(res_out, (rows, H), torch.bfloat16, self.device)
-        bufs = self.stream_bufs if rows >= _S4_STREAM_MIN else self.bufs
+        bufs = self.stream_bufs if rows >= SLOTS_STREAM_FROM else self.bufs
         run_compiled(
             _slot_kernel(rows, bool(owned_residual)),
             rows,

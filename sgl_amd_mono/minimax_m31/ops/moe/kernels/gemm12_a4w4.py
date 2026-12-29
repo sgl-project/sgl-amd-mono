@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/gemm12_a4w4.py
 """The W4A4 GEMM1 and GEMM2 in one launch (128- or 256-row tiles): workgroups [0, N_CTAS) run GEMM1's persistent tile
 loop (one per CU, per-XCD claims), the rest GEMM2's (m-tile, n-chunk) work items, each computing what it computes in
 the BM256 host's two launches (bit-equal slots). GEMM2 tiles start on the CUs GEMM1 leaves while its last tiles run: no

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/norm_rope_nvfp4_insert_d128_rot64_p128/kernel.py
 """Shared BF16 normalization, FP8 index and NVFP4 page packing primitives."""
 
 import flydsl.expr as fx
@@ -9,7 +10,7 @@ from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common.device import _bits, _f32, _maxnum, _minnum
+from ...common.device import _bits, _f32, maxnum, minnum
 
 D = 128
 BLK = 128  # tokens per NVFP4 page
@@ -76,7 +77,7 @@ def _xsum(x, m):
 
 
 def _xmax(x, m):
-    return _maxnum(x, _xor_lane(_bits(x), m, None).bitcast(fx.Float32))
+    return maxnum(x, _xor_lane(_bits(x), m, None).bitcast(fx.Float32))
 
 
 def _rsq(x):
@@ -108,20 +109,6 @@ def _e4m3_value(byte):
     return fx.Float32(Vec(pk)[0])
 
 
-def _iq_fp8(a, b, old, hi):
-    """Two fp32 -> two e4m3 bytes (v_cvt_pk_fp8_f32) in the low (``hi``: high) word
-    of ``old``, ``a`` the lower byte."""
-    return fx.Int32(
-        _rocdl_ops.cvt_pk_fp8_f32(
-            T.i32,
-            fx.as_ir_value(fx.Float32(a)),
-            fx.as_ir_value(fx.Float32(b)),
-            fx.as_ir_value(fx.Int32(old)),
-            hi,
-        )
-    )
-
-
 def _e2m1x2(a, b, old, sel):
     """E2M1 codes of ``a``, ``b`` (v_cvt_scalef32_pk_fp4_f32, scale 1) into byte ``sel``
     of ``old``, ``a`` the low nibble: bit for bit nvfp4_kv._f32_to_e2m1 on every fp32
@@ -142,9 +129,9 @@ def _quant4(xs, gs, inv_gs):
     """E2M1 codes of this lane's 4 values (16 bits, xs[0] lowest) and the e4m3 byte
     of their 16-value group (lanes l ^ 0..3): nvfp4_kv._quantize_nvfp4."""
     a = [fx.math.absf(x) for x in xs]
-    m = _maxnum(_maxnum(a[0], a[1]), _maxnum(a[2], a[3]))
+    m = maxnum(maxnum(a[0], a[1]), maxnum(a[2], a[3]))
     m = _xmax(_xmax(m, 1), 2)
-    sf = _minnum((m * _f32(RCP6)) * inv_gs, _f32(F448))
+    sf = minnum((m * _f32(RCP6)) * inv_gs, _f32(F448))
     byte = _e4m3_byte(sf)
     sv = _e4m3_value(byte)
     quant = (sv != 0.0).select(fx.Float32(1.0) / (gs * sv), fx.Float32(0.0))

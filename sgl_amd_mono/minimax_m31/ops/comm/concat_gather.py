@@ -11,19 +11,9 @@ from ..common.launch import run_compiled
 from ..common.peers import exchange
 
 
-def prepare(linear, rank, group):
-    """Gather four BF16 projection shards in rank order, eager only.
-
-    Use the same FP32 partial sums and final rounding as concat_linear.
-    The gather preserves the BF16 bits checked in gemm/concat_bf16."""
-    if dist.get_world_size(group) != 4 or dist.get_rank(group) != rank:
-        return "concat gather requires four ranks and the group-local rank"
-    return ConcatLinearComm(linear, rank, group)
-
-
 class ConcatLinearComm:
     def __init__(self, linear, rank, group):
-        from ..concat_linear import MAX_ROWS, OUT
+        from ..gemm.concat_linear import MAX_ROWS, OUT
         from .kernels.concat import DATA_OFF
 
         self.linear, self.rank, self.group = linear, rank, group
@@ -46,7 +36,7 @@ class ConcatLinearComm:
         if reason := self.linear.blocker(taps):
             return reason
         if out is not None:
-            from ..concat_linear import HIDDEN, _check_output
+            from ..gemm.concat_linear import HIDDEN, _check_output
 
             if reason := _check_output(taps, out, HIDDEN):
                 return reason
@@ -57,7 +47,7 @@ class ConcatLinearComm:
         return None
 
     def __call__(self, taps, out=None):
-        from ..concat_linear import MAX_ROWS
+        from ..gemm.concat_linear import MAX_ROWS
 
         if reason := self.blocker(taps, out):
             raise ValueError(reason)
@@ -75,11 +65,11 @@ class ConcatLinearComm:
     def _gather(self, taps, out):
         from sgl_amd_mono.common.operators import lookup
 
-        from ..concat_linear import SCHEDULE
+        from ..gemm.concat_linear import CONCAT
         from .kernels.concat import compile_reduce_gather
 
         rows = out.shape[0]
-        tile = lookup(SCHEDULE, rows).config
+        tile = lookup(CONCAT, rows).config
         partials = self.linear._partials(tile, taps)
         slot = self.call % 2
         self.call += 1
@@ -99,7 +89,7 @@ class ConcatLinearComm:
         )
 
     def warm_up(self):
-        from ..concat_linear import HIDDEN, MAX_ROWS, TAPS
+        from ..gemm.concat_linear import HIDDEN, MAX_ROWS, TAPS
 
         tap = torch.zeros((MAX_ROWS, HIDDEN), dtype=torch.bfloat16, device=self.device)
         for rows in (8, 256, 512, 1024, MAX_ROWS):

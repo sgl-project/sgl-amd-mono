@@ -42,7 +42,7 @@ def inputs(case, device):
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.draft_commit import commit_fp8_prefix
+    from sgl_amd_mono.minimax_m31.ops.attention.draft_commit import commit_fp8_prefix
 
     from .reference import reference
 

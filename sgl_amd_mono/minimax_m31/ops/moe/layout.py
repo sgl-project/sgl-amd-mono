@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/layout.py
 """The routed experts' MXFP4 values in the layout the W4A4 kernels read: a pure permutation of the checkpoint's bytes,
 within a 16-row block aiter's ``shuffle_weight`` (16, 16). The scales go through
 ``prefill_h6144_i768.Mxfp4PrefillScales.from_row_major``.

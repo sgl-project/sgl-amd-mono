@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/activation/swiglu_oai_mxfp8_i3072/kernel_partitioned.py
 """SwiGLU-OAI of a split-layout gate_up row + MXFP8 (1x32, E8M0) quant of the result, FlyDSL (gfx950),
 I = 3072 output columns per row (the M3.1 dense FFN at TP4: gate_up N 6144 = [gate 3072 | up 3072]).
 
@@ -28,20 +29,15 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
+    _e8m0,
     _set_fp16_ovfl,
+    bf16x8,
+    swap_xor1,
+    xcd_grid,
+    xcd_row,
 )
 from ...common.launch import PRELOAD_HINTS
-from .shared import (
-    _code_off,
-    _e8m0,
-    _scale_off,
-    _swap_xor1,
-    _swiglu_bf16_chain,
-    _swiglu_fp32,
-    _unpack8,
-    _xcd_grid,
-    _xcd_row,
-)
+from .shared import _code_off, _scale_off, _swiglu_bf16_chain, _swiglu_fp32
 
 SOURCES = kernel_sources(__name__)
 
@@ -73,7 +69,7 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
     ):
         _set_fp16_ovfl()
         tx = fx.thread_idx.x
-        item, live = _xcd_row(fx.block_idx.x, i32_m * pieces)
+        item, live = xcd_row(fx.block_idx.x, i32_m * pieces)
         row = item // pieces
         tx = tx + (item % pieces) * threads
         if live:
@@ -86,8 +82,8 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
             sr = bo.create_buffer_resource_from_addr(
                 arg_s, num_records_bytes=i64_s_bytes
             )
-            gv = _unpack8(Vec(bo.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32)))
-            uv = _unpack8(
+            gv = bf16x8(Vec(bo.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32)))
+            uv = bf16x8(
                 Vec(bo.buffer_load(xr, I // 2 + tx * 4, vec_width=4, dtype=fx.Int32))
             )
             alpha = i32_alpha.bitcast(fx.Float32)
@@ -100,7 +96,7 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
             sb, rescale = _e8m0(y)
             codes = _codes(y, rescale)
             if const_expr(shuffled):
-                recv = _swap_xor1(codes)
+                recv = swap_xor1(codes)
                 piece = Vec.from_elements(
                     [codes[0], codes[1], recv[0], recv[1]], fx.Int32
                 )
@@ -146,7 +142,7 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
             i32_beta,
             i32_limit,
         ).launch(
-            grid=(fx.Int64(_xcd_grid(i32_m * pieces)), 1, 1),
+            grid=(fx.Int64(xcd_grid(i32_m * pieces)), 1, 1),
             block=(threads, 1, 1),
             stream=stream,
         )

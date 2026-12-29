@@ -17,8 +17,7 @@ from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-from ..ops import sparse_attention
-from ..ops.comm import verify_index
+from ..ops import attention, comm
 from . import insert, packed, prepare
 
 SGLANG_READS = {
@@ -113,11 +112,13 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
         insert.prepare(attn.rotary_emb.cos_sin_cache)
         group = self.indexer_cp.group
         self._tp4_batches = {}
-        self._m31_sparse = prepare(sparse_attention.prepare, group.device, Nvfp4Cache)
+        self._m31_sparse = prepare(
+            attention.prepare_sparse_attention, group.device, Nvfp4Cache
+        )
         self._m31_sparse.warm_up()
         _warmup_short_prefill(self, group.device)
         self._amd_index_pool = prepare(
-            verify_index.prepare,
+            comm.prepare_verify_index,
             group.cpu_group,
             group.device,
             self.max_kv_len,

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/mxfp8_gemm_4wave.py
 """Shared four-wave loads for dense MXFP8 and expert MXFP4 matrix products."""
 
 import flydsl.expr as fx

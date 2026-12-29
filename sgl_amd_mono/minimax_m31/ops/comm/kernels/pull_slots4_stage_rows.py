@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/slots4_stage_rows.py
 """Slot-order FP32 sum + shared output directly into the RS publication pool.
 
 256 threads x 8 BF16 values per thread, a grid-stride loop over 256 workgroups.

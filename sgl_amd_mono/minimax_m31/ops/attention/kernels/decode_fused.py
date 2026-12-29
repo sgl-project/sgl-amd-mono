@@ -18,11 +18,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ... import mxfp8_linear as mx_gemm
 from ...common import buffer_ops as bo
-from ...common.device import _global_i32_ptr, _pk_bf16
+from ...common.device import _global_i32_ptr, pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
+from ...gemm.mxfp8_linear import prequant_buffers
 from .decode import (
     _K_SC_OFF,
     _LOG2E,
@@ -40,12 +40,12 @@ from .decode import (
     _bfi,
     _buf_load_off,
     _f16x2_e4m3,
+    _global_atomic_add,
     _global_i64_i32_load,
     _mfma,
     _msa_pair,
     _mxfp8_group,
     _quad_lane,
-    _xlane4,
     dequant_f16,
     is_contiguous_slab,
     pack_f16,
@@ -55,6 +55,7 @@ from .index_select import (
     row_top16_prologue_ids,
 )
 from .index_topk import SEL_DWORDS
+from .prefill_flydsl_utils import _xlane4
 from .shared import _exp2, _maxf_nn, _perm
 
 SOURCES = kernel_sources(__name__)
@@ -69,20 +70,6 @@ _CNT_STRIDE_DW = (
 _SC0_L2 = (
     0x01  # gfx950 aux: bit0=sc0 (bypass vL1D, hit shared XCD-L2 when splits share XCD)
 )
-
-
-def _atomic_l2_add(addr_i64, value):
-    """XCD-L2 coherent atomicrmw add (same-XCD splits when ROWS_PER_XCD=1)."""
-    return fx.Int32(
-        _llvm.AtomicRMWOp(
-            _llvm.AtomicBinOp.add,
-            _global_i32_ptr(addr_i64).llvm_ptr,
-            fx.Int32(value).ir_value(),
-            _llvm.AtomicOrdering.monotonic,
-            syncscope="agent",
-            alignment=4,
-        ).result
-    )
 
 
 def _atomic_l2_xchg(addr_i64, value):
@@ -739,7 +726,7 @@ def compile_fused_sparse_decode(
                         o_w.append(Vec(r.load()).bitcast(fx.Float32) * fw[ww])
                     acc.append((o_w[0] + o_w[2]) + (o_w[1] + o_w[3]))
                 words = [
-                    _pk_bf16(acc[2 * j][e], acc[2 * j + 1][e])
+                    pk_bf16(acc[2 * j][e], acc[2 * j + 1][e])
                     for e in range_constexpr(4)
                     for j in range_constexpr(4)
                 ]
@@ -795,7 +782,7 @@ def compile_fused_sparse_decode(
                     fx.rocdl.sched_barrier(0)
                     cnt_addr = arg_cnt + fx.Int64(row) * fx.Int64(_CNT_STRIDE_DW * 4)
                     if lane == 0:
-                        smem.ticket.ptr[0] = _atomic_l2_add(cnt_addr, 1)
+                        smem.ticket.ptr[0] = _global_atomic_add(cnt_addr, 1)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.rocdl.s_waitcnt(lgkmcnt=0)
                     if (
@@ -925,7 +912,7 @@ def compile_fused_sparse_decode(
                                         terms_hi[6] + terms_hi[7],
                                     )
                                     s_hi = (p01_hi + p45_hi) + (p23_hi + p67_hi)
-                                m_words.append(_pk_bf16(s_lo, s_hi))
+                                m_words.append(pk_bf16(s_lo, s_hi))
                         if const_expr(quant):
                             store_words_q(
                                 arg_qc,
@@ -1091,9 +1078,7 @@ def flash_decode_nvfp4_fused(
     stream = torch.cuda.current_stream(q.device)
     if quant:
         if out_bufs is None:
-            codes, scales, tile = mx_gemm.prequant_buffers(
-                batch_size, 6144, 2048, q.device
-            )
+            codes, scales, tile = prequant_buffers(batch_size, 6144, 2048, q.device)
             if not tile:
                 codes = codes[:batch_size]
             codes = codes.view(torch.float8_e4m3fn)

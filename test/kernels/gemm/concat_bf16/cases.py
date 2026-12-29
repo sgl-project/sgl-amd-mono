@@ -9,8 +9,8 @@ def check(case):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops import concat_linear
-    from sgl_amd_mono.minimax_m31.ops.comm import concat_gather as comm
+    from sgl_amd_mono.minimax_m31.ops.comm import prepare_concat_gather
+    from sgl_amd_mono.minimax_m31.ops.gemm import prepare_concat_linear
 
     from .reference import project
 
@@ -19,9 +19,9 @@ def check(case):
     w = torch.zeros((1536, 30720), dtype=torch.bfloat16, device="cuda")
     for t in range(5):
         w[rows, t * 6144 + rank * 1536 + rows] = 1
-    local = concat_linear.prepare(w)
+    local = prepare_concat_linear(w)
     gen = torch.Generator(device="cuda").manual_seed(119)
-    op = comm.prepare(local, rank, dist.group.WORLD)
+    op = prepare_concat_gather(local, rank, dist.group.WORLD)
     op.warm_up()
     try:
         for m in case:

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/allreduce_gemma_bf16_mxfp8_h6144/kernel.py
 """One-stage BF16 all-reduce + Gemma RMSNorm (+ MXFP8 quantization) for 1 to 16 rows, the draft model's decode steps.
 
 Every rank pulls the other three rows and acknowledges them, which removes the second xGMI hop of the reduce-scatter +

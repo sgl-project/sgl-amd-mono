@@ -44,7 +44,7 @@ from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...norm.kernels.add_mxfp8 import _block_sum
 from ..pull_host import WORLD
 from .pull import SYS, _flag_read
-from .shared import _flag_add, _sel4
+from .shared import _flag_add, sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -98,7 +98,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
         tx, bid = fx.thread_idx.x, fx.block_idx.x
         seq = fx.Int32(counter[0]) + 1
         slot = fx.Int64((seq - 1) & 1) * i64_stride
-        own = _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
+        own = sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
         if bid >= pullers:
             _set_fp16_ovfl()
             sid = bid - pullers
@@ -106,7 +106,7 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
             wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
             shared = fx.SharedAllocator().allocate(Shared).peek()
             part = shared.part.ptr
-            pool = _sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot
+            pool = sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot
             qr = bo.create_buffer_resource_from_addr(
                 pool, num_records_bytes=fx.Int64(i32_m) * H
             )
@@ -232,8 +232,8 @@ def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
                 k = k + 1
         else:
             peer = bid % 4
-            flags = _sel4(peer, arg_f0, arg_f1, arg_f2, arg_f3)
-            src = _sel4(peer, arg_p0, arg_p1, arg_p2, arg_p3) + slot
+            flags = sel4(peer, arg_f0, arg_f1, arg_f2, arg_f3)
+            src = sel4(peer, arg_p0, arg_p1, arg_p2, arg_p3) + slot
             qsrc = bo.create_buffer_resource_from_addr(
                 src, num_records_bytes=fx.Int64(i32_m) * H
             )

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/prepared_input.py
 """The MoE entry's sequence-parallel input: ``prepare_mxfp4_moe`` quantizes and routes a local bf16 shard; the caller
 concatenates the row-major payloads of every rank in rank order (padding rows included) and builds the matching input
 type from them. Both formats quantize straight from the bf16 input; the compact one carries the FP4 scales and an exact
@@ -73,7 +74,7 @@ class MoeInput:
         return MoeInputCompact(*compact.tensors()[:-1], mask)
 
     def validate(self, w):
-        from .chain import TOPK, H, variant_for
+        from .tables import TOPK, H, variant_for
 
         if (
             not isinstance(self.routed_codes, torch.Tensor)
@@ -134,7 +135,7 @@ class MoeInputCompact:
         )
 
     def _validate(self, *, check_mask=True):
-        from .chain import variant_for
+        from .tables import variant_for
 
         if (
             not isinstance(self.shared_codes, torch.Tensor)
@@ -195,14 +196,8 @@ def prepare_mxfp4_moe(x, w):
     quantizers at every M; both scales are row-major, even if M is not a multiple of 32. Returns only tensor payloads;
     the caller owns the gather and the fused tail after it.
     """
-    from .chain import (
-        ROUTER_QUANT_FROM,
-        H,
-        _check_weights,
-        _route_parts,
-        _route_quant_small,
-        variant_for,
-    )
+    from .chain import _check_weights, _route_parts, _route_quant_small
+    from .tables import ROUTER_QUANT_FROM, H, variant_for
 
     if (
         not isinstance(x, torch.Tensor)
@@ -240,7 +235,7 @@ def _prepare_sizes(mode):
 
 def _prepare_inputs(mode, n, x, w):
     """One warm-up call at ``n`` tokens (zeros: the dispatch depends on shapes only)."""
-    from .chain import H
+    from .tables import H
 
     return (
         torch.zeros((n, H), device=w.router_weight.device, dtype=torch.bfloat16),
@@ -257,7 +252,8 @@ prepare_mxfp4_moe = entry(
 
 
 def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
-    from .chain import mxfp4_moe_experts, variant_for
+    from .chain import mxfp4_moe_experts
+    from .tables import variant_for
 
     x.validate(w)
     q4 = (x.routed_codes, x.routed_scales)

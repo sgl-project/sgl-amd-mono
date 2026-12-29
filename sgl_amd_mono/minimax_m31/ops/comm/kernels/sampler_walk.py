@@ -28,7 +28,7 @@ from ...common import peers as ipc
 from ...common.device import _i32, _log_normal, _lshr, _swap
 from ..owner_exchange import FLAG_BYTES
 from ..sampler_walk_constants import NO_INDEX, V_SHARD, V_TOTAL, R
-from .shared import SYS, _read_sequence, _sel4
+from .shared import SYS, _read_sequence, sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -425,7 +425,7 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         seq = I(counter[0]) + I(1)
         slot = fx.Int64((seq - I(1)) & I(1)) * SLOT_BYTES
         my_slot = bo.create_buffer_resource_from_addr(
-            _sel4(i32_rank, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
+            sel4(i32_rank, p0, p1, p2, p3) + slot, num_records_bytes=SLOT_BYTES
         )
         if tx < i32_bs:
             rv = I(smem.val[tx * 4]).bitcast(F)
@@ -441,16 +441,16 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
 
         if tx == I(0):
             fr = bo.create_buffer_resource_from_addr(
-                _sel4(i32_rank, f0, f1, f2, f3), num_records_bytes=4
+                sel4(i32_rank, f0, f1, f2, f3), num_records_bytes=4
             )
             bo.buffer_store(seq, fr, 0, cache_modifier=SYS)
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
 
         if tx < I(4):
-            flag = _sel4(tx, f0, f1, f2, f3)
+            flag = sel4(tx, f0, f1, f2, f3)
             ipc.wait_until(
-                _sel4(i32_rank, f0, f1, f2, f3) + fx.Int64(FLAG_BYTES),
+                sel4(i32_rank, f0, f1, f2, f3) + fx.Int64(FLAG_BYTES),
                 flag,
                 _read_sequence,
                 seq,

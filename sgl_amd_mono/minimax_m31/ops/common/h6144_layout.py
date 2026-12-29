@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/allreduce_gemma_bf16_mxfp8_h6144_ranks2/quant_math.py
 """Where one hidden row of 6144 MXFP8 values lands in AITER's shuffled code and scale layouts."""
 
 H = 6144

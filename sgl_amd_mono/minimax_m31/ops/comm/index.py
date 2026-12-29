@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/split4/host.py
 """Exchange index queries and compute the top 16 pages for each local head.
 
 All four ranks have a full page table. Rank r scores blocks b % 4 == r for
@@ -10,6 +11,7 @@ and scores each alternate between two IPC slots on successive forwards.
 import torch
 import torch.distributed as dist
 
+from ..attention.index_decode import _end_bytes
 from ..common import hip_runtime as hip_ipc
 from ..common import peers as ipc
 from ..common.host_stream import current_stream as _current_stream
@@ -18,13 +20,6 @@ from .kernels import index as _kernel
 
 WORLD = _kernel.WORLD
 MAX_ROWS = 1024
-
-
-def _end_bytes(t: torch.Tensor) -> int:
-    """Bytes from the data pointer to the end of the last element."""
-    return (
-        sum((n - 1) * s for n, s in zip(t.shape, t.stride())) + 1
-    ) * t.element_size()
 
 
 def _exchange(obj, rank: int, group) -> list:

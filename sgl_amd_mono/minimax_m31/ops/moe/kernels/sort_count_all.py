@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/sort_count_all.py
 """``sort.py``'s routing sort in one launch, plus GEMM1's tile map: every CTA histograms all (token, slot) pairs in
 LDS itself (those before its range and the rest: the totals and per-CTA prefix ``sort_place_pad`` reads from the
 workspace), then pads, scans, places and pads as ``sort_place_pad``. Each CTA reads all of ``topk_ids`` (L2 resident),

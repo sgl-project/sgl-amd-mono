@@ -11,14 +11,17 @@ import threading
 
 import torch
 
-from . import mxfp8_linear as _gemm
-from .attention import pages
-from .attention.kernels import qkv as _kernel
-from .attention.kernels import qkv_fused_large as _fused_large
-from .attention.kernels import qkv_reduce_insert as _reduce_insert
-from .attention.kernels import qkv_writer as writer
-from .common.hip_runtime import load_hip_runtime
-from .common.launch import run_compiled
+from sgl_amd_mono.common.operators import lookup
+
+from ..common.hip_runtime import load_hip_runtime
+from ..common.launch import run_compiled
+from ..gemm import mxfp8_linear as _gemm
+from . import pages
+from .kernels import qkv as _kernel
+from .kernels import qkv_fused_large as _fused_large
+from .kernels import qkv_reduce_insert as _reduce_insert
+from .kernels import qkv_writer as writer
+from .tables import QKV_FUSED_LARGE
 
 N, K = _kernel.N, _kernel.K
 # One launch through 64 rows: the last arriver at 1-16, cooperative eight-row owners at 17-64.
@@ -225,21 +228,6 @@ def _fused_large_launcher(rt: int, kw: int, sb: bool):
     return _fused_large.compile_qkv_fused_kw(rt, kw, sb)
 
 
-def _fused_large_cfg(m: int):
-    """The fused QKV + insert launch's configuration for 289 to 1152 rows (SGLang layout)."""
-    if 289 <= m <= 384:
-        return (2, 3, True)
-    if 385 <= m <= 576:
-        return (3, 3, True)
-    if 577 <= m <= 768:
-        return (4, 4, True)
-    if 769 <= m <= 960:
-        return (5, 4, False)
-    if 961 <= m <= 1152:
-        return (6, 4, False)
-    return None
-
-
 def _fused_large_run(
     activation, activation_scale, weight, weight_scale, m, ins, eps, cfg
 ):
@@ -283,8 +271,8 @@ def warmup_sglang(device: torch.device) -> None:
         _fused_launcher(rows)
     for tp, sk in ((1, 3), (2, 2), (1, 2)):
         _reduce_launcher(tp, sk)
-    for cfg in ((2, 3, True), (3, 3, True), (4, 4, True), (5, 4, False), (6, 4, False)):
-        _fused_large_launcher(*cfg)
+    for row in QKV_FUSED_LARGE:
+        _fused_large_launcher(*row.config)
 
 
 def _try_insert(
@@ -327,13 +315,11 @@ def _try_insert(
             _reduce(qkv, ins, eps)
             return True
         return qkv
-    cfg = _fused_large_cfg(m)
-    if cfg is not None:
-        _fused_large_run(
-            activation, activation_scale, weight, weight_scale, m, ins, eps, cfg
-        )
-        return True
-    return False
+    cfg = lookup(QKV_FUSED_LARGE, m).config
+    _fused_large_run(
+        activation, activation_scale, weight, weight_scale, m, ins, eps, cfg
+    )
+    return True
 
 
 def _main_pages(k, v):
@@ -354,21 +340,6 @@ def _index_pages(index, main):
         return pages.index_pages(index)
     except ValueError:
         return None
-
-
-def prepare(cos_sin):
-    """Project QKV, normalize and rotate, then write NVFP4 pages.
-
-    attention/mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128 checks
-    exact query values and packed KV bytes for the BF16 writer."""
-    if (
-        cos_sin.ndim != 2
-        or cos_sin.shape[1] != 64
-        or cos_sin.dtype not in (torch.bfloat16, torch.float32)
-        or not cos_sin.is_contiguous()
-    ):
-        return "expected a contiguous BF16 or FP32 cosine/sine table with 64 columns"
-    return QkvInsert(cos_sin)
 
 
 class QkvInsert:

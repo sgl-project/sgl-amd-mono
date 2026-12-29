@@ -10,7 +10,6 @@ split from the standalone projection. No online search runs in serving.
 
 from __future__ import annotations
 
-import functools
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -498,131 +497,33 @@ def warmup_rows(n: int, k: int, max_rows: int, mode: str) -> list[int]:
     return sorted(starts)
 
 
-# Bind launchers once. Device builders load only when their route warms up.
+# The draft head projects five concatenated hidden states.
+HIDDEN, TAPS, OUT = 6144, 5, 1536
 
 
-@functools.cache
-def _projection_128(n, k):
-    from .kernels.projection_128 import compile_tile
+class Tile(NamedTuple):
+    """One wave produces row_tiles by col_tiles 16×16 output tiles."""
 
-    return compile_tile(n, k)
-
-
-def _launch_projection_128(
-    config, activation, activation_scale, weight, weight_scale, out
-):
-    import torch
-
-    from ..common.launch import run_compiled
-
-    n, k = out.shape[1], activation.shape[1]
-    assert out.dtype == torch.bfloat16
-    run_compiled(
-        _projection_128(n, k),
-        activation.view(torch.int8).view(-1),
-        weight.view(torch.int8).view(-1),
-        out.view(-1),
-        activation_scale.view(torch.uint8).view(-1),
-        weight_scale.view(torch.uint8).view(-1),
-        activation.shape[0],
-        n,
-        torch.cuda.current_stream(),
-    )
+    waves: int
+    row_tiles: int
+    col_tiles: int
+    splits: int
+    direct: bool = False
+    lookahead: int = 1
 
 
-def _decode_output(config: Config, a_bf16: bool):
-    """The decode row whose activation stages through LDS, or None (the common decode kernel)."""
-    if (
-        not a_bf16
-        and config.kernel == DECODE_KERNEL
-        and (config.tile_m, config.tile_n, config.waves_m, config.split_k)
-        == (64, 48, 1, 1)
-        and not config.la_w
-        and not config.la_a
-        and config.w_cm is None
-    ):
-        # M97-128 keeps its producer's 64-row code tile and deterministic K order.
-        from .kernels.output_decode_astage import compile_mxfp8_gemm_n6144_k2048_astage
-
-        return compile_mxfp8_gemm_n6144_k2048_astage()
-    return None
-
-
-@functools.cache
-def _projection(n, k, single, split_k):
-    from .kernels.projection import compile_projection
-
-    return compile_projection(n, k, FOURWAVE_GRID_MAX, single=single, split_k=split_k)
-
-
-def _split_flags(device):
-    import torch
-
-    # One flag per tile, spaced a cache line apart. The consumer re-arms each
-    # word before that stream can submit another split projection.
-    return torch.zeros(FOURWAVE_GRID_MAX * 32, dtype=torch.int32, device=device)
-
-
-@functools.cache
-def _stream_flags(device, stream_id):
-    return _split_flags(device)
-
-
-def _launch_projection(config, activation, activation_scale, weight, weight_scale, out):
-    import torch
-
-    from ..common.launch import run_compiled
-
-    m, n = out.shape
-    k = activation.shape[1]
-    rows, cols = (192, 256) if n == 2560 else (256, 192)
-    tiles = ((m + rows - 1) // rows) * (n // cols)
-    split_k = config.kernel == _PROJECTION_SPLIT2
-    single = config.kernel == _PROJECTION_SINGLE
-    workgroups = tiles * (2 if split_k else 1)
-    if (single or split_k) and (k != 8192 or workgroups > FOURWAVE_GRID_MAX):
-        raise ValueError(
-            "single-round projection requires K=8192 and at most 256 workgroups"
-        )
-
-    stream = torch.cuda.current_stream(out.device)
-    scratch_addr = flag_addr = 0
-    if split_k:
-        # Captures can replay on any stream. Never borrow eager flags here.
-        flags = (
-            _split_flags(out.device)
-            if torch.cuda.is_current_stream_capturing()
-            else _stream_flags(out.device, stream.cuda_stream)
-        )
-        partials = torch.empty(
-            tiles * rows * cols, dtype=torch.float32, device=out.device
-        )
-        # Keep both allocations alive through launch. Each pair of workgroups
-        # shares one FP32 tile and one cache-line-aligned ready flag.
-        scratch_addr, flag_addr = partials.data_ptr(), flags.data_ptr()
-
-    run_compiled(
-        _projection(n, k, single, split_k),
-        activation.view(torch.int8).view(-1),
-        weight.view(torch.int8).view(-1),
-        out.view(-1),
-        activation_scale.view(torch.uint8).view(-1),
-        weight_scale.view(torch.uint8).view(-1),
-        m,
-        n,
-        0,
-        workgroups,
-        scratch_addr,
-        flag_addr,
-        stream,
-    )
-
-
-LAUNCHERS = {
-    _PROJECTION_128: _launch_projection_128,
-    _PROJECTION: _launch_projection,
-    _PROJECTION_SINGLE: _launch_projection,
-    _PROJECTION_SPLIT2: _launch_projection,
-}
-
-DECODE_OVERRIDES = {(6144, 2048): _decode_output}
+# MI350X, BF16 projection and sum. K boundaries fix the accumulation order.
+# Tune only the workgroup shape, tap staging and load distance.
+CONCAT = (
+    Rows(1, 56, Tile(4, 4, 3, 32, direct=True), "skip the LDS round trip"),
+    Rows(57, 64, Tile(4, 4, 3, 32), "share all 64 rows across four waves"),
+    Rows(65, 96, Tile(6, 6, 2, 32), "one 96-row block"),
+    Rows(97, 128, Tile(4, 8, 3, 32, lookahead=2), "one 128-row block"),
+    Rows(129, 192, Tile(6, 6, 2, 16), "two 96-row blocks"),
+    Rows(193, 256, Tile(4, 8, 3, 16, lookahead=2), "two 128-row blocks"),
+    Rows(257, 448, Tile(4, 4, 3, 8), "reuse taps across three column tiles"),
+    Rows(449, 512, Tile(8, 7, 2, 8, lookahead=2), "keep five row blocks in flight"),
+    Rows(513, 640, Tile(4, 4, 4, 8), "reuse each load across four column tiles"),
+    Rows(641, 1024, Tile(8, 8, 3, 8), "share tap data across eight waves"),
+    Rows(1025, 2048, Tile(8, 8, 3, 4), "four partials for long prefills"),
+)

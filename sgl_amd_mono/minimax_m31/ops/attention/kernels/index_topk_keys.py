@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/topk/kernel.py
 """Top-k of the index scores with the attend's page table, FlyDSL (gfx950): AITER's ``pa_sparse_block_topk`` bit for
 bit, for ragged prefill rows that carry their request, causal length and block count.
 
@@ -20,8 +21,6 @@ import flydsl.expr as fx
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr.typing import T
 
-BLK = 128  # tokens per block
-TOPK = 16
 KEY_NEG_INF = (0xFF800000 ^ 0x7FFFFFFF) - (1 << 32)  # signed key of -inf (NaN's)
 KEY_POS_INF = 0x7F800000
 # LDS: cand = (index, key) pairs (layout in ``index_topk``); sel = (index, key, page, -) of the running top 16

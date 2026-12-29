@@ -19,7 +19,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.runtime_context import get_forward
 
-from ..ops import mxfp8_linear
+from ..ops import gemm
 from . import optional
 
 SGLANG_READS = {
@@ -59,7 +59,7 @@ def prepare(proj):
         return None
     # This is the last point at which the unmodified checkpoint is available.
     linear = optional(
-        mxfp8_linear.prepare,
+        gemm.prepare_mxfp8_linear,
         proj.weight.data,
         proj.weight_scale_inv.data,
         max_rows=32768,

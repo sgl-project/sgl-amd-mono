@@ -17,7 +17,7 @@ CASES = {
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.api import SparseDecodePlan
+    from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode import SparseDecodePlan
 
     from .reference import fill_pages, inputs
 
@@ -42,8 +42,8 @@ def _check_page_ids(width, live):
     """Check the actual decode prologue, including ties and invalid padding."""
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.api import SparseDecodePlan
     from sgl_amd_mono.minimax_m31.ops.attention.index_topk import select_top16
+    from sgl_amd_mono.minimax_m31.ops.attention.sparse_decode import SparseDecodePlan
 
     from .reference import inputs, select
 

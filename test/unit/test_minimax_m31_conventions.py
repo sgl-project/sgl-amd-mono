@@ -5,13 +5,16 @@ import ast
 import inspect
 import subprocess
 import sys
+from importlib import import_module
 from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as gemm
+from sgl_amd_mono.common.operators import Rows
+from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
+from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "sgl_amd_mono"
@@ -42,35 +45,42 @@ def _flydsl(node):
     return isinstance(node, ast.ImportFrom) and (node.module or "").startswith("flydsl")
 
 
-def test_model_uses_the_local_factories():
+def test_serving_prepares_every_public_operator():
     model = PACKAGE / "minimax_m31"
     ops = model / "ops"
-    # Adding an implementation under an existing operator changes no SRT files.
-    available = set()
-    for root in (ops, ops / "comm"):
-        for path in root.glob("*.py"):
-            if path.stem == "__init__":
-                continue
-            functions = ast.parse(path.read_text()).body
-            if any(
-                isinstance(n, ast.FunctionDef) and n.name == "prepare"
-                for n in functions
-            ):
-                assert path.stem not in available
-                available.add(path.stem)
-            else:
-                assert root != ops, path
-    used = set()
-    for path in (model / "serving").glob("*.py"):
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.ImportFrom)
-                and node.level == 2
-                and node.module in ("ops", "ops.comm")
-            ):
-                used.update(a.name for a in node.names)
-    assert used and used == available
+    assert [p.name for p in ops.glob("*.py")] == ["__init__.py"]
+    public = set()
+    families = {p.parent.name for p in ops.glob("*/__init__.py")} - {"common"}
+    for family in families:
+        module = import_module(f"sgl_amd_mono.minimax_m31.ops.{family}")
+        functions = {n for n, f in vars(module).items() if inspect.isfunction(f)}
+        assert functions == set(module.__all__), family
+        assert all(getattr(module, n).__doc__ for n in functions), family
+        public |= {f"{family}.{n}" for n in functions}
+    used = {
+        f"{node.value.id}.{node.attr}"
+        for path in (model / "serving").glob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in families
+        and node.attr.startswith("prepare_")
+    }
+    assert used == public
+
+
+@pytest.mark.parametrize("family", ["attention", "comm", "gemm", "moe"])
+def test_row_ranges_are_ordered_and_name_a_source(family):
+    tables = import_module(f"sgl_amd_mono.minimax_m31.ops.{family}.tables")
+    found = [
+        t
+        for t in vars(tables).values()
+        if isinstance(t, tuple) and t and isinstance(t[0], Rows)
+    ]
+    assert found
+    for table in found:
+        assert all(r.first <= r.last and r.source for r in table)
+        assert all(a.last < b.first for a, b in zip(table, table[1:]))
 
 
 def test_operator_boundaries():
@@ -91,7 +101,7 @@ def test_operator_boundaries():
                 assert top != "sglang", (path, name)
                 if top == "aiter":
                     primitive = module.startswith("ops.flydsl.kernels.")
-                    assert flat and primitive, (path, name)
+                    assert primitive, (path, name)
                 if top == "sgl_amd_mono":
                     assert module.split(".")[0] not in models - {model}, (path, name)
                     if family != "comm":
@@ -142,13 +152,16 @@ def test_schedule_inspection_loads_no_kernels():
             "-c",
             """
 import sys
-from sgl_amd_mono.minimax_m31.ops import mxfp8_linear
-from sgl_amd_mono.minimax_m31.ops.gemm import tables
+from sgl_amd_mono.minimax_m31.ops import attention, comm, gemm, moe
+from sgl_amd_mono.minimax_m31.ops.attention import tables as _
+from sgl_amd_mono.minimax_m31.ops.comm import tables as _
+from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear, tables
+from sgl_amd_mono.minimax_m31.ops.moe import tables as _
 assert tables.SHAPES
 assert mxfp8_linear.mxfp8_linear_shapes()
 prefix = "sgl_amd_mono.minimax_m31.ops."
 loaded = {k.removeprefix(prefix) for k in sys.modules if k.startswith(prefix)}
-assert {m.split(".")[0] for m in loaded} == {"common", "gemm", "mxfp8_linear"}, loaded
+assert "gemm.mxfp8_linear" in loaded, loaded
 assert not any(".kernels" in m for m in loaded), loaded
 """,
         ],
@@ -180,6 +193,6 @@ def test_prepare_refusal_leaves_checkpoint_intact():
     w = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     s = torch.full((256, 4), 127, dtype=torch.uint8)
     before = w.clone(), s.clone()
-    reason = gemm.prepare(w.view(torch.float8_e4m3fn), s, max_rows=32)
+    reason = prepare_mxfp8_linear(w.view(torch.float8_e4m3fn), s, max_rows=32)
     assert "coverage" in reason
     assert torch.equal(w, before[0]) and torch.equal(s, before[1])

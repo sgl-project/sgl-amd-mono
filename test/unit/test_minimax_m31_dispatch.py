@@ -6,7 +6,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as gemm
+from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
+from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear, projection
 from sgl_amd_mono.minimax_m31.ops.gemm import tables as mxfp8
 
 
@@ -42,7 +43,7 @@ def test_all_route_boundaries_are_reachable():
                 assert key.n % 256 == key.k % 256 == 0
                 assert c.tile_k == 128 and c.waves_m == c.waves_n == 2
             elif c.kernel != "aiter":
-                assert gemm.mxfp8.LAUNCHERS.get(c.kernel) is not None
+                assert projection.LAUNCHERS.get(c.kernel) is not None
 
 
 def test_dispatch_uses_physical_rows_and_input_layout():
@@ -76,7 +77,7 @@ def test_reject_overlap_and_keep_gaps_on_original_layout(monkeypatch):
     assert mxfp8.covers(key.n, key.k, row.last)
     weight = torch.empty((key.n, key.k), dtype=torch.float8_e4m3fn, device="meta")
     scale = torch.empty((key.n, key.k // 32), dtype=torch.uint8, device="meta")
-    result = gemm.prepare(weight, scale, max_rows=32, inplace=True)
+    result = prepare_mxfp8_linear(weight, scale, max_rows=32, inplace=True)
     assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result
 
 
@@ -168,7 +169,7 @@ def test_editing_one_input_table_changes_only_that_route(monkeypatch, edited):
     launched = []
     for name in ("incumbent", "candidate"):
         monkeypatch.setitem(
-            mxfp8.LAUNCHERS, name, lambda *_, name=name: launched.append(name)
+            projection.LAUNCHERS, name, lambda *_, name=name: launched.append(name)
         )
     for x in ("bf16", "row_major", "prequant"):
         name = "candidate" if x == edited else "incumbent"

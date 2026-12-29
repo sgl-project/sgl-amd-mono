@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/mxfp8_quant.py
 """gfx950 MXFP8 activation quantizer: bf16 [M, K] row-major -> fp8 e4m3 codes [M, K]
 row-major + e8m0 scales in AITER's shuffled layout (``shuffle_scale_a16w4``: [M/32, K/256,
 klane 4, mlane 16, kpack 2, mpack 2]), what the staged / aiter GEMM kernels take.

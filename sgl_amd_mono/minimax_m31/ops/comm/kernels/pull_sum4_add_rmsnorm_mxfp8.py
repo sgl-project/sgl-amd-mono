@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/sum4_add_rmsnorm_mxfp8.py
 """Reduce four INT8 partials, add the shared expert and residual, and quantize to MXFP8.
 
 Each group of 32 input columns shares a scale. Accumulate the four ranks

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/mxfp8_gemm_staged.py
 """gfx950 MXFP8 GEMM with double-buffered LDS staging for both operands.
 
 Adapted from AITER's eight-wave FP8 pipeline (PR #4714) and the vendored

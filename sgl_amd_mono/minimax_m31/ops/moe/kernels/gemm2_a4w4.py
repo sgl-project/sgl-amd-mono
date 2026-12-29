@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/gemm2_a4w4_bm128_epilogue_groups.py
 """MXFP4 down projection for sorted 128- and 256-row expert blocks.
 
 Each step uses both halves of W2. A half-full block only needs the low

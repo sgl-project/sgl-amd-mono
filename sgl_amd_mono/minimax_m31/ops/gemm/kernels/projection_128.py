@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_n6144_k2048/tile_128x192.py
 """128-row MXFP8 projection with four waves and a four-step pipeline drain.
 
 Output uses a three-panel A ring to fit the wider W tile. QKV can keep

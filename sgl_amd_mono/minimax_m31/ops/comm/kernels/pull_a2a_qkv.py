@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/device_sequence.py
 """The QKV all-to-all of single-lane sequence-parallel prefill: publish this rank's slabs, then pull the three peers'.
 
 ``qkv`` has already written this rank's own [rows, 2560] BF16 slab into ``out`` and each peer's slab into this rank's
@@ -17,7 +19,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import FENCE_WGS, NT, SYS, _flag_read
-from .shared import _flag_add, _sel4
+from .shared import _flag_add, sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -51,7 +53,7 @@ def compile_fence_pull_a2a_3peers():
         bid = fx.block_idx.x
         # 1. Release producer writes on all XCDs and publish i32_seq on last ticket.
         _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="")
-        own_flag = _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
+        own_flag = sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
         if tx == 0:
             ticket = _flag_add(own_flag + 4, 1)
             if ticket == FENCE_WGS - 1:
@@ -64,9 +66,9 @@ def compile_fence_pull_a2a_3peers():
             pb0 = bid // 3
             p = (k < i32_me).select(k, k + 1)
             if tx == 0:
-                fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
+                fa = sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
                 ipc.wait_until(
-                    _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3) + fx.Int64(16),
+                    sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3) + fx.Int64(16),
                     fa,
                     _flag_read,
                     i32_seq,
@@ -74,7 +76,7 @@ def compile_fence_pull_a2a_3peers():
             fx.gpu.barrier()
             _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
             src_addr = (
-                _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3)
+                sel4(p, arg_s0, arg_s1, arg_s2, arg_s3)
                 + i64_slot_off
                 + fx.Int64(i32_me) * i64_block
             )

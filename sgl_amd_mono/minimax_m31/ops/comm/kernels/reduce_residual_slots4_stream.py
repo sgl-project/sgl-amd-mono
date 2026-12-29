@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/slots4_ar_add_rmsnorm_mxfp8_stream.py
 """Peer-buffer layout and synchronization for the streamed INT8 reduction."""
 
 import flydsl.compiler as flyc
@@ -9,8 +10,6 @@ from ...common.h6144_layout import H
 from .reduce_residual_common import LINE, WORLD, _spin
 from .shared import _flag_store, sel4
 
-NW = 8
-NT = 64 * NW
 ROWB = H * 2
 SLOTS = 4
 

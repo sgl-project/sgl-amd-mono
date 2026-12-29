@@ -22,8 +22,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.runtime_context import get_parallel
 
-from ..ops import mxfp8_linear
-from ..ops.comm import prefill_exchange
+from ..ops import comm, gemm
 from . import layers, packed, prepare
 from .prefill_pair import MAX_BATCH, Pair, can_split, partitions, split_batches
 
@@ -111,7 +110,7 @@ def _pack(layer, tp=None):
     else:
         _require(w.shape == (6144, 2048), "a [6144, 2048] o_proj shard")
         w, s = _gather_k(w, tp), _gather_k(s, tp)
-    return prepare(mxfp8_linear.prepare, w, s, max_rows=MAX_BATCH, inplace=True)
+    return prepare(gemm.prepare_mxfp8_linear, w, s, max_rows=MAX_BATCH, inplace=True)
 
 
 def _gather_shared(shared, tp):
@@ -250,7 +249,7 @@ class Prefill:
         _require(weights is not None, "at least one MoE layer")
         first = model.layers[0].self_attn
         self.exchange = prepare(
-            prefill_exchange.prepare,
+            comm.prepare_prefill_exchange,
             tp.cpu_group,
             first._m31_sp_o,
             weights,

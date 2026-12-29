@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/sort.py
 """The routing sort's buffers and bounds (aiter's ``moe_3stage_sort.cuh`` contract), written by ``sort_count_all``,
 ``sort_scales_all`` and ``sort_tile_map``.
 

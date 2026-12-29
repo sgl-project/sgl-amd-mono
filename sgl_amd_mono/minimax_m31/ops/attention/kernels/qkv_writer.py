@@ -20,10 +20,11 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _bits, _f32, _maxnum, _minnum, _pk_bf16
+from ...common.device import _bits, _f32, maxnum, minnum, pk_bf16
 from ...common.launch import PRELOAD_HINTS as NR_PRELOAD_HINTS
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
+from .decode import _pk_fp8
 from .qkv_nvfp4 import (
     BLK,
     F448,
@@ -31,7 +32,6 @@ from .qkv_nvfp4 import (
     D,
     _bf16x4,
     _gptr,
-    _iq_fp8,
     _quant4,
     _rsq,
     _xor_lane,
@@ -161,7 +161,7 @@ def compile_writer(fp8_index: bool):
                 roped = fx.math.fma(nrm[i], cos[i], first.select(-ps, ps))
                 out.append(in_rope.select(roped, nrm[i]))
             return Vec.from_elements(
-                [_pk_bf16(out[0], out[1]), _pk_bf16(out[2], out[3])], fx.Int32
+                [pk_bf16(out[0], out[1]), pk_bf16(out[2], out[3])], fx.Int32
             )
 
         def store_nvfp4_page(page_base, tp_, codes_u32, sf8_u32, do_store):
@@ -219,7 +219,7 @@ def compile_writer(fp8_index: bool):
                 vs = fx.Float32(_gptr(arg_vs, T.f32, 4)[0])
                 xs = load_bf16x4(tok, (NQ + NKV) * D, live)
                 vo = Vec.from_elements(
-                    [_pk_bf16(xs[0], xs[1]), _pk_bf16(xs[2], xs[3])], fx.Int32
+                    [pk_bf16(xs[0], xs[1]), pk_bf16(xs[2], xs[3])], fx.Int32
                 )
                 bo.buffer_store(vo, aux, (i32_n + tok) * (D // 2) + hl * 2, mask=live)
                 codes, sf = _quant4(xs, vs, fx.Float32(1.0) / vs)
@@ -246,11 +246,10 @@ def compile_writer(fp8_index: bool):
                 )
                 if const_expr(fp8_index):
                     f = [
-                        _minnum(_maxnum(x, _f32(F448N)), _f32(F448))
-                        for x in _bf16x4(qv)
+                        minnum(maxnum(x, _f32(F448N)), _f32(F448)) for x in _bf16x4(qv)
                     ]
-                    word = _iq_fp8(
-                        f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
+                    word = _pk_fp8(
+                        f[2], f[3], _pk_fp8(f[0], f[1], fx.Int32(0), False), True
                     )
                     bo.buffer_store(
                         word,

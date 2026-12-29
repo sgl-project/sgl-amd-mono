@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/score_prefill/kernel_shared.py
 """Score small prefill batches in groups of 128 queries.
 
 Each wave owns 32 queries. All four waves reuse the same keys via two
@@ -20,7 +21,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _global_i32_ptr, _maxf_nn
+from ...common.device import _as_f32, _bits, _global_i32_ptr, _maxf_nn
 from .index_prefill import (
     BLK,
     PAGE_BYTES,
@@ -28,10 +29,9 @@ from .index_prefill import (
     SENTINEL_INIT,
     SENTINEL_LOCAL,
     D,
-    _bits,
-    _permlane_swap,
     page_lookup,
 )
+from .shared import _permlane_swap
 
 SOURCES = kernel_sources(__name__)
 

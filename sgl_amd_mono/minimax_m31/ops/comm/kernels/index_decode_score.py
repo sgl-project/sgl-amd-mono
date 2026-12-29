@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/split4/decode_score.py
 """Rank-owned NVFP4 index scoring with asynchronous scale loads on gfx950.
 
 Each rank reads every fourth page and exchanges query rows with its peers.
@@ -34,7 +35,6 @@ from ...attention.kernels.index_decode import (
 from ...attention.kernels.index_prefill import (
     PERM_EVEN,
     PERM_ODD,
-    _bits,
     _dequant8,
     _xlane_max4_pair,
 )
@@ -45,7 +45,7 @@ from ...attention.kernels.index_select import (
 from ...attention.kernels.index_topk import SEL_DWORDS
 from ...attention.kernels.shared import _mfma_fp8_16x16x128, _perm
 from ...common import buffer_ops as bo
-from ...common.device import _global_i32_ptr, _maxf_nn, _pack8
+from ...common.device import _bits, _global_i32_ptr, _i32_max, _maxf_nn, _pack8
 from ...common.guards import check_peer
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -60,7 +60,7 @@ from .index import (
     SC_MAX_WG,
     SYS,
 )
-from .shared import _flag_read, _max, _sel4, _uni, _wave_scan
+from .shared import _flag_read, _uni, _wave_scan, sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -188,9 +188,9 @@ def compile_score_push(ql: int, small: bool):
             arg_q3 + q_slot_off,
         )
         fs = (arg_f0, arg_f1, arg_f2, arg_f3)
-        mine = _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
+        mine = sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
         qr = bo.create_buffer_resource_from_addr(
-            _sel4(i32_me, qs[0], qs[1], qs[2], qs[3]), num_records_bytes=qbytes
+            sel4(i32_me, qs[0], qs[1], qs[2], qs[3]), num_records_bytes=qbytes
         )
         d_slot_off = fx.Int64(pp_slot) * i64_d_bytes
         ds = (
@@ -580,7 +580,7 @@ def compile_score_push(ql: int, small: bool):
                 else:
                     qsel = _s_kl
                 dr_w = bo.create_buffer_resource_from_addr(
-                    _sel4(wave, ds[0], ds[1], ds[2], ds[3]),
+                    sel4(wave, ds[0], ds[1], ds[2], ds[3]),
                     num_records_bytes=i64_d_bytes,
                 )
                 for g in range_constexpr(NG):
@@ -737,7 +737,7 @@ def compile_score_push(ql: int, small: bool):
             nitems = q_it + (lpid < rem_it).select(fx.Int32(1), fx.Int32(0))
             it_base = lpid * q_it + _min(lpid, rem_it)
             k_first = it_base >> (2 - qsh)
-            k_last = (it_base + _max(nitems - 1, fx.Int32(0))) >> (2 - qsh)
+            k_last = (it_base + _i32_max(nitems - 1, fx.Int32(0))) >> (2 - qsh)
             r_first = _uni(find_req(k_first))
             r_last = _uni(find_req(k_last))
             nslots = nitems * qdv
@@ -749,7 +749,9 @@ def compile_score_push(ql: int, small: bool):
                 rj = find_req(k)
                 valid = s < nslots
                 rj = valid.select(rj, fx.Int32(0))
-                excl = (rj > 0).select(fx.Int32(incl_l[_max(rj - 1, 0)]), fx.Int32(0))
+                excl = (rj > 0).select(
+                    fx.Int32(incl_l[_i32_max(rj - 1, 0)]), fx.Int32(0)
+                )
                 seqj = fx.Int32(seq_l[rj])
                 nblkj = (seqj + (BLK - 1)) // BLK
                 if const_expr(UNIT):
@@ -838,7 +840,7 @@ def compile_score_push(ql: int, small: bool):
         if pid >= first:
             wait_all()
             t = pid - first
-            my_scores = _sel4(i32_me, ds[0], ds[1], ds[2], ds[3])
+            my_scores = sel4(i32_me, ds[0], ds[1], ds[2], ds[3])
             while t < rows:
                 seq = fx.Int32(seq_l[t // QL])
                 kv0 = seq - QL + t % QL + 1

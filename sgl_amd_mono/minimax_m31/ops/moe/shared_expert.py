@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/shared_expert.py
 """Shared H6144 I768 expert: MXFP8 activations, weights and MFMA at every M."""
 
 from dataclasses import dataclass
@@ -7,12 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from .kernels.shared_quant import shared_quant
-
-# the one-launch MXFP4 + MXFP8 input quant wins at these rows only in the reduced (summed) mode
-SHARED_QUANT_REDUCED_ONLY = (4032, 4096)
-# first row of the combined routed / shared launch (below it the small-tile host folds the shared tiles in)
-_SMALL_MAX = 768
-SHARED_PERSISTENT_FROM = _SMALL_MAX + 1
+from .tables import SHARED_DENSE, SMALL_MAX, lookup
 
 # One side stream per device (``shared_parallel_for``), shared by every layer's SharedWeights: torch's caching
 # allocator keeps one block pool per stream, and per-layer streams hold ~20 GiB of shared-expert outputs per rank
@@ -99,7 +95,8 @@ def shared_expert(x, w, *, x_quant=None, scales_tiled=False, stream=None):
             allocator pool and are recorded on ``stream`` (``shared_expert_parallel``).
     """
     n = x.shape[0]
-    if not shared_dense_for(n):
+    dense = lookup(SHARED_DENSE, n)
+    if dense is None:
         raise ValueError(f"the standalone shared expert takes >= 96 rows, got {n}")
     q, s = shared_quant(x, stream=stream) if x_quant is None else x_quant
     from .kernels.shared_dense import shared_dense
@@ -108,7 +105,7 @@ def shared_expert(x, w, *, x_quant=None, scales_tiled=False, stream=None):
         q,
         s,
         w,
-        config=shared_dense_config_for(n),
+        config=dense.config,
         scales_tiled=scales_tiled,
         stream=stream,
     )
@@ -133,8 +130,8 @@ def shared_expert_parallel(x, w, current, **kwargs):
 
 
 def shared_folded_for(n):
-    """Whether the shared tiles lead both routed 16 / 32-row GEMM launches (through _SMALL_MAX rows)."""
-    return n <= _SMALL_MAX
+    """Whether the shared tiles lead both routed 16 / 32-row GEMM launches (through SMALL_MAX rows)."""
+    return n <= SMALL_MAX
 
 
 # second stream vs serial: -2.1..-6.6% at 16385-28672 rows, -0.5..-1.5% to 30720, noise at 31744 / 32768
@@ -146,31 +143,8 @@ def shared_parallel_for(n):
     return 96 <= n <= SHARED_PARALLEL_MAX and not _in_dbo()
 
 
-def shared_dual_quant_for(n):
-    # the MXFP4 + MXFP8 input quant in one launch on these rows (the same bits as two)
-    return (
-        n <= 1024
-        or SHARED_QUANT_REDUCED_ONLY[0] <= n <= SHARED_QUANT_REDUCED_ONLY[1]
-        or 7425 <= n <= 8192
-        or 10240 <= n <= 11264
-        or 13568 <= n <= 32768
-    )
-
-
-def shared_dense_for(n):
-    return n >= 96
-
-
-def shared_dense_config_for(n):
-    if n <= 512:
-        return (2, 2), (2, 2)
-    if n <= 1024:
-        return (2, 4), (4, 4)
-    return (4, 4), (4, 4)
-
-
 def shared_in_persistent_for(n):
-    """Whether routed and shared GEMMs share one launch (the BM128 host) on BF16-entry rows: -2.7..-5.3% in graphs
-    at 449-1024 rows vs the small-tile host with the shared expert on the second stream."""
+    """Whether routed and shared GEMMs share one launch (the BM128 host) on BF16-entry rows. Below, the small-tile
+    host folds the shared tiles in."""
     # the adaptive 3584-4096 tier did not pass the entry's noise gate
-    return SHARED_PERSISTENT_FROM <= n <= 3583
+    return SMALL_MAX < n <= 3583

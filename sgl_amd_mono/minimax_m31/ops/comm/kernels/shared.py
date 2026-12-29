@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/common.py
 """Device helpers shared by more than one comm kernel."""
 
 import flydsl.expr as fx
@@ -99,14 +100,6 @@ def _load_u64_sys(addr):
             syncscope="",
         ).result
     )
-
-
-def _max(a, b):
-    return (a > b).select(a, b)
-
-
-def _sel4(p, a0, a1, a2, a3):
-    return (p == 0).select(a0, (p == 1).select(a1, (p == 2).select(a2, a3)))
 
 
 def _uni(x):

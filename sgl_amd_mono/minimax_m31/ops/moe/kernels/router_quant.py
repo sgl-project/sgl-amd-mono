@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/router_mxfp4_mxfp8_quant_line_layout.py
 """Fuse the line-layout router and routed MXFP4 input with optional shared MXFP8."""
 
 import functools
@@ -14,17 +15,15 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _i32_max
+from ...common.device import _amax_bf16, _as_f32, _i32_max
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
+from ...gemm.kernels.shared import _swap16, _swap32
 from .epilogue import _lds_load_vec, _lds_store_vec
 from .router_mxfp4_quant import (
-    _amax_bf16,
     _bf16_to_f32,
     _cvt_pk_fp4_bf16,
     _e8m0_e2m1_even_bf16,
-    _swap16,
-    _swap32,
     router_k_split,
 )
 from .shared_quant import _e8m0_fp8, _fp8

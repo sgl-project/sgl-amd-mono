@@ -3,10 +3,10 @@
 
 import torch
 
-from .attention import index_prefill_top16, prefill
-from .attention.api import SparseDecodePlan
-from .attention.pack import pack_nvfp4_prefill
-from .attention.pages import index_pages, main_slab, page_table, score_width
+from . import index_prefill_top16, prefill
+from .pack import pack_nvfp4_prefill
+from .pages import index_pages, main_slab, page_table, score_width
+from .sparse_decode import SparseDecodePlan
 
 
 def unit_scale(value):
@@ -223,12 +223,3 @@ class SparseAttention:
             pack_out=dst,
         )
         return out if dst is None else dst
-
-
-def prepare(device, cache_type):
-    """Bind sparse attention using the caller's two-tensor NVFP4 cache type.
-
-    attention/pack_nvfp4_prefill checks bytes, including partial pages.
-    Under attention/, sparse_prefill_gqa16_d128_p128_top16 and
-    sparse_decode_gqa16_d128_p128_top16 check exact unit outputs."""
-    return SparseAttention(torch.device(device), cache_type)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_n6144_k8192/prefill_256x192_split2.py
 """The 192 x 256 QKV and 256 x 192 output projections share a 48-MFMA step.
 
 Each workgroup covers four quadrants. The 48-column quadrant needs padding

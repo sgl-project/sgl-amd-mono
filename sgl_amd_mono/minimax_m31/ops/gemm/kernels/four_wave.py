@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/mxfp8_gemm_4wave.py
 """4-wave MXFP8 GEMM for gfx950: C[M, N] = A[M, K] @ W[N, K]^T with per-32 e8m0 scales on
 both operands (the scaled MFMA applies them), bf16 out.
 
@@ -62,9 +63,6 @@ PARENT_N = 256
 BLOCK_K = 128  # one MFMA K-block per step; a scale block is two steps
 _PACK = 2  # 16-row tiles per 32-row scale group
 _LDS_BUF_BYTES = 16384
-
-
-_gep = bo.get_element_ptr
 
 
 def _s2r_thunks(s2r, src, holder, n, pre):

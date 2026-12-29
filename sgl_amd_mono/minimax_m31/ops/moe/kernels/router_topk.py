@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/router_topk.py
 """Recover the four winning experts using AITER's split order and DPP tie order.
 
 One wave processes one token at small sizes or two independent half waves
@@ -23,6 +24,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
+from .shared import _raw
 
 SOURCES = kernel_sources(__name__)
 
@@ -34,13 +36,11 @@ NEG_LOG2E = -1.44269504088896340736
 DPP_TREE = (0xB1, 0x4E, 0x141, 0x140, 0x142, 0x143)
 
 
-def _ir(v):
-    return v.ir_value() if hasattr(v, "ir_value") else v
-
-
 def _dpp(v, ctrl):
     """v_mov_b32_dpp, all rows / banks: an invalid source lane keeps its value (the lane-63 result never reads one)."""
-    return fx.Int32(_rocdl_ops.update_dpp(T.i32, _ir(v), _ir(v), ctrl, 0xF, 0xF, False))
+    return fx.Int32(
+        _rocdl_ops.update_dpp(T.i32, _raw(v), _raw(v), ctrl, 0xF, 0xF, False)
+    )
 
 
 @launcher

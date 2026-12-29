@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/mxfp8_qkv_norm_rope_nvfp4_insert_n2560_k6144_rot64_p128/kernel_k_waves.py
 """MXFP8 QKV projection with fused normalization, RoPE and NVFP4 insertion.
 
 The shortest tiles elect the last producer per head. Cooperative tiles

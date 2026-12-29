@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/mxfp8_gemm_kernel.py
 # Adapted from ROCm/aiter revision 1e2e3a5 (PR #4254):
 # https://github.com/ROCm/aiter/blob/1e2e3a5/aiter/ops/flydsl/kernels/mxscale_preshuffle.py
 # (its MXFP8 x MXFP8, batch-1, per-32-scale case; the MXFP4 / MXFP6 operands, the strided batches and the block

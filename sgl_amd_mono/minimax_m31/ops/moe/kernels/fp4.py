@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/i3072/gemm1_prefill_h6144_i3072_persistent.py
 """Scaled MXFP4 tile math, work assignment and SwiGLU for MiniMax experts."""
 
 import flydsl.expr as fx
@@ -11,11 +12,10 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T as _T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common.device import _as_f32
+from ...common.device import _as_f32, _bits, _maxf_nn
 from ...common.mfma_order import row_stationary_order
 from ..tile_map import CLAIM_COUNTERS
-from .epilogue import _maxf_nn
-from .loaders import _bits, _permlane16_swap
+from .loaders import _permlane16_swap
 
 SWIGLU_ALPHA = 1.702
 SWIGLU_LIMIT = 7.0

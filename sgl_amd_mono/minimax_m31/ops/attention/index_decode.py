@@ -6,13 +6,9 @@ import torch
 
 from ..common.host_stream import current_stream as _current_stream
 from ..common.launch import run_compiled
-from .index_prefill import nvfp4_e4m3_lut
+from .index_prefill import _cdiv, nvfp4_e4m3_lut
 
 TARGET_WAVES = 3072
-
-
-def _cdiv(a: int, b: int) -> int:
-    return -(-a // b)
 
 
 def _end_bytes(t: torch.Tensor) -> int:

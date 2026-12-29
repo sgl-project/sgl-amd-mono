@@ -25,7 +25,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 
-from ..ops.comm import residual, vocab_gather
+from ..ops import comm
 from . import optional
 
 SGLANG_READS = {
@@ -232,7 +232,9 @@ def _install_vocab_gather(model, tp, device):
         and embed.output_dtype is None
     )
     vg = optional(
-        vocab_gather.prepare, tp.cpu_group, embed.weight.detach() if eligible else None
+        comm.prepare_vocab_gather,
+        tp.cpu_group,
+        embed.weight.detach() if eligible else None,
     )
     if vg is None:
         return
@@ -262,7 +264,7 @@ def install(target):
         error = str(exc)
     norm = target.model.layers[0].post_attention_layernorm
     decoder = optional(
-        residual.prepare,
+        comm.prepare_residual,
         tp.cpu_group,
         norm.weight.detach(),
         norm.variance_epsilon,

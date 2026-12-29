@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/pull_unpack_q2048_shuffled.py
 """All-to-all unpack directly into the output projection layout.
 
 Each rank supplies 2048 consecutive E4M3 codes per row and their E8M0
@@ -22,32 +23,18 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common import peers as ipc
-from ...common.device import _global_i32_ptr
 from ...common.launch import run_compiled
 from ..pull_host import WORLD, Collectives
-from .pull import FENCE_WGS, NT, PER_PEER, SYS, UNROLL
-from .shared import _flag_add, _sel4
+from .pull import FENCE_WGS, NT, PER_PEER, SYS, UNROLL, _flag_read
+from .shared import _flag_add, sel4
 
 SOURCES = kernel_sources(__name__)
-
-
-def _flag_load_sys(addr_i64):
-    return fx.Int32(
-        _llvm.LoadOp(
-            T.i32,
-            _global_i32_ptr(addr_i64).llvm_ptr,
-            alignment=4,
-            ordering=_llvm.AtomicOrdering.monotonic,
-            syncscope="",
-        ).result
-    )
 
 
 D = 2048  # code bytes per packed row
@@ -92,7 +79,7 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
         if const_expr(fence):
             # Each XCD releases its dirty producer lines before any peer sees seq.
             _llvm.FenceOp(_llvm.AtomicOrdering.release, syncscope="")
-            own_flag = _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
+            own_flag = sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3)
             if tx == 0:
                 ticket = _flag_add(own_flag + 4, 1)
                 if ticket == FENCE_WGS - 1:
@@ -106,17 +93,17 @@ def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
             # The local block also waits (fence: for all XCD releases).
             if const_expr(fence):
                 if tx == 0:
-                    fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
-                    ipc.wait_until(arg_guard, fa, _flag_load_sys, i32_seq)
+                    fa = sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
+                    ipc.wait_until(arg_guard, fa, _flag_read, i32_seq)
             else:
                 if (tx == 0) & (p != i32_me):
-                    fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
-                    ipc.wait_until(arg_guard, fa, _flag_load_sys, i32_seq)
+                    fa = sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
+                    ipc.wait_until(arg_guard, fa, _flag_read, i32_seq)
             fx.gpu.barrier()
             _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
             n_units = i32_rows * ROW_UNITS
             groups = (i32_rows + 31) // 32
-            src_a = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off
+            src_a = sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off
             src = bo.create_buffer_resource_from_addr(
                 src_a, num_records_bytes=fx.Int64(n_units) * 16
             )

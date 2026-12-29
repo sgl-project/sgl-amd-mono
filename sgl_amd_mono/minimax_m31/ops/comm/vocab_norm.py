@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/embedding/vocab_gather_gemma_mxfp8_h6144/host.py
 """Stateless fused lookup using an existing, published VocabGather mapping."""
 
 import functools

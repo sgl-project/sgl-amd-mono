@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/mxfp8/shared_dense_4wave.py
 """Persistent MXFP8 gate/up GEMM with a fused SwiGLU and MXFP8 epilogue."""
 
 import flydsl.compiler as flyc

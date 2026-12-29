@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/sdma_push_ranks4/hsa_runtime.py
 """ctypes binding to the HSA runtime HIP itself loaded (the SDMA copies), and to HIP's stream memory operations.
 
 The binding must reach the runtime that owns this process's device context: an image can ship several

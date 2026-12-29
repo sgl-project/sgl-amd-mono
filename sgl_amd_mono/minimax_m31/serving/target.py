@@ -12,7 +12,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
-from ..ops import lm_head, mxfp4_moe
+from ..ops import gemm, moe
 from . import post_norm, prefill, prepare, projection, qkv
 
 SGLANG_READS = {
@@ -65,7 +65,7 @@ def prepare_head(layer) -> None:
     if head is not None:
         head.reload(weight.detach())
         return
-    head = prepare(lm_head.prepare, weight.detach())
+    head = prepare(gemm.prepare_lm_head, weight.detach())
     head.warm_up()
     layer._m31_head = head
 
@@ -117,7 +117,7 @@ def prepare_mxfp4_moe(mlp):
         scale(down),
     )
     mlp._mxfp4_moe = prepare(
-        mxfp4_moe.prepare,
+        moe.prepare_experts,
         mlp.gate.weight,
         mlp.e_score_correction_bias,
         *weights,

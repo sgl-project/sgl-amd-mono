@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/scale_sort_tile_map.py
 """GEMM1's sorted + swizzled e8m0 activation scales (H 6144: 192 bytes per token row, the bytes of aiter's
 ``e8m0_shuffle`` of the gathered rows) and, with ``with_tile_map``, ``tile_map.py``'s table from the first ``TM_CTAS``
 CTAs, in one launch (gfx950).

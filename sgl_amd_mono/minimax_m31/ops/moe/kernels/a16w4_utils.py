@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/a16w4_utils.py
 # Copyright (C) 2025-2026 FlyDSL Project Contributors
 """Helpers of the MXFP4 MoE GEMMs: raw pointers, the agent-scope ready counters that order a fused GEMM1 -> GEMM2
 launch, and the inline-sort routing table."""

@@ -8,6 +8,7 @@ from sglang.srt.distributed.device_communicators.vocab_gather import NcclVocabGa
 from sglang.srt.models.dspark import VanillaMarkov
 from sglang.srt.runtime_context import get_spec
 
+from ..ops import comm
 from ..ops.comm import draft_walk
 from . import prepare
 
@@ -67,7 +68,7 @@ def bind(
     head = model.markov_head
     group = head.vocab_shard.gather.group
     walk = prepare(
-        draft_walk.prepare,
+        comm.prepare_draft_walk,
         group.cpu_group,
         noise.key,
         head.markov_w1.weight,

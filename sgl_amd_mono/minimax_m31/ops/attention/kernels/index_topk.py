@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/topk/prefill_kernel.py
 """One-wave page selection for prefill and unfused verification.
 
 The fused attention prologue also uses row_top16 to resolve ties.
@@ -16,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _imax
+from ...common.device import _i32_max
 from .index_topk_keys import _ballot, _below, _comp, _fold_nan, _key, _one, _popc, _s32
 
 SOURCES = kernel_sources(__name__)
@@ -232,13 +233,13 @@ def row_top16(
             keys.append(live.select(_key(bits[j]), fx.Int32(INT_MIN)))
         m = keys[0]
         for j in range_constexpr(1, STRIPS):
-            m = _imax(m, keys[j])
+            m = _i32_max(m, keys[j])
         # the first window is bounded by its lane maxima, a later one by the
         # running 16th
         tw = fx.Int32(INT_MIN)
         if nrun < TOPK:
             tw = lane_max_bound(m)
-        ta = _imax(tw, tprev)
+        ta = _i32_max(tw, tprev)
         total = compact(keys, wbase, nrun, lambda k, i: k >= ta)
         # NaN keys are not folded yet: exact only while 16 keys above -inf
         # bound the window and no NaN sits above +inf
@@ -262,8 +263,8 @@ def row_top16(
                     fixed.append(live.select(_fold_nan(keys[j]), fx.Int32(INT_MIN)))
                 mf = fixed[0]
                 for j in range_constexpr(1, STRIPS):
-                    mf = _imax(mf, fixed[j])
-                tf = _imax(lane_max_bound(mf), tprev)
+                    mf = _i32_max(mf, fixed[j])
+                tf = _i32_max(lane_max_bound(mf), tprev)
                 total = compact(fixed, wbase, nrun, lambda k, i: k >= tf)
                 if total > CAP:
                     v, ie = exact_cut(fixed, wbase)

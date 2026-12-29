@@ -69,6 +69,15 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   has, copy it and change the copy, so each can be tuned or removed alone; the
   model picks the directory once, from `common/arch.py`. A few Muse Spark files
   still branch on `GFX1250`; do not add more.
+- **Operators have one package per family.** `minimax_m31/ops/` holds `gemm/`,
+  `attention/`, `moe/`, `norm/` and `comm/`. Each `__init__.py` holds the public
+  `prepare_*` functions and lists them in `__all__`. The docstring states the
+  rounding, scale layout, accumulation type and tolerance, and names the test
+  that checks them. `prepare_*` returns a handle, or the reason it refused
+  before changing anything. `tables.py` maps row ranges to configurations and
+  says why. `kernels/` holds the device code, loaded on first use. Only `comm/`
+  takes a process group. Kernels import a sibling family by module, not through
+  its package, or an edit to any of its operators recompiles them.
 - **A second implementation is a package of its own.** It lives in
   `sgl_amd_mono/<model>/<name>/` (its `spec.py` and its ISA directories) and is
   registered in `IMPLEMENTATIONS[<name>]`. Its spec has its own name, widths and

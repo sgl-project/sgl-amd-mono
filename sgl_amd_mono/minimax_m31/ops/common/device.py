@@ -223,10 +223,6 @@ def _i32_max(a, b):
     return (a > b).select(a, b)
 
 
-def _imax(a, b):
-    return (a > b).select(a, b)
-
-
 def _lds_ptr_t():
     return ir.Type.parse("!llvm.ptr<3>")
 
@@ -253,29 +249,12 @@ def _maxf_nn(a, b):
     )
 
 
-def _maxnum(a, b):
-    return fx.Float32(_arith.MaxNumFOp(fx.as_ir_value(a), fx.as_ir_value(b)).result)
-
-
-def _minnum(a, b):
-    return fx.Float32(_arith.MinNumFOp(fx.as_ir_value(a), fx.as_ir_value(b)).result)
-
-
 def _pack8(h0, h1):
     """Two 4 x i32 halves -> the 8 x i32 operand of the fp8 16x16x128 MFMA: VGPRs 0-3 = K bytes [16*klane, +16),
     VGPRs 4-7 = [64 + 16*klane, +16) of the lane's row (klane = lane // 16)."""
     a, b = Vec(h0), Vec(h1)
     return Vec.from_elements(
         [a[k] for k in range(4)] + [b[k] for k in range(4)], fx.Int32
-    )
-
-
-def _pk_bf16(a, b):
-    """Two fp32 -> one dword of two bf16 (RNE, v_cvt_pk_bf16_f32), ``a`` low."""
-    return fx.Int32(
-        fx.rocdl.cvt_pk_bf16_f32(
-            fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b))
-        )
     )
 
 

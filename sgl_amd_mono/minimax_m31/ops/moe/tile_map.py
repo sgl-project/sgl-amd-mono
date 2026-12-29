@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/tile_map.py
 
 """GEMM1's expert-major tile order. Sorted rows come in expert order, so an expert's valid m-blocks are one run
 ``[lo, hi)`` of ``sorted_expert_ids``; its (m, n) tiles are listed together, n-major, so consecutive blocks share the

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/device.py
 """The host's device queries: the XCD count (``initialize_xcd_topology``) and the e4m3 table (``nvfp4_e4m3_lut``)."""
 
 import ctypes

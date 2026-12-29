@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/router_topk_mxfp4_mxfp8_quant.py
 """Route one token per wave and quantize its input to MXFP4 and MXFP8.
 
 Each lane reads three 32-value blocks. Both formats share the same group

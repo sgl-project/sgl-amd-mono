@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/add_rmsnorm/add_rmsnorm_mxfp8.py
 """Residual add, Gemma RMSNorm and MXFP8 quantization for 6144 columns.
 
 Each thread processes 8 adjacent columns and up to 8 more at offset 4096.

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/kernel.py
 """FlyDSL collectives of the sequence-parallel prefill (TP4 on MI355X, gfx950): the shared flag helpers and constants,
 and the launches every communicator builds on.
 
@@ -31,7 +32,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _global_i32_ptr, _pk_bf16
+from ...common.device import _as_f32, _global_i32_ptr, pk_bf16
 from .shared import _flag_add
 
 SOURCES = kernel_sources(__name__)
@@ -166,7 +167,7 @@ def compile_sum4():
                         w = fx.Int32(words[u][r][i])
                         lo = lo + _as_f32(w << 16)
                         hi = hi + _as_f32(w & fx.Int32(-65536))
-                    packed.append(_pk_bf16(lo, hi))
+                    packed.append(pk_bf16(lo, hi))
                 bo.buffer_store(
                     Vec.from_elements(packed, fx.Int32), out, o, mask=o < n_dw
                 )

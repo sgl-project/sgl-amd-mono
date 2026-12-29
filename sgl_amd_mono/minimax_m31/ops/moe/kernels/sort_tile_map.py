@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/sort_tile_map.py
 """``sort.py``'s two-launch routing sort with a CTA-major count workspace, plus GEMM1's n-major tile map.
 
 The count launch stores [SORT_CTAS, E] expert histograms, so placement loads contiguous experts per wave and sums eight

@@ -22,7 +22,7 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
-from ..chain import E, H, I
+from ..tables import E, H, I
 from .a16w4_utils import (
     READY_STRIDE,
     global_atomic_add_agent,

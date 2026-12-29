@@ -15,7 +15,7 @@ import torch
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
-from ..ops import mxfp8_linear
+from ..ops import gemm
 from . import prepare
 
 SGLANG_READS = {
@@ -102,7 +102,7 @@ class MXFP8Projection(LinearMethodBase):
             raise RuntimeError("M3.1 MXFP8 projection already shuffled")
         _check(layer, self.shape)
         self.linear = prepare(
-            mxfp8_linear.prepare,
+            gemm.prepare_mxfp8_linear,
             layer.weight.data,
             layer.weight_scale_inv.data,
             max_rows=32768,

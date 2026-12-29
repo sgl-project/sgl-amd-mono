@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/gemm1_a4w4_bm128_half_rows.py
 """MXFP4 gate/up, SwiGLU and requantization with 128 or 256 sorted rows.
 
 A tile whose midpoint is padding skips upper-half arithmetic and stores. Both
@@ -19,12 +20,11 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _g2s_thunks, _riffle, wait_barrier
+from ...common.device import _as_f32, _g2s_thunks, _maxf_nn, _riffle, wait_barrier
 from ...common.operands import G2SLoader, S2RLoader, _Buf
 from ...common.warm_up import launcher
 from ..tile_map import CLAIM_COUNTERS
 from .a16w4_utils import READY_STRIDE, SC1, global_atomic_add_agent
-from .epilogue import _maxf_nn
 from .fp4 import (
     _MFMA_RESULT_WAIT,
     BLOCK_K,

@@ -21,7 +21,7 @@ from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
-from ..chain import E, H, I
+from ..tables import E, H, I
 from .a16w4_utils import (
     READY_STRIDE,
     global_atomic_add_agent,

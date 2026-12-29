@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import torch
 
-from .attention.kernels.draft_gfx950 import compile_stage1
-from .attention.kernels.draft_stage2 import compile_stage2_combine
-from .common.launch import run_compiled
+from ..common.launch import run_compiled
+from .kernels.draft_gfx950 import compile_stage1
+from .kernels.draft_stage2 import compile_stage2_combine
 
 VARIANTS = {"prefix16": {"s1_wpe": 2, "s2_wpe": 2}}
 
@@ -278,11 +278,3 @@ class DraftVerify:
             waves_per_eu=variant["s2_wpe"],
         )
         return True
-
-
-def prepare():
-    """Attend to the E4M3 prefix and live draft tokens.
-
-    Combine split softmax partials before rounding to BF16. On uniform
-    attention, attention/draft_prefix_gqa16_d128 uses rtol=0.008 and atol=0."""
-    return DraftVerify()

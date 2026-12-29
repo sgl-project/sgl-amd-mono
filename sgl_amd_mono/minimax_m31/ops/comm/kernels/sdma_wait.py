@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/pull_unpack_q2048_shuffled.py
 """Single-wave FlyDSL 3-peer 64-bit flag wait replacing 3 sequential hipStreamWaitValue64 CP packets."""
 
 import functools

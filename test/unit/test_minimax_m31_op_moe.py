@@ -4,8 +4,8 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import mxfp4_moe as moe
-from sgl_amd_mono.minimax_m31.ops.moe import chain
+from sgl_amd_mono.minimax_m31.ops.moe import experts as moe
+from sgl_amd_mono.minimax_m31.ops.moe import tables
 
 
 def test_quark_input_layout():
@@ -46,10 +46,10 @@ def test_quark_input_layout():
     ],
 )
 def test_moe_dispatch(n, name):
-    assert chain.variant_for(n) == name
+    assert tables.variant_for(n) == name
 
 
 @pytest.mark.parametrize("n", [-1, 0, 87382])
 def test_invalid_moe_dispatch(n):
     with pytest.raises(ValueError, match="token count"):
-        chain.variant_for(n)
+        tables.variant_for(n)

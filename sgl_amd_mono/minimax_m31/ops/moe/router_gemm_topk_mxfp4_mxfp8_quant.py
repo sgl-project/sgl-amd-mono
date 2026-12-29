@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/router_gemm_topk_mxfp4_mxfp8_quant.py
 """The router GEMM with the MXFP4 + MXFP8 input quant workgroups in its launch,
 then ``router_topk_sorted``'s top-4: the chains, sum order, tie order and quantizers of the separate launches. The
 quant workgroups write disjoint outputs and need no synchronization."""
@@ -11,25 +12,9 @@ import torch
 from ..common.launch import run_compiled
 from .kernels.router_gemm import get_router, router_config
 from .kernels.router_topk_sorted import get_sorted
+from .tables import router_quant_placement
 
 H, E, K = 6144, 128, 4
-
-
-# (first row, last row, quant 1 appended / 2 prepended): router + top-k + sort chain -0.042..-0.053 us at 58-64 rows
-QUANT_TIERS = ((58, 64, 1), (65, 128, 2), (193, 256, 1))
-
-
-def router_quant_placement(m: int) -> int:
-    """0 (the quant stays in the top-k launch), 1 appended, 2 prepended."""
-    for lo, hi, placement in QUANT_TIERS:
-        if lo <= m <= hi:
-            return placement
-    return 0
-
-
-def router_dual_quant_for(m: int) -> bool:
-    """Whether ``m`` takes this launch pair (a ``QUANT_TIERS`` row)."""
-    return router_quant_placement(m) != 0
 
 
 def router_gemm_topk_mxfp4_mxfp8_quant(
@@ -37,7 +22,7 @@ def router_gemm_topk_mxfp4_mxfp8_quant(
 ):
     """-> ((MXFP4 codes, scales), (MXFP8 codes, scales), topk weights, topk ids, router partials [m, split, 128])."""
     m = x.shape[0]
-    assert router_dual_quant_for(m)
+    assert router_quant_placement(m)
     assert x.dtype == torch.bfloat16 and x.is_contiguous() and x.shape[1] == H
     if (
         router_weight.shape != (E, H)

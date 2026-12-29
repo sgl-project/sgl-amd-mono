@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/allreduce_gemma_bf16_mxfp8_h6144/kernel.py
 """Registered-input, batched two-stage bf16 all-reduce with the 12-wave norm and bf16-row quant rule.
 
 Owners reduce their whole rows in rank order and publish a batch; peers pull it; then the norm and optional quant. The

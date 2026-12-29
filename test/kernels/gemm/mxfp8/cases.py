@@ -60,7 +60,7 @@ def check(case):
 
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as gemm
+    from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
 
     from .reference import linear
 
@@ -86,7 +86,7 @@ def check_concurrent_split():
     """Two captured callers and an eager caller must not share ready words."""
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as gemm
+    from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
 
     from .reference import linear
 
@@ -135,7 +135,7 @@ def check_prepared():
     import flydsl.compiler as flyc
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops import mxfp8_linear as gemm
+    from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear
 
     from .reference import linear
 
@@ -144,7 +144,7 @@ def check_prepared():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        prepared = gemm.prepare(w, s, max_rows=417)
+        prepared = prepare_mxfp8_linear(w, s, max_rows=417)
         assert callable(prepared), prepared
         prepared.warm_up()
         with patch.object(flyc, "compile", side_effect=AssertionError("late compile")):

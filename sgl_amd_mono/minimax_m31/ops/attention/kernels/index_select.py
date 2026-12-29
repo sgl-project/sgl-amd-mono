@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/topk/top16_indices_p128_plain_wave4.py
 """Four-wave page selection for local and rank-owned NVFP4 scores.
 
 The collective scorer stripes the four ranks over a wave. Local scores
@@ -15,7 +16,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ...common import buffer_ops as bo
-from .index_prefill import _permlane_swap
+from ...common.device import _i32_max
 from .index_topk import (
     BOUND_BITS,
     INT_MIN,
@@ -25,7 +26,6 @@ from .index_topk import (
     _ballot,
     _below,
     _comp,
-    _imax,
     _key,
     _one,
     _popc,
@@ -35,6 +35,7 @@ from .index_topk import (
     row_top16,
     wave_sync,
 )
+from .shared import _permlane_swap
 
 # strips per wave, chosen from the device-side length: 7 keeps a short row's issue cost low, 16 (64 strips) saves two
 # selection passes at 512K
@@ -85,9 +86,9 @@ def _window(strips, rank_owned):
         def reduce_waves(v):
             tmp[tx] = v
             sync()
-            return _imax(
-                _imax(fx.Int32(tmp[lane]), fx.Int32(tmp[64 + lane])),
-                _imax(fx.Int32(tmp[128 + lane]), fx.Int32(tmp[192 + lane])),
+            return _i32_max(
+                _i32_max(fx.Int32(tmp[lane]), fx.Int32(tmp[64 + lane])),
+                _i32_max(fx.Int32(tmp[128 + lane]), fx.Int32(tmp[192 + lane])),
             )
 
         nrun, tprev = fx.Int32(0), fx.Int32(INT_MIN + 1)
@@ -123,7 +124,7 @@ def _window(strips, rank_owned):
                 )
             m = keys[0]
             for j in range_constexpr(1, STRIPS):
-                m = _imax(m, keys[j])
+                m = _i32_max(m, keys[j])
             m = reduce_waves(m)
             # Bound: 16 bits of the first window's 16th lane maximum. A later window (rows past 4096 blocks) is
             # bounded by the running 16th key and, when 16 of its lane maxima reach that key (scores that rise
@@ -145,7 +146,7 @@ def _window(strips, rank_owned):
                         p = (_popc(_ballot(m >= (t ^ INT_MIN))) >= 16).select(t, p)
                         bit = bit - 1
                     tw = p ^ INT_MIN
-            ta = _imax(tw, tprev)
+            ta = _i32_max(tw, tprev)
             oks = [_one(k >= ta) for k in keys]
             cnt = oks[0]
             for j in range_constexpr(1, STRIPS):
@@ -277,12 +278,12 @@ def row_top16_w4_one(tx, score_row, width, nblk, cand, tmp, out_row, pre):
         )
     m = keys[0]
     for j in range_constexpr(1, SHORT_STRIPS):
-        m = _imax(m, keys[j])
+        m = _i32_max(m, keys[j])
     tmp[tx] = m
     sync()
-    m = _imax(
-        _imax(fx.Int32(tmp[lane]), fx.Int32(tmp[64 + lane])),
-        _imax(fx.Int32(tmp[128 + lane]), fx.Int32(tmp[192 + lane])),
+    m = _i32_max(
+        _i32_max(fx.Int32(tmp[lane]), fx.Int32(tmp[64 + lane])),
+        _i32_max(fx.Int32(tmp[128 + lane]), fx.Int32(tmp[192 + lane])),
     )
     # both endpoint counts prove this six-bit interval holds the 16th lane maximum; a failed guess runs the whole
     # 16-bit search
@@ -304,7 +305,7 @@ def row_top16_w4_one(tx, score_row, width, nblk, cand, tmp, out_row, pre):
             t = p | _s32(1 << (31 - d))
             count = _popc(_ballot(m >= (t ^ INT_MIN)))
             p = (count >= 16).select(t, p)
-    ta = _imax(p ^ INT_MIN, fx.Int32(INT_MIN + 1))
+    ta = _i32_max(p ^ INT_MIN, fx.Int32(INT_MIN + 1))
     oks = [_one(k >= ta) for k in keys]
     cnt = oks[0]
     for j in range_constexpr(1, SHORT_STRIPS):

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/prefill_h6144_i768.py
 """What the BM128 and BM256 expert hosts share (H 6144, I 768 per rank): ``Mxfp4PrefillScales``, the expert scales every
 host reads (the weights are the bytes of ``layout``, one copy per layer), and GEMM2's column chunks and grid.
 """

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/common/sort_scales_all.py
 """``sort_count_all.py``'s routing sort and tile map plus ``scale_sort_tile_map.py``'s scale tiles, in one launch.
 
 The scale tiles need every row's token, so placement is owned by row blocks, not pair ranges: CTA c owns the sorted

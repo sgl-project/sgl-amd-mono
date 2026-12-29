@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/score_prefill/kernel.py
 """Prefill index scorer over the NVFP4 index pages, fp8 keys (e4m3_rn_satfinite(e2m1 x scale)), FlyDSL (gfx950): per
 (row, block) the max over the row's causal tokens of q . k with the init (1e30) / local (1e29) sentinels; bit for bit
 the scores of ``index_prefill_shared.py``'s fp8 route.
@@ -32,8 +33,8 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32, _global_i32_ptr, _maxf_nn, _pack8
-from .shared import _mfma_fp8_16x16x128, _perm
+from ...common.device import _as_f32, _bits, _global_i32_ptr, _maxf_nn, _pack8
+from .shared import _mfma_fp8_16x16x128, _perm, _permlane_swap
 
 SOURCES = kernel_sources(__name__)
 
@@ -74,13 +75,6 @@ def _ir(v):
     return v.ir_value() if hasattr(v, "ir_value") else v
 
 
-def _asm_void(operands, asm, constraints):
-    """Side-effecting void inline asm (LLVM sees no memory op and inserts no waitcnt: the DMA wait is explicit)."""
-    llvm.inline_asm(
-        None, [_ir(o) for o in operands], asm, constraints, has_side_effects=True
-    )
-
-
 def _dma(rsrc, lds_addr, voff, size):
     """``buffer_load ... lds``: ``size`` bytes per lane into LDS at ``lds_addr`` (the intrinsic: LLVM schedules it as
     a load and counts it in vmcnt)."""
@@ -109,20 +103,6 @@ def page_lookup(arg_bt, bt_row, end):
         return fx.Int32(llvm.LoadOp(T.i32, p, alignment=4, invariant=True).result)
 
     return page_of
-
-
-def _bits(f):
-    return fx.Float32(f).bitcast(fx.Int32)
-
-
-def _permlane_swap(op, d_a, d_b):
-    """v_permlane{16,32}_swap (raw rocdl op; fx has no wrapper)."""
-    pair_ty = _mlir_ir.Type.parse("!llvm.struct<(i32, i32)>")
-    res = op(pair_ty, fx.as_ir_value(d_a), fx.as_ir_value(d_b), False, False)
-    return (
-        fx.Int32(llvm.extractvalue(T.i32, res, [0])),
-        fx.Int32(llvm.extractvalue(T.i32, res, [1])),
-    )
 
 
 def _fmax3(a, b, c):

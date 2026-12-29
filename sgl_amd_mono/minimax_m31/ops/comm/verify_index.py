@@ -7,7 +7,6 @@ import ctypes
 import os
 
 import torch
-import torch.distributed as dist
 
 from ..attention import index_decode
 from ..attention.pages import index_pages, page_table
@@ -46,19 +45,6 @@ def _check_hip_runtime() -> None:
         or ordinal.value != torch.cuda.current_device()
     ):
         raise RuntimeError("MiniMax index IPC must use the active PyTorch HIP runtime")
-
-
-def prepare(group, device, bound, draft_rows, attention):
-    """Score replicated NVFP4 pages and exchange top-16 candidates.
-
-    indexer/d128_p128_local checks exact scores for signed unit keys.
-    attention/sparse_decode_gqa16_d128_p128_top16 checks ties inside decode."""
-    if dist.get_world_size(group) != 4 or draft_rows not in (4, 8):
-        return "index scoring requires 4 ranks and 4 or 8 draft rows"
-    if not 0 < bound <= 2 * _WINDOW * _PAGE:
-        return f"index bound must be 1..{2 * _WINDOW * _PAGE} tokens"
-    _check_hip_runtime()
-    return IndexPool(group, device, bound, draft_rows, attention)
 
 
 class IndexPool:

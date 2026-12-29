@@ -10,7 +10,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
-from ..chain import I
+from ..tables import I
 from .a16w4_utils import READY_STRIDE, SC1
 from .shared import _fp4, _lds_ptr, _raw, _swiglu
 from .shared_quant import _e8m0_fp8, _fp8

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/ar_add_rmsnorm_oneshot.py
 """One-hop TP4 reduction, residual add and Gemma RMSNorm.
 
 Each workgroup owns one row. Eager calls stage the partial in a parity buffer.

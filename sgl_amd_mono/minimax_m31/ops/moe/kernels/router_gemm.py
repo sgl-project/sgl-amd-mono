@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/router_gemm.py
 """Split-K router for M3.1. Each workgroup scores one block of experts.
 
 The gate can be row-major or packed in 16-expert by 32-column lines.
@@ -19,7 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.device import _pk_bf16
+from ...common.device import pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from .shared_quant import dual_quant_group
@@ -37,7 +38,7 @@ def _split3(w):
         a = fx.Int32(w[2 * i]).bitcast(fx.Float32)
         b = fx.Int32(w[2 * i + 1]).bitcast(fx.Float32)
         for p in range_constexpr(3):
-            pk = _pk_bf16(a, b)
+            pk = pk_bf16(a, b)
             parts[p].append(pk)
             if p < 2:
                 a = a - (pk << 16).bitcast(fx.Float32)

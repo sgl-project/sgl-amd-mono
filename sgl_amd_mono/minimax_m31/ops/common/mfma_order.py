@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_common/mfma_order.py
 """MFMA issue orders shared by the gfx950 MXFP8 FlyDSL GEMMs (pure Python)."""
 
 

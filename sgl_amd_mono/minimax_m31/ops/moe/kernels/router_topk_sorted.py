@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/router_topk_mxfp4_mxfp8_quant_sorted_tasks.py
 """Stable top-4 routing with optional MXFP4 and MXFP8 quantization workgroups."""
 
 import functools
@@ -17,7 +18,8 @@ from ...common import buffer_ops as bo
 from ...common.device import _maxf_nn
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
-from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp, _ir
+from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp
+from .shared import _raw
 from .shared_quant import dual_quant_group
 
 SOURCES = kernel_sources(__name__)
@@ -34,7 +36,9 @@ FULL_DPP = (0xB1, 0x4E, 0x141, 0x140)
 def _dpp_full(v, ctrl):
     """``_dpp`` for a step with a valid source in every lane: with bound_ctrl the old value is
     not read, so LLVM needs no copy of ``v`` before the v_mov_b32_dpp (same result)."""
-    return fx.Int32(_rocdl_ops.update_dpp(T.i32, _ir(v), _ir(v), ctrl, 0xF, 0xF, True))
+    return fx.Int32(
+        _rocdl_ops.update_dpp(T.i32, _raw(v), _raw(v), ctrl, 0xF, 0xF, True)
+    )
 
 
 @functools.cache

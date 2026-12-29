@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/score_decode/kernel.py
 """NVFP4 page geometry and MFMA column reduction shared by local and TP scoring."""
 
 from flydsl.expr import rocdl as _rocdl
 
-from ...common.device import _as_f32, _maxf_nn
-from .index_prefill import _bits, _permlane_swap
+from ...common.device import _as_f32, _bits, _maxf_nn
+from .shared import _permlane_swap
 
 CP_CH = 16  # consecutive blocks scored by a rank
 WORLD = 4

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_gateup_swiglu_n6144_k6144_i3072/gateup_swiglu_bf16.py
 """Device helpers shared by more than one gemm kernel."""
 
 import flydsl.expr as fx

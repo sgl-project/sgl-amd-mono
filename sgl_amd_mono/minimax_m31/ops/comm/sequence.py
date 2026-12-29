@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/seq_parallel_handoffs_h6144_q2048_ranks4/handoffs_sdma.py
 """Sequence-parallel prefill using SDMA for two overlapping microbatches.
 
 Each lane owns its buffers, copy engines and handoff sequence. An exchange
@@ -17,19 +18,16 @@ import struct
 
 import torch
 
-from .kernels.sequence_mxfp8_pack_q2048 import ROW_BYTES, mxfp8_pack_q2048
+from .kernels.sequence_mxfp8_pack_q2048 import ROW_BYTES
 from .sequence_handoffs import (
     _COMPACT,
     MAX_TOKENS,
-    MIN_TOKENS,
     ROW_ALIGN,
     WORLD,
     H,
     Q,
-    SeqParallelHandoffs,
     _round_up,
     pack,
-    shard,
     shard_compute,
     shard_rows,
 )
@@ -437,7 +435,7 @@ class SdmaSeqParallelHandoffs:
         shared_full=None,
     ):
         from ..common.launch import run_compiled
-        from ..mxfp4_moe import MoeInput, MoeInputCompact
+        from ..moe.prepared_input import MoeInput, MoeInputCompact
 
         rows = residual.shape[0]
         xq, xs = self._unpacked(attn_output, rows, between)
@@ -730,19 +728,3 @@ class SdmaSeqParallelHandoffs:
     def drain(self) -> None:
         """Host: every push done; the held sources dropped."""
         self.t.drain()
-
-
-__all__ = [
-    "H",
-    "MAX_TOKENS",
-    "MIN_TOKENS",
-    "Q",
-    "ROW_ALIGN",
-    "WORLD",
-    "SeqParallelHandoffs",
-    "SdmaSeqParallelHandoffs",
-    "pack",
-    "shard",
-    "shard_rows",
-    "mxfp8_pack_q2048",
-]

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/nvfp4_sparse_decode_gqa16_d128_p128_top16/fp8/kernel.py
 """Convert NVFP4 fragments to FP8 pairs for the gfx950 sparse decoder."""
 
 import flydsl.expr as fx

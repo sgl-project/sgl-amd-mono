@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/slots4_stage_pull_unroll4.py
 """Four-read pull batch: slot sum + shared add overlapped with the reduce-scatter pull, one launch.
 
 Workgroups 0..PULLERS-1 pull, the next STAGERS stage; PULLERS + STAGERS <= 256
@@ -38,7 +39,7 @@ from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import bf16x8, pk_bf16
 from .pull import SYS, _flag_read
-from .shared import _flag_add, _sel4
+from .shared import _flag_add, sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -86,11 +87,11 @@ def compile_slots4_stage_pull_unroll4():
         i32_seq = fx.Int32(counter[0]) + 1
         slot_off = fx.Int64((i32_seq - 1) & 1) * i64_stride
         br = i32_rows // 4
-        my_c = _sel4(i32_me, arg_c0, arg_c1, arg_c2, arg_c3)
+        my_c = sel4(i32_me, arg_c0, arg_c1, arg_c2, arg_c3)
         if bid >= PULLERS:
             sid = bid - PULLERS
             dst = bo.create_buffer_resource_from_addr(
-                _sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off,
+                sel4(i32_me, arg_p0, arg_p1, arg_p2, arg_p3) + slot_off,
                 num_records_bytes=fx.Int64(i32_rows) * H * 2,
             )
             hr = bo.create_buffer_resource_from_addr(
@@ -150,10 +151,10 @@ def compile_slots4_stage_pull_unroll4():
                 k = k + 1
         else:
             src = bid % 4
-            fa = _sel4(src, arg_c0, arg_c1, arg_c2, arg_c3)
+            fa = sel4(src, arg_c0, arg_c1, arg_c2, arg_c3)
             block = fx.Int64(br) * (H * 2)
             srs = bo.create_buffer_resource_from_addr(
-                _sel4(src, arg_p0, arg_p1, arg_p2, arg_p3)
+                sel4(src, arg_p0, arg_p1, arg_p2, arg_p3)
                 + slot_off
                 + fx.Int64(i32_me * br) * (H * 2),
                 num_records_bytes=block,

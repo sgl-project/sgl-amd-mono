@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/collectives/pull_collectives_ranks4/device_sequence.py
 """Persistent pull using a device counter for graph replay.
 
 The stage reads counter c and writes slot c%2. The last fence workgroup
@@ -28,7 +29,7 @@ from .pull import (
     WORLD,
     _flag_read,
 )
-from .shared import _sel4
+from .shared import sel4
 
 SOURCES = kernel_sources(__name__)
 
@@ -66,16 +67,16 @@ def compile_device_pull(pull_wgs: int = PULL_WGS):
         bid = fx.block_idx.x
         p = bid % WORLD
         if (tx == 0) & (p != i32_me):
-            fa = _sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
+            fa = sel4(p, arg_f0, arg_f1, arg_f2, arg_f3)
             ipc.wait_until(
-                _sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3) + fx.Int64(16),
+                sel4(i32_me, arg_f0, arg_f1, arg_f2, arg_f3) + fx.Int64(16),
                 fa,
                 _flag_read,
                 i32_seq,
             )
         fx.gpu.barrier()
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="workgroup")
-        src_a = _sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off
+        src_a = sel4(p, arg_s0, arg_s1, arg_s2, arg_s3) + i64_src_off
         src = bo.create_buffer_resource_from_addr(src_a, num_records_bytes=i64_block)
         dst = bo.create_buffer_resource_from_addr(
             arg_dst + fx.Int64(p) * i64_block, num_records_bytes=i64_block

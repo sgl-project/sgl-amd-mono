@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/gemm/mxfp8_n6144_k2048/decode_astage.py
 """MXFP8 N6144 K2048 GEMM on 64x48 tiles and immutable activation LDS.
 
 All four waves stage A and two 32-column/row scale groups. Three waves then

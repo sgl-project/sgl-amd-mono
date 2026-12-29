@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/norm/gemma_add_rmsnorm_h6144/allreduce_add_rmsnorm/__init__.py
 """Prepare both MiniMax TP4 decode reductions for graph replay."""
 
 import functools
@@ -68,7 +69,7 @@ class DecoderArNorm:
         self.staged.warm_up(weight, eps)
         self.slots.warm_up(weight, eps)
         if moe is not None:
-            from ..mxfp4_moe import warm_up_mxfp4_moe
+            from ..moe.chain import warm_up_mxfp4_moe
 
             warm_up_mxfp4_moe(moe, partials=True)
         torch.accelerator.synchronize(weight.device)
@@ -170,16 +171,3 @@ def peer_blocker(group, device, local_error=None):
     except (RuntimeError, OSError, ValueError) as exc:
         return_reason = str(exc)
     return next((r for r in exchange(return_reason, rank, group) if r), None)
-
-
-def prepare(group, weight, eps, moe, *, local_error=None):
-    """Reduce the four partials, add the residual and apply Gemma RMSNorm.
-
-    norm/allreduce_gemma_bf16_h6144 checks exact BF16 values.
-    comm/slots4_reduce_scatter_ranks4 checks E4M3 codes and E8M0
-    block scales for constant-magnitude rows."""
-    if reason := peer_blocker(group, weight.device, local_error):
-        return reason
-    return DecoderArNorm(
-        dist.get_rank(group), group, weight.device, weight, eps, moe=moe.weights
-    )

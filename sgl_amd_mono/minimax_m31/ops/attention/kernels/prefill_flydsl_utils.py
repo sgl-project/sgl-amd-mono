@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/attention/nvfp4_sparse_prefill_gqa16_d128_p128_top16/flydsl_utils.py
 """FlyDSL code shared by the prefill kernels: bit casts, cross-lane ops, conversions, MFMAs, the page load, the
 dequants and the output epilogue."""
 
 import flydsl.expr as fx
-from flydsl._mlir import ir as _ir
 from flydsl._mlir.dialects import arith as _arith
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
 from flydsl.expr import range_constexpr
@@ -12,7 +12,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import Vector as Vec
 
 from ...common import buffer_ops as bo
-from ...common.device import _as_f32
+from ...common.device import _as_f32, _bits
 from .shared import _permlane_swap
 
 BLK = 128  # tokens per page
@@ -25,18 +25,6 @@ NDT = D // 16  # d-tiles of O^T
 NKS = D // 32  # k-steps of S^T
 PACK_ROW_PER_HEAD = 132  # packed row bytes per head: 128 e4m3 codes + 4 e8m0 scales
 LAZY_LOG2 = 8.0  # the lazy rescale's re-base bound in log2 units: fp16 P <= 2^8 = 256
-
-
-def _bits(f):
-    return fx.Float32(f).bitcast(fx.Int32)
-
-
-def _maxf_nn(a, b):
-    """v_max_f32 with nnan (no canonicalizing v_max x, x, x on the inputs)."""
-    fm = _ir.Attribute.parse("#arith.fastmath<nnan>")
-    return fx.Float32(
-        _arith.MaxNumFOp(fx.as_ir_value(a), fx.as_ir_value(b), fastmath=fm).result
-    )
 
 
 def _xlane4(x, op):

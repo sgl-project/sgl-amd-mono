@@ -11,7 +11,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
-from ..ops import draft_commit
+from ..ops import attention
 from . import prepare
 
 SGLANG_READS = {
@@ -29,7 +29,7 @@ def prepare_op(model):
         return
     norm = model.layers[0].self_attn.k_norm
     op = prepare(
-        draft_commit.prepare,
+        attention.prepare_draft_commit,
         norm.weight.device,
         norm.weight.dtype,
         norm.variance_epsilon,
