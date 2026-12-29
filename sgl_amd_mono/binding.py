@@ -1,145 +1,105 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TP4 MiniMax provider on the shared model-forward lifecycle."""
+"""Model-wide forwards on SGLang's existing megakernel lifecycle."""
 
-import msgspec
 from sglang.kernels.plugin_kernels.megakernel.spec import (
-    BuildContext,
     KVPoolLayout,
     SupportsPrefillBody,
 )
-from sglang.srt.kernel_plugins.megakernel.binding import stage_model_forward
-from sglang.srt.kernel_plugins.megakernel.dispatch import ForwardDispatch
-from sglang.srt.kernel_plugins.megakernel.lifecycle import (
-    MegakernelBuild,
-    PlatformBinding,
-    PlatformMegakernel,
-    get_megakernel_selection,
-    load_selected_megakernel,
-    local_phase,
+from sglang.srt.kernel_plugins.megakernel import (
+    get_oot_megakernel_selection,
+    load_selected_oot_megakernel,
 )
-from sglang.srt.kernel_plugins.megakernel.validation import deadline_s
-from sglang.srt.runtime_context import get_device, get_exec, get_schedule
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    _resolve_transformer_layer_model,
+)
+from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 
 SGLANG_REQUIRES = ("kernels/plugin_kernels/megakernel/spec.py", "KVPoolLayout")
 SGLANG_READS = {
     "kernels/plugin_kernels/megakernel/spec.py": (
-        "BuildContext",
-        "SupportsPrefillBody",
         "KVPoolLayout",
+        "SupportsPrefillBody",
     ),
-    "srt/kernel_plugins/megakernel/binding.py": ("stage_model_forward",),
-    "srt/kernel_plugins/megakernel/dispatch.py": ("ForwardDispatch",),
-    "srt/kernel_plugins/megakernel/lifecycle.py": (
-        "PlatformMegakernel",
-        "MegakernelBuild",
-        "PlatformBinding",
-        "local_phase",
-        "load_selected_megakernel",
-        "get_megakernel_selection",
+    "srt/kernel_plugins/nvidia/binding.py": ("PreparationView",),
+    "srt/kernel_plugins/megakernel.py": (
+        "get_oot_megakernel_selection",
+        "load_selected_oot_megakernel",
     ),
-    "srt/kernel_plugins/megakernel/validation.py": ("deadline_s",),
-    "srt/runtime_context.py": ("get_device", "get_exec", "get_schedule"),
+    "srt/model_executor/runner/prefill_cuda_graph_runner.py": (
+        "_resolve_transformer_layer_model",
+    ),
+    "srt/runtime_context.py": ("get_exec", "get_parallel", "get_schedule"),
 }
 
 
-def _has_body(built):
-    return (
-        isinstance(built, SupportsPrefillBody)
-        and callable(built.plan_body)
-        and callable(built.forward_body)
-    )
+class MonoBinding:
+    """Each local phase returns its value and the fields all TP ranks must agree on."""
 
+    def select(self, args, model, hf_config, is_draft):
+        selection = get_oot_megakernel_selection(args)
+        spec = load_selected_oot_megakernel(args)
+        sizes = spec.requires.tp_sizes
+        if sizes and get_parallel().tp_size not in sizes:
+            raise ValueError(f"{spec.name} requires TP in {sorted(sizes)}")
+        if not is_draft:
+            if selection.architecture not in hf_config.architectures:
+                raise ValueError("the selected model architecture has changed")
+            if spec.model_disable_reasons:
+                reasons = spec.model_disable_reasons(model, hf_config)
+                if reasons:
+                    raise ValueError(", ".join(reasons))
+        return spec, (selection, spec.name, is_draft, spec.prepare is not None)
 
-class Installed(PlatformMegakernel):
-    @property
-    def draft_sampler(self):
-        return getattr(self.built, "draft_sampler", None)
-
-    def agreement(self):
-        pool = self.pool_layout
-        return dict(
-            selection=self.selection.identity,
-            execution=self.binding,
-            body=_has_body(self.built),
-            attention=callable(getattr(self.built, "wrap_attention_backend", None)),
-            pool=None if pool is None else (pool.page_size, pool.bytes_per_token),
-            runtime=getattr(self.built, "dspark_runtime", None),
+    def build(self, spec, model, hf_config, context, is_draft):
+        built = spec.build(model, hf_config, context)
+        if not callable(built.plan) or not callable(built.forward):
+            raise TypeError("a model forward must implement plan and forward")
+        pool = getattr(built, "pool_layout", None)
+        if pool is not None and (
+            is_draft
+            or not isinstance(pool, KVPoolLayout)
+            or pool.page_size != get_schedule().page_size
+        ):
+            raise ValueError("incompatible model forward KV layout")
+        runtime = getattr(built, "dspark_runtime", "")
+        if not isinstance(runtime, str) or (is_draft and runtime):
+            raise TypeError("only the target can name a DSpark runtime")
+        if not is_draft:
+            if spec.prefill_graph:
+                if not (
+                    isinstance(built, SupportsPrefillBody)
+                    and callable(built.plan_body)
+                    and callable(built.forward_body)
+                    and callable(built.refill_prefill_graph)
+                    and callable(built.linear_prefill_graph_seqs)
+                    and _resolve_transformer_layer_model(model) is not model
+                ):
+                    raise ValueError("expected a separate prefill body")
+            elif get_exec().graph.cuda_graph_config.prefill.backend in (
+                "breakable",
+                "full",
+            ):
+                raise ValueError("prefill graphs require a provider prefill body")
+        return built, (
+            tuple(built.widths),
+            context.tokens_per_request,
+            runtime,
+            spec.prefill_graph,
+            callable(getattr(built, "wrap_attention_backend", None)),
+            (pool.page_size, pool.bytes_per_token) if pool else None,
         )
 
+    def preparation_view(self, model_runner):
+        # No hybrid-state view is needed for a regular model forward.
+        from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
 
-class Views(msgspec.Struct, frozen=True):
-    draft: bool
-    tokens_per_request: int
+        return PreparationView()
 
-    # Ordinary model forwards read their views directly from ForwardBatch.
     def prefill_view(self):
         return None
 
     def forward_view(self, batch):
         return batch
-
-
-class MonoBinding(PlatformBinding):
-    def plan(self, runner):
-        draft = runner.is_draft_worker
-        model = runner.model
-
-        def preflight():
-            spec = load_selected_megakernel(runner.server_args)
-            if not draft and spec.model_disable_reasons:
-                reasons = spec.model_disable_reasons(
-                    model, runner.model_config.hf_config
-                )
-                if reasons:
-                    raise ValueError(", ".join(reasons))
-            return spec
-
-        spec = local_phase("preflight", preflight)
-
-        def bind(built):
-            pool = getattr(built, "pool_layout", None)
-            if pool is not None and (
-                draft
-                or not isinstance(pool, KVPoolLayout)
-                or pool.page_size != get_schedule().page_size
-            ):
-                raise ValueError("Invalid provider layout")
-            runtime = getattr(built, "dspark_runtime", "")
-            if not isinstance(runtime, str) or (draft and runtime):
-                raise TypeError("only the target can name a DSpark runtime")
-            if not callable(built.plan) or not callable(built.forward):
-                raise TypeError("a model forward must implement plan and forward")
-            return Installed(
-                built=built,
-                prepare=spec.prepare,
-                binding=Views(draft, ctx.tokens_per_request),
-                selection=get_megakernel_selection(runner.server_args),
-                pool_layout=pool,
-            )
-
-        def stage(installed):
-            needs_body = (
-                not draft
-                and get_exec().graph.cuda_graph_config.prefill.backend
-                in ("full", "breakable")
-            )
-            return stage_model_forward(
-                model,
-                spec=spec,
-                dispatch=ForwardDispatch(
-                    built=installed.built,
-                    original=model.forward,
-                    binding=installed.binding,
-                ),
-                prefill_graph=needs_body or _has_body(installed.built),
-            )
-
-        ctx = BuildContext(
-            widths=(),
-            tokens_per_request=runner.decode_num_tokens_per_req(),
-            deadline_s=deadline_s(get_device().watchdog_timeout),
-        )
-        return MegakernelBuild(spec=spec, context=ctx, bind=bind, stage_dispatch=stage)
 
 
 BINDING = MonoBinding()
