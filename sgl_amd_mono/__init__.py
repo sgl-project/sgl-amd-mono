@@ -88,12 +88,6 @@ SGLANG_READS = {
         "register(model_type)",
     ),
     "srt/arg_groups/model_override_base.py": ("resolving_view",),
-    "srt/arg_groups/overrides.py": ('"_resolved_overrides"',),
-    "srt/arg_groups/fields/exec_.py": (
-        "cuda_graph_config",
-        "disable_cuda_graph_padding",
-        "enable_amd_monokernel",
-    ),
     # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46625).
     "srt/arg_groups/resolution_hooks.py": ("register_resolution_hook",),
 }
@@ -121,24 +115,13 @@ def _install_monokernel_resolution_hook() -> None:
 
     def _make_scope_hook(hook_name: str):
         def _scope_resolving_cfg(server_args, previous):
+            from sgl_amd_mono.kimi_k31.resolution import preserve_exact_decode_graphs
+
             cfg = resolving_view(server_args)
-            orig_graph = cfg.cuda_graph_config
-            before = len(getattr(server_args, "_resolved_overrides", None) or ())
             cfg_token = _RESOLVING_CFG.set(cfg)
             try:
-                previous(server_args)
-                if cfg.enable_amd_monokernel and cfg.disable_cuda_graph_padding:
-                    from sgl_amd_mono.kimi_k31.resolution import (
-                        maybe_restore_exact_decode_graphs,
-                    )
-
-                    maybe_restore_exact_decode_graphs(
-                        server_args,
-                        cfg.enable_amd_monokernel,
-                        orig_graph,
-                        before,
-                        hook_name,
-                    )
+                with preserve_exact_decode_graphs(server_args, cfg, hook_name):
+                    previous(server_args)
             finally:
                 _RESOLVING_CFG.reset(cfg_token)
 

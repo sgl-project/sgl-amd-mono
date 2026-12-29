@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 SGLANG_READS = {
@@ -15,7 +16,11 @@ SGLANG_READS = {
     "srt/arg_groups/model_override_base.py": ("_model_config",),
     "srt/configs/model_config.py": ("hf_config",),
     "srt/arg_groups/overrides.py": ("declare_resolution", '"_resolved_overrides"'),
-    "srt/arg_groups/fields/exec_.py": ("cuda_graph_config",),
+    "srt/arg_groups/fields/exec_.py": (
+        "cuda_graph_config",
+        "disable_cuda_graph_padding",
+        "enable_amd_monokernel",
+    ),
     "srt/model_executor/cuda_graph_config.py": (
         "decode",
         '"decode"',
@@ -62,19 +67,12 @@ def _selected_spec_is_kimi(server_args: Any, implementation: Any) -> bool:
     return spec is k3_spec.SPEC or spec is k31_spec.SPEC
 
 
-def maybe_restore_exact_decode_graphs(
+def _restore_exact_decode_graphs(
     server_args: Any,
-    implementation: Any,
     orig_graph: Any,
     before: int,
     hook_name: str,
 ) -> None:
-    """When CUDA graph padding is disabled for Kimi-K3/K3.1, SGLang already
-    generated exact batch sizes; undo any prior decode size dropped by the
-    built-in hook while preserving later prefill-only overrides and other
-    plugins' decode caps."""
-    if not _selected_spec_is_kimi(server_args, implementation):
-        return
     added = (getattr(server_args, "_resolved_overrides", None) or ())[before:]
     cg_entries = [
         (src, fields["cuda_graph_config"])
@@ -127,3 +125,27 @@ def maybe_restore_exact_decode_graphs(
                 max_bs=max(restored),
             ),
         )
+
+
+@contextmanager
+def preserve_exact_decode_graphs(
+    server_args: Any,
+    cfg: Any,
+    hook_name: str,
+):
+    """Preserve Kimi-K3/K3.1 exact decode capture sizes across ``handle_monokernel``.
+
+    When CUDA graph padding is disabled, SGLang already generated exact batch
+    sizes; undo any decode size dropped by the built-in hook while keeping later
+    prefill-only overrides and other plugins' decode caps.
+    """
+    orig_graph = cfg.cuda_graph_config
+    before = len(getattr(server_args, "_resolved_overrides", None) or ())
+    yield
+    if not (
+        cfg.enable_amd_monokernel
+        and cfg.disable_cuda_graph_padding
+        and _selected_spec_is_kimi(server_args, cfg.enable_amd_monokernel)
+    ):
+        return
+    _restore_exact_decode_graphs(server_args, orig_graph, before, hook_name)

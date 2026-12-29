@@ -21,11 +21,8 @@ def _device():
 
         if torch.cuda.is_available() and torch.version.hip:
             return torch.cuda.get_device_properties(torch.cuda.current_device())
-    except (
-        ImportError,
-        RuntimeError,
-        AttributeError,
-    ):  # no torch, no device: overrides decide
+    # no torch or GPU device: overrides decide; other errors propagate
+    except (ImportError, RuntimeError, AttributeError):
         pass
     return None
 

@@ -76,6 +76,7 @@ def all_kernels():
             elf = ctypes.string_at(base.value, size.value)
             for n, (v, sz) in _elf_funcs(elf).items():
                 found.setdefault(n, []).append((v + delta.value, sz))
+        # skip non-ELF or truncated code objects; other errors propagate
         except (struct.error, ValueError, UnicodeDecodeError, IndexError):
             pass
         return 0
