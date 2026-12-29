@@ -630,6 +630,42 @@ def test_dcp_launches_stop_at_the_widths_they_are_checked_at():
     assert max(glm53.tp_widths(4)) > 8 and max(glm53.tp_widths(8)) > 8
 
 
+@pytest.mark.parametrize("dcp", [1, 4])
+def test_a_launch_refuses_a_top_k_buffer_its_kernel_outgrows(dcp):
+    """A DCP launch stores each row's count of this rank's keys past the lists and later
+    launches read it there: the TP layout (W * 2048 + 1 entries) has no room for them,
+    so a launch must refuse it before it dispatches, as any strided buffer."""
+    from sgl_amd_mono.glm53.gfx950 import runner
+
+    W, i32, i64 = 4, torch.int32, torch.int64
+    key = SimpleNamespace(tokens=False, eh=False, with_indexer=False, dcp=dcp)
+    op = runner.Glm53LayerOp.__new__(runner.Glm53LayerOp)
+    op.w, op.layer = None, 0
+    op.rt = SimpleNamespace(
+        key=key, width=W, dispatch=lambda *a: pytest.fail("dispatched")
+    )
+    step = runner.Glm53Step(
+        positions=torch.zeros(W, dtype=i64),
+        slots=torch.zeros(W, dtype=i64),
+        indptr=torch.zeros(W + 1, dtype=i32),
+        req_ids=torch.zeros(W, dtype=i32),
+        # refused after the top-k buffer: an accepted buffer stops here
+        page_table=torch.zeros(W, 1, dtype=i64),
+        topk=torch.zeros(0, dtype=i32),
+    )
+    h = torch.zeros(W, runner.HIDDEN, dtype=torch.bfloat16)
+
+    def refused(topk):
+        with pytest.raises(ValueError) as e:
+            op.launch(h, None, None, None, msgspec.structs.replace(step, topk=topk))
+        return "top-k buffer" in str(e.value)
+
+    need = W * 2048 + 1 + (W if dcp > 1 else 0)
+    assert not refused(torch.zeros(need, dtype=i32))
+    assert refused(torch.zeros(need - 1, dtype=i32))
+    assert refused(torch.zeros(2 * need, dtype=i32)[::2])
+
+
 def test_dcp_is_served_only_over_the_tp_group():
     """The launches split a request's keys over the ranks of the TP group: a DCP size
     equal to the TP size is served (and the spec accepts SGLang's CONTEXT_PARALLEL),

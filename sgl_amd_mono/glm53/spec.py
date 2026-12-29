@@ -488,8 +488,9 @@ class _Built:
         device,
         context_len,
         epochs=None,
+        dcp=1,
     ):
-        from sgl_amd_mono.glm53.gfx950.runner import Glm53Step
+        from sgl_amd_mono.glm53.gfx950.runner import Glm53Step, topk_words
 
         self.lm, self.model = lm, lm.model
         self._layers, self.runtimes, self.heads = layers, runtimes, heads
@@ -510,9 +511,7 @@ class _Built:
                 indptr=torch.zeros(w + 1, dtype=i32, device=device),
                 req_ids=torch.zeros(w, dtype=i32, device=device),
                 page_table=torch.zeros(w, 1, dtype=i32, device=device),
-                # the entry past the lists takes the copies of a row's unused keys;
-                # under DCP each row's count of this rank's keys follows it
-                topk=torch.zeros(w * TOPK + 1 + w, dtype=i32, device=device),
+                topk=torch.zeros(topk_words(w, dcp), dtype=i32, device=device),
             )
             # layer 0's input: the step's token ids, -1 for a pad row
             self.ids[w] = torch.full((w,), -1, dtype=i32, device=device)
@@ -874,6 +873,7 @@ def _build(model, hf_config, ctx) -> _Built:
         device,
         context_len=context_len,
         epochs=epochs,
+        dcp=dcp,
     )
 
 

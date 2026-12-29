@@ -14,6 +14,7 @@ owner rule), and the whole index cache. For each width and rowset, on every rank
   - the first launch writes TP's MLA rows at this rank's slots and TP's index rows,
     bitwise; a later launch's MLA rows differ from TP's only at this rank's new rows;
   - every rank ends with the same output, and a graph of the step replays it bitwise;
+  - a launch refuses a top-k buffer without the counts (the TP layout) before dispatch;
   - with a rank's counts zeroed after the indexer launch (a negative control) the
     output misses its keys and fails the bound.
 
@@ -47,6 +48,7 @@ from sgl_amd_mono.glm53.gfx950.runner import (  # noqa: E402
     Glm53Caches,
     Glm53LayerOp,
     Glm53Runtime,
+    topk_words,
 )
 
 
@@ -85,7 +87,7 @@ class Step:
         st, topk0 = cl.make_step(positions, requests, pages, device)
         self.W, self.drop = W, False
         if dcp > 1:
-            topk0 = torch.zeros(W * TOPK + 1 + W, dtype=torch.int32, device=device)
+            topk0 = torch.zeros(topk_words(W, dcp), dtype=torch.int32, device=device)
             st = msgspec.structs.replace(st, topk=topk0.clone())
             self.caches = [
                 Glm53Caches(
@@ -159,6 +161,16 @@ def _replays(step: Step, replays: int) -> bool:
     return ok
 
 
+def _refuses_tp_lists(step) -> bool:
+    """Whether a DCP step refuses the TP launches' top-k buffer."""
+    st = msgspec.structs.replace(step.st, topk=step.st.topk[: topk_words(step.W)])
+    try:
+        step.ops[0].launch(step.h, step.caches[0], step.cos, step.sin, st)
+    except ValueError as e:
+        return "top-k buffer" in str(e)
+    return False
+
+
 def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / a.norm()).item()
 
@@ -203,6 +215,13 @@ def check(args, rank: int, tp: int, group, device) -> bool:
                 replay_ok = True
                 if name == "dcp" and args.replays:
                     replay_ok = _replays(step, args.replays)
+                if name == "dcp" and not _refuses_tp_lists(step):
+                    print(
+                        f"FAIL rank={rank} rows={W} {rowset}: a top-k buffer without "
+                        "the counts was dispatched",
+                        flush=True,
+                    )
+                    ok = False
                 step.close()
                 del step
                 torch.cuda.synchronize()

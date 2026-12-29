@@ -40,6 +40,13 @@ INDEX_PAGE_BYTES = INDEX_PAGE_TOKENS * (INDEX_DIM + 4)
 KV_ROW = KV_LORA + PE_DIM
 
 
+def topk_words(rows: int, dcp: int = 1) -> int:
+    """The int32 entries of a step's top-k buffer: each row's list, the entry past the
+    lists that takes the copies of a row's unused keys, then, under DCP, each row's
+    count of this rank's keys."""
+    return rows * TOPK + 1 + (rows if dcp > 1 else 0)
+
+
 class Glm53Build(msgspec.Struct, frozen=True):
     """One compiled launch: the row width, TP size, the kind's layers per step,
     whether it runs the indexer (scoring up to ``index_max_seq`` keys a row),
@@ -411,8 +418,16 @@ class Glm53LayerOp:
         _check("slots", step.slots, (W,), torch.int64)
         _check("indptr", step.indptr, (W + 1,), torch.int32)
         _check("req_ids", step.req_ids, (W,), torch.int32)
-        if step.topk.dtype != torch.int32 or step.topk.numel() < W * TOPK:
-            raise ValueError("needs an int32 top-k buffer of W x 2048 entries")
+        need = topk_words(W, rt.key.dcp)
+        if (
+            step.topk.dtype != torch.int32
+            or step.topk.numel() < need
+            or not step.topk.is_contiguous()
+        ):
+            raise ValueError(
+                f"needs a contiguous int32 top-k buffer of {need} entries, got "
+                f"{step.topk.dtype} {tuple(step.topk.shape)}"
+            )
         pt = step.page_table
         if pt.dtype != torch.int32 or pt.dim() != 2 or pt.stride(1) != 1:
             raise ValueError("needs an int32 page table with contiguous rows")
