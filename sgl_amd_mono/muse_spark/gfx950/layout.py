@@ -65,15 +65,24 @@ def token_passes(s: int) -> int:
     return -(-s // TOKENS_PER_PASS)
 
 
+X_FLAG_COPIES = (
+    32  # copies of a merged launch's x flags (a K1 CTA polls copy bid % X_FLAG_COPIES)
+)
+
+
 def k1_scratch_layout() -> dict:
     """K1's scratch regions, name -> (byte offset, bytes), sized for MAX_TOKENS:
     the K parts' fp32 partials (a pair a (part, token, row)) and, in a merged
-    launch, a flag a token for its x."""
+    launch, a flag a token for its x, in ``X_FLAG_COPIES`` copies (MAX_TOKENS pairs
+    apart): every CTA polls the x flags, and 256 CTAs polling one copy's lines queue
+    at the lines' memory channel (a poll round trip of ~1 us); a copy each eight
+    CTAs' worth of XCD spreads them."""
     return pair_layout(
         [
             ("k1_part", PARTS * MAX_TOKENS * QKVG_ROWS),
-            ("k1_xflag", MAX_TOKENS),
+            ("k1_xflag", X_FLAG_COPIES * MAX_TOKENS),
             ("k1_trace", TRACE_LAYERS * BLOCKS * TRACE_SLOTS),
+            ("k1_done", BLOCKS * 8),
         ],
         align=256,
     )
@@ -98,7 +107,10 @@ GQA = 8  # query heads a KV head on a rank
 ATTN_CHUNK = 256  # keys a chunk of the task loop
 ATTN_MAX_PARTS = 128  # partitions a request at most (the kernel sizes ``part`` to fit)
 ATTN_RING_DEPTH = 2  # chunks of K / V a wave keeps in flight (LDS DMA, 4 KB a chunk)
-ATTN_IDS_CHUNKS = 128  # chunks whose page ids a task stages in LDS at once (2048 ids)
+# K-attn's ring: three chunks in flight (a long context's chunk loop is bound by the
+# chunk loads' latency), within the LDS with a smaller page-id block
+KATTN_RING_DEPTH = 3
+ATTN_IDS_CHUNKS = 64  # chunks whose page ids a task stages in LDS at once (1024 ids)
 ATTN_MERGE_GROUPS = (
     8  # level-1 merge jobs a (request, KV head, row tile) when it has more partitions
 )
@@ -144,14 +156,12 @@ def kattn_scratch_layout(tokens: int, q_len: int) -> dict:
 
 
 def kattn_lds_bytes(nt: int) -> int:
-    """The LDS of a task of ``nt`` row tiles: Q and the merge jobs' reduction, then the
-    larger of the chunk loop's K / V ring and page ids, and the key-split tree (they
-    alias)."""
+    """The LDS of a task of ``nt`` row tiles: ``Loop`` (Q, K/V ring, page ids) aliased
+    in a union with ``Tree`` (key-split merge ``comb``)."""
     qs = nt * 16 * ATTN_Q_PITCH * 2
-    red = THREADS * 10 * 4
     ring = (
-        WAVES * ATTN_RING_DEPTH * (2 * 2 * 16 * HEAD_DIM + 64)
+        WAVES * KATTN_RING_DEPTH * (2 * 2 * 16 * HEAD_DIM + 64)
     )  # (K, V) x 2 pages x 16 keys x 64 fp8 a chunk, the V skew
     ids = ATTN_IDS_CHUNKS * 16 * 4
     comb = WAVES * nt * 16 * ATTN_PART_ROW * 4
-    return qs + red + max(ring + ids, comb)
+    return max(qs + ring + ids, comb)

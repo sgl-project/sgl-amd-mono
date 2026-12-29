@@ -1,8 +1,8 @@
 # MiniMax-M3.1-Flash monokernels on gfx950
 
 This document describes `sgl_amd_mono/minimax_m31/`. It covers the launches, the files, the tests and the switches.
-SGLang uses the folder through the monokernel interface of RFC sgl-project/sglang#43949. `sgl_amd_mono/minimax/spec.py`
-selects this folder for MiniMax-M3.1-Flash and `sgl_amd_mono/minimax_m3/` for MiniMax-M3.
+SGLang uses the folder through the monokernel interface of RFC sgl-project/sglang#43949. `sgl_amd_mono/__init__.py`
+maps the MiniMax-M3 architecture to `spec.py`, which refuses a checkpoint other than MiniMax-M3.1-Flash.
 
 ## 1. Scope
 

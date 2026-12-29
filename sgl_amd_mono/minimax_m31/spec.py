@@ -101,17 +101,14 @@ SGLANG_READS = {
     ),
     "srt/mem_cache/minimax_m3_nvfp4_pool.py": ("MiniMaxM3Nvfp4KVPool",),
     "srt/model_executor/forward_context.py": ("get_forward_context", "attn_backend"),
-    "srt/layers/attention/minimax_sparse_backend.py": (
-        "sparse",
+    "srt/layers/attention/minimax_sparse/hybrid_backend.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": ("sparse",),
+    "srt/layers/attention/minimax_sparse/base.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": (
         "_linear_verify_meta",
-        "kv_is_nvfp4",
         "speculative_num_draft_tokens",
-        "use_dense_sparse_decode",
-        "_use_msa_decode",
         "hisparse_coordinator",
-        "indexer_cp",
         "fp8_attn_gemm",
-        "index_cache_enabled",
         "score_type",
         "block_size_k",
         "page_size",
@@ -119,10 +116,19 @@ SGLANG_READS = {
         "init_blocks",
         "local_blocks",
         "req_to_token",
-        "_max_seqlen_k",
         "seq_lens",
         "req_pool_indices",
     ),
+    "srt/layers/attention/minimax_sparse/bf16_backend.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": (
+        "use_dense_sparse_decode",
+        "_use_msa_decode",
+        "indexer_cp",
+        "index_cache_enabled",
+        "_max_seqlen_k",
+    ),
+    "srt/layers/attention/minimax_sparse/rocm_backend.py"
+    "|srt/layers/attention/minimax_sparse_backend.py": ("kv_is_nvfp4",),
     "srt/layers/attention/minimax_sparse_ops/minimax_sparse.py": (
         "minimax_sparse_decode",
     ),
@@ -184,11 +190,14 @@ def is_m31(hf_config) -> bool:
 
 
 def config_disable_reasons(cfg, hf_config) -> list[str]:
-    """What the shared MiniMax spec's requirements cannot state for M3.1."""
+    """What the spec's requirements cannot state."""
     import importlib.util
 
     from sglang.srt.environ import envs
 
+    if not is_m31(hf_config):
+        # the MiniMax-M3 architecture's other checkpoints (MiniMax-M3) have no kernels
+        return ["not a MiniMax-M3.1-Flash checkpoint (no NVFP4 experts)"]
     t = _text(hf_config)
     reasons = []
     for key, want in (
@@ -636,7 +645,7 @@ class _Built:
                 slots,
             )
             if not front and ref is not None:
-                from sgl_amd_mono.minimax.check import log_check
+                from sgl_amd_mono.minimax_m31.check import log_check
 
                 log_check(layer, lid, slots[:rows] > 0, (out, residual), ref, ffn.TOPK)
             held = (out, residual)
