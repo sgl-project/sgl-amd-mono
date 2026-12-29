@@ -431,6 +431,7 @@ def _spec():
                 "dp_size": frozenset({1}),
                 "attn_cp_size": frozenset({1}),
                 "language_model_only": frozenset({True}),
+                "enable_hierarchical_cache": frozenset(),
                 "enable_lmcache": frozenset({False}),
                 "enable_flexkv": frozenset({False}),
                 "enable_hisparse": frozenset({False}),
@@ -444,6 +445,7 @@ def _spec():
         config_disable_reasons=config_disable_reasons,
         model_disable_reasons=model_disable_reasons,
         build=build,
+        prefill_graph=True,
         register_hooks=loader_hooks,
     )
 
