@@ -15,6 +15,9 @@ Checks:
 5. No duplicate docstrings or stray string-literal statements in module, class,
    or function bodies.
 6. Every Python file under ``sgl_amd_mono/`` has an SPDX header in lines 1-3.
+7. Non-root ``__init__.py`` files contain only an optional module docstring (and
+   SPDX/comments); put model constants and helpers in ``config.py`` or a
+   submodule.
 
 Existing legacy sites are pinned in ``scripts/lint/hygiene_baseline.json`` as a
 shrink-only ratchet: new violations fail lint, and stale entries must be
@@ -108,6 +111,18 @@ def scan_file(source: str, rel: str) -> dict[str, list[int]]:
     tree = ast.parse(source, filename=rel)
     parts = Path(rel).parts
 
+    if Path(rel).name == "__init__.py" and rel != "sgl_amd_mono/__init__.py":
+        for idx, stmt in enumerate(tree.body):
+            is_docstring = (
+                idx == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            )
+            if not is_docstring:
+                findings["non_empty_init"].append(stmt.lineno)
+                break
+
     if "gfx950" in parts or "gfx1250" in parts:
         other_dir = "gfx1250" if "gfx950" in parts else "gfx950"
         other_const = "GFX1250" if "gfx950" in parts else "GFX950"
@@ -171,6 +186,10 @@ _RULE_HELP = {
     "substring_isa": "use exact ISA checks (`== 'gfx950'`, `== 'gfx1250'`), not substrings",
     "silent_broad_except": "do not swallow errors in broad `except Exception: pass/return None`",
     "dead_string_stmt": "remove duplicate docstring or stray string-literal statement",
+    "non_empty_init": (
+        "keep non-root `__init__.py` SPDX + docstring only; put constants/helpers "
+        "in `config.py` or a submodule"
+    ),
 }
 
 
