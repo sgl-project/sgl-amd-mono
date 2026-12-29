@@ -34,8 +34,10 @@ PINNED = {
         "888cd7741f789536",
         "_Built.language_forward",
     ),
+    # SGLang #52503 changed only a comment here; the prefix capture stream it adds is
+    # in _dspark_capture_stream, which _Built._backbone calls
     ("KimiK3LinearModel", "forward"): (
-        "de1b4a8b58f8678a",
+        "a9385e183bdc3ce5",
         "_Built._backbone",
     ),
     # SGLang #54827 and #57134 changed only the DWDP hooks (on_attn_end, then the
@@ -55,7 +57,9 @@ PINNED = {
     # what _run_self_attn runs outside a sequence-parallel prefill
     ("KimiK3DecoderLayer", "_attend"): (
         # SGLang #53323 ends it with an NPU-only KV prefetch (a no-op on ROCm)
-        "51156f11b0b3b988",
+        # SGLang #48371: the idle skip also reads _original_forward_mode, which only
+        # prepare_mlp_sync_batch sets; the spec refuses mlp-sync
+        "2502f3af841cdb7a",
         "_Built._pre_o_proj",
     ),
 }

@@ -15,12 +15,11 @@ what the runtime does for a routed step, checking the draft's attention backend
 ("qsa") once per step mode. It can move to SGLang if a later monokernel API
 routes a draft's own steps.
 
-Every draft extend and draft decode step of 1 to 8 requests runs the launch: one
+Every draft extend and draft decode step at a covered width runs the launch: one
 the launch cannot read raises instead of running SGLang's forward; larger steps
-run SGLang's forward. ``_build`` turns SGLang's QSA MTP index sharing off for the
-draft: with it on, SGLang's draft decode reuses the selection its own draft extend
-stored, which a launched extend never writes, so a batch growing past 8 requests
-would decode with a stale selection. SGLang's capture check never sees a draft
+run SGLang's forward. The FP8 draft shares QSA indices with SGLang when the
+backend enables sharing. The MXFP4 draft does not publish shared indices, so
+``_build`` disables sharing for it. SGLang's capture check never sees a draft
 step, so this module logs each draft key the first time it launches. Check mode
 (``SGLANG_AMD_MONO_CHECK``) does not cover the draft yet, and fault injection arms
 the target's launches only.
@@ -31,14 +30,18 @@ normalized and projected), the QSA decoder layer and the draft's mixer;
 ``_Draft.forward`` returns what ``Qwen4ExpForCausalLMMTP.forward`` does. The
 weights are SGLang's, read in place, except the copies logged at startup: the
 hyper-connection mixers, router and input-fusion projections packed for the MFMA
-tiles, and the FP8 projections SGLang keeps row-major, zero-padded in AITER's
+tiles, and the Quark FP8 projections SGLang keeps row-major, zero-padded in AITER's
 shuffle.
+
+The draft's lm_head is an FP8 copy (``_DraftHead``, README section 6), requantized
+when SGLang hands the draft the target's lm_head (``set_lm_head_from_target``).
 """
 
 from __future__ import annotations
 
 import functools
 import logging
+import os
 from typing import Optional
 
 try:
@@ -83,11 +86,23 @@ SGLANG_READS = {
         "forward(input_embeds)",
     ),
     "srt/models/qwen3_5.py": ("layers", "embed_tokens", "rotary_emb"),
+    # the draft worker hands the draft the target's lm_head after the build
+    "srt/models/qwen3_5_mtp.py": ("set_embed_and_head", "set_lm_head_from_target"),
     "srt/layers/radix_attention.py": ("layer_id",),
     "srt/model_executor/forward_batch_info.py": (
         "spec_info",
         "forward_mode",
         "batch_size",
+        "next_token_logits_buffer",
+    ),
+    # the FP8 draft head enters _compute_lm_head's quant-method branch; the
+    # logits are returned as is when they are the logits buffer
+    "srt/layers/logits_processor.py": (
+        "should_apply_lm_head_quant_method",
+        "_UNQUANTIZED_LM_HEAD_METHODS",
+        "_compute_lm_head",
+        "_copy_logits_to_buffer",
+        "next_token_logits_buffer",
     ),
     # ForwardMode and CaptureHiddenMode, in forward_batch_info.py before forward_mode.py
     "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
@@ -98,7 +113,11 @@ SGLANG_READS = {
     "srt/layers/attention/base_attn_backend.py": ("decode_attention_backend_str",),
     # resolve_qsa_sparse_backend is inlined below: ROCm CI images' SGLang often
     # predates sglang.srt.layers.attention.qsa.glue.resolve_qsa_sparse_backend
-    "srt/layers/attention/qwen_sparse_attn_backend.py": ("_mtp_shared_sparse_indices",),
+    "srt/layers/attention/qwen_sparse_attn_backend.py": (
+        "_mtp_shared_sparse_indices",
+        "indices",
+        "captured_len",
+    ),
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
     # when it sets up the draft's attention backends, after the draft's build
@@ -142,10 +161,13 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
 
+    block_fp8 = target._block_fp8(hf_config)
+    if block_fp8 is None:
+        return [target._QUANTIZATION_REASON]
     reasons = []
     if get_parallel().tp_size != 1:
         reasons.append("the draft launch runs the MTP layer on one GPU")
-    return reasons + weights.mtp_reasons(model)
+    return reasons + weights.mtp_reasons(model, block_fp8=block_fp8)
 
 
 def _step_backend() -> Optional[str]:
@@ -172,13 +194,13 @@ def _resolve_qsa_sparse_backend(attn_backend):
     return attn_backend
 
 
-def _shares_mtp_sparse_indices() -> bool:
-    """Whether the current step's QSA backend holds SGLang's shared MTP selection
-    (index sharing on)."""
+def _mtp_sparse_indices():
+    """The current step's QSA backend's shared MTP selection (None: index sharing
+    off)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     backend = _resolve_qsa_sparse_backend(get_attn_backend())
-    return getattr(backend, "_mtp_shared_sparse_indices", None) is not None
+    return getattr(backend, "_mtp_shared_sparse_indices", None)
 
 
 def _turn_off_mtp_index_share(hf_config) -> None:
@@ -198,6 +220,97 @@ def _turn_off_mtp_index_share(hf_config) -> None:
     )
 
 
+DRAFT_HEAD_FP8_ENV = "SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8"
+
+
+class _Fp8HeadMethod:
+    """The quant method SGLang's ``_compute_lm_head`` applies to ``_DraftHead``
+    (any method outside its unquantized set)."""
+
+    def apply(self, layer, x, bias=None):
+        assert bias is None
+        return layer.project(x)
+
+
+class _DraftHead:
+    """The lm_head a launched draft step passes SGLang's logits processor: an e4m3
+    copy of the model's lm_head with a scale a vocab row (see the module
+    docstring). It writes fp32 logits, into the step's logits buffer when the
+    shapes match (the processor then returns them as they are).
+
+    The copy is made when SGLang hands the draft the target's lm_head (``refresh``,
+    from ``_refresh_head_on_share``, before the draft's graphs are captured). Like
+    the draft's other packed weights it does not follow a later update of the
+    lm_head weight; a stale copy would only lower the acceptance. If the copy does
+    not fit in memory, the draft keeps the bf16 lm_head."""
+
+    def __init__(self, lm):
+        self.lm = lm
+        self.quant_method = _Fp8HeadMethod()
+        self.weight = self.scale = None
+        self.out = None
+        # a captured draft graph reads weight / scale by address
+        self.captured = False
+
+    def refresh(self) -> None:
+        """Quantize the model's current lm_head weight (no copy if it is not a bf16
+        matrix, or if the copy does not fit: the draft then runs the bf16 lm_head)."""
+        import torch
+
+        from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
+
+        if self.captured:
+            # replacing the copy would leave the captured graphs reading freed memory
+            raise RuntimeError(
+                "monokernel qwen38_flash_next MTP draft: SGLang shared the lm_head "
+                "after the draft's graphs were captured with the FP8 copy; the copy "
+                "can only be made before capture (set "
+                f"{DRAFT_HEAD_FP8_ENV}=0 to keep the bf16 lm_head)"
+            )
+        self.weight = self.scale = None
+        w = getattr(self.lm.lm_head, "weight", None)
+        if w is None or w.dtype != torch.bfloat16 or w.dim() != 2:
+            return
+        size_gb = (w.numel() + 4 * w.shape[0]) / 1e9
+        try:
+            with torch.no_grad():
+                self.weight, self.scale = draft_head.quantize_rows(w.detach())
+        except torch.OutOfMemoryError:
+            self.weight = self.scale = None
+            torch.cuda.empty_cache()
+            logger.warning(
+                "monokernel qwen38_flash_next MTP draft: no GPU memory for the FP8 "
+                "lm_head copy (%.2f GB); the draft keeps the bf16 lm_head",
+                size_gb,
+            )
+            return
+        logger.info(
+            "monokernel qwen38_flash_next MTP draft: FP8 lm_head copy %s (%.2f GB) "
+            "for the draft's proposals; the target verifies with the bf16 lm_head",
+            tuple(self.weight.shape),
+            size_gb,
+        )
+
+    def project(self, x):
+        # out: the step's logits buffer, set by the draft forward right before the logits processor, whose
+        # quant-method branch does not forward it; with TP 1 (the only TP the spec builds) the processor returns
+        # the head's output as the logits
+        import torch
+
+        from sgl_amd_mono.qwen38_flash_next.gfx950 import draft_head
+
+        out, self.out = self.out, None
+        n = self.weight.shape[0]
+        if (
+            out is None
+            or out.dtype != torch.float32
+            or tuple(out.shape) != (x.shape[0], n)
+            or not out.is_contiguous()
+        ):
+            out = None
+        return draft_head.gemv(x.to(torch.bfloat16), self.weight, self.scale, out=out)
+
+
 class _Draft:
     """The draft's launch and its forward."""
 
@@ -205,6 +318,8 @@ class _Draft:
         self.lm, self.runner = lm, runner
         self.seen: set = set()
         self.backend_checked: set = set()
+        on = os.environ.get(DRAFT_HEAD_FP8_ENV, "1") == "1"
+        self.head = _DraftHead(lm) if on and not runner.block_fp8 else None
 
     def takes(self, forward_batch, input_embeds=None) -> bool:
         """Whether the launch runs this step: static properties of the step only
@@ -243,9 +358,7 @@ class _Draft:
         )
 
     def check_backend(self, forward_batch) -> None:
-        """Refuse a draft step on an attention backend whose caches the launch does
-        not write, or that shares one QSA selection across the draft steps, once
-        per step mode (what the runtime does for routed steps)."""
+        """Check the backend and cache contract once per step mode."""
         mode = forward_batch.forward_mode.name
         if mode in self.backend_checked:
             return
@@ -256,7 +369,7 @@ class _Draft:
                 f"backend in {sorted(DRAFT_ATTENTION_BACKENDS)}, this {mode} step's "
                 f"is {backend!r}"
             )
-        if _shares_mtp_sparse_indices():
+        if not self.runner.block_fp8 and _mtp_sparse_indices() is not None:
             raise ValueError(
                 f"monokernel {SPEC.name}: this {mode} step's QSA "
                 "backend shares one sparse selection across the MTP draft steps "
@@ -267,13 +380,25 @@ class _Draft:
 
     def step(self, input_ids, forward_batch):
         """``Qwen4ExpForCausalLMMTP.forward`` for a step the launch takes."""
+        import torch
+
         lm, fb = self.lm, forward_batch
         key = (fb.forward_mode.name, int(fb.batch_size), int(input_ids.numel()))
         if key not in self.seen:
             self.seen.add(key)
             logger.info("monokernel qwen38_flash_next MTP draft runs %s", key)
-        x, hc = self.runner.launch(fb, fb.spec_info.hidden_states)
-        out = lm.logits_processor(input_ids, x, lm.lm_head, fb)
+        state = _mtp_sparse_indices() if self.runner.block_fp8 else None
+        buffers = (state.indices, state.captured_len) if state is not None else None
+        x, hc = self.runner.launch(fb, fb.spec_info.hidden_states, buffers)
+        head = lm.lm_head
+        if self.head is not None and self.head.weight is not None:
+            head = self.head
+            # the step's logits buffer, for _DraftHead.project to write the logits into: SGLang's
+            # _compute_lm_head calls the quant method without its out= buffer
+            head.out = getattr(fb, "next_token_logits_buffer", None)
+            if torch.cuda.is_current_stream_capturing():
+                head.captured = True
+        out = lm.logits_processor(input_ids, x, head, fb)
         lm._set_hc_logits_hidden_states(out, hc, fb)
         return out
 
@@ -325,6 +450,28 @@ class _Standard:
         )
 
 
+def _refresh_head_on_share(model, draft: _Draft) -> None:
+    """Requantize the FP8 draft head after SGLang hands the draft the target's
+    lm_head. SGLang calls both methods only at startup, before the draft's graphs
+    are captured (``EAGLEWorkerV2._share_target_embed_and_head``, from its
+    ``alloc_memory_pool`` or, with embedding replication, its constructor; the
+    scheduler captures the graphs after both). ``_DraftHead.refresh`` raises on a
+    share after a capture, whose graphs read the copy by address."""
+    if draft.head is None:
+        return
+    for name in ("set_embed_and_head", "set_lm_head_from_target"):
+        standard = getattr(model, name, None)
+        if standard is None:
+            continue
+
+        def share(*args, _standard=standard, **kwargs):
+            result = _standard(*args, **kwargs)
+            draft.head.refresh()
+            return result
+
+        setattr(model, name, functools.wraps(standard)(share))
+
+
 def _build(model, hf_config, ctx):
     import torch
 
@@ -339,9 +486,12 @@ def _build(model, hf_config, ctx):
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
 
-    _turn_off_mtp_index_share(hf_config)
+    block_fp8 = target._block_fp8(hf_config)
+    assert block_fp8 is not None
+    if not block_fp8:
+        _turn_off_mtp_index_share(hf_config)
     params = weights.param_ptrs(model)
-    views = weights.mtp_views(model, ctx.copies, params)
+    views = weights.mtp_views(model, ctx.copies, params, block_fp8=block_fp8)
     layer = model.model.layers[0]
     rope = layer.rotary_emb
     runner = DraftRunner(
@@ -350,16 +500,18 @@ def _build(model, hf_config, ctx):
         cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
         layer_id=layer.attn.layer_id,
         ntok_extend=target.TOKENS,
-        max_reqs=target.MAX_R,
+        max_reqs=target._serving_max_reqs(hf_config),
         eos_token_id=int(target._text(hf_config).eos_token_id),
         device=model.model.embed_tokens.weight.device,
         # SGLANG_AMD_MONO_FAULT_INJECT stalls the target's launches only, so the
         # fault-injection test knows which launch stopped
         fault=None,
+        block_fp8=block_fp8,
     )
     runner.set_deadline(ctx.deadline_s)
     draft = _Draft(model, runner)
     _route_draft_steps(model, draft)
+    _refresh_head_on_share(model, draft)
     logger.info(
         "monokernel qwen38_flash_next MTP draft: draft extend steps of up to %d x %d "
         "rows and draft decode steps of up to %d x 1 are routed by the spec's "
