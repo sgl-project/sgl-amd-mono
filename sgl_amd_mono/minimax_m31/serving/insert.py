@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Insert TP4 verification QKV and index keys into the MiniMax NVFP4 pools."""
+"""Insert TP4 QKV and index keys into the MiniMax NVFP4 pools."""
 
 from functools import lru_cache
 
@@ -13,7 +13,6 @@ from sglang.srt.models.minimax_common.amd.minimax_m3_hip import nvfp4_layer_cach
 
 from ..ops import qkv_insert
 from . import prepare as prepare_op
-from .qkv import MXFP8QKVInput
 
 SGLANG_READS = {
     "srt/layers/attention/minimax_sparse/rocm_backend.py": (
@@ -35,18 +34,15 @@ def prepare(cos_sin):
     return op
 
 
-def try_prepare(attn, x, pos, batch):
-    """Return prepared Q and FP8 index Q, or decline before any cache write."""
-    if not batch.forward_mode.is_target_verify():
-        return None
-    if isinstance(x, MXFP8QKVInput):
-        n = x.rows
-    elif isinstance(x, torch.Tensor) and x.ndim == 2 and x.dtype == torch.bfloat16:
-        n = x.shape[0]
-    else:
-        return None
+def project_and_write(attn, x, pos, batch, projected):
+    """Share the page writer across verify, prefill and exchanged projections."""
+    n = pos.shape[0]
     lid = attn.attn.layer_id
-    if not (
+    proj = attn._fused_qkv_index
+    result = None
+    pool = attn._get_sparse_kv_pool()
+    backend = get_forward_context().attn_backend.sparse
+    if (
         n > 0
         and 0 <= lid < 60
         and attn._can_use_rocm_sparse_qk_index_norm_rope_static
@@ -66,35 +62,36 @@ def try_prepare(attn, x, pos, batch):
                 attn.attn.idx_k_scale_float,
             )
         )
+        and isinstance(pool, MiniMaxM3Nvfp4KVPool)
+        and isinstance(backend, MiniMaxROCmSparseAttnBackend)
+        and tuple(proj.logical_widths) == (2304, 256)
     ):
-        return None
-    pool = attn._get_sparse_kv_pool()
-    if not isinstance(pool, MiniMaxM3Nvfp4KVPool):
-        return None
-    backend = get_forward_context().attn_backend.sparse
-    if not isinstance(
-        backend, MiniMaxROCmSparseAttnBackend
-    ) or not backend.uses_fp8_index_query(batch):
-        return None
-    proj = attn._fused_qkv_index
-    weights = (
-        attn.q_norm.weight,
-        attn.k_norm.weight,
-        attn.index_q_norm.weight,
-        attn.index_k_norm.weight,
-    )
-    if tuple(proj.logical_widths) != (2304, 256):
-        return None
-    op = prepare(attn.rotary_emb.cos_sin_cache)
-    result = op(
-        proj._m31_linear,
-        x,
-        pos,
-        batch.out_cache_loc,
-        weights,
-        attn.q_norm.variance_epsilon,
-        nvfp4_layer_caches(pool, lid),
-    )
+        op = prepare(attn.rotary_emb.cos_sin_cache)
+        fp8_index = backend.uses_fp8_index_query(batch)
+        weights = (
+            attn.q_norm.weight,
+            attn.k_norm.weight,
+            attn.index_q_norm.weight,
+            attn.index_k_norm.weight,
+        )
+        args = (
+            pos,
+            batch.out_cache_loc,
+            weights,
+            attn.q_norm.variance_epsilon,
+            nvfp4_layer_caches(pool, lid),
+        )
+        if projected is None and batch.forward_mode.is_target_verify() and fp8_index:
+            result = op(proj._m31_linear, x, *args)
+        else:
+            if projected is None:
+                projected = proj._m31_linear(x)
+            result = op.write_projected(projected, *args, fp8_index=fp8_index)
     if result is not None:
         attn._mark_sparse_kv_cached_by_fusion(batch, lid)
-    return result
+        return result
+    if projected is None:
+        projected = proj._m31_linear(x)
+    q, k, v, iq, ik = projected.split((2048, 128, 128, 128, 128), dim=-1)
+    q, k, iq, ik = attn._sparse_qk_index_norm_rope(pos, q, k, iq, ik)
+    return q, k, v, iq, ik

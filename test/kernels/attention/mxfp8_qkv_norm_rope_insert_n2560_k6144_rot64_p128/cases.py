@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the BF16 writer used when a fused TP4 projection declines."""
 
-CASES = {"odd_pair": 129, "verify_60": 480, "verify_68": 544}
+CASES = {
+    "odd_pair": (129, True),
+    "verify_60": (480, True),
+    "verify_68": (544, True),
+    "prefill": (2049, False),
+}
 
 
-def check(rows):
+def check(case):
+    rows, fp8_index = case
     import torch
 
     from sgl_amd_mono.minimax_m31.ops.attention.kernels.qkv_writer import run_writer
@@ -15,6 +21,8 @@ def check(rows):
     gen = torch.Generator(device=device).manual_seed(692)
     qkv = torch.randint(2, (rows, 2560), device=device, generator=gen)
     qkv = (2 * qkv - 1).to(torch.bfloat16)
+    # Signed zero in V must use the canonical zero nibble, including on replay.
+    qkv[:, 2176] = -0.0
     # Keep a distinct RMS gain for each type of head.
     weights = tuple(qkv.new_full((128,), w) for w in (0.0, -0.5, 0.5, 1.0))
     cs = qkv.new_tensor([[1, 0], [0, 1]]).repeat_interleave(32, dim=1)
@@ -30,10 +38,10 @@ def check(rows):
     eps = 1e-6
 
     def run():
-        return run_writer(qkv, args, eps)
+        return run_writer(qkv, args, eps, fp8_index=fp8_index)
 
     def verify(outputs):
-        expected, kv, idx = reference(qkv, args, eps)
+        expected, kv, idx = reference(qkv, args, eps, fp8_index=fp8_index)
         for actual, want in zip(outputs, expected, strict=True):
             assert torch.equal(
                 actual.view(torch.uint8), want.contiguous().view(torch.uint8)

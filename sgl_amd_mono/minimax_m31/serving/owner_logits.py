@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 
 import torch
 from sglang.srt.distributed.device_communicators.vocab_exchange import (
@@ -16,7 +17,7 @@ from sglang.srt.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.models.dspark import VanillaMarkov
-from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils.invariants import resolve_level
 
 from ..ops import sample_rows
@@ -46,10 +47,8 @@ SGLANG_READS = {
         "should_apply_lm_head_quant_method",
     ),
     "srt/models/dspark.py": ("VanillaMarkov",),
-    "srt/speculative/spec_tp_sync.py": ("SpecTpSyncSite",),
     "srt/utils/invariants.py": ("resolve_level",),
     "srt/layers/quantization/minimax_m3_nvfp4_hip.py": ("AiterTunedLmHeadMethod",),
-    "srt/speculative/dspark_components/dspark_verify.py": ("build_block_accept",),
     "srt/runtime_context.py": ("get_spec",),
 }
 
@@ -99,7 +98,6 @@ def maybe_create_owner(binding, parallel):
 
     target = binding.pull("target_model_runner").model
     draft = binding.pull("draft_model")
-    executor = binding.pull("verify_executor")
     if not (
         parallel.pp_size == 1
         and not parallel.attn_dp_enabled
@@ -108,8 +106,8 @@ def maybe_create_owner(binding, parallel):
         and binding.pull("gamma") == GAMMA
         and binding.pull("verify_num_draft_tokens") == STRIDE
         and binding.pull("verify_planner").mode_value == "static"
-        and executor._block_verification
-        and executor.verify_epilogue is None
+        and get_spec().speculative_use_block_verification
+        and binding.pull("verify_epilogue") is None
         and not binding.pull("simulate_acc_greedy")
         and resolve_level() == InvariantCheckLevel.OFF
         and not envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.get()
@@ -132,9 +130,7 @@ def maybe_create_owner(binding, parallel):
         sampler = optional(sample_rows.prepare, device)
         if sampler is None:
             return None
-    owner = Tp4OwnerLogits(
-        shard.gather.group, device, rows, sampler, binding.sampling()
-    )
+    owner = Tp4OwnerLogits(shard.gather.group, device, draft, rows, sampler)
     target.logits_processor._m31_owner = owner
     target._m31_verification = owner
     draft._m31_verification = owner
@@ -144,8 +140,8 @@ def maybe_create_owner(binding, parallel):
 class Tp4OwnerLogits:
     """Each rank gathers just its requests, verifies them, then shares the decisions."""
 
-    def __init__(self, group, device, rows, sampler, sampling):
-        self.sampling = sampling
+    def __init__(self, group, device, draft, rows, sampler):
+        self.draft = draft
 
         self.device = device
         self.group = group
@@ -180,17 +176,67 @@ class Tp4OwnerLogits:
         else:
             self.target_batch = bs
 
-    def init_draft(self, sampler):
+    def init_draft(self):
         self.target.reset_after_capture()
         self.graphs = LocalVerifyGraphs(
-            self.device, self.sampling, self.bonus_rows, self.bonus_sampler
+            self.device, self.bonus_rows, self.bonus_sampler
         )
-        if sampler is not None and _DraftWalk.supported(sampler):
-            # Reserve even when every captured draft uses the cyclic exchange.
-            # Fallback restores the rank's contiguous vocabulary shard here.
-            sampler._step_logits(self.graphs.target)
-            self.walk = _DraftWalk(self.group, self.graphs.draft, sampler, self.layouts)
-            sampler.propose_local = self.walk.propose
+
+    def draft_sampler(
+        self,
+        *,
+        gamma,
+        max_bs,
+        greedy_draft,
+        noise,
+        draft_tokens,
+        step_logits,
+        step_temperatures,
+    ):
+        """Bind a step to SRT's graph buffers. Decline a width before any launch."""
+        if greedy_draft or gamma != GAMMA or not _supports_walk(self.draft):
+            return lambda bs: None
+        head = self.draft.markov_head
+        self.walk = prepare(
+            draft_walk.prepare,
+            self.group.cpu_group,
+            self.graphs.draft,
+            noise.key,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+        )
+        self.group.on_destroy(self.walk.close)
+        self.walk.warm_up()
+
+        def propose(hidden, anchor):
+            bs = anchor.shape[0]
+            out = draft_tokens[: bs * GAMMA].view(bs, GAMMA)
+            layout = self.layouts[bs, True] if bs >= CYCLIC_MIN_BATCH else None
+            if not self.walk(
+                hidden,
+                anchor,
+                step_temperatures[:bs],
+                noise.key,
+                noise.offset,
+                out,
+                None,
+                layout=layout,
+                head=self.draft.lm_head._m31_head,
+                base_logits=self.draft.compute_base_logits,
+                corrected=step_logits,
+            ):
+                raise RuntimeError("draft step declined an agreed graph width")
+            return out, None
+
+        def steps(bs):
+            if (
+                self.walk.small.supports(bs, GAMMA, WIDTH, 256)
+                or CYCLIC_MIN_BATCH <= bs <= MAX_BATCH
+            ):
+                return propose
+            return None
+
+        return steps
 
     def finish_capture(self):
         if self.walk is not None:
@@ -259,7 +305,7 @@ class Tp4OwnerLogits:
             and supports_batch_sharded_verify(info)
             and self._supported_inputs(bs, ids, draft, info)
         ):
-            return self.layouts[bs, cyclic]
+            return partial(self.accept, self.layouts[bs, cyclic], ids, draft, info)
 
         if published:
             layout = self.layouts[self.target_batch, cyclic]
@@ -295,7 +341,7 @@ class Tp4OwnerLogits:
             )
         )
 
-    def accept(self, layout, ids, draft, info):
+    def accept(self, layout, ids, draft, info, accept, final, bonus_seed):
         bs = ids.shape[0]
         # A padded cyclic publication contains padding on every rank. Pull the
         # entire captured rank slice into the capacity-sized input, then replay
@@ -319,9 +365,10 @@ class Tp4OwnerLogits:
                 layout.draft.counts,
                 self.graphs.draft[:n].flatten(0, 1),
             )
-        accept, final = self.sampling.draw_uniforms(self.group, bs, GAMMA, self.device)
+        if bonus_seed is not None and n:
+            self.graphs.seed.fill_(bonus_seed)
         owned = layout.local
-        return self.graphs.replay(
+        lengths, bonus = self.graphs.replay(
             bs,
             ids[owned],
             info.temperatures[owned],
@@ -330,113 +377,23 @@ class Tp4OwnerLogits:
             accept[owned],
             final[owned],
         )
+        return self.target.decisions(lengths, bonus, layout.decisions, layout.capacity)
 
-    def finalize(
-        self,
-        layout,
-        executor,
-        *,
-        ids,
-        draft,
-        info,
-        prefix_lens,
-        draft_tokens,
-    ):
-        from sglang.srt.speculative.dspark_components.dspark_verify import (
-            build_block_accept,
+
+def _supports_walk(model):
+    head = model.markov_head
+    return (
+        type(head) is VanillaMarkov
+        and head.step_logits_activation is None
+        and head.step_softcap is None
+        and head.step_vocab_limit is None
+        and head.bias_quant_dtype is None
+        and head.vocab_shard.width == WIDTH
+        and all(
+            w.shape == (VOCAB, 256) and w.dtype == torch.bfloat16 and w.is_contiguous()
+            for w in (head.markov_w1.weight, head.markov_w2.weight)
         )
-
-        if self.bonus_sampler is not None and layout.size:
-            # The shared step seed must give disjoint draws on each owner.
-            seed = executor._simulated_bonus_seed
-            self.graphs.seed.fill_((seed * 1_000_003 + self.rank * 97 + 1) & 0x7FFFFFFF)
-        lengths, bonus = self.accept(layout, ids, draft, info)
-        lengths, bonus, trim = self.target.decisions(
-            lengths, bonus, layout.decisions, layout.capacity
-        )
-        return build_block_accept(
-            correct_len=lengths,
-            bonus=bonus,
-            cap_trim_lens=trim,
-            prefix_lens=prefix_lens,
-            draft_tokens=draft_tokens,
-            gamma=GAMMA,
-            verify_num_draft_tokens=STRIDE,
-            tp_sync=executor._tp_sync,
-            # Each graph produces both the length and its bonus. The owner
-            # exchange has already shared those decisions with every rank.
-            sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
-        )
-
-
-class _DraftWalk:
-    """Keep the seven-step Markov walk local to each rank's requests."""
-
-    @staticmethod
-    def supported(sampler):
-        from sglang.srt.runtime_context import get_spec
-
-        head = sampler.markov_head
-        # A draft with its own TP group needs the standard logits context.
-        layout = sampler._base_logits_layout
-        return (
-            (layout is None or not layout.local_dp)
-            and type(head) is VanillaMarkov
-            and not sampler.greedy_draft
-            and sampler.sharded_accept
-            and head.step_logits_activation is None
-            and head.step_softcap is None
-            and head.step_vocab_limit is None
-            and head.bias_quant_dtype is None
-            and head.vocab_shard.width == WIDTH
-            and all(
-                w.shape == (VOCAB, 256)
-                and w.dtype == torch.bfloat16
-                and w.is_contiguous()
-                for w in (head.markov_w1.weight, head.markov_w2.weight)
-            )
-            and getattr(sampler.model.lm_head, "_m31_head", None) is not None
-            and get_spec().speculative_dspark_lm_head_dtype in (None, "mxfp8")
-            and getattr(sampler.model, "logits_mup_width_multiplier", None) is None
-            and sampler.confidence_out is None
-            and sampler.acceptance_estimator is None
-            and not sampler._tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT)
-        )
-
-    def __init__(self, group, cache, sampler, layouts):
-        self.layouts = layouts
-
-        head = sampler.markov_head
-        self.op = prepare(
-            draft_walk.prepare,
-            group.cpu_group,
-            cache,
-            sampler._noise.key,
-            head.markov_w1.weight,
-            head.markov_w2.weight,
-        )
-        group.on_destroy(self.op.close)
-        self.op.warm_up()
-
-    def reset_after_capture(self):
-        self.op.reset_after_capture()
-
-    def propose(self, sampler, hidden, anchor) -> bool:
-        bs = anchor.shape[0]
-        noise = sampler._noise
-        out = sampler.out[: bs * GAMMA].view(bs, GAMMA)
-        ids = sampler.verify_ids[:bs] if sampler.verify_ids is not None else None
-        layout = self.layouts.get((bs, True)) if bs >= CYCLIC_MIN_BATCH else None
-        return self.op(
-            hidden,
-            anchor,
-            sampler.params.step_temperatures[:bs],
-            noise.key,
-            noise.offset,
-            out,
-            ids,
-            layout=layout,
-            head=sampler.model.lm_head._m31_head,
-            base_logits=sampler.model.compute_base_logits,
-            corrected=sampler.step_logits,
-        )
+        and getattr(model.lm_head, "_m31_head", None) is not None
+        and get_spec().speculative_dspark_lm_head_dtype in (None, "mxfp8")
+        and getattr(model, "logits_mup_width_multiplier", None) is None
+    )

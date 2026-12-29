@@ -20,9 +20,11 @@ SGLANG_READS = {
         "draft_sampler",
         "graph_variants",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/lifecycle.py|srt/kernel_plugins/nvidia/binding.py": (
         "built_megakernel",
         '"_megakernel"',
+    ),
+    "srt/kernel_plugins/megakernel/binding.py|srt/kernel_plugins/nvidia/binding.py": (
         # _InstalledMegakernel's fields, which _Entries stands in for
         "tensor_entry",
         "binding",

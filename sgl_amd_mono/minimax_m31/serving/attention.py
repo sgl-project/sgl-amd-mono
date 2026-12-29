@@ -19,7 +19,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 from ..ops import sparse_attention
 from ..ops.comm import verify_index
-from . import packed, prepare
+from . import insert, packed, prepare
 
 SGLANG_READS = {
     "kernels/ops/attention/minimax_sparse/common/nvfp4.py": ("Nvfp4Cache",),
@@ -39,9 +39,6 @@ SGLANG_READS = {
     ),
     "srt/layers/moe/utils.py": ("is_tbo_enabled",),
     "srt/model_executor/forward_batch_info.py": ("ForwardBatch",),
-    "kernels/ops/attention/minimax_m3_qk_norm_rope.py": (
-        "sparse_qk_index_gemma_rmsnorm_rope_cache",
-    ),
 }
 
 
@@ -82,43 +79,6 @@ def _warmup_short_prefill(backend, device):
                 )
 
 
-def _warmup_cache_store(attn, caches):
-    """Compile both index formats before the first prefill waits on peers.
-
-    ROCm Triton specializes on the storage range of each pointer. Small
-    scratch pages miss the wide-address variants of the live KV slabs.
-    Compile against their views without issuing stores.
-    """
-    from sglang.kernels.ops.attention.minimax_m3_qk_norm_rope import (
-        sparse_qk_index_gemma_rmsnorm_rope_cache,
-    )
-
-    device = attn.q_norm.weight.device
-    qkv = torch.empty((512, 2560), dtype=torch.bfloat16, device=device)
-    slots = torch.empty(512, dtype=torch.int64, device=device)
-    # The tiled kernel changes its wave count above 256 tokens.
-    for n in (16, 512):
-        for fp8 in (False, True):
-            sparse_qk_index_gemma_rmsnorm_rope_cache(
-                *qkv[:n].split((2048, 128, 128, 128, 128), dim=1),
-                *caches,
-                slots[:n],
-                attn.q_norm.weight,
-                attn.k_norm.weight,
-                attn.index_q_norm.weight,
-                attn.index_k_norm.weight,
-                slots[:n],
-                attn.rotary_emb.cos_sin_cache,
-                attn.q_norm.variance_epsilon,
-                attn.head_dim,
-                attn.rotary_dim,
-                attn.rotary_emb.is_neox_style,
-                idx_q_fp8=fp8,
-                fp32_norm_rope=True,
-                compile_only=True,
-            )
-
-
 class SparseAttention(MiniMaxROCmSparseAttnBackend):
     """Share SRT's page tables and padding, replacing the scorer and attention."""
 
@@ -150,8 +110,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
             )
 
         attn = runner.model.model.layers[0].self_attn
-        caches = self._get_layer_caches(attn.attn.layer_id, disable_value=True)
-        _warmup_cache_store(attn, caches[:3])
+        insert.prepare(attn.rotary_emb.cos_sin_cache)
         group = self.indexer_cp.group
         self._tp4_batches = {}
         self._m31_sparse = prepare(sparse_attention.prepare, group.device, Nvfp4Cache)

@@ -3,7 +3,7 @@
 
 - Main KV: `[num_pages, 18432]` uint8 (`K pay 0..8192`, `K sc 8192..9216`, `V pay 9216..17408`, `V sc 17408..18432`)
 - Index K: `[num_pages, 9216]` uint8 (`IK pay 0..8192`, `IK sc 8192..9216`)
-- Unified backing buffer `[m * 2432]` bf16 -> `(q[m,2048], k[m,128], v[m,128], ik[m,128])` + `iq[m,128]` float8_e4m3fn
+- Unified backing buffer `[m * 2432]` bf16 -> `(q[m,2048], k[m,128], v[m,128], ik[m,128])` + `iq[m,128]` BF16 or E4M3
 - BF16 `cos_sin_cache`, `ordered` FP32 pre-RoPE FMA math, `[-448, 448]` FP8 clamp for heavy tails.
 """
 
@@ -13,7 +13,7 @@ import struct
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -65,12 +65,12 @@ def _exact_sglang_sum_sq(e, hl, hi16):
 
 @functools.cache
 @launcher
-def compile_writer():
-    """Two waves per workgroup. A query wave shares RoPE across two heads."""
+def compile_writer(fp8_index: bool):
+    """One wave per workgroup. A query wave shares RoPE across four heads."""
     keyed = key_tuple(locals(), SOURCES)
-    q_hpw, nw = 2, 2
+    q_hpw, nw = 4, 1
     q_waves_per_pair = NQ // q_hpw
-    name = "m31_qkv_write_pages"
+    name = "m31_qkv_write_pages" if fp8_index else "m31_qkv_write_pages_bf16"
 
     @flyc.kernel(name=name, known_block_size=[64 * nw, 1, 1])
     def kernel(
@@ -226,7 +226,7 @@ def compile_writer():
                 page_v = arg_kv + fx.Int64(slot >> 7) * i64_kv_st + fx.Int64(SIDE)
                 store_nvfp4_page(page_v, slot & (BLK - 1), codes, sf, live & (slot > 0))
             elif role == 3:
-                # Index-Q head: norm + RoPE + clamp[-448, 448] + E4M3 store
+                # The prefill scorer can consume the BF16 result directly.
                 pos32 = fx.Int32(
                     bo.buffer_load(
                         pos_r, tok * 2, vec_width=1, dtype=fx.Int32, mask=live
@@ -241,16 +241,32 @@ def compile_writer():
                 cos, sin = load_paired_cs(pos32, live)
                 e = load_bf16x4(tok, (NQ + 2 * NKV) * D, live)
                 qv = norm_rope_bf16(e, w, cos, sin)
-                f = [_minnum(_maxnum(x, _f32(F448N)), _f32(F448)) for x in _bf16x4(qv)]
-                word = _iq_fp8(
-                    f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
-                )
                 iq_r = bo.create_buffer_resource_from_addr(
                     arg_iq, num_records_bytes=fx.Int64(i32_n) * fx.Int64(i32_iq_st)
                 )
-                bo.buffer_store(
-                    word, iq_r, tok * i32_iq_st + dim0, mask=live, offset_is_bytes=True
-                )
+                if const_expr(fp8_index):
+                    f = [
+                        _minnum(_maxnum(x, _f32(F448N)), _f32(F448))
+                        for x in _bf16x4(qv)
+                    ]
+                    word = _iq_fp8(
+                        f[2], f[3], _iq_fp8(f[0], f[1], fx.Int32(0), False), True
+                    )
+                    bo.buffer_store(
+                        word,
+                        iq_r,
+                        tok * i32_iq_st + dim0,
+                        mask=live,
+                        offset_is_bytes=True,
+                    )
+                else:
+                    bo.buffer_store(
+                        qv,
+                        iq_r,
+                        tok * i32_iq_st + dim0 * 2,
+                        mask=live,
+                        offset_is_bytes=True,
+                    )
             else:
                 # K (role == 1) or IK (role == 2)
                 is_k = role == 1
@@ -394,8 +410,8 @@ def compile_writer():
     return launch
 
 
-def run_writer(qkv, ins, eps):
-    """Write NVFP4 pages and return Q, K, V, FP8 index Q and BF16 index K."""
+def run_writer(qkv, ins, eps, *, fp8_index=True):
+    """Write NVFP4 pages and return Q, K, V, the requested index Q and BF16 index K."""
     qw, kw, iqw, ikw, cs, pos, slot, islot, kv, idx, ks, vs = ins
     m = qkv.shape[0]
     # The writer addresses three extra planes relative to the end of Q. Own
@@ -403,9 +419,11 @@ def run_writer(qkv, ins, eps):
     slab = qkv.new_empty(m * (NQ + 3) * D)
     q = slab[: m * NQ * D].view(m, NQ * D)
     k, v, ik = slab[m * NQ * D :].view(3, m, D).unbind(0)
-    iq = qkv.new_empty((m, D), dtype=torch.float8_e4m3fn)
+    iq = qkv.new_empty(
+        (m, D), dtype=torch.float8_e4m3fn if fp8_index else torch.bfloat16
+    )
     run_compiled(
-        compile_writer(),
+        compile_writer(fp8_index),
         qkv.data_ptr(),
         q.data_ptr(),
         iq.data_ptr(),
@@ -422,7 +440,7 @@ def run_writer(qkv, ins, eps):
         ks.data_ptr(),
         vs.data_ptr(),
         m,
-        iq.stride(0),
+        iq.stride(0) * iq.element_size(),
         kv.stride(0),
         idx.stride(0),
         cs.shape[0],

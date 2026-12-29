@@ -380,7 +380,8 @@ class QkvInsert:
 
     def warm_up(self):
         warmup_sglang(self.trig.device)
-        writer.compile_writer()
+        writer.compile_writer(True)
+        writer.compile_writer(False)
 
     @staticmethod
     def _pages(caches):
@@ -397,7 +398,15 @@ class QkvInsert:
         return self._metadata(linear, x, pos, slots, weights)
 
     def _metadata(self, linear, x, pos, slots, weights):
+        if linear.weight.shape != (2560, 6144) or any(
+            t.device != self.trig.device or not t.is_contiguous()
+            for t in (linear.weight, linear.scales)
+        ):
+            return "unsupported QKV weight layout"
         n = x[2] if isinstance(x, tuple) else x.shape[0]
+        return self._writer_blocker(n, pos, slots, weights) or linear.blocker(x)
+
+    def _writer_blocker(self, n, pos, slots, weights):
         if (
             slots is None
             or pos.shape != (n,)
@@ -408,24 +417,18 @@ class QkvInsert:
             or any(w.shape != (128,) or w.dtype != torch.bfloat16 for w in weights)
             or any(
                 t.device != self.trig.device or not t.is_contiguous()
-                for t in (*weights, pos, slots, linear.weight, linear.scales)
+                for t in (*weights, pos, slots)
             )
-            or linear.weight.shape != (2560, 6144)
         ):
             return "unsupported positions, slots or QKV weights"
-        return linear.blocker(x)
+        return None
 
-    def __call__(self, linear, x, pos, slots, weights, eps, caches):
+    def _targets(self, pos, slots, weights, caches):
         main, index = self._pages(caches)
-        if (
-            main is None
-            or index is None
-            or main.device != self.trig.device
-            or self._metadata(linear, x, pos, slots, weights)
-        ):
+        if main is None or index is None or main.device != self.trig.device:
             return None
         slots = slots.long()
-        targets = (
+        return (
             *weights,
             self.trig,
             pos.long(),
@@ -436,6 +439,33 @@ class QkvInsert:
             self.unit,
             self.unit,
         )
+
+    def write_projected(
+        self, projected, pos, slots, weights, eps, caches, *, fp8_index
+    ):
+        """Use the same post-GEMM writer on the prefill or sequence-parallel projection."""
+        if (
+            projected.ndim != 2
+            or projected.shape[1] != 2560
+            or projected.dtype != torch.bfloat16
+            or projected.device != self.trig.device
+            or not 0 < projected.shape[0] <= 262144
+            or self._writer_blocker(projected.shape[0], pos, slots, weights)
+        ):
+            return None
+        targets = self._targets(pos, slots, weights, caches)
+        if targets is None:
+            return None
+        return writer.run_writer(
+            projected.contiguous(), targets, eps, fp8_index=fp8_index
+        )
+
+    def __call__(self, linear, x, pos, slots, weights, eps, caches):
+        if self._metadata(linear, x, pos, slots, weights):
+            return None
+        targets = self._targets(pos, slots, weights, caches)
+        if targets is None:
+            return None
         raw = False
         if (
             isinstance(x, tuple)
@@ -443,8 +473,10 @@ class QkvInsert:
             and x[0].shape[0] >= 16
             and eps >= 2.0**-126
         ):
-            q = torch.empty((x[2], 2048), device=main.device, dtype=torch.bfloat16)
-            iq = torch.empty((x[2], 128), device=main.device, dtype=torch.float8_e4m3fn)
+            q = torch.empty((x[2], 2048), device=self.trig.device, dtype=torch.bfloat16)
+            iq = torch.empty(
+                (x[2], 128), device=self.trig.device, dtype=torch.float8_e4m3fn
+            )
             raw = _try_insert(
                 x[0],
                 x[1],

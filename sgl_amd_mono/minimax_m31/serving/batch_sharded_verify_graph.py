@@ -5,6 +5,11 @@ from __future__ import annotations
 
 import torch
 from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
+from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+    accept_sampling_triton,
+    softmax_temp_split_count,
+    softmax_temp_triton,
+)
 
 from ..ops import top_p
 from . import prepare
@@ -16,26 +21,31 @@ from .batch_sharded_verify import (
     WORLD,
 )
 
+SGLANG_REQUIRES = ("kernels/plugin_kernels/megakernel/spec.py", "KVPoolLayout")
 SGLANG_READS = {
     "kernels/ops/sampling/softmax_triton.py": ("temperature_softmax",),
+    "kernels/ops/speculative/dspark/dspark_accept.py": (
+        "accept_sampling_triton",
+        "softmax_temp_split_count",
+        "softmax_temp_triton",
+        "softmax_temp_triton(reduction_rows)",
+    ),
 }
 
 
 _LOCAL_BATCHES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 28, 32)
 
 
-def verify_graph_key(bs: int, split_count) -> tuple[int, int]:
+def verify_graph_key(bs: int) -> tuple[int, int]:
     """Share a graph only when its padded size and draft reduction order agree."""
     bucket = next(n for n in _LOCAL_BATCHES if n * WORLD >= bs)
-    return bucket, split_count(bs * GAMMA)
+    return bucket, softmax_temp_split_count(bs * GAMMA)
 
 
 class LocalVerifyGraphs:
     """The exchange and Markov walk write directly into the captured inputs."""
 
-    def __init__(self, device, sampling, bonus_rows=None, bonus_sampler=None):
-        self.sampling = sampling
-
+    def __init__(self, device, bonus_rows=None, bonus_sampler=None):
         self.top_p = prepare(top_p.prepare, device, temperature_softmax)
         self.top_p.warm_up()
         self.bonus_rows = bonus_rows
@@ -70,14 +80,18 @@ class LocalVerifyGraphs:
         return probs.view(n, STRIDE, VOCAB)
 
     def _verify(self, bs: int, n: int):
-        draft_probs = self.sampling.draft_softmax(
+        draft_probs = softmax_temp_triton(
             logits=self.draft[:n].flatten(0, 1),
             temperatures=self.draft_temps[:n],
             rows_per_request=GAMMA,
             reduction_rows=bs * GAMMA,
         )
         target_probs = self._target_probs(n)
-        lengths, _, indices, predictions = self.sampling.accept_from_probs(
+        lengths, bonus, _ = accept_sampling_triton(
+            target_logits=self.target[: n * STRIDE],
+            sampling_info=None,
+            draft_input=None,
+            gamma=GAMMA,
             candidates=self.ids[:n],
             target_probs=target_probs,
             draft_probs=draft_probs.view(n, GAMMA, VOCAB),
@@ -86,11 +100,7 @@ class LocalVerifyGraphs:
             uniform_samples=self.accept[:n],
             uniform_samples_final=self.final[:n],
         )
-        if self.bonus_sampler is None:
-            bonus = self.sampling.gather_bonus(
-                accept_index=indices, predicts=predictions, correct_len=lengths
-            )
-        else:
+        if self.bonus_sampler is not None:
             # A forced length changes the bonus row, not the verification.
             # Reuse its distribution here while the graph still owns it.
             lengths = self.bonus_rows.expand(n)
@@ -99,10 +109,7 @@ class LocalVerifyGraphs:
         self.bonus[:n].copy_(bonus)
 
     def capture(self):
-        bounds = {
-            verify_graph_key(bs, self.sampling.split_count): bs
-            for bs in range(1, MAX_BATCH + 1)
-        }
+        bounds = {verify_graph_key(bs): bs for bs in range(1, MAX_BATCH + 1)}
         pool = torch.cuda.graph_pool_handle()
         stream = torch.cuda.Stream(device=self.device)
         current = torch.cuda.current_stream(self.device)
@@ -135,5 +142,5 @@ class LocalVerifyGraphs:
                 ],
                 [temps.reshape(-1), draft_temps.reshape(-1), top_ps, accept, final],
             )
-            self.graphs[verify_graph_key(bs, self.sampling.split_count)].replay()
+            self.graphs[verify_graph_key(bs)].replay()
         return self.lens[:n], self.bonus[:n]

@@ -438,13 +438,18 @@ def test_build_installs_the_wrapper(monkeypatch, caplog, block_fp8):
 
 
 def test_the_draft_worker_reads_index_sharing_off_after_the_build():
-    from sglang.srt.speculative.eagle_worker_v2 import _qsa_index_share_requested
+    from sglang.srt.speculative import eagle_worker_v2
+
+    if hasattr(eagle_worker_v2, "qsa_index_share_requested"):
+        requested = eagle_worker_v2.qsa_index_share_requested
+    else:
+        requested = eagle_worker_v2._qsa_index_share_requested
 
     hf_config = _replace(VL, text_config=_replace(TEXT))
     hf_config.text_config.index_share_for_mtp_iteration = True
-    assert _qsa_index_share_requested(hf_config)
+    assert requested(hf_config)
     mtp._turn_off_mtp_index_share(hf_config)
-    assert not _qsa_index_share_requested(hf_config)
+    assert not requested(hf_config)
 
 
 def test_the_recipe_is_accepted():

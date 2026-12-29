@@ -317,6 +317,11 @@ class DraftForward(_Forward):
 
     draft = True
 
+    @property
+    def draft_sampler(self):
+        owner = getattr(self.model, "_m31_verification", None)
+        return owner.draft_sampler if owner is not None else None
+
     def __init__(self, model, hf_config, context):
         from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 

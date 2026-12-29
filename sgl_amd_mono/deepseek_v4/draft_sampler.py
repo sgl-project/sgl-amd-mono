@@ -54,12 +54,14 @@ SGLANG_READS = {
         "speculative_runtime_hooks",
         "summary",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/lifecycle.py|srt/kernel_plugins/nvidia/binding.py": (
         "built_megakernel",
         '"_megakernel"',
+        "prepare",
+    ),
+    "srt/kernel_plugins/megakernel/binding.py|srt/kernel_plugins/nvidia/binding.py": (
         # _InstalledMegakernel's fields, which _Entries stands in for
         "built",
-        "prepare",
         "tensor_entry",
         "binding",
     ),

@@ -148,7 +148,9 @@ def _quant4(xs, gs, inv_gs):
     byte = _e4m3_byte(sf)
     sv = _e4m3_value(byte)
     quant = (sv != 0.0).select(fx.Float32(1.0) / (gs * sv), fx.Float32(0.0))
-    y = [x * quant for x in xs]
+    # The paged NVFP4 encoding tests x < 0. Canonicalize exact negative
+    # zero before the hardware pack, preserving negative nonzero inputs.
+    y = [fx.math.fma(x, quant, fx.Float32(0.0)) for x in xs]
     return _e2m1x2(y[2], y[3], _e2m1x2(y[0], y[1], fx.Int32(0), 0), 1), byte
 
 

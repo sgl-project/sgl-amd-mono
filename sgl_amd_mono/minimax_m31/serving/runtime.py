@@ -47,7 +47,7 @@ class DSparkRuntime:
         {
             "target_model_runner",
             "draft_model",
-            "verify_executor",
+            "verify_epilogue",
             "sharded_accept",
             "decode_graph_allowed",
             "gamma",

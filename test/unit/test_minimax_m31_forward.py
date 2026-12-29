@@ -19,8 +19,9 @@ def test_forward_registration_is_optional_and_exact(monkeypatch):
 
     api = _model_forward_api()
     if api is None:
+        before = registry._REGISTRY.copy()
         _register_model_forward()
-        assert SPEC is None
+        assert SPEC is None and registry._REGISTRY == before
         return
     monkeypatch.setattr(api, "_REGISTRY", {})
     assert SPEC.api_version == api.MEGAKERNEL_API_VERSION

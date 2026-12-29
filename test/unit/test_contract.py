@@ -72,11 +72,11 @@ def _provided(path: Path) -> frozenset:
     return frozenset(names)
 
 
-def _declared(path: Path) -> dict:
-    """The module's ``SGLANG_READS``, or {} without one."""
+def _declared(path: Path, name: str = "SGLANG_READS"):
+    """Read a literal contract without importing SGLang or kernels."""
     for node in _tree(path).body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "SGLANG_READS" for t in node.targets
+            isinstance(t, ast.Name) and t.id == name for t in node.targets
         ):
             return ast.literal_eval(node.value)
     return {}
@@ -110,6 +110,12 @@ def test_every_sglang_import_is_declared(path):
 
 @pytest.mark.parametrize("path", READERS, ids=_id)
 def test_sglang_provides_what_the_plugin_reads(path):
+    # An optional entry point is not imported on older SGLang releases. Its
+    # imports must still be declared and are checked above on every version.
+    if requires := _declared(path, "SGLANG_REQUIRES"):
+        module, entry = requires
+        if not any(entry in _provided(p) for p in _files(module)):
+            pytest.skip(f"{_id(path)} requires {module} to provide {entry}")
     missing = []
     for pattern, names in _declared(path).items():
         files = _files(pattern)

@@ -2,7 +2,7 @@
 """TP4 writer oracle for equal-magnitude blocks and quarter-turn rotations."""
 
 
-def reference(qkv, inputs, eps):
+def reference(qkv, inputs, eps, *, fp8_index):
     import torch
 
     qw, kw, iqw, ikw, cs, pos, slots, islots, main, index, _, _ = inputs
@@ -33,9 +33,11 @@ def reference(qkv, inputs, eps):
         # E2M1 value is six (code 7). The high bit carries each sign.
         values = rows.reshape(-1, 8, 16).float()
         mag = values.abs().amax(-1)
-        assert (mag > 0).all() and (values.abs() == mag[..., None]).all()
+        assert (mag > 0).all() and (
+            (values == 0) | (values.abs() == mag[..., None])
+        ).all()
         scales = (mag / 6).to(torch.float8_e4m3fn).view(torch.uint8)
-        codes = 7 | (rows.signbit().byte() << 3)
+        codes = torch.where(rows == 0, 0, 7 | (rows.signbit().byte() << 3))
         page_id, offset = ids // 128, ids % 128
         payload = pages[:, :8192].view(-1, 128, 64)
         payload[page_id, offset] = codes[:, 0::2] | (codes[:, 1::2] << 4)
@@ -45,4 +47,6 @@ def reference(qkv, inputs, eps):
     store(want_main[:, :9216], slots[active], k[active])
     store(want_main[:, 9216:], slots[active], v[active])
     store(want_idx, islots, ik)
-    return (q, k, v, iq.to(torch.float8_e4m3fn), ik), want_main, want_idx
+    if fp8_index:
+        iq = iq.to(torch.float8_e4m3fn)
+    return (q, k, v, iq, ik), want_main, want_idx

@@ -121,7 +121,7 @@ SGLANG_READS = {
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
     # when it sets up the draft's attention backends, after the draft's build
-    "srt/speculative/eagle_worker_v2.py": (
+    "srt/speculative/eagle_worker_*.py": (
         '"index_share_for_mtp_iteration"',
         "_configure_qsa_mtp_index_share",
     ),

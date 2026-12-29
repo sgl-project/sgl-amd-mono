@@ -6,11 +6,9 @@ from __future__ import annotations
 import torch
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-from sglang.srt.model_executor.forward_context import get_forward_context
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
-from sglang.srt.models.minimax_common.amd.minimax_m3_hip import nvfp4_layer_caches
 from sglang.srt.runtime_context import get_forward
 
 from . import insert, qkv
@@ -19,80 +17,14 @@ SGLANG_READS = {
     "srt/layers/aux_hidden_states.py": ("AuxHiddenStateList",),
     "srt/layers/layer_boundary/residual/batch.py": ("start", "clear", "final_norm"),
     "srt/models/minimax_m3.py": ("residual_batch",),
-    "srt/model_executor/forward_context.py": ("get_forward_context",),
     "srt/model_executor/runner_utils/prefill_graph.py": ("is_in_prefill_graph_scope",),
-    "srt/models/minimax_common/amd/minimax_m3_hip.py": ("nvfp4_layer_caches",),
     "srt/runtime_context.py": ("get_forward",),
-    "kernels/ops/attention/minimax_m3_qk_norm_rope.py": (
-        "sparse_qk_index_gemma_rmsnorm_rope_cache",
-    ),
 }
-
-
-def sparse_qk_index_norm_rope_cache(
-    attn, positions, q, k, v, idx_q, idx_k, forward_batch
-):
-    kv_pool = attn._get_sparse_kv_pool()
-    if (
-        attn.attn.idx_k_scale_float not in (None, 1.0)
-        or not attn._can_use_rocm_sparse_qk_index_norm_rope(
-            positions, q, k, idx_q, idx_k
-        )
-        or forward_batch.out_cache_loc is None
-    ):
-        return attn._sparse_qk_index_norm_rope(positions, q, k, idx_q, idx_k)
-    from sglang.kernels.ops.attention.minimax_m3_qk_norm_rope import (
-        sparse_qk_index_gemma_rmsnorm_rope_cache,
-    )
-
-    layer_id = attn.attn.layer_id
-    backend = get_forward_context().attn_backend.sparse
-    idx_q_fp8 = backend.uses_fp8_index_query(forward_batch)
-    k_cache, v_cache, idx_k_cache = nvfp4_layer_caches(kv_pool, layer_id)
-    q, k, idx_q, idx_k = sparse_qk_index_gemma_rmsnorm_rope_cache(
-        q,
-        k,
-        v,
-        idx_q,
-        idx_k,
-        k_cache,
-        v_cache,
-        idx_k_cache,
-        forward_batch.out_cache_loc,
-        attn.q_norm.weight.data,
-        attn.k_norm.weight.data,
-        attn.index_q_norm.weight.data,
-        attn.index_k_norm.weight.data,
-        positions,
-        attn.rotary_emb.cos_sin_cache,
-        attn.q_norm.variance_epsilon,
-        attn.head_dim,
-        attn.rotary_dim,
-        attn.rotary_emb.is_neox_style,
-        k_scale=attn.attn.k_scale_float,
-        v_scale=attn.attn.v_scale_float,
-        idx_q_fp8=idx_q_fp8,
-        fp32_norm_rope=True,
-    )
-    attn._mark_sparse_kv_cached_by_fusion(forward_batch, layer_id)
-    return q, k, idx_q, idx_k
 
 
 def attention(attn, x, positions, batch, *, projected=None):
     """Read local packed weights or consume an SP projection already exchanged."""
-    prepared = (
-        insert.try_prepare(attn, x, positions, batch) if projected is None else None
-    )
-    if prepared is None:
-        if projected is None:
-            projected = attn._fused_qkv_index._m31_linear(x)
-        q, k, v, iq, ik = projected.split((2048, 128, 128, 128, 128), dim=-1)
-        q, k, iq, ik = sparse_qk_index_norm_rope_cache(
-            attn, positions, q, k, v, iq, ik, batch
-        )
-    else:
-        q, k, v, iq, ik = prepared
-
+    q, k, v, iq, ik = insert.project_and_write(attn, x, positions, batch, projected)
     mode = batch.forward_mode
     out_quant = ""
     if (

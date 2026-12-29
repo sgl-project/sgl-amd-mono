@@ -197,4 +197,4 @@ class TopP:
             part = slice(tile, tile + SPLIT_MAX_BATCH)
             top_p_mask(scaled[part], thresholds[part])
         unit = scaled.new_ones((scaled.shape[0], 1))
-        return self.softmax(scaled, unit, batch_invariant=True)
+        return self.softmax(scaled, unit)
