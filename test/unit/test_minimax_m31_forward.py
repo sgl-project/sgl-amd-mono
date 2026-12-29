@@ -92,7 +92,9 @@ def test_text_outputs_cache_and_late_dspark_taps(rows):
     batch = SimpleNamespace(
         cache=[],
         input_embeds=torch.empty((rows, 2)),
-        forward_mode=SimpleNamespace(is_decode=lambda: True),
+        forward_mode=SimpleNamespace(
+            is_decode=lambda: True, is_target_verify=lambda: False
+        ),
     )
     ctx = SimpleNamespace(tokens_per_request=1)
     causal = build(model, None, ctx)
@@ -107,7 +109,15 @@ def test_text_outputs_cache_and_late_dspark_taps(rows):
     model.language_model_only = True
     model.is_mrope_enabled = False
     tower = build(model, None, ctx)
-    backbone.forward = partial(tower.forward_body, None, None)
+
+    def run_body(input_ids, positions, forward_batch, input_embeds, **kwargs):
+        step = tower.plan_body(input_ids, forward_batch, input_embeds=input_embeds)
+        assert step.rows == rows
+        return tower.forward_body(
+            step, None, input_ids, positions, forward_batch, input_embeds, **kwargs
+        )
+
+    backbone.forward = run_body
     model.capture_aux_hidden_states = True
     backbone.layers_to_capture = [1, 2]
     batch.cache.clear()

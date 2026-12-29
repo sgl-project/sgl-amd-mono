@@ -187,7 +187,7 @@ class _Forward:
     def summary(self):
         return "MiniMax M3.1 Quark " + ("draft" if self.draft else "target")
 
-    def plan(self, input_ids, forward_batch, *args, **kwargs):
+    def plan(self, input_ids, forward_batch, input_embeds=None, *args, **kwargs):
         mode = forward_batch.forward_mode
         if self.draft:
             name = "draft_decode" if mode.is_decode() else "draft_extend"
@@ -195,7 +195,9 @@ class _Forward:
             name = "target_verify"
         else:
             name = "decode" if mode.is_decode() else "prefill"
-        return Step(name, input_ids.numel())
+        # The text tower passes embeddings and no IDs to its transformer.
+        rows = input_ids.numel() if input_ids is not None else input_embeds.shape[0]
+        return Step(name, rows)
 
 
 class MiniMaxForward(_Forward):
