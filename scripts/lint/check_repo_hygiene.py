@@ -1,31 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Pre-commit lint: enforce sgl-amd-mono packaging, ISA, SPDX, and exception hygiene.
+"""Pre-commit lint enforcing sgl-amd-mono packaging, layout, ISA, and code hygiene.
 
-Checks:
-1. ``pyproject.toml`` keeps ``[project].dependencies = []`` (SGLang, torch,
-   aiter, and flydsl come from SGLang's ROCm image).
-2. ISA directory isolation: files under ``gfx950/`` never import ``gfx1250`` or
-   ``GFX1250`` (and vice versa).
-3. Exact architecture gates: no substring ISA literals (``"gfx95"``,
-   ``"gfx12"``, ``"gfx94"``, ``"gfx90"``) in ``sgl_amd_mono/``.
-4. No silent broad exception swallows (``except:`` / ``except Exception:`` /
-   ``except BaseException:`` whose body is only ``pass``, ``...``, or
-   ``return None``).
-5. No duplicate docstrings or stray string-literal statements in module, class,
-   or function bodies.
-6. Every Python file under ``sgl_amd_mono/`` has an SPDX header in lines 1-3.
-7. Non-root ``__init__.py`` files contain only an optional module docstring (and
-   SPDX/comments); put model constants and helpers in ``config.py`` or a
-   submodule.
-8. ``config.py`` files under ``sgl_amd_mono/`` stay pure Python (no ``torch``,
-   ``flydsl``, ``aiter``, ``triton``, or ``sglang`` imports).
-9. ``@flyc.kernel`` definitions live inside an ISA directory (``gfx950/``,
-   ``gfx1250/``) or ``common/``, never loose at a model root.
-
-Existing legacy sites are pinned in ``scripts/lint/hygiene_baseline.json`` as a
-shrink-only ratchet: new violations fail lint, and stale entries must be
-removed when cleaned up.
+Rules live in ``check_pyproject`` / ``scan_file`` (see ``_RULE_HELP``). Legacy
+violations are pinned in ``scripts/lint/hygiene_baseline.json`` as a shrink-only
+ratchet: new violations fail lint, and stale entries must be removed.
 """
 
 from __future__ import annotations
@@ -133,7 +112,8 @@ def scan_file(source: str, rel: str) -> dict[str, list[int]]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 if any(
-                    a.name.split(".")[0] in HEAVY_CONFIG_IMPORTS for a in node.names
+                    alias.name.split(".")[0] in HEAVY_CONFIG_IMPORTS
+                    for alias in node.names
                 ):
                     findings["heavy_config_import"].append(node.lineno)
             elif isinstance(node, ast.ImportFrom) and node.module:
@@ -146,13 +126,15 @@ def scan_file(source: str, rel: str) -> dict[str, list[int]]:
     if not in_isa_or_common:
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef):
-                for dec in node.decorator_list:
-                    fn = dec.func if isinstance(dec, ast.Call) else dec
+                for decorator in node.decorator_list:
+                    target = (
+                        decorator.func if isinstance(decorator, ast.Call) else decorator
+                    )
                     if (
-                        isinstance(fn, ast.Attribute)
-                        and fn.attr == "kernel"
-                        and isinstance(fn.value, ast.Name)
-                        and fn.value.id == "flyc"
+                        isinstance(target, ast.Attribute)
+                        and target.attr == "kernel"
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "flyc"
                     ):
                         findings["flydsl_kernel_outside_isa"].append(node.lineno)
 
