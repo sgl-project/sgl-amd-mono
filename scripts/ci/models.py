@@ -9,6 +9,8 @@ the list, scripts/ci/README.md the table). A PR runs the entries whose
 
 An entry's fields, and the check each feeds:
 
+* ``tp``, and ``job_gpus`` where a test needs more: the GPUs the job gets (read
+  from the base branch, so a PR that needs more changes them first);
 * ``kernel_tests``: kernel-tests;
 * ``microbench`` (kernel timing scripts): kernel-speed;
 * ``recipe`` (a module under ``test/e2e`` and its argument list; or ``env`` /
@@ -31,7 +33,7 @@ runs its kernel tests; the report names what it could not run.
 # The CI nodes' GPU.
 GPU = "mi355x"
 
-# Tests every PR runs, on any change.
+# Tests every PR runs, on any change. test_guard_multi_rank.py runs at TP4.
 COMMON_KERNEL_TESTS = [
     "test/kernels/test_guard_hip.py",
     "test/kernels/test_guard_multi_rank.py",
@@ -82,6 +84,18 @@ def checks_for(
     if speed or run == "weekly":
         checks.append("server-speed")
     return checks
+
+
+def job_gpus(model: str) -> int:
+    """The GPUs a job of ``model`` asks the cluster for: the entry's ``job_gpus``
+    if set (a kernel test runs at a larger TP than the server), else its ``tp``;
+    4 for ``common`` (test_guard_multi_rank.py), 8 for anything else. A kernel test
+    that needs more GPUs than the job has skips itself, so raise ``job_gpus`` with
+    such a test."""
+    if model == "common":
+        return 4
+    m = MODELS.get(model)
+    return m.get("job_gpus", m["tp"]) if m else 8
 
 
 # Paths whose change runs every model.
@@ -372,6 +386,8 @@ MODELS = {
             "Glm5NextForConditionalGenerationNextN",
         ],
         "tp": 4,
+        # test_glm53_flash_kernels.py checks the layer at TP2, TP4 and TP8
+        "job_gpus": 8,
         "paths": {"GLM_53_FLASH_MODEL_PATH": "amd/GLM-5.3-Flash-Quark-MXFP4"},
         "recipe": ("glm53_flash_server", "ARGS"),
         "kernel_tests": [
@@ -512,6 +528,8 @@ MODELS = {
         "packages": ["qwen35_a17b"],
         "archs": ["Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForCausalLMMTP"],
         "tp": 4,
+        # its server tests pin their servers to GPUs 4-7
+        "job_gpus": 8,
         "paths": {"QWEN35_FP8_MODEL_PATH": "Qwen/Qwen3.5-397B-A17B-FP8"},
         # InferenceX MI355X FP8: EAGLE, 3 steps, top-1, 4 draft tokens; ARGS_CI
         # lifts its 9236-token context so the accuracy benchmarks fit
@@ -640,6 +658,9 @@ if __name__ == "__main__":
         served = [m for k, m in MODELS.items() if sys.argv[2] in (k, "all")]
         served = [m["paths"] for m in served if not m.get("blocked")]
         print(*sorted({repo for paths in served for repo in paths.values()}))
+    # `python3 models.py gpus MODEL`: the GPUs its job asks for
+    elif len(sys.argv) == 3 and sys.argv[1] == "gpus":
+        print(job_gpus(sys.argv[2]))
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
     # run's matrix, as JSON: [{model, checks}], the checks comma-separated. Without
     # --models: `common`, the models marked ``nightly`` and, in the weekly run,
@@ -669,5 +690,6 @@ if __name__ == "__main__":
         print(json.dumps(matrix))
     else:
         sys.exit(
-            "usage: models.py paths MODEL|all | nightly|weekly [--models a,b] [--speed]"
+            "usage: models.py paths MODEL|all | gpus MODEL"
+            " | nightly|weekly [--models a,b] [--speed]"
         )
