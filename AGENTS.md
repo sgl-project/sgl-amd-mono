@@ -6,11 +6,11 @@ See [README.md](README.md) for supported models, `test/e2e/<model>_server.py` fo
 ## Scope & Layout
 
 - **What belongs here:** model forwards, persistent kernels, and speculative-decoding glue (DSpark, DFLASH, MTP, EAGLE). General SGLang runtime/scheduler/AITER improvements go to `sgl-project/sglang`.
-- **Per-model layout:** `sgl_amd_mono/<model>/` holds model specs/forwards (`spec.py`, `forward.py`, `draft.py`, `check.py`) and ISA-specific directories (`gfx950/`, `gfx1250/`). Put shared runtime and setup helpers in `common/` (never copy-paste across models).
+- **Per-model layout:** `sgl_amd_mono/<model>/` holds model specs/forwards (`spec.py`, `forward.py`, `draft.py`, `check.py`) and ISA-specific directories (`gfx950/`, `gfx1250/`). A second kernel implementation lives in `sgl_amd_mono/<model>/<name>/` (registered in `IMPLEMENTATIONS[<name>]`, selected via `--enable-amd-monokernel <name>`), sharing host code (`weights.py`, `check.py`) but never importing the other implementation's kernels. Put shared runtime and setup helpers in `common/` (never copy-paste across models).
 - **Registration & packaging:** Keep `sgl_amd_mono/__init__.py` pure registration and `pyproject.toml` `[project].dependencies = []` (the ROCm image provides `torch`, `aiter`, and `flydsl`; check capabilities at runtime if needed).
 - **ISA isolation & exact gates:** `gfx950/` and `gfx1250/` must not import each other or branch on another ISA. Gate on exact ISA strings (`== "gfx950"`, `== "gfx1250"`), never substrings (`"gfx95"`) or range math.
 - **No raw `setattr` patching:** Use explicit SGLang plugin hooks (`ProviderBinding` / `MegakernelSpec`, `wrap_attention_backend`, `KVPoolLayout`, `DSparkVerification`) or SGLang's tracked `HookRegistry` (`@plugin_hook`) when an early pre-model intercept is unavoidable.
-- **SGLang contract (CPU):** Every module importing `sglang` declares every read in `SGLANG_READS` (`test/unit/test_contract.py`). Update copied forwards before repinning `test/unit/test_*_forward_drift.py`. FlyDSL cache keys cover sources (`SOURCES = kernel_sources(__name__)`, `test/unit/test_source_digest.py`) with scalar keys only.
+- **SGLang contract (CPU):** Every module importing `sglang` declares every read in `SGLANG_READS` (`"new.py|old.py"` for moved files, `f(p)` for parameters, `"x"` for string literals; checked by `test/unit/test_contract.py`). Update copied forwards before repinning `test/unit/test_*_forward_drift.py`. FlyDSL cache keys cover sources (`SOURCES = kernel_sources(__name__)`, `test/unit/test_source_digest.py`) with scalar keys only.
 
 ## Dispatch & Error Handling
 
@@ -40,12 +40,13 @@ Enforced by `scripts/lint/check_env_vars.py` (pre-commit + Lint CI):
 
 ## PRs & Verification
 
-- **Flow & hygiene:** Land SGLang interface PRs first so `main` stays compatible with SGLang `main`. Keep PRs small and single-concern (no piggybacked unrelated fixes; split integration scaffolding from large kernel drops). Title format: `[Type] scope: Title` or `[Type] [HARDWARE] scope: Title`. Every Python file starts with `# SPDX-License-Identifier: Apache-2.0`.
-- **Local checks before push:** Run `pre-commit run --all-files` (runs `ruff`, `check-env-vars`, `check-repo-hygiene`) and `pytest test/unit`. Stage files by name; set `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` for GPU tests.
-- **Verification ladder (do not skip rungs):**
+- **Flow & hygiene:** Land SGLang interface PRs first so `main` stays compatible with SGLang `main`. Keep PRs small and single-concern (no piggybacked unrelated fixes; split integration scaffolding from large kernel drops), name the tested SGLang commit/PR in the body, and title as `[Type] scope: Title` or `[Type] [HARDWARE] scope: Title`. Every Python file starts with `# SPDX-License-Identifier: Apache-2.0`.
+- **New model checklist (same PR):** Add `SPECS` registration, unit/kernel/serving tests, `test/e2e/<model>_server.py` recipe, `scripts/ci/models.py` entry, package `README.md`, and a row in root `README.md`.
+- **Local & CI gates:** Run `pre-commit run --all-files` (`ruff`, `check-env-vars`, `check-repo-hygiene`) and `pytest test/unit` before pushing; stage files by name and set `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` on GPU tests. `run-ci` fails on missing routing logs, significant GSM8K loss, or median ITL > 3% / TPOT > 5% worse than base. Keep tests in-tree and attach manual results for setups CI nodes cannot serve (e.g. MI350X or unstaged checkpoints).
+- **Verification ladder (do not skip rungs; bitwise at rung 2 may jump straight to rung 5):**
   1. **Static (CPU):** `pre-commit`, `pytest test/unit`, contract and source-digest checks.
   2. **Kernel numerics (GPU):** Reference parity at every declared TP size and width (byte-exact where declared, never `allclose`), graph replay across widths, and rank fail-stop test.
   3. **Real prompts (GPU):** Top-k KL against stock stays flat with generation depth.
   4. **Accuracy (GPU):** Full paired GSM8K (1319 questions) with real outputs and real speculative acceptance (no simulated acceptance).
-  5. **Speed (Multi-GPU):** Warmed, interleaved A/B/B/A on the same box, session, and SGLang commit; gain must exceed A/A noise across covered concurrencies and one past max width.
+  5. **Speed (Multi-GPU):** Warmed, interleaved A/B/B/A on the same box, session, and SGLang commit; confirm routing logs appear only on the candidate, state any measurement-only settings (e.g. forced acceptance), and require gain > A/A noise across covered concurrencies and one past max width.
 - **Honest reporting:** Report only tests that actually ran on named hardware, TP size, and widths, plus any skipped cases. Never weaken assertions, loosen tolerances, or swap synthetic inputs to pass.
