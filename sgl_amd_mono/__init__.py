@@ -55,6 +55,7 @@ SPECS = {
     # the checkpoint's own (qwen4_exp/spec.py)
     ("Qwen4ExpForConditionalGeneration", None): "sgl_amd_mono.qwen4_exp.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
+    ("DSparkMiniMaxDraftModel", None): "sgl_amd_mono.minimax_m31.draft:SPEC",
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
 }
 
