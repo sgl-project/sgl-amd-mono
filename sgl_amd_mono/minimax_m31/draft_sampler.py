@@ -18,8 +18,17 @@ ENV = "SGLANG_AMD_MONO_M31_MARKOV"
 
 # by file under sglang/ (test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("draft_sampler", "graph_variants"),
-    "srt/kernel_plugins/nvidia/binding.py": ("built_megakernel", '"_megakernel"'),
+    "kernels/plugin_kernels/megakernel/spec.py|kernels/plugin_kernels/nvidia/spec.py": (
+        "draft_sampler",
+        "graph_variants",
+    ),
+    "srt/kernel_plugins/nvidia/binding.py": (
+        "built_megakernel",
+        '"_megakernel"',
+        # _InstalledMegakernel's fields, which _Entries stands in for
+        "tensor_entry",
+        "binding",
+    ),
     "srt/models/dspark.py": (
         "VanillaMarkov",
         "markov_w1",
@@ -62,6 +71,9 @@ class _Entries:
     draft_loop = draft_extend = begin_draft_round = graph_variants = None
     # current SGLang reads .built and .prepare of the entry, older SGLang the entry itself
     prepare = None
+    # SGLang's decode graph capture reads .tensor_entry (None: no tensor entry) and
+    # prepare_megakernel .binding, as of _InstalledMegakernel's fields
+    tensor_entry = binding = None
 
     def __init__(self, draft_sampler):
         self.draft_sampler = draft_sampler
@@ -179,8 +191,20 @@ class _Sampler:
         )
         return out.view(bs, self.gamma), confidence_features
 
-    def disagrees(self, max_bs: int) -> str | None:
-        """Why the kernels' block is not SGLang's on random inputs, or None."""
+    def disagrees(self, max_bs: int, agree) -> str | None:
+        """Why the kernels' block is not SGLang's on random inputs on some rank, or None.
+
+        A rank compares its own shard's logits, so the ranks vote (``agree``) after each
+        batch size: the next one's launches wait for every peer."""
+        g = torch.Generator(device=self.head.device).manual_seed(1234)
+        for bs in range(1, max_bs + 1):
+            why = self._mismatch(bs, g)
+            if not agree(why is None):
+                return why or "the kernels disagree with SGLang on another rank"
+        return None
+
+    def _mismatch(self, bs: int, g: torch.Generator) -> str | None:
+        """What differs on this rank between the two blocks of ``bs`` random rows."""
         from sglang.srt.speculative.dspark_components.dspark_draft import (
             DraftNoise,
             draft_markov_block,
@@ -193,41 +217,35 @@ class _Sampler:
         head, gamma = self.model.markov_head, self.gamma
         device = self.head.device
         width = int(self.model.lm_head.num_embeddings_per_partition)
-        g = torch.Generator(device=device).manual_seed(1234)
-        for bs in range(1, max_bs + 1):
-            base = (
-                torch.randn(bs, gamma, width, generator=g, device=device) * 3
-            ).bfloat16()
-            anchor = torch.randint(
-                0, head.vocab_size, (bs,), generator=g, device=device
-            ).long()
-            temps = torch.tensor([1.0, 0.0, 0.7, 1.3][:bs], device=device)
-            offset = torch.randint(0, 1 << 30, (1,), generator=g, device=device)
-            want_logits = torch.empty(
-                bs, gamma, width, dtype=torch.bfloat16, device=device
-            )
-            want, _ = draft_markov_block(
-                markov_head=head, base_logits=base, anchor_tokens=anchor,
-                draft_hidden=None, step_temperatures=temps,
-                noise=DraftNoise(key=int(self.noise.key), offset=offset.clone()),
-                tp_sync=_NoSync(), logits_out=want_logits, greedy_draft=False,
-                sharded_accept=True,
-            )  # fmt: skip
-            got_logits = torch.empty_like(want_logits)
-            got = torch.empty(bs * gamma, dtype=torch.int64, device=device)
-            noise = DraftNoise(key=int(self.noise.key), offset=offset.clone())
-            self.block(base, anchor, temps, noise, got, got_logits)
-            if not torch.equal(got.view(bs, gamma), want.long()):
-                return f"{bs} rows: tokens {got.tolist()} vs SGLang's {want.tolist()}"
-            # the bias GEMV sums in another order: a bf16 flip of the bias, then of the sum
-            w, gl = want_logits.float(), got_logits.float()
-            bias = (w - base.float()).abs()
-            if not ((gl - w).abs() <= (w.abs() + bias) * 2**-7 + 1e-6).all():
-                return (
-                    f"{bs} rows: step logits apart by {(gl - w).abs().max().item():.3g}"
-                )
-            if int(noise.offset.item()) != int(offset.item()) + 1:
-                return "the noise counter did not advance once"
+        base = (
+            torch.randn(bs, gamma, width, generator=g, device=device) * 3
+        ).bfloat16()
+        anchor = torch.randint(
+            0, head.vocab_size, (bs,), generator=g, device=device
+        ).long()
+        temps = torch.tensor([1.0, 0.0, 0.7, 1.3][:bs], device=device)
+        offset = torch.randint(0, 1 << 30, (1,), generator=g, device=device)
+        want_logits = torch.empty(bs, gamma, width, dtype=torch.bfloat16, device=device)
+        want, _ = draft_markov_block(
+            markov_head=head, base_logits=base, anchor_tokens=anchor,
+            draft_hidden=None, step_temperatures=temps,
+            noise=DraftNoise(key=int(self.noise.key), offset=offset.clone()),
+            tp_sync=_NoSync(), logits_out=want_logits, greedy_draft=False,
+            sharded_accept=True,
+        )  # fmt: skip
+        got_logits = torch.empty_like(want_logits)
+        got = torch.empty(bs * gamma, dtype=torch.int64, device=device)
+        noise = DraftNoise(key=int(self.noise.key), offset=offset.clone())
+        self.block(base, anchor, temps, noise, got, got_logits)
+        if not torch.equal(got.view(bs, gamma), want.long()):
+            return f"{bs} rows: tokens {got.tolist()} vs SGLang's {want.tolist()}"
+        # the bias GEMV sums in another order: a bf16 flip of the bias, then of the sum
+        w, gl = want_logits.float(), got_logits.float()
+        bias = (w - base.float()).abs()
+        if not ((gl - w).abs() <= (w.abs() + bias) * 2**-7 + 1e-6).all():
+            return f"{bs} rows: step logits apart by {(gl - w).abs().max().item():.3g}"
+        if int(noise.offset.item()) != int(offset.item()) + 1:
+            return "the noise counter did not advance once"
         return None
 
 
@@ -271,10 +289,10 @@ def _factory(model, deadline_s, *, gamma, max_bs, greedy_draft, noise, draft_tok
     if not agree(sampler is not None):
         return keep(why or "the kernels did not build on another rank")
     top = min(max_bs, markov.MAX_SEQUENCES)
-    why = sampler.disagrees(top)
-    if not agree(why is None):
+    why = sampler.disagrees(top, agree)
+    if why is not None:
         sampler.exchange.close()
-        return keep(why or "the kernels disagree with SGLang on another rank")
+        return keep(why)
     if group.rank_in_group == 0:
         _LOGGER.info(
             "M3.1 DSpark draft: the sampled Markov block in the gfx950 kernels at batch sizes 1 to %d",

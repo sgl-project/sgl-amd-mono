@@ -19,13 +19,16 @@ ENV = "SGLANG_AMD_MONO_M31_GPU_LENS"
 
 # by file under sglang/ (test_contract.py pins them)
 SGLANG_READS = {
-    "srt/layers/attention/minimax_sparse_backend.py": (
-        "MiniMaxSparseAttnBackend",
+    "srt/layers/attention/minimax_sparse/rocm_backend.py": (
+        "MiniMaxROCmSparseAttnBackend",
+        "MiniMaxROCmSparseAttnBackend.init_forward_metadata_out_graph(in_capture)",
+    ),
+    "srt/layers/attention/minimax_sparse/hybrid_backend.py": (
         "MiniMaxHybridAttnBackend",
-        "init_forward_metadata_out_graph",
-        "init_forward_metadata_out_graph(in_capture)",
+    ),
+    "srt/layers/attention/minimax_sparse/base.py": (
         "_linear_verify",
-        "max_context_len",
+        "max_kv_len",
     ),
     "srt/managers/overlap_utils.py": (
         "decide_needs_cpu_seq_lens",
@@ -38,12 +41,14 @@ def install() -> None:
     """Once a process, before the attention backends are built."""
     if os.environ.get(ENV, "0") != "1":
         return
-    from sglang.srt.layers.attention.minimax_sparse_backend import (
+    from sglang.srt.layers.attention.minimax_sparse.hybrid_backend import (
         MiniMaxHybridAttnBackend,
-        MiniMaxSparseAttnBackend,
+    )
+    from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
+        MiniMaxROCmSparseAttnBackend,
     )
 
-    sparse, hybrid = MiniMaxSparseAttnBackend, MiniMaxHybridAttnBackend
+    sparse, hybrid = MiniMaxROCmSparseAttnBackend, MiniMaxHybridAttnBackend
     if getattr(sparse, "_m31_gpu_lens", False):
         return
     original = sparse.init_forward_metadata_out_graph
@@ -55,7 +60,7 @@ def install() -> None:
             and self._linear_verify
             and (mode.is_decode_or_idle() or mode.is_target_verify())
         ):
-            # the capture's bound (max_context_len): a replay runs the captured kernels
+            # the capture's bound (max_kv_len): a replay runs the captured kernels
             in_capture = True
         return original(self, forward_batch, in_capture)
 
