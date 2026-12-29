@@ -141,7 +141,7 @@ class TestMonokernelMtp(CustomTestCase):
         # the kernels. A verify row that reads the wrong KDA state or keys of its
         # draft chain lowers the accept length before the score
         metrics = _gsm8k(threads=4)
-        info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info").json()
+        info = requests.get(DEFAULT_URL_FOR_TEST + "/server_info").json()
         accept = info["internal_states"][0]["avg_spec_accept_length"]
         print(f"{metrics=} {accept=}")
         self.assertGreater(metrics["score"], GSM8K_BOUND)
@@ -250,7 +250,7 @@ class TestMonokernelBf16State(CustomTestCase):
         process = _launch(extra_args=[*MTP, *BF16_STATE, "--watchdog-timeout", "1200"])
         try:
             metrics = _gsm8k(threads=4)
-            info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info").json()
+            info = requests.get(DEFAULT_URL_FOR_TEST + "/server_info").json()
         finally:
             terminate_and_kill_process_tree(process)
         accept = info["internal_states"][0]["avg_spec_accept_length"]
