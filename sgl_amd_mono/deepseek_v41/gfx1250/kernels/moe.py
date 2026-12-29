@@ -2843,6 +2843,7 @@ def _uet_build(c):
     nr = _dnq_ent_build(c, UNI_ENT)
     hx.lstore(c["sm"] + UNI_NW, nr)   # (every lane of every main wave: one value)
     hx.bar_lds()
+    lds_tag_put(c["sm"] + UNI_TAG, c["mtag"], c["l"])   # the helpers (dn_union_qh) are not in that barrier: they wait this tag (every main wave, one value, past every wave's part)
     return nr
 
 
@@ -3932,6 +3933,7 @@ assert DNQ_ENT + 4 * NENT_MAX <= DNU_PK + DNU_PMAX * 256, "dn-queue C: the entry
 # push rows dpk = DNU_PK + 256 p overlap it: no "probably ordered" region), but in the legacy union's overflow picks O_OVP
 # (moe_union only; the udir path never writes O_OVP; union_init zeroes O_CNT2 / O_OVN, not O_OVP). Word 0: the entry count, then the table.
 UNI_NW = O_OVP                               # (uet) the layer's union entry count (the down reads it: SGPRs do not cross layer parts)
+UNI_TAG = UNI_NW + 4                         # (uet) the table's ready tag (mtag: the step and layer), for the helper waves
 UNI_ENT = O_OVP + 16                         # (uet) the union entry table [NENT_MAX] i32 = expert | layer << 16 (uni_find's order)
 assert UNI_ENT + 4 * NENT_MAX <= O_OVP + NPCAP * 4 and NENT_MAX <= NPCAP, ("uet: the entry table must fit O_OVP", NENT_MAX, NPCAP)
 
@@ -4184,10 +4186,11 @@ def dn_union_qh(c, TR):
     """(dn16) Helper waves (8..15) of a routed CTA, past dn_union_shared: dn_union_q's units from the same queue word, team wave
     tw = wave - 8 in place of the main waves' wave index (its tiles t0 + tw + 8 j, its staged tokens tw / tw + 8), the staging in
     SHDL, the team's soft barrier for dn_union_q's two barriers a unit. A operand by lda (VGPR, one tile ahead: the helpers have no
-    TDM ring). uet only (the entry table is the UG's, built before the helpers run)."""
+    TDM ring). uet only (the entry table is the UG's: its ready tag UNI_TAG is waited here)."""
     l, sm = c["l"], c["sm"]
     tw = hx.wave_s() - 8
     tl = l % 16
+    lds_tag_wait(sm + UNI_TAG, c["mtag"], 6)   # the main waves' _uet_build: a helper without UG work can be here before it, and a stale entry is a wild expert index
     first = _dnqh_take(c)
     nuni = ufl(hx.lload(sm + UNI_NW, I32))
     U = nuni * DNQ_BLKS
