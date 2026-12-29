@@ -95,14 +95,11 @@ class Mfma16x16x128Fp4:
         k2,
         interleave=None,
         zero_acc=False,
-        late=None,
-        late_start=4,
         sb_index=None,
     ):
         if sb_index is None:
             sb_index = lambda j, gu: (j, gu)  # noqa: E731
         thunks = list(interleave) if interleave else []
-        assert not late
         order = self._order()
         seq = [(h, i, j) for h in range(2) for (i, j) in order]
         n_mfma = len(seq)

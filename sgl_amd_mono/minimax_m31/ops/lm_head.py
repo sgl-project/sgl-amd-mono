@@ -55,63 +55,11 @@ def _bf16_gemm(
     x: torch.Tensor,
     w: torch.Tensor,
     out: torch.Tensor | None = None,
-    *,
-    row_indices: torch.Tensor | None = None,
-    publish: tuple | None = None,
-) -> torch.Tensor | None:
+) -> torch.Tensor:
     """Multiply by the load-time shuffled shard, accumulating in FP32.
 
-    A row map writes directly to an exchange slot. Contiguous input can
-    use a caller-owned BF16 result. Both paths are safe for graph replay.
+    The caller can own the BF16 result. Safe for graph replay.
     """
-    assert (row_indices is None) == (publish is None), (
-        "row_indices and publish go together"
-    )
-    if publish is not None:
-        pool, slot_bytes, counter, flag = publish
-        m = row_indices.numel()
-        assert out is None and 1 <= m and m * N * 2 <= slot_bytes
-        assert counter.dtype == torch.int32 and counter.device == x.device
-        assert (
-            x.ndim == 2
-            and x.shape[1] == K
-            and x.dtype == torch.bfloat16
-            and x.is_contiguous()
-        )
-        assert (
-            w.shape == (N, K)
-            and w.dtype == torch.bfloat16
-            and w.is_contiguous()
-            and w.device == x.device
-        )
-        assert (
-            row_indices.ndim == 1
-            and row_indices.dtype == torch.int64
-            and row_indices.is_contiguous()
-        )
-        assert (
-            row_indices.device == x.device
-            and x.numel() * x.element_size() <= 0xFFFFFFFF
-            and m <= MAX_M
-        )
-        mt, mh = m_tile_fragments(m), m_halves(m)
-        rows = 16 * mt * mh
-        exe = _kernel(mt, mh, large=m > 192, publish=True)
-        run_compiled(
-            exe,
-            x.data_ptr(),
-            w.data_ptr(),
-            pool,
-            row_indices,
-            x.shape[0],
-            m,
-            (m + rows - 1) // rows,
-            counter,
-            slot_bytes,
-            flag,
-            torch.cuda.current_stream(),
-        )
-        return None
     m = x.shape[0]
     assert (
         x.ndim == 2
@@ -131,7 +79,7 @@ def _bf16_gemm(
     if m:
         mt, mh = m_tile_fragments(m), m_halves(m)
         rows = 16 * mt * mh
-        exe = _kernel(mt, mh, large=m > 192, publish=False)
+        exe = _kernel(mt, mh, large=m > 192)
         run_compiled(
             exe,
             x.data_ptr(),
@@ -144,28 +92,9 @@ def _bf16_gemm(
     return out
 
 
-def _mode(x, w, out=None, *, row_indices=None, publish=None):
-    """What a call fixes about its kernels besides M (``sgl_amd_mono.minimax_m31.ops.common.warm_up``): the call form."""
-    return "publish" if publish is not None else "contiguous"
-
-
-_KEEP: list = []  # the private publish slot of the warm-up call being made
-
-
-def _inputs(mode, n, x, w, out=None, *, row_indices=None, publish=None):
-    """One warm-up call at ``n`` rows (zeros, row 0). A variant compiled before the warm-up launches even in
-    compile-only mode, so a publish call gets a private slot pair, counter and flag, never the caller's exchange."""
-    if mode == "contiguous":
-        return (torch.zeros(n, K, dtype=torch.bfloat16, device=x.device), w), {}
-    idx = torch.zeros(n, dtype=torch.int64, device=x.device)
-    slot_bytes = n * N * 2
-    _KEEP[:] = [
-        torch.empty(2 * slot_bytes, dtype=torch.uint8, device=x.device),
-        torch.zeros(1, dtype=torch.int32, device=x.device),
-        torch.zeros(16, dtype=torch.int32, device=x.device),
-    ]
-    publish = (_KEEP[0].data_ptr(), slot_bytes, _KEEP[1], _KEEP[2].data_ptr())
-    return (x, w), {"row_indices": idx, "publish": publish}
+def _inputs(mode, n, x, w, out=None):
+    """One warm-up call at ``n`` rows of zeros."""
+    return (torch.zeros(n, K, dtype=torch.bfloat16, device=x.device), w), {}
 
 
 # one row count per tile variant: the small tiles, the narrow and wide eight-wave tiles (m_tile_fragments, m_halves,
@@ -175,33 +104,21 @@ WARMUP_ROWS = (
     + [32 * mt for mt in range(5, MT_MAX + 1)]
     + [300, 513]
 )
-WARMUP_MODES = ("contiguous", "publish")
 
 bf16_gemm_n50016_k6144 = entry(
-    "gemm/bf16_n50016_k6144", mode=_mode, sizes=lambda mode: WARMUP_ROWS, inputs=_inputs
+    "gemm/bf16_n50016_k6144",
+    mode=lambda *_, **__: None,
+    sizes=lambda mode: WARMUP_ROWS,
+    inputs=_inputs,
 )(_bf16_gemm)
 
 
-def _warm_up(w, mode):
-    """Compile using the already packed weights and a private exchange slot."""
-    device = w.device
-    x = torch.zeros(max(WARMUP_ROWS), K, dtype=torch.bfloat16, device=device)
-    indices = torch.arange(x.shape[0], dtype=torch.int64, device=device)
-    publish = None
-    if (
-        mode == "publish"
-    ):  # a private scratch slot pair, counter and flag (no peer is involved)
-        slot_bytes = x.shape[0] * N * 2
-        pool = torch.empty(2 * slot_bytes, dtype=torch.uint8, device=device)
-        counter = torch.zeros(1, dtype=torch.int32, device=device)
-        flag = torch.zeros(16, dtype=torch.int32, device=device)
-        publish = (pool.data_ptr(), slot_bytes, counter, flag.data_ptr())
+def _warm_up(w):
+    """Compile using the already packed weights."""
+    x = torch.zeros(max(WARMUP_ROWS), K, dtype=torch.bfloat16, device=w.device)
     for m in WARMUP_ROWS:
-        if mode == "contiguous":
-            bf16_gemm_n50016_k6144(x[:m], w)
-        else:
-            bf16_gemm_n50016_k6144(x, w, row_indices=indices[:m], publish=publish)
-    torch.cuda.synchronize(device)
+        bf16_gemm_n50016_k6144(x[:m], w)
+    torch.cuda.synchronize(w.device)
 
 
 def prepare(weight):
@@ -233,12 +150,8 @@ class LanguageHead:
             dst.copy_(src)
 
     def warm_up(self):
-        for mode in WARMUP_MODES:
-            _warm_up(self.target, mode)
-        for publish in (False, True):
-            draft_head.warmup_mxfp8_gemm_n50016_k6144(
-                self.target.device, publish=publish
-            )
+        _warm_up(self.target)
+        draft_head.warmup_mxfp8_gemm_n50016_k6144(self.target.device)
 
     def blocker(self, x, *, out=None):
         if (
@@ -259,19 +172,8 @@ class LanguageHead:
             return f"expected contiguous BF16 output of width {N}"
         return None
 
-    def __call__(self, x, *, out=None, row_indices=None, publish=None):
-        return bf16_gemm_n50016_k6144(
-            x,
-            self.target,
-            out=out,
-            row_indices=row_indices,
-            publish=publish,
-        )
+    def __call__(self, x, *, out=None):
+        return bf16_gemm_n50016_k6144(x, self.target, out=out)
 
-    def project_draft(self, x, *, row_indices=None, publish=None):
-        return draft_head.mxfp8_gemm_n50016_k6144(
-            x,
-            self.draft,
-            row_indices=row_indices,
-            publish=publish,
-        )
+    def project_draft(self, x):
+        return draft_head.mxfp8_gemm_n50016_k6144(x, self.draft)

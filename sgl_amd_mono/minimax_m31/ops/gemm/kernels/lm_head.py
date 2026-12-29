@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-"""BF16 vocabulary projection for contiguous or device-indexed activations.
-
-The row map is read on replay. In the indexed path the output belongs to
-the peer exchange, so the final workgroup publishes only after every
-writer has issued its system-scope stores. Both variants traverse K in
-the same order and round only the final sums.
-"""
+"""BF16 vocabulary projection. Accumulate in FP32 and round only the final sums."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -19,7 +13,6 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
-from ...common.publish import SYS_CM, publish_after_stores
 from ..lm_head_constants import K, N
 from .shared import _lds_ptr, _sb, head_loader, ring_depth
 
@@ -32,7 +25,7 @@ W_CM = 2
 MT_MAX = 8
 
 
-def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
+def compile_head(mt: int, mh: int, *, large: bool):
     """Compile an M tile with one or two groups of four waves.
 
     Up to 192 rows, a 256-tile grid keeps one group on each CU.
@@ -68,10 +61,15 @@ def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
         buf: fx.Array[fx.Uint8, LDS, 16]
 
     name = f"m31_head_tiles{TILES}_tm{TM}_r{R}_w{NWT}"
-    if publish:
-        name += "_publish"
 
-    def body(arg_x, arg_w, arg_y, arg_indices, i32_xrows, i32_m, i32_mtiles, y_cm):
+    @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
+    def kernel(
+        arg_x: fx.Int64,
+        arg_w: fx.Int64,
+        arg_y: fx.Int64,
+        i32_m: fx.Int32,
+        i32_mtiles: fx.Int32,
+    ):
         tx, bid = fx.thread_idx.x, fx.block_idx.x
         smem = fx.SharedAllocator().allocate(Shared).peek()
         lane = tx % 64
@@ -91,7 +89,7 @@ def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
         r8 = lane // 8
 
         xr = bo.create_buffer_resource_from_addr(
-            arg_x, num_records_bytes=i32_xrows * (K * 2)
+            arg_x, num_records_bytes=i32_m * (K * 2)
         )
         wr = bo.create_buffer_resource_from_addr(arg_w, num_records_bytes=N * K * 2)
         yr = bo.create_buffer_resource_from_addr(
@@ -123,8 +121,6 @@ def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
             row = (row < i32_m).select(
                 row, i32_m - 1
             )  # rows past M read the last row; never stored
-            if publish:
-                row = fx.Int32(arg_indices[row])
             px = (lane % 8) ^ ((r8 // 2) + jx * 4)
             x_src.append(row * (K * 2) + px * 16)
             x_dst.append((WF * 2 + d) * 1024)
@@ -274,7 +270,6 @@ def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
                     yr,
                     (m0 + r) * (N // 2) + (n0 + c) // 2,
                     mask=(r < TM) & (m0 + r < i32_m) & (c < nfrag * 16),
-                    cache_modifier=y_cm,
                 )
         else:
 
@@ -328,91 +323,20 @@ def compile_head(mt: int, mh: int, *, large: bool, publish: bool):
                         yr,
                         r * (N // 2) + n // 2,
                         mask=(rn < nfrag) & (r < i32_m),
-                        cache_modifier=y_cm,
                     )
 
-    if not publish:
-
-        @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
-        def kernel(
-            arg_x: fx.Int64,
-            arg_w: fx.Int64,
-            arg_y: fx.Int64,
-            i32_m: fx.Int32,
-            i32_mtiles: fx.Int32,
-        ):
-            body(arg_x, arg_w, arg_y, None, i32_m, i32_m, i32_mtiles, 0)
-
-        @flyc.jit
-        def launch(
-            arg_x: fx.Int64,
-            arg_w: fx.Int64,
-            arg_y: fx.Int64,
-            i32_m: fx.Int32,
-            i32_mtiles: fx.Int32,
-            stream: fx.Stream,
-        ):
-            _ = keyed
-            kernel(arg_x, arg_w, arg_y, i32_m, i32_mtiles).launch(
-                grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream
-            )
-
-        return launch
-
-    # Publish: the output goes to the exchange's slot (counter[0] & 1) with system-scope stores, and the last
-    # workgroup publishes it (all_to_all_bf16_n50016_ranks4's stage_publish protocol: the same ticket and flag words).
-    @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
-    def kernel_publish(
-        arg_x: fx.Int64,
-        arg_w: fx.Int64,
-        arg_pool: fx.Int64,
-        arg_indices: fx.Tensor,
-        i32_xrows: fx.Int32,
-        i32_m: fx.Int32,
-        i32_mtiles: fx.Int32,
-        counter: fx.Tensor,
-        i64_slot_bytes: fx.Int64,
-        arg_flag: fx.Int64,
-    ):
-        slot = fx.Int32(counter[0]) & 1
-        body(
-            arg_x,
-            arg_w,
-            arg_pool + fx.Int64(slot) * i64_slot_bytes,
-            arg_indices,
-            i32_xrows,
-            i32_m,
-            i32_mtiles,
-            SYS_CM,
-        )
-        publish_after_stores(arg_flag, counter, TILES * i32_mtiles)
-
     @flyc.jit
-    def launch_publish(
+    def launch(
         arg_x: fx.Int64,
         arg_w: fx.Int64,
-        arg_pool: fx.Int64,
-        arg_indices: fx.Tensor,
-        i32_xrows: fx.Int32,
+        arg_y: fx.Int64,
         i32_m: fx.Int32,
         i32_mtiles: fx.Int32,
-        counter: fx.Tensor,
-        i64_slot_bytes: fx.Int64,
-        arg_flag: fx.Int64,
         stream: fx.Stream,
     ):
         _ = keyed
-        kernel_publish(
-            arg_x,
-            arg_w,
-            arg_pool,
-            arg_indices,
-            i32_xrows,
-            i32_m,
-            i32_mtiles,
-            counter,
-            i64_slot_bytes,
-            arg_flag,
-        ).launch(grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream)
+        kernel(arg_x, arg_w, arg_y, i32_m, i32_mtiles).launch(
+            grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream
+        )
 
-    return launch_publish
+    return launch

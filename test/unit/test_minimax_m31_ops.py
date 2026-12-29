@@ -76,14 +76,3 @@ def test_uncovered_local_shape_preserves_checkpoint_bytes():
     assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result
     assert torch.equal(weights, original[0])
     assert torch.equal(scales, original[1])
-
-
-def test_sample_rows_rejects_an_unsupported_index_before_launch():
-    from sgl_amd_mono.minimax_m31.ops import sample_rows
-
-    op = sample_rows.prepare("cpu")
-    probabilities = torch.empty(2, 8, 200064, device="meta")
-    rows = torch.arange(4)[::2]
-    seed = torch.zeros(1, dtype=torch.int32)
-    with pytest.raises(ValueError, match="contiguous or broadcast"):
-        op(probabilities, rows, seed)

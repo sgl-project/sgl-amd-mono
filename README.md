@@ -94,7 +94,8 @@ SGLANG_USE_AITER=1 sglang serve \
 With DSpark-7 and block verification, Mono prepares the Quark projections
 and MXFP4 experts before serving. The target uses packed NVFP4 KV and index
 pages of 128 tokens. The draft has its own FP8 E4M3 cache. SGLang allocates
-the slots, captures the transformer body and handles sampling and acceptance.
+the slots, captures the transformer body, then samples and accepts the tokens.
+Mono samples the drafts itself for up to 12 requests in a step.
 Use `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8` to keep the ordinary SGLang
 weight and cache layouts. Omit the speculative flags for ordinary decoding.
 

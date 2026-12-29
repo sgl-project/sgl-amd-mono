@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""How MiniMax M3.1 attaches to SGLang: the hooks, the capture order, the simulated bonus."""
+"""How MiniMax M3.1 attaches to SGLang: the hooks, the graph runners, the draft sampler."""
 
 import importlib
 from types import SimpleNamespace
@@ -79,83 +79,82 @@ def test_attention_is_wrapped_only_on_models_the_loader_packed(
         assert hook(lambda *_: "stock", runner, object()) == expected
 
 
-def test_verify_graphs_are_captured_after_the_draft(kernels, monkeypatch):
+def test_draft_exchange_restarts_after_capture(kernels, monkeypatch):
     from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
         DecodeCudaGraphRunner,
     )
 
-    from sgl_amd_mono.minimax_m31.serving.runtime import DraftRunner, DSparkRuntime
+    from sgl_amd_mono.minimax_m31.serving.runtime import DSparkRuntime
 
     events = []
     monkeypatch.setattr(
-        DecodeCudaGraphRunner, "__init__", lambda self, runner: events.append("draft")
+        DecodeCudaGraphRunner, "__init__", lambda self, runner: events.append("capture")
     )
-    owner = SimpleNamespace(
-        begin_draft_capture=lambda: events.append("begin"),
-        finish_capture=lambda: events.append("verify"),
+    walk = SimpleNamespace(reset_after_capture=lambda: events.append("reset"))
+    runner = DSparkRuntime.draft_graph_runner
+    runner(SimpleNamespace(model=SimpleNamespace(_m31_draft_walk=walk)))
+    runner(SimpleNamespace(model=SimpleNamespace()))
+    assert events == ["capture", "reset", "capture"]
+
+
+def test_draft_sampler_writes_sglangs_buffers_for_small_batches(kernels, monkeypatch):
+    from sgl_amd_mono.minimax_m31.serving import draft_sampler as sampler
+
+    class Walk:
+        def warm_up(self):
+            pass
+
+        def close(self):
+            pass
+
+        def blocker(self, requests):
+            return None if requests <= 12 else "too many requests"
+
+        def __call__(self, base, anchor, temperatures, offset, out, corrected):
+            assert base.shape == corrected.shape == (len(anchor), 7, sampler.WIDTH)
+            assert len(temperatures) == len(anchor)
+            corrected.copy_(base)
+            out.copy_(anchor[:, None] + torch.arange(1, 8))
+            return out
+
+    walk = Walk()
+    monkeypatch.setattr(sampler.draft_walk, "prepare", lambda *args: walk)
+    closers = []
+    group = SimpleNamespace(cpu_group=None, on_destroy=closers.append)
+    weight = SimpleNamespace(weight=None)
+    model = SimpleNamespace(
+        markov_head=SimpleNamespace(
+            vocab_shard=SimpleNamespace(gather=SimpleNamespace(group=group)),
+            markov_w1=weight,
+            markov_w2=weight,
+        ),
+        compute_base_logits=lambda hidden: (hidden, None),
     )
-    assert DSparkRuntime.draft_graph_runner is DraftRunner
-    DraftRunner(SimpleNamespace(model=SimpleNamespace(_m31_verification=owner)))
-    assert events == ["begin", "draft", "verify"]
-    # without request-local verification SGLang's own accept runs
-    DraftRunner(SimpleNamespace(model=SimpleNamespace()))
-    assert events[3:] == ["draft"]
-
-
-def test_draft_buffers_are_built_once_whoever_asks_first(kernels, monkeypatch):
-    from sgl_amd_mono.minimax_m31.serving import owner_logits
-
-    resets = []
-    monkeypatch.setattr(owner_logits, "LocalVerifyGraphs", lambda *args: args)
-    owner = owner_logits.Tp4OwnerLogits.__new__(owner_logits.Tp4OwnerLogits)
-    owner.graphs, owner.device, owner.simulated = None, "cpu", None
-    owner.target = SimpleNamespace(reset_after_capture=lambda: resets.append(1))
-    owner.begin_draft_capture()
-    graphs = owner.graphs
-    owner.begin_draft_capture()
-    # the reset is collective: a second one would wait for ranks that skip it
-    assert owner.graphs is graphs and resets == [1]
-
-
-@pytest.mark.parametrize("simulated", [False, True])
-def test_only_the_seed_and_published_length_depend_on_simulation(kernels, simulated):
-    from sgl_amd_mono.minimax_m31.serving.batch_sharded_verify import RequestLayout
-    from sgl_amd_mono.minimax_m31.serving.batch_sharded_verify_graph import (
-        SimulatedBonus,
+    buffers = dict(
+        gamma=7,
+        max_bs=16,
+        greedy_draft=False,
+        noise=SimpleNamespace(key=1, offset=torch.zeros(1)),
+        draft_tokens=torch.zeros(16 * 7, dtype=torch.int64),
+        step_logits=torch.zeros(16, 7, sampler.WIDTH, dtype=torch.bfloat16),
+        step_temperatures=torch.ones(16),
     )
-    from sgl_amd_mono.minimax_m31.serving.owner_logits import Tp4OwnerLogits
+    whole_vocab = torch.empty(16, 7, sampler.VOCAB, dtype=torch.bfloat16, device="meta")
+    for change in (
+        dict(greedy_draft=True, step_logits=None),
+        dict(gamma=5),
+        dict(step_logits=whole_vocab),
+    ):
+        steps = sampler.bind(model, **{**buffers, **change})
+        assert steps(1) is None and not closers
 
-    bs, rank = 8, 2
-    replays, steps = [], iter([5, 6])
-    owner = Tp4OwnerLogits.__new__(Tp4OwnerLogits)
-    owner.rank, owner.target_batch, owner.draft_batch = rank, bs, bs
-    owner.simulated = (
-        SimulatedBonus(torch.tensor([3]), None, lambda: next(steps))
-        if simulated
-        else None
-    )
-    layout = RequestLayout.build(bs, rank, cyclic=False, device="cpu")
-    owner.layouts = {(bs, False): layout}
-    owner.target = SimpleNamespace(
-        pull=lambda *_: None, decisions=lambda lengths, *_: lengths
-    )
-
-    def replay(*args):
-        replays.append(args)
-        return "lengths", "bonus"
-
-    owner.graphs = SimpleNamespace(
-        target=torch.zeros(64, 1), seed=torch.zeros(1, dtype=torch.int32), replay=replay
-    )
-    rows = torch.arange(bs, dtype=torch.float32)
-    info = SimpleNamespace(temperatures=rows, top_ps=rows)
-    draft = SimpleNamespace(temperatures=rows)
-    for step in (5, 6):
-        out = owner.accept(layout, rows, draft, info, rows, rows)
-        assert out == "lengths"
-        # each step pulls its own seed; ranks own different requests, so theirs differ
-        expected = (step * 1_000_003 + rank * 97 + 1) & 0x7FFFFFFF if simulated else 0
-        assert owner.graphs.seed.item() == expected
-    for args in replays:
-        assert args[0] == bs
-        assert all(a.tolist() == rows[layout.local].tolist() for a in args[1:])
+    steps = sampler.bind(model, **buffers)
+    assert model._m31_draft_walk is walk and closers == [walk.close]
+    assert steps(12) is not None and steps(13) is None
+    hidden = torch.ones(2 * 7, sampler.WIDTH, dtype=torch.bfloat16)
+    tokens, _ = steps(2)(hidden, torch.tensor([10, 20]))
+    assert tokens.tolist() == [list(range(11, 18)), list(range(21, 28))]
+    # SGLang's graph and its verification read these buffers, not the return value
+    assert buffers["draft_tokens"][:14].tolist() == tokens.flatten().tolist()
+    assert buffers["step_logits"][:2].eq(1).all()
+    assert buffers["step_logits"][2:].eq(0).all()

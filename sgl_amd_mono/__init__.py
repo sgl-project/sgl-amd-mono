@@ -10,6 +10,7 @@ entry point in ``pyproject.toml``), which registers each spec.
 """
 
 import contextvars
+import importlib.util
 import os
 from typing import Any, Optional
 
@@ -269,16 +270,17 @@ def _install_monokernel_resolution_hook() -> None:
 
 def _model_forward_api():
     # An older host can still use the independent --enable-amd-monokernel specs.
+    installer = "sglang.srt.kernel_plugins.model_forward"
     try:
-        import sglang.kernels.plugin_kernels.megakernel.spec as providers
+        if importlib.util.find_spec(installer) is None:
+            return None
     except ModuleNotFoundError as exc:
-        if (
-            not exc.name
-            or not "sglang.kernels.plugin_kernels.megakernel.spec".startswith(exc.name)
-        ):
+        if not exc.name or not installer.startswith(exc.name):
             raise
         return None
-    return providers if hasattr(providers, "DSparkVerification") else None
+    import sglang.kernels.plugin_kernels.megakernel.spec as providers
+
+    return providers
 
 
 _FORWARD_HOOK_INSTALLED = False

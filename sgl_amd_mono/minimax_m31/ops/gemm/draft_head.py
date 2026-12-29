@@ -56,19 +56,13 @@ def mxfp8_gemm_n50016_k6144(
     x: torch.Tensor,
     w_packed: tuple[torch.Tensor, torch.Tensor],
     out: torch.Tensor | None = None,
-    *,
-    row_indices: torch.Tensor | None = None,
-    publish: tuple | None = None,
 ) -> torch.Tensor | None:
-    """Compute out [M, 50016] bf16 = x [M, 6144] bf16 @ W_mx^T (or x[row_indices] published to RowAllToAll)."""
-    assert (row_indices is None) == (publish is None), (
-        "row_indices and publish go together"
-    )
+    """Compute out [M, 50016] bf16 = x [M, 6144] bf16 @ W_mx^T."""
     w_q, w_s = w_packed
-    m = row_indices.numel() if row_indices is not None else x.shape[0]
+    m = x.shape[0]
     if m == 0:
         return out
-    if publish is None and m > MAX_M:
+    if m > MAX_M:
         if out is None:
             out = torch.empty((m, N), dtype=torch.bfloat16, device=x.device)
         for i in range(0, m, MAX_M):
@@ -79,36 +73,16 @@ def mxfp8_gemm_n50016_k6144(
     q_ws, s_ws = preallocate_workspace(m, x.device)
     xq = q_ws[:m]
     xs = s_ws[:m16]
-    quantize_k6144(x, xq, xs, row_indices=row_indices)
+    quantize_k6144(x, xq, xs)
 
     mt, mh, tiles = _tile_cfg(m)
     rows = 16 * mt * mh
     mtiles = (m + rows - 1) // rows
     stream = torch.cuda.current_stream(x.device)
 
-    if publish is not None:
-        pool, slot_bytes, counter, flag = publish
-        exe = compile_mxfp8_gemm_n50016_k6144(mt, mh, tiles, publish=True)
-        run_compiled(
-            exe,
-            xq.data_ptr(),
-            xs.data_ptr(),
-            w_q.data_ptr(),
-            w_s.data_ptr(),
-            pool,
-            m,
-            m16,
-            mtiles,
-            counter,
-            slot_bytes,
-            flag,
-            stream,
-        )
-        return None
-
     if out is None:
         out = torch.empty((m, N), dtype=torch.bfloat16, device=x.device)
-    exe = compile_mxfp8_gemm_n50016_k6144(mt, mh, tiles, publish=False)
+    exe = compile_mxfp8_gemm_n50016_k6144(mt, mh, tiles)
     run_compiled(
         exe,
         xq.data_ptr(),
@@ -124,28 +98,14 @@ def mxfp8_gemm_n50016_k6144(
     return out
 
 
-def warmup_mxfp8_gemm_n50016_k6144(
-    device: torch.device, *, publish: bool = True
-) -> None:
+def warmup_mxfp8_gemm_n50016_k6144(device: torch.device) -> None:
     """Precompile all tile variants before CUDA graph capture."""
     preallocate_workspace(1024, device)
     w_q = torch.zeros((N // 16, K // 128, 16, 128), dtype=torch.uint8, device=device)
     w_s = torch.zeros((N // 16, K4_BLOCKS, 64), dtype=torch.int32, device=device)
-    x = torch.zeros((16, K), dtype=torch.bfloat16, device=device)
     # Representative M values covering every (mt, mh, tiles) bucket
     ms = (7, 28, 42, 56, 70, 84, 112, 128, 160, 192, 224, 384, 448, 512)
-    if publish:
-        max_m = max(ms)
-        slot_bytes = max_m * N * 2
-        pool = torch.empty((2 * slot_bytes,), dtype=torch.uint8, device=device)
-        counter = torch.zeros((1,), dtype=torch.int32, device=device)
-        flag = torch.zeros((16,), dtype=torch.int32, device=device)
-        pub = (pool.data_ptr(), slot_bytes, counter, flag.data_ptr())
-        for m in ms:
-            idx = torch.zeros((m,), dtype=torch.int64, device=device)
-            mxfp8_gemm_n50016_k6144(x, (w_q, w_s), row_indices=idx, publish=pub)
-    else:
-        for m in ms:
-            xm = torch.zeros((m, K), dtype=torch.bfloat16, device=device)
-            mxfp8_gemm_n50016_k6144(xm, (w_q, w_s))
+    for m in ms:
+        x = torch.zeros((m, K), dtype=torch.bfloat16, device=device)
+        mxfp8_gemm_n50016_k6144(x, (w_q, w_s))
     torch.cuda.synchronize(device)

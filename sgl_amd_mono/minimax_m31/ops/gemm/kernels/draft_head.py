@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MXFP8 projection of a draft vocabulary shard with optional IPC publication.
+"""MXFP8 projection of a draft vocabulary shard.
 
 Four waves double-buffer the weights. Eight waves read weights once and
 split activation loads to fit the smaller register budget per wave.
@@ -21,7 +21,6 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common import buffer_ops as bo
 from ...common.device import _acc_read, _cvt_pk_bf16, _pack8
-from ...common.publish import SYS_CM, publish_after_stores
 from ..draft_head_constants import K, N
 from .shared import _lds_ptr, _pin_accumulators, _sb, head_loader
 
@@ -66,9 +65,7 @@ def _ring_depth(mt: int, mh: int, tiles: int) -> int:
 
 
 @functools.cache
-def compile_mxfp8_gemm_n50016_k6144(
-    mt: int, mh: int = 1, tiles: int = 256, publish: bool = False
-):
+def compile_mxfp8_gemm_n50016_k6144(mt: int, mh: int = 1, tiles: int = 256):
     keyed = key_tuple(locals(), SOURCES)
     TILES = tiles
     NRB = G16 // TILES
@@ -100,11 +97,19 @@ def compile_mxfp8_gemm_n50016_k6144(
     class Shared:
         buf: fx.Array[fx.Uint8, LDS, 16]
 
-    name = f"mxfp8_gemm_n50016_k6144_t{TILES}_tm{TM}_r{R}_w{NWT}" + (
-        "_pub" if publish else ""
-    )
+    name = f"mxfp8_gemm_n50016_k6144_t{TILES}_tm{TM}_r{R}_w{NWT}"
 
-    def body(arg_x, arg_xs, arg_w, arg_ws, arg_y, i32_m, i32_m16, i32_mtiles, y_cm):
+    @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
+    def kernel(
+        arg_x: fx.Int64,
+        arg_xs: fx.Int64,
+        arg_w: fx.Int64,
+        arg_ws: fx.Int64,
+        arg_y: fx.Int64,
+        i32_m: fx.Int32,
+        i32_m16: fx.Int32,
+        i32_mtiles: fx.Int32,
+    ):
         tx, bid = fx.thread_idx.x, fx.block_idx.x
         smem = fx.SharedAllocator().allocate(Shared).peek()
         lane = tx % 64
@@ -408,7 +413,6 @@ def compile_mxfp8_gemm_n50016_k6144(
                     yr,
                     (m0 + r) * (N // 2) + (n0 + c) // 2,
                     mask=(r < TM) & (m0 + r < i32_m) & (c < nfrag * 16),
-                    cache_modifier=y_cm,
                 )
         else:
             for i in range_constexpr(NRW):
@@ -425,88 +429,10 @@ def compile_mxfp8_gemm_n50016_k6144(
                         yr,
                         r * (N // 2) + n // 2,
                         mask=(rn < nfrag) & (r < i32_m),
-                        cache_modifier=y_cm,
                     )
 
-    if publish:
-
-        @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
-        def kernel_pub(
-            arg_x: fx.Int64,
-            arg_xs: fx.Int64,
-            arg_w: fx.Int64,
-            arg_ws: fx.Int64,
-            arg_pool: fx.Int64,
-            i32_m: fx.Int32,
-            i32_m16: fx.Int32,
-            i32_mtiles: fx.Int32,
-            counter: fx.Tensor,
-            i64_slot_bytes: fx.Int64,
-            arg_flag: fx.Int64,
-        ):
-            slot = fx.Int32(counter[0]) & 1
-            body(
-                arg_x,
-                arg_xs,
-                arg_w,
-                arg_ws,
-                arg_pool + fx.Int64(slot) * i64_slot_bytes,
-                i32_m,
-                i32_m16,
-                i32_mtiles,
-                SYS_CM,
-            )
-            publish_after_stores(arg_flag, counter, TILES * i32_mtiles)
-
-        @flyc.jit
-        def launch_pub(
-            arg_x: fx.Int64,
-            arg_xs: fx.Int64,
-            arg_w: fx.Int64,
-            arg_ws: fx.Int64,
-            arg_pool: fx.Int64,
-            i32_m: fx.Int32,
-            i32_m16: fx.Int32,
-            i32_mtiles: fx.Int32,
-            counter: fx.Tensor,
-            i64_slot_bytes: fx.Int64,
-            arg_flag: fx.Int64,
-            stream: fx.Stream,
-        ):
-            _ = keyed
-            kernel_pub(
-                arg_x,
-                arg_xs,
-                arg_w,
-                arg_ws,
-                arg_pool,
-                i32_m,
-                i32_m16,
-                i32_mtiles,
-                counter,
-                i64_slot_bytes,
-                arg_flag,
-            ).launch(
-                grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream
-            )
-
-        return launch_pub
-
-    @flyc.kernel(name=name, known_block_size=[64 * NWT, 1, 1])
-    def kernel_plain(
-        arg_x: fx.Int64,
-        arg_xs: fx.Int64,
-        arg_w: fx.Int64,
-        arg_ws: fx.Int64,
-        arg_y: fx.Int64,
-        i32_m: fx.Int32,
-        i32_m16: fx.Int32,
-        i32_mtiles: fx.Int32,
-    ):
-        body(arg_x, arg_xs, arg_w, arg_ws, arg_y, i32_m, i32_m16, i32_mtiles, 0)
-
     @flyc.jit
-    def launch_plain(
+    def launch(
         arg_x: fx.Int64,
         arg_xs: fx.Int64,
         arg_w: fx.Int64,
@@ -518,8 +444,8 @@ def compile_mxfp8_gemm_n50016_k6144(
         stream: fx.Stream,
     ):
         _ = keyed
-        kernel_plain(
-            arg_x, arg_xs, arg_w, arg_ws, arg_y, i32_m, i32_m16, i32_mtiles
-        ).launch(grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream)
+        kernel(arg_x, arg_xs, arg_w, arg_ws, arg_y, i32_m, i32_m16, i32_mtiles).launch(
+            grid=(TILES * i32_mtiles, 1, 1), block=(64 * NWT, 1, 1), stream=stream
+        )
 
-    return launch_plain
+    return launch

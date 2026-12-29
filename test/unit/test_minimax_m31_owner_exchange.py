@@ -8,14 +8,11 @@ import pytest
 pytest.importorskip("flydsl")
 from sgl_amd_mono.minimax_m31.ops.comm import owner_exchange as owner
 from sgl_amd_mono.minimax_m31.ops.comm.sampler_walk import MarkovTP4Walker
-from sgl_amd_mono.minimax_m31.ops.comm.tokens import I64C7AllGather
-from sgl_amd_mono.minimax_m31.ops.comm.verify_exchange import RowAllToAll
 
 
-@pytest.mark.parametrize("cls", [I64C7AllGather, RowAllToAll, MarkovTP4Walker])
-def test_reset_is_collective_and_excludes_failure_record(cls, monkeypatch):
+def test_reset_is_collective_and_excludes_failure_record(monkeypatch):
     events = Mock()
-    obj = object.__new__(cls)
+    obj = object.__new__(MarkovTP4Walker)
     obj.rank, obj.device, obj.group, obj.closed = 2, "cuda:2", "tp4", False
     obj.counter = events.counter
     obj.flags = [1024, 2048, 3072, 4096]

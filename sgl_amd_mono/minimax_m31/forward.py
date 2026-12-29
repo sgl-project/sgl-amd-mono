@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
@@ -324,8 +326,13 @@ class DraftForward(_Forward):
 
     @property
     def draft_sampler(self):
-        owner = getattr(self.model, "_m31_verification", None)
-        return owner.draft_sampler if owner is not None else None
+        if not getattr(self.model, "_m31_draft_ready", False):
+            return None
+        from .serving import draft_sampler
+
+        if not draft_sampler.supports(self.model):
+            return None
+        return partial(draft_sampler.bind, self.model)
 
     def __init__(self, model, hf_config, context):
         from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel

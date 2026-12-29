@@ -28,34 +28,7 @@ SGLANG_READS = {
 
 
 class Logits(LogitsProcessor):
-    """Preserve SRT logprobs, masking and sampling outside owned verify rows."""
-
-    _m31_owner = None
-
-    def _get_logits(
-        self,
-        hidden_states,
-        lm_head,
-        logits_metadata,
-        embedding_bias=None,
-        use_logits_buffer=True,
-    ):
-        if (
-            self._m31_owner is not None
-            and embedding_bias is None
-            and logits_metadata.forward_mode.is_target_verify()
-        ):
-            published = self._m31_owner.publish(hidden_states, lm_head)
-            if published is not None:
-                return published
-        return super()._get_logits(
-            hidden_states, lm_head, logits_metadata, embedding_bias, use_logits_buffer
-        )
-
-    def is_deferred_shard(self, logits):
-        return (
-            self.defer_verify_gather or self._m31_owner is not None
-        ) and logits.shape[-1] < self.vocab_size
+    """Keep SRT's gather, logprobs, masking and sampling around the packed head."""
 
     def _compute_lm_head(
         self, hidden_states, lm_head, embedding_bias=None, *, out=None
