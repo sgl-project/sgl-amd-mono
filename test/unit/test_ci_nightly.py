@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""scripts/ci/report.py: which of a nightly's failures the last one did not have."""
+"""The nightly: which of its failures the last one did not have, the newest image main
+passes each model on (scripts/ci/report.py), and whose turn it is (models.py)."""
 
+import json
+import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/ci"))
-from report import new_failures  # noqa: E402
+import pytest
+
+CI = Path(__file__).resolve().parents[2] / "scripts/ci"
+sys.path.insert(0, str(CI))
+from models import MODELS, NIGHTS_PER_TURN, checks_for, turn  # noqa: E402
+from report import new_failures, passes  # noqa: E402
 
 A, B = "test.e2e.test_x.TestX::test_a", "test.e2e.test_x.TestX::test_b"
 
@@ -98,3 +105,55 @@ def test_the_nightly_and_the_weekly_word_a_gsm8k_loss_alike():
         ),
     )
     assert seen == [(1, 0), (0, 1)]
+
+
+@pytest.mark.parametrize(
+    "states, good",
+    [
+        ({"server-startup": "pass", "kernel-tests": "pass"}, True),
+        ({"server-startup": "pass", "kernel-tests": "fail"}, False),
+        # the image-baked checks test another sgl-amd-mono
+        ({"image-baked-mono-server-startup": "fail", "server-startup": "pass"}, True),
+        # a model CI cannot serve is judged by its kernel tests
+        ({"server-startup": "warn", "kernel-tests": "pass"}, True),
+        ({"server-startup": "warn"}, False),
+        ({"server-startup": "pass", "kernel-tests": "skip"}, True),  # it has none
+        ({"server-startup": "pass", "kernel-tests": "not_run"}, False),
+    ],
+)
+def test_main_passes_on_an_image(states, good):
+    r = {"checks": {k: {"state": s} for k, s in states.items()}}
+    assert passes(r) == good
+    assert not passes({**r, "error": "the job ended before its checks finished"})
+
+
+def test_the_newest_image_main_passes_on_is_kept(tmp_path):
+    def night(day, state):
+        job = tmp_path / "results/glm53"
+        job.mkdir(parents=True, exist_ok=True)
+        r = {"image": f"x-202612{day}", "finished": "x", **check("kernel-tests", state)}
+        (job / "result.json").write_text(json.dumps(r))
+        cmd = [sys.executable, CI / "report.py", "--nightly", "--results", "results"]
+        cmd += ["--known-good", "good.json"]
+        text = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True).stdout
+        return json.loads((tmp_path / "good.json").read_text()), text
+
+    (tmp_path / "good.json").write_text("{")  # not whole
+    assert night(23, "fail")[0] == {}
+    assert night(24, "pass")[0] == {"glm53": "x-20261224"}
+    good, text = night(25, "fail")
+    assert good == {"glm53": "x-20261224"} and "`glm53` 20261224" in text
+
+
+def test_the_other_models_take_turns():
+    turns = [set(turn(n)) for n in range(NIGHTS_PER_TURN)]
+    daily = {k for k, m in MODELS.items() if m.get("nightly")}
+    in_pr_test = {k for k, m in MODELS.items() if m.get("pr", True)}
+    assert set().union(*turns) == in_pr_test - daily
+    assert sum(map(len, turns)) == len(in_pr_test - daily)
+    out = subprocess.run(
+        [sys.executable, CI / "models.py", "nightly"], capture_output=True, check=True
+    ).stdout
+    checks = {x["model"]: x["checks"].split(",") for x in json.loads(out)}
+    others = set(checks) - daily - {"common"}
+    assert others in turns and all(checks[k] == checks_for(k) for k in others)

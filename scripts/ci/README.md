@@ -85,7 +85,7 @@ Nightly CI                   main + the newest SGLang image; a failed check stop
 │    ├─ image-baked-mono-unit-tests .... test/unit/* of the sgl-amd-mono in the image
 │    ├─ unit-tests ..................... test/unit/*
 │    └─ kernel-tests ................... test/kernels/test_guard_*.py, test_compiled_dispatch.py
-└─ nightly (<model>)         deepseek_v41, glm53, qwen38_flash_next
+└─ nightly (<model>)         deepseek_v41, glm53, qwen38_flash_next; two or three others, which run a PR's checks
      ├─ image-baked-mono-server-startup  the server on the sgl-amd-mono in the image
      ├─ server-startup
      ├─ server-tests ................... test/e2e/test_<model>_server.py
@@ -122,7 +122,8 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   `image` pins the SGLang image.
 - **Nightly**: Sunday to Friday, on main and the newest SGLang ROCm image: `common`
   and the models marked `nightly` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3,
-  Qwen3.8-Flash-Next). Its `server-accuracy` runs GSM8K with the monokernels on
+  Qwen3.8-Flash-Next). The PR test's other models take turns, each every four nights,
+  with the checks every PR job has. Its `server-accuracy` runs GSM8K with the monokernels on
   against the monokernel-off reference, which catches a loss from a PR that ran no
   `server-accuracy` (more than 3 changed model packages) or from a new image the
   day it lands. It does not run `server-speed`: that runs on every PR that changes
@@ -152,7 +153,9 @@ check's state, detail and seconds.
 A nightly or weekly report starts with the failures that the last scheduled run did not
 have, then, folded, those it had, with the night they began. A failure is the same one
 while its test fails with an error of the same words; what did not run, or only warns,
-keeps what it had. Each scheduled run hands them on in its `nightly-state` artifact.
+keeps what it had. Then, for each model, the newest image main passes on: that of its
+last nightly job in which no check failed, the image-baked ones aside. Each scheduled run
+hands both on in its `nightly-state` artifact.
 
 Top to bottom: the verdict; one table of every check item (a row a job, then the
 PR's own checks: CODEOWNERS, Doc, New model); **Env**, once and folded; each job's

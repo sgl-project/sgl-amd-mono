@@ -622,6 +622,22 @@ def new_failures(jobs, before, date, url, run):
     return lines, after
 
 
+def handed_on(path):
+    """What the last nightly left in ``path``: {} if nothing yet, or not whole."""
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def passes(r):
+    """Whether main passed every check the job has for the model. (The image-baked
+    checks test another sgl-amd-mono.)"""
+    checks = r.get("checks", {}).items()
+    states = {c["state"] for k, c in checks if not k.startswith("image-baked")}
+    return not r.get("error") and {PASS} <= states <= {PASS, WARN, SKIP}
+
+
 def report(
     title, run_url, jobs, rule_rows=(), run="test", notes=(), urls=None, lead=()
 ):
@@ -707,6 +723,10 @@ def main():
         "--failures",
         help="nightly: what failed at the last report (JSON); updated with tonight's",
     )
+    ap.add_argument(
+        "--known-good",
+        help="nightly: {model: the newest image main passes on}; updated with tonight's",
+    )
     ap.add_argument("--date", default="", help="nightly: the day the run started")
     ap.add_argument("--model", help="judge one model only (its job's status)")
     ap.add_argument("--run-url", default="")
@@ -745,13 +765,15 @@ def main():
             ]
         lead = []
         if args.failures:
-            kept = Path(args.failures)
-            try:
-                before = json.loads(kept.read_text())
-            except (OSError, ValueError):  # none yet, or not whole: the report goes on
-                before = {}
+            before = handed_on(args.failures)
             lead, after = new_failures(jobs, before, args.date, args.run_url, run)
-            kept.write_text(json.dumps(after, indent=1))
+            Path(args.failures).write_text(json.dumps(after, indent=1))
+        if args.known_good:
+            good = handed_on(args.known_good)
+            good |= {k: r["image"] for k, r, _ in jobs if k != "common" and passes(r)}
+            Path(args.known_good).write_text(json.dumps(good, indent=1))
+            images = ", ".join(f"`{k}` {i[-8:]}" for k, i in sorted(good.items()))
+            lead += [f"The newest image main passes on: {images or 'none yet'}.", ""]
         overall, text = report(
             args.title,
             args.run_url,
