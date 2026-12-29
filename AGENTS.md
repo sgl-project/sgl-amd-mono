@@ -63,12 +63,21 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   run a whole layer as one).
 - The HIP device runtime every model shares is `common/`: the guard
   (`guard.py`), epochs, the mailbox and synchronization (`sync.py`), peer memory
-  (`peer.py`), the plan and kernel cache key (`plan.py`), timeline stamps.
+  (`peer.py`), the plan and kernel cache key (`plan.py`), timeline stamps. Put
+  shared setup helpers (FlyDSL cache setup, test-hook parsing, SGLang version
+  compatibility) in `common/` instead of copy-pasting them into model packages.
+- Keep `sgl_amd_mono/__init__.py` pure plugin registration. Do not add
+  model-specific resolution logic or monkey-patches to `__init__.py`.
+- Keep `[project].dependencies` empty (`[]`) in `pyproject.toml`. SGLang,
+  `torch`, `aiter`, and `flydsl` come from SGLang's ROCm image; hard-pinning
+  them breaks offline or CPU installs and PEP 440 `.dev*` ROCm wheels. Check
+  FlyDSL capabilities at runtime if a kernel requires a newer build.
 - **ISA directories do not overlap.** A file under `gfx950/` does not branch on
-  another ISA or import from `gfx1250/`. When a new ISA needs a kernel another
-  has, copy it and change the copy, so each can be tuned or removed alone; the
-  model picks the directory once, from `common/arch.py`. A few Muse Spark files
-  still branch on `GFX1250`; do not add more.
+  another ISA or import from `gfx1250/` (and vice versa). When a new ISA needs
+  a kernel another has, copy it and change the copy, so each can be tuned or
+  removed alone; the model picks the directory once, from `common/arch.py`.
+  `scripts/lint/check_repo_hygiene.py` enforces this with a shrink-only legacy
+  baseline for the remaining Muse Spark files; do not add new cross-ISA imports.
 - **A second implementation is a package of its own.** It lives in
   `sgl_amd_mono/<model>/<name>/` (its `spec.py` and its ISA directories) and is
   registered in `IMPLEMENTATIONS[<name>]`. Its spec has its own name, widths and
@@ -76,10 +85,12 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   `weights.py`, `check.py`) but not the other implementation's kernels: as with
   ISA directories, copy a kernel rather than import it. Moving a model's default
   to another implementation is a change of its path in `SPECS`.
-- Do not patch SGLang internals from this package. To replace an SGLang op from
-  the plugin, check the first call against SGLang's bit for bit, agree on the
-  verdict across ranks, and keep SGLang's op where they disagree
-  (`deepseek_v41/glue/` is the reference).
+- Do not monkey-patch SGLang internals with raw `setattr`. Use SGLang's explicit
+  plugin interfaces (the model-forward / megakernel provider hooks such as
+  `wrap_attention_backend`, `KVPoolLayout`, `DSparkVerification`, and
+  `ProviderBinding.select`/`resolve`). When an early pre-model intercept is
+  unavoidable (for example selecting a loader subclass before weight loading),
+  register it through SGLang's tracked `HookRegistry` (`@plugin_hook`).
 
 ### The SGLang contract
 
@@ -114,27 +125,48 @@ never the subset a benchmark used.
   medium ones, stock kernels beyond. A width where the launch loses to stock is
   not in the spec's widths.
 
+- **Exact architecture gates.** Match exact ISA strings (`== "gfx950"`,
+  `== "gfx1250"`), never substring checks (`"gfx95"`, `"gfx12"`) or open-ended
+  range arithmetic.
+- **No hot-path over-defense or silent swallows.** Validate weight and buffer
+  contracts once at load or inside the kernel launcher, not by repeating
+  redundant `dtype`, `device`, `is_contiguous`, or `shape` checks on every step.
+  Never swallow errors in `except Exception: pass`, `except Exception: return None`,
+  or bare `except:` (and never catch `BaseException` around collectives).
+
 Never fall back silently, and never return tokens from a failed step.
 
 ### Environment variables
 
-The aim is that a user turns the monokernels on with `--enable-amd-monokernel`
-and needs no other setting.
+The aim is that a user enables the plugin with its CLI flag and needs no extra
+environment variables. Follow SGLang's minimal env-var policy:
 
-- Do not add an environment variable that would always be set the same way. If
-  the new path should always run, make it the only path and delete the old one.
-- Remove the debug and A/B switches you used while developing before the PR
-  merges. Values found by a tuning sweep become constants or per-shape tables.
-- A test hook enables test-only behavior; serving never sets it. The shared ones
-  are `SGLANG_AMD_MONO_CHECK` (each covered layer against SGLang's own, eager
-  only), `SGLANG_AMD_MONO_FAULT_INJECT` (a stalled wait, for the fail-stop
-  tests) and `SGLANG_AMD_MONO_TIMELINE` (per-workgroup stage stamps). New ones
-  take the `SGLANG_AMD_MONO_` prefix.
-- If the model needs an SGLang or AITER environment variable, declare it in the
-  spec's `Requirements` so that startup names it when it is missing.
+- **No new environment variables, kill switches, or SKU toggles.** Do not add
+  `SGLANG_DISABLE_*` switches, SKU-specific flags (`_MI350_`, `_MI355_`,
+  `_GFX950_`), or unreleased compatibility aliases. Enable safe paths
+  automatically from exact GPU ISA, tensor layout, shape, and measured winning
+  widths.
+- **Remove development and A/B switches before merge.** Values found by a tuning
+  sweep become constants or per-shape tables. If a new path wins, make it the
+  only path and delete the old one.
+- **No raw `os.environ` / `os.getenv` reads of SGLang settings.** Read SGLang
+  settings through `sglang.srt.environ.envs` or declare them in the spec's
+  `Requirements` so startup names them when missing. Never read legacy `SGL_*`
+  names.
+- **No runtime or import-time env mutation.** Do not write
+  `os.environ[...] = ...`, `os.environ.setdefault(...)`, or
+  `envs.<NAME>.set(...)` in model code or global hooks.
+- **Approved shared hooks only.** Serving never sets test hooks. The approved
+  shared variables are `SGLANG_AMD_MONO_CHECK` (per-layer eager check),
+  `SGLANG_AMD_MONO_FAULT_INJECT` (stalled-wait fail-stop tests),
+  `SGLANG_AMD_MONO_TIMELINE` (per-workgroup stage stamps),
+  `SGLANG_AMD_MONO_ROCM_LLVM` (override compiler toolchain), and read-only
+  `FLYDSL_RUNTIME_CACHE_DIR`.
 
-Many existing variables are tuning switches left from development. They are
-being cleaned up; do not add more like them.
+`scripts/lint/check_env_vars.py` (run by `pre-commit` and Lint CI) enforces this
+policy against a shrink-only legacy baseline (`scripts/lint/env_vars_baseline.json`).
+New reads or writes outside the approved set fail lint; when you delete a legacy
+switch, remove its baseline entry in the same PR.
 
 ### Invariants
 
@@ -165,9 +197,13 @@ A reviewer checks each of these on every kernel PR:
 
 ### Code style
 
-- New source files start with the SPDX header used across the package.
+- New source files start with `# SPDX-License-Identifier: Apache-2.0`
+  (checked by `scripts/lint/check_repo_hygiene.py`).
 - Comments state what the code cannot show: layouts shared with a kernel, units,
   where a constant came from. History and measurements belong in the PR.
+- No commented-out code, bare `except:`, unused imports, useless expressions, or
+  duplicate/stray string literals (checked by `ruff` and
+  `scripts/lint/check_repo_hygiene.py`).
 
 ## 2. Contribution guide
 
@@ -201,9 +237,11 @@ A reviewer checks each of these on every kernel PR:
   forward code changes, give accuracy results with the monokernels on and off on
   the same server, and per-user decode speed on and off, including past the
   largest width.
-- Keep PRs small. Port each change onto current `main` and measure it alone
-  there; numbers from another stack stay with that stack. Keep enabling a TP
-  size or a model separate from a speed change.
+- Keep PRs small and single-concern. Do not piggyback unrelated model or test
+  fixes in the same PR, and split integration scaffolding from large kernel or
+  operator drops so diffs stay reviewable. Port each change onto current `main`
+  and measure it alone there; numbers from another stack stay with that stack.
+  Keep enabling a TP size or a model separate from a speed change.
 - A new model adds, in the same PR: its entries in `SPECS`, its unit, kernel and
   serving tests and its recipe under `test/e2e/`, its entry in
   `scripts/ci/models.py`, a `README.md` in its package, one row in the README's
