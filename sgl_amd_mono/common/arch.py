@@ -21,7 +21,11 @@ def _device():
 
         if torch.cuda.is_available() and torch.version.hip:
             return torch.cuda.get_device_properties(torch.cuda.current_device())
-    except Exception:  # no torch, no device: the overrides decide
+    except (
+        ImportError,
+        RuntimeError,
+        AttributeError,
+    ):  # no torch, no device: overrides decide
         pass
     return None
 

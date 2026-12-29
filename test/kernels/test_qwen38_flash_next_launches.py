@@ -211,10 +211,11 @@ def embedding() -> torch.Tensor:
 
 
 def _compile(key) -> None:
+    from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
     from sgl_amd_mono.common.precompile import compile_only
-    from sgl_amd_mono.qwen38_flash_next.gfx950 import kernel, runner
+    from sgl_amd_mono.qwen38_flash_next.gfx950 import kernel
 
-    runner.ensure_writable_flydsl_cache()
+    ensure_writable_flydsl_cache()
     compile_only(kernel.build_qwen38_flash_next_kernel(key))
 
 

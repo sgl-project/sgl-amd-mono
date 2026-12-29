@@ -206,44 +206,11 @@
     ]
   },
   "writes": {
-    "sgl_amd_mono/deepseek_v4/gfx950/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/deepseek_v41/gfx950/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/glm53/gfx950/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/glm53_flash/gfx950/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/minimax_m31/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/muse_spark/gfx1250/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/muse_spark/gfx950/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
     "sgl_amd_mono/muse_spark/spec.py": [
       "SGLANG_AMD_MONO_K3_WAVE"
     ],
-    "sgl_amd_mono/qwen35_a17b/fp8/gfx950/barrier.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
     "sgl_amd_mono/qwen35_a17b/fp8/gfx950/gemv.py": [
       "SGLANG_ROCM_SMALLM_FP8_BS"
-    ],
-    "sgl_amd_mono/qwen38_a95b_mxfp4/spec.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/qwen38_flash_next/gfx950/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
-    ],
-    "sgl_amd_mono/qwen4_35b_a3b/gfx950/runner.py": [
-      "FLYDSL_RUNTIME_CACHE_DIR"
     ]
   }
 }

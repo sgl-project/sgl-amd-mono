@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Device address and size of a loaded GPU kernel's code, by symbol name, through ROCr's loader extension
 (each loaded code object kept in memory: its ELF symbol table + the load delta). The layer launch's code
 prefetch reads its table (layer.prefetch_code)."""
@@ -75,7 +76,7 @@ def all_kernels():
             elf = ctypes.string_at(base.value, size.value)
             for n, (v, sz) in _elf_funcs(elf).items():
                 found.setdefault(n, []).append((v + delta.value, sz))
-        except Exception:
+        except (struct.error, ValueError, UnicodeDecodeError, IndexError):
             pass
         return 0
 

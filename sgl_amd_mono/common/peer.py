@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Symmetric peer memory for in-kernel TP collectives, through this process's HIP runtime.
 
 ``create_shared_buffer`` supports only CUDA. Construction is collective, and all

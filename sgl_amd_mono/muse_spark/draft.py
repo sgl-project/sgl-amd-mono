@@ -243,14 +243,14 @@ class DraftRunner:
 
     def __init__(self, layers, rank: int, npes: int, cpu_group, device, w_final=None):
         from sgl_amd_mono.common import guard
+        from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
         from sgl_amd_mono.common.peer import PeerBuffer
 
         D = _k("draft_mlp")
         MAX_TOKENS = _k("config").MAX_TOKENS
         scratch_bytes = _k("layout").scratch_bytes
-        _ensure_writable_flydsl_cache = _k("runner")._ensure_writable_flydsl_cache
 
-        _ensure_writable_flydsl_cache()
+        ensure_writable_flydsl_cache()
         self.views = [_mlp_views(layer) for layer in layers]
         self.w_final = w_final
         self.rank, self.npes, self.device = rank, npes, torch.device(device)

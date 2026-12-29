@@ -46,6 +46,7 @@ ALLOWED_SHARED_READS = frozenset(
 # Approved common/ runtime env mutations (toolchain/cache/compile-only wrappers).
 ALLOWED_COMMON_WRITES: dict[str, frozenset[str]] = {
     "sgl_amd_mono/common/arch.py": frozenset({"LLVM_GFX1250_ANY_XNACK_CODEGEN"}),
+    "sgl_amd_mono/common/cache.py": frozenset({"FLYDSL_RUNTIME_CACHE_DIR"}),
     "sgl_amd_mono/common/hip_ext.py": frozenset({"PYTORCH_ROCM_ARCH"}),
     "sgl_amd_mono/common/precompile.py": frozenset({"COMPILE_ONLY"}),
     "sgl_amd_mono/common/rocm_codegen.py": frozenset({"FLYDSL_COMPILE_LLVM_DIR"}),
