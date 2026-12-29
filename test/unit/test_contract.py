@@ -1,22 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify every SGLang import and SGLANG_READS contract on CPU without importing SGLang.
 
-Two static AST checks run against the installed SGLang source tree:
-
-1. ``test_every_sglang_import_resolves``: checks every ``import sglang...`` and
-   ``from sglang... import ...`` across ``sgl_amd_mono/`` directly against
-   SGLang's module tree and module-level exports (supporting ``try/except
-   ImportError|ModuleNotFoundError`` version-fallback blocks). Direct imports
-   do not need to be duplicated in ``SGLANG_READS``.
-2. ``test_sglang_provides_what_the_plugin_reads``: checks every explicit
-   ``SGLANG_READS`` entry (non-import attribute reads, parameters ``f(p)`` /
-   ``C.f(p)``, class-scoped attributes ``C.attr``, and string literals ``"x"``).
-   Moved files are listed newest first as ``"new.py|old.py"``.
+Runs two static AST checks against the installed SGLang source tree:
+``test_every_sglang_import_resolves`` checks direct ``sglang.*`` imports against
+SGLang's module tree and module-level exports (including ``try/except
+ImportError`` version fallbacks); ``test_sglang_provides_what_the_plugin_reads``
+checks explicit ``SGLANG_READS`` entries (``C.attr``, ``f(p)``, ``C.f(p)``,
+``"x"``, and ``"new.py|old.py"`` paths).
 """
 
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
@@ -28,9 +24,8 @@ import sgl_amd_mono
 # Inspect SGLang's source without importing SGLang and its runtime dependencies.
 ROOT = Path(find_spec("sglang").origin).resolve().parent
 PACKAGE = Path(sgl_amd_mono.__file__).resolve().parent
-EXCLUDED_PREFIXES = ("sgl_amd_mono/muse_spark/muse_tlx/kernels/",)
 
-_LAZY_TABLES = frozenset({"__all__", "_LAZY_EXPORTS", "_LAZY_IMPORTS", "_EXPORTS"})
+_LAZY_EXPORT_MAPS = frozenset({"_LAZY_EXPORTS", "_LAZY_IMPORTS", "_EXPORTS"})
 
 
 @lru_cache(maxsize=None)
@@ -38,8 +33,18 @@ def _tree(path: Path) -> ast.Module:
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
+def _iter_assign_targets(target: ast.expr) -> Iterator[ast.expr]:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            yield from _iter_assign_targets(element)
+    elif isinstance(target, ast.Starred):
+        yield from _iter_assign_targets(target.value)
+    else:
+        yield target
+
+
 def _files(pattern: str, root: Path = ROOT) -> list[Path]:
-    """The files a ``SGLANG_READS`` key names: its first alternative that exists."""
+    """Return the first existing file alternative named by a ``SGLANG_READS`` key."""
     for alternative in pattern.split("|"):
         files = sorted(root.glob(alternative))
         if files:
@@ -47,14 +52,18 @@ def _files(pattern: str, root: Path = ROOT) -> list[Path]:
     return []
 
 
-def _resolve_module_file(mod: str, root: Path = ROOT) -> Path | None:
+def _resolve_module_file(module_name: str, root: Path = ROOT) -> Path | None:
     """Resolve ``sglang[.a.b]`` to ``<root>/a/b.py`` or ``<root>/a/b/__init__.py``."""
-    if mod != "sglang" and not mod.startswith("sglang."):
+    if module_name != "sglang" and not module_name.startswith("sglang."):
         return None
-    sub = mod[len("sglang.") :].replace(".", "/") if mod.startswith("sglang.") else ""
+    subpath = (
+        module_name[len("sglang.") :].replace(".", "/")
+        if module_name.startswith("sglang.")
+        else ""
+    )
     candidates = (
-        (root / f"{sub}.py", root / sub / "__init__.py")
-        if sub
+        (root / f"{subpath}.py", root / subpath / "__init__.py")
+        if subpath
         else (root / "__init__.py",)
     )
     for candidate in candidates:
@@ -65,45 +74,47 @@ def _resolve_module_file(mod: str, root: Path = ROOT) -> Path | None:
 
 @lru_cache(maxsize=None)
 def _module_exports(path: Path) -> tuple[frozenset[str], bool]:
-    """Module-level exported names of ``path``, plus whether dynamic exports exist.
+    """Return module-level exported names of ``path`` and whether exports are dynamic.
 
-    Only collects module-scope definitions, assignments, imports, and explicit
-    lazy-export tables (never local variables inside function bodies).
+    Collects module-scope definitions, assignments, imports, ``__all__``, and
+    explicit lazy-export maps without descending into function locals.
     """
     tree = _tree(path)
     names: set[str] = set()
     has_star = False
     has_getattr = False
-    has_lazy_table = False
+    has_lazy_map = False
 
     def collect_stmts(stmts: list[ast.stmt]) -> None:
-        nonlocal has_star, has_getattr, has_lazy_table
+        nonlocal has_star, has_getattr, has_lazy_map
         for node in stmts:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 names.add(node.name)
                 if isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
                     has_getattr = True
-                    for sub in ast.walk(node):
-                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            names.add(sub.value)
+                    for child in ast.walk(node):
+                        if isinstance(child, ast.Constant) and isinstance(
+                            child.value, str
+                        ):
+                            names.add(child.value)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 targets = (
                     node.targets if isinstance(node, ast.Assign) else [node.target]
                 )
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        names.add(target.id)
-                        if target.id in _LAZY_TABLES and node.value is not None:
-                            has_lazy_table = True
-                            for sub in ast.walk(node.value):
-                                if isinstance(sub, ast.Constant) and isinstance(
-                                    sub.value, str
-                                ):
-                                    names.add(sub.value)
-                    elif isinstance(target, (ast.Tuple, ast.List)):
-                        for elt in target.elts:
-                            if isinstance(elt, ast.Name):
-                                names.add(elt.id)
+                for raw_target in targets:
+                    for target in _iter_assign_targets(raw_target):
+                        if isinstance(target, ast.Name):
+                            names.add(target.id)
+                            if (
+                                target.id in _LAZY_EXPORT_MAPS or target.id == "__all__"
+                            ) and node.value is not None:
+                                if target.id in _LAZY_EXPORT_MAPS:
+                                    has_lazy_map = True
+                                for child in ast.walk(node.value):
+                                    if isinstance(child, ast.Constant) and isinstance(
+                                        child.value, str
+                                    ):
+                                        names.add(child.value)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     names.add((alias.asname or alias.name).split(".")[0])
@@ -115,16 +126,16 @@ def _module_exports(path: Path) -> tuple[frozenset[str], bool]:
                         names.add(alias.asname or alias.name)
             elif isinstance(node, (ast.If, ast.Try, ast.With, ast.For)):
                 for attr in ("body", "orelse", "finalbody"):
-                    sub_stmts = getattr(node, attr, None)
-                    if isinstance(sub_stmts, list):
-                        collect_stmts(sub_stmts)
+                    branch_stmts = getattr(node, attr, None)
+                    if isinstance(branch_stmts, list):
+                        collect_stmts(branch_stmts)
                 if isinstance(node, ast.Try):
                     for handler in node.handlers:
                         collect_stmts(handler.body)
 
     collect_stmts(tree.body)
-    # A module with __getattr__ and no static lazy-export table resolves names dynamically.
-    is_dynamic = has_star or (has_getattr and not has_lazy_table)
+    # __getattr__ without an explicit lazy-export map resolves names dynamically.
+    is_dynamic = has_star or (has_getattr and not has_lazy_map)
     return frozenset(names), is_dynamic
 
 
@@ -135,9 +146,9 @@ def _is_import_error_handler(handler: ast.ExceptHandler) -> bool:
         return handler.type.id in ("ImportError", "ModuleNotFoundError")
     if isinstance(handler.type, ast.Tuple):
         return any(
-            isinstance(elt, ast.Name)
-            and elt.id in ("ImportError", "ModuleNotFoundError")
-            for elt in handler.type.elts
+            isinstance(element, ast.Name)
+            and element.id in ("ImportError", "ModuleNotFoundError")
+            for element in handler.type.elts
         )
     return False
 
@@ -147,7 +158,8 @@ def _sglang_import_nodes(stmts: list[ast.stmt]) -> list[ast.Import | ast.ImportF
     for stmt in stmts:
         for node in ast.walk(stmt):
             if isinstance(node, ast.Import) and any(
-                a.name == "sglang" or a.name.startswith("sglang.") for a in node.names
+                alias.name == "sglang" or alias.name.startswith("sglang.")
+                for alias in node.names
             ):
                 found.append(node)
             elif (
@@ -174,18 +186,18 @@ def _check_import_node(node: ast.Import | ast.ImportFrom, root: Path) -> list[st
         and node.module is not None
         and (node.module == "sglang" or node.module.startswith("sglang."))
     ):
-        mod = node.module
-        mod_file = _resolve_module_file(mod, root)
-        if mod_file is None:
-            return [f"missing module {mod!r}"]
-        exports, is_dynamic = _module_exports(mod_file)
+        module_name = node.module
+        module_file = _resolve_module_file(module_name, root)
+        if module_file is None:
+            return [f"missing module {module_name!r}"]
+        exports, is_dynamic = _module_exports(module_file)
         for alias in node.names:
             if alias.name == "*":
                 continue
-            if _resolve_module_file(f"{mod}.{alias.name}", root) is not None:
+            if _resolve_module_file(f"{module_name}.{alias.name}", root) is not None:
                 continue
             if alias.name not in exports and not is_dynamic:
-                errors.append(f"{mod} does not export {alias.name!r}")
+                errors.append(f"{module_name} does not export {alias.name!r}")
     return errors
 
 
@@ -196,46 +208,52 @@ def check_sglang_imports(path: Path, root: Path = ROOT) -> list[str]:
     def walk_stmts(stmts: list[ast.stmt]) -> list[str]:
         errors: list[str] = []
         for node in stmts:
-            if isinstance(node, ast.Try) and any(
-                _is_import_error_handler(h) for h in node.handlers
-            ):
-                try_imports = _sglang_import_nodes(node.body)
-                if try_imports:
-                    try_errs = [
-                        e for imp in try_imports for e in _check_import_node(imp, root)
-                    ]
-                    if not try_errs:
-                        continue
-                    fb_handlers = [
-                        h for h in node.handlers if _is_import_error_handler(h)
-                    ]
-                    fb_imports = [
-                        imp for h in fb_handlers for imp in _sglang_import_nodes(h.body)
-                    ]
-                    if not fb_imports:
-                        # Optional version probe (except ImportError: return/None).
-                        continue
-                    fb_errs = [
-                        e for imp in fb_imports for e in _check_import_node(imp, root)
-                    ]
-                    if not fb_errs:
-                        continue
-                    errors.append(
-                        f"line {node.lineno}: all import branches failed "
-                        f"(try: {try_errs}; fallback: {fb_errs})"
-                    )
-                    continue
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.Try):
+                import_handlers = [
+                    handler
+                    for handler in node.handlers
+                    if _is_import_error_handler(handler)
+                ]
+                other_handlers = [
+                    handler
+                    for handler in node.handlers
+                    if not _is_import_error_handler(handler)
+                ]
+                fallback_handlers = [
+                    handler
+                    for handler in import_handlers
+                    if _sglang_import_nodes(handler.body)
+                ]
+                if fallback_handlers and _sglang_import_nodes(node.body):
+                    try_errors = walk_stmts(node.body)
+                    if try_errors:
+                        fallback_errors = [
+                            walk_stmts(handler.body) for handler in fallback_handlers
+                        ]
+                        if all(fallback_errors):
+                            errors.append(
+                                f"line {node.lineno}: all import branches failed "
+                                f"(try: {try_errors}; fallback: {fallback_errors})"
+                            )
+                    for handler in import_handlers:
+                        if handler not in fallback_handlers:
+                            errors.extend(walk_stmts(handler.body))
+                else:
+                    errors.extend(walk_stmts(node.body))
+                    for handler in import_handlers:
+                        errors.extend(walk_stmts(handler.body))
+                for handler in other_handlers:
+                    errors.extend(walk_stmts(handler.body))
+                errors.extend(walk_stmts(node.orelse))
+                errors.extend(walk_stmts(node.finalbody))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 for err in _check_import_node(node, root):
                     errors.append(f"line {node.lineno}: {err}")
             else:
                 for attr in ("body", "orelse", "finalbody"):
-                    sub = getattr(node, attr, None)
-                    if isinstance(sub, list):
-                        errors.extend(walk_stmts(sub))
-                if isinstance(node, ast.Try):
-                    for handler in node.handlers:
-                        errors.extend(walk_stmts(handler.body))
+                    branch_stmts = getattr(node, attr, None)
+                    if isinstance(branch_stmts, list):
+                        errors.extend(walk_stmts(branch_stmts))
         return errors
 
     return walk_stmts(tree.body)
@@ -243,72 +261,78 @@ def check_sglang_imports(path: Path, root: Path = ROOT) -> list[str]:
 
 @lru_cache(maxsize=None)
 def _provided(path: Path) -> frozenset[str]:
-    """What a source file provides: definitions, assignment targets, imported names,
-    class-scoped attributes ``C.attr``, parameters ``f(p)`` / ``C.f(p)``, and
-    string literals ``"x"``."""
+    """Return every symbol, class-scoped ``C.attr``, param ``f(p)``/``C.f(p)``,
+    and string literal ``"x"`` provided by ``path``."""
     names: set[str] = set()
     for node in ast.walk(_tree(path)):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
             if not isinstance(node, ast.ClassDef):
                 params = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
-                names.update(f"{node.name}({p.arg})" for p in params)
+                names.update(f"{node.name}({param.arg})" for param in params)
             else:
                 cls_name = node.name
-                for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        names.add(f"{cls_name}.{item.name}")
-                        args = (
-                            item.args.posonlyargs
-                            + item.args.args
-                            + item.args.kwonlyargs
+                for member in node.body:
+                    if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        names.add(f"{cls_name}.{member.name}")
+                        params = (
+                            member.args.posonlyargs
+                            + member.args.args
+                            + member.args.kwonlyargs
                         )
-                        names.update(f"{cls_name}.{item.name}({a.arg})" for a in args)
-                        for sub in ast.walk(item):
+                        names.update(
+                            f"{cls_name}.{member.name}({param.arg})" for param in params
+                        )
+                        for child in ast.walk(member):
                             if isinstance(
-                                sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)
+                                child, (ast.Assign, ast.AnnAssign, ast.AugAssign)
                             ):
                                 targets = (
-                                    sub.targets
-                                    if isinstance(sub, ast.Assign)
-                                    else [sub.target]
+                                    child.targets
+                                    if isinstance(child, ast.Assign)
+                                    else [child.target]
                                 )
-                                for tgt in targets:
-                                    if (
-                                        isinstance(tgt, ast.Attribute)
-                                        and isinstance(tgt.value, ast.Name)
-                                        and tgt.value.id in ("self", "cls")
-                                    ):
-                                        names.add(f"{cls_name}.{tgt.attr}")
-                    elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+                                for raw_target in targets:
+                                    for target in _iter_assign_targets(raw_target):
+                                        if (
+                                            isinstance(target, ast.Attribute)
+                                            and isinstance(target.value, ast.Name)
+                                            and target.value.id in ("self", "cls")
+                                        ):
+                                            names.add(f"{cls_name}.{target.attr}")
+                    elif isinstance(member, (ast.Assign, ast.AnnAssign)):
                         targets = (
-                            item.targets
-                            if isinstance(item, ast.Assign)
-                            else [item.target]
+                            member.targets
+                            if isinstance(member, ast.Assign)
+                            else [member.target]
                         )
-                        for tgt in targets:
-                            if isinstance(tgt, ast.Name):
-                                names.add(f"{cls_name}.{tgt.id}")
+                        for raw_target in targets:
+                            for target in _iter_assign_targets(raw_target):
+                                if isinstance(target, ast.Name):
+                                    names.add(f"{cls_name}.{target.id}")
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                for t in ast.walk(target):
-                    if isinstance(t, ast.Name):
-                        names.add(t.id)
-                    elif isinstance(t, ast.Attribute):
-                        names.add(t.attr)
+            for raw_target in targets:
+                for child in ast.walk(raw_target):
+                    if isinstance(child, ast.Name):
+                        names.add(child.id)
+                    elif isinstance(child, ast.Attribute):
+                        names.add(child.attr)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            names.update((a.asname or a.name).split(".")[0] for a in node.names)
+            names.update(
+                (alias.asname or alias.name).split(".")[0] for alias in node.names
+            )
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             names.add(f'"{node.value}"')
     return frozenset(names)
 
 
 def _declared(path: Path) -> dict:
-    """The module's ``SGLANG_READS``, or {} without one."""
+    """Return the module's ``SGLANG_READS`` dict, or ``{}`` without one."""
     for node in _tree(path).body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "SGLANG_READS" for t in node.targets
+            isinstance(target, ast.Name) and target.id == "SGLANG_READS"
+            for target in node.targets
         ):
             return ast.literal_eval(node.value)
     return {}
@@ -323,24 +347,22 @@ def check_declared_reads(path: Path, root: Path = ROOT) -> list[str]:
             missing.append(f"no file matches {pattern}")
             continue
         provided = frozenset().union(*map(_provided, files))
-        missing.extend(f"{pattern}: {n}" for n in names if n not in provided)
+        missing.extend(f"{pattern}: {name}" for name in names if name not in provided)
     return missing
 
 
 def _iter_package_files() -> list[Path]:
-    out = []
-    for path in sorted(PACKAGE.rglob("*.py")):
-        if "__pycache__" in path.parts:
-            continue
-        rel = path.relative_to(PACKAGE.parent).as_posix()
-        if any(rel.startswith(prefix) for prefix in EXCLUDED_PREFIXES):
-            continue
-        out.append(path)
-    return out
+    return [
+        path
+        for path in sorted(PACKAGE.rglob("*.py"))
+        if "__pycache__" not in path.parts
+    ]
 
 
-IMPORTERS = [p for p in _iter_package_files() if _sglang_import_nodes(_tree(p).body)]
-READERS = [p for p in _iter_package_files() if _declared(p)]
+IMPORTERS = [
+    path for path in _iter_package_files() if _sglang_import_nodes(_tree(path).body)
+]
+READERS = [path for path in _iter_package_files() if _declared(path)]
 
 
 def _id(path: Path) -> str:
