@@ -91,14 +91,17 @@ SGLANG_USE_AITER=1 sglang serve \
   --speculative-use-block-verification --model-forward-backend mono
 ```
 
-Omit the speculative flags for ordinary decoding. Mono runs the target and
-draft layer loops, including the target verification forward. Both use the
-loaded SGLang attention and expert modules. SGLang handles graph replay,
-KV allocation, sampling and DSpark acceptance.
+With DSpark-7 and block verification, Mono prepares the Quark projections
+and MXFP4 experts before serving. The target uses packed NVFP4 KV and index
+pages of 128 tokens. The draft has its own FP8 E4M3 cache. SGLang allocates
+the slots, captures the transformer body and handles sampling and acceptance.
+Use `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8` to keep the ordinary SGLang
+weight and cache layouts. Omit the speculative flags for ordinary decoding.
 
-The default Quark path uses SGLang’s FP8 cache. To use the packed target
-cache with DSpark, set `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=nvfp4` and add
-`--page-size 128`. The draft cache stays FP8.
+The [serving code](sgl_amd_mono/minimax_m31/serving) calls the
+[model-local operators](sgl_amd_mono/minimax_m31/ops) directly. An optional
+fusion can decline a shape before it writes output. Once the loader packs
+weights, a missing required operator or layout mismatch stops startup.
 
 ## Repository structure
 

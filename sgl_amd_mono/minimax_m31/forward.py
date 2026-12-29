@@ -61,7 +61,7 @@ SGLANG_READS = {
     "srt/models/dspark.py": ("forward_embed",),
     "srt/layers/logits_processor.py": ("LogitsProcessorOutput",),
     "srt/layers/aux_hidden_states.py": ("AuxHiddenStateList", "capture"),
-    "srt/runtime_context.py": ("get_spec",),
+    "srt/runtime_context.py": ("get_context", "get_spec"),
 }
 
 
@@ -114,11 +114,20 @@ def model_disable_reasons(model, hf_config):
     return reasons
 
 
+def _packed_requested():
+    from sglang.srt.runtime_context import get_context, get_spec
+
+    fmt = _cache_format()
+    return fmt == "nvfp4" or (
+        fmt == "auto"
+        and get_context().is_config_namespace_published("spec")
+        and get_spec().speculative_algorithm == "DSPARK"
+    )
+
+
 def model_class(cls, *, draft):
     """Choose the checkpoint loader once, before any weight conversion."""
-    from sglang.srt.runtime_context import get_spec
-
-    if get_spec().speculative_algorithm != "DSPARK" or _cache_format() == "fp8":
+    if not _packed_requested():
         return cls
     if draft:
         from .serving.draft import DraftModel
@@ -270,6 +279,8 @@ class DraftForward:
 
         if not isinstance(model, DSparkMiniMaxDraftModel):
             raise ValueError(f"unexpected DSpark draft {type(model).__name__}")
+        if _packed_requested() and not getattr(model, "_m31_draft_ready", False):
+            raise RuntimeError("the packed MiniMax draft loader was not installed")
         self.model = model
 
     def prepare(self, *, token_to_kv_pool, req_to_token_pool, attn_backend):
@@ -327,7 +338,7 @@ def build(model, hf_config, context):
         built.pool_layout = packed_layout(hf_config)
         built.wrap_attention_backend = wrap
         built.dspark_runtime = "sgl_amd_mono.minimax_m31.serving.runtime:DSparkRuntime"
-    elif _cache_format() == "nvfp4":
+    elif _packed_requested():
         raise RuntimeError("the packed MiniMax checkpoint loader was not installed")
     return built
 
