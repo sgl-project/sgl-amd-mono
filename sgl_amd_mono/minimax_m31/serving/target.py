@@ -19,6 +19,7 @@ SGLANG_READS = {
     "srt/layers/layer_boundary/__init__.py": ("append_stages",),
     "srt/layers/layer_boundary/factories.py": ("layer_stack",),
     "srt/layers/logits_processor.py": ("LogitsProcessor",),
+    "srt/models/minimax_m3.py": ("stage_facts", "layer_id"),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
         "QuarkW4A4MXFp4MoE",
@@ -192,21 +193,24 @@ def _no_quantization(num_tokens):
     return ""
 
 
-def _boundaries(model):
+def _boundaries(model, text):
     # Construct the complete chain together so each handoff knows the next read.
     with layer_stack():
         for layer in model.layers:
             norms = layer._norm_quant
             if norms is None:
                 raise ValueError("MiniMax requires gfx950 Gemma normalization")
+            # Installed boundaries already link to a producer. Start again
+            # from the model's unbound declarations, including the last FFN.
+            attn, ffn = layer.stage_facts(text, layer.layer_id)
             attn = replace(
-                layer.attn_boundary.declaration,
+                attn,
                 read=qkv.MXFP8QKVReadout(attention=layer.self_attn),
             )
             # MXFP4 consumes a single BF16 activation for both sets of experts.
             fmt = _no_quantization if layer.is_layer_sparse else norms.ffn_quant_format
             ffn = replace(
-                layer.ffn_boundary.declaration,
+                ffn,
                 read=post_norm.PostNormReadout(quant_format_for=fmt),
             )
             layer.attn_boundary, layer.ffn_boundary = append_stages(
@@ -283,7 +287,7 @@ class TargetLoader:
             raise ValueError("MiniMax Mono requires --language-model-only")
         text = getattr(config, "text_config", None) or config
         self.logits_processor = Logits(text)
-        _boundaries(self.model)
+        _boundaries(self.model, text)
         for layer in self.model.layers:
             # SRT would otherwise convert QKV to a different scale layout
             # at the end of its checkpoint iterator.
