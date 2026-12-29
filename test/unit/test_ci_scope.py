@@ -3,6 +3,8 @@
 
 import difflib
 import hashlib
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -93,3 +95,12 @@ def test_the_registry_reads_as_its_two_tables():
     }
     for key, m in scope.MODELS.items():
         assert m["archs"][0] in {arch for _, arch, _ in specs}, key
+
+
+def test_the_contract_cases_of_a_model():
+    """A PR's job runs these to choose its image (slurm_job.sh)."""
+    select = f"$({sys.executable} scripts/ci/models.py contract glm53)"
+    cmd = f'{sys.executable} -m pytest --collect-only -q test/unit/test_contract.py -k "{select}"'
+    cases = subprocess.run(cmd, shell=True, cwd=ROOT, capture_output=True, text=True)
+    packages = set(re.findall(r"\[sgl_amd_mono/(\w+)", cases.stdout))
+    assert {"glm53"} <= packages <= {"__init__", "common", "glm53"}

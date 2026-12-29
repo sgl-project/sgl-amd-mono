@@ -208,14 +208,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          runs="$(gh run list -w nightly-amd.yml -e schedule -s completed -L 10 --json databaseId -q '.[].databaseId')"
-          for run in $runs; do
-            n="$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts?name=nightly-state" --jq .total_count)"
-            [[ "$n" != 0 ]] || continue
-            gh run download "$run" -n nightly-state
-            break
-          done
+        run: bash harness/scripts/ci/nightly_state.sh
 
       - name: Report
         env:

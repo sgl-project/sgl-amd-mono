@@ -653,6 +653,15 @@ if __name__ == "__main__":
         served = [m for k, m in MODELS.items() if sys.argv[2] in (k, "all")]
         served = [m["paths"] for m in served if not m.get("blocked")]
         print(*sorted({repo for paths in served for repo in paths.values()}))
+    # `python3 models.py contract MODEL`: pytest's -k for test_contract.py's cases on
+    # MODEL's packages and the shared code
+    elif len(sys.argv) == 3 and sys.argv[1] == "contract":
+        code = [
+            "__init__.",
+            "common/",
+            *(p + "/" for p in MODELS[sys.argv[2]]["packages"]),
+        ]
+        print(*(f"sgl_amd_mono/{c}" for c in code), sep=" or ")
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
     # run's matrix, as JSON: [{model, checks}], the checks comma-separated. Without
     # --models: `common`, the models marked ``nightly``, in the weekly run those
@@ -691,5 +700,6 @@ if __name__ == "__main__":
         print(json.dumps(matrix))
     else:
         sys.exit(
-            "usage: models.py paths MODEL|all | nightly|weekly [--models a,b] [--speed]"
+            "usage: models.py paths MODEL|all | contract MODEL"
+            " | nightly|weekly [--models a,b] [--speed]"
         )

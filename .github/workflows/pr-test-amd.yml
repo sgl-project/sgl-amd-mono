@@ -118,6 +118,7 @@ jobs:
       pr_sha: ${{ steps.pr.outputs.pr_sha }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
       image: ${{ steps.image.outputs.image }}
+      known_good: ${{ steps.known_good.outputs.images }}
       extra: ${{ contains(github.event.pull_request.labels.*.name, 'run-ci-extra') || inputs.extra || false }}
     steps:
       - uses: actions/checkout@v4
@@ -183,6 +184,22 @@ jobs:
           fi
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
           echo "image: $IMAGE"
+
+      # {model: the newest image main passes on}, from the nightly, without those over 14
+      # days old. Without it every model runs on the newest image: if it cannot be read,
+      # and for a PR that follows a change of the image's SGLang, AITER or FlyDSL.
+      - name: Known-good images
+        id: known_good
+        if: ${{ !inputs.image }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          grep -qiwE 'sglang|aiter|flydsl' title.txt && exit 0
+          bash harness/scripts/ci/nightly_state.sh
+          images="$(jq -c --arg since "$(date -d '14 days ago' +%Y%m%d)" 'with_entries(select(.value[-8:] >= $since))' known-good.json)"
+          echo "images=$images" | tee -a "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -303,6 +320,7 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       CI_IMAGE: ${{ needs.plan.outputs.image }}
+      CI_KNOWN_GOOD: ${{ fromJSON(needs.plan.outputs.known_good || '{}')[matrix.model] }}
       CI_PR: ${{ needs.plan.outputs.pr }}
       CI_PR_SHA: ${{ needs.plan.outputs.pr_sha }}
       CI_BASE_SHA: ${{ needs.plan.outputs.base_sha }}
