@@ -116,3 +116,29 @@ def test_auto_packed_requires_both_loaders(monkeypatch):
     assert forward.model_class(type(target), draft=False) is type(target)
     assert forward.build(target, None, None).model is target
     assert forward.DraftForward(draft, None, None).model is draft
+
+
+def test_short_prefill_uses_real_rows_before_padding(monkeypatch):
+    from sgl_amd_mono.minimax_m31.serving.attention import (
+        MiniMaxROCmSparseAttnBackend,
+        SparseAttention,
+    )
+
+    seen = []
+
+    def run(self, q, *args, **kwargs):
+        seen.append(q.dtype)
+        return None, q
+
+    monkeypatch.setattr(MiniMaxROCmSparseAttnBackend, "forward_extend", run)
+    backend = object.__new__(SparseAttention)
+    backend._get_prefill_meta = lambda b: (b, None, None, None, b.rows, None, None)
+    q = torch.ones(2048, 1, dtype=torch.bfloat16)
+    for rows, verify in ((2046, False), (2048, False), (8, True)):
+        mode = SimpleNamespace(is_target_verify=lambda flag=verify: flag)
+        batch = SimpleNamespace(rows=rows, forward_mode=mode)
+        _, out = backend.forward_extend(
+            q, None, None, None, batch, idx_q=None, idx_k=None, idx_v=None
+        )
+        torch.testing.assert_close(out, q)
+    assert seen == [torch.float16, torch.bfloat16, torch.bfloat16]

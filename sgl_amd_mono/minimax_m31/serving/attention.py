@@ -23,6 +23,9 @@ from . import packed, prepare
 
 SGLANG_READS = {
     "kernels/ops/attention/minimax_sparse/common/nvfp4.py": ("Nvfp4Cache",),
+    "kernels/ops/attention/minimax_sparse/prefill/index_topk_gfx950.py": (
+        "_merge_partial_topk",
+    ),
     "kernels/ops/attention/minimax_sparse/prefill/gluon_prefill.py": (
         "_build_gluon_prefill_meta",
     ),
@@ -46,6 +49,35 @@ def wrap(runner, dense):
     if not backend._builds_dense_metadata:
         backend.needs_cpu_seq_lens = sparse.needs_cpu_seq_lens
     return backend
+
+
+def _warmup_short_prefill(backend, device):
+    """Warm the merge for contexts up to 4096 tokens before admitting traffic."""
+    from sglang.kernels.ops.attention.minimax_sparse.prefill.index_topk_gfx950 import (
+        _merge_partial_topk,
+    )
+
+    # Up to eight splits of 16 candidates each. Triton keys the merge on
+    # power-of-two width and on one, aligned or ragged row and request counts.
+    for batch in (1, 2, 16):
+        prefix = torch.zeros(batch, device=device, dtype=torch.int32)
+        for rows in (1, 16, 17) if batch == 1 else (16, 17):
+            cu = torch.arange(batch + 1, device=device, dtype=torch.int32)
+            cu[-1] = rows
+            for width in (16, 32, 64, 128):
+                scores = torch.zeros((rows, width), device=device, dtype=torch.float32)
+                ids = torch.full_like(scores, -1, dtype=torch.int32)
+                _merge_partial_topk(
+                    scores,
+                    ids,
+                    cu,
+                    prefix,
+                    rows,
+                    backend.topk_blocks,
+                    backend.init_blocks,
+                    backend.local_blocks,
+                    backend.block_size_k,
+                )
 
 
 def _warmup_cache_store(attn, caches):
@@ -122,6 +154,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
         self._tp4_batches = {}
         self._m31_sparse = prepare(sparse_attention.prepare, group.device, Nvfp4Cache)
         self._m31_sparse.warm_up()
+        _warmup_short_prefill(self, group.device)
         self._amd_index_pool = prepare(
             verify_index.prepare,
             group.cpu_group,
@@ -250,10 +283,15 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
         out_quant="",
     ):
         batch = forward_batch
+        short_prefill = False
         if not batch.forward_mode.is_target_verify():
             meta = self._get_prefill_meta(batch)
             self._prefill_seqblock_meta = meta
             _, cu, seq, prefix, rows, _, _ = meta
+            # Below the two-query kernel threshold the NVFP4 path uses the
+            # query dtype for both its KV scratch and dot products. Match the
+            # FP16 prefill convention even when a graph pads 2046 rows to 2048.
+            short_prefill = rows < 2048 and q.dtype == torch.bfloat16 and not out_quant
             index = self._prefill_indexer
             if index is not None and not save_kv_cache and idx_q.shape[1:] == (1, 128):
                 cache_k, cache_v, cache_idx, _ = self._get_layer_caches(
@@ -291,8 +329,8 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
                         return None, out.reshape(rows, -1)
                 self._prefill_top = top
         try:
-            return super().forward_extend(
-                q,
+            aux, out = super().forward_extend(
+                q.half() if short_prefill else q,
                 k,
                 v,
                 layer,
@@ -303,6 +341,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
                 idx_v=idx_v,
                 out_quant=out_quant,
             )
+            return aux, out.bfloat16() if short_prefill else out
         finally:
             self._prefill_top = None
 
