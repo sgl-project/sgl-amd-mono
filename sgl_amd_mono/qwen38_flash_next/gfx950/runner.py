@@ -15,7 +15,8 @@ int64 pointer table, a row a layer plus a global row (``layout.P_*``,
 (the decode graph runner's warmup) and kept, and a graph replays them. The cache
 strides are compile-time constants of the kernel (``config.MonoBuild``), so a
 batch size's launches compile at that forward too, not at build: the pools do
-not exist yet then.
+not exist yet then. The first forward compiles the launches of every captured
+batch size in parallel (``common/precompile.py``).
 
 Word 0 of the epoch buffer is the step: the host moves it on after a step's last
 launch, and every mailbox tag is ``step * LAUNCH_SLOTS + launch + 1``; words 1-5
@@ -29,10 +30,12 @@ from functools import partial
 from pathlib import Path
 from typing import Optional
 
+import msgspec
 import torch
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.peer import PeerBuffer
+from sgl_amd_mono.common.precompile import compile_parallel
 
 from . import layout as LY
 from . import packing
@@ -46,6 +49,7 @@ SGLANG_READS = {
         "get_token_to_kv_pool",
     ),
     "srt/mem_cache/memory_pool.py": (
+        "size",
         "req_to_token",
         "req_index_to_mamba_index_mapping",
         "layer_router",
@@ -130,8 +134,11 @@ PLE_LAUNCH = 1  # the launch whose first layer (1) carries the PLE
 class _Base:
     """The buffers both runners share: scratch mailboxes, the epoch, the tables."""
 
-    def __init__(self, device, eos_token_id: int, fault, block_fp8: bool):
+    def __init__(
+        self, device, eos_token_id: int, fault, block_fp8: bool, batch_sizes=()
+    ):
         ensure_writable_flydsl_cache()
+        self.batch_sizes = tuple(batch_sizes)  # captured, compiled together
         self.device = device
         self.eos_token_id = int(eos_token_id)
         self.fault_site, self.fault_after = fault or (0, 0)
@@ -165,6 +172,17 @@ class _Base:
                 _run_compiled, build_qwen38_flash_next_kernel(key)
             )
         return launch
+
+    def _precompile(self, keys, rtp) -> None:
+        """Compile the launches ``keys(R)`` of every batch size R the launches take and
+        SGLang has request slots for (it captures no larger one)."""
+        no_capture("compiling the launches")
+        from .kernel import SOURCES, build_qwen38_flash_next_kernel
+
+        sizes = [r for r in self.batch_sizes if r <= min(self.max_reqs, rtp.size)]
+        compile_parallel(
+            build_qwen38_flash_next_kernel, [k for r in sizes for k in keys(r)], SOURCES
+        )
 
     def _cached(self, key):
         """The tables built for ``key``, kept for good once a graph captures them."""
@@ -284,8 +302,9 @@ class VerifyRunner(_Base):
         device,
         fault=None,
         block_fp8: bool = False,
+        batch_sizes=(),
     ):
-        super().__init__(device, eos_token_id, fault, block_fp8)
+        super().__init__(device, eos_token_id, fault, block_fp8, batch_sizes)
         self.kinds, self.layers, self.final, self.ngram = kinds, layers, final, ngram
         self.embed_w = embed_w
         self.cos_sin = cos_sin  # () -> SGLang's bf16 RoPE table (a cached cast)
@@ -359,6 +378,8 @@ class VerifyRunner(_Base):
         if reasons:
             raise ValueError("Qwen3.8-Flash-Next monokernel: " + "; ".join(reasons))
         tables, meta = self._tables_for(fb, pos, rtp, kvp, cos, R)
+        if not self._kernels:
+            self._precompile(lambda r: self.keys(r, meta), rtp)
         return self._keep(key, (tables, self.keys(R, meta)))
 
     def cache_reasons(self, rtp, kvp, R: int) -> list[str]:
@@ -599,8 +620,9 @@ class DraftRunner(_Base):
         device,
         fault=None,
         block_fp8: bool = False,
+        batch_sizes=(),
     ):
-        super().__init__(device, eos_token_id, fault, block_fp8)
+        super().__init__(device, eos_token_id, fault, block_fp8, batch_sizes)
         self.views, self.embed_w, self.cos_sin = views, embed_w, cos_sin
         self.layer_id = layer_id
         self.L_ext, self.max_reqs = int(ntok_extend), int(max_reqs)
@@ -722,6 +744,8 @@ class DraftRunner(_Base):
             ring=ring_width(kvp),
             mtp_index_stride=mtp_index_stride,
         )
+        if all(k.ntok != build.ntok for k in self._kernels):
+            self._precompile(lambda r: [msgspec.structs.replace(build, nreq=r)], rtp)
         return self._keep(key, (self._upload(rows), build))
 
     def launch(self, fb, hidden_states: torch.Tensor, mtp_state=None):

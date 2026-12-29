@@ -210,22 +210,12 @@ def embedding() -> torch.Tensor:
     return torch.randn(VOCAB, HIDDEN, generator=gen(2), device=DEV).bfloat16()
 
 
-def _compile(key) -> None:
-    from sgl_amd_mono.common.precompile import compile_only
+def precompile(keys) -> None:
+    from sgl_amd_mono.common.precompile import compile_parallel
     from sgl_amd_mono.qwen38_flash_next.gfx950 import kernel, runner
 
     runner.ensure_writable_flydsl_cache()
-    compile_only(kernel.build_qwen38_flash_next_kernel(key))
-
-
-def precompile(keys) -> None:
-    """Compile ``keys`` in 16 processes (FlyDSL's compile-only mode, to its cache)."""
-    from concurrent.futures import ProcessPoolExecutor
-    from multiprocessing import get_context
-
-    keys = list(dict.fromkeys(keys))
-    with ProcessPoolExecutor(min(16, len(keys)), mp_context=get_context("spawn")) as ex:
-        list(ex.map(_compile, keys))
+    compile_parallel(kernel.build_qwen38_flash_next_kernel, keys, kernel.SOURCES)
 
 
 # ---------------------------------------------------------------- pools and steps

@@ -157,6 +157,7 @@ SGLANG_READS = {
         "SGLANG_ENABLE_PP_SPEC",
     ),
     "srt/runtime_context.py": (
+        "get_exec",
         "get_parallel",
         "process_model_config",
         '"tp_size"',
@@ -285,6 +286,18 @@ class _FlashNextMonoSpec(MonoSpec, frozen=True):
                 model_config = None
         max_rows = _serving_max_reqs(getattr(model_config, "hf_config", None)) * TOKENS
         return tuple(w for w in super().widths(isa) if w <= max_rows)
+
+
+def captured_batch_sizes(widths) -> list[int]:
+    """The batch sizes of ``widths`` the server captures: their launches compile together
+    at the first forward. None with decode graphs off, where that forward serves a
+    request, under the server's watchdog."""
+    from sglang.srt.runtime_context import get_exec
+
+    graph = get_exec().graph.cuda_graph_config
+    if graph is None or graph.decode.backend == "disabled":
+        return []
+    return sorted(w // TOKENS for w in widths)
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -460,6 +473,7 @@ def _build(model, hf_config, ctx) -> _Built:
         device=m.embed_tokens.weight.device,
         fault=guard.fault_injection(0),
         block_fp8=block_fp8,
+        batch_sizes=captured_batch_sizes(ctx.widths),
     )
     runner.set_deadline(ctx.deadline_s)
     built = _Built(model, runner)
@@ -468,11 +482,12 @@ def _build(model, hf_config, ctx) -> _Built:
 
         check.weights(model, kinds, block_fp8=block_fp8)
     # The launches compile the cache strides in, and SGLang sizes the caches after
-    # the build: each batch size's launches compile at its first forward (the
-    # decode graph runner's eager warmup), then come from FlyDSL's disk cache.
+    # the build: the first forward (the decode graph runner's eager warmup) compiles
+    # every captured batch size's launches, then they come from FlyDSL's disk cache.
+    # Without graphs each batch size's compile at its own first forward.
     logger.info(
-        "Qwen3.8-Flash-Next monokernel (%s): %d launches a verify step; each batch size "
-        "of %s compiles at its first forward (minutes on a cold FlyDSL cache)",
+        "Qwen3.8-Flash-Next monokernel (%s): %d launches a verify step; those of batch "
+        "sizes %s compile at the first forward (minutes on a cold FlyDSL cache)",
         "block-FP8" if block_fp8 else "MXFP4",
         len(runner.plans),
         sorted(w // TOKENS for w in ctx.widths),
