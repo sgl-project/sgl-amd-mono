@@ -10,8 +10,8 @@ run-name: "PR Test (AMD) #${{ github.event.pull_request.number || inputs.pr }}"
 # takes hours, so a maintainer starts it: add the `run-ci` label, or run this workflow
 # with a PR number. The label stays: every later push to the PR runs the test again,
 # until a maintainer removes it. `run-ci-extra` runs the same and adds GPQA, which
-# catches the long-context losses GSM8K cannot (a PR that touches attention, the KV
-# cache or long sequences should get it). The result is the "AMD PR test" status on the PR's head commit
+# catches the long-context losses GSM8K cannot, on the models that do not run it anyway (a
+# PR that touches their attention, KV cache or long sequences should get it). The result is the "AMD PR test" status on the PR's head commit
 # and a sticky PR comment; see scripts/ci/README.md. A PR without either label
 # gets the status as failed ("add the run-ci label"), set from a GitHub-hosted
 # runner, so every PR has it and none merges without a maintainer starting the test.
@@ -31,7 +31,7 @@ on:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
         default: ""
       extra:
-        description: "Add GPQA, as the run-ci-extra label does"
+        description: "Add GPQA on every model, as the run-ci-extra label does"
         type: boolean
         default: false
 

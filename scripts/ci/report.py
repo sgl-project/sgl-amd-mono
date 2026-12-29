@@ -14,9 +14,9 @@ gated dataset) is a warning: its numbers come from the author, as the PR review
 guideline asks until the CI covers them.
 
 server-accuracy compares the monokernels on and off, on the same build and server
-recipe. GSM8K gates: an exact one-sided McNemar test on the questions the two runs
-answer differently fails a significant loss with the monokernels on. The other
-benchmarks only warn.
+recipe. GSM8K and GPQA gate: an exact one-sided McNemar test on the questions the two
+runs answer differently fails a significant loss with the monokernels on. The other
+benchmarks fail when their score is low in two weekly runs in a row.
 """
 
 import argparse
@@ -34,7 +34,6 @@ from models import (  # noqa: E402
     BASELINE_MARGIN,
     CHECKS,
     EVALS,
-    EXTRA_EVALS,
     ITL_LOSS,
     MODELS,
     PERF_LOSS,
@@ -74,39 +73,47 @@ def mcnemar(off, on):
     return lost, gained, p
 
 
-def accuracy_result(key, r):
-    """server-accuracy: each benchmark's on score against the off score (or, in
-    the nightly, the model's fixed ``baseline``)."""
+def is_low(name, on, off):
+    """Whether benchmark ``name`` scores more than its ``warn`` margin below off."""
+    return on["score"] < off["score"] - EVALS[name]["warn"]
+
+
+def accuracy_parts(key, r):
+    """server-accuracy, [(benchmark, state, text)]: each on score against the off score
+    (or, in the nightly, the model's fixed ``baseline``)."""
     m = MODELS.get(key, {})
-    pr = r.get("mode", "pr") == "pr"
     acc = r.get("accuracy", {})
     states, parts = [], []
-    for name in evals_for(m, r.get("mode", "pr"), r.get("extra")):
+    names = evals_for(m, r.get("mode", "pr"), r.get("extra"))
+    for name in names:
         on = acc.get("on", {}).get(name, {})
         off = acc.get("off", {}).get(name, {})
         spec = EVALS[name]
-        # in a PR run, the run-ci-extra benchmarks gate like GSM8K
-        gate = spec.get("gate") or (pr and name in EXTRA_EVALS)
+        gate = spec.get("gate")
+        # a benchmark that does not gate warns the first time and fails the second
+        broken = FAIL if gate or off.get("low_before") else WARN
+        loss = WARN if name in m.get("warn_only", []) else broken
         if "skipped" in on:
             states.append(WARN)
             parts.append(f"{name}: not run ({on['skipped']})")
             continue
         if "score" not in on:
-            states.append(FAIL if gate else WARN)
+            # (an error with the monokernels off too is not theirs: no worse than a loss)
+            states.append(loss if "error" in off else broken)
             parts.append(f"{name}: monokernels on: {on.get('error', 'no result')}")
             continue
         # the nightly holds the on score to the model's fixed baseline, if it has one
         floor = m.get("baseline", {}).get(name)
         if r.get("mode") == "nightly" and floor is not None:
             low = on["score"] < floor
-            states.append((FAIL if spec.get("gate") else WARN) if low else PASS)
+            states.append(loss if low else PASS)
             parts.append(
                 f"{name}: on {on['score']:.4f}, baseline {floor:.4f}"
                 + (" (below the baseline)" if low else "")
             )
             continue
         if "score" not in off:
-            states.append(FAIL if gate else WARN)
+            states.append(loss)
             why = off.get(
                 "error", off.get("skipped", "no monokernel-off reference yet")
             )
@@ -121,26 +128,33 @@ def accuracy_result(key, r):
                 f" {off.get('measured', 'an earlier weekly run')})"
             )
         if gate and not (off.get("per_question") and on.get("per_question")):
-            states.append(FAIL)
+            states.append(loss)
             parts.append(f"{head}; no per-question results to compare")
         elif gate:
             lost, gained, p = mcnemar(
                 off.get("per_question", {}), on.get("per_question", {})
             )
             bad = lost > gained and p < ALPHA
-            states.append(FAIL if bad else PASS)
+            states.append(loss if bad else PASS)
             parts.append(
                 f"{head}; {lost} lost / {gained} gained, p={p:.3f}"
                 + (f" < {ALPHA}: significant loss" if bad else "")
+                + (" (warning)" if bad and loss == WARN else "")
             )
         else:
-            low = on["score"] < off["score"] - spec["warn"]
-            states.append(WARN if low else PASS)
+            low = is_low(name, on, off)
+            states.append(loss if low else PASS)
+            then = "the second bad week in a row" if loss == FAIL else "warning"
             parts.append(
-                f"{head}"
-                + (f" (more than {spec['warn']} lower; warning)" if low else "")
+                head + (f" (more than {spec['warn']} lower; {then})" if low else "")
             )
-    return worst(*states), " · ".join(parts)
+    return list(zip(names, states, parts))
+
+
+def accuracy_result(key, r):
+    """server-accuracy: its verdict, and each benchmark's text, what failed first."""
+    parts = sorted(accuracy_parts(key, r), key=lambda x: x[1] != FAIL)
+    return worst(*(s for _, s, _ in parts)), " · ".join(text for *_, text in parts)
 
 
 def speed_result(key, r):
@@ -555,6 +569,16 @@ def _words(error):
     return " ".join(re.findall(r"[A-Za-z_]{2,}", error))
 
 
+def accuracy_tests(key, r, detail):
+    """server-accuracy as ``result["tests"]`` has a pytest run, for ``new_failures``: a
+    test for each benchmark that passed or failed."""
+    parts = [x for x in accuracy_parts(key, r) if x[1] != WARN and x[2] in detail]
+    failed = {name: text for name, state, text in parts if state == FAIL}
+    # (only a nightly's text names the reference)
+    failed = {n: re.sub(r" \(off: [^()]*\)", "", x) for n, x in failed.items()}
+    return {"ran": [name for name, *_ in parts], "failed_msgs": failed}
+
+
 def new_failures(jobs, before, date, url, run):
     """Tonight's failures against the last report's: (the report's lines, what the next
     report compares with). ``before``, as this returned it: {model: {check: {failed test,
@@ -568,12 +592,16 @@ def new_failures(jobs, before, date, url, run):
         for check, c in [("job", job), *r.get("checks", {}).items()]:
             had = after.setdefault(key, {}).get(check, {})
             t = r.get("tests", {}).get(check, {})
-            if c["state"] not in (PASS, FAIL):
+            judged = c["state"] in (PASS, FAIL)
+            if check == "server-accuracy":
+                t = accuracy_tests(key, r, c["detail"])
+                judged = judged or t["ran"]
+            if not judged:
                 continue
             # a test the weekly run alone has, or one after pytest stopped, did not run
             now = {i: f for i, f in had.items() if i and i not in t.get("ran", had)}
             after[key][check] = now
-            if c["state"] == PASS:
+            if c["state"] != FAIL:
                 continue
             failed = dict(t.get("failed_msgs") or {})
             if not failed:  # (an image-baked check's detail starts with the image)

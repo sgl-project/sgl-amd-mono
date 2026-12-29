@@ -17,8 +17,9 @@ An entry's fields, and the check each feeds:
 * ``e2e_tests`` and ``server_tests_timeout`` (seconds, 6 h if unset): server-tests;
 * ``concurrency``, ``gate_concurrency`` and ``tpot_loss`` ({concurrency: the TPOT
   loss that fails there, where the noise is above PERF_LOSS}): server-speed;
-* ``evals`` and ``eval_args`` ({benchmark: extra sgl-eval arguments}):
-  server-accuracy.
+* ``evals``, ``eval_args`` ({benchmark: extra sgl-eval arguments}), ``gpqa`` (a PR and the
+  nightly run GPQA too, without the run-ci-extra label) and ``warn_only`` (the benchmarks
+  whose loss only warns): server-accuracy.
 
 ``archs`` names the architectures its server looks a spec up for, the target's and the
 draft's (a draft can be another model's), as SGLang names them: a PR that only changes
@@ -63,7 +64,7 @@ def checks_for(
 ):
     """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``
     and ``accuracy`` add server-speed and server-accuracy in a PR; the nightly has
-    server-accuracy (GSM8K), the weekly run both.
+    server-accuracy, the weekly run both.
     The nightly and weekly start with the sgl-amd-mono baked into the SGLang image."""
     main = run != "pr"
     if model == "common":
@@ -84,14 +85,14 @@ def checks_for(
     return checks
 
 
-# Paths whose change runs every model.
+# Paths whose change runs every model, with server-speed. server-accuracy runs on one of
+# them alone: its benchmarks on every model would hold the GPU runners for most of a day.
+# A maintainer can dispatch the PR test with `models` to run it on others.
 SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.toml")
+SHARED_ACCURACY_MODEL = "deepseek_v41"
 
 # A PR whose code changes in more model packages (sgl_amd_mono/<pkg>/) than this (a refactor or an
-# API move across packages) runs them as a shared-code change does: server-speed,
-# no server-accuracy, whose benchmarks on every model would hold the two GPU
-# runners for most of a day. A maintainer can dispatch the PR test with `models`
-# to run server-accuracy on a PR.
+# API move across packages) runs them as a shared-code change does.
 MAX_PACKAGES_MEASURED = 3
 
 # The fixed-length speed test (InferenceX's): random prompts of 8k +/- 20% tokens
@@ -99,31 +100,33 @@ MAX_PACKAGES_MEASURED = 3
 ISL, OSL, RANGE_RATIO, PROMPTS_PER_SLOT = 8192, 1024, 0.8, 10
 
 # Accuracy, sgl-eval benchmarks, each scored with the monokernels on and off on
-# the same build and server recipe. GSM8K (all 1319 questions) gates: the two runs
-# are compared question by question (exact McNemar test), and a significant loss
-# with the monokernels on fails. The others have too few questions to gate on;
-# a score more than ``warn`` below the off run's is a warning. A PR and the nightly
-# run GSM8K (a PR GPQA too with the `run-ci-extra` label), and the weekly run
+# the same build and server recipe. GSM8K (1319 questions) and GPQA (198) gate: the two
+# runs are compared question by question (exact McNemar test), and a significant loss
+# with the monokernels on fails. The others have too few questions for that: a score
+# more than ``warn`` below the off run's is a warning, and fails when the last weekly
+# run's was as low. A PR and the nightly run ``PR_EVALS``, and the weekly run
 # (Saturdays) runs all of them. AIME26 x4 is the costliest (~23K tokens an answer).
 EVALS = {
     # max tokens: room for a thinking model's whole answer. Repeats are explicit:
     # sgl-eval's own defaults are 8 for GPQA and 16 for AIME.
     "gsm8k": {"args": ["--max-tokens", "16384", "--n-repeats", "1"], "gate": True},
-    "gpqa": {"args": ["--max-tokens", "65536", "--n-repeats", "1"], "warn": 0.05},
+    "gpqa": {"args": ["--max-tokens", "65536", "--n-repeats", "1"], "gate": True},
+    # (equal kernels score 3 points lower in 2% to 24% of the weeks, by model, and 5 points
+    # in 0% to 9%)
     "aime26": {
         "args": ["--max-tokens", "65536", "--n-repeats", "4"],
-        "warn": 0.03,
+        "warn": 0.05,
     },
     # vision models only
     "mmmu_pro": {"args": ["--max-tokens", "8192", "--n-repeats", "1"], "warn": 0.03},
 }
 PR_EVALS = ["gsm8k"]
-# Added to a PR run by the `run-ci-extra` label: GSM8K's short answers cannot show
-# a loss at long context, GPQA's long ones can. It gates like GSM8K (paired against
-# the monokernel-off reference) in a PR run; the nightly does not run it.
+# GSM8K's short answers cannot show a loss at long context, GPQA's long ones can. The
+# models marked ``gpqa`` take 10 to 32 minutes for it and run it in the PR test and the
+# nightly; a PR runs it on the others (GLM-5.3 takes 110) with the `run-ci-extra` label.
 EXTRA_EVALS = ["gpqa"]
 # The nightly holds each on score to the model's fixed ``baseline`` ({benchmark:
-# minimum score}): below it fails for GSM8K and warns for the rest. A benchmark
+# minimum score}): below it fails for GSM8K and GPQA. A benchmark
 # without one is compared with the monokernel-off reference (the latest weekly
 # run's off result), or, when the reference lacks it, with an off side the
 # nightly runs itself. Each weekly report
@@ -134,13 +137,13 @@ TEXT_EVALS = ["gsm8k", "gpqa", "aime26"]
 
 
 def evals_for(model: dict, run: str, extra: bool = False):
-    """The benchmarks server-accuracy runs for ``model``: GSM8K in a PR (GPQA too
-    with ``extra``, the run-ci-extra label) and in the nightly, all of them in the
-    weekly run."""
+    """The benchmarks server-accuracy runs for ``model``: GSM8K in a PR and in the
+    nightly (GPQA too for a model marked ``gpqa``, or in a PR with ``extra``, the
+    run-ci-extra label), all of them in the weekly run."""
     names = model.get("evals", [])
     if run == "weekly":
         return names
-    extra = extra and run == "pr"
+    extra = model.get("gpqa") or (extra and run == "pr")
     return [e for e in PR_EVALS + (EXTRA_EVALS if extra else []) if e in names]
 
 
@@ -150,7 +153,7 @@ def eval_args(model: dict, name: str):
     return EVALS[name]["args"] + model.get("eval_args", {}).get(name, [])
 
 
-# One-sided significance level of the GSM8K test.
+# One-sided significance level of the GSM8K and GPQA tests.
 ALPHA = 0.05
 
 # The speed gate, base side (the PR's merge-base) to PR. Every PR fails on a loss of
@@ -210,6 +213,7 @@ MODELS = {
             "torchrun --nproc-per-node 4 test/kernels/deepseek_v41/time_layer.py --widths 6,12"
         ],
         "evals": TEXT_EVALS,
+        "gpqa": True,
         # DSpark verify steps of 6 rows a request: 8 requests fill the 48-row width
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
@@ -296,6 +300,8 @@ MODELS = {
             "torchrun --nproc-per-node 8 test/kernels/glm53/time_layers.py --kind model --rows 2,4,8,12,16"
         ],
         "evals": TEXT_EVALS,
+        # with the monokernels off, 102 of its 198 answers hit the token limit (2026-12-26)
+        "warn_only": ["gpqa"],
         # decode steps of up to 16 rows
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8, 16],
@@ -383,6 +389,7 @@ MODELS = {
             "torchrun --nproc-per-node 4 test/kernels/glm53_flash/time_layers.py --kind model --rows 2,4,8"
         ],
         "evals": TEXT_EVALS,
+        "gpqa": True,
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
     },
@@ -523,6 +530,7 @@ MODELS = {
         ],
         "microbench": [],
         "evals": TEXT_EVALS,
+        "gpqa": True,
         # GSM8K with thinking off: with it on and greedy decoding, a fifth of
         # the answers repeat one sentence until max tokens, all of them wrong
         "eval_args": {"gsm8k": ["--chat-template-kwarg", "enable_thinking=false"]},
@@ -574,6 +582,7 @@ MODELS = {
         "server_tests_timeout": 180 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
+        "gpqa": True,
         # NEXTN verify steps of 4 rows a request, up to 8 requests
         "concurrency": [1, 2, 4, 8],
         "gate_concurrency": [1, 8],

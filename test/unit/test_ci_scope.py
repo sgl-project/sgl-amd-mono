@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""scripts/ci/scope.py: the models a PR that changes the spec registry runs."""
+"""scripts/ci/scope.py: the models a PR that changes shared code runs."""
 
 import difflib
 import hashlib
@@ -78,6 +78,22 @@ def test_an_entry_runs_the_models_that_use_it(tmp_path, after, expected):
 def test_anything_else_runs_every_model(tmp_path, extra, change):
     models = scope_of(tmp_path, with_entry("NewForCausalLM") + extra, **change)
     assert set(models) == {*scope.PR_MODELS, "common"}
+
+
+@pytest.mark.parametrize(
+    "packages, expected",
+    [
+        (["common"], {"deepseek_v41"}),
+        (["common", "ergo"], {"deepseek_v41", "ergo"}),
+        # a refactor
+        (["common", "ergo", "glm53", "glm53_flash", "muse_spark"], {"deepseek_v41"}),
+        (["deepseek_v41", "ergo", "glm53", "muse_spark"], {"deepseek_v41"}),
+    ],
+)
+def test_shared_code_runs_server_accuracy_on_one_model(tmp_path, packages, expected):
+    files = [{"filename": f"sgl_amd_mono/{p}/x.py"} for p in packages]
+    models = scope.models_for(files, tmp_path)
+    assert {k for k, (_, _, accuracy) in models.items() if accuracy} == expected
 
 
 def test_a_model_left_out_of_the_pr_test_is_named(tmp_path):
