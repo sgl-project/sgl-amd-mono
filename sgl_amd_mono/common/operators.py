@@ -1,16 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The contract between SGLang and standalone operators. Plain Python, no device imports.
-
-A model prepares its operators once and calls the resulting handles. SGLang
-does not import or register individual operator implementations.
-"""
+"""Model-local handles and row schedules. Safe to inspect without a GPU."""
 
 from bisect import bisect_left
 from operator import attrgetter
 from typing import Any, NamedTuple, Protocol
-
-# A breaking change bumps the major version. Additions bump the minor.
-API = (1, 0)
 
 
 class Prepared(Protocol):

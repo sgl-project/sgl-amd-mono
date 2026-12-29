@@ -63,13 +63,22 @@ def test_model_uses_the_local_factories():
     used = set()
     for path in (model / "serving").glob("*.py"):
         tree = ast.parse(path.read_text())
+        references = {
+            node.value.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and node.attr == "prepare"
+            and isinstance(node.value, ast.Name)
+        }
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.ImportFrom)
                 and node.level == 2
                 and node.module in ("ops", "ops.comm")
             ):
-                used.update(a.name for a in node.names)
+                used.update(
+                    a.name for a in node.names if (a.asname or a.name) in references
+                )
     assert used and used == available
 
 

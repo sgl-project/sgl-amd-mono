@@ -23,8 +23,10 @@ def prepare(linear, rank, group):
 
 class ConcatLinearComm:
     def __init__(self, linear, rank, group):
-        from ..concat_linear import MAX_ROWS, OUT
-        from .kernels.concat import DATA_OFF
+        from sgl_amd_mono.common.operators import lookup
+
+        from ..concat_linear import MAX_ROWS, OUT, SCHEDULE
+        from .kernels.concat import DATA_OFF, GROUPS
 
         self.linear, self.rank, self.group = linear, rank, group
         self.device = linear._packed.device
@@ -37,7 +39,13 @@ class ConcatLinearComm:
             ptr if r == rank else ops.open_mem_handle(every[r]) for r in range(4)
         ]
         peers.prepare(rank, self.bufs, self.device, 16)
-        self.counts = torch.zeros(256, dtype=torch.int32, device=self.device)
+        self.counts = torch.zeros(GROUPS, dtype=torch.int32, device=self.device)
+        # One workgroup counter per group of consecutive rows. Both dimensions
+        # of the launch key can change within the projection schedule.
+        self.variants = tuple(
+            (lookup(SCHEDULE, rows).config, 1 << ((rows - 1) // GROUPS).bit_length())
+            for rows in range(1, MAX_ROWS + 1)
+        )
         self.call = 0
         torch.cuda.synchronize()
         dist.barrier(group=group)
@@ -57,34 +65,29 @@ class ConcatLinearComm:
         return None
 
     def __call__(self, taps, out=None):
-        from ..concat_linear import MAX_ROWS
-
         if reason := self.blocker(taps, out):
             raise ValueError(reason)
         if out is None:
             out = taps[0].new_empty(taps[0].shape)
         rows = out.size(0)
-        if 0 < rows <= MAX_ROWS:
-            self._gather(taps, out)
+        limit = len(self.variants)
+        if 0 < rows <= limit:
+            self._gather(taps, out, self.variants[rows - 1])
             return out
-        for start in range(0, rows, MAX_ROWS):
-            part = slice(start, start + MAX_ROWS)
-            self._gather([x[part] for x in taps], out[part])
+        for start in range(0, rows, limit):
+            part = slice(start, start + limit)
+            variant = self.variants[min(limit, rows - start) - 1]
+            self._gather([x[part] for x in taps], out[part], variant)
         return out
 
-    def _gather(self, taps, out):
-        from sgl_amd_mono.common.operators import lookup
-
-        from ..concat_linear import SCHEDULE
+    def _gather(self, taps, out, variant):
         from .kernels.concat import compile_reduce_gather
 
         rows = out.shape[0]
-        tile = lookup(SCHEDULE, rows).config
+        tile, rpw = variant
         partials = self.linear._partials(tile, taps)
         slot = self.call % 2
         self.call += 1
-        # One counter per workgroup, with at most 256 concurrent row groups.
-        rpw = 1 << ((rows - 1) // 256).bit_length()
         run_compiled(
             compile_reduce_gather(rpw, tile.splits),
             partials,
@@ -99,11 +102,15 @@ class ConcatLinearComm:
         )
 
     def warm_up(self):
-        from ..concat_linear import HIDDEN, MAX_ROWS, TAPS
+        from ..concat_linear import HIDDEN, TAPS
 
-        tap = torch.zeros((MAX_ROWS, HIDDEN), dtype=torch.bfloat16, device=self.device)
-        for rows in (8, 256, 512, 1024, MAX_ROWS):
-            self([tap[:rows]] * TAPS)
+        # Rows are a runtime argument. One row exercises the same compiled
+        # kernel as a full batch without allocating full-size partial sums.
+        tap = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=self.device)
+        out = torch.empty_like(tap)
+        taps = [tap] * TAPS
+        for variant in dict.fromkeys(self.variants):
+            self._gather(taps, out, variant)
 
     def close(self):
         peers.release(self.rank, self.group, self.device, self.bufs)

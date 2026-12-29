@@ -107,6 +107,8 @@ The [serving code](sgl_amd_mono/minimax_m31/serving) calls the
 [model-local operators](sgl_amd_mono/minimax_m31/ops) directly. An optional
 fusion can decline a shape before it writes output. Once the loader packs
 weights, a missing required operator or layout mismatch stops startup.
+See [how to add an operator](docs/operator-api.md) for a standalone
+projection and its four-rank gather.
 
 ## Repository structure
 

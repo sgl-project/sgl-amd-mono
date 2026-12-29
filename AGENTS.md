@@ -81,6 +81,15 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   verdict across ranks, and keep SGLang's op where they disagree
   (`deepseek_v41/glue/` is the reference).
 
+### Standalone operators in a model forward
+
+Use the [add-kernel skill](.agents/skills/add-kernel/SKILL.md) and
+[MiniMax walkthrough](docs/operator-api.md) for the model-forward path.
+The model owns its factories in `<model>/ops/<name>.py` and peer operations
+in `<model>/ops/comm/<name>.py`. The serving adapter imports them directly.
+Keep shape selection, warmup and independent references with the operator.
+A new tile behind the same interface needs no SGLang edit or plugin entry.
+
 ### The SGLang contract
 
 The package reads SGLang by name, so an SGLang refactor can break it. These
