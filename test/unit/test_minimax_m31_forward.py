@@ -2,6 +2,7 @@
 """Tiny text tower exercising the complete model forward without a GPU."""
 
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -22,17 +23,18 @@ def test_forward_registration_is_optional_and_exact(monkeypatch):
         assert SPEC is None
         return
     monkeypatch.setattr(api, "_REGISTRY", {})
-    assert SPEC.api_version == api.API_VERSION == 1
+    assert SPEC.api_version == api.MEGAKERNEL_API_VERSION
     _register_model_forward()
     for arch in (
         "MiniMaxM3SparseForConditionalGeneration",
         "MiniMaxM3SparseForCausalLM",
     ):
-        selection, spec = api.resolve([arch], target="rocm", backend="mono")
-        assert selection == (arch, "sgl_amd_mono.minimax_m31.forward:SPEC")
-        assert spec is SPEC
-    with pytest.raises(ValueError, match="not registered"):
-        api.resolve([arch], target="rocm", backend="other")
+        spec, path, reason = api.find_spec_with_path(
+            architectures=[arch], isa="rocm", allow_default=False
+        )
+        assert spec is SPEC and not reason
+        assert path == "sgl_amd_mono.minimax_m31.forward:SPEC"
+        assert api.find_target_registration([arch], target="cuda") is None
 
 
 class Backbone(SimpleNamespace):
@@ -94,9 +96,9 @@ def test_text_outputs_cache_and_late_dspark_taps(rows):
     )
     ctx = SimpleNamespace(tokens_per_request=1)
     causal = build(model, None, ctx)
-    backbone.forward = causal.forward_body
+    backbone.forward = partial(causal.forward_body, None, None)
     supplied = embeddings[ids] + 17
-    out, taps = causal.forward(ids, pos, batch, supplied)
+    out, taps = causal.forward(None, None, ids, pos, batch, supplied)
     torch.testing.assert_close(
         out, (4 * supplied + 6 * pos[:, None] + 1) @ embeddings.T
     )
@@ -105,11 +107,11 @@ def test_text_outputs_cache_and_late_dspark_taps(rows):
     model.language_model_only = True
     model.is_mrope_enabled = False
     tower = build(model, None, ctx)
-    backbone.forward = tower.forward_body
+    backbone.forward = partial(tower.forward_body, None, None)
     model.capture_aux_hidden_states = True
     backbone.layers_to_capture = [1, 2]
     batch.cache.clear()
-    out, taps = tower.forward(ids, pos, batch)
+    out, taps = tower.forward(None, None, ids, pos, batch)
     first = (embeddings[ids] + pos[:, None]) * 2
     last = (first + pos[:, None]) * 2
     torch.testing.assert_close(
@@ -118,7 +120,9 @@ def test_text_outputs_cache_and_late_dspark_taps(rows):
     torch.testing.assert_close(batch.input_embeds, embeddings[ids])
     torch.testing.assert_close(taps, [first, last])
     torch.testing.assert_close(out, (last + 1) @ embeddings.T)
-    torch.testing.assert_close(tower.forward(ids, pos, batch, True), last + 1)
+    torch.testing.assert_close(
+        tower.forward(None, None, ids, pos, batch, True), last + 1
+    )
     assert batch.residual_stream is None
 
     # Mirror the temporary override in PrefillCudaGraphRunner. A direct layer
@@ -135,7 +139,7 @@ def test_text_outputs_cache_and_late_dspark_taps(rows):
         return first, [last]
 
     backbone.forward = replay_layer_forward
-    out, taps = tower.forward(ids, pos, batch)
+    out, taps = tower.forward(None, None, ids, pos, batch)
     torch.testing.assert_close((out, taps), (first @ embeddings.T, [last]))
     assert replay == [True] and not batch.cache
 
@@ -166,7 +170,7 @@ def test_draft_matches_loaded_model(rows):
     for embeds in (None, torch.zeros(rows, 1)):
         a, b = SimpleNamespace(), SimpleNamespace()
         expected = draft(ids, pos, a, embeds)
-        actual = built.forward(ids, pos, b, embeds)
+        actual = built.forward(None, None, ids, pos, b, embeds)
         torch.testing.assert_close(actual.hidden_states, expected.hidden_states)
         assert actual.next_token_logits is expected.next_token_logits is None
         assert a.residual_stream is b.residual_stream is None

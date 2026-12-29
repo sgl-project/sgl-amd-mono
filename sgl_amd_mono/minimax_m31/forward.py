@@ -4,25 +4,27 @@
 from __future__ import annotations
 
 import torch
-from sglang.kernels.plugin_kernels.amd.spec import (
-    Feature,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
     Requirements,
+    Step,
 )
 from sglang.srt.arg_groups.model_overrides.minimax_m3_hip import is_m31_quark_export
 
 from sgl_amd_mono import _model_forward_api
 
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py": (
-        "Feature",
+    "kernels/plugin_kernels/amd/spec.py": ("Feature",),
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Numerics",
         "NumericsKind",
         "Requirements",
+        "Step",
     ),
+    "srt/plugins/hook_registry.py": ("plugin_hook",),
     "srt/arg_groups/model_overrides/minimax_m3_hip.py": ("is_m31_quark_export",),
-    "srt/kernel_plugins/amd/binding.py": ("device_isa",),
+    "srt/kernel_plugins/amd/binding.py": ("device_isa", "features_in_use"),
     "srt/models/minimax_m3.py": (
         "layers_to_capture",
         "layers",
@@ -66,8 +68,15 @@ SGLANG_READS = {
 
 
 def config_disable_reasons(cfg, hf_config):
+    from sglang.kernels.plugin_kernels.amd.spec import Feature
+    from sglang.srt.kernel_plugins.amd.binding import features_in_use
+
     text = getattr(hf_config, "text_config", None) or hf_config
-    reasons = []
+    allowed = {Feature.KV_OFFLOAD, Feature.SPECULATIVE_DECODING}
+    reasons = [
+        f"unsupported feature {feature.value}"
+        for feature in features_in_use(cfg) - allowed
+    ]
     if not is_m31_quark_export(hf_config) or (
         text.hidden_size,
         text.num_hidden_layers,
@@ -167,7 +176,31 @@ def _layer(layer, hidden, positions, batch, capture):
     return exit_ffn.finish(hidden)
 
 
-class MiniMaxForward:
+class _Forward:
+    """Every step uses the loaded weights. Only individual fusions can decline."""
+
+    draft = False
+    widths = ()
+    draft_sampler = draft_loop = draft_extend = begin_draft_round = None
+    graph_variants = speculative_runtime_hooks = None
+
+    def summary(self):
+        return "MiniMax M3.1 Quark " + ("draft" if self.draft else "target")
+
+    def plan(self, input_ids, forward_batch, *args, **kwargs):
+        mode = forward_batch.forward_mode
+        if self.draft:
+            name = "draft_decode" if mode.is_decode() else "draft_extend"
+        elif mode.is_target_verify():
+            name = "target_verify"
+        else:
+            name = "decode" if mode.is_decode() else "prefill"
+        return Step(name, input_ids.numel())
+
+
+class MiniMaxForward(_Forward):
+    plan_body = _Forward.plan
+
     def __init__(self, model):
         self.model = model
 
@@ -180,6 +213,8 @@ class MiniMaxForward:
 
     def forward_body(
         self,
+        step,
+        original,
         input_ids,
         positions,
         forward_batch,
@@ -230,6 +265,8 @@ class MiniMaxForward:
     @torch.no_grad()
     def forward(
         self,
+        step,
+        original,
         input_ids,
         positions,
         forward_batch,
@@ -250,6 +287,8 @@ class TextTowerForward(MiniMaxForward):
     @torch.no_grad()
     def forward(
         self,
+        step,
+        original,
         input_ids,
         positions,
         forward_batch,
@@ -271,8 +310,10 @@ class TextTowerForward(MiniMaxForward):
         return self._output(input_ids, forward_batch, hidden, get_embedding)
 
 
-class DraftForward:
+class DraftForward(_Forward):
     """DSpark's non-causal draft backbone returns hidden states to the sampler."""
+
+    draft = True
 
     def __init__(self, model, hf_config, context):
         from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
@@ -283,15 +324,16 @@ class DraftForward:
             raise RuntimeError("the packed MiniMax draft loader was not installed")
         self.model = model
 
-    def prepare(self, *, token_to_kv_pool, req_to_token_pool, attn_backend):
-        if getattr(self.model, "_m31_draft_ready", False):
-            from .serving.draft_attention import install
+        if getattr(model, "_m31_draft_ready", False):
+            from .serving.draft_attention import wrap
 
-            install(attn_backend)
+            self.wrap_attention_backend = wrap
 
     @torch.no_grad()
     def forward(
         self,
+        step,
+        original,
         input_ids,
         positions,
         forward_batch,
@@ -327,6 +369,11 @@ class DraftForward:
 
 
 def build(model, hf_config, context):
+    from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
+
+    if isinstance(model, DSparkMiniMaxDraftModel):
+        return DraftForward(model, hf_config, context)
+
     forward = (
         TextTowerForward if hasattr(model, "language_model_only") else MiniMaxForward
     )
@@ -343,17 +390,32 @@ def build(model, hf_config, context):
     return built
 
 
+def loader_hooks():
+    from sglang.srt.plugins.hook_registry import plugin_hook
+
+    @plugin_hook("sglang.srt.model_loader.loader.get_model_architecture")
+    def select(result, model_config):
+        cls, name = result
+        if name not in {
+            "MiniMaxM3SparseForConditionalGeneration",
+            "MiniMaxM3SparseForCausalLM",
+            "DSparkMiniMaxDraftModel",
+        }:
+            return result
+        return model_class(cls, draft=model_config.is_draft_model), name
+
+
 def _spec():
     api = _model_forward_api()
     if api is None:
         return None
-    return api.ModelForwardSpec(
+    return api.MegakernelSpec(
         name="minimax_m31",
-        api_version=1,
-        device_targets=frozenset({"rocm"}),
-        tp_sizes=frozenset({4}),
-        features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
+        api_version=api.MEGAKERNEL_API_VERSION,
+        max_rows=0,
         requires=Requirements(
+            device_targets=frozenset({"rocm"}),
+            tp_sizes=frozenset({4}),
             dtypes=frozenset({"bfloat16"}),
             server_args={
                 "pp_size": frozenset({1}),
@@ -370,13 +432,12 @@ def _spec():
         ),
         numerics=Numerics(
             NumericsKind.TOLERANCE,
-            bounds={"forward.logits.rel": 0.01, "forward.logits.max_abs": 0.01},
+            tolerances={"forward.logits.rel": 0.01, "forward.logits.max_abs": 0.01},
         ),
         config_disable_reasons=config_disable_reasons,
         model_disable_reasons=model_disable_reasons,
         build=build,
-        build_draft=DraftForward,
-        model_class=model_class,
+        register_hooks=loader_hooks,
     )
 
 

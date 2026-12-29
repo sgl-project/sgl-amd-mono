@@ -34,7 +34,7 @@ class VerifyRunner(DecodeCudaGraphRunner):
 
     def _process_output_after_replay(self, output, forward_batch):
         runner = self.model_runner
-        owner = getattr(runner.model._model_forward, "verification", None)
+        owner = getattr(runner.model, "_m31_verification", None)
         if owner is not None and not self.ragged_verify_mode:
             owner.note_replay(self._replay_graph_key.size, draft=runner.is_draft_worker)
         return super()._process_output_after_replay(output, forward_batch)

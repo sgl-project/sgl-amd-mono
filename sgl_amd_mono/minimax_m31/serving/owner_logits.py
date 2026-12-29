@@ -136,8 +136,8 @@ def maybe_create_owner(binding, parallel):
         shard.gather.group, device, rows, sampler, binding.sampling()
     )
     target.logits_processor._m31_owner = owner
-    target._model_forward.verification = owner
-    draft._model_forward.verification = owner
+    target._m31_verification = owner
+    draft._m31_verification = owner
     return owner
 
 

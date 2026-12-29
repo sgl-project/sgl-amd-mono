@@ -16,7 +16,7 @@ SGLANG_READS = {
 }
 
 
-def install(backend):
+def wrap(runner, backend):
     if not getattr(backend, "is_gfx950_m31_draft", False):
         raise ValueError(
             "packed draft attention requires the gfx950 MiniMax Triton backend"
@@ -24,6 +24,7 @@ def install(backend):
     op = prepare(draft_verify.prepare)
     op.warm_up()
     backend.verify_mla_draft_fwd = torch.compiler.disable(partial(_verify, op))
+    return backend
 
 
 def _verify(

@@ -270,14 +270,15 @@ def _install_monokernel_resolution_hook() -> None:
 def _model_forward_api():
     # An older host can still use the independent --enable-amd-monokernel specs.
     try:
-        import sglang.kernels.plugin_kernels.model_forward as providers
+        import sglang.kernels.plugin_kernels.megakernel.spec as providers
     except ModuleNotFoundError as exc:
-        if not exc.name or not "sglang.kernels.plugin_kernels.model_forward".startswith(
-            exc.name
+        if (
+            not exc.name
+            or not "sglang.kernels.plugin_kernels.megakernel.spec".startswith(exc.name)
         ):
             raise
         return None
-    return providers
+    return providers if hasattr(providers, "KVPoolLayout") else None
 
 
 _FORWARD_HOOK_INSTALLED = False
@@ -296,7 +297,6 @@ def _register_model_forward() -> None:
         providers.register(
             architecture=architecture,
             target="rocm",
-            backend="mono",
             path="sgl_amd_mono.minimax_m31.forward:SPEC",
         )
 

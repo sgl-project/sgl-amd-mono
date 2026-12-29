@@ -77,7 +77,7 @@ on the decode server only.
 
 ### MiniMax M3.1 Flash on ROCm
 
-With SGLang's model-forward API 1.0, `--model-forward-backend mono` selects the
+With a compatible SGLang, `--model-forward-backend mono` selects the
 [MiniMax text forward](sgl_amd_mono/minimax_m31/forward.py) on four gfx950
 GPUs. Omit it for the built-in SGLang forward. Leave both
 `--enable-megakernel` and `--enable-amd-monokernel` off.
@@ -97,6 +97,11 @@ pages of 128 tokens. The draft has its own FP8 E4M3 cache. SGLang allocates
 the slots, captures the transformer body and handles sampling and acceptance.
 Use `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8` to keep the ordinary SGLang
 weight and cache layouts. Omit the speculative flags for ordinary decoding.
+
+The entry point registers one `MegakernelSpec` for each supported model
+architecture on ROCm. The loader hook prepares the target and draft classes.
+SGLang calls the same builder on both workers and captures the provider's
+transformer body for breakable prefill graphs.
 
 The [serving code](sgl_amd_mono/minimax_m31/serving) calls the
 [model-local operators](sgl_amd_mono/minimax_m31/ops) directly. An optional
