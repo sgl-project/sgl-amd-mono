@@ -60,6 +60,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import oproj as k2a
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
+    mark,
     slice_loads,
     slice_loads_split,
     stage_gate,
@@ -68,13 +69,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_slice_blocks,
     stage_slice_prefix,
 )
-
-
-def mark(c, k):
-    if c.get("tl_k2", False):
-        stamp(True, c["tls"], c["tid"], k)
-
-
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
 SOURCES = kernel_sources(__name__)

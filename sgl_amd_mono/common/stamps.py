@@ -1,25 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at a526f0d, MIT License,
 # Copyright (C) 2026, Advanced Micro Devices, Inc.: atom/mono/device/stamps.py
-"""Unified GPU kernel profiling primitives (debug/profiling builds only).
+"""LDS-buffered CTA clock stamps and gfx950 SQTT hardware markers (debug/profiling only).
 
-Three complementary layers, all compile-time zero-overhead when disabled:
-
-1. **FlyDSL 0.6 native ``flydsl.expr.ktrace``** (preferred for new standalone
-   ``gfx950`` kernels): ``fx.ktrace.mark`` / ``with fx.ktrace.range(...)`` /
-   ``fx.ktrace.capture`` require no manual scratch layout or slot indices and
-   export Perfetto traces directly.
-2. **LDS-buffered CTA clock stamps** (``stamp_begin``, ``stamp``, ``mark``,
-   ``stamp_flush``): record 100 MHz device ticks per CTA into LDS and flush once
-   at kernel exit — zero mid-kernel ``vmcnt`` perturbation, all CTAs across all
-   ranks in one unprofiled run, works on ``gfx950`` and ``gfx1250``, and feeds
-   ``projects/tracer --stage-ticks``.
-3. **Hardware gfx950 SQTT markers** (``sqtt_stage``, ``sqtt_handoff``):
-   6-instruction scalar ``s_ttracedata`` inline asm (``0xA71...`` stage and
-   ``0xA72...`` handoff payloads matching ``projects/tracer`` ``amd-tracer/stages-v1``)
-   — zero memory traffic, zero LDS, hardware no-op unless ``rocprofv3 --att`` is
-   attached. Static ``stamp()`` points automatically emit SQTT point markers on
-   ``gfx950``.
+All calls compile away when disabled. Use ``stamp_begin``/``stamp``/``mark``/``stamp_flush``
+for zero-``vmcnt`` LDS-buffered all-CTA tick matrices (feeds ``projects/tracer --stage-ticks``)
+and ``sqtt_stage``/``sqtt_handoff`` for ``s_ttracedata`` ATT markers (``0xA71...`` /
+``0xA72...``). New standalone gfx950 kernels should prefer FlyDSL 0.6 native ``fx.ktrace``.
 """
 
 from __future__ import annotations
@@ -46,6 +33,12 @@ SQTT_PUBLISH = 1
 SQTT_WAIT_END = 2
 
 
+def _validate_lane(lane: int) -> int:
+    if type(lane) is not int or not 0 <= lane <= 63:
+        raise ValueError(f"lane must be an int in [0, 63], got {lane!r}")
+    return lane
+
+
 def sqtt_stage_word(
     stage: int, kind: int = SQTT_POINT, *, lane: int | None = None
 ) -> int:
@@ -57,9 +50,7 @@ def sqtt_stage_word(
     if lane is None:
         scope, lane_id = 0, 0
     else:
-        if type(lane) is not int or not 0 <= lane <= 63:
-            raise ValueError(f"lane must be an int in [0, 63], got {lane!r}")
-        scope, lane_id = 1, lane
+        scope, lane_id = 1, _validate_lane(lane)
     return 0xA7100000 | (kind << 18) | (scope << 16) | (lane_id << 10) | stage
 
 
@@ -93,7 +84,7 @@ def _clock() -> Any:
     return fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
 
 
-def sqtt_emit(word: Any, *, lane: int | None = None) -> Any:
+def _sqtt_emit(word: Any, *, lane: int | None = None) -> Any:
     """Emit one gfx950 ``s_ttracedata`` payload (masked-wave safe, preserves ``m0``)."""
     from flydsl._mlir.dialects import llvm
 
@@ -110,8 +101,7 @@ def sqtt_emit(word: Any, *, lane: int | None = None) -> Any:
         )
         constraints = "=&s,s"
     else:
-        if type(lane) is not int or not 0 <= lane <= 63:
-            raise ValueError(f"lane must be an int in [0, 63], got {lane!r}")
+        _validate_lane(lane)
         asm = (
             f"s_bitcmp0_b64 exec, {lane}\n"
             "s_cbranch_scc1 1f\n"
@@ -139,7 +129,7 @@ def sqtt_stage(
 ) -> None:
     """Compile-time-gated gfx950 SQTT stage marker (no-op when disabled or non-gfx950)."""
     if const_expr(bool(on) and not GFX1250):
-        sqtt_emit(
+        _sqtt_emit(
             fx.Int32(_signed_i32(sqtt_stage_word(stage, kind, lane=lane))), lane=lane
         )
 
@@ -154,7 +144,7 @@ def sqtt_handoff(on: Any, role: int, instance: Any, *, edge: int = 1) -> None:
         inst = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(instance))) & fx.Int32(
             0xFFF
         )
-        sqtt_emit(inst | fx.Int32(base))
+        _sqtt_emit(inst | fx.Int32(base))
 
 
 @flyc.jit

@@ -571,7 +571,7 @@ def _wob_store(a, t, col, v0, v1):
 
 
 @flyc.jit
-def stage_wob(c, task, ops, task2, ops2, has2, t0, n, mark=False):
+def stage_wob(c, task, ops, task2, ops2, has2, t0, n, stamp_end=False):
     """Rows 16 task .. (and 16 task2 .., ``has2``) of wo_b -> bf16 -> out, or
     (``c["wob_out"]``, the mono layer) the caller's hook with each bf16 pair."""
     tid, red = c["tid"], c["red"]
@@ -580,7 +580,7 @@ def stage_wob(c, task, ops, task2, ops2, has2, t0, n, mark=False):
     gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red, ops, rows=n)
     gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red + RED, ops2, rows=n)
     gpu.barrier()
-    if const_expr(mark):
+    if const_expr(stamp_end):
         mark(c, 15)
     per = ROWS * n // 2  # bf16 pairs a task
     k = tid // per
@@ -748,7 +748,7 @@ def run_back(c, key, bid):
 
     if const_expr(early_wob):
         wops = wob_weights()
-    if const_expr(c.get("tl") is not None):
+    if const_expr(c.get("tls") is not None):
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
     mark(c, 8)
@@ -840,10 +840,10 @@ def run_back(c, key, bid):
                 n,
             )
             if const_expr(nt == 1 and k == 0):
-                stage_wob(*run, mark=True)
+                stage_wob(*run, stamp_end=True)
             else:
                 if wob_ts[k] < wob_tasks:
-                    stage_wob(*run, mark=k == 0)
+                    stage_wob(*run, stamp_end=k == 0)
         mark(c, 13)
 
     for ti in range_constexpr(nt):

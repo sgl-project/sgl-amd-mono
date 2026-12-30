@@ -44,6 +44,7 @@ def _decode_handoff(word: int) -> tuple[int, int, int]:
 
 class TestSqttEncoders(unittest.TestCase):
     def test_stage_word_matches_tracer_contract(self):
+        """Stage payloads must decode identically under projects/tracer's amd-tracer/stages-v1 bit layout."""
         self.assertEqual(sqtt_stage_word(1, SQTT_POINT), 0xA7100001)
         self.assertEqual(sqtt_stage_word(17, SQTT_BEGIN), 0xA7140011)
         self.assertEqual(sqtt_stage_word(17, SQTT_END), 0xA7180011)
@@ -58,6 +59,7 @@ class TestSqttEncoders(unittest.TestCase):
                 self.assertEqual(_decode_stage(wl), (stage, kind, 1, 7))
 
     def test_stage_word_rejects_invalid_inputs(self):
+        """Out-of-range fields or booleans must raise ValueError instead of silently colliding with other bitfields."""
         for bad_stage in (0, -1, 1024, True):
             with self.assertRaises(ValueError):
                 sqtt_stage_word(bad_stage)
@@ -69,6 +71,7 @@ class TestSqttEncoders(unittest.TestCase):
                 sqtt_stage_word(1, SQTT_POINT, lane=bad_lane)
 
     def test_handoff_base_matches_tracer_contract(self):
+        """Handoff payloads must decode identically under projects/tracer's 0xA72... contract."""
         self.assertEqual(sqtt_handoff_base(SQTT_WAIT_BEGIN, edge=1), 0xA7201000)
         self.assertEqual(sqtt_handoff_base(SQTT_PUBLISH, edge=1), 0xA7241000)
         self.assertEqual(sqtt_handoff_base(SQTT_WAIT_END, edge=1), 0xA7281000)
@@ -78,6 +81,7 @@ class TestSqttEncoders(unittest.TestCase):
                 self.assertEqual(_decode_handoff(word), (edge, 0x3A5, role))
 
     def test_handoff_base_rejects_invalid_inputs(self):
+        """Out-of-range roles/edges or booleans must raise ValueError rather than corrupting edge IDs."""
         for bad_role in (-1, 3, True):
             with self.assertRaises(ValueError):
                 sqtt_handoff_base(bad_role)
