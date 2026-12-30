@@ -49,7 +49,10 @@ def _build_meta_ergo(*, tp_size: int = 4):
     prev_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
-        with patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True):
+        with (
+            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+            patch("sglang.srt.layers.rotary_embedding.base._is_hip", True),
+        ):
             publish(
                 ServerArgs(
                     model_path="dummy",
