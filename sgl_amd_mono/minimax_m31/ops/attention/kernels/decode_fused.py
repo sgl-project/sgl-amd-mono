@@ -18,7 +18,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr, pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -129,6 +128,8 @@ def compile_fused_sparse_decode(
     select16: bool = False,
 ):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert splits in (1, 2, 4, 8)
     XCDS = 8
     ROWS_PER_XCD = 1 if splits in (4, 8) else 8

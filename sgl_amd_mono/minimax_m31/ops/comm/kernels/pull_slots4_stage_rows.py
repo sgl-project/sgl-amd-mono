@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import bf16x8, pk_bf16
 
 SOURCES = kernel_sources(__name__)
@@ -27,6 +26,8 @@ WGS = 256  # the winner of a 128/256/512/1024/2048 row-stage sweep
 
 def compile_slots4_stage_rows():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = "slots4_shared_stage_rows_h6144_ranks4"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])

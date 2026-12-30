@@ -18,7 +18,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _global_swizzle
 from ...common.operands import G2SLoader, S2RLoader, _Buf, _pack8
 from .four_wave import (
@@ -36,6 +35,8 @@ _LOOKAHEAD_W, _WEIGHT_CACHE_MOD = 8, 2
 
 def compile_mxfp8_gemm_n6144_k2048_astage():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     LA, WCM = _LOOKAHEAD_W, _WEIGHT_CACHE_MOD
     N, K, BM, BN = _N, _K, _BLOCK_M, _BLOCK_N
     NA, SW, SCB, AB = BM // 16, K // 128, K // 256, BM * 128

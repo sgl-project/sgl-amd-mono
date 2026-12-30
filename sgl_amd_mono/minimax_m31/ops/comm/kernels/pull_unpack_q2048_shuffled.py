@@ -27,7 +27,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.launch import run_compiled
 from ..pull_host import WORLD, Collectives
@@ -48,6 +47,8 @@ PAD_SCALE = 0x7F7F7F7F
 
 def compile_pull_unpack_q2048_shuffled(wgs: int = WGS, fence: bool = True):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert wgs in (16, 32, 64, 128, 256)
     per_src = wgs // WORLD
     name = f"pull_collectives_ranks4_{'fence_' if fence else ''}pull_unpack_q2048_shuffled_syswg_w{wgs}"

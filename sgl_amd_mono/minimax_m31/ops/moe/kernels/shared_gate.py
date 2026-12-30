@@ -9,7 +9,6 @@ from flydsl.expr import const_expr, range_constexpr
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _acc_read
 from ...common.warm_up import launcher
 from ...gemm.kernels.four_wave import _min, four_wave_tile
@@ -35,6 +34,8 @@ class _StoreGateUp:
     """
 
     def __init__(self, Q, S, c_m, out_n, c_idx_fn, lane_id, n_a, n_b, schedule):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         self.c_idx_fn = c_idx_fn
         self.n_a = n_a
         self.n_b = n_b
@@ -65,6 +66,8 @@ class _StoreGateUp:
         return values
 
     def _quant_store(self, values, base_row, base_col, ti):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         row = base_row + ti * 16 + self.r
         for h in range_constexpr(self.n_b // 2):
             v = values[h * 8 : h * 8 + 8]

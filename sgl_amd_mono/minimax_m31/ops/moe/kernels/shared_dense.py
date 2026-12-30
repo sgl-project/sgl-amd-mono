@@ -10,7 +10,6 @@ import torch
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
 from ...gemm.kernels.four_wave import compile_mxfp8_gemm_4w
@@ -24,6 +23,8 @@ SOURCES = kernel_sources(__name__)
 def _shuffle_scales(k):
     """Row-major e8m0 scales [m, k / 32] -> AITER's shuffled layout (``_scale_off``), rows padded to 32."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     sc = k // 32
     kt = k // 256
 

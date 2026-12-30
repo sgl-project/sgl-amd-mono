@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -94,6 +93,8 @@ def compile_ar_add_rmsnorm_register(
 ):
     assert not registered or scoped_ftz
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     stage_offset = 0 if registered else STG_OFF
     name = (
         "allreduce_register_ranks4_gemma_add_rmsnorm_h6144"

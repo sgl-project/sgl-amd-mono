@@ -17,7 +17,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -58,6 +57,8 @@ def compile_ar_add_rmsnorm_oneshot(
     owner_order=False, wide_flags=False, *, registered=False
 ):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     capacity = ONESHOT_ROWS
     # Words 4..7 of each 128-byte line are for the BF16 direct readers.
     wave_flag_off = WIDE_FLAG_OFF if registered or wide_flags else WFLAG_OFF

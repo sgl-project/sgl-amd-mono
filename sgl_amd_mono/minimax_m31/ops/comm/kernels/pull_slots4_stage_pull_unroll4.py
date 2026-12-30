@@ -35,7 +35,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import bf16x8, pk_bf16
 from .pull import SYS, _flag_read
@@ -58,6 +57,8 @@ FLAG_BYTES = 4096
 
 def compile_slots4_stage_pull_unroll4():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     unroll = UNROLL
     step = NT * 4 * unroll  # dwords per puller per loop step
     pps = PULLERS // 4

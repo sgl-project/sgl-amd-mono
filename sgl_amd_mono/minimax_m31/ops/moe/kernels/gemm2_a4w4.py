@@ -16,7 +16,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _asm_void, _g2s_thunks, _riffle, wait_barrier
 from ...common.operands import G2SLoader, S2RLoader, _Buf
 from ...common.warm_up import launcher
@@ -51,6 +50,8 @@ def build_tile(
     *, E, topk, bm, n_tokens, n_split, adaptive, wait_for, epilogue_groups=False
 ):
     """Return the workgroup body, shared storage sizes and launch suffix."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert E == 128 and topk == 4 and n_split == 6
     assert bm in (128, 256)
     assert not adaptive or bm == 128

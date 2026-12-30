@@ -44,7 +44,6 @@ from ...attention.kernels.index_select import (
 )
 from ...attention.kernels.index_topk import SEL_DWORDS
 from ...attention.kernels.shared import _mfma_fp8_16x16x128, _perm
-from ...common import buffer_ops as bo
 from ...common.device import _bits, _global_i32_ptr, _i32_max, _maxf_nn, _pack8
 from ...common.guards import check_peer
 from ...common.launch import PRELOAD_HINTS
@@ -100,6 +99,8 @@ def _dma16(rsrc, lds_addr, voff, aux=0):
 @launcher
 def compile_score_push(ql: int, small: bool):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert ql in (4, 8), ql
     QL = ql
     NR = 32 if small else MAX_REQS

@@ -16,7 +16,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import NT, SYS, WORLD, _flag_read
 from .shared import sel4
@@ -29,6 +28,8 @@ STEP = NT * 4 * UNROLL  # 4096 dwords = 16 KiB per WG per loop iteration
 
 @flyc.jit
 def _copy_field(src, dst, n_dw, pb0, tx, stride_w, is_local):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     off = pb0 * STEP + tx * 4
     if is_local:
         while off < n_dw:
@@ -79,6 +80,8 @@ def compile_device_pull_multi(fields: int):
     assert fields in (4, 6)
     pull_wgs = 64
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     stride_w = pull_wgs // WORLD
     name = f"m31_device_pull{fields}_w{pull_wgs}"
 

@@ -26,7 +26,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, _pack8, _raw, maxnum, minnum, pk_bf16
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -98,6 +97,8 @@ def compile_qkv_fused_kw(rt: int, kw: int, sched_bar: bool):
     Smaller tiles use a scheduling barrier between the two weight loads.
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert 2 <= rt <= 6 and kw in (3, 4)
     TILE_M = rt * 16
     SW = KSTEPS // kw

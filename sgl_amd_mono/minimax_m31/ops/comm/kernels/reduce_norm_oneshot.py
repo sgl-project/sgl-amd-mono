@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     _codes,
@@ -40,6 +39,8 @@ NW = H // 8 // 64  # 12 waves x 64 lanes x 8 bf16 = 6144
 
 def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: bool):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = (
         f"allreduce_gemma_bf16_{'mxfp8' if quantized else 'out'}"
         f"_{'tiled' if shuffled else 'rowmajor'}_h6144_oneshot_nw12_pull_ack"

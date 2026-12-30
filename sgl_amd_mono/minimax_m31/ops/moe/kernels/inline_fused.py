@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from ..tables import E, H, I
@@ -48,6 +47,8 @@ GATE_TILES = I // 128
 @launcher
 def compile_fused_inline(tn2: int):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert tn2 in (256, 512)
     kt1 = H // 128
     n_nb2 = H // tn2

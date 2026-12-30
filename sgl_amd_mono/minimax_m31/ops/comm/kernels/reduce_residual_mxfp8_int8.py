@@ -14,7 +14,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -82,6 +81,8 @@ def compile_ar_mxfp8_reg_int8(
 ):
     """One row group per workgroup. Experts push partials, dense layers pull them."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     R = rpw
     mode = "own" if owned_res else "fullres"
     # The first argument after the residual stride is either the four-slot
@@ -545,6 +546,8 @@ def compile_ar_mxfp8_reg_int8(
 
 def compile_ar_mxfp8_stream_int8(rpw: int = 2, owned_res: bool = True):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     R = rpw
     S = 3 if R == 3 else sub_rows(R)
     assert R % S == 0, (R, S)

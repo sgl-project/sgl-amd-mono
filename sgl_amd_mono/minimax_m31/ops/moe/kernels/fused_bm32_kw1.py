@@ -17,7 +17,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -98,6 +97,8 @@ def compile_fused_bm32_kw(
     sh_spread: bool = False,
 ):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     if sh_kw is None:
         sh_kw = kw1
     if sh_tn2 is None:

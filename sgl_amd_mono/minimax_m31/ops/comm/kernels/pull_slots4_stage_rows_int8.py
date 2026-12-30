@@ -14,7 +14,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import bf16x8, max_dpp, maxnum, minnum, pk_bf16
 
 SOURCES = kernel_sources(__name__)
@@ -32,6 +31,8 @@ def compile_slots4_only_stage_rows_int8(
 ):
     """The routed slots only: the shared expert is added after the reduce-scatter."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     if wgs is None:
         wgs = 512
     if load_cm is None:

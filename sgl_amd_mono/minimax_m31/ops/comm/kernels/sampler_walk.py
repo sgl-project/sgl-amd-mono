@@ -23,7 +23,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import _i32, _log_normal, _lshr, _swap
 from ..owner_exchange import FLAG_BYTES
@@ -114,6 +113,8 @@ def _comb(v1, i1, v2, i2):
 
 def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = f"markov_w2_gumbel_argmax_v50016_r256_st{int(store_logits)}_sm{int(sample)}"
 
     @fx.struct
@@ -357,6 +358,8 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
 
 def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = f"markov_tp4_ipc_reduce_bs16_vid{int(has_verify_ids)}"
 
     @fx.struct

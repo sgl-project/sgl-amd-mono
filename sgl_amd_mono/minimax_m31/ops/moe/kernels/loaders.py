@@ -10,7 +10,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T as _T
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _lds_ptr_t,
     _swizzle_128,
@@ -149,6 +148,8 @@ class ScaleGatherMoE:
         b_wave_groups,
         b_half_groups,
     ):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         self.row_i32 = (K // 256) * 64  # i32 per 32-row group (32 rows x K/32 bytes)
         self.wave_id = wave_id
         self.a_rsrc = fx.as_ir_value(

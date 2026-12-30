@@ -16,8 +16,6 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from . import buffer_ops as bo
-
 DEADLINE_TICKS = 250_000_000
 # gfx950 SC1 | SC0 for the cross-rank failure flags.
 _CM_SYS = 17
@@ -43,6 +41,8 @@ def _uniform(v):
 
 
 def _notify_peers(record):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     # Slots 8..15 hold IPC pointers as seen by this rank. Every writer
     # has a separate flag on every GPU, including its own.
     words = bo.create_buffer_resource_from_addr(record, num_records_bytes=80)
@@ -60,6 +60,8 @@ def _notify_peers(record):
 
 
 def _failed(record):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     flags = bo.create_buffer_resource_from_addr(
         record + fx.Int64(64), num_records_bytes=16
     )

@@ -11,7 +11,6 @@ from flydsl.expr import range_constexpr
 from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _bits
 from .shared import _permlane_swap
 
@@ -117,6 +116,8 @@ def _load_page(
 ):
     """This lane's 19 NVFP4 dwords of ``page``: K rows st = 0, 1 (4 + 4), their scales (1), V dims 8 n + dt (8), the
     scales of their keys (2)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     pr = bo.create_buffer_resource_from_addr(
         arg_cache + fx.Int64(page) * fx.Int64(i32_page_byte),
         num_records_bytes=i32_page_byte,
@@ -175,6 +176,8 @@ def _dequant_f16(raw):
 
 def _store_out(words, tok, kvh, n, g, i32_T, i32_H, arg_out, arg_pack, pack):
     """Write BF16 or packed MXFP8 rows directly into the TP exchange."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     if pack:
         mag = Vec.filled(2, 0x0080, fx.Int16)
         for e in range_constexpr(4):

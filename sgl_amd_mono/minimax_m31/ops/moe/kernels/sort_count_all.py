@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.warm_up import launcher
 from ..sort import SORT_CTAS, THREADS
 from ..tile_map import _MAX_BLOCKS
@@ -32,6 +31,8 @@ SOURCES = kernel_sources(__name__)
 @launcher
 def compile_moe_sort_count_all(*, E: int, topk: int, block_m: int, I: int):  # noqa: E741
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert (block_m & (block_m - 1)) == 0 and max(E, block_m) <= THREADS
     assert topk == 4 and 2 * E <= THREADS
     NB_N = I // 128

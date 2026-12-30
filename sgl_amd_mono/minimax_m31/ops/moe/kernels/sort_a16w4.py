@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from ..sort import max_sorted_rows
@@ -41,6 +40,8 @@ def compile_a16w4_sort(
 ):
     """Histogram, padded-count scan and placement, with no cross-CTA state."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert E == 128
     assert (block_m & (block_m - 1)) == 0
     assert (not pair_meta) or block_m == 32

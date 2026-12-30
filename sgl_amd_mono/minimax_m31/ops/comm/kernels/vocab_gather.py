@@ -10,8 +10,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
-
 SOURCES = kernel_sources(__name__)
 
 H = 6144
@@ -21,6 +19,8 @@ PIECES = 3  # three contiguous 4096-byte pieces of each row
 
 def compile_vocab_gather(id_bits):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = f"vocab_gather_ranks4_h6144_i{id_bits}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])

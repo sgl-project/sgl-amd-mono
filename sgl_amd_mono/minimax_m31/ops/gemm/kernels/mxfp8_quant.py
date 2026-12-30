@@ -33,7 +33,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _amax_bf16, _e8m0_bf16, _i32_max, _quant_bf16, _raw
 from .decode import W_CACHE_MOD
 
@@ -78,6 +77,8 @@ def compile_mxfp8_quant(
     rows want at prefill M too); the scale chunk is assembled by all of them and stored by
     wave 0. The default is 2."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert K % 256 == 0 and (K // 256) % tpw == 0
     assert rpw in (2, 4, 8, 16, 32) and (rpw == 32 or tpw == 1)
     KB = K // 256  # 256-K blocks per row

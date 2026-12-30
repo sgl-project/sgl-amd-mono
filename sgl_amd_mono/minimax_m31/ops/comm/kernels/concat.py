@@ -12,7 +12,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers
 from ...common.device import _gptr
 
@@ -65,6 +64,8 @@ def _spin(mine, a, e):
 @functools.cache
 def compile_reduce_gather(rpw, split):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     R = rpw
     name = f"bf16_reduce_gather_ranks4_n6144_c1536_r{R}_sk{split}_sc1"
 

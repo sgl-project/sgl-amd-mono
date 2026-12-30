@@ -20,7 +20,6 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.minimax_m31 import atomics
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _ceildiv,
@@ -73,6 +72,8 @@ def compile_projection(
 ):
     """The smaller dimension uses three 64-wide tiles, the other uses four."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert (n, K) in ((2560, 6144), (6144, 8192), (6144, 2048))
     qkv = n == 2560
     Store = StoreCLds if qkv else PaddedStore

@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp
@@ -41,6 +40,8 @@ def compile_router_topk_mxfp4_mxfp8_quant(
     """``s8_tiles``: the FP8 scales in ``shared_dense._shuffle_scales``'s 32-row / 256-K tiled layout; the padding
     rows' waves write their zeros."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert num_experts % 4 == 0 and num_experts <= 256 and 1 <= topk <= 64
     E, K, S = num_experts, topk, split_k
     name = f"router_splitk_biased_top{K}_mxfp4_mxfp8_quant_h{H}_e{E}_s{S}" + (

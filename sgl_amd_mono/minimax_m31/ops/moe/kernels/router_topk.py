@@ -21,7 +21,6 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from .shared import _raw
@@ -46,6 +45,8 @@ def _dpp(v, ctrl):
 @launcher
 def compile_router_topk(split_k: int, tokens_per_wave: int):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     E, K, S = 128, 4, split_k
     assert tokens_per_wave in (1, 2)
     tpw = tokens_per_wave

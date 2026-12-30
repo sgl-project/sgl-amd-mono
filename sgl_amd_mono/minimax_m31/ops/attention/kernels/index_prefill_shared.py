@@ -20,7 +20,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _bits, _global_i32_ptr, _maxf_nn
 from .index_prefill import (
     BLK,
@@ -111,6 +110,8 @@ def _xlane_max32(x):
 
 def compile_score_prefill_shared(heads: int):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert heads in (1, 2, 4)
     H = heads
     ROWS_PER_WAVE = 32

@@ -18,7 +18,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _block_sum as _block_sum12
 from ...common.device import (
     _codes,
@@ -60,6 +59,8 @@ ONESHOT_BUF_BYTES = WFLAG_OFF + WFLAG_BYTES
 
 def compile_slots4_ar_add_rmsnorm_mxfp8_oneshot_nw12_pull():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     capacity, wave_flag_off = ONESHOT_ROWS, WFLAG_OFF
     nt12 = 64 * NW12
     name = "sum_slots4_shared_allreduce_oneshot_nw12_pull_scoped_ftz_ranks4_gemma_add_rmsnorm_mxfp8_tiled_h6144"

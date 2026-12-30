@@ -12,7 +12,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from .pull import SYS
 from .shared import _flag_add
 
@@ -36,6 +35,8 @@ def _field(bid, ends, values):
 def compile_stage_publish(fields: int):
     assert fields in (4, 6)
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = f"stage{fields}_publish_leader_ranks4_wg{WGS}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])

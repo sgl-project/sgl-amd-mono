@@ -13,7 +13,6 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import bf16x8, max_dpp, maxnum, minnum, pk_bf16
 from ...common.h6144_layout import H
 from .reduce_norm_common import P1_ROWB, SYS
@@ -38,6 +37,8 @@ def _group_amax(vals):
 @flyc.jit
 def p1_int8_store(bf16_pack, base, tid, mask):
     """Encode 8 local bf16 values per thread -> 6144B int8 codes + 384B bf16 scales at base."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     lane, vwave = tid % 64, tid // 64
     vals = bf16x8(bf16_pack)
     amax = _group_amax(vals)
@@ -77,6 +78,8 @@ def p1_int8_store(bf16_pack, base, tid, mask):
 @flyc.jit
 def p1_int8_fetch(base, tid, mask):
     """Fetch 1 peer's Phase-1 INT8-b32 slot -> (q0, q1, sdw)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     lane, vwave = tid % 64, tid // 64
     rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=P1_ROWB)
     qv = Vec(

@@ -16,7 +16,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
 from .router_gemm import _split3
@@ -30,6 +29,8 @@ H, E = 6144, 128
 @launcher
 def direct_router():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     # Keep 48 splits of 128 columns and the router's 64-column order.
     split_k, block_k = 48, 64
     NB = 16

@@ -20,8 +20,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
-
 SOURCES = kernel_sources(__name__)
 
 NT = 256
@@ -30,6 +28,7 @@ NT = 256
 @functools.cache
 def compile_copy6_compact():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
 
     @flyc.kernel(name="m31_copy6_compact", known_block_size=[NT, 1, 1])
     def kernel(
@@ -163,6 +162,7 @@ def compile_copy4_routed():
     206 pieces of 16 B fit 256 threads: one load and one store per thread.
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
 
     @flyc.kernel(name="m31_copy4_routed", known_block_size=[NT, 1, 1])
     def kernel(

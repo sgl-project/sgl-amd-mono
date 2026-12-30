@@ -16,7 +16,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _i32_max
 from .index_topk_keys import _ballot, _below, _comp, _fold_nan, _key, _one, _popc, _s32
 
@@ -41,6 +40,8 @@ FIRST_STRIPS = 4
 def _rsrc(base, nbytes):
     """A buffer over ``nbytes`` from the 64-bit address ``base``: every tensor is rebased per row (bases in i64, the
     operands widened before they multiply), so offsets stay small at any tensor size."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     return bo.create_buffer_resource_from_addr(base, num_records_bytes=fx.Int64(nbytes))
 
 
@@ -75,6 +76,8 @@ def row_top16(
     ``sel_total`` in all), the 16 ids (-1 past the row's count) to ``out_row``; ``sync()`` orders the wave's LDS
     writes before its reads of other lanes' (a workgroup barrier when the wave is the workgroup, else a wave-local
     wait)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     STRIPS = strips
     COUNT_BITS = STRIPS.bit_length()  # a lane's count of kept keys is <= STRIPS
     FIRST = min(FIRST_STRIPS, STRIPS)
@@ -352,6 +355,8 @@ def wave_sync():
 def compile_topk_prefill(strips: int):
     """Compile a selector for a fixed window size and runtime score shape."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert strips in PREFILL_STRIPS
     STRIPS = strips
     CAND = cand_dwords(STRIPS) // 2

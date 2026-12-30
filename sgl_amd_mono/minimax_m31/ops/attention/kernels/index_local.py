@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _maxf_nn
 from ...common.warm_up import launcher
 from .index_decode import NT, PAGE_BYTES, PAGE_CODES, SENTINEL_LOCAL, _xlane_max4
@@ -33,6 +32,8 @@ SOURCES = kernel_sources(__name__)
 @launcher
 def compile_score(requests: int):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert requests in (1, 2)
     QL = 8
     split = requests == 1

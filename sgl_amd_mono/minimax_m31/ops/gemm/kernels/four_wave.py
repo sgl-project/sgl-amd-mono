@@ -39,7 +39,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _ceildiv,
@@ -201,6 +200,8 @@ class ScaleGatherLDS:
         n_b,
         fused_gu=False,
     ):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         # Gate and up use corresponding panels N/2 rows apart.
         self.fused_gu = fused_gu
         self._up_groups = b_rows // 64 if fused_gu else None
@@ -336,6 +337,8 @@ class StoreCLds:
         nt=False,
         peer_cols=0,
     ):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         self.peer_cols = peer_cols
         self.c_cols = peer_cols or c_cols
         self.c_rows = c_rows
@@ -401,6 +404,8 @@ class StoreCLds:
         _llvm.StoreOp(fx.as_ir_value(vec), ptr, alignment=8)
 
     def _read_store(self, rsrc, base_row, base_col, ti, h, buf):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         ptr = _llvm.inttoptr(
             _lds_ptr_t(), fx.as_ir_value(self.r_off[h] + fx.Int32(buf * self.buf_bytes))
         )
@@ -416,6 +421,8 @@ class StoreCLds:
         R0 W2 R1 ... (a wave's LDS ops run in order, so a buffer's re-write after its reads
         needs no wait); quadrants sharing the buffers must be concatenated, not
         interleaved."""
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         if self.peer_cols:
             # Every tile is wholly inside one slab. Bound the descriptor to
             # that slab so a padded row can never reach a neighbour.
@@ -802,6 +809,8 @@ def four_wave_tile(
     Gate/up pairs two halves of W. Their FP8 output and scale are produced
     together. Ordinary and peer outputs drain two adjacent BF16 panels.
     """
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     gated = gate_store is not None
     assert not gated or not peer_cols
     N_TILES_A, N_TILES_B = tiles

@@ -16,7 +16,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     _codes,
@@ -64,6 +63,8 @@ def compile_allreduce_gemma_bf16_mxfp8(
     publishes the result (MXFP8 codes + scale bytes, or bf16); peers copy it. The
     residual output is then written for the owned rows only (reduce-scatter form)."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     R = rpw
     name = (
         f"allreduce_gemma_bf16_{'mxfp8' if quantized else 'out'}_{'tiled' if shuffled else 'rowmajor'}_h6144_r{R}"

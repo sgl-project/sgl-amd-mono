@@ -18,7 +18,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -122,6 +121,8 @@ def local_sum(slots, shared):
 def compile_ar_mxfp8(source, wave_handoffs, scoped_ftz, *, reducer_only=False):
     """Specialize the input and flag layout before graph capture."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     if source not in ("slots", "partial", "registered"):
         raise ValueError(f"unsupported reduction input {source!r}")
     slots = source == "slots"

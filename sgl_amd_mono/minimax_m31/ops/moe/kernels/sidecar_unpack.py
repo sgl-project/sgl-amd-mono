@@ -17,7 +17,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
 from .fp4 import _cvt_pk_fp4
@@ -30,6 +29,8 @@ SOURCES = kernel_sources(__name__)
 @launcher
 def compile_sidecar_unpack():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = "mxfp4_mxfp8_sidecar_unpack_bit_direction_h6144"
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])

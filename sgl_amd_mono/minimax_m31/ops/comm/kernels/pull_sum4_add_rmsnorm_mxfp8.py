@@ -18,7 +18,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import (
     TINY,
@@ -76,6 +75,8 @@ def _codes16(y, rescale):
 
 def _tail_rowq(tx, row, lane, s, wv, rstd, has, qr, sr):
     """Row-major codes (one 16-byte piece per thread) + AITER scale bytes."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     y = [(s[i] * rstd) * (wv[i] + fx.Float32(1.0)) for i in range_constexpr(16)]
     sb, rescale = _e8m0_rowq(y)
     codes = _codes16(y, rescale)
@@ -112,6 +113,8 @@ def _block_sum6(w):
 
 def _slab_acc_ptrs_int8_w6(tx, lane, wave, row, arg_srcs, slab_cm: int = 0):
     """Four INT8-b32 rank slabs (6528 B/row) at independent pointers -> FP32 sum in rank order (6 waves, 384T)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     qvs, sdws = [], []
     row_off = fx.Int64(row) * _INT8_ROWB
     m_sc = lane < 16
@@ -160,6 +163,8 @@ def _slab_acc_ptrs_int8_w6(tx, lane, wave, row, arg_srcs, slab_cm: int = 0):
 
 def _tail_rowq_w6(tx, row, s, wv1, rstd, qr, sr):
     """Row-major codes (one 16-byte piece per thread, all 384 threads active) + AITER scale bytes."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     y = [(s[i] * rstd) * wv1[i] for i in range_constexpr(16)]
     sb, rescale = _e8m0_rowq(y)
     codes = _codes16(y, rescale)
@@ -179,12 +184,16 @@ def _tail_rowq_w6(tx, row, s, wv1, rstd, qr, sr):
 
 
 def _ld_bf16_w6(rs, tx, v):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     return bf16x8(Vec(bo.buffer_load(rs, tx * 8 + v * 4, vec_width=4, dtype=fx.Int32)))
 
 
 def _pre_row_int8_shared_w6(
     tx, lane, wave, row, rv, shv, arg_srcs, arg_res, i32_so, scm: int
 ):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     nb = H * 2
     resr = bo.create_buffer_resource_from_addr(
         arg_res + fx.Int64(row) * fx.Int64(i32_so * 2), num_records_bytes=nb
@@ -216,6 +225,8 @@ def compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8(
     """Persistent 6-wave (384T) sum4 INT8 routed slabs + local BF16 shared_expert + residual -> Gemma RMSNorm + MXFP8,
     with fused 3-peer SDMA RS u64 flag wait (SYS=0x11 slab loads + workgroup acquire fence, zero L2 flush) and norm weight VGPR reuse."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     if slab_cm is None:
         slab_cm = 0x11  # SYS (sc0 | sc1): system-coherent HBM loads for SDMA-written slabs without L2 buffer_inv
     SCM = slab_cm

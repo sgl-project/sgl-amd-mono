@@ -49,7 +49,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _amax_bf16,
@@ -174,6 +173,8 @@ def compile_mxfp8_gemm_decode(
     row also selects the load order, LDS reduction and store policy.
     """
     keyed = key_tuple({**locals(), "LA": str(LA)}, SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     row = (N, K, RT, NI, KW, KS)
     interleave_prime = row in _INTERLEAVED_PRIME_ROWS and not A_BF16 and LA is None
     a_first_prime = (N, K) == (6144, 2048)

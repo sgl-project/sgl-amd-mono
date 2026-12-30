@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _acc_read, _cvt_pk_bf16, _pack8
 from ..lm_head_constants import K, N
 from .shared import _lds_ptr, _pin_accumulators, _sb, head_loader
@@ -67,6 +66,8 @@ def _ring_depth(mt: int, mh: int, tiles: int) -> int:
 @functools.cache
 def compile_mxfp8_gemm_n50016_k6144(mt: int, mh: int = 1, tiles: int = 256):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     TILES = tiles
     NRB = G16 // TILES
     NBIG = G16 - NRB * TILES

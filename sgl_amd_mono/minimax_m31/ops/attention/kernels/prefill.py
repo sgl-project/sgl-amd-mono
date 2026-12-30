@@ -16,7 +16,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr, _maxf_nn, pk_bf16
 from .prefill_flydsl_utils import (
     LAZY_LOG2,
@@ -50,6 +49,8 @@ M_FLOOR = -8.0e37
 def compile_prefill(*, pack: bool):
     """Use FP16 matrix inputs, FP32 accumulation and lazy softmax rescaling."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     tpr = 2  # Four tokens times half of D.
     wpe = 2
     name = "m31_nvfp4_prefill_tq4" + ("_pack" if pack else "")

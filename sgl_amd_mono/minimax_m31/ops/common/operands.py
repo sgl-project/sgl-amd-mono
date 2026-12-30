@@ -12,10 +12,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T as _T
 from flydsl.expr.typing import Vector as Vec
 
-from . import buffer_ops as bo
 from .device import _lds_ptr_t, _swizzle_128, _uniform_i32
-
-_gep = bo.get_element_ptr
 
 
 class _Buf:
@@ -77,6 +74,8 @@ class S2RLoader:
         self.n_tiles = n_tiles
 
     def _vec_load_16(self, lds_src, dyn_offset, const_offset):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         total_off = lds_src.byte_off + const_offset
         window_base = (total_off // 0x10000) * 0x10000
         imm = total_off - window_base
@@ -86,7 +85,7 @@ class S2RLoader:
         )
         lds_ptr = _llvm.inttoptr(_lds_ptr_t(), fx.as_ir_value(vaddr))
         if imm != 0:
-            lds_ptr = _gep(lds_ptr, static_byte_offset=imm)
+            lds_ptr = bo.get_element_ptr(lds_ptr, static_byte_offset=imm)
         vec4_i32 = _ir.VectorType.get([4], fx.Int32.ir_type)
         return Vec(_llvm.LoadOp(vec4_i32, lds_ptr, alignment=16).result)
 

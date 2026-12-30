@@ -28,7 +28,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _amax_bf16,
     _e8m0_bf16,
@@ -53,6 +52,8 @@ NT_STORE = 2
 @launcher
 def compile_mxfp8_pack_q2048(waves: int = WAVES):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = f"seq_parallel_mxfp8_pack_d2048_w{waves}"
 
     @fx.struct

@@ -31,7 +31,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _global_i32_ptr, pk_bf16
 from .shared import _flag_add
 
@@ -78,6 +77,8 @@ def compile_fence_publish(*, device_counter: bool = False):
     their sequence directly. Both paths use the same system-scope fence.
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     Sequence = fx.Tensor if device_counter else fx.Int32
     name = (
         "pull_collectives_ranks4_device_fence_publish"
@@ -116,6 +117,7 @@ def compile_sum4():
     """The reduce-scatter's second step after the pull into staging: out =
     bf16(sum in fp32, rank order 0..3, of the four local bf16 blocks)."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
 
     @flyc.kernel(name="pull_collectives_ranks4_sum4", known_block_size=[NT, 1, 1])
     def kernel(

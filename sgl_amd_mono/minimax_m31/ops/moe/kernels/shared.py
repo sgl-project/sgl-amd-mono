@@ -9,8 +9,6 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
-
 
 def _fp4(old, a, b, scale, sel):
     """FlyDSL lacks a wrapper for this FP32-to-FP4 intrinsic."""
@@ -55,6 +53,8 @@ def _lds_ptr(base, off):
 
 
 def _load8_cm(rsrc, off, soff, plane=16, cm=0):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     lo = Vec(
         bo.buffer_load(
             rsrc,

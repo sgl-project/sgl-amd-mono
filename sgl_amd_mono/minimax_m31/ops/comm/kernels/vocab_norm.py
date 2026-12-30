@@ -11,7 +11,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     _codes,
@@ -35,6 +34,8 @@ WAVES = H // (8 * 64)
 
 
 def _lookup_source(arg_ids, arg_peers, row, rows, shard_vocab, id_bits):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     ir = bo.create_buffer_resource_from_addr(
         arg_ids, num_records_bytes=rows * (id_bits // 8)
     )
@@ -70,6 +71,8 @@ def _lookup_source(arg_ids, arg_peers, row, rows, shard_vocab, id_bits):
 
 def compile_vocab_gather_gemma_mxfp8(shuffled=False, id_bits=32, compact=False):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     # A physical wave can reduce one or three strided 512-column groups.
     groups = 3 if compact else 1
     waves = WAVES // groups

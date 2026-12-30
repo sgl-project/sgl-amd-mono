@@ -32,7 +32,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _bits, _global_i32_ptr, _maxf_nn, _pack8
 from .shared import _mfma_fp8_16x16x128, _perm, _permlane_swap
 
@@ -93,6 +92,8 @@ def _dma(rsrc, lds_addr, voff, size):
 def page_lookup(arg_bt, bt_row, end):
     """``page_of(blk)``: the page of block ``blk`` of block-table row ``bt_row`` (from ``end``: block ``end - 1``), a
     constant-space ``s_load`` (before an ``s_buffer_load`` LLVM waits for the in-flight LDS DMAs)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     bt = llvm.IntToPtrOp(
         _mlir_ir.Type.parse("!llvm.ptr<4>"), _ir(fx.Int64(arg_bt))
     ).result
@@ -142,6 +143,8 @@ def _dequant8(c, t_lo, t_hi):
 def compile_score_prefill(heads: int):
     """Stage groups of four page scores in LDS for coalesced 64-byte stores."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert heads in (1, 2, 4), heads
     H = heads
     name = f"nvfp4_fp8mfma_index_score_prefill_d128_p128_tq{TILE_Q}_h{H}" + "_xcd_m3"

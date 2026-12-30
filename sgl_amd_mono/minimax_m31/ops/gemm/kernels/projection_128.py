@@ -14,7 +14,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _global_swizzle, _uniform_i32
 from ...common.operands import G2SLoader, S2RLoader, _Buf, _issue_load
 from .four_wave import MfmaRowStationary, _s2r_thunks
@@ -24,6 +23,8 @@ SOURCES = kernel_sources(__name__)
 
 def compile_tile(n: int, K: int):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert (n, K) in ((6144, 2048), (2560, 6144))
     qkv = n == 2560
     BM, BN = 128, 160 if qkv else 192

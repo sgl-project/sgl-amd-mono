@@ -24,7 +24,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
 from .epilogue import _lds_ptr
@@ -64,6 +63,8 @@ def compile_scale_sort_tile_map(
             searches over global memory were this kernel's longest path).
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     bm_shift = block_m.bit_length() - 1
     name = f"scale_sort_tile_map_h6144_i768_bm{block_m}"
     if not with_tile_map:

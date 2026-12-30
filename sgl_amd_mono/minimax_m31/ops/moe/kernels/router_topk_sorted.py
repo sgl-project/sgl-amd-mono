@@ -14,7 +14,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _maxf_nn
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -61,6 +60,8 @@ def get_sorted(
         quantize: append three workgroups per token when the router GEMM did not quantize.
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert num_experts == 128 and topk == 4
     E, K, S = num_experts, topk, split_k
     assert not token_major or S in (16, 48)

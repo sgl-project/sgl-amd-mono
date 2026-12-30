@@ -11,7 +11,6 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import arith, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr, _raw
 from .utils import _global_i32_at
 
@@ -92,6 +91,8 @@ def wait_ready(addr, need, consumers):
 def poll_ready(addr, cpol=SC1):
     """Thread 0's first read of a ready counter (device scope; the other lanes' out-of-range offset drops theirs),
     issued early so its latency overlaps the work item's setup; ``wait_ready_from`` consumes the value."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     rsrc = bo.create_buffer_resource_from_addr(addr, num_records_bytes=8)
     off = (fx.thread_idx.x == 0).select(fx.Int32(0), fx.Int32(0x7FFFFFF0))
     return fx.Int32(

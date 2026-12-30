@@ -14,7 +14,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import BFloat16, Float32, T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, maxnum, minnum, pk_bf16
 from .decode import _pk_fp8
 from .qkv_nvfp4 import (
@@ -59,6 +58,8 @@ def tail_pre(
     pair,
 ):
     """Load the pair’s positions, RoPE coefficients, norm weights and cache slots."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     hl = lane % 32
     dim0 = hl * 4
     tok = pair * 2 + lane // 32
@@ -154,6 +155,8 @@ def tail_post(
     pres,
 ):
     """Read the slabs in split order. Preserve the BF16 rounding before quantization."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     hl = lane % 32
     hi16 = (hl & 16) != 0
     dim0 = hl * 4

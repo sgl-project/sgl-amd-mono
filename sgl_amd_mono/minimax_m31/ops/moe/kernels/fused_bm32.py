@@ -8,7 +8,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ..tables import I
 from .a16w4_utils import READY_STRIDE, SC1
@@ -93,6 +92,8 @@ def _mfma_fp8_nat(a, b, acc, sa, sb, b_byte, transpose: bool):
 
 
 def _swiglu_quant_store_shared_sc1(vals, row0, col, l16, q16, tok0, m, qr, ss):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     y = [
         [
             _swiglu(fx.Float32(vals[ni * 2][v]), fx.Float32(vals[ni * 2 + 1][v]))
@@ -127,6 +128,8 @@ def _swiglu_quant_store_shared_sc1(vals, row0, col, l16, q16, tok0, m, qr, ss):
 
 
 def _swiglu_quant_store_routed_sc1(vals, row0, col, l16, q16, tok0, m, qr, ss):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     y = [
         [
             _swiglu(fx.Float32(vals[ni * 2][v]), fx.Float32(vals[ni * 2 + 1][v]))

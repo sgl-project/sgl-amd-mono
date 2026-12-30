@@ -17,7 +17,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import (
     NT,
@@ -41,6 +40,8 @@ def compile_device_pull(pull_wgs: int = PULL_WGS):
     chunks only after the acquire so small fields need no separate kernel.
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert pull_wgs > 0 and pull_wgs % WORLD == 0
     name = f"pull_collectives_ranks4_device_pull_persistent{pull_wgs}"
 

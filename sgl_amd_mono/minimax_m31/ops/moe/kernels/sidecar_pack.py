@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
 from .fp4 import _cvt_pk_fp4
@@ -40,6 +39,8 @@ def _e4m3x2(word, scale_f, hi):
 @launcher
 def compile_sidecar_pack():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = "mxfp4_mxfp8_sidecar_pack_h6144"
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])

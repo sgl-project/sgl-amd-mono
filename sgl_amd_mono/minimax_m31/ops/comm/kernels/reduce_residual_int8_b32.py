@@ -11,7 +11,6 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -91,6 +90,8 @@ def int8_b32_decode_f32(q0, q1, scale):
 def int8_b32_store(bf16_pack, base, tid, mask):
     """Encode & write 1 virtual wave (512 B codes + 32 B coalesced aligned scales).
     Returns (q0, q1, scale) so reducer reconstructs bit-exact peer values in registers."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     lane, vwave = tid % 64, tid // 64
     words, s16, scale = _quantize(bf16x8(bf16_pack))
     q0, q1 = words
@@ -119,6 +120,8 @@ def int8_b32_store(bf16_pack, base, tid, mask):
 @flyc.jit
 def int8_b32_fetch_wave(base, tid, mask):
     """Zero-LDS fetch (compatible with wave_handoffs=True). Returns (q0, q1, sdw)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     lane, vwave = tid % 64, tid // 64
     rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
     qv = Vec(
@@ -190,6 +193,8 @@ def int8_b32_decode16_f32(qv, scale):
 @flyc.jit
 def int8_b32_store16(bf16_pair, base, tx, lane, wave, mask):
     """Encode & write 16 contiguous cols via one 16B dwordx4 SYS store + 64B/wave contiguous scales."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     qv, s16, scale = int8_b32_encode16(bf16_pair)
     rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
     bo.buffer_store(qv, rs, tx * 4, mask=mask, cache_modifier=SYS)
@@ -219,6 +224,8 @@ def int8_b32_store16_3peers(
     mask,
 ):
     """Encode ONCE and direct-push 16B dwordx4 + 64B/wave scales to all 3 peers' RED2 slots."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     qv, s16, scale = int8_b32_encode16(bf16_pair)
     l16 = lane & 15
     s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l16 * 4) * 4, s16))
@@ -239,6 +246,8 @@ def int8_b32_store16_3peers(
 @flyc.jit
 def int8_b32_fetch16(base, tx, lane, wave, mask):
     """Single 16B dwordx4 SYS fetch + 1 scale dword fetch -> (q0, q1, q2, q3, sdw)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     rs = bo.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
     qv = Vec(
         bo.buffer_load(

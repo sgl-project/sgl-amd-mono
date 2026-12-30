@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, maxnum, minnum, pk_bf16
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -42,6 +41,8 @@ NW = 4  # slots (waves) per workgroup
 def compile_reduce_insert(tp: int, sk: int):
     """Each wave handles one or two token pairs across two or three splits."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     nq, nkv, niq, rotary_dim = 16, 1, 1, 64
     assert tp in (1, 2) and sk in (2, 3)
     NR = nq + nkv + 1 + niq  # slots that norm + rope

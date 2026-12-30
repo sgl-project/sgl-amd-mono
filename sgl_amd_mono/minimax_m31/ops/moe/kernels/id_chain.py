@@ -17,7 +17,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import pk_bf16, swap_xor1
 from ...common.launch import PRELOAD_HINTS
 from ...common.warm_up import launcher
@@ -33,6 +32,8 @@ COOP_LDS_BYTES = 12288 + (16 + 256) * 4  # 13,376 B
 
 
 def _swiglu_quant_store_shared(vals, row0, col, l16, q16, tok0, m, qr, ss):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     y = [
         [
             _swiglu(fx.Float32(vals[ni * 2][v]), fx.Float32(vals[ni * 2 + 1][v]))
@@ -91,6 +92,8 @@ def _pack_and_store_lds(base, flat_vec, row_base_mi, wave, j, l16, q16, row_dw):
 
 @functools.cache
 def _routed_down():
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     pf = 3
     tn, bm, ni, n_sb, n_nb = 256, 16, 4, 2, 24
 
@@ -244,6 +247,8 @@ def _routed_down():
 
 @functools.cache
 def _shared_down(*, sh_bm=32, sh_tn=256):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert sh_bm in (16, 32, 64) and sh_tn in (128, 256)
     mr, ni = sh_bm // 16, sh_tn // 64
     n_sb = max(1, ni // 2)
@@ -425,6 +430,8 @@ def _shared_down(*, sh_bm=32, sh_tn=256):
 # ===========================================================================
 @functools.cache
 def _shared_gate(sh_bm):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert sh_bm in (16, 32)
     mr, kt, n_nb, tn = sh_bm // 16, 12, 24, 32
 
@@ -663,6 +670,8 @@ def _shared_gate(sh_bm):
 
 @functools.cache
 def _routed_gate():
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     n_nb, kt, pf = 24, 12, 3
 
     @flyc.jit

@@ -14,7 +14,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _amax_bf16, _as_f32, _i32_max
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
@@ -47,6 +46,8 @@ A_AHEAD = 2
 def _compile_router(K_SPLIT: int, shared: bool, row_scales: bool):
     """Per k-tile the hi, mid and lo terms' MFMAs, K split ``K_SPLIT`` ways."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     H, E = 6144, 128
     KC = KT_PER_CHUNK
     assert E == 16 * N_WAVES and H % (K_SPLIT * 32 * KC) == 0

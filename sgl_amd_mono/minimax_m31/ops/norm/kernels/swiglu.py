@@ -26,7 +26,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -47,6 +46,8 @@ FORMS = ("bf16_chain", "fp32")
 
 def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert form in FORMS, form
     pieces = 6 if partitioned else 1
     threads = I // 8 // pieces

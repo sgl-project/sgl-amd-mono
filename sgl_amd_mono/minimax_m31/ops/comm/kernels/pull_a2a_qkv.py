@@ -16,7 +16,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from .pull import FENCE_WGS, NT, SYS, _flag_read
 from .shared import _flag_add, sel4
@@ -31,6 +30,8 @@ PULL_ACTIVE = 3 * PULL_PER_PEER
 
 def compile_fence_pull_a2a_3peers():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = f"m31_fence_pull_a2a_3peers_w{PULL_ACTIVE}"
 
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])

@@ -17,7 +17,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -63,6 +62,8 @@ def compile_ar_add_rmsnorm_mxfp8_oneshot(
     owner_order=False, *, registered=False, cached_local=False
 ):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     capacity = ONESHOT_ROWS
     # Words 8..11 of each 128-byte line are for the MXFP8 direct readers.
     wave_flag_off = WIDE_FLAG_OFF if registered else WFLAG_OFF

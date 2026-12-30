@@ -17,7 +17,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -36,6 +35,8 @@ NW = H // 8 // 64  # 12 waves of 8 columns per lane
 
 def compile_add_rmsnorm():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = "gemma_add_rmsnorm_h6144"
 
     @fx.struct

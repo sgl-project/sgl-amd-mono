@@ -13,7 +13,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ..lm_head_constants import K, N
 from .shared import _lds_ptr, _sb, head_loader, ring_depth
 
@@ -33,6 +32,8 @@ def compile_head(mt: int, mh: int, *, large: bool):
     Above that, 200 wider tiles reuse the LDS ring for coalesced stores.
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     TILES = 200 if large else 256
     NRB, NBIG = divmod(G16, TILES)
     NR = NRB + 1

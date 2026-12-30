@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32
 from ...common.launch import run_compiled
 from ...common.warm_up import launcher
@@ -55,6 +54,8 @@ def _fp8(old, a, b, scale, hi):
 
 def dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk):
     """One lane reads a 32-value block for both the routed and shared expert."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     H = 6144
     xr = bo.create_buffer_resource_from_addr(
         arg_x, num_records_bytes=fx.Int64(i32_m) * (H * 2)
@@ -80,6 +81,8 @@ def dual_quant_group(i32_m, arg_x, arg_q, arg_s, arg_q8, arg_s8, blk):
 
 def store_dual_quant(xv, qr, sr, q8r, s8r, blk, scale_index):
     """Use one absolute maximum for the two formats. Only FP8 scales may be tiled."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     vals = []
     for j in range_constexpr(4):
         for kk in range_constexpr(4):
@@ -120,6 +123,7 @@ def store_dual_quant(xv, qr, sr, q8r, s8r, blk, scale_index):
 def compile_quant():
     """bf16 [m, 6144] -> e4m3 codes + row-major e8m0 scales per 32 columns, a workgroup per 2048 columns of a row."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
 
     @flyc.kernel(name="shared_mxfp8_quant_h6144", known_block_size=[256, 1, 1])
     def kernel(X: fx.Tensor, Q: fx.Tensor, S: fx.Tensor, m: fx.Int32):

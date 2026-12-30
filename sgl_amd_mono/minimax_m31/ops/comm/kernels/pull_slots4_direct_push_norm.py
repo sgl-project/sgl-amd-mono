@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import peers as ipc
 from ...common.device import (
     _global_i32_ptr,
@@ -74,6 +73,8 @@ def _agent_flag_add(addr, val):
 
 
 def _flag_store_agent(addr, val):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     fr = bo.create_buffer_resource_from_addr(addr, num_records_bytes=4)
     bo.buffer_store(fx.Int32(val), fr, fx.Int32(0), cache_modifier=SYS)
 
@@ -92,6 +93,8 @@ def _flag_read_agent(addr):
 
 @flyc.jit
 def _load_rank_slab(xr, tx, sc_off, m_sc, is_local):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     qv = Vec.from_elements(
         [fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)], fx.Int32
     )
@@ -127,6 +130,8 @@ def _quant_push_row(
     store_cm: int,
 ):
     """Combine 4 routed slots for one full H=6144 row, quantize INT8-b32, store 16B dwordx4 + scales."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     sr = bo.create_buffer_resource_from_addr(
         arg_slots + fx.Int64(row) * (4 * H * 2), num_records_bytes=4 * H * 2
     )
@@ -228,6 +233,8 @@ def _quant_push_row(
 
 def compile_slots4_direct_push_norm(nwg: int = 224):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert 32 <= nwg <= 256
     name = f"m31_slots4_direct_push_norm_int8_sl_w{nwg}_h6144_ranks4"
 

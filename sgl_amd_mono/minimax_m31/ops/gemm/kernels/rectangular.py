@@ -9,7 +9,6 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _acc_read,
     _cvt_pk_bf16,
@@ -109,6 +108,8 @@ class StoreCLds:
         *,
         read=_acc_read,
     ):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         self.read = read
         self.c_cols = c_cols
         self.c_rows = c_rows
@@ -171,6 +172,8 @@ class StoreCLds:
         _llvm.StoreOp(fx.as_ir_value(vec), ptr, alignment=8)
 
     def _read_store(self, base_row, base_col, ti, h, buf):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         ptr = _llvm.inttoptr(
             _lds_ptr_t(), fx.as_ir_value(self.r_off[h] + fx.Int32(buf * self.buf_bytes))
         )

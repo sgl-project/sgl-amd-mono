@@ -20,7 +20,6 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _pack8
 from ...common.guards import wait_local
 from ...common.launch import PRELOAD_HINTS
@@ -50,6 +49,8 @@ WAVE_PAIR_8 = (5, 0, 4, 1, 6, 3, 7, 2)
 def compile_qkv_insert(n_tokens: int):
     """Specialize the wave assignment and prefetch distance for one tile."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     small = n_tokens <= 16
     if small:
         assert n_tokens in (8, 16)

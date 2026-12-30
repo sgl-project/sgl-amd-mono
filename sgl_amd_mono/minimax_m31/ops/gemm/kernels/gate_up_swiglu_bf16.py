@@ -18,7 +18,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _pack8,
     _raw,
@@ -35,6 +34,8 @@ SOURCES = kernel_sources(__name__)
 
 def compile_mxfp8_gateup_swiglu_bf16():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     N, K = 6144, 6144
     NI, KW = 2, 2  # paired projections, two K waves
     SW = K // (128 * KW)

@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _codes,
     _e8m0,
@@ -45,6 +44,8 @@ def _block_sum(w):
 
 def compile_add_rmsnorm_mxfp8(tiled: bool):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = f"gemma_add_rmsnorm_mxfp8_{'tiled' if tiled else 'row_major'}_h6144"
 
     @fx.struct

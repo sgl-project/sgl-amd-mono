@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _bits, _global_i32_ptr, pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -68,6 +67,8 @@ RAW = 20  # K data (8), K scales (2), V data (8), V scales (2)
 
 def _page_reader(base, w, n, g):
     """One 18,432-byte NVFP4 slab. A zero-length resource masks inactive pages."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     k_row0 = w * KPW + 8 * (n // 4) + (n % 4)
     k_base_v = k_row0 * 16 + g * 4
     ksc_base_v = (_K_SC_OFF // 4) + k_row0 * 2 + (g // 2)
@@ -179,6 +180,8 @@ def _pack_fp8_i64(x):
 def _store_out_sglang(
     arg_out, i32_rows, i32_stride_ob, i32_stride_oh, row, kvh, lane, acc, inv
 ):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     n, g = lane % 16, lane // 16
     outr = bo.create_buffer_resource_from_addr(
         arg_out, num_records_bytes=fx.Int64(i32_rows) * fx.Int64(i32_stride_ob) * 2
@@ -196,6 +199,8 @@ def _store_out_sglang(
 
 
 def _store_q_sglang(arg_qc, arg_qs, i32_rows, i32_tile, row, kvh, lane, acc, inv):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     n, g = lane % 16, lane // 16
     words = [
         pk_bf16(acc[2 * j][e] * inv, acc[2 * j + 1][e] * inv)
@@ -248,6 +253,8 @@ def compile_sglang_fp8_sparse_decode(
 ):
     """Per-row FP8-MFMA NVFP4 sparse decode directly on SGLang's 18,432 B single-slab KV layout."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert splits >= 1 and (not tail or xcds > 0) and xcd_group in (1, 8)
     SPLITS, XCDS, TAIL, PREFETCH = splits, xcds, tail, prefetch
     XCD_GROUP = xcd_group
@@ -814,6 +821,8 @@ def compile_sglang_fp8_sparse_decode(
 def compile_sglang_fp8_sparse_group(*, quant: bool, xcds: int):
     """Share page loads across two queries per workgroup, or four without swizzling."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     XCD_SWIZ = xcds == 8
     TPW = 2 if XCD_SWIZ else 4
     ACTIVE_LANES = TPW * TOPK_QUAD

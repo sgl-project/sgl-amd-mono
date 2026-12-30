@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import pk_bf16
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
@@ -60,6 +59,8 @@ def compile_router_gemm(
 ):
     """Quantization groups can follow (1) or precede (2) the router."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert split_k % 8 == 0 and quant in (0, 1, 2)
     NW, NT = waves, waves + helpers
     NB = MT = mfma

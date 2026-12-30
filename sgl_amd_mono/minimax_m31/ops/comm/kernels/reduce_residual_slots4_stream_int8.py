@@ -12,7 +12,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _set_fp16_ovfl
 from ...common.h6144_layout import _code_off, _scale_off
 from ...norm.kernels.add_mxfp8 import NT as CODE_NT
@@ -70,6 +69,8 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
     p2_push: bool | None = None,
 ):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     R = rpw
     if sub_s is not None:
         S = int(sub_s)

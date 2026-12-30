@@ -11,8 +11,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
-
 SOURCES = kernel_sources(__name__)
 
 NT = 256
@@ -22,6 +20,7 @@ WGS = 256
 @functools.cache
 def compile_byte_stage():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
 
     @flyc.kernel(name="byte_stage_aligned16_ranks4", known_block_size=[NT, 1, 1])
     def kernel(

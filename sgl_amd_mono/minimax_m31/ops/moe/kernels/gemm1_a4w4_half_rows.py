@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _g2s_thunks, _maxf_nn, _riffle, wait_barrier
 from ...common.operands import G2SLoader, S2RLoader, _Buf
 from ...common.warm_up import launcher
@@ -68,6 +67,8 @@ def compile_moe_gemm1_mxfp4_h6144_i768(
             its m-block's ready counter at the next tile's tail wait (the last tile after the loop's final wait).
     """
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     H, I = 6144, 768  # noqa: E741
     _w13_nt = False if w13_nt is None else bool(w13_nt)
     assert BLOCK_M in (128, 256)

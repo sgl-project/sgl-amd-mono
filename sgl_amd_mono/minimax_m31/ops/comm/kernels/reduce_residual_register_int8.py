@@ -15,7 +15,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import (
     _block_sum,
     bf16x8,
@@ -52,6 +51,8 @@ SOURCES = kernel_sources(__name__)
 
 def compile_ar_add_rmsnorm_register_int8(owned_res=True):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     MAX_Q_SLOT = MAX_ROWS // WORLD
     mode = "own" if owned_res else "fullres"
     name = f"ar_reg_int8_bf16s_{mode}_wave_dp_h6144_ranks4"

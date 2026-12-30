@@ -9,7 +9,6 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import _as_f32, _global_i32_ptr, _gptr, pk_bf16
 
 WORLD = 4
@@ -80,6 +79,8 @@ def _gptr64(addr):
 
 
 def _load_clean(rsrc, off, valid):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     v = Vec(bo.buffer_load(rsrc, off, vec_width=4, dtype=fx.Int32, mask=valid))
     clean = []
     for i in range(4):
@@ -116,6 +117,8 @@ def _wave_scan(x, lane, steps):
 
 def load_ptrs(arg_xs):
     """The 4 ranks' input addresses from the int64[4] at arg_xs (scalar loads)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     tr = bo.create_buffer_resource_from_addr(arg_xs, num_records_bytes=32)
     out = []
     for h in range_constexpr(2):

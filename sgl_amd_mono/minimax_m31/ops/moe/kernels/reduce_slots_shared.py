@@ -12,7 +12,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.warm_up import launcher
 
 SOURCES = kernel_sources(__name__)
@@ -22,6 +21,7 @@ SOURCES = kernel_sources(__name__)
 @launcher
 def compile_reduce():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
 
     @flyc.kernel(name="moe_top4_shared_sum_h6144", known_block_size=[256, 1, 1])
     def kernel(P: fx.Tensor, S: fx.Tensor, O: fx.Tensor, m: fx.Int32):

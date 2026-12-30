@@ -11,7 +11,6 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import _global_i32_ptr
 
 BLK = 128  # tokens per block (one page)
@@ -189,6 +188,8 @@ def _global_i64_i32_load(addr_i64, idx_i64):
 
 
 def _buf_load_off(rsrc, v_elem_off, *, vec_width, soffset_bytes=0):
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     return bo.buffer_load(
         rsrc,
         v_elem_off,

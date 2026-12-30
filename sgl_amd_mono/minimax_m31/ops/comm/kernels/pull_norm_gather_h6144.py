@@ -26,7 +26,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common import hip_runtime as ops
 from ...common import peers as ipc
 from ...common.device import (
@@ -61,6 +60,8 @@ FLAG_BYTES = END + FLAG_STRIDE
 
 def compile_norm_gather_h6144(pullers=PULLERS, stagers=STAGERS, parts=PARTS):
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     assert 1 <= parts <= MAX_PARTS
     assert pullers % 4 == 0 and stagers % 8 == 0 and pullers + stagers <= 256
     step = NT * 4 * 4

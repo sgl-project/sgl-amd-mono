@@ -12,7 +12,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _amax_bf16, _e8m0_bf16, _i32_max, _quant_bf16
 from ...common.launch import run_compiled
 from ..lm_head_constants import K
@@ -31,6 +30,8 @@ def _quad_max(v):
 @functools.cache
 def compile_mxfp8_quant_k6144():
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     name = "flydsl_mxfp8_quant_k6144_4x128"
 
     @flyc.kernel(name=name, known_block_size=[64 * WAVES, 1, 1])

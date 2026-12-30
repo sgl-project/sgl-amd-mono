@@ -15,7 +15,6 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ...common import buffer_ops as bo
 from ...common.device import _i32_max
 from .index_topk import (
     BOUND_BITS,
@@ -49,6 +48,8 @@ def _window(strips, rank_owned):
     STRIPS = strips
 
     def row_top16_w4_fast(tx, score_row, width, nblk, cand, sel, tmp, out_row, pre):
+        from aiter.ops.flydsl.kernels import buffer_ops as bo
+
         lane, wave = tx % 64, tx // 64
         nlive = (nblk < width).select(nblk, width)
         live_end = ((nlive + 63) // 64) * 64
@@ -238,6 +239,8 @@ def row_top16_w4_one(tx, score_row, width, nblk, cand, tmp, out_row, pre):
     each), summed by permlane swaps; id r goes through LDS to one contiguous 64-byte store of wave 0 (per-lane stores
     from four waves cost +0.7-1.1 us per call). Returns ``bad`` as the window loop does (the caller restarts the
     exact one-wave selector)."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     lane, wave = tx % 64, tx // 64
     nlive = (nblk < width).select(nblk, width)
 
@@ -363,6 +366,8 @@ row_top16_w4_one = ASTRewriter.transform(row_top16_w4_one)
 def first_window(tx, score_row, width):
     """The first window's SHORT_STRIPS strips of a row's raw score words, for the local selector: issued
     before the row's length is loaded (it only masks them), so their latency overlaps the length's and the setup."""
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     lane, wave = tx % 64, tx // 64
     pos = lane
     span = (width < SHORT_BLOCKS).select(width, fx.Int32(SHORT_BLOCKS))
@@ -431,6 +436,8 @@ def row_top16_prologue_ids(
     Otherwise the consumer waits for stores, synchronizes, and reads
     out_row with L1 bypass. Workgroups on the same row store equal IDs.
     """
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     pre = first_window(tx, score_row, width)
     seq = fx.Int32(
         bo.buffer_load(

@@ -19,7 +19,6 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import buffer_ops as bo
 from ...common.device import _bits, _f32, maxnum, minnum, pk_bf16
 from ...common.launch import PRELOAD_HINTS as NR_PRELOAD_HINTS
 from ...common.launch import run_compiled
@@ -68,6 +67,8 @@ def _exact_sglang_sum_sq(e, hl, hi16):
 def compile_writer(fp8_index: bool):
     """One wave per workgroup. A query wave shares RoPE across four heads."""
     keyed = key_tuple(locals(), SOURCES)
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+
     q_hpw, nw = 4, 1
     q_waves_per_pair = NQ // q_hpw
     name = "m31_qkv_write_pages" if fp8_index else "m31_qkv_write_pages_bf16"
