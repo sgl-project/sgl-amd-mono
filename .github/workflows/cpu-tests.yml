@@ -109,7 +109,12 @@ jobs:
           echo "SGLANG_SHA=$(git -C sglang rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
 
       - name: Type-check typed SGLang contracts (ty)
-        run: ty check --project pr --python "$(which python3)" --extra-search-path sglang/python
+        run: |
+          if grep -q '^\[tool\.ty' pr/pyproject.toml; then
+            ty check --project pr --python "$(which python3)" --extra-search-path sglang/python
+          else
+            echo "::notice::pr/pyproject.toml predates [tool.ty]; skipping ty check until rebased"
+          fi
 
       - name: Run test/unit
         shell: bash
