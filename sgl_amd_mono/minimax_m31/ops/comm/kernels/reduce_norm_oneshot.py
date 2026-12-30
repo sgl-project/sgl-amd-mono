@@ -29,7 +29,8 @@ from ...common.device import (
 )
 from ...common.h6144_layout import H, _code_off, _scale_off
 from ...common.launch import PRELOAD_HINTS
-from .reduce_norm_common import ONESHOT_ROWS, ONESHOT_WFLAG_OFF, SYS, WORLD, _spin
+from .reduce_norm_common import ONESHOT_ROWS, ONESHOT_WFLAG_OFF, SYS, WORLD, _flag_read
+from .reduce_residual_common import _spin
 from .shared import _flag_store, load_ptrs, sel4, sum4, unrotate
 
 SOURCES = kernel_sources(__name__)
@@ -98,7 +99,7 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
         rflag = fx.Int64(ONESHOT_WFLAG_OFF) + fx.Int64(row * WORLD * 128)
         if tx < WORLD - 1:
             _flag_store(sel4(pl, *bs) + rflag + fx.Int64(me * 128), e * 2)
-            _spin(mine, mine + rflag + fx.Int64(pl * 128), e * 2)
+            _spin(mine, mine + rflag + fx.Int64(pl * 128), e * 2, _flag_read)
         fx.gpu.barrier()
 
         # Phase 2: single-hop pull of 3 peers' x[row] + overlapped local x, residual, weight loads
@@ -222,7 +223,7 @@ def compile_allreduce_gemma_bf16_oneshot_pull_ack(shuffled: bool, quantized: boo
 
         # Phase 4: confirm all peers finished reading our x[row] before returning (overlapped w/ RMSNorm+quant)
         if tx < WORLD - 1:
-            _spin(mine, mine + rflag + fx.Int64(pl * 128), e * 2 + 1)
+            _spin(mine, mine + rflag + fx.Int64(pl * 128), e * 2 + 1, _flag_read)
         bo.buffer_store(e, cr, row, mask=tx == 0)
 
     @flyc.jit

@@ -9,13 +9,11 @@ on device and advance in graph replays. Every flag uses a separate 128-byte
 line. Payload sums use fp32 with AITER's flush-to-zero, then round to bf16.
 """
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
 
 from ...common.device import _gptr
 from ...common.h6144_layout import H
-from .shared import _flag_store, sel4
 
 WORLD = 4
 SYS = 0x11  # sc0 | sc1: system-coherent loads, write-through stores
@@ -46,46 +44,3 @@ def _flag_read(addr):
             alignment=4,
         ).result
     )
-
-
-def _spin(mine, address, expected):
-    from ...common import peers as ipc
-
-    ipc.wait_until(
-        mine - fx.Int64(ipc.PREFIX), address, _flag_read, expected, signed=True
-    )
-
-
-@flyc.jit
-def arrive(b0, b1, b2, b3, c, me, b, e, puller):
-    """A puller's lane 0 stores e into ARR (b, me) on the reducer c."""
-    if puller & (fx.thread_idx.x == 0):
-        _flag_store(sel4(c, b0, b1, b2, b3) + fx.Int64((ARR + b * LINE + me) * 4), e)
-
-
-@flyc.jit
-def wait_pullers(mine, me, b, e, reducer):
-    """The reducer's lanes 0-2 spin until ARR (b, s) of the 3 pullers reach e; then
-    the barrier. A poll waits for the wave's outstanding vector loads (vmcnt):
-    issue none before it."""
-    lane = fx.thread_idx.x
-    if reducer & (lane < WORLD - 1):
-        _spin(mine, mine + fx.Int64((ARR + b * LINE + (me + 1 + lane) % WORLD) * 4), e)
-    fx.gpu.barrier()
-
-
-@flyc.jit
-def publish(b0, b1, b2, b3, me, b, e, reducer):
-    """The reducer's lanes 0-2 store e into RED (b) on the 3 pullers."""
-    lane = fx.thread_idx.x
-    if reducer & (lane < WORLD - 1):
-        p = (me + 1 + lane) % WORLD
-        _flag_store(sel4(p, b0, b1, b2, b3) + fx.Int64((RED + b * LINE) * 4), e)
-
-
-@flyc.jit
-def wait_reduced(mine, b, e):
-    """A puller's lane 0 spins until RED (b) reaches e; then the barrier."""
-    if fx.thread_idx.x == 0:
-        _spin(mine, mine + fx.Int64((RED + b * LINE) * 4), e)
-    fx.gpu.barrier()

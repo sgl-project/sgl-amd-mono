@@ -22,7 +22,14 @@ from ...common.device import (
     xcd_row,
 )
 from ...common.launch import PRELOAD_HINTS
-from .reduce_residual_common import SYS, WORLD, arrive, wait_pullers
+from .reduce_residual_common import (
+    SYS,
+    WORLD,
+    arrive,
+    publish,
+    wait_pullers,
+    wait_reduced,
+)
 from .reduce_residual_int8_b32 import (
     int8_b32_decode16_f32,
     int8_b32_fetch16,
@@ -42,11 +49,11 @@ from .reduce_residual_register import (
     register_wait_reduced,
 )
 from .reduce_residual_stream import MAX_ROWS as STM_MAX_ROWS
+from .reduce_residual_stream import RED as STM_RED
 from .reduce_residual_stream import RED2_OFF as STM_RED2_OFF
 from .reduce_residual_stream import RED_OFF as STM_RED_OFF
 from .reduce_residual_stream import ROWB
 from .reduce_residual_stream import STG_OFF as STM_STG_OFF
-from .reduce_residual_stream import publish_stream, wait_reduced_stream
 from .shared import _block_sum6, sel4, sub_rows
 
 SOURCES = kernel_sources(__name__)
@@ -239,7 +246,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             if const_expr(wave_mode):
                                 register_wait_reduced(mine, rw0 + j * S, wave, ej)
                             else:
-                                wait_reduced_stream(mine, rw0 + j * S, ej)
+                                wait_reduced(mine, rw0 + j * S, ej, STM_RED)
                         fetches = []
                         for r in range_constexpr(S):
                             ri = j * S + r
@@ -302,7 +309,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             if const_expr(wave_mode):
                                 register_wait_reduced(mine, rw0 + j * S, wave, ej)
                             else:
-                                wait_reduced_stream(mine, rw0 + j * S, ej)
+                                wait_reduced(mine, rw0 + j * S, ej, STM_RED)
                         s_list = []
                         for r in range_constexpr(S):
                             ri = j * S + r
@@ -508,7 +515,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             register_publish(*bs, me, rw0 + j * S, wave, ej, sok)
                         else:
                             fx.gpu.barrier()
-                            publish_stream(*bs, me, rw0 + j * S, ej, sok)
+                            publish(*bs, me, rw0 + j * S, ej, sok, STM_RED)
                         for r in range_constexpr(S):
                             ri = j * S + r
                             rw = rw0 + ri
@@ -595,7 +602,7 @@ def compile_ar_add_rmsnorm_stream_int8(
                             register_publish(*bs, me, rw0 + j * S, wave, ej, sok)
                         else:
                             fx.gpu.barrier()
-                            publish_stream(*bs, me, rw0 + j * S, ej, sok)
+                            publish(*bs, me, rw0 + j * S, ej, sok, STM_RED)
                         ypks = _norm_all(
                             part,
                             [

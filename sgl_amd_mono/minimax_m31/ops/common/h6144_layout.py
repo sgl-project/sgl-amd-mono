@@ -4,13 +4,13 @@
 """Where one hidden row of 6144 MXFP8 values lands in AITER's shuffled code and scale layouts."""
 
 H = 6144
-SCALE_K1 = H // 256  # AITER scale layout: 256-column blocks per row
 
 
-def _scale_off(m, g):
-    """Byte of (row, group) in AITER's shuffled scale layout."""
+def _scale_off(m, g, scale_k1=H // 256):
+    """Byte of (row m, group g) in AITER's shuffled scale layout [M/32, K/256, KLane 4, NLane 16, KPack 2, MPack 2].
+    ``scale_k1`` is the number of 256-column blocks per row."""
     return (
-        ((((m // 32) * SCALE_K1 + g // 8) * 4 + g % 4) * 16 + m % 16) * 2 + (g % 8) // 4
+        ((((m // 32) * scale_k1 + g // 8) * 4 + g % 4) * 16 + m % 16) * 2 + (g % 8) // 4
     ) * 2 + (m % 32) // 16
 
 

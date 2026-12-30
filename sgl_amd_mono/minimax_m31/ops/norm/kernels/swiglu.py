@@ -35,8 +35,9 @@ from ...common.device import (
     xcd_grid,
     xcd_row,
 )
+from ...common.h6144_layout import _scale_off
 from ...common.launch import PRELOAD_HINTS
-from .shared import _code_off, _scale_off, _swiglu_bf16_chain, _swiglu_fp32
+from .shared import _code_off, _swiglu_bf16_chain, _swiglu_fp32
 
 SOURCES = kernel_sources(__name__)
 
@@ -112,7 +113,7 @@ def compile_swiglu_oai_mxfp8(form: str, shuffled: bool, partitioned: bool):
                 bo.buffer_store(
                     fx.Int32(sb.to(fx.Int32)).to(fx.Int8),
                     sr,
-                    _scale_off(row, tx // 4),
+                    _scale_off(row, tx // 4, I // 256),
                     offset_is_bytes=True,
                 )
 

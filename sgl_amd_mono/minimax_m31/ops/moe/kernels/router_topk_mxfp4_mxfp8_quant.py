@@ -19,10 +19,10 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
+from ...common.h6144_layout import _scale_off
 from ...common.launch import PRELOAD_HINTS, run_compiled
 from ...common.warm_up import launcher
 from .router_topk import DPP_TREE, NEG_LOG2E, NW, _dpp
-from .shared_gate import _scale_off
 from .shared_quant import store_dual_quant
 
 SOURCES = kernel_sources(__name__)

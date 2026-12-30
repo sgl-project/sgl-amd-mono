@@ -40,12 +40,10 @@ RED_OFF = FLAG_BYTES
 BUF_BYTES = RED_OFF + MAX_Q * H * 2
 
 
-def _spin(mine, address, expected):
+def _spin(mine, address, expected, read=_flag_read):
     from ...common import peers as ipc
 
-    ipc.wait_until(
-        mine - fx.Int64(ipc.PREFIX), address, _flag_read, expected, signed=True
-    )
+    ipc.wait_until(mine - fx.Int64(ipc.PREFIX), address, read, expected, signed=True)
 
 
 @flyc.jit
@@ -56,29 +54,34 @@ def arrive(b0, b1, b2, b3, c, me, b, e, puller):
 
 
 @flyc.jit
-def wait_pullers(mine, me, b, e, reducer):
+def wait_pullers(mine, me, b, e, reducer, read=_flag_read):
     """The reducer's lanes 0-2 spin until ARR (b, s) of the 3 pullers reach e, then the barrier. A poll waits for the
     wave's outstanding vector loads (vmcnt): issue none before it."""
     lane = fx.thread_idx.x
     if reducer & (lane < WORLD - 1):
-        _spin(mine, mine + fx.Int64((ARR + b * LINE + (me + 1 + lane) % WORLD) * 4), e)
+        _spin(
+            mine,
+            mine + fx.Int64((ARR + b * LINE + (me + 1 + lane) % WORLD) * 4),
+            e,
+            read,
+        )
     fx.gpu.barrier()
 
 
 @flyc.jit
-def publish(b0, b1, b2, b3, me, b, e, reducer):
-    """The reducer's lanes 0-2 store e into RED (b) on the 3 pullers."""
+def publish(b0, b1, b2, b3, me, b, e, reducer, red=RED):
+    """The reducer's lanes 0-2 store e into RED (b) on the 3 pullers. ``red`` is the buffer layout's RED flag word."""
     lane = fx.thread_idx.x
     if reducer & (lane < WORLD - 1):
         p = (me + 1 + lane) % WORLD
-        _flag_store(sel4(p, b0, b1, b2, b3) + fx.Int64((RED + b * LINE) * 4), e)
+        _flag_store(sel4(p, b0, b1, b2, b3) + fx.Int64((red + b * LINE) * 4), e)
 
 
 @flyc.jit
-def wait_reduced(mine, b, e):
+def wait_reduced(mine, b, e, red=RED, read=_flag_read):
     """A puller's lane 0 spins until RED (b) reaches e; then the barrier."""
     if fx.thread_idx.x == 0:
-        _spin(mine, mine + fx.Int64((RED + b * LINE) * 4), e)
+        _spin(mine, mine + fx.Int64((red + b * LINE) * 4), e, read)
     fx.gpu.barrier()
 
 

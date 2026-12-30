@@ -26,7 +26,16 @@ from ...common.device import (
     xcd_row,
 )
 from ...common.launch import PRELOAD_HINTS
-from .reduce_residual_common import LINE, SYS, WORLD, _spin, arrive, wait_pullers
+from .reduce_residual_common import (
+    LINE,
+    SYS,
+    WORLD,
+    _spin,
+    arrive,
+    publish,
+    wait_pullers,
+    wait_reduced,
+)
 from .reduce_residual_int8_b32 import (
     int8_b32_fetch_wave,
     int8_b32_store,
@@ -42,8 +51,6 @@ from .reduce_residual_slots4_stream import (
     ROWB,
     SLOTS,
     STG_OFF,
-    publish_stream,
-    wait_reduced_stream,
 )
 from .shared import _flag_store, sel4, sub_rows
 
@@ -262,7 +269,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             if const_expr(wave_mode):
                                 wait_reduced_wave_stream(mine, rw0 + j * S, wave, ej)
                             else:
-                                wait_reduced_stream(mine, rw0 + j * S, ej)
+                                wait_reduced(mine, rw0 + j * S, ej, RED)
                         p_pieces, p_scs = [], []
                         for r in range_constexpr(S):
                             ri = j * S + r
@@ -345,7 +352,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             if const_expr(wave_mode):
                                 wait_reduced_wave_stream(mine, rw0 + j * S, wave, ej)
                             else:
-                                wait_reduced_stream(mine, rw0 + j * S, ej)
+                                wait_reduced(mine, rw0 + j * S, ej, RED)
                         s_list = []
                         for r in range_constexpr(S):
                             ri = j * S + r
@@ -551,7 +558,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             publish_wave_stream(*bs, me, rw0 + j * S, wave, ej, sok)
                         else:
                             fx.gpu.barrier()
-                            publish_stream(*bs, me, rw0 + j * S, ej, sok)
+                            publish(*bs, me, rw0 + j * S, ej, sok, RED)
                         for r in range_constexpr(S):
                             ri = j * S + r
                             rw = rw0 + ri
@@ -626,7 +633,7 @@ def compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8(
                             publish_wave_stream(*bs, me, rw0 + j * S, wave, ej, sok)
                         else:
                             fx.gpu.barrier()
-                            publish_stream(*bs, me, rw0 + j * S, ej, sok)
+                            publish(*bs, me, rw0 + j * S, ej, sok, RED)
                         s_bf16 = [
                             [bf16x8(res_pks[r][h]) for h in range_constexpr(2)]
                             for r in range_constexpr(S)

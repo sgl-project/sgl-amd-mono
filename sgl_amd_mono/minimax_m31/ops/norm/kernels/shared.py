@@ -8,7 +8,6 @@ import flydsl.expr as fx
 from ...common.device import bf16x8, maxnum, minnum, pk_bf16
 
 I = 3072  # output columns per row
-SCALE_K1 = I // 256  # AITER scale layout: 256-column blocks per row
 
 
 def _bf(vals):
@@ -19,13 +18,6 @@ def _bf(vals):
 def _code_off(m, p):
     """Byte of (row, 16-column piece) in the (16, 16) code layout."""
     return (m // 16) * (16 * I) + (p // 4) * 1024 + (p % 4) * 256 + (m % 16) * 16
-
-
-def _scale_off(m, g):
-    """Byte of (row, group) in AITER's shuffled scale layout."""
-    return (
-        ((((m // 32) * SCALE_K1 + g // 8) * 4 + g % 4) * 16 + m % 16) * 2 + (g % 8) // 4
-    ) * 2 + (m % 32) // 16
 
 
 def _swiglu_bf16_chain(gate, up, alpha, beta, limit):

@@ -10,19 +10,13 @@ from flydsl.expr import const_expr, range_constexpr
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from ...common.device import _acc_read
+from ...common.h6144_layout import _scale_off
 from ...common.warm_up import launcher
 from ...gemm.kernels.four_wave import _min, four_wave_tile
 from .shared import _swiglu
 from .shared_quant import _e8m0_fp8, _fp8
 
 SOURCES = kernel_sources(__name__)
-
-
-def _scale_off(m, g, scale_k1):
-    """Byte of (row m, group g) in AITER's shuffled scale layout [M/32, K/256, KLane 4, NLane 16, KPack 2, MPack 2]."""
-    return (
-        ((((m // 32) * scale_k1 + g // 8) * 4 + g % 4) * 16 + m % 16) * 2 + (g % 8) // 4
-    ) * 2 + (m % 32) // 16
 
 
 class _StoreGateUp:

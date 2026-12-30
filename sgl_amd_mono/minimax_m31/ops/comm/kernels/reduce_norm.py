@@ -36,15 +36,14 @@ from .reduce_norm_common import (
     MAX_ROWS,
     P1_OFF,
     P1_ROWB,
+    RED,
     RED_OFF,
     SYS,
     WORLD,
-    arrive,
-    publish,
-    wait_pullers,
-    wait_reduced,
+    _flag_read,
 )
 from .reduce_norm_p1_int8 import p1_int8_fetch, p1_int8_store, sum4_int8_to_f32
+from .reduce_residual_common import arrive, publish, wait_pullers, wait_reduced
 from .shared import load_ptrs, sel4, sum4, unrotate
 
 SOURCES = kernel_sources(__name__)
@@ -165,7 +164,7 @@ def compile_allreduce_gemma_bf16_mxfp8(
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.gpu.barrier()
             arrive(*bs, c, i32_me, row0, e, puller)
-            wait_pullers(mine, i32_me, row0, e, reducer)
+            wait_pullers(mine, i32_me, row0, e, reducer, _flag_read)
             rot = wave % 3
 
             def load_rw(row, ok=None):
@@ -364,7 +363,7 @@ def compile_allreduce_gemma_bf16_mxfp8(
                                 fx.gpu.barrier()
                         fx.rocdl.s_waitcnt(vmcnt=0)
                         fx.gpu.barrier()
-                        publish(*bs, i32_me, row0, e, reducer)
+                        publish(*bs, i32_me, row0, e, reducer, RED)
                         for row, ok, res_v, out_v, sb_v in saved:
                             if ok:
                                 resr = bo.create_buffer_resource_from_addr(
@@ -421,9 +420,9 @@ def compile_allreduce_gemma_bf16_mxfp8(
                             fx.gpu.barrier()
                         fx.rocdl.s_waitcnt(vmcnt=0)
                         fx.gpu.barrier()
-                        publish(*bs, i32_me, row0, e, reducer)
+                        publish(*bs, i32_me, row0, e, reducer, RED)
                 if puller:
-                    wait_reduced(mine, row0, e)
+                    wait_reduced(mine, row0, e, RED, _flag_read)
                     for ri in range(fx.Int32(0), fx.Int32(R), fx.Int32(1)):
                         row = row0 + ri
                         ok = (j0 + ri < q) & (row < i32_m)
@@ -515,9 +514,9 @@ def compile_allreduce_gemma_bf16_mxfp8(
                         bo.buffer_store(red, dest, off, mask=ok, cache_modifier=SYS)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     fx.gpu.barrier()
-                    publish(*bs, i32_me, row0, e, reducer)
+                    publish(*bs, i32_me, row0, e, reducer, RED)
                 if puller:
-                    wait_reduced(mine, row0, e)
+                    wait_reduced(mine, row0, e, RED, _flag_read)
                 for ri in range(fx.Int32(0), fx.Int32(R), fx.Int32(1)):
                     row = row0 + ri
                     ok = (j0 + ri < q) & (row < i32_m)
