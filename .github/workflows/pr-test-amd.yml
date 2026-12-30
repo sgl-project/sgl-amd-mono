@@ -114,6 +114,8 @@ jobs:
       matrix: ${{ steps.scope.outputs.matrix }}
       common_checks: ${{ steps.scope.outputs.common_checks }}
       has_models: ${{ steps.scope.outputs.has_models }}
+      # {model: the test files that the PR adds to it}
+      tests: ${{ steps.scope.outputs.tests }}
       pr: ${{ steps.pr.outputs.pr }}
       pr_sha: ${{ steps.pr.outputs.pr_sha }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
@@ -306,6 +308,7 @@ jobs:
       CI_PR: ${{ needs.plan.outputs.pr }}
       CI_PR_SHA: ${{ needs.plan.outputs.pr_sha }}
       CI_BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+      CI_TESTS: ${{ fromJSON(needs.plan.outputs.tests)[matrix.model] }}
       CI_EXTRA: ${{ needs.plan.outputs.extra == 'true' && '1' || '' }}
       # The runner host's local disk: a shared home may be slow to write.
       RESULTS: /tmp/sgl-amd-mono-ci/${{ github.run_id }}-${{ github.run_attempt }}

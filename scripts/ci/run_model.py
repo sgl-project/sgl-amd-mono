@@ -28,9 +28,9 @@ differ only in the package or in ``--enable-amd-monokernel``. Sides:
   weekly run's result for the recipe is kept as the monokernel-off reference
   (``monokernel_off_ref``) and reused until the next weekly run.
 
-A model whose ``models.py`` entry merged before its package has no base package;
-its off side is its server-speed base. (A model new in the PR is not run at all:
-``models.py`` comes from the base branch.) Kernel tests run with
+``models.py`` comes from the base branch. In a PR test, ``$CI_TESTS`` has the files that the
+PR adds to the model's, and a model new in the PR runs with the PR's entry (``own_entry``).
+Without a base package, a model's off side is its server-speed base. Kernel tests run with
 MONO_CI_QUICK_KERNELS=1, at the widths each test picks as representative, except
 in the weekly run, which sweeps every width.
 """
@@ -89,6 +89,19 @@ IMAGE_BAKED_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
+
+
+def own_entry(src, key):
+    """The entry of a model new in the PR, from the PR's models.py. That runs in a process
+    of its own, and its failure ends the job."""
+    show = "import json, models, sys; print(json.dumps(models.MODELS[sys.argv[1]]))"
+    cmd = [sys.executable, "-c", show, key]
+    got = subprocess.run(
+        cmd, cwd=Path(src) / "scripts/ci", capture_output=True, text=True
+    )
+    if got.returncode:
+        sys.exit(f"{key}: no entry in models.py, or it does not load:\n{got.stderr}")
+    return json.loads(got.stdout)
 
 
 def per_question(run_dir):
@@ -293,6 +306,11 @@ class Run:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.key = args.model
         self.m = MODELS.get(args.model, {})
+        for f in os.environ.get("CI_TESTS", "").split():
+            kind = "kernel_tests" if f.startswith("test/kernels/") else "e2e_tests"
+            self.m = self.m | {kind: [*self.m.get(kind, []), f]}
+            if kind == "e2e_tests":  # the model's own limit is for its own tests
+                self.m.pop("server_tests_timeout", None)
         # in the order of models.CHECKS, whatever the order they were given in
         self.checks = [c for c in CHECKS if c in args.checks.split(",")]
         self.result = {
@@ -312,6 +330,7 @@ class Run:
             "perf": {},
             "accuracy": {},
             "routing": {},
+            "entry": self.m,  # the report's, for a model that is not in its models.py
         }
         self.installed = None  # the checkout install() last installed
         self.install_failed = {}  # checkout -> why its install failed
@@ -473,6 +492,10 @@ class Run:
             return f"the launches cover {', '.join(self.m['gpus'])} only; CI nodes are {GPU}"
         if not self.m.get("paths") or not ("recipe" in self.m or "args" in self.m):
             return "no checkpoint or serving recipe on the CI nodes"
+        # a model new in the PR: the job downloads what the base branch's models.py names
+        paths = self.m["paths"].items()
+        if missing := [v for k, v in paths if not Path(os.environ[k]).exists()]:
+            return f"checkpoint not on the CI nodes: {', '.join(missing)}"
         return None
 
     def serve(self, side, mono=True):
@@ -1141,7 +1164,7 @@ def main():
     ap.add_argument("--mode", choices=("pr", "nightly", "weekly"), default="pr")
     args = ap.parse_args()
     if args.model != "common" and args.model not in MODELS:
-        sys.exit(f"unknown model {args.model}")
+        MODELS[args.model] = own_entry(args.pr, args.model)
     unknown = set(args.checks.split(",")) - {*CHECKS, ""}
     if unknown:
         sys.exit(f"unknown checks {sorted(unknown)}; known: {', '.join(CHECKS)}")

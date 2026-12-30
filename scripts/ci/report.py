@@ -683,6 +683,14 @@ def load(results: Path, key):
         r["error"] = (
             "the job ended before its checks finished (its time limit, or the cluster)"
         )
+    if key not in MODELS and key != "common":  # new in the PR, with the PR's entry
+        MODELS[key] = r.get("entry", {})
+        try:
+            job_section(key, r), best_gain(key, r)
+        except Exception as e:  # one entry must not cost the whole report
+            MODELS[key] = {}
+            why = f"its entry in models.py does not work: {type(e).__name__}: {e}"
+            return {"model": key, "error": why}
     # a row for every check of the job, and no other
     assert set(r.get("checks", {})) <= set(CHECKS), sorted(r["checks"])
     return r
@@ -775,6 +783,8 @@ def main():
         ]
         if "new_model" in rules:
             rule_rows.append(("PR check: New model", *rules["new_model"]))
+        if "tests" in rules:
+            rule_rows.append(("PR check: Tests", *rules["tests"]))
         notes = []
         if scope["needs_gain"]:
             gains = {

@@ -125,7 +125,7 @@ docker run -d --name "$NAME" \
     -v "$MODEL_CACHE:/hf-models:ro" \
     -e HF_HOME=/cache/hf -e PIP_CACHE_DIR=/cache/pip \
     -e CI_IMAGE="$CI_IMAGE" -e CI_PR_SHA="$CI_PR_SHA" -e CI_BASE_SHA="$CI_BASE_SHA" \
-    -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA \
+    -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA -e CI_TESTS \
     -w /ci "$CI_IMAGE" sleep infinity
 
 if [[ -s "$HF_TOKEN_FILE" ]]; then
