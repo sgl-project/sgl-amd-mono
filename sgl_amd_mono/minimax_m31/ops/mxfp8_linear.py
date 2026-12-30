@@ -180,7 +180,7 @@ def gemma_add_rmsnorm_mxfp8_row_major(
 
 
 def code_tile_rows_for(rows: int, gemm_weight: torch.Tensor) -> int:
-    """The code layout the MXFP8 GEMM of ``gemm_weight`` (gemm.mxfp8_linear, preshuffled) reads at ``rows`` rows: its
+    """The code layout the MXFP8 GEMM of ``gemm_weight`` (preshuffled) reads at ``rows`` rows: its
     decode row's tile, or 0 for row-major codes."""
 
     n, k = gemm_weight.shape
@@ -192,7 +192,7 @@ _warmed_for: set = set()
 
 def warmup_for_gemm(device) -> None:
     """Compile both code layouts of ``gemma_add_rmsnorm_mxfp8_for`` on ``device`` (once per device).
-    ``gemm.mxfp8_linear.warmup_mxfp8_gemm_weight`` calls it for every K 6144 weight, so the producer is warm before
+    ``warmup_mxfp8_gemm_weight`` calls it for every K 6144 weight, so the producer is warm before
     graph capture even when its first call comes later (SP prefill forwards skip it)."""
     device = torch.device(device)
     if device not in _warmed_for:
@@ -208,7 +208,7 @@ def gemma_add_rmsnorm_mxfp8_for(
     gemm_weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The add + Gemma RMSNorm + MXFP8 quant whose codes the MXFP8 GEMM of ``gemm_weight`` reads as they are
-    (``gemm.mxfp8_linear.mxfp8_gemm_prequant``): (codes, scales, x + residual), (16, 16) codes padded to its decode
+    (``mxfp8_gemm_prequant``): (codes, scales, x + residual), (16, 16) codes padded to its decode
     row's tile or row-major. Its first call on a device outside graph capture compiles both layouts."""
     if not torch.cuda.is_current_stream_capturing():
         warmup_for_gemm(x.device)

@@ -73,7 +73,7 @@ from .warm_up import launcher
 SOURCES = kernel_sources(__name__)
 
 
-# The pools and the phase slots the pull collectives read (``pull.py``).
+# The pools and the phase slots the pull collectives read (``prefill_exchange.py``).
 #
 # ``Pools`` is created once per rank (a collective: every rank of the group calls
 # it): a data pool of ``sets x 2`` slots in coarse-grained device memory, mapped on
@@ -3262,7 +3262,7 @@ def compile_copy4_routed():
 # 16-byte piece (8 values) of each 512-byte block, all eight loads issued up front; per block the 32-value maximum on
 # the packed bf16 patterns, completed over the quad with two DPP shuffles, the quantizer's scale byte from the bf16
 # pattern of the maximum and 8 codes per lane from ``v_cvt_scalef32_pk_fp8_bf16`` (the arithmetic of
-# the quantizer in ``mxfp8_gemm.py``),
+# the quantizer in ``mxfp8_gemm_kernel.py``),
 # stored as 8 bytes per lane (non-temporal). One lane per group drops its scale byte into the wave's 128 LDS bytes; the
 # wave then stores both rows' 64 scale bytes in one dword store (no barrier: only the wave reads its LDS bytes). Rows
 # beyond M read zero and store nowhere (buffer resource bounds).
