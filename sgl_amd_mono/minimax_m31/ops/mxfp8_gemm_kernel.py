@@ -1474,7 +1474,7 @@ def compile_mxfp8_gemm_4w(
 W_CACHE_MOD = 2  # non-temporal W loads: a decode GEMM reads every weight byte once
 
 
-# (N, K, RT, NI, KW, KS) rows that run the park-all K-reduce (``PARK_ALL``). It moves
+# (N, K, RT, NI, KW, KS) rows that run the park-all K-reduce. It moves
 # KW / (KW - 1) times the owner form's LDS bytes; measured in graph replay on the TP4 shapes
 # (bitwise equal outputs): QKV 64x32 kw3 / kw4 -0.6..-1.3%,
 # 96x32 kw4 -2.8..-3.7%, 96..160x80 kw3 -0.9..-1.6%, deferred 48x64 / 64x64 kw3 split 2
@@ -1501,7 +1501,7 @@ _PARK_ALL_ROWS = frozenset(
 # The public-entry A/B at M193-256 / 321-512 is 2.0-2.9% faster, bitwise equal.
 _OWNER_READ_ROWS = frozenset((6144, 2048, rt, 6, 2, 1) for rt in (4, 6, 7, 8))
 
-# (N, K, RT, NI, KW, KS) rows whose output stores are non-temporal (``OUT_CM``). The next launch
+# (N, K, RT, NI, KW, KS) rows whose output stores are non-temporal. The next launch
 # reads these outputs at once: the deferred TP4 QKV partial slabs (fp32, read by the split-K
 # reduce-insert) at 81-288 rows. With default stores the slab's dirty lines wait in the writing
 # XCD's L2 and the hand-off cost the chain ~0.5 us at 128-256 rows (the same reduce-insert on a

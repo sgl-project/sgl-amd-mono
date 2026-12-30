@@ -61,7 +61,7 @@ def tile_map_grid(num_m_blocks: int, I: int) -> int:  # noqa: E741
 
 # The routed experts' MXFP4 values in the layout the W4A4 kernels read: a pure permutation of the checkpoint's bytes,
 # within a 16-row block aiter's ``shuffle_weight`` (16, 16). The scales go through
-# ``prefill_h6144_i768.Mxfp4PrefillScales.from_row_major``.
+# ``experts.Mxfp4PrefillScales.from_row_major``.
 #
 #   W13  [E, I/16, 2 (gate, up), K/128, klane 4, nlane 16, 16 B]   K = H
 #   W2   [E, H/16, I/128, klane 4, nlane 16, 16 B]
@@ -673,7 +673,7 @@ def _fmin_nn(a, b):
 
 
 def _swiglu_oai_x4(gs, us):
-    """``reference.swiglu_oai`` on four values: g clamped above (``_fmin_nn``), u both sides, t = (g * alpha) *
+    """SwiGLU-OAI on four values: g clamped above (``_fmin_nn``), u both sides, t = (g * alpha) *
     (-log2 e) (one folded multiply changes the last bit), sigmoid = rcp(1 + exp2(t)), g * sig * (u + 1); the multiplies
     and adds as v_pk_mul_f32 / v_pk_add_f32 on two pairs, the two pairs interleaved in program order so a v_exp / v_rcp
     sits next to the other pair's work, not right after the packed op that produces its input (gfx950 puts a wait state

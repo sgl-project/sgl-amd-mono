@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Defaults for the selected MiniMax provider, before SRT resolves page geometry."""
+"""Which setups the M3.1 forward accepts, and the defaults it needs."""
 
 from __future__ import annotations
 

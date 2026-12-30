@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax TP4 residual reductions and shared vocabulary reads on gfx950."""
 
-import logging
 from functools import partial
 
 import torch
@@ -48,9 +47,6 @@ SGLANG_READS = {
     "srt/models/minimax_common/amd/minimax_m3_hip.py": ("NormFp8Readout",),
     "srt/layers/vocab_parallel_embedding.py": ("VocabParallelEmbedding",),
 }
-
-
-logger = logging.getLogger(__name__)
 
 
 def _eligible(x, residual, batch, norm, decoder):
@@ -157,15 +153,6 @@ def _check_layers(model, device):
             and gemma(norm)
         ):
             raise ValueError(f"Unsupported MiniMax residual boundary at layer {i}")
-        if attn is not None:
-            qkv = attn._fused_qkv_index
-            if not (
-                getattr(qkv, "_m31_linear", None) is not None
-                and qkv.weight.device == device
-                and qkv.weight.shape == (2560, 6144)
-                and qkv.weight.dtype == torch.float8_e4m3fn
-            ):
-                raise ValueError(f"Expected packed MXFP8 QKV following layer {i}")
         if layer.is_layer_sparse:
             if mlp._mxfp4_moe is None or mlp._mxfp4_moe.weights.shared_weights is None:
                 raise ValueError(f"Expected MXFP4 MoE with shared expert at layer {i}")

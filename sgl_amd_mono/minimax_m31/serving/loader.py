@@ -12,7 +12,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
-from ..ops import experts, lm_head
+from ..ops import experts, lm_head, mxfp8_linear
 from . import post_norm, prefill, projection, qkv
 from .prepare import prepare
 
@@ -168,9 +168,14 @@ class PackedQKV(nn.Module):
         for name in ("weight", "weight_scale_inv"):
             combined = torch.cat([getattr(p, name).detach() for p in (main, index)])
             self.register_parameter(name, nn.Parameter(combined, requires_grad=False))
-        self._m31_linear = qkv.prepare(self)
-        if self._m31_linear is None:
-            raise ValueError("MiniMax requires a packed MXFP8 QKV and index projection")
+        self._m31_linear = prepare(
+            mxfp8_linear.prepare,
+            self.weight.data,
+            self.weight_scale_inv.data,
+            max_rows=32768,
+            inplace=True,
+        )
+        self._m31_linear.warm_up()
         for p in (main, index):
             p.quant_method = None
             for param in (p.weight, p.weight_scale_inv):

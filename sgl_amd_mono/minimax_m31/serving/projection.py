@@ -8,9 +8,6 @@ existing RowParallelLinear / MergedColumnParallelLinear and TP collectives.
 
 from __future__ import annotations
 
-import functools
-import logging
-
 import torch
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
@@ -27,16 +24,6 @@ SGLANG_READS = {
 O = (6144, 2048)
 GATE_UP = (6144, 6144)
 DOWN = (6144, 3072)
-
-
-@functools.cache
-def _report(shape: tuple[int, int]) -> None:
-    logging.getLogger(__name__).info("M3.1 gfx950 native MXFP8 projection %s", shape)
-
-
-@functools.cache
-def _report_consumed(kind: str) -> None:
-    logging.getLogger(__name__).info("M3.1 consuming %s", kind)
 
 
 def _check(proj, shape):
@@ -73,7 +60,7 @@ def _install(proj, shape):
 
 def install_o(attn):
     _install(attn.o_proj, O)
-    attn.o_proj._m31_mxfp8_decode = True
+    attn.o_proj._m31_accepts_prequant = True
 
 
 def install_dense(mlp):
@@ -102,25 +89,13 @@ class MXFP8Projection(LinearMethodBase):
             inplace=True,
         )
         self.linear.warm_up()
-        _report(self.shape)
 
     def apply(self, layer, x, bias=None):
         return self.apply_into(layer, x, None, bias=bias)
 
     def apply_into(self, layer, x, output_tensor, bias=None):
-        if self.shape == (1280, 6144):
-            _report_consumed("stacked five-layer draft KV MXFP8")
         if self.linear is None or bias is not None:
             raise ValueError("M3.1 MXFP8 requires a packed projection without bias")
-        if isinstance(x, tuple):
-            if not (
-                getattr(layer, "_m31_accepts_prequant", False)
-                or (self.shape == O and getattr(layer, "_m31_mxfp8_decode", False))
-            ):
-                raise ValueError("Projection does not accept prequantized input")
-            _report_consumed(
-                "fused attention MXFP8 codes and scales"
-                if self.shape == O
-                else "draft MXFP8 codes and scales"
-            )
+        if isinstance(x, tuple) and not getattr(layer, "_m31_accepts_prequant", False):
+            raise ValueError("Projection does not accept prequantized input")
         return self.linear(x, out=output_tensor)

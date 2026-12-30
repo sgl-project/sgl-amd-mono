@@ -282,7 +282,6 @@ def install_fused_runtime(model):
     runtime.warm_up()
     model._m31_draft_runtime = runtime
     model._m31_post_norm_capture = runtime.capture
-    logger.info("Enabled MiniMax TP4 draft projection and fused residual updates")
 
 
 def warmup_vocab_gather_norm(model):

@@ -7,7 +7,6 @@ and add+norm producer must agree on the code layout even for partial tiles.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple
@@ -26,9 +25,8 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.models.minimax_common.amd.minimax_m3_hip import nvfp4_layer_caches
 from sglang.srt.runtime_context import get_forward
 
-from ..ops import mxfp8_linear, qkv_insert
-from .prepare import optional
-from .prepare import prepare as prepare_op
+from ..ops import qkv_insert
+from .prepare import prepare
 
 SGLANG_READS = {
     "srt/layers/layer_boundary/residual/add_norm.py": ("NormQuantReadout",),
@@ -45,42 +43,12 @@ SGLANG_READS = {
     "srt/models/minimax_common/amd/minimax_m3_hip.py": ("nvfp4_layer_caches",),
 }
 
-logger = logging.getLogger(__name__)
-
 
 class MXFP8QKVInput(NamedTuple):
     codes: torch.Tensor
     scales: torch.Tensor
     # The tiled code shape can include padding. Carry the true row count.
     rows: int
-
-
-def prepare(proj):
-    """Let the original quantization method handle incompatible checkpoint layouts."""
-    widths = tuple(proj.logical_widths)
-    if (
-        proj.orig_dtype != torch.bfloat16
-        or widths != (2304, 256)
-        or proj.weight.shape != (2560, 6144)
-    ):
-        logger.warning_once(
-            "Keeping the checkpoint QKV method for dtype=%s, widths=%s, weight=%s",
-            proj.orig_dtype,
-            widths,
-            tuple(proj.weight.shape),
-        )
-        return None
-    # This is the last point at which the unmodified checkpoint is available.
-    linear = optional(
-        mxfp8_linear.prepare,
-        proj.weight.data,
-        proj.weight_scale_inv.data,
-        max_rows=32768,
-        inplace=True,
-    )
-    if linear is not None:
-        linear.warm_up()
-    return linear
 
 
 @dataclass(frozen=True)
@@ -100,8 +68,7 @@ class MXFP8QKVReadout(NormQuantReadout):
     ):
         proj = self.attention._fused_qkv_index
         if (
-            getattr(proj, "_m31_linear", None) is not None
-            and not quant_format
+            not quant_format
             and update.is_plain_add
             and residual is not None
             and post_residual_addition is None
@@ -135,8 +102,6 @@ def gather_input(model, input_ids, batch):
         or is_in_breakable_cuda_graph()
         or get_forward().sp_active
         or getattr(model.layers[0], "_is_layer_to_capture", False)
-        or getattr(model.layers[0].self_attn._fused_qkv_index, "_m31_linear", None)
-        is None
     ):
         return None
     first = model.layers[0]
@@ -155,7 +120,7 @@ def prepare_insert(cos_sin):
     """Share the prepared insert across layers with the same rotary table."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("MiniMax verification requires rotary warmup before capture")
-    op = prepare_op(qkv_insert.prepare, cos_sin)
+    op = prepare(qkv_insert.prepare, cos_sin)
     op.warm_up()
     return op
 

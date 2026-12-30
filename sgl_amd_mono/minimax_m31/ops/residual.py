@@ -657,7 +657,7 @@ class StagedArNormComm:
         owned_residual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``add_rmsnorm.gemma_add_rmsnorm`` of all-reduce(x) + residual: (bf16 out, residual out); every rank passes
-        its own bf16 [rows, H] partial (``reference.allreduce_rows_reference``)."""
+        its own bf16 [rows, H] partial."""
         rows = x.shape[0]
         assert self.supports(rows), rows
         assert x.shape == (rows, H) and x.dtype == torch.bfloat16

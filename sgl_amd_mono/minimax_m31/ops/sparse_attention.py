@@ -560,8 +560,6 @@ def warm_up_prefill(dev):
         )
 
 
-# MiniMax M3.1 local attention operations.
-
 # FP8 sparse decode for high-concurrency TP4 verification on gfx950.
 #
 # Contiguous NVFP4 slabs supply the keys and values. For a partial final

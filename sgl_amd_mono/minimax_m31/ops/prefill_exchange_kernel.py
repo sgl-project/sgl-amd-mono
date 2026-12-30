@@ -2581,7 +2581,7 @@ def compile_slots4_stage_rows():
 # The receiving rank adds its local shared expert after the SDMA reduce-scatter.
 #
 # A row is 6528 bytes, a multiple of 128: 1536 dwords of signed codes for columns 0..6143, then 96 dwords holding 192
-# BF16 scales, the even group in the low half. The ``int8_b32`` helpers in ``residual.py`` decode it.
+# BF16 scales, the even group in the low half. ``residual.py`` decodes it.
 
 
 def compile_slots4_only_stage_rows_int8(
@@ -2929,8 +2929,8 @@ def all_to_all_unpack_q2048_shuffled(
     wgs: int | None = None,
     fence: bool | None = None,
 ):
-    """The all-to-all of packed rows ``x`` ``[4 rows, 2048 + 64]`` (row block r to rank r), unpacked
-    (``reference.unpack_reference``), with the scales in o_proj_full's GEMM layout:
+    """The all-to-all of packed rows ``x`` ``[4 rows, 2048 + 64]`` (row block r to rank r), unpacked,
+    with the scales in o_proj_full's GEMM layout:
     (codes ``[rows, 8192]`` e4m3, scales ``[ceil(rows / 32) * 32, 256]`` u8, AITER's
     shuffle), or None when ``x`` does not fit the slot (the caller falls back).
     ``fence``: force the publication form (None: ``FENCE_MAX_TOKENS``). ``wgs``
@@ -3256,7 +3256,7 @@ def compile_copy4_routed():
 
 # MXFP8 pack of the attention output for the sequence-parallel all-to-all: bf16 ``[M, 2048]`` row-major ->
 # uint8 ``[M, 2112]``, each row its 2048 e4m3 codes, then its 64 e8m0 scale bytes (row-major, one per 32 values). The
-# layout ``pull_collectives_ranks4``'s unpacking all-to-alls read (``unpack_reference``).
+# layout ``pull_collectives_ranks4``'s unpacking all-to-alls read.
 #
 # A wave per row pair (its whole 2048 values), 4 waves per workgroup: lanes 0-31 row 2j, 32-63 row 2j + 1, a lane one
 # 16-byte piece (8 values) of each 512-byte block, all eight loads issued up front; per block the 32-value maximum on
@@ -3368,7 +3368,7 @@ def _pack_launcher(waves: int = WAVES):
 def mxfp8_pack_q2048(
     x: torch.Tensor, out: torch.Tensor | None = None, waves: int = WAVES
 ) -> torch.Tensor:
-    """bf16 ``[M, 2048]`` contiguous -> uint8 ``[M, 2112]`` packed rows (module doc; ``reference.pack_reference``).
+    """bf16 ``[M, 2048]`` contiguous -> uint8 ``[M, 2112]`` packed rows (module doc).
     ``out``: a contiguous ``[M, 2112]`` uint8 tensor to write (a pool slot's view), else a new one. One launch."""
 
     m, d = x.shape
