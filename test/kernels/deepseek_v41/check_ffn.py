@@ -343,13 +343,13 @@ def main():
                 runner.ffn(mw, part, res, post, comb, pre)
             torch.cuda.synchronize()
             if rank == 0:
-                print(timeline_report(M, runner.timeline(M).cpu()), flush=True)
+                print(timeline_report(M, runner.timeline(M, False).cpu()), flush=True)
         res2, normed_ref, post2, comb2, pre2 = sglang_ffn_seam(
             part, res, post, comb, pre, w
         )
         off = scratch_layout(M, tp, **runner.route_at(M))["normed"][0]
         normed = (
-            runner.scratch(M)[off : off + M * HIDDEN * 2]
+            runner.scratch(M, False)[off : off + M * HIDDEN * 2]
             .view(torch.bfloat16)
             .view(M, HIDDEN)
         )
