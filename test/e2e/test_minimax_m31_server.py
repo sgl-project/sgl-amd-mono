@@ -1,4 +1,5 @@
-"""MiniMax-M3.1-Flash with --enable-amd-monokernel on MI35x, TP4, across the switch points.
+"""MiniMax-M3.1-Flash on MI35x, TP4: --enable-amd-monokernel across the switch points, and
+--model-forward-backend mono.
 
 DSpark verify steps (2 requests of 8 rows at the largest width) and decode steps without
 it (16 rows): each server's startup line shows its tested batches run the FFN
@@ -16,7 +17,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import requests
-from minimax_m31_server import ARGS, DECODE_ARGS, ENV, MODEL
+from minimax_m31_server import (
+    ARGS,
+    DECODE_ARGS,
+    ENV,
+    FORWARD_ARGS,
+    FORWARD_ENV,
+    MODEL,
+)
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
@@ -36,13 +44,19 @@ GSM8K_BOUND = 0.93
 ROUTED_ELSEWHERE_BOUND = 0.1
 
 
-def _launch(args=ARGS, extra_env=None, extra_args=(), log=None):
+def _launch(
+    args=ARGS,
+    extra_env=None,
+    extra_args=(),
+    log=None,
+    plugin_args=("--enable-amd-monokernel",),
+):
     env = {**os.environ, **ENV, **(extra_env or {})}
     return popen_launch_server(
         MODEL,
         DEFAULT_URL_FOR_TEST,
         timeout=LAUNCH_TIMEOUT,
-        other_args=args + ["--enable-amd-monokernel", *extra_args],
+        other_args=[*args, *plugin_args, *extra_args],
         env=env,
         return_stdout_stderr=log,
     )
@@ -86,6 +100,7 @@ class _Serving:
     SERVER_ARGS: list
     PARALLEL: int
     RUNS: str  # the startup line: the steps the FFN launches run
+    LAUNCH: dict = {}
 
     @classmethod
     def setUpClass(cls):
@@ -93,7 +108,10 @@ class _Serving:
             tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err")
         )
         cls.process = _launch(
-            cls.SERVER_ARGS, extra_args=["--watchdog-timeout", "600"], log=cls.logs
+            cls.SERVER_ARGS,
+            extra_args=["--watchdog-timeout", "600"],
+            log=cls.logs,
+            **cls.LAUNCH,
         )
 
     @classmethod
@@ -131,6 +149,14 @@ class TestMonokernelDecode(_Serving, CustomTestCase):
         "monokernel minimax_m31_ffn_hip on gfx950 runs decode steps of batch size "
         f"{list(range(1, 17))}"
     )
+
+
+class TestModelForward(_Serving, CustomTestCase):
+    """The full text forward with DSpark-7: prefill, target verify and draft."""
+
+    SERVER_ARGS, PARALLEL = FORWARD_ARGS, 64
+    RUNS = "Installed minimax_m31 (target)"
+    LAUNCH = {"extra_env": FORWARD_ENV, "plugin_args": ()}
 
 
 class TestMonokernelCheck(CustomTestCase):
