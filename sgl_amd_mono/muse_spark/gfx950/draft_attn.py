@@ -1322,10 +1322,8 @@ from sgl_amd_mono.common import guard  # noqa: E402
 from sgl_amd_mono.common.epoch import kernel_symbol  # noqa: E402
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple  # noqa: E402
 from sgl_amd_mono.common.sync import Mailbox, sreg  # noqa: E402
-from sgl_amd_mono.muse_spark.gfx950 import compat  # noqa: E402
 from sgl_amd_mono.muse_spark.gfx950.device import step_tag  # noqa: E402
 
-BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 
