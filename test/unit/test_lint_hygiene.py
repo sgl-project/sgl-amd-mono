@@ -285,6 +285,43 @@ class TestCheckRepoHygiene(unittest.TestCase):
         self.assertNotIn("sgl_amd_mono/m/gfx950/", joined)
         self.assertNotIn("sgl_amd_mono/m/ops/", joined)
 
+    def test_rejects_imports_between_the_parts_of_a_model(self):
+        spdx = "# SPDX-License-Identifier: Apache-2.0\n"
+        errors = self._run(
+            {
+                "sgl_amd_mono/m/ops/op.py": (
+                    f"{spdx}from . import op_kernel\n"
+                    "from sgl_amd_mono.common import peer\n"
+                    "from ..serving import loader\n"
+                    "from ..gfx950.ffn import launch\n"
+                    "import sglang.srt\n"
+                ),
+                "sgl_amd_mono/m/serving/loader.py": (
+                    f"{spdx}from sglang.srt import environ\n"
+                    "from ..ops import op\n"
+                    "from .. import spec\n"
+                    "from sgl_amd_mono import other\n"
+                ),
+                "sgl_amd_mono/m/gfx950/ffn.py": f"{spdx}from ..ops import op\n",
+                "sgl_amd_mono/m/spec.py": (
+                    f"{spdx}from .gfx950 import ffn\n"
+                    "from sgl_amd_mono.other import spec\n"
+                    "import sgl_amd_mono.m.serving.loader\n"
+                ),
+                "sgl_amd_mono/other/spec.py": spdx,
+            }
+        )
+        found = [e.split(" (")[0] for e in errors]
+        self.assertEqual(
+            found,
+            [
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/gfx950/ffn.py:2",
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/ops/op.py:4,5,6",
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/serving/loader.py:4,5",
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/spec.py:4",
+            ],
+        )
+
     def test_repo_passes_hygiene_check(self):
         self.assertEqual(check_repo_hygiene.check_against_baseline(), [])
 
