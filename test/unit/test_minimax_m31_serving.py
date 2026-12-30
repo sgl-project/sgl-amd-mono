@@ -94,7 +94,7 @@ def test_auto_packed_requires_both_loaders(monkeypatch):
     target = SimpleNamespace(model=object())
     draft = DSparkMiniMaxDraftModel.__new__(DSparkMiniMaxDraftModel)
     torch.nn.Module.__init__(draft)
-    monkeypatch.setattr(forward, "_cache_format", lambda: "auto")
+    monkeypatch.setattr(forward, "allows_packed_kv", lambda: True)
     monkeypatch.setattr(
         runtime_context,
         "get_context",
@@ -112,7 +112,7 @@ def test_auto_packed_requires_both_loaders(monkeypatch):
     with pytest.raises(RuntimeError, match="draft loader"):
         forward.DraftForward(draft, None, None)
 
-    monkeypatch.setattr(forward, "_cache_format", lambda: "fp8")
+    monkeypatch.setattr(forward, "allows_packed_kv", lambda: False)
     assert forward.model_class(type(target), draft=False) is type(target)
     assert forward.build(target, None, None).model is target
     assert forward.DraftForward(draft, None, None).model is draft

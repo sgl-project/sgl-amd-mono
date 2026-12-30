@@ -2,7 +2,6 @@
 """CPU checks of the MiniMax M3.1 operator layout. No device or weights needed."""
 
 import ast
-import inspect
 import subprocess
 import sys
 from importlib.util import resolve_name
@@ -157,27 +156,6 @@ heavy = {"torch", "flydsl", "aiter"} & set(sys.modules)
 assert not heavy, heavy
 """
     subprocess.run([sys.executable, "-c", code], check=True, cwd=ROOT)
-
-
-def test_linear_blocker_uses_metadata_and_matches_entry():
-    def arguments(fn):
-        return [
-            (p.name, p.kind, p.default)
-            for p in inspect.signature(fn).parameters.values()
-        ]
-
-    assert arguments(mxfp8_linear.mxfp8_linear_blocker) == arguments(
-        mxfp8_linear.mxfp8_linear
-    )
-    x = torch.empty(3, 2048, dtype=torch.bfloat16, device="meta")
-    w = torch.empty(6144, 2048, dtype=torch.float8_e4m3fn, device="meta")
-    s = torch.empty(6144, 64, dtype=torch.uint8, device="meta")
-    assert mxfp8_linear.mxfp8_linear_blocker(x, w, s) is None
-    assert "BF16" in mxfp8_linear.mxfp8_linear_blocker(x.float(), w, s)
-    assert "scales" in mxfp8_linear.mxfp8_linear_blocker(x, w, s[:, :-1])
-    assert "contiguous" in mxfp8_linear.mxfp8_linear_blocker(x, w, s, out=x)
-    with pytest.raises(ValueError, match="overlap"):
-        mxfp8_linear.mxfp8_linear(x, w, s, out=x)
 
 
 def test_prepare_refusal_leaves_checkpoint_intact():

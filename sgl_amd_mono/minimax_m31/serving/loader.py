@@ -52,7 +52,7 @@ def prepare_head(layer) -> None:
     """Keep one tiled copy for decode on the module shared with DSpark.
 
     Leave the registered parameter row-major for prefill, logprobs and weight
-    export. Refresh the buffer in place on reload so captured addresses survive.
+    export.
     """
     weight = getattr(layer, "weight", None)
     if (
@@ -63,10 +63,6 @@ def prepare_head(layer) -> None:
         or not weight.is_contiguous()
         or getattr(layer, "bias", None) is not None
     ):
-        return
-    head = getattr(layer, "_m31_head", None)
-    if head is not None:
-        head.reload(weight.detach())
         return
     head = prepare(lm_head.prepare, weight.detach())
     head.warm_up()

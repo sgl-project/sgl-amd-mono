@@ -246,11 +246,8 @@ def _install_vocab_gather(model, tp, device):
 
 
 def install(target):
-    """Install once after packing target projections and before graph capture."""
-    if not torch.version.hip or hasattr(target, "_m31_post_norm_capture"):
-        return
-
-    if target.model is None or not _supported(get_parallel()):
+    """Install after packing target projections and before graph capture."""
+    if not _supported(get_parallel()):
         return
 
     tp = get_parallel().tp_group

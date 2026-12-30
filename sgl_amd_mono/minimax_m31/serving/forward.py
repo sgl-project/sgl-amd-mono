@@ -15,7 +15,11 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 
 from sgl_amd_mono import _model_forward_api
 
-from .settings import is_supported_checkpoint, packed_disable_reasons
+from .settings import (
+    allows_packed_kv,
+    is_supported_checkpoint,
+    packed_disable_reasons,
+)
 
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py": ("Feature",),
@@ -47,7 +51,6 @@ SGLANG_READS = {
         "residual_batch",
         "forward(input_embeds)",
     ),
-    "srt/environ.py": ("envs", "SGLANG_MINIMAX_M3_AMD_KV_FORMAT"),
     "srt/managers/mm_utils.py": ("general_mm_embed_routine",),
     "srt/models/minimax_m3_vl.py": (
         "is_mrope_enabled",
@@ -91,28 +94,15 @@ def config_disable_reasons(cfg, hf_config):
         reasons.append("requires MiniMax M3.1 Flash with MXFP4 or NVFP4 experts")
     if cfg.speculative_algorithm == "DSPARK" and cfg.speculative_dspark_block_size != 7:
         reasons.append("DSpark requires a block size of 7")
-    fmt = _cache_format()
-    if fmt == "nvfp4" and (
-        cfg.speculative_algorithm != "DSPARK" or cfg.page_size != 128
-    ):
-        reasons.append("packed NVFP4 KV requires DSpark and --page-size 128")
-    if cfg.speculative_algorithm == "DSPARK" and fmt in ("auto", "nvfp4"):
+    if cfg.speculative_algorithm == "DSPARK" and allows_packed_kv():
         reasons.extend(packed_disable_reasons(cfg))
         if text.num_key_value_heads % cfg.tp_size:
             reasons.append("packed NVFP4 KV requires whole local KV heads")
-    if fmt not in ("auto", "fp8", "nvfp4"):
-        reasons.append(f"unsupported MiniMax KV format {fmt!r}")
     if cfg.cuda_graph_config.decode.backend not in ("full", "disabled"):
         reasons.append("requires full or disabled decode graphs")
     if cfg.expert_distribution_recorder_mode is not None:
         reasons.append("expert distribution recording is unsupported")
     return reasons
-
-
-def _cache_format():
-    from sglang.srt.environ import envs
-
-    return envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower()
 
 
 def model_disable_reasons(model, hf_config):
@@ -131,9 +121,8 @@ def model_disable_reasons(model, hf_config):
 def _packed_requested():
     from sglang.srt.runtime_context import get_context, get_spec
 
-    fmt = _cache_format()
-    return fmt == "nvfp4" or (
-        fmt == "auto"
+    return (
+        allows_packed_kv()
         and get_context().is_config_namespace_published("spec")
         and get_spec().speculative_algorithm == "DSPARK"
     )

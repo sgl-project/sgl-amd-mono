@@ -221,11 +221,7 @@ def install_projections(model):
     ):
         return
     projections = [layer.self_attn.qkv_proj for layer in model.layers]
-    if not all(
-        getattr(p.quant_method, "use_mxfp8", False)
-        or isinstance(p.quant_method, projection.MXFP8Projection)
-        for p in projections
-    ):
+    if not all(getattr(p.quant_method, "use_mxfp8", False) for p in projections):
         return
     if envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
         model._mxfp8_ctx_kv_cache = _stacked_kv(projections)
@@ -262,8 +258,6 @@ def _can_fuse(model, device):
 
 def install_fused_runtime(model):
     if not getattr(model, "_m31_draft_ready", False):
-        return
-    if hasattr(model, "_m31_draft_runtime"):
         return
     prepare_prefix_write(model)
     parallel = get_parallel()
@@ -432,11 +426,6 @@ class DraftModel(DSparkMiniMaxDraftModel):
             return
         weight = weight.detach().contiguous()
         full = tensor_model_parallel_all_gather(weight, dim=0).contiguous()
-        if hasattr(self, "_m31_fc_linear"):
-            # Captured calls and the eager communicator keep these pointers.
-            self._m31_fc_linear.reload(weight)
-            self._m31_fc_full_w.copy_(full)
-            return
         # The CPU tests import this module, and concat_linear needs AITER.
         from ..ops import concat_linear
 

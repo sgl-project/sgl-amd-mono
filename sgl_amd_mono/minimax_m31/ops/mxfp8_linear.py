@@ -32,7 +32,6 @@ from .tables import (
     DECODE_KERNEL,
     FOURWAVE_GRID_MAX,
     INPUTS,
-    MAX_ROWS,
     ROUTES,
     SHAPES,
 )
@@ -638,24 +637,6 @@ def _validate_oproj_output(
     )
     if any(torch._C._overlaps(out, tensor) for tensor in inputs):
         raise ValueError("out= must not overlap the inputs")
-
-
-def mxfp8_linear_shapes():
-    """Local weights covered for every producer in eager and graph mode."""
-    return tuned_shapes()
-
-
-def mxfp8_linear_blocker(
-    x, weight, weight_scale, out_dtype=torch.bfloat16, *, config=None, out=None
-) -> str | None:
-    """Check packed linear metadata. The caller owns the packing contract."""
-    if config is not None:
-        return "explicit schedules are for offline trials only"
-    if reason := _weight_blocker(weight, weight_scale):
-        return reason
-    if not weight.is_contiguous() or not weight_scale.is_contiguous():
-        return "packed weights and scales must be contiguous"
-    return _input_blocker(x, weight, weight_scale, out_dtype, out, MAX_ROWS)
 
 
 def _input_blocker(x, weight, weight_scale, out_dtype, out, max_rows):

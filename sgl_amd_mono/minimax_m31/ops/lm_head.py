@@ -232,19 +232,12 @@ def _warm_up(w):
 
 
 class LanguageHead:
-    """Both projections share a checkpoint. Keep their capture addresses on reload."""
+    """The target and draft projections, packed from one checkpoint shard."""
 
     def __init__(self, weight):
         self.target = shuffle_weight(weight)
         self.draft = pack_mxfp8_weight(weight)
         preallocate_workspace(1024, weight.device)
-
-    def reload(self, weight):
-        if not supports(weight) or weight.device != self.target.device:
-            raise ValueError("language head shape, dtype or device changed on reload")
-        self.target.copy_(shuffle_weight(weight))
-        for dst, src in zip(self.draft, pack_mxfp8_weight(weight), strict=True):
-            dst.copy_(src)
 
     def warm_up(self):
         _warm_up(self.target)

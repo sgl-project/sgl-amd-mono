@@ -8,7 +8,7 @@ import os
 SGLANG_READS = {
     "srt/arg_groups/model_override_base.py": ("model_config_of", "resolving_view"),
     "srt/arg_groups/overrides.py": ("declare_resolution",),
-    "srt/environ.py": ("envs",),
+    "srt/environ.py": ("envs", "SGLANG_MINIMAX_M3_AMD_KV_FORMAT"),
     "srt/arg_groups/model_overrides/minimax_m3_hip.py": ("is_m31_quark_export",),
 }
 
@@ -26,6 +26,13 @@ def is_supported_checkpoint(hf_config):
         and quant.get("moe_quant_algo") == "NVFP4"
         and quant.get("moe_quant_format") == "nvfp4-pack-quantized"
     )
+
+
+def allows_packed_kv():
+    """SGLang's own switch between the packed NVFP4 cache and the FP8 one."""
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower() == "auto"
 
 
 def resolve_defaults(server_args, previous):
@@ -47,8 +54,7 @@ def resolve_defaults(server_args, previous):
                 for arch in (hf.architectures or ())
             )
             and is_supported_checkpoint(hf)
-            and envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower()
-            in ("auto", "nvfp4")
+            and allows_packed_kv()
         ):
             _packed_defaults(server_args, cfg, envs)
     previous(server_args)

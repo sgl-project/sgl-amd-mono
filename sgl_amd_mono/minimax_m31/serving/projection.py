@@ -65,10 +65,6 @@ def _check(proj, shape):
 
 def _install(proj, shape):
     qm = getattr(proj, "quant_method", None)
-    if isinstance(qm, MXFP8Projection):
-        if qm.shape != shape:
-            raise ValueError("M3.1 projection shape changed after loading")
-        return
     if not isinstance(qm, Fp8LinearMethod) or not qm.use_mxfp8:
         raise ValueError("M3.1 native MXFP8 requires the MXFP8 checkpoint method")
     _check(proj, shape)
@@ -93,9 +89,6 @@ class MXFP8Projection(LinearMethodBase):
     def __init__(self, shape):
         self.linear = None
         self.shape = shape
-
-    def restore_weights_before_loading(self, layer):
-        self.linear = None
 
     def process_weights_after_loading(self, layer):
         if self.linear is not None:
