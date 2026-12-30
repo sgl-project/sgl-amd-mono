@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sample small DSpark batches in Mono. SGLang samples the rest and verifies all."""
+"""DSpark in Mono: small-batch draft sampling and the graph runners. SGLang runs the round and verifies."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 from sglang.srt.distributed.device_communicators.vocab_gather import NcclVocabGather
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
 from sglang.srt.models.dspark import VanillaMarkov
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
 from ..ops import draft_walk
 from .prepare import prepare
@@ -15,7 +21,15 @@ SGLANG_READS = {
     "srt/distributed/device_communicators/vocab_gather.py": ("NcclVocabGather",),
     "srt/models/dspark.py": ("VanillaMarkov",),
     "srt/runtime_context.py": ("get_spec",),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py": ("DecodeCudaGraphRunner",),
+    "srt/speculative/spec_tp_sync.py": (
+        "SpecTpSyncSite",
+        "DSPARK_ACCEPT_SAMPLE",
+        "DSPARK_TARGET",
+        "require",
+    ),
 }
+
 
 GAMMA = draft_walk.GAMMA
 VOCAB, WIDTH = 200064, 50016
@@ -91,3 +105,41 @@ def bind(
         return out, None
 
     return lambda bs: propose if walk.blocker(bs) is None else None
+
+
+class GraphRunner(DecodeCudaGraphRunner):
+    """Capture the regular graphs with the provider's synchronized peer buffers."""
+
+    def _capture_one_stream(self):
+        capture = getattr(
+            self.model_runner.model, "_m31_post_norm_capture", nullcontext
+        )
+        with capture():
+            super()._capture_one_stream()
+
+
+class DraftRunner(GraphRunner):
+    def __init__(self, model_runner, *args, **kwargs):
+        super().__init__(model_runner, *args, **kwargs)
+        walk = getattr(model_runner.model, "_m31_draft_walk", None)
+        if walk is not None:
+            # Collective: every rank restarts its exchange count together.
+            walk.reset_after_capture()
+
+
+class DSparkRuntime:
+    bindings = frozenset({"tp_sync"})
+    target_graph_runner = GraphRunner
+    draft_graph_runner = DraftRunner
+
+    def __init__(self, binding, built):
+        # Both decisions draw from the RNG. Every rank takes rank 0's.
+        binding.pull("tp_sync").require(
+            SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE, SpecTpSyncSite.DSPARK_TARGET
+        )
+
+    def reset_cache(self):
+        pass
+
+    def decode_round(self, batch, *, on_publish):
+        return None

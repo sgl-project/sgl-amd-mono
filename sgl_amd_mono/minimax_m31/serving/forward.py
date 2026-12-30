@@ -149,7 +149,7 @@ def model_class(cls, *, draft):
         from .draft import DraftModel
 
         return DraftModel
-    from .target import TargetLoader
+    from .loader import TargetLoader
 
     class PackedMiniMax(TargetLoader, cls):
         pass
@@ -328,11 +328,11 @@ class DraftForward(_Forward):
     def draft_sampler(self):
         if not getattr(self.model, "_m31_draft_ready", False):
             return None
-        from . import draft_sampler
+        from . import dspark
 
-        if not draft_sampler.supports(self.model):
+        if not dspark.supports(self.model):
             return None
-        return partial(draft_sampler.bind, self.model)
+        return partial(dspark.bind, self.model)
 
     def __init__(self, model, hf_config, context):
         from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
@@ -359,7 +359,7 @@ class DraftForward(_Forward):
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
         if getattr(self.model, "_m31_draft_ready", False):
-            from .draft_layers import forward_fused
+            from .draft import forward_fused
 
             fused = forward_fused(
                 self.model, input_ids, positions, forward_batch, input_embeds
@@ -393,7 +393,7 @@ def build(model, hf_config, context):
     )
     built = forward(model)
     if hasattr(model.model, "_m31_sp"):
-        built.dspark_runtime = "sgl_amd_mono.minimax_m31.serving.runtime:DSparkRuntime"
+        built.dspark_runtime = "sgl_amd_mono.minimax_m31.serving.dspark:DSparkRuntime"
     elif _packed_requested():
         raise RuntimeError("the packed MiniMax checkpoint loader was not installed")
     return built

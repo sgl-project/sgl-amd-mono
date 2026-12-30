@@ -82,7 +82,7 @@ def test_attention_is_wrapped_only_on_models_the_loader_packed(
 def test_sglangs_own_router_accepts_the_fp32_weight(kernels):
     from sglang.srt.models.minimax_m3 import MiniMaxM3MoE
 
-    from sgl_amd_mono.minimax_m31.serving.target import keep_router_fp32
+    from sgl_amd_mono.minimax_m31.serving.loader import keep_router_fp32
 
     linear = torch.nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
 
@@ -110,7 +110,7 @@ def test_draft_exchange_restarts_after_capture(kernels, monkeypatch):
         DecodeCudaGraphRunner,
     )
 
-    from sgl_amd_mono.minimax_m31.serving.runtime import DSparkRuntime
+    from sgl_amd_mono.minimax_m31.serving.dspark import DSparkRuntime
 
     events = []
     monkeypatch.setattr(
@@ -126,7 +126,7 @@ def test_draft_exchange_restarts_after_capture(kernels, monkeypatch):
 def test_ranks_share_the_decisions_drawn_from_the_rng(kernels, monkeypatch):
     from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
-    from sgl_amd_mono.minimax_m31.serving.runtime import DSparkRuntime
+    from sgl_amd_mono.minimax_m31.serving.dspark import DSparkRuntime
 
     monkeypatch.delenv("SGLANG_SPEC_TP_SYNC", raising=False)
     sync = SpecTpSync(SimpleNamespace(world_size=4, rank_in_group=0))
@@ -137,7 +137,7 @@ def test_ranks_share_the_decisions_drawn_from_the_rng(kernels, monkeypatch):
 
 
 def test_draft_sampler_writes_sglangs_buffers_for_small_batches(kernels, monkeypatch):
-    from sgl_amd_mono.minimax_m31.serving import draft_sampler as sampler
+    from sgl_amd_mono.minimax_m31.serving import dspark as sampler
 
     class Walk:
         def warm_up(self):

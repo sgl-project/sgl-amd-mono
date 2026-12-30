@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 import torch
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.attention.minimax_sparse.prefill.gluon_prefill import (
@@ -19,7 +21,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
 
 from ..ops import sparse_attention, verify_index
-from . import insert, packed
+from . import qkv
 from .prepare import prepare
 
 SGLANG_READS = {
@@ -42,6 +44,37 @@ SGLANG_READS = {
     "srt/model_executor/forward_batch_info.py": ("ForwardBatch",),
     "srt/runtime_context.py": ("get_parallel",),
 }
+
+
+_PACK_OUT: ContextVar[torch.Tensor | None] = ContextVar("m31_pack_out", default=None)
+
+
+def set_pack_out(buf: torch.Tensor):
+    """Supply the destination of this call's sequence-parallel handoff."""
+    _PACK_OUT.set(buf)
+
+
+def clear_pack_out():
+    _PACK_OUT.set(None)
+
+
+class PrefillWorkspace:
+    """Each microbatch reuses its page layout across its sparse layers."""
+
+    def __init__(self, attention):
+        self.attention = attention
+        self.meta = None
+        self.table = None
+
+
+def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, scale):
+    dst = _PACK_OUT.get()
+    out = workspace.attention(
+        q, k, v, top, slots, which, seq, workspace, scale, dst=dst
+    )
+    if dst is not None and out is dst:
+        clear_pack_out()
+    return out
 
 
 def wrap(runner, dense):
@@ -114,7 +147,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
             )
 
         attn = runner.model.model.layers[0].self_attn
-        insert.prepare(attn.rotary_emb.cos_sin_cache)
+        qkv.prepare_insert(attn.rotary_emb.cos_sin_cache)
         group = parallel.attn_tp_group
         self._tp4_batches = {}
         self._m31_sparse = prepare(sparse_attention.prepare, group.device, Nvfp4Cache)
@@ -217,7 +250,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
             self._tp4_batches[key] = (
                 meta,
                 indexer,
-                packed.PrefillWorkspace(self._m31_sparse),
+                PrefillWorkspace(self._m31_sparse),
                 self._max_seqlen_q,
                 self._max_seqlen_k,
             )
@@ -321,7 +354,7 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
                         workspace.meta = _build_gluon_prefill_meta(
                             cu, prefix, seq, batch.seq_lens_cpu, rows
                         )
-                    out = packed.try_prefill(
+                    out = try_prefill(
                         q,
                         cache_k,
                         cache_v,

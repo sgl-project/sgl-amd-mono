@@ -12,7 +12,7 @@ def test_replace_linked_boundaries_from_fresh_declarations():
     from sglang.srt.models.minimax_m3 import MiniMaxM3DecoderLayer
     from sglang.test.boundary_fixtures import Norm, parallel_of, planning
 
-    from sgl_amd_mono.minimax_m31.serving import post_norm, qkv, target
+    from sgl_amd_mono.minimax_m31.serving import loader, post_norm, qkv
 
     cfg = SimpleNamespace(moe_layer_freq=[0, 1, 1], num_hidden_layers=3)
     model = SimpleNamespace(layers=[])
@@ -36,7 +36,7 @@ def test_replace_linked_boundaries_from_fresh_declarations():
                 )
                 model.layers.append(layer)
         assert model.layers[-1].ffn_boundary.plan.terminal
-        target._boundaries(model, cfg)
+        loader._boundaries(model, cfg)
         for i, layer in enumerate(model.layers):
             assert layer.attn_boundary.plan.enters_stack == (i == 0)
             assert layer.ffn_boundary.plan.terminal == (i == 2)
@@ -165,7 +165,7 @@ def test_packed_prefill_cutoff_is_independent_of_index_dtype(monkeypatch):
         attention.MiniMaxROCmSparseAttnBackend, "forward_extend", ordinary
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(attention.packed, "try_prefill", lambda q, *args: q)
+    monkeypatch.setattr(attention, "try_prefill", lambda q, *args: q)
     for n, use_fp8 in (
         (1537, True),
         (2047, True),

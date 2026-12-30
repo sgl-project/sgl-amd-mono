@@ -11,7 +11,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.runtime_context import get_forward
 
-from . import insert, qkv
+from . import qkv
 
 SGLANG_READS = {
     "srt/layers/aux_hidden_states.py": ("AuxHiddenStateList",),
@@ -24,7 +24,7 @@ SGLANG_READS = {
 
 def attention(attn, x, positions, batch, *, projected=None):
     """Read local packed weights or consume an SP projection already exchanged."""
-    q, k, v, iq, ik = insert.project_and_write(attn, x, positions, batch, projected)
+    q, k, v, iq, ik = qkv.project_and_write(attn, x, positions, batch, projected)
     mode = batch.forward_mode
     out_quant = ""
     if (
