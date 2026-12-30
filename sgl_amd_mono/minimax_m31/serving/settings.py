@@ -13,15 +13,27 @@ SGLANG_READS = {
 }
 
 
+def is_supported_checkpoint(hf_config):
+    """AMD's Quark export, or MiniMax's own checkpoint with NVFP4 experts."""
+    from sglang.srt.arg_groups.model_overrides.minimax_m3_hip import (
+        is_m31_quark_export,
+    )
+
+    quant = getattr(hf_config, "quantization_config", None)
+    return is_m31_quark_export(hf_config) or (
+        isinstance(quant, dict)
+        and quant.get("quant_method") == "mxfp8"
+        and quant.get("moe_quant_algo") == "NVFP4"
+        and quant.get("moe_quant_format") == "nvfp4-pack-quantized"
+    )
+
+
 def resolve_defaults(server_args, previous):
     from sglang.srt.arg_groups.model_override_base import resolving_view
 
     cfg = resolving_view(server_args)
     if cfg.model_forward_backend == "mono" and cfg.speculative_algorithm == "DSPARK":
         from sglang.srt.arg_groups.model_override_base import model_config_of
-        from sglang.srt.arg_groups.model_overrides.minimax_m3_hip import (
-            is_m31_quark_export,
-        )
         from sglang.srt.environ import envs
 
         hf = model_config_of(server_args).hf_config
@@ -34,7 +46,7 @@ def resolve_defaults(server_args, previous):
                 }
                 for arch in (hf.architectures or ())
             )
-            and is_m31_quark_export(hf)
+            and is_supported_checkpoint(hf)
             and envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower()
             in ("auto", "nvfp4")
         ):
@@ -48,6 +60,8 @@ def _packed_defaults(server_args, cfg, envs):
     defaults = {}
     if cfg.page_size is None:
         defaults["page_size"] = 128
+    if cfg.kv_cache_dtype == "auto":
+        defaults["kv_cache_dtype"] = "fp8_e4m3"
     if cfg.speculative_draft_kv_cache_dtype in (None, "auto"):
         defaults["speculative_draft_kv_cache_dtype"] = "fp8_e4m3"
     if cfg.speculative_draft_attention_backend is None:

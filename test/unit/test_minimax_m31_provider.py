@@ -45,6 +45,34 @@ def hooks(monkeypatch):
     return registered
 
 
+MXFP8 = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+NVFP4_EXPERTS = {"moe_quant_algo": "NVFP4", "moe_quant_format": "nvfp4-pack-quantized"}
+QUARK_MXFP8 = {"dtype": "fp8_e4m3", "block_size": [1, 32], "scale_type": "e8m0"}
+
+
+@pytest.mark.parametrize(
+    "quantization, supported",
+    [
+        (MXFP8 | NVFP4_EXPERTS, True),  # MiniMaxAI/MiniMax-M3.1-Flash
+        (
+            {
+                "quant_method": "quark",
+                "layer_quant_config": {"q": {"weight": QUARK_MXFP8}},
+            },
+            True,
+        ),  # amd/MiniMax-M3.1-Flash-Quark-MXFP4
+        (MXFP8, False),
+        ({"quant_method": "quark"}, False),
+        (None, False),
+    ],
+)
+def test_supported_checkpoints(quantization, supported):
+    from sgl_amd_mono.minimax_m31.serving.settings import is_supported_checkpoint
+
+    config = SimpleNamespace(quantization_config=quantization)
+    assert is_supported_checkpoint(config) is supported
+
+
 def test_packed_kv_follows_the_loader_and_keeps_sglangs_answer(hooks, monkeypatch):
     from sgl_amd_mono.minimax_m31.serving import forward
 

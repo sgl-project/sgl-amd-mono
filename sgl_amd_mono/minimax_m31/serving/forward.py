@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax M3.1 Quark text forward for SGLang's ROCm model-forward binding."""
+"""MiniMax M3.1 text forward for SGLang's ROCm model-forward binding."""
 
 from __future__ import annotations
 
@@ -12,9 +12,10 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     Requirements,
     Step,
 )
-from sglang.srt.arg_groups.model_overrides.minimax_m3_hip import is_m31_quark_export
 
 from sgl_amd_mono import _model_forward_api
+
+from .settings import is_supported_checkpoint, packed_disable_reasons
 
 SGLANG_READS = {
     "kernels/plugin_kernels/amd/spec.py": ("Feature",),
@@ -28,7 +29,6 @@ SGLANG_READS = {
     "srt/configs/model_config.py": ("uses_minimax_m3_packed_nvfp4_kv",),
     "srt/layers/attention/attention_registry.py": ("attn_backend_wrapper",),
     "srt/model_loader/loader.py": ("get_model_architecture",),
-    "srt/arg_groups/model_overrides/minimax_m3_hip.py": ("is_m31_quark_export",),
     "srt/kernel_plugins/amd/binding.py": ("device_isa", "features_in_use"),
     "srt/models/minimax_m3.py": (
         "layers_to_capture",
@@ -82,13 +82,13 @@ def config_disable_reasons(cfg, hf_config):
         f"unsupported feature {feature.value}"
         for feature in features_in_use(cfg) - allowed
     ]
-    if not is_m31_quark_export(hf_config) or (
+    if not is_supported_checkpoint(hf_config) or (
         text.hidden_size,
         text.num_hidden_layers,
         text.num_local_experts,
         text.num_experts_per_tok,
     ) != (6144, 60, 128, 4):
-        reasons.append("requires the MiniMax M3.1 Flash Quark MXFP4 checkpoint")
+        reasons.append("requires MiniMax M3.1 Flash with MXFP4 or NVFP4 experts")
     if cfg.speculative_algorithm == "DSPARK" and cfg.speculative_dspark_block_size != 7:
         reasons.append("DSpark requires a block size of 7")
     fmt = _cache_format()
@@ -97,8 +97,6 @@ def config_disable_reasons(cfg, hf_config):
     ):
         reasons.append("packed NVFP4 KV requires DSpark and --page-size 128")
     if cfg.speculative_algorithm == "DSPARK" and fmt in ("auto", "nvfp4"):
-        from .settings import packed_disable_reasons
-
         reasons.extend(packed_disable_reasons(cfg))
         if text.num_key_value_heads % cfg.tp_size:
             reasons.append("packed NVFP4 KV requires whole local KV heads")
@@ -192,7 +190,7 @@ class _Forward:
     graph_variants = speculative_runtime_hooks = None
 
     def summary(self):
-        return "MiniMax M3.1 Quark " + ("draft" if self.draft else "target")
+        return "MiniMax M3.1 " + ("draft" if self.draft else "target")
 
     def plan(self, input_ids, forward_batch, input_embeds=None, *args, **kwargs):
         mode = forward_batch.forward_mode

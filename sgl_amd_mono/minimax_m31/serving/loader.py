@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Quark loading, derived layouts and DSpark target features."""
+"""Checkpoint loading, derived layouts and DSpark target features."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ SGLANG_READS = {
     "srt/layers/logits_processor.py": ("LogitsProcessor",),
     "srt/models/minimax_m3.py": ("stage_facts", "layer_id", "bf16_router_gemm"),
     "srt/runtime_context.py": ("get_parallel",),
+    "srt/layers/quantization/minimax_m3_nvfp4.py": ("MiniMaxM3Nvfp4MoE",),
+    "srt/layers/quantization/minimax_m3_nvfp4_hip.py": ("_requantize_experts",),
     "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
         "QuarkW4A4MXFp4MoE",
     ),
@@ -74,17 +76,19 @@ def prepare_head(layer) -> None:
 @torch.no_grad()
 def prepare_mxfp4_moe(mlp):
     """Pack MX weights before AITER transforms the checkpoint tensors."""
+    from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
     from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
         QuarkW4A4MXFp4MoE,
     )
 
     cfg = mlp.config
+    scheme = getattr(mlp.experts, "scheme", None)
     if (
         mlp.tp_size != 4
         or get_parallel().moe_ep_size != 1
         or get_parallel().attn_tp_size != 4
         or not mlp.moe_a2a_backend.is_none()
-        or not isinstance(getattr(mlp.experts, "scheme", None), QuarkW4A4MXFp4MoE)
+        or not isinstance(scheme, (QuarkW4A4MXFp4MoE, MiniMaxM3Nvfp4MoE))
         or mlp.supports_deferred_finalize
         or mlp.num_fused_shared_experts
         or mlp.shared_experts is None
@@ -97,6 +101,14 @@ def prepare_mxfp4_moe(mlp):
             "The MXFP4 operator requires M3.1, TP4, top-4 sigmoid and separate shared experts"
         )
     routed = mlp.experts
+    if isinstance(scheme, MiniMaxM3Nvfp4MoE):
+        from sglang.srt.layers.quantization.minimax_m3_nvfp4_hip import (
+            _requantize_experts,
+        )
+
+        # SGLang converts these to MXFP4 after loading, which is too late for us.
+        for prefix in ("w13", "w2"):
+            _requantize_experts(routed, prefix)
     gate = mlp.shared_experts.gate_up_proj
     down = mlp.shared_experts.down_proj
 
