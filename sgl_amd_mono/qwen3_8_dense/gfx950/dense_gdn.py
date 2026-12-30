@@ -52,6 +52,7 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu
 from flydsl.expr import math as fmath
@@ -1137,8 +1138,10 @@ def dense_gdn_pre(
     assert epoch.dtype == torch.int32 and epoch.numel() >= guard.GUARD_WORDS
     for t in (hidden, res_out, w_qkvz, w_qkvzs, w_ba, w_bas, conv_w, core, w_o, out):
         assert t.is_contiguous()
-    f = build(key)
-    f(
+    # Dispatched through the CompiledFunction AITER keeps on the launcher after
+    # its first call: FlyDSL traces a plain @flyc.jit call again at every call.
+    _run_compiled(
+        build(key),
         *ABI.pack(
             {
                 "hidden": hidden.data_ptr(),
@@ -1171,5 +1174,5 @@ def dense_gdn_pre(
                 "layer": layer,
             }
         ),
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )
