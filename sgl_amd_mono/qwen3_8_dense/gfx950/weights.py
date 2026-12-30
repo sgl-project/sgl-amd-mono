@@ -242,7 +242,8 @@ def state_reason(cache, *, tp: int) -> Optional[str]:
 
 
 def gdn_state(cache) -> DenseGdnState:
-    return DenseGdnState(conv_state=cache.conv[0], rstate=cache.temporal)
+    t = cache.temporal
+    return DenseGdnState(conv_state=cache.conv[0], rstate=t, o_high=K.stock_o_high(t))
 
 
 def ffn_weights(layer, idx: int, *, tp: int, copies: dict) -> DenseFfnWeights:

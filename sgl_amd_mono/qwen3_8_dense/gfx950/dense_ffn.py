@@ -92,7 +92,9 @@ def _stock_triton() -> tuple[int, int]:
 # adjacent pairs on 3.7 and 3.9 (``split_total``); llvm.exp2's range offset and
 # llvm.log's last add are contracted into FMAs up to 3.8 and follow a rounded
 # product from 3.9 (``dense_gdn.tl_exp_fma``, ``tl_log_fma``). Both are in every
-# build's key: FlyDSL keys a build by its sources and closure only.
+# build's key: FlyDSL keys a build by its sources and closure only. The decode
+# kernel's o also depends on its state tensor from 3.9 (``dense_gdn.stock_o_high``,
+# a K1 build parameter).
 STOCK_TRITON = _stock_triton()
 REDUCE_BUTTERFLY = STOCK_TRITON == (3, 8)
 CONTRACT_EXP_LOG = STOCK_TRITON < (3, 9)

@@ -14,7 +14,9 @@ from the rank's K columns), then rank 0 without it.
 
 Widths 1..``max_tokens(tp)`` (past the serving caps), each with its own weights
 and Mailbox layer tag, over many input draws. Each launch's guard words must
-stay clean."""
+stay clean. Every case runs twice: with the SSM state in its own tensor, and
+(``pool``) as a layer of one tensor over 2 GiB like the mamba pool's, which the
+stock kernel addresses without 32-bit buffer offsets (``K.stock_o_high``)."""
 
 import argparse
 
@@ -47,6 +49,17 @@ from sgl_amd_mono.qwen3_8_dense.gfx950 import dense_gdn as K
 
 # slots 2 .. 17 at width 16, the rest untouched
 SLOTS = 20
+
+
+def ssm_states(geo, pool):
+    """K1's and the stock path's SSM states: their own tensors, or two layers of
+    one tensor over 2 GiB (``pool``)."""
+    shape = (SLOTS, geo.nv, K.HD, K.HD)
+    if pool:
+        layers = 2**31 // (SLOTS * geo.nv * K.HD * K.HD * 4) + 1
+        states = torch.empty(layers, *shape, dtype=torch.float32, device="cuda")
+        return states[0], states[1]
+    return [torch.empty(shape, dtype=torch.float32, device="cuda") for _ in range(2)]
 
 
 def gdn_weights(g):
@@ -127,11 +140,12 @@ def stock_gdn(geo, w, h, residual, conv, ssm, idx):
     return core.view(h.size(0), geo.val), res
 
 
-def gdn(fails, tp, rank, normed, sizes, draws, oproj=False):
+def gdn(fails, tp, rank, normed, sizes, draws, oproj=False, pool=False):
     geo = K.Geo(tp)
+    ssm, ssm_ref = ssm_states(geo, pool)
     for s in sizes:
         first = s in (1, 5) and not normed
-        g = torch.Generator(device="cuda").manual_seed(100 + s)
+        g = torch.Generator(device="cuda").manual_seed((1100 if pool else 100) + s)
         layer = LAYER_TAGS[s % len(LAYER_TAGS)]
         w = rank_slice(gdn_weights(g), tp, rank)
         w_qkvz, w_ba = D.shuffle_w(w["w_qkvz"]), D.shuffle_w(w["w_ba"])
@@ -143,6 +157,7 @@ def gdn(fails, tp, rank, normed, sizes, draws, oproj=False):
             tp=tp,
             normed=normed,
             oproj=oproj,
+            o_high=K.stock_o_high(ssm),
         )
         fold = {}
         if oproj:
@@ -161,8 +176,11 @@ def gdn(fails, tp, rank, normed, sizes, draws, oproj=False):
             residual = None if first else rnd(g, s, K.HIDDEN, scale=2.0)
             # the mamba pool's layout: conv (slots, dim, 3) dim-first, SSM fp32
             conv = rnd(g, SLOTS, geo.conv, K.SL)
-            ssm = rnd(g, SLOTS, geo.nv, K.HD, K.HD, scale=0.05, dtype=torch.float32)
-            conv_ref, ssm_ref = conv.clone(), ssm.clone()
+            ssm.copy_(
+                rnd(g, SLOTS, geo.nv, K.HD, K.HD, scale=0.05, dtype=torch.float32)
+            )
+            conv_ref = conv.clone()
+            ssm_ref.copy_(ssm)
             core_ref, res_ref = stock_gdn(geo, w, h, residual, conv_ref, ssm_ref, idx)
             core.fill_(7.0)
             next_step(epoch)
@@ -208,7 +226,7 @@ def gdn(fails, tp, rank, normed, sizes, draws, oproj=False):
                 bad.append(draw)
         name = (
             f"K1 TP{tp} rank {rank} width {s} layer {layer} first {first} "
-            f"normed {normed} oproj {oproj}"
+            f"normed {normed} oproj {oproj} pool {pool}"
         )
         report(fails, name, bad, draws, guard_errors(epoch))
 
@@ -221,13 +239,14 @@ def main():
     args = p.parse_args()
     sizes = widths(args.tp, args.widths)
     fails = []
-    if args.tp == 1:
-        gdn(fails, 1, 0, False, sizes, args.draws)
-    else:
-        for rank in range(2):
-            gdn(fails, 2, rank, True, sizes, args.draws, oproj=True)
-        # out_proj left to the stock path
-        gdn(fails, 2, 0, True, sizes, args.draws // 4)
+    for pool in (False, True):
+        if args.tp == 1:
+            gdn(fails, 1, 0, False, sizes, args.draws, pool=pool)
+        else:
+            for rank in range(2):
+                gdn(fails, 2, rank, True, sizes, args.draws, oproj=True, pool=pool)
+            # out_proj left to the stock path
+            gdn(fails, 2, 0, True, sizes, args.draws // 4, pool=pool)
     finish(fails)
 
 

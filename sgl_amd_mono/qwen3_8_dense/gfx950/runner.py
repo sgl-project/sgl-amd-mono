@@ -53,6 +53,7 @@ class DenseGdnState(msgspec.Struct, frozen=True):
 
     conv_state: torch.Tensor  # bf16 [slots, conv, CONV_W - 1]
     rstate: torch.Tensor  # f32 [slots, nv, HD, HD]
+    o_high: bool  # K.stock_o_high(rstate)
 
 
 class DenseRuntime:
@@ -82,13 +83,14 @@ class DenseRuntime:
         self.k1_scratch = torch.zeros(k1, dtype=torch.uint8, device=device)
         self.k2_scratch = torch.zeros(k2, dtype=torch.uint8, device=device)
 
-    def k1_key(self, s: int, *, first: bool = False) -> K.K1Build:
+    def k1_key(self, s: int, *, first: bool = False, o_high: bool = False) -> K.K1Build:
         if self.tp == 1:
             return K.K1Build(
                 tokens=s,
                 first=first,
                 eps=self.eps,
                 norm_eps=self.norm_eps,
+                o_high=o_high,
                 **self.fault,
             )
         return K.K1Build(
@@ -97,6 +99,7 @@ class DenseRuntime:
             tp=self.tp,
             normed=True,
             oproj=True,
+            o_high=o_high,
             **self.fault,
         )
 
@@ -111,7 +114,15 @@ class DenseRuntime:
 
     def _k1_keys(self, widths) -> list:
         firsts = (False, True) if self.tp == 1 else (False,)
-        return [self.k1_key(s, first=f) for s in widths for f in firsts]
+        # both o forms where the stock kernel has two: the state comes with the
+        # first step (``K.stock_o_high``)
+        highs = (False, True) if D.STOCK_TRITON >= (3, 9) else (False,)
+        return [
+            self.k1_key(s, first=f, o_high=o)
+            for s in widths
+            for f in firsts
+            for o in highs
+        ]
 
     def _k2_keys(self, widths) -> list:
         return [self.k2_key(s) for s in widths]
@@ -151,11 +162,11 @@ class DenseRuntime:
         if self.tp == 1:
             res_out = torch.empty_like(h)
             extra = dict(residual=residual, res_out=res_out, ln_w=w.ln_w)
-            key = self.k1_key(s, first=residual is None)
+            key = self.k1_key(s, first=residual is None, o_high=state.o_high)
         else:
             out = h.new_empty(s, K.HIDDEN)
             extra = dict(w_o=w.w_o, w_os=w.w_os, out=out)
-            key = self.k1_key(s)
+            key = self.k1_key(s, o_high=state.o_high)
         K.dense_gdn_pre(
             key,
             hidden=h,

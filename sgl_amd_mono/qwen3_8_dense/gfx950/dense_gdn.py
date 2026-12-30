@@ -213,6 +213,9 @@ class K1Build(msgspec.Struct, frozen=True):
     # once fault_after steps have run
     fault_site: int = 0
     fault_after: int = 0
+    # o in the stock decode kernel's form on the launch's ``rstate``
+    # (``stock_o_high``)
+    o_high: bool = False
 
 
 ABI = KernelAbi(
@@ -357,12 +360,28 @@ def tl_log_fma(y):
     return ln - small.select(fx.Float32(LN2_32), fx.Float32(0.0))
 
 
-def dot4(x, y):
+def dot4(x, y, high=False):
     """Sum of x[j] y[j] the way the stock kernel's ISA forms it from the IR's
-    fmul / fadd tree (fp-contract): fma(x0, y0, x2 y2) + fma(x1, y1, x3 y3)."""
-    return fx.Float32(fmath.fma(x[0], y[0], x[2] * y[2])) + fx.Float32(
-        fmath.fma(x[1], y[1], x[3] * y[3])
+    fmul / fadd tree (fp-contract): fma(x0, y0, x2 y2) + fma(x1, y1, x3 y3), or
+    with ``high`` (o where ``stock_o_high``) fma(x2, y2, x0 y0) + fma(x3, y3, x1 y1)."""
+    a, b = (2, 0) if high else (0, 2)
+    return fx.Float32(fmath.fma(x[a], y[a], x[b] * y[b])) + fx.Float32(
+        fmath.fma(x[a + 1], y[a + 1], x[b + 1] * y[b + 1])
     )
+
+
+def stock_o_high(state: torch.Tensor) -> bool:
+    """Whether the stock decode kernel's o = tl.sum(h * q) on SSM state ``state``
+    contracts each lane's products 2 and 3 into the FMAs (``dot4``'s ``high``),
+    not 0 and 1. It does from Triton 3.9 where the state gets no 32-bit buffer
+    offsets: Triton gives them to a tensor whose storage is within 2 GiB, while
+    AMD buffer ops are on. The mamba pool keeps every layer's state in one
+    tensor, usually over 2 GiB."""
+    if D.STOCK_TRITON < (3, 9):
+        return False
+    from triton import knobs
+
+    return not (knobs.amd.use_buffer_ops and state.untyped_storage().size() < 2**31)
 
 
 # ---------------------------------------------------------------- front
@@ -764,7 +783,7 @@ def gdn_recur(c, g):
         p = butterfly(dot4(hd, kv), ROW_ORDER)
         vn = (fx.ptr_load(c["vloc"] + (k * VCH + row)) - p) * beta
         hn = [fx.Float32(fmath.fma(vn, kv[j], hd[j])) for j in range(4)]
-        o = bf16_round(butterfly(dot4(hn, q), ROW_ORDER))
+        o = bf16_round(butterfly(dot4(hn, q, c["o_high"]), ROW_ORDER))
         if live:
             bo.buffer_store(
                 fx.Vector.from_elements(hn, fx.Float32),
@@ -959,6 +978,7 @@ def build(key: K1Build):
                 "wave": tid // 64,
                 "first": key.first,
                 "oproj": key.oproj,
+                "o_high": key.o_high,
                 "eps": key.eps,
                 "norm_eps": key.norm_eps,
                 "put": mb.put,
@@ -1102,7 +1122,8 @@ def dense_gdn_pre(
     output, no ``residual`` / ``res_out`` / ``ln_w``. Every head-sliced operand
     this rank's share (``Geo(key.tp)``): ``w_qkvz`` / ``w_ba`` shuffled
     (``dense_ffn.shuffle_w``); ``conv_state`` [slots, conv, 3] (strides read);
-    ``rstate`` [slots, nv, HD, HD] fp32, a slot dense; ``core`` [S, val].
+    ``rstate`` [slots, nv, HD, HD] fp32, a slot dense, ``key.o_high`` its
+    ``stock_o_high``; ``core`` [S, val].
     ``st_idx`` [>= S] int32, -1 a pad row; ``epoch`` a device int32 bumped once
     a step, ``layer`` this launch's tag slot. ``key.oproj``: out_proj's rank
     share ``w_o`` [HIDDEN, val / 2] shuffled, ``w_os``, and ``out`` [S, HIDDEN]
@@ -1123,7 +1144,7 @@ def dense_gdn_pre(
     assert conv_state.dtype == torch.bfloat16
     assert conv_state.shape[1:] == (geo.conv, SL)
     assert rstate.dtype == torch.float32 and rstate.shape[1:] == (geo.nv, HD, HD)
-    assert rstate[0].is_contiguous()
+    assert rstate[0].is_contiguous() and key.o_high == stock_o_high(rstate)
     assert a_log.dtype == torch.float32 and dt_bias.dtype == torch.bfloat16
     assert a_log.numel() == geo.nv and dt_bias.numel() == geo.nv
     assert norm_w.dtype == torch.bfloat16 and norm_w.numel() == HD
