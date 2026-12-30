@@ -1,5 +1,7 @@
 """Time a DeepSeek-V4.1 decode layer's K1 and K2 (torchrun, TP2 or TP4): layers of one kind,
-each with its own random weights (experts cold from HBM), chained in one graph."""
+each with its own random weights (experts cold from HBM), chained in one graph. ``--index``:
+index sources, whose K2 builds the key table from the step's keys (no indexer runs between
+the launches, and K1 computes no index query)."""
 
 import argparse
 import os
@@ -69,6 +71,7 @@ def main():
     ap.add_argument(
         "--timeline", action="store_true", help="the last layer's stage marks"
     )
+    ap.add_argument("--index", action="store_true", help="index-source layers")
     args = ap.parse_args()
     if args.timeline:  # the launches build with stage marks
         os.environ["SGLANG_AMD_MONO_TIMELINE"] = "1"
@@ -100,11 +103,11 @@ def main():
                 for L in layers:
                     runner.k1(
                         L.k1, x, res, post.view(M, HC), comb, pre, pos, slot,
-                        swa_raw, SWA_BLOCK, keys,
+                        swa_raw, SWA_BLOCK, keys, index=args.index,
                     )  # fmt: skip
                     x, res, post, comb, pre = runner.k2(
                         L.k2, L.ffn, M, pos, swa_raw, SWA_BLOCK, comp_raw,
-                        COMP_BLOCK, slot=slot, keys=keys,
+                        COMP_BLOCK, slot=slot, keys=keys, index=args.index,
                     )  # fmt: skip
             return x
 

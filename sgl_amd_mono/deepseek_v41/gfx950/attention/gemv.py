@@ -6,10 +6,11 @@ GEMV of the same weight on bf16 rows (the weight widened to bf16 in registers)."
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc
+from sgl_amd_mono.common.ops import CM_DEV, CM_NT, mfma_bf16, rsrc
+from sgl_amd_mono.deepseek_v41.gfx950.ops import lds_barrier
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import lds_row
 
 from .device import THREADS, WAVES, fp8x8_bf16, mfma_scaled, pow2, tile_map
@@ -35,31 +36,57 @@ def _steps(c, nsteps, split, tiled):
 
 def w_offset(row, k, col, shuffled):
     """Byte offset of the 16 B at (row, col) of an e4m3 [N, k] weight (col % 16 == 0):
-    row-major, or aiter's (16, 16) preshuffle, [N / 16, k / 32, 2, 16 rows, 16 B]."""
+    row-major, or aiter's (16, 16) preshuffle, [N / 16, k / 32, 2, 16 rows, 16 B].
+
+    The preshuffled terms are shifts and masks: an arithmetic ``>> s`` and ``& (2**s
+    - 1)`` are floor division and remainder by 2**s for every int32, so the address is
+    bit-identical without the signed-division fixup VALU sequence the compiler emits
+    for a dynamic ``//``/``%`` (this path sits ahead of every weight load)."""
     if const_expr(shuffled):
-        q = col // 16
-        return (row // 16) * (16 * k) + (q // 2) * 512 + (q % 2) * 256 + (row % 16) * 16
+        q = col >> 4
+        return (row >> 4) * (16 * k) + (q >> 1) * 512 + (q & 1) * 256 + (row & 15) * 16
     return row * k + col
 
 
-def _step_load(c, r_w, r_ws, k, row0, st, pred=None, shuffled=False):
-    """Load step ``st``'s weight operand of rows row0 .. +16 and its E8M0 byte (masked when not ``pred``)."""
+def _step_load(
+    c, r_w, r_ws, k, row0, st, pred=None, shuffled=False, m=None, cache=CM_NT
+):
+    """Load step ``st``'s weight operand of rows row0 .. +16 and its E8M0 byte.
+
+    ``r_w`` / ``r_ws`` must be *CTA-uniform* buffer resources: a resource whose bound
+    depends on the wave (``m``) is divergent, and LLVM wraps every load in a waterfall
+    loop.  The second weight word is a constant offset past the first (64 B row-major,
+    1024 B preshuffled), so it rides the buffer instruction's offset field instead of a
+    second address.  ``m`` (wave-uniform): a dead step reads offset 0 and the caller
+    masks its value.  ``cache``: the weight's cache policy (NT when one CTA reads it;
+    0 when several tile CTAs share the row)."""
     lane = c["lane"]
     j = lane // 16
     row = row0 + lane % 16
     col = 128 * st + 16 * j
-    lo_at, hi_at = w_offset(row, k, col, shuffled), w_offset(row, k, col + 64, shuffled)
+    lo_at = w_offset(row, k, col, shuffled)
+    kg = k // 32
+    # offsets are non-negative multiples of 4: shifts, not Python floor divisions
+    wsi = (row0 >> 5) * kg + st * 4 + j
+    if const_expr(m is not None):
+        lo_at = m.select(lo_at, fx.Int32(0))
+        wsi = m.select(wsi, fx.Int32(0))
     # weights are read once a launch: nontemporal, so they do not evict KV or scratch
     lo = fx.Vector(
-        bo.buffer_load(r_w, lo_at // 4, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+        bo.buffer_load(r_w, lo_at >> 2, vec_width=4, dtype=T.i32, cache_modifier=cache)
     )
     hi = fx.Vector(
-        bo.buffer_load(r_w, hi_at // 4, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+        bo.buffer_load(
+            r_w,
+            lo_at >> 2,
+            vec_width=4,
+            dtype=T.i32,
+            cache_modifier=cache,
+            soffset_bytes=1024 if shuffled else 64,
+        )
     )
-    kg = k // 32
-    wsi = (row0 // 32) * kg + st * 4 + j
-    word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
-    return lo, hi, (word >> (wsi % 4 * 8)) & 0xFF
+    word = fx.Int32(bo.buffer_load(r_ws, wsi >> 2, vec_width=1, dtype=T.i32))
+    return lo, hi, (word >> ((wsi & 3) * 8)) & 0xFF
 
 
 def gemv_loads(
@@ -159,37 +186,59 @@ def gemv_mfmas(c, k, xl, xsl, red, ops, split=None, tiled=False, rows=16, nsteps
 
 def chain_slots(c, nsteps, waves, first=0, count=None):
     """This wave's chains of the ``count`` from ``first`` (first + w, first + w + WAVES, ...):
-    [(chain, [(step, live)])]; a wave past them is dead, its slot past the ``waves`` chains'."""
+    [(chain, [(step, live)])]; a wave past them is dead, its slot past the ``waves`` chains'.
+    An exact one-chain-a-wave split (WAVES chains covering ``nsteps`` with no tail) has
+    every step live: ``live`` is None so no mask, clamp or select is emitted."""
     per = (nsteps + waves - 1) // waves
     count = waves if count is None else count
+    exact = count == WAVES and waves == WAVES and per * waves == nsteps
     out = []
     for i in range((count + WAVES - 1) // WAVES):
         k = c["wave"] + WAVES * i
         ch = first + k
-        mine = k < count
-        steps = [(ch * per + j, mine & (ch * per + j < nsteps)) for j in range(per)]
-        out.append((mine.select(ch, waves + k - count), steps))
+        if const_expr(exact):
+            out.append((ch, [(ch * per + j, None) for j in range(per)]))
+        else:
+            mine = k < count
+            steps = [(ch * per + j, mine & (ch * per + j < nsteps)) for j in range(per)]
+            out.append((mine.select(ch, waves + k - count), steps))
     return out
 
 
-def chain_loads(c, w, ws, k, row0, slots, pred, shuffled=False):
-    """Issue the weight loads of every step of ``slots`` (a dead step reads a zero-size buffer)."""
+def chain_loads(c, w, ws, k, row0, slots, pred, shuffled=False, cache=CM_NT):
+    """Issue the weight loads of every step of ``slots``.
+
+    One CTA-uniform resource pair for all steps: a per-wave bound (``m``) would make the
+    descriptors divergent and put a waterfall loop around every load.  A dead step is
+    harmless: its offset is clamped to 0 and its scale to 1.0, and its chain drops the
+    product (``chain_mfmas``).  ``cache``: the weight's cache policy (NT when one CTA
+    reads it; 0 when several tile CTAs share the row)."""
+    if const_expr(pred is None):
+        r_w, r_ws = rsrc(w), rsrc(ws)
+    else:
+        nb = pred.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+        r_w, r_ws = rsrc(w, nb), rsrc(ws, nb)
     out = []
     for _, steps in slots:
         ops = []
         for st, live in steps:
-            nb = (live & pred).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
-            ops.append(
-                _step_load(
-                    c,
-                    rsrc(w, nb),
-                    rsrc(ws, nb),
-                    k,
-                    row0,
-                    fx.min(st, k // 128 - 1),
-                    shuffled=shuffled,
-                )
+            if const_expr(live is None):
+                m, st_eff = pred, st
+            else:
+                m = live if pred is None else (live & pred)
+                st_eff = fx.min(st, k // 128 - 1)
+            lo, hi, sa = _step_load(
+                c,
+                r_w,
+                r_ws,
+                k,
+                row0,
+                st_eff,
+                shuffled=shuffled,
+                m=m,
+                cache=cache,
             )
+            ops.append((lo, hi, m.select(sa, fx.Int32(127)) if m is not None else sa))
         out.append(ops)
     return out
 
@@ -200,9 +249,12 @@ def chain_mfmas(c, xl, xsl, ops, rows, nsteps, slots, halves=False):
     for (_, steps), sops in zip(slots, ops):
         acc = fx.Vector.filled(4, 0.0, fx.Float32)
         for (st, live), op in zip(steps, sops):
-            loc = fx.min(st, nsteps - 1)
-            new = _step_mfma(c, nsteps, xl, xsl, loc, op, acc, None, rows, halves)
-            acc = live.select(new, acc)
+            if const_expr(live is None):
+                acc = _step_mfma(c, nsteps, xl, xsl, st, op, acc, None, rows, halves)
+            else:
+                loc = fx.min(st, nsteps - 1)
+                new = _step_mfma(c, nsteps, xl, xsl, loc, op, acc, None, rows, halves)
+                acc = live.select(new, acc)
         out.append(acc)
     return out
 
@@ -244,7 +296,8 @@ def rows_loads(
     n,
     pred=None,
 ):
-    """Issue loads of the published MXFP8 rows of tokens t0 .. t0 + n (masked when not ``pred``)."""
+    """Issue loads of the published MXFP8 rows of tokens t0 .. t0 + n (masked when not
+    ``pred``): device scope, as other CTAs wrote them behind the flags polled before."""
     tid = c["tid"]
     nb = None if pred is None else pred.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
     out = []
@@ -263,7 +316,13 @@ def rows_loads(
                 row = fx.min(row, n - 1)
             regs.append(
                 fx.Vector(
-                    bo.buffer_load(r, row * stride + a0, vec_width=4, dtype=T.i32)
+                    bo.buffer_load(
+                        r,
+                        row * stride + a0,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
                 )
             )
         out.append(regs)
@@ -292,7 +351,7 @@ def rows_store(c, regs, words, groups, xl, xsl, n, row_w=None, row_g=None):
     """Store ``rows_loads``' registers into LDS rows 0 .. n."""
     _store_span(c, regs[0], words, xl, n, row_w)
     _store_span(c, regs[1], groups, xsl, n, row_g)
-    gpu.barrier()
+    lds_barrier()
 
 
 # ---- bf16 activations: the FP8 weight widened to bf16 at its 32 x 32 block scales (exact)
@@ -379,7 +438,8 @@ def bf16_gemv_mfmas(c, k, xl, ops, acc, h, rows):
 
 
 def words_loads(c, base, stride, off, words, t0, n):
-    """Issue loads of ``words`` 32-bit words of tokens t0 .. t0 + n's rows at ``off``."""
+    """Issue loads of ``words`` 32-bit words of tokens t0 .. t0 + n's rows at ``off``:
+    device scope, as other CTAs wrote them behind the flags polled before."""
     tid = c["tid"]
     wq, rpr, rounds = span_items(words, n)
     row0, col = tile_map(tid, wq)
@@ -391,7 +451,15 @@ def words_loads(c, base, stride, off, words, t0, n):
         if (i + 1) * rpr > n or rpr * wq < THREADS:
             row = fx.min(row, n - 1)
         regs.append(
-            fx.Vector(bo.buffer_load(r, row * stride + a0, vec_width=4, dtype=T.i32))
+            fx.Vector(
+                bo.buffer_load(
+                    r,
+                    row * stride + a0,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
         )
     return regs
 
@@ -399,4 +467,4 @@ def words_loads(c, base, stride, off, words, t0, n):
 def words_store(c, regs, words, xl, n):
     """Store ``words_loads``' registers into LDS rows 0 .. n."""
     _store_span(c, regs, words, xl, n)
-    gpu.barrier()
+    lds_barrier()
