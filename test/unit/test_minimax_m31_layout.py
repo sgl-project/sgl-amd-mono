@@ -34,7 +34,7 @@ def test_imports_go_one_way():
             banned.add("serving")
         for name in _imports(ast.parse(path.read_text()), own_package):
             assert parts[0] != "ops" or name.split(".")[0] != "sglang", (path, name)
-            assert not name.startswith(other_models), (path, name)
+            assert not f"{name}.".startswith(other_models), (path, name)
             if name.startswith(PACKAGE + "."):
                 first = name.removeprefix(PACKAGE + ".").split(".")[0]
                 assert first not in banned, (path, name)
