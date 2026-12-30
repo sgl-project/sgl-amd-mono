@@ -979,10 +979,6 @@ def main():
         help="every router key equal (zero front input and bias): the top-k's tie order decides every pick",
     )
     args = p.parse_args()
-    if os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM"):
-        from sgl_amd_mono.common import rocm_codegen
-
-        rocm_codegen.install(os.environ["SGLANG_AMD_MONO_ROCM_LLVM"])
     rank = int(os.environ["RANK"])
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl")

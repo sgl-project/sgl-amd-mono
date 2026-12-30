@@ -160,11 +160,3 @@ def register_specs() -> None:
                 model_type=model_type,
             )
     _install_monokernel_resolution_hook()
-
-    # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this
-    # package's kernels with that LLVM instead of FlyDSL's bundled one (common/rocm_codegen.py)
-    llvm_dir = os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM")
-    if llvm_dir:
-        from sgl_amd_mono.common import rocm_codegen
-
-        rocm_codegen.install(llvm_dir)

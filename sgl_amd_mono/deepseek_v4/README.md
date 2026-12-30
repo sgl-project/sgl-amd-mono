@@ -51,7 +51,7 @@ warm-up and capture, a first-step check -- calls each of these launches through 
 plain `@flyc.jit` call again on every call: a span's launcher is compiled at its first launch and its
 `CompiledFunction` called from then on (`gfx950/span/assembler.py`), and the launches a host calls by
 themselves -- the draft's boundary, tail and FFN launches, the Markov block, the step's metadata, and two requests'
-hand-written `post` -- go through AITER's `_run_compiled` the same way (`compiled.py`). What a trace costs has been
+hand-written `post` -- go through `common.precompile.run_compiled` the same way (`compiled.py`). What a trace costs has been
 measured on a build host's CPU alone, in FlyDSL's compile-only mode: 0.06 to 0.55 s for each of the six launches of
 one request a step (two requests' launches were not timed; a one-request `post` span traces in about a second there);
 on the device, `check_draft_ffn.py` prints the host's time in a stage's launches at the first step and after it. The
@@ -411,7 +411,7 @@ for and did not take (`... keeps SGLang's build (<the reason>)`), which the serv
 ## Test hooks
 
 The repository's three hooks. The build's line of what a rank serves lists which of the three are set (`hooks set:
-...`); the package's other variables (`SGLANG_AMD_MONO_CACHE_DIR`, `SGLANG_AMD_MONO_ROCM_LLVM`) are a server's own
+...`); the package's other variables (`SGLANG_AMD_MONO_CACHE_DIR`) are a server's own
 settings, change no launch and are not listed.
 
 | variable | default | what it does |
@@ -432,7 +432,7 @@ configuration, three of SGLang's switches among it, read through SGLang's `envs`
 | `layer_launch.py` | the span launches of a DSpark verify step: which server runs them, the build, a layer's forward as its launches, the first-step check, the ranks' agreement on the launches, the log lines |
 | `layer_state.py` | a decoder layer as the launches read it: SGLang's tensors in place by their names, and what of a layer keeps it on SGLang's forward |
 | `span_host.py` | a span's launch behind the host protocol `layer_launch.py` drives: the template's assembler, the family runtime, the groups' binders |
-| `compiled.py` | a launch a host calls by itself at a step, compiled once (AITER's `_run_compiled`) |
+| `compiled.py` | a launch a host calls by itself at a step, compiled once (`common.precompile.run_compiled`) |
 | `peer_setup.py` | a set-up that exchanges with the other ranks: what a rank does by itself comes before it and is voted; a rank's failure inside it is raised and stops the server |
 | `gfx950/entry.py` | the entry of a layer's stage launches (one request a step) |
 | `gfx950/span/widths.py` | the span template's row counts: `NARROW_MAX = 7` and `wide(rows)`, the one definition of which of the two arrangements a row count takes |

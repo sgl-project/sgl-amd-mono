@@ -13,13 +13,6 @@
       "PYTORCH_ROCM_ARCH",
       "SGLANG_AMD_MONO_CACHE_DIR"
     ],
-    "sgl_amd_mono/common/precompile.py": [
-      "COMPILE_ONLY"
-    ],
-    "sgl_amd_mono/common/rocm_codegen.py": [
-      "SGLANG_AMD_MONO_ROCM_LLVM_OPT",
-      "SGLANG_AMD_MONO_ROCM_LLVM_SCOPE"
-    ],
     "sgl_amd_mono/deepseek_v4/layer_launch.py": [
       "<dynamic>"
     ],

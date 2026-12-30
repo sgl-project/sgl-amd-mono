@@ -31,7 +31,7 @@ Enforced by `scripts/lint/check_env_vars.py` (pre-commit + Lint CI):
 - **Remove dev/A-B switches before merge.** Settled tuning results become constants or per-shape tables.
 - **No raw `os.environ` / `os.getenv` reads of `SGLANG_*` or `SGL_*`.** Read SGLang settings through `sglang.srt.environ.envs` or declare them in spec `Requirements`.
 - **No runtime or import-time env mutation.** Do not write `os.environ[...]`, `os.environ.setdefault(...)`, or `envs.<NAME>.set(...)` outside approved `common/` helpers.
-- **Approved shared hooks only:** `SGLANG_AMD_MONO_CHECK`, `SGLANG_AMD_MONO_FAULT_INJECT`, `SGLANG_AMD_MONO_TIMELINE`, `SGLANG_AMD_MONO_ROCM_LLVM`, and read-only `FLYDSL_RUNTIME_CACHE_DIR`. Shrink `scripts/lint/env_vars_baseline.json` when removing legacy switches.
+- **Approved shared hooks only:** `SGLANG_AMD_MONO_CHECK`, `SGLANG_AMD_MONO_FAULT_INJECT`, `SGLANG_AMD_MONO_TIMELINE`, and read-only `FLYDSL_RUNTIME_CACHE_DIR`. Shrink `scripts/lint/env_vars_baseline.json` when removing legacy switches.
 
 ## Kernel Invariants
 
