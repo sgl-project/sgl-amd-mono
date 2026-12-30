@@ -79,7 +79,7 @@ NORM_CTAS = 64  # 128 cols = 64 bf16 pairs per CTA (1 lane per pair)
 NORM_COLS = H // NORM_CTAS  # 128
 SLOT_ELEMS = MAX_TOKENS * H  # bf16 elements per double-buffered peer slot
 SLOT_PAIRS = SLOT_ELEMS // 2  # tagged pairs per double-buffered peer slot
-FC_BUCKETS = (8, 16, 32)
+FC_BUCKETS = (8, 16, 32, 64)
 MAX_FC_ROWS = FC_BUCKETS[-1]
 
 

@@ -1,20 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Muse Spark on gfx950: the monokernel spec and its forward (RFC #43949).
+"""Muse Spark (TP8/EP8) step routing and the two DFlash2 verify paths.
 
-SGLang's runtime switches the model's forward at attach: a routed TEP8 verify
-step (8, 16, 32 or 64 rows) runs ``_Built.forward`` here, which takes and returns
-what ``MuseSparkForConditionalGeneration.forward`` does. The omni wrapper's
-prologue is kept: a batch with media features goes through the model's own
-forward, which re-enters this one with the embeddings; a text batch embeds and
-normalizes here. The backbone is ``MuseSpark1xModel.forward`` with every decoder
-layer as one runner launch; SGLang's logits processor closes the step.
+The narrow launches fuse attention and MoE across layer boundaries. On
+gfx950, wider verification keeps SGLang attention and distributes the MoE
+projections by token. Its rows form eight-token blocks; plain decode
+at the same row count must use the model's own forward. The omni prologue,
+logits processing and uncovered steps retain SGLang's behavior.
 
-Each MXFP4 layer runs as the K1 / K-attn / K2 / K3 launches (``gfx950/runner.py``);
-the bf16-expert layers run SGLang's own layer. ``SGLANG_AMD_MONO_MUSE_KERNELS=0``
-keeps every layer on SGLang's modules (stage 0: the output is then identical to
-the normal path, which isolates the wiring from the numerics). Check mode
-(``SGLANG_AMD_MONO_CHECK=1``, graphs off) runs SGLang's layer on a copy of every
-launch's input and logs each layer's rel / cosine on the live rows.
+Check mode (SGLANG_AMD_MONO_CHECK=1, eager) compares each covered layer
+to SGLang on the same live inputs.
 """
 
 from __future__ import annotations
@@ -156,6 +150,14 @@ SGLANG_READS = {
         "lm_head",
         "capture_aux_hidden_states",
         "nvfp4_checkpoint",
+        "uses_a4w4",
+        "uses_compact_a4",
+        "mxfp4_checkpoint",
+        "native_dropped",
+    ),
+    "srt/rocm_muse_spark/mxfp4_moe.py": (
+        "A4W4_ENABLED",
+        "A4W4_MIN_ROWS",
     ),
     "srt/configs/muse_spark.py": ("text_config", "layer_types", "mlp_layer_types"),
 }
@@ -386,6 +388,20 @@ class _Built:
     ):
         """``MuseSparkForConditionalGeneration.forward`` for a routed step."""
         lm = self.lm
+        # Wide verification only accepts whole eight-token draft blocks.
+        # Plain decode instead has one page-table row per input token.
+        if (
+            not GFX1250
+            and plan.key.rows > 16
+            and (
+                plan.key.tokens_per_request != DRAFT_TOKENS
+                or plan.key.forward_mode != "target_verify"
+                or self.runner.wide_runner is None
+            )
+        ):
+            return self.original(
+                input_ids, positions, forward_batch, input_embeds, *args, **kwargs
+            )
         if (
             input_ids is not None
             and not forward_batch.forward_mode.is_decode()
@@ -430,6 +446,18 @@ class _Built:
             and getattr(r, "use_loop", False)
             and q_len == 1
         )
+        if not GFX1250 and rows > 16 and getattr(r, "wide_runner", None) is not None:
+            stream, attn_input = r.wide_runner.forward_backbone(
+                rows=rows,
+                positions=positions,
+                forward_batch=forward_batch,
+                stream=stream,
+                attn_input=attn_input,
+                aux=aux,
+                capture_slots=capture_slots,
+                check=_WideCheck(m, positions, forward_batch, live) if check else None,
+            )
+            return attn_input, aux
         i = 0
         n_layers = len(m.layers)
         while i < n_layers:
@@ -652,6 +680,32 @@ class _Built:
             _replicate_embedding(self.lm.get_input_embeddings(), group)
 
 
+class _WideCheck:
+    """Reference one verify layer on the actual input, without accumulating drift."""
+
+    def __init__(self, model, positions, batch, live):
+        self.model, self.positions, self.batch, self.live = (
+            model,
+            positions,
+            batch,
+            live,
+        )
+
+    def reference(self, i, stream, hidden):
+        residual, next_input, _ = self.model.layers[i](
+            self.positions,
+            stream.clone(),
+            self.batch,
+            attn_input=hidden.clone(),
+            ffn_boundary=self.model._ffn_boundaries[i],
+            pre_norm_dtype=torch.bfloat16 if i == len(self.model.layers) - 1 else None,
+        )
+        return residual, next_input
+
+    def compare(self, i, ref, stream, hidden):
+        _log_check(i, self.live, (stream, hidden), ref)
+
+
 def _log_check(lid: int, live: torch.Tensor, got, ref) -> None:
     """Check mode: the launch's outputs against SGLang's on the step's live rows: the
     largest difference over the largest reference value, the least row cosine."""
@@ -686,6 +740,41 @@ def _log_kv_check(lid: int, live: torch.Tensor, got, ref) -> None:
     logger.info("monokernel kv check layer %d: %s", lid, "; ".join(stats))
 
 
+def _route_uncovered_verify_a4w4(layers) -> None:
+    """Keep uncovered wide target-verify steps (> COMPACT_A4_MAX_ROWS) on SGLang's
+    preshuffled a4w4 experts, matching stock mono-off behavior even when stored
+    MXFP4 tensors stay resident for the narrow monokernel."""
+    from sglang.srt.rocm_muse_spark.mxfp4_moe import A4W4_ENABLED, A4W4_MIN_ROWS
+
+    if not A4W4_ENABLED:
+        return
+    for layer in layers:
+        moe = getattr(layer, "mlp", None)
+        experts = getattr(moe, "experts", None)
+        if (
+            moe is None
+            or experts is None
+            or not getattr(moe, "mxfp4_checkpoint", False)
+            or getattr(experts, "a4w4_weights", None) is None
+            or getattr(experts, "native_dropped", True)
+            or getattr(moe, "_mono_a4w4_routed", False)
+        ):
+            continue
+        orig = moe.uses_a4w4
+
+        def _uses_a4w4(rows: int, target_verify: bool, _orig=orig, _moe=moe) -> bool:
+            if (
+                target_verify
+                and rows >= A4W4_MIN_ROWS
+                and not _moe.uses_compact_a4(rows, target_verify)
+            ):
+                return True
+            return _orig(rows, target_verify)
+
+        moe.uses_a4w4 = _uses_a4w4
+        moe._mono_a4w4_routed = True
+
+
 def _build(model, hf_config, ctx) -> _Built:
     from sglang.srt.runtime_context import get_parallel, get_spec
 
@@ -703,6 +792,12 @@ def _build(model, hf_config, ctx) -> _Built:
         for i, layer in enumerate(layers)
     ]
     p = get_parallel()
+    spec_config = get_spec()
+    q_len = (
+        int(spec_config.speculative_num_draft_tokens or 1)
+        if spec_config.speculative_algorithm is not None
+        else 1
+    )
     extra = {}
     if GFX1250:
         from sglang.srt.runtime_context import get_model, get_schedule
@@ -710,6 +805,28 @@ def _build(model, hf_config, ctx) -> _Built:
         extra["kv5d"] = bool(
             _gfx1250_kv5d(get_model().kv_cache_dtype, get_schedule().page_size)
         )
+    else:
+        wide_widths = tuple(w for w in ctx.widths if w > 16 and q_len == DRAFT_TOKENS)
+        if wide_widths:
+            import torch.distributed as dist
+
+            from sgl_amd_mono.muse_spark.weights import wide_layer_reasons
+
+            local_reasons = [
+                why
+                for i, layer in enumerate(layers)
+                for why in wide_layer_reasons(layer, i, p.tp_rank)
+            ]
+            every = [None] * p.tp_group.world_size
+            dist.all_gather_object(every, local_reasons, group=p.tp_group.cpu_group)
+            bad = [f"rank {k}: {why}" for k, rs in enumerate(every) for why in rs]
+            if bad:
+                logger.warning(
+                    "Muse Spark wide verify (>16 rows) disabled, keeping narrow widths: %s",
+                    bad[0],
+                )
+                wide_widths = ()
+        extra["wide_widths"] = wide_widths
     # the peer handshake is collective: every rank gets here (attach agreed first)
     runner = MuseMonoRunner(
         views=views,
@@ -721,13 +838,10 @@ def _build(model, hf_config, ctx) -> _Built:
         device=lm.norm.weight.device,
         **extra,
     )
+    del views
+    if not GFX1250 and runner.tpx_w is not None:
+        torch.cuda.empty_cache()
     runner.set_deadline(ctx.deadline_s)
-    spec_config = get_spec()
-    q_len = (
-        int(spec_config.speculative_num_draft_tokens or 1)
-        if spec_config.speculative_algorithm is not None
-        else 1
-    )
     # every rank builds every width; FlyDSL's disk cache hands a rank the kernels
     # another rank built (a lock per kernel), so each rank starts at its own share
     widths = list(ctx.widths)
@@ -735,6 +849,8 @@ def _build(model, hf_config, ctx) -> _Built:
     for rows in widths[start:] + widths[:start]:
         runner.precompile(rows, q_len)
     # the class's forward, bound now: attach replaces the instance's afterwards
+    if not GFX1250:
+        _route_uncovered_verify_a4w4(layers)
     original = type(model).forward.__get__(model, type(model))
     return _Built(model, runner, original)
 
@@ -782,6 +898,7 @@ SPEC = MonoSpec(
     unread_metadata=(
         frozenset({_VERIFY_SIDE_TABLES})
         if _VERIFY_SIDE_TABLES is not None
+        and (GFX1250 or max(WIDTHS) <= 16)
         and os.environ.get("SGLANG_AMD_MONO_MUSE_KERNELS", "1") == "1"
         and (
             os.environ.get("SGLANG_AMD_MONO_MUSE_BF16_K2", "1") == "1"

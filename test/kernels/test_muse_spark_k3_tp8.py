@@ -94,9 +94,16 @@ def _worker(rank, rows, tpx, port, q, bf16_exp=False):
                 s2[:, rank * CS : (rank + 1) * CS].contiguous(),
             )
             # tile-shuffled, as weights.tp_expert_copies lays the slices out
-            from sgl_amd_mono.muse_spark.weights import tile_shuffle
+            from sgl_amd_mono.muse_spark.weights import (
+                MFMA_TILE_ORDER,
+                mfma_scale_view,
+                tile_shuffle,
+            )
 
-            kw13, kw2 = tile_shuffle(kw13), tile_shuffle(kw2)
+            kw13 = tile_shuffle(kw13, MFMA_TILE_ORDER)
+            kw2 = tile_shuffle(kw2, MFMA_TILE_ORDER)
+            ks13 = mfma_scale_view(ks13).contiguous().view_as(ks13)
+            ks2 = mfma_scale_view(ks2).contiguous().view_as(ks2)
             local_start = 0
         else:
             lo = rank * E_RANK

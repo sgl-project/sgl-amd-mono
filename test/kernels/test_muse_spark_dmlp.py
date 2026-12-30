@@ -181,13 +181,12 @@ def test_widths_compile(rows):
 
 
 @pytest.mark.parametrize("rows", [32, 64])
-def test_wider_steps_are_refused(rows):
-    """Past 16 rows D-MLP's LDS does not fit: the build refuses it and the draft spec
-    does not offer the width."""
+def test_wider_steps_never_use_the_narrow_mlp(rows):
+    """D-MLP cannot fit these widths; the optional wide draft uses tiled GEMMs."""
     from sgl_amd_mono.muse_spark import draft
     from sgl_amd_mono.muse_spark.gfx950 import draft_mlp as D
 
     assert D.dm_lds_bytes(rows) > D.LDS_BYTES
     with pytest.raises(AssertionError, match="LDS"):
         D.build_dmlp(D.DMLPBuild(tokens=rows, npes=8))
-    assert rows not in draft.DRAFT_WIDTHS
+    assert rows not in draft.DRAFT_WIDTHS or rows in draft.TILED_WIDTHS

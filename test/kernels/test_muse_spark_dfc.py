@@ -20,7 +20,7 @@ def _epoch(dev, deadline_s: float = 10.0) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     "bucket,rows_list",
-    [(8, [1, 5, 8]), (16, [9, 16]), (32, [24, 32])],
+    [(8, [1, 5, 8]), (16, [9, 16]), (32, [24, 32]), (64, [48, 64])],
 )
 def test_dfc_single_rank_matches_reference(bucket, rows_list):
     """Fused GEMM + peer slot + RMSNorm + epoch advance matches reference across

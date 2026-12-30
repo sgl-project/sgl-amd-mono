@@ -442,6 +442,9 @@ def build_layer(key: LayerBuild):
     b64 = ffn.is_bnd_64(
         S, W, key.defer_k1 and next_k1 and not key.bf16_exp, key.fp8_dense
     )
+    # At eight verification rows the reserved k2_rflag/k2_oflag regions fit
+    # eight replicas. Stagger the 256 consumers over independent lines.
+    copies = 8 if S == QL == W == 8 and key.tpx and key.pshard else 1
     xq = key.xq_pre and S <= 16 and not key.bf16_exp
     ugd = key.ug_dyn and xq and S >= 16 and not key.bf16_exp
     ka_nt = (
@@ -588,6 +591,7 @@ def build_layer(key: LayerBuild):
             ca = kattn_context(
                 ka_key, lds, a_args, scratch_a, tag, ka_layout, layer=layer
             )
+            ca["broadcast"] = copies
             attention.run_kattn(ca, o_flag=oflag_a, og=og_a)
             # ---- Stage 2: K2 (stage-local KernArgs issued before the barrier so s_loads hide under it)
             a2 = ka(
@@ -614,6 +618,7 @@ def build_layer(key: LayerBuild):
                 layer=a2.layer,
             )
             c2["merge_split"] = ms
+            c2["broadcast"] = copies
             lds_barrier()  # this CTA is done with the attention's LDS
             post_attn.run_k2(
                 c2,
@@ -656,6 +661,7 @@ def build_layer(key: LayerBuild):
                 return ax.aux, ax.aux_stride, ax.aux_slot
 
             c3["aux_load"] = _aux_load
+            c3["broadcast"] = copies
             rflag3 = sreg(a3.scratch2, k2_layout["k2_rflag"][0], "k2_rflag")
             xinflag3 = sreg(a3.scratch2, k2_layout["k2_xinflag"][0], "k2_xinflag")
             resflag3 = sreg(a3.scratch2, k2_layout["k2_resflag"][0], "k2_resflag")
