@@ -1481,7 +1481,7 @@ W_CACHE_MOD = 2  # non-temporal W loads: a decode GEMM reads every weight byte o
 # -0.3..-0.6%, o_proj 80x48 kw4 -1.7..-2.5%. It is flat or slower on 64x64 / 64x80 / 96x64
 # kw3 and 80x80 kw4 standalone rows (-0.1..+0.4%) and loses 2-5% with two K-waves (o_proj
 # 64x96 / 80x96 kw2). The deferred 64x80 / 96x64 split-2 rows take four K-waves with it
-# (``gemm._deferred_qkv_config``), the o_proj 96x48 (161-192) and 80x96 (257-320) rows four
+# (``_deferred_qkv_config``), the o_proj 96x48 (161-192) and 80x96 (257-320) rows four
 # instead of two (-1.4..-1.5%, -2.9..-3.3%). Other shapes keep the owner form until they are measured.
 _PARK_ALL_ROWS = frozenset(
     [(2560, 6144, rt, 2, kw, 1) for rt, kw in ((4, 3), (4, 4), (6, 4))]

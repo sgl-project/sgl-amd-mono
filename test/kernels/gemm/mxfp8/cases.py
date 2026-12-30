@@ -60,21 +60,21 @@ def check(case):
 
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
+    from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear
 
     from .reference import linear
 
     x, w, s = inputs(case, device="cuda")
     expected = linear(x, w, s)
-    weight, scales = gemm.preshuffle_mxfp8_weight(w, s)
-    selected = gemm._select_config(*case)
+    weight, scales = mxfp8_linear.preshuffle_mxfp8_weight(w, s)
+    selected = mxfp8_linear._select_config(*case)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        forced = gemm.mxfp8_linear(x, weight, scales, config=selected)
+        forced = mxfp8_linear.mxfp8_linear(x, weight, scales, config=selected)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            replayed = gemm.mxfp8_linear(x, weight, scales)
+            replayed = mxfp8_linear.mxfp8_linear(x, weight, scales)
         x.neg_()
         graph.replay()
     torch.cuda.current_stream().wait_stream(stream)
@@ -86,14 +86,14 @@ def check_concurrent_split():
     """Two captured callers and an eager caller must not share ready words."""
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
+    from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear
 
     from .reference import linear
 
     shape = CASES["o_split_partial"]
-    assert "split2" in gemm._select_config(*shape).kernel
+    assert "split2" in mxfp8_linear._select_config(*shape).kernel
     x, w, s = inputs(shape, device="cuda")
-    weight, scales = gemm.preshuffle_mxfp8_weight(w, s)
+    weight, scales = mxfp8_linear.preshuffle_mxfp8_weight(w, s)
     values = [x, -x, x.roll(1, 0), x.roll(2, 1)]
     expected = [linear(v, w, s) for v in values]
 
@@ -104,12 +104,12 @@ def check_concurrent_split():
         stream.wait_stream(initial)
         with torch.cuda.stream(stream):
             buf = values[rank].clone()
-            result = gemm.mxfp8_linear(buf, weight, scales)
+            result = mxfp8_linear.mxfp8_linear(buf, weight, scales)
             graph = None
             if rank < 2:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, stream=stream):
-                    result = gemm.mxfp8_linear(buf, weight, scales)
+                    result = mxfp8_linear.mxfp8_linear(buf, weight, scales)
             calls.append((stream, graph, buf, result))
 
     errors = []
@@ -119,7 +119,7 @@ def check_concurrent_split():
                 i = (step + rank + 1) % len(values)
                 buf.copy_(values[i])
                 if graph is None:
-                    result = gemm.mxfp8_linear(buf, weight, scales)
+                    result = mxfp8_linear.mxfp8_linear(buf, weight, scales)
                 else:
                     graph.replay()
                 errors.append((result != expected[i]).any())
@@ -135,7 +135,7 @@ def check_prepared():
     import flydsl.compiler as flyc
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear
+    from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear
 
     from .reference import linear
 
@@ -144,7 +144,7 @@ def check_prepared():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        prepared = prepare_mxfp8_linear(w, s, max_rows=417)
+        prepared = mxfp8_linear.prepare(w, s, max_rows=417)
         assert callable(prepared), prepared
         prepared.warm_up()
         with patch.object(flyc, "compile", side_effect=AssertionError("late compile")):

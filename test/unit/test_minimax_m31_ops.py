@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for the boundary between local operators and peer communication."""
+"""CPU checks of what the operators refuse, and of the buffers they keep."""
 
 import pytest
 import torch
+import torch.distributed as dist
 
-from sgl_amd_mono.minimax_m31.gfx950.stages import sparse_attention
-from sgl_amd_mono.minimax_m31.ops import comm
-from sgl_amd_mono.minimax_m31.ops.attention import (
+from sgl_amd_mono.minimax_m31.gfx950 import (
+    concat_gather,
     draft_verify,
-    prepare_draft_verify,
-    sparse_decode,
+    mxfp8_linear,
+    sparse_attention,
 )
-from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear, prepare_mxfp8_linear
+from sgl_amd_mono.minimax_m31.gfx950.stages import sparse_attention as stage
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
@@ -36,7 +36,7 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
         att_lse=None,
         max_splits=8,
     )
-    assert not prepare_draft_verify()(**(args | {"k_scale": 0.5}))
+    assert not draft_verify.prepare()(**(args | {"k_scale": 0.5}))
     assert torch.all(output == -1)
 
     def partial_write(**kwargs):
@@ -45,18 +45,18 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
 
     monkeypatch.setattr(draft_verify, "draft_prefix_stage1", partial_write)
     with pytest.raises(RuntimeError, match="launch failed"):
-        prepare_draft_verify()(**args)
+        draft_verify.prepare()(**args)
 
 
 def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
-    monkeypatch.setattr(sparse_attention, "alloc_fused_scratch", lambda *args: object())
+    monkeypatch.setattr(stage, "alloc_fused_scratch", lambda *args: object())
     monkeypatch.setattr(
-        sparse_decode,
+        sparse_attention,
         "flash_decode_nvfp4_fused",
         lambda *args, **kw: kw["scratch_bufs"],
     )
     q = torch.empty(8, 16, 128)
-    first, second = sparse_decode.SparseDecodePlan(8), sparse_decode.SparseDecodePlan(8)
+    first, second = (sparse_attention.SparseDecodePlan(8) for _ in range(2))
     scratch = first(q)
     assert scratch is not None
     assert first(q) is scratch
@@ -65,16 +65,16 @@ def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
 
 @pytest.mark.parametrize("size", [1, 2, 8])
 def test_local_projection_is_independent_of_peer_support(size, monkeypatch):
-    monkeypatch.setattr(comm.dist, "get_world_size", lambda group: size)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: size)
     assert (6144, 2048) in mxfp8_linear.tuned_shapes()
-    assert "four ranks" in comm.prepare_concat_gather(None, 0, None)
+    assert "four ranks" in concat_gather.prepare(None, 0, None)
 
 
 def test_uncovered_local_shape_preserves_checkpoint_bytes():
     weights = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     scales = torch.arange(256 * 4, dtype=torch.uint8).view(256, 4)
     original = weights.clone(), scales.clone()
-    result = prepare_mxfp8_linear(
+    result = mxfp8_linear.prepare(
         weights.view(torch.float8_e4m3fn), scales, max_rows=1, inplace=True
     )
     assert isinstance(result, str) and "incomplete packed MXFP8 coverage" in result

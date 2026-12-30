@@ -7,7 +7,7 @@ from functools import partial
 
 import torch
 
-from ..ops import attention
+from ..gfx950 import draft_verify
 from . import prepare
 
 SGLANG_READS = {
@@ -21,7 +21,7 @@ def wrap(runner, backend):
         raise ValueError(
             "packed draft attention requires the gfx950 MiniMax Triton backend"
         )
-    op = prepare(attention.prepare_draft_verify)
+    op = prepare(draft_verify.prepare)
     op.warm_up()
     backend.verify_mla_draft_fwd = torch.compiler.disable(partial(_verify, op))
     return backend

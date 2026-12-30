@@ -41,7 +41,7 @@ SOURCES = kernel_sources(__name__)
 # Lane l of wave w owns token 32w + l/2, dims 64(l%2) .. +63 of a page. Its 32 code bytes and 4 scale bytes reach a
 # per-wave LDS staging area by ``buffer_load ... lds`` DMA one block ahead; block b+1 is dequantized into the other key
 # slot under block b's MFMAs. A 256-entry LDS table holds per scale byte the e4m3 keys of the 8 e2m1 magnitudes
-# (``host.nvfp4_e4m3_lut``), so 8 codes cost two ``v_perm_b32`` plus the sign bits. Code dword k of a half gives the even
+# (``index_e4m3_lut``), so 8 codes cost two ``v_perm_b32`` plus the sign bits. Code dword k of a half gives the even
 # dims (8k + 0, 2, 4, 6), then the odd ones; Q is loaded in the same order.
 #
 # The DMA is the intrinsic (``_dma``), page ids a constant-space ``s_load`` (``page_lookup``): inline-asm DMAs spilled
@@ -174,7 +174,7 @@ def compile_score_prefill(heads: int):
     def kernel(
         arg_q: fx.Int64,  # idx_q [total_q, H, 128] e4m3, rows contiguous
         arg_kv: fx.Int64,  # NVFP4 index pages [num_blocks, 128, 72] u8
-        arg_lut: fx.Int64,  # nvfp4_e4m3_lut [256] i64
+        arg_lut: fx.Int64,  # index_e4m3_lut [256] i64
         arg_score: fx.Int64,  # score [H, total_q, S] fp32 (head stride i32_hs)
         arg_bt: fx.Int64,  # block table [batch, >= max_block] i32
         arg_cu: fx.Int64,  # cu_seqlens_q [batch + 1] i32

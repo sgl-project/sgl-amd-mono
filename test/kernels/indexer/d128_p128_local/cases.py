@@ -7,7 +7,7 @@ CASES = {"split": (1536 * 128 + 4,), "independent": (1536 * 128 + 4, 129)}
 def check(lengths):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.index_decode import score_local
+    from sgl_amd_mono.minimax_m31.gfx950.verify_index import score_local
 
     from .reference import scores
 

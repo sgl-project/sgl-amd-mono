@@ -7,12 +7,12 @@ CASES = {"short": (1, 63), "uneven": (5, 515), "window": (1, 4095)}
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention import draft_verify as op
+    from sgl_amd_mono.minimax_m31.gfx950 import draft_verify
 
     from .reference import mean_values
 
     batch, length = case
-    splits = op.choose_splits(batch)
+    splits = draft_verify.choose_splits(batch)
     window = 4095
     n = batch * 7
     q = torch.zeros((n, 16, 128), dtype=torch.bfloat16, device="cuda")
@@ -41,14 +41,16 @@ def check(case):
         sm_scale=128**-0.5,
         balanced=True,
     )
-    op.draft_prefix_stage1(
+    draft_verify.draft_prefix_stage1(
         **shared,
         k_buffer=k,
         v_buffer=v,
         kv_indices=ids,
         sliding_window_size=window,
     )
-    op.draft_prefix_stage2(**shared, k_extend=ke, v_extend=ve, o_out=out, live_fp8=True)
+    draft_verify.draft_prefix_stage2(
+        **shared, k_extend=ke, v_extend=ve, o_out=out, live_fp8=True
+    )
     expected = torch.cat(
         [mean_values(p, l, window) for p, l in zip(v.split(length), ve.split(7))]
     )

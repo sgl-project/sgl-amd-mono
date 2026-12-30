@@ -11,7 +11,7 @@ from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_context import get_forward_context
 from sglang.srt.models.minimax_common.amd.minimax_m3_hip import nvfp4_layer_caches
 
-from ..ops import attention
+from ..gfx950 import qkv_insert
 from . import prepare as prepare_op
 
 SGLANG_READS = {
@@ -29,7 +29,7 @@ def prepare(cos_sin):
     """Share the prepared insert across layers with the same rotary table."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("MiniMax verification requires rotary warmup before capture")
-    op = prepare_op(attention.prepare_qkv_insert, cos_sin)
+    op = prepare_op(qkv_insert.prepare, cos_sin)
     op.warm_up()
     return op
 

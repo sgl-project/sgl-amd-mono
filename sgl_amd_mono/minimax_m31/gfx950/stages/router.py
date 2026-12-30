@@ -429,7 +429,7 @@ def router_gemm_partials(
     [split_k, m, 128] above; None outside the covered shapes and row counts.
 
     Args:
-        router_weight_lines: the gate in ``layout.router_line_layout``, used by the 1-32 row tiers when given.
+        router_weight_lines: the gate in ``router_line_layout``, used by the 1-32 row tiers when given.
     """
     m = hidden_states.shape[0]
     if (

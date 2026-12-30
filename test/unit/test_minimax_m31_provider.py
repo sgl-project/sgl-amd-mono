@@ -157,7 +157,7 @@ def test_draft_sampler_writes_sglangs_buffers_for_small_batches(kernels, monkeyp
             return out
 
     walk = Walk()
-    monkeypatch.setattr(sampler.comm, "prepare_draft_walk", lambda *args: walk)
+    monkeypatch.setattr(sampler.draft_walk, "prepare", lambda *args: walk)
     closers = []
     group = SimpleNamespace(cpu_group=None, on_destroy=closers.append)
     weight = SimpleNamespace(weight=None)

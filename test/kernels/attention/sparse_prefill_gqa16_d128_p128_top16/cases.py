@@ -7,7 +7,7 @@ CASES = {"bf16": (1537, False), "packed": (2048, True)}
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.prefill import nvfp4_sparse_prefill
+    from sgl_amd_mono.minimax_m31.gfx950.sparse_attention import nvfp4_sparse_prefill
 
     from .reference import unpack_rows
 

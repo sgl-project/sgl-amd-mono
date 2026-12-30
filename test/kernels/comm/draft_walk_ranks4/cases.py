@@ -9,7 +9,7 @@ def check(case):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops.comm import prepare_draft_walk
+    from sgl_amd_mono.minimax_m31.gfx950 import draft_walk
 
     from .reference import walk as reference
 
@@ -33,7 +33,7 @@ def check(case):
     out = torch.empty((requests, 7), dtype=torch.int64, device="cuda")
     corrected = torch.empty_like(local)
 
-    walk = prepare_draft_walk(dist.group.WORLD, key, w1, w2)
+    walk = draft_walk.prepare(dist.group.WORLD, key, w1, w2)
     assert not isinstance(walk, str), walk
     assert walk.blocker(12) is None and walk.blocker(13)
     args = (local, anchor, temperatures, offset, out, corrected)

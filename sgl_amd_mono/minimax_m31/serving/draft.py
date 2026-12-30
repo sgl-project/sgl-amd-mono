@@ -10,7 +10,7 @@ from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.runtime_context import get_spec
 
-from ..ops import comm, gemm
+from ..gfx950 import concat_gather
 from . import draft_kv, draft_layers, post_norm, prepare
 
 SGLANG_READS = {
@@ -108,14 +108,17 @@ class DraftModel(DSparkMiniMaxDraftModel):
             self._m31_fc_linear.reload(weight)
             self._m31_fc_full_w.copy_(full)
             return
-        self._m31_fc_linear = prepare(gemm.prepare_concat_linear, weight)
+        # The CPU tests import this module, and concat_linear needs AITER.
+        from ..gfx950 import concat_linear
+
+        self._m31_fc_linear = prepare(concat_linear.prepare, weight)
         self._m31_fc_linear.warm_up()
         self._m31_fc_full_w = full
         parallel = get_parallel()
         if post_norm._supported(parallel):
             tp = parallel.tp_group
             self._m31_fc_comm = prepare(
-                comm.prepare_concat_gather,
+                concat_gather.prepare,
                 self._m31_fc_linear,
                 tp.rank_in_group,
                 tp.cpu_group,

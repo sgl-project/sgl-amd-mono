@@ -9,9 +9,7 @@ def check(sizes):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops.comm.pull_slots4_host import (
-        SlotsReduceScatterComm,
-    )
+    from sgl_amd_mono.minimax_m31.gfx950.prefill_exchange import SlotsReduceScatterComm
 
     from .reference import check_row
 

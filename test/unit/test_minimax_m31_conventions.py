@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU checks for the standalone operator boundary. No device or weights needed."""
+"""CPU checks of the MiniMax M3.1 operator layout. No device or weights needed."""
 
 import ast
 import inspect
 import subprocess
 import sys
-from importlib import import_module
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -13,12 +12,25 @@ import pytest
 import torch
 
 from sgl_amd_mono.common.operators import Rows
-from sgl_amd_mono.minimax_m31.gfx950 import tables
-from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
-from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear
+from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear, tables
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "sgl_amd_mono"
+GFX950 = PACKAGE / "minimax_m31/gfx950"
+
+
+OPERATORS = set(
+    """concat_gather concat_linear draft_block draft_commit draft_verify draft_walk
+    experts lm_head mxfp8_linear prefill_exchange qkv_insert residual
+    sparse_attention verify_index vocab_gather""".split()
+)
+SUPPORT = {"launch", "tables", "warm_up"}
+STAGES = set(
+    """add attention device draft_block draft_verify draft_walk expert_common
+    expert_fused expert_gemm expert_sort index_topk lm_head mxfp8_gemm
+    prefill_exchange pull qkv_insert residual router shared_expert
+    sparse_attention verify_index""".split()
+)
 
 
 def _imports(tree, package):
@@ -30,44 +42,59 @@ def _imports(tree, package):
             yield from (f"{base}.{a.name}" for a in node.names)
 
 
-def _at_import(tree):
-    """The nodes that run when the module is imported."""
-    todo = list(tree.body)
-    while todo:
-        node = todo.pop()
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            yield node
-            todo += ast.iter_child_nodes(node)
+def test_an_operator_is_one_file_and_at_most_one_stage():
+    found = {str(p.relative_to(GFX950)) for p in GFX950.rglob("*.py")}
+    names = {"__init__", *OPERATORS, *SUPPORT, "stages/__init__"}
+    assert found == {f"{n}.py" for n in names | {f"stages/{s}" for s in STAGES}}
 
 
-def _flydsl(node):
-    if isinstance(node, ast.Import):
-        return any(a.name.split(".")[0] == "flydsl" for a in node.names)
-    return isinstance(node, ast.ImportFrom) and (node.module or "").startswith("flydsl")
+def test_package_files_hold_a_docstring_only():
+    for path in GFX950.rglob("__init__.py"):
+        (doc,) = ast.parse(path.read_text()).body
+        assert isinstance(doc, ast.Expr) and isinstance(doc.value.value, str), path
 
 
-def test_serving_prepares_every_public_operator():
-    model = PACKAGE / "minimax_m31"
-    ops = model / "ops"
-    assert [p.name for p in ops.glob("*.py")] == ["__init__.py"]
-    public = set()
-    families = {p.parent.name for p in ops.glob("*/__init__.py")} - {"common"}
-    for family in families:
-        module = import_module(f"sgl_amd_mono.minimax_m31.ops.{family}")
-        functions = {n for n, f in vars(module).items() if inspect.isfunction(f)}
-        assert functions == set(module.__all__), family
-        assert all(getattr(module, n).__doc__ for n in functions), family
-        public |= {f"{family}.{n}" for n in functions}
-    used = {
-        f"{node.value.id}.{node.attr}"
-        for path in (model / "serving").glob("*.py")
+def test_imports_go_one_way():
+    # serving, then the operators, then stages/, then the tables and launch helpers
+    package = "sgl_amd_mono.minimax_m31.gfx950"
+    models = {p.parent.name for p in PACKAGE.glob("*/__init__.py")} - {"common"}
+
+    def level(name):
+        if not name.startswith(package + "."):
+            return 0
+        first = name.removeprefix(package + ".").split(".")[0]
+        return 2 if first in OPERATORS else first == "stages"
+
+    for path in GFX950.rglob("*.py"):
+        parts = path.relative_to(ROOT).with_suffix("").parts
+        own = level(".".join(parts))
+        tree = ast.parse(path.read_text())
+        for name in _imports(tree, ".".join(parts[:-1])):
+            top, *rest = name.split(".")
+            assert top != "sglang", (path, name)
+            if top == "aiter":
+                assert rest[:3] == ["ops", "flydsl", "kernels"], (path, name)
+            if top == "sgl_amd_mono":
+                assert not {*rest[:1]} & (models - {"minimax_m31"}), (path, name)
+                assert rest[:2] != ["minimax_m31", "serving"], (path, name)
+                assert level(name) <= own, (path, name)
+
+
+def test_serving_prepares_every_operator():
+    calls = {
+        ast.unparse(node.args[0])
+        for path in (PACKAGE / "minimax_m31/serving").glob("*.py")
         for node in ast.walk(ast.parse(path.read_text()))
-        if isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id in families
-        and node.attr.startswith("prepare_")
+        if isinstance(node, ast.Call) and node.args
     }
-    assert used == public
+    for name in OPERATORS:
+        assert f"{name}.prepare" in calls, name
+        functions = {
+            node.name: node
+            for node in ast.parse((GFX950 / f"{name}.py").read_text()).body
+            if isinstance(node, ast.FunctionDef)
+        }
+        assert ast.get_docstring(functions["prepare"]), name
 
 
 def test_row_ranges_are_ordered_and_name_a_source():
@@ -80,55 +107,6 @@ def test_row_ranges_are_ordered_and_name_a_source():
     for table in found:
         assert all(r.first <= r.last and r.source for r in table)
         assert all(a.last < b.first for a, b in zip(table, table[1:]))
-
-
-def test_operator_boundaries():
-    models = {p.parent.name for p in PACKAGE.glob("*/__init__.py")} - {"common"}
-    for ops in PACKAGE.glob("*/ops"):
-        model = ops.parent.name
-        peer_imports = ("torch.distributed", f"sgl_amd_mono.{model}.ops.common.peers")
-        for path in ops.rglob("*.py"):
-            family, *inner = path.relative_to(ops).with_suffix("").parts
-            flat = not inner
-            device = len(inner) == 2 and inner[0] == "kernels"
-            assert device or len(inner) <= 1, path
-            tree = ast.parse(path.read_text())
-            package = ".".join(path.parent.relative_to(ROOT).parts)
-            local = family not in {"comm", "common"}
-            for name in _imports(tree, package):
-                top, _, module = name.partition(".")
-                assert top != "sglang", (path, name)
-                if top == "aiter":
-                    primitive = module.startswith("ops.flydsl.kernels.")
-                    assert primitive, (path, name)
-                if top == "sgl_amd_mono":
-                    assert module.split(".")[0] not in models - {model}, (path, name)
-                    if family != "comm":
-                        peer = (module + ".").startswith(f"{model}.ops.comm.")
-                        assert not peer, (path, name)
-                if local:
-                    assert not name.startswith(peer_imports), (path, name)
-            if not flat and family != "common" and not device:
-                assert not any(map(_flydsl, _at_import(tree))), f"{path}: device code"
-            if local:
-                _check_local(tree, path)
-
-
-def _check_local(tree, path):
-    forbidden = {
-        "tp_size",
-        "tp_rank",
-        "world_size",
-        "get_world_size",
-        "get_tensor_model_parallel_world_size",
-    }
-    for node in ast.walk(tree):
-        if isinstance(node, ast.arg):
-            assert node.arg not in forbidden, (path, node.lineno)
-        elif isinstance(node, ast.Attribute):
-            assert node.attr not in forbidden, (path, node.lineno)
-        elif isinstance(node, ast.Name):
-            assert node.id not in forbidden, (path, node.lineno)
 
 
 def test_references_do_not_import_the_operators():
@@ -161,22 +139,24 @@ def test_linear_blocker_uses_metadata_and_matches_entry():
             for p in inspect.signature(fn).parameters.values()
         ]
 
-    assert arguments(gemm.mxfp8_linear_blocker) == arguments(gemm.mxfp8_linear)
+    assert arguments(mxfp8_linear.mxfp8_linear_blocker) == arguments(
+        mxfp8_linear.mxfp8_linear
+    )
     x = torch.empty(3, 2048, dtype=torch.bfloat16, device="meta")
     w = torch.empty(6144, 2048, dtype=torch.float8_e4m3fn, device="meta")
     s = torch.empty(6144, 64, dtype=torch.uint8, device="meta")
-    assert gemm.mxfp8_linear_blocker(x, w, s) is None
-    assert "BF16" in gemm.mxfp8_linear_blocker(x.float(), w, s)
-    assert "scales" in gemm.mxfp8_linear_blocker(x, w, s[:, :-1])
-    assert "contiguous" in gemm.mxfp8_linear_blocker(x, w, s, out=x)
+    assert mxfp8_linear.mxfp8_linear_blocker(x, w, s) is None
+    assert "BF16" in mxfp8_linear.mxfp8_linear_blocker(x.float(), w, s)
+    assert "scales" in mxfp8_linear.mxfp8_linear_blocker(x, w, s[:, :-1])
+    assert "contiguous" in mxfp8_linear.mxfp8_linear_blocker(x, w, s, out=x)
     with pytest.raises(ValueError, match="overlap"):
-        gemm.mxfp8_linear(x, w, s, out=x)
+        mxfp8_linear.mxfp8_linear(x, w, s, out=x)
 
 
 def test_prepare_refusal_leaves_checkpoint_intact():
     w = torch.arange(256 * 128, dtype=torch.uint8).view(256, 128)
     s = torch.full((256, 4), 127, dtype=torch.uint8)
     before = w.clone(), s.clone()
-    reason = prepare_mxfp8_linear(w.view(torch.float8_e4m3fn), s, max_rows=32)
+    reason = mxfp8_linear.prepare(w.view(torch.float8_e4m3fn), s, max_rows=32)
     assert "coverage" in reason
     assert torch.equal(w, before[0]) and torch.equal(s, before[1])

@@ -3,9 +3,8 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950 import launch
+from sgl_amd_mono.minimax_m31.gfx950 import launch, verify_index
 from sgl_amd_mono.minimax_m31.gfx950.launch import score_width
-from sgl_amd_mono.minimax_m31.ops.comm import index
 
 
 def test_score_strip_width_includes_every_page():
@@ -17,17 +16,18 @@ def test_score_strip_width_includes_every_page():
 
 
 def test_verify_refuses_more_rows_than_the_exchange_holds():
-    from sgl_amd_mono.minimax_m31.ops.comm.verify_index import IndexPool
+    from sgl_amd_mono.minimax_m31.gfx950.verify_index import IndexPool
 
     pool = object.__new__(IndexPool)
     pool.bound = 1 << 21
     table = torch.empty(1, pool.bound, device="meta")
     for pool.draft_rows in (4, 8):
-        requests = index.MAX_ROWS // pool.draft_rows
+        requests = verify_index.MAX_ROWS // pool.draft_rows
         ids = torch.empty(requests + 1, device="meta")
         lengths = torch.empty((requests + 1) * pool.draft_rows, device="meta")
         assert (
-            pool.blocker(table, ids[:-1], lengths[: index.MAX_ROWS], pool.bound) is None
+            pool.blocker(table, ids[:-1], lengths[: verify_index.MAX_ROWS], pool.bound)
+            is None
         )
         assert pool.blocker(table, ids, lengths, pool.bound) is not None
 
@@ -41,7 +41,7 @@ def test_release_rank_owned_buffers_once(monkeypatch):
             table.clear()
 
     monkeypatch.setattr(launch, "release", release)
-    comm = object.__new__(index.IndexExchange)
+    comm = object.__new__(verify_index.IndexExchange)
     comm.rank, comm.group, comm.device = 0, "tp4", "cuda:0"
     comm.scores, comm.queries, comm.flags = (
         list(range(i, i + 4)) for i in range(0, 12, 4)

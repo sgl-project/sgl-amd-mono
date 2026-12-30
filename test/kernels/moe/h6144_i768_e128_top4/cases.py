@@ -31,24 +31,24 @@ def _weights(MoeWeights, SharedWeights, torch):
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.moe import chain
-    from sgl_amd_mono.minimax_m31.ops.moe.shared_expert import SharedWeights
+    from sgl_amd_mono.minimax_m31.gfx950 import experts
+    from sgl_amd_mono.minimax_m31.gfx950.experts import SharedWeights
 
     from . import reference
 
-    weights = _weights(chain.MoeWeights, SharedWeights, torch)
+    weights = _weights(experts.MoeWeights, SharedWeights, torch)
     x = torch.ones((case, 6144), device="cuda", dtype=torch.bfloat16)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        wt, ids = chain.route(x, weights)
+        wt, ids = experts.route(x, weights)
         expected, selected = reference.route(
             x, weights.router_weight, weights.correction_bias
         )
-        warm = chain.mxfp4_moe(x, weights)
+        warm = experts.mxfp4_moe(x, weights)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            actual = chain.mxfp4_moe(x, weights)
+            actual = experts.mxfp4_moe(x, weights)
         graph.replay()
         nonzero = actual.clone()
         x.zero_()

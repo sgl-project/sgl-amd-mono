@@ -6,8 +6,8 @@ from unittest.mock import Mock, call
 import pytest
 
 pytest.importorskip("flydsl")
+from sgl_amd_mono.minimax_m31.gfx950.draft_walk import MarkovTP4Walker
 from sgl_amd_mono.minimax_m31.gfx950.stages import draft_walk
-from sgl_amd_mono.minimax_m31.ops.comm.sampler_walk import MarkovTP4Walker
 
 
 def test_reset_is_collective_and_excludes_failure_record(monkeypatch):

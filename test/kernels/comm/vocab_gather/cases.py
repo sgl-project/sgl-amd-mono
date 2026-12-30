@@ -9,13 +9,13 @@ def check(case):
     import torch
     import torch.distributed as dist
 
-    from sgl_amd_mono.minimax_m31.ops.comm import prepare_vocab_gather
+    from sgl_amd_mono.minimax_m31.gfx950 import vocab_gather
 
     from .reference import table
 
     weight = table("cuda")
     local = weight.chunk(WORLD_SIZE)[dist.get_rank()].clone()
-    gather = prepare_vocab_gather(dist.group.WORLD, local)
+    gather = vocab_gather.prepare(dist.group.WORLD, local)
     assert not isinstance(gather, str), gather
     try:
         gather.warm_up()

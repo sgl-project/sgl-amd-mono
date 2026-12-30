@@ -501,36 +501,6 @@ def warmup_rows(n: int, k: int, max_rows: int, mode: str) -> list[int]:
     return sorted(starts)
 
 
-# The draft head projects five concatenated hidden states.
-HIDDEN, TAPS, OUT = 6144, 5, 1536
-
-
-class Tile(NamedTuple):
-    """One wave produces row_tiles by col_tiles 16×16 output tiles."""
-
-    waves: int
-    row_tiles: int
-    col_tiles: int
-    splits: int
-    direct: bool = False
-    lookahead: int = 1
-
-
-# MI350X, BF16 projection and sum. K boundaries fix the accumulation order.
-# Tune only the workgroup shape, tap staging and load distance.
-CONCAT = (
-    Rows(1, 56, Tile(4, 4, 3, 32, direct=True), "skip the LDS round trip"),
-    Rows(57, 64, Tile(4, 4, 3, 32), "share all 64 rows across four waves"),
-    Rows(65, 96, Tile(6, 6, 2, 32), "one 96-row block"),
-    Rows(97, 128, Tile(4, 8, 3, 32, lookahead=2), "one 128-row block"),
-    Rows(129, 192, Tile(6, 6, 2, 16), "two 96-row blocks"),
-    Rows(193, 256, Tile(4, 8, 3, 16, lookahead=2), "two 128-row blocks"),
-    Rows(257, 448, Tile(4, 4, 3, 8), "reuse taps across three column tiles"),
-    Rows(449, 512, Tile(8, 7, 2, 8, lookahead=2), "keep five row blocks in flight"),
-    Rows(513, 640, Tile(4, 4, 4, 8), "reuse each load across four column tiles"),
-    Rows(641, 1024, Tile(8, 8, 3, 8), "share tap data across eight waves"),
-    Rows(1025, 2048, Tile(8, 8, 3, 4), "four partials for long prefills"),
-)
 N, K = 50016, 6144
 
 

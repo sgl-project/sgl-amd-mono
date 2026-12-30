@@ -14,7 +14,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
 
-from ..ops import comm
+from ..gfx950 import draft_block
 from . import optional, projection
 
 SGLANG_READS = {
@@ -119,7 +119,7 @@ def install_fused_runtime(model):
     first = model.layers[0].decoder_layer
     norm = first.input_layernorm
     runtime = optional(
-        comm.prepare_draft_block,
+        draft_block.prepare,
         tp.cpu_group,
         norm.weight,
         norm.variance_epsilon,

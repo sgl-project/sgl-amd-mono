@@ -3,11 +3,11 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.ops.attention import draft_verify as op
+from sgl_amd_mono.minimax_m31.gfx950 import draft_verify
 
 
 def test_split_budget():
-    assert [op.choose_splits(n) for n in (1, 8, 9, 32, 33, 64, 112)] == [
+    assert [draft_verify.choose_splits(n) for n in (1, 8, 9, 32, 33, 64, 112)] == [
         32,
         32,
         16,
@@ -31,6 +31,6 @@ def test_prefix_scratch_width_and_format():
         l_ext=7,
         sliding_window_size=4095,
     )
-    assert op.can_serve(l_pad=8, **args) == (True, "")
-    assert not op.can_serve(l_pad=4, **args)[0]
-    assert not op.can_serve(l_pad=8, v_scale=0.5, **args)[0]
+    assert draft_verify.can_serve(l_pad=8, **args) == (True, "")
+    assert not draft_verify.can_serve(l_pad=4, **args)[0]
+    assert not draft_verify.can_serve(l_pad=8, v_scale=0.5, **args)[0]

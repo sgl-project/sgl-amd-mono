@@ -13,9 +13,7 @@ if (
     pytest.skip("gfx950 only", allow_module_level=True)
 
 from sgl_amd_mono.common.operators import gap  # noqa: E402
-from sgl_amd_mono.minimax_m31.gfx950.tables import CONCAT, HIDDEN, OUT, TAPS
-from sgl_amd_mono.minimax_m31.ops.gemm import concat_linear  # noqa: E402
-from sgl_amd_mono.minimax_m31.ops.gemm import prepare_concat_linear  # noqa: E402
+from sgl_amd_mono.minimax_m31.gfx950 import concat_linear as op  # noqa: E402
 
 
 def reference(taps, weight):
@@ -25,7 +23,7 @@ def reference(taps, weight):
 
 
 # both sides of every schedule boundary, then a call that has to be split
-EDGES = sorted({r for e in CONCAT for r in (e.first, e.last)})
+EDGES = sorted({r for e in op.SCHEDULE for r in (e.first, e.last)})
 
 
 def _integers(shape, bound, gen):
@@ -33,18 +31,18 @@ def _integers(shape, bound, gen):
     return x.to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("rows", [*EDGES, concat_linear.MAX_ROWS + 17])
+@pytest.mark.parametrize("rows", [*EDGES, op.MAX_ROWS + 17])
 def test_matches_pytorch(rows):
     gen = torch.Generator(device="cuda").manual_seed(rows)
-    weight = _integers(concat_linear.WEIGHT_SHAPE, 3, gen)
+    weight = _integers(op.WEIGHT_SHAPE, 3, gen)
     # each tap is a slice of a wider tensor, and the rows past it hold NaN
-    wide = [_integers((rows + 1, HIDDEN + 8), 3, gen) for _ in range(TAPS)]
+    wide = [_integers((rows + 1, op.HIDDEN + 8), 3, gen) for _ in range(op.TAPS)]
     for x in wide:
         x[rows:] = float("nan")
-    taps = [x[:rows, :HIDDEN] for x in wide]
-    guard = torch.full((rows + 2, OUT), 7.0, dtype=torch.bfloat16, device="cuda")
+    taps = [x[:rows, : op.HIDDEN] for x in wide]
+    guard = torch.full((rows + 2, op.OUT), 7.0, dtype=torch.bfloat16, device="cuda")
 
-    linear = prepare_concat_linear(weight)
+    linear = op.prepare(weight)
     assert not isinstance(linear, str), linear
     assert linear.blocker(taps, guard[1:-1]) is None
     linear(taps, out=guard[1:-1])
@@ -56,7 +54,7 @@ def test_matches_pytorch(rows):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         linear(taps, out=out)
-    weight = _integers(concat_linear.WEIGHT_SHAPE, 3, gen)
+    weight = _integers(op.WEIGHT_SHAPE, 3, gen)
     linear.reload(weight)
     graph.replay()
     assert torch.equal(out, reference(taps, weight))
@@ -67,17 +65,15 @@ def _taps(rows, **kw):
 
 
 def test_output_cannot_overwrite_a_later_chunk():
-    n = concat_linear.MAX_ROWS + 1
-    weight = torch.zeros(
-        concat_linear.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda"
-    )
+    n = op.MAX_ROWS + 1
+    weight = torch.zeros(op.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda")
     weight[0, 0] = 1
-    linear = prepare_concat_linear(weight)
-    buf = weight.new_zeros(n * (HIDDEN + OUT))
-    tap = buf[: n * HIDDEN].view(n, HIDDEN)
+    linear = op.prepare(weight)
+    buf = weight.new_zeros(n * (op.HIDDEN + op.OUT))
+    tap = buf[: n * op.HIDDEN].view(n, op.HIDDEN)
     tap[-1, 0] = 1
-    taps = [tap] * TAPS
-    out = buf.narrow(0, concat_linear.MAX_ROWS * HIDDEN, n * OUT).view(n, OUT)
+    taps = [tap] * op.TAPS
+    out = buf.narrow(0, op.MAX_ROWS * op.HIDDEN, n * op.OUT).view(n, op.OUT)
     assert linear.blocker(taps, out) == "out overlaps tap 0"
     with pytest.raises(ValueError, match="overlaps"):
         linear(taps, out)
@@ -87,33 +83,37 @@ def test_output_cannot_overwrite_a_later_chunk():
 
 def test_preserves_split_order():
     # Combining the last two terms separately rounds the unit away in FP32.
-    weight = torch.zeros(
-        concat_linear.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda"
-    )
+    weight = torch.zeros(op.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda")
     weight[:, 0] = 2**26
     weight[:, 1920] = -(2**26)
     weight[:, 1952] = 1
-    tap = weight.new_ones((257, HIDDEN))
-    linear = prepare_concat_linear(weight)
-    assert (linear([tap] * TAPS) == 1).all()
+    tap = weight.new_ones((257, op.HIDDEN))
+    linear = op.prepare(weight)
+    assert (linear([tap] * op.TAPS) == 1).all()
 
 
 def test_serves_every_row_count():
-    assert gap(CONCAT, concat_linear.MAX_ROWS) is None
+    assert gap(op.SCHEDULE, op.MAX_ROWS) is None
 
 
 def test_refuses_a_weight_without_touching_it():
     weight = torch.ones(1536, 30720)
-    assert "bf16" in prepare_concat_linear(weight)
-    assert "30720" in prepare_concat_linear(weight[:, 1:].bfloat16())
+    assert "bf16" in op.prepare(weight)
+    assert "30720" in op.prepare(weight[:, 1:].bfloat16())
     assert (weight == 1).all()
 
 
+def test_warm_up_and_empty_batch():
+    weight = torch.zeros(op.WEIGHT_SHAPE, dtype=torch.bfloat16, device="cuda")
+    linear = op.prepare(weight)
+    linear.warm_up()
+    out = linear(_taps(0, device="cuda"))
+    assert out.shape == (0, op.OUT) and out.dtype == torch.bfloat16
+
+
 def test_says_why_a_call_cannot_run():
-    linear = prepare_concat_linear(
-        torch.empty(1536, 30720, dtype=torch.bfloat16, device="meta")
-    )
-    assert isinstance(linear, concat_linear.ConcatLinear)
+    linear = op.prepare(torch.empty(1536, 30720, dtype=torch.bfloat16, device="meta"))
+    assert isinstance(linear, op.ConcatLinear)
     taps = _taps(3, device="meta")
     out = torch.empty(3, 1536, dtype=torch.bfloat16, device="meta")
     assert linear.blocker(taps) is None and linear.blocker(taps, out) is None
@@ -124,6 +124,10 @@ def test_says_why_a_call_cannot_run():
     assert "contiguous" in linear.blocker(taps, _wide(3, 6144)[0][:, :1536])
     with pytest.raises(ValueError, match="4 taps"):
         linear(taps[:4])
+    with pytest.raises(ValueError, match="meta"):
+        linear.warm_up()
+    with pytest.raises(ValueError, match="meta"):
+        linear(taps)
 
 
 def _wide(rows, width):
