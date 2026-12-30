@@ -85,6 +85,8 @@ def _alloc_uncached(nbytes: int) -> int:
         "hipExtMallocWithFlags",
     )
     _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
+    if ptr.value is None:
+        raise RuntimeError("hipExtMallocWithFlags returned a null pointer")
     return int(ptr.value)
 
 
@@ -107,6 +109,8 @@ def _open(handle: bytes) -> int:
         ),
         "hipIpcOpenMemHandle",
     )
+    if out.value is None:
+        raise RuntimeError("hipIpcOpenMemHandle returned a null pointer")
     return int(out.value)
 
 
