@@ -6,14 +6,13 @@ per kernel), their precompile, and one call per launch with its outputs."""
 
 from __future__ import annotations
 
-import inspect
-import os
 from typing import Optional
 
 import msgspec
 import torch
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.precompile import compile_only
 
 from . import dense_ffn as D
 from . import dense_gdn as K
@@ -54,37 +53,6 @@ class DenseGdnState(msgspec.Struct, frozen=True):
 
     conv_state: torch.Tensor  # bf16 [slots, conv, CONV_W - 1]
     rstate: torch.Tensor  # f32 [slots, nv, HD, HD]
-
-
-def compile_only(launch) -> None:
-    """Compile a FlyDSL launch into its caches without running it."""
-    from flydsl.utils.env import CompileEnvManager
-
-    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
-    env = CompileEnvManager.options["compile_only"].env_var
-    old = os.environ.get(env)
-    os.environ[env] = "1"
-    try:
-        launch(*([0] * len(names)), stream=torch.cuda.current_stream())
-    finally:
-        if old is None:
-            os.environ.pop(env, None)
-        else:
-            os.environ[env] = old
-
-
-def ensure_writable_flydsl_cache() -> None:
-    """Point FlyDSL's disk cache at ~/.flydsl/cache when the configured one is
-    missing or read-only."""
-    path = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if path:
-        try:
-            os.makedirs(path, exist_ok=True)
-            if os.access(path, os.W_OK):
-                return
-        except OSError:
-            pass
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = os.path.expanduser("~/.flydsl/cache")
 
 
 class DenseRuntime:

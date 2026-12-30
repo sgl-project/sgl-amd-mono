@@ -358,6 +358,7 @@ def _build(model, hf_config, ctx: BuildContext) -> _Built:
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.common import guard
+    from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 
     from .gfx950 import runner as R
     from .gfx950 import weights as W
@@ -369,7 +370,7 @@ def _build(model, hf_config, ctx: BuildContext) -> _Built:
     gdn_layers = [i for i, layer in enumerate(layers) if W.is_gdn(layer)]
     fault_site, fault_after = guard.fault_injection(rank) or (0, 0)
     cap = TP_MAX_ROWS[tp]
-    R.ensure_writable_flydsl_cache()
+    ensure_writable_flydsl_cache()
     rt = R.DenseRuntime(
         tp=tp,
         max_rows=cap,
