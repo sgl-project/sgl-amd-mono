@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 from typing import Optional
 
 import msgspec
@@ -57,6 +56,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53.config import HF_CONFIG
 
@@ -473,7 +473,7 @@ class _Built:
         # the launch widths built, and the rows a step runs on them at most
         self.widths = tuple(sorted({w for w, _ in runtimes}))
         self.max_rows = self.widths[-1]
-        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check_layers = check_enabled()
         self.cos, self.sin = cos, sin
         self.steps, self.ids = {}, {}
         i32, i64 = torch.int32, torch.int64

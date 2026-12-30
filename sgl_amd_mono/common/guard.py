@@ -30,7 +30,6 @@ peer buffer: rank r writes word r of every rank's flags, its own too.
 """
 
 import contextlib
-import os
 from typing import Optional
 
 import flydsl.expr as fx
@@ -38,17 +37,14 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.ops import (
-    CM_DEV,
-    CM_SYS,
-)
+from sgl_amd_mono.common.hooks import CLOCK_HZ as CLOCK_HZ
+from sgl_amd_mono.common.hooks import MAX_DEADLINE_TICKS as MAX_DEADLINE_TICKS
+from sgl_amd_mono.common.hooks import TICK_SHIFT as TICK_SHIFT
+from sgl_amd_mono.common.hooks import deadline_ticks as deadline_ticks
+from sgl_amd_mono.common.hooks import fault_injection as fault_injection
+from sgl_amd_mono.common.ops import CM_DEV, CM_SYS
 from sgl_amd_mono.common.ops import clock as clock
-from sgl_amd_mono.common.ops import (
-    global_ptr,
-    load_ptr64,
-    rsrc,
-    wait_vmem,
-)
+from sgl_amd_mono.common.ops import global_ptr, load_ptr64, rsrc, wait_vmem
 
 GUARD_DEADLINE = 1  # int64 at words 1-2
 ERR_DEADLINE = 3
@@ -59,34 +55,6 @@ GUARD_WORDS = 8  # the epoch buffer's words before the per-CTA marks
 
 FLAG_WORDS = 8  # one a rank; TP 8 at most
 FLAG_BYTES = 256  # the peer buffer's flags region, padded to a cache line pair
-
-CLOCK_HZ = 100_000_000  # ops.clock: the constant 100 MHz reference clock
-# a wait's check compares time in 2**TICK_SHIFT ticks (2.56 us), as 32-bit scalars
-TICK_SHIFT = 8
-# a longer deadline wraps in that check, and a wait fails at its first check
-MAX_DEADLINE_TICKS = (1 << 31 << TICK_SHIFT) - 1
-
-
-def deadline_ticks(seconds: float) -> int:
-    ticks = int(seconds * CLOCK_HZ)
-    if ticks > MAX_DEADLINE_TICKS:
-        raise ValueError(
-            f"a {seconds} s wait deadline does not fit the wait's 32-bit check; "
-            f"use at most {MAX_DEADLINE_TICKS // CLOCK_HZ} s"
-        )
-    return ticks
-
-
-def fault_injection(rank: int) -> Optional[tuple[int, int]]:
-    """This rank's test fault injection from ``SGLANG_AMD_MONO_FAULT_INJECT``
-    (``rank:site[:after]``): (site, after), or None.
-
-    Once ``after`` launches have run, the wait at ``site`` stalls until it times out."""
-    spec = os.environ.get("SGLANG_AMD_MONO_FAULT_INJECT", "")
-    if not spec:
-        return None
-    r, site, after = (spec.split(":") + ["0", "0"])[:3]
-    return (int(site or 0), int(after or 0)) if int(r) == rank else None
 
 
 def stop_launch():

@@ -45,12 +45,15 @@ class TestCheckEnvVars(unittest.TestCase):
                 baseline_path=base_path,
             )
 
-    def test_allows_shared_hooks_and_rejects_new_env_reads(self):
+    def test_allows_shared_hooks_only_in_common_and_rejects_raw_model_reads(self):
         errors = self._run(
             {
+                "sgl_amd_mono/common/hooks.py": (
+                    'import os\nok = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"\n'
+                ),
                 "sgl_amd_mono/foo/spec.py": (
                     "import os\n"
-                    'ok = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"\n'
+                    'bad0 = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"\n'
                     'bad1 = os.environ.get("SGLANG_DISABLE_FOO")\n'
                     'bad2 = os.getenv("SGLANG_AMD_MONO_NEW_KNOB")\n'
                     'bad3 = "SGL_LEGACY" in os.environ\n'
@@ -58,9 +61,10 @@ class TestCheckEnvVars(unittest.TestCase):
             },
             {"reads": {}, "writes": {}},
         )
-        self.assertEqual(len(errors), 3)
+        self.assertEqual(len(errors), 4)
         joined = "\n".join(errors)
-        self.assertNotIn("SGLANG_AMD_MONO_CHECK", joined)
+        self.assertNotIn("sgl_amd_mono/common/hooks.py", joined)
+        self.assertIn("sgl_amd_mono/foo/spec.py:2 -> 'SGLANG_AMD_MONO_CHECK'", joined)
         self.assertIn("SGLANG_DISABLE_FOO", joined)
         self.assertIn("SGLANG_AMD_MONO_NEW_KNOB", joined)
         self.assertIn("SGL_LEGACY", joined)

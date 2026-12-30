@@ -69,6 +69,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.kimi_k3.config import (
     CORE,
@@ -1762,7 +1763,7 @@ class _Built:
         self._k1_state, self._k1_engaged = None, []
         # Read once: _core asks this for every layer of every step, and a
         # served step must not pay for a check that is off.
-        self._check = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self._check = check_enabled()
         # The conv windows waiting for finish(), under that flag only.
         self._check_handoff = []
         self._shim = _LanguageModelShim(self)

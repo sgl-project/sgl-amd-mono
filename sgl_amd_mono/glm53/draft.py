@@ -63,6 +63,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53 import spec as target
 from sgl_amd_mono.glm53.gfx950.config import HIDDEN
@@ -243,7 +244,7 @@ class _Draft:
         self.max_decode = self.decode_widths[-1]
         self.extend_rows = _tokens_per_request(lm)
         self.rejection_sampling = bool(get_spec().speculative_use_rejection_sampling)
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check = check_enabled()
         self.fault = os.environ.get(FAULT_ENV, "")
         if self.fault:
             logger.warning("monokernel %s: test fault %r is on", SPEC.name, self.fault)

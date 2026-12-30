@@ -98,6 +98,9 @@ from typing import Callable
 
 import torch
 
+from sgl_amd_mono.common.hooks import CHECK_ENV
+from sgl_amd_mono.common.hooks import FAULT_INJECT_ENV as FAULT_ENV
+from sgl_amd_mono.common.hooks import TIMELINE_ENV, check_enabled, timeline_enabled
 from sgl_amd_mono.deepseek_v4 import layer_state
 from sgl_amd_mono.deepseek_v4.gfx950.entry import TOKENS
 from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
@@ -105,9 +108,6 @@ from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
 logger = logging.getLogger(__name__)
 
 NAME = "deepseek_v4_hip"
-# The repository's check hook (set to 1): every eager call of a served layer is held
-# against the layer's own forward, not its first alone
-CHECK_ENV = "SGLANG_AMD_MONO_CHECK"
 # A cross-layer launch (a post launch that runs the next layer's pre) carries its own
 # check that every rank launched the same kernel of the family: the one check that
 # sees, on the device, a rank that replays another graph than the rest (the glue's
@@ -209,13 +209,6 @@ ROUTED_ROWS_STRICT = 0.5
 # is hc_pre alone; ``builds_next_pre(rows)``: a post launch that runs the next layer's
 # pre): the build does not ask for it, and says so
 HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.span.layer_host"
-# The repository's timeline hook (set to 1): the spans are built with their timeline (the
-# assembler's: stamps into a ring of the last 64 launches of each family), which
-# ``span_host.dump_timelines`` writes out
-TIMELINE_ENV = "SGLANG_AMD_MONO_TIMELINE"
-# The repository's fault-injection hook (the template reads it where it builds a
-# launch that waits on the ranks: gfx950/span/span_runtime.py)
-FAULT_ENV = "SGLANG_AMD_MONO_FAULT_INJECT"
 # the repository's hooks this model reads: what a rank's line of what it serves
 # lists (any other variable of the package -- its cache directory, its compiler --
 # is a server's own setting and changes no launch)
@@ -362,7 +355,7 @@ class SpanKey:
 def check_mode() -> str:
     """``every`` under the repository's check hook (every eager call of a served layer
     against its own forward), else ``first`` (each layer's first eager call)."""
-    return "every" if os.environ.get(CHECK_ENV) == "1" else "first"
+    return "every" if check_enabled() else "first"
 
 
 def decode_graphs() -> bool:
@@ -2868,7 +2861,7 @@ def build(model, hf_config, ctx) -> Built:
     step = Step()
     stats = {b: LayerStats() for b in batches}
     hosts, missing = {}, {}
-    timeline = os.environ.get(TIMELINE_ENV) == "1"
+    timeline = timeline_enabled()
 
     def key_of(i, b, preset):
         return SpanKey(

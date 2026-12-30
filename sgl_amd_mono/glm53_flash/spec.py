@@ -32,7 +32,6 @@ launches' widths; the one a server does not run hands its steps to SGLang's forw
 from __future__ import annotations
 
 import importlib.util
-import os
 
 import msgspec
 import torch
@@ -56,6 +55,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import wide, wide_spec
 from sgl_amd_mono.glm53_flash.config import checkpoint_reasons
@@ -516,9 +516,7 @@ class _Built:
         # a step's rows a request: the verify step's draft tokens with MTP, else 1
         self.verify, self.max_position = verify, max_position
         # the launch checks run SGLang's decode layer: decode steps only
-        self.check_layers = (
-            os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and verify == 1
-        )
+        self.check_layers = check_enabled() and verify == 1
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
         n = max(WIDTHS)

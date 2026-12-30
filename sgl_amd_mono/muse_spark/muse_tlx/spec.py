@@ -50,6 +50,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.muse_spark.config import HF_CONFIG, TP
 from sgl_amd_mono.muse_spark.muse_tlx import check
@@ -371,7 +372,7 @@ class _TlxBuilt:
     def __init__(self, lm, runner, original):
         self.lm, self.model, self.runner = lm, lm.model.language_model, runner
         self.original = original  # the model class's own forward, for other steps
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
         self._bound = False
 
     def forward(

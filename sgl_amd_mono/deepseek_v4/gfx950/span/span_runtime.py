@@ -19,7 +19,6 @@ Host side: ``FamilyState`` (a family's epoch buffer, scratch, peer buffer, timel
 from __future__ import annotations
 
 import contextlib
-import os
 import random
 
 import flydsl.compiler as flyc
@@ -31,6 +30,7 @@ from flydsl.expr.typing import T
 
 from sgl_amd_mono.common import guard as _guard
 from sgl_amd_mono.common import sync as _sync
+from sgl_amd_mono.common.hooks import parse_fault_injection
 from sgl_amd_mono.common.ops import CM_DEV, clock, fresh, rsrc, uniform, wait_vmem
 
 from . import span_plan as LA
@@ -79,15 +79,10 @@ def current_trace():
 
 
 def fault_spec():
-    """The test fault injection of a span launch from ``SGLANG_AMD_MONO_FAULT_INJECT`` (``rank:site[:after]``, as
-    ``common.guard.fault_injection`` reads it): (rank, site, after), or None. A span's kernel is one build for
-    every rank (the rank is a kernel argument), so the stall is in every rank's kernel and armed on ``rank`` alone,
-    once ``after`` launches of the family have run."""
-    spec = os.environ.get("SGLANG_AMD_MONO_FAULT_INJECT", "")
-    if not spec:
-        return None
-    r, site, after = (spec.split(":") + ["0", "0"])[:3]
-    return (int(r), int(site or 0), int(after or 0))
+    """Parse ``SGLANG_AMD_MONO_FAULT_INJECT`` into ``(rank, site, after)`` or None.
+
+    A span kernel is built once for all ranks and armed at runtime on ``rank``."""
+    return parse_fault_injection()
 
 
 # a build constant (in the key and the kernel's name): serving never sets it

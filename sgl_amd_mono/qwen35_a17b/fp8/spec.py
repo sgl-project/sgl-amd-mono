@@ -19,7 +19,6 @@ declare, keep the standard forward.
 from __future__ import annotations
 
 import importlib.util
-import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -45,6 +44,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.qwen35_a17b.fp8.gfx950.layout import (
     BLOCK,
@@ -381,7 +381,7 @@ class _Built:
         self.model = model
         self.runtime = runtime
         self.layout = layout
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,
