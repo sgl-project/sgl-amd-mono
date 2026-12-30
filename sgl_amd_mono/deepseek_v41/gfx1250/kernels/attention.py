@@ -1819,17 +1819,25 @@ def _kg_rows2(c, t, r0, s0, sm, o, RPC, TR):
             tok = fx.min(tok, I32(TR - 1))
         first = hx.gload(c["kmeta"] + i64(tok * KMETA) * 4, I32)
         count = hx.gload(c["kmeta"] + i64(tok * KMETA + 1) * 4, I32)
-        base = hx.gload(c["kmeta"] + i64(tok * KMETA + 3) * 4, I32)
+        if fx.const_expr(kv_rec_of(c)):
+            count = fx.min(count, I32(KG_WIN))
+        else:
+            base = hx.gload(c["kmeta"] + i64(tok * KMETA + 3) * 4, I32)
         nsel = fx.min(fx.max(hx.gload(c["knsel"] + i64(tok) * 4, I32), I32(0)), I32(KG_TOPK))
         kvl = nsel + count
         key = fx.min((s0 + bk) * KC + tb % KC, kvl - 1)
         picked = key < nsel
         selr = hx.gload(c["ksel"] + i64(tok * KG_TOPK + fx.min(key, I32(KG_TOPK - 1))) * 4, I32)
-        win = base + c["kring_off"] + (first + key - nsel) % KG_RING
-        if fx.const_expr(kv_fp4_of(c)):
+        if fx.const_expr(kv_rec_of(c)):   # (the serving caches: _kg_rows' tagged records)
+            win = win_slot(c, hx.gload(c["kmeta"] + i64(tok * KMETA + 2) * 4, I32), fx.max(first + key - nsel, I32(0)))
+            tag = picked.select(fx.max(selr, I32(0)) * 2, win * 2 + 1)
+            hx.lstore(sm + o["ids"] + t * 4, (kvl > I32(0)).select(tag, I32(1)))
+        elif fx.const_expr(kv_fp4_of(c)):
+            win = base + c["kring_off"] + (first + key - nsel) % KG_RING
             tag = picked.select(selr * 2, win * 2 + 1)
             hx.lstore(sm + o["ids"] + t * 4, (kvl > I32(0)).select(tag, I32(1)))
         else:
+            win = base + c["kring_off"] + (first + key - nsel) % KG_RING
             hx.lstore(sm + o["ids"] + t * 4, picked.select(selr, win))
         if t % KC == 0:
             if bk == 0:
@@ -2429,8 +2437,8 @@ def _stage_D_pass(c, g=0):
     pon, poff = _d1p_sw(c)
     dmon_, dmoff_ = _d1m_sw(c)
     D1E = d_geom(TR, c["dg"])["D1E"] and kv_fp4_of(c)   # (d1e compiled in: FP4 KV; the lflags switch 32 picks at run time)
-    if fx.const_expr(kv_rec_of(c) and (D1P or D1E)):   # (their key ids are the product's pool rows: _kg_rows2 / _kg_rows_p1)
-        raise ValueError("vLLM's caches: D's one-block key ids only (a step of up to 30 rows)")
+    if fx.const_expr(kv_rec_of(c) and D1E):   # (its pass-1 key ids are the product's pool rows: _kg_rows_p1)
+        raise ValueError("the serving caches: no early pass-0 merge (d1e)")
     d1eon_, d1eoff_ = _d1e_sw(c)
     g0_ = g == 0   # (d1m) before the softmax's `for g in range_constexpr(5)` rebinds g
     D1P_NOPF, D1P_NOHOIST = _d1p_diag(c)   # (d1p diagnostics: the build's d1p_nopf / d1p_nohoist through c)

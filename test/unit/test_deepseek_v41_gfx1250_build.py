@@ -58,6 +58,30 @@ def test_the_step_builds_for_gfx1250_wave32(part):
     )
 
 
+@pytest.mark.skipif(D.TP != 4, reason="TP8 serves one request a step")
+@pytest.mark.parametrize("part,requests", [("target", 10), ("draft", 12)])
+def test_the_two_block_attention_builds_on_the_serving_caches(part, requests):
+    """60 target and 60 draft rows: attention D runs both key blocks of a CTA on one row
+    cluster (the width plan's ``d1p_rows``)."""
+    trd = C.SPEC_TOKENS * requests
+    rows = C.ROWS_PER_REQ * requests if part == "target" else trd
+    assert rows in step.WP.KNOB["d1p_rows"].default
+    launch, _ = step.build(
+        C.ROWS_PER_REQ * requests,
+        0,
+        part=part,
+        sources=step.SOURCES,
+        NL=C.NL,
+        ndr=C.NDR,
+        trd=trd,
+        kv_rec="fp8",
+        index_fp4=True,
+    )
+    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+    (elf,) = launcher_code_objects(launch)
+    assert Q.code_object_target(elf) == (C.ARCH, 32)
+
+
 def test_the_preparation_launch_compiles():
     """3 ratio-2 state rings, 4-grams over a 3-token lookback window."""
     launch = prep.build(

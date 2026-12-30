@@ -18,7 +18,7 @@ from sgl_amd_mono.deepseek_v41.gfx1250 import dspark_runtime as DR  # noqa: E402
 from sgl_amd_mono.deepseek_v41.gfx1250 import inputs as I  # noqa: E402
 
 ROWS = DR.ROWS
-PAGE, PAGES, BLOCK, DEPTH, SLOTS = 16, 40, 8, 3, 12
+PAGE, PAGES, BLOCK, DEPTH, SLOTS = 16, 40, 8, 3, 20
 
 
 def _batch(n, seed, relay):
@@ -129,7 +129,7 @@ def compare(cases):
 
 CASES = [
     (n, 100 * n + k, bool(k & 1), bool(k & 2))
-    for n in (1, 2, 3, 5, 8)
+    for n in (1, 2, 3, 5, 8, 16)
     for k in range(4)
 ]
 
@@ -140,7 +140,7 @@ def test_a_batch_writes_what_its_requests_write_alone():
 
 
 def test_widths():
-    assert config.MAX_REQUESTS == (8 if config.TP == 4 else 1)
+    assert config.MAX_REQUESTS == (16 if config.TP == 4 else 1)
     assert config.WIDTHS == tuple(6 * n for n in range(1, config.MAX_REQUESTS + 1))
     assert all(
         config.step_rows_served(6 * n, n) for n in range(1, config.MAX_REQUESTS + 1)

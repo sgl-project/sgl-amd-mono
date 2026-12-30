@@ -3,7 +3,7 @@
 # Ported from ROCm/ATOM e136fee24 (pull request 4540): atom/models/deepseek_v41/mono/gfx1250/kernels/dims.py
 """The step kernel's model and deployment dimensions, defined once (every kernel module takes its sizes from here).
 
-DeepSeek-V4.1-Flash, TP over ``TP`` ranks (the one place it is set, from the serving config's tensor_parallel_size: 4 or 8), DSpark with 5 draft tokens, at most 8 requests a step. Per-rank widths are the model's over
+DeepSeek-V4.1-Flash, TP over ``TP`` ranks (the one place it is set, from the serving config's tensor_parallel_size: 4 or 8), DSpark with 5 draft tokens, at most 16 requests a step. Per-rank widths are the model's over
 TP; the step's row counts are capacities (a build's actual rows, 6 a request, are its TR).
 """
 
@@ -90,7 +90,7 @@ MOE_IPAD = -(-MOE_I // MOE_PAD_ALIGN) * MOE_PAD_ALIGN  # MOE_I as the production
 VR = VOCAB // TP  # vocab rows a rank (TP4: 32320)
 # The widest step the serving config builds, in target rows (6 a request): the single source of every row-count-dependent size (receive buffer slices and tail, LDS
 # regions, scratch, flag areas, the request tables). A build with SERVE_MAX_ROWS <= 48 (8 requests) keeps every constant at its c1 value; rows.py and the kernels import it.
-SERVE_MAX_ROWS_DEFAULT = 96   # (vLLM port) the c16 layout; the runner serves one request a step
+SERVE_MAX_ROWS_DEFAULT = 96   # (vLLM port) the c16 layout: config.MAX_REQUESTS at TP4
 
 
 def _serve_max_rows() -> int:

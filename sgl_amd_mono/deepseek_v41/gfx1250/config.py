@@ -11,7 +11,7 @@ deployment cannot run it.
 
 DeepSeek-V4.1-Flash at TP4 (one host) or TP8 (one host, or two 4-GPU hosts of one
 UALink pod, whose ranks map each other's receive buffers through HIP fabric handles),
-1 .. 8 requests a step at TP4 and one at TP8, with DSpark and 5 draft tokens
+1 .. 16 requests a step at TP4 and one at TP8, with DSpark and 5 draft tokens
 (a verify of 6 rows a request), contexts up to 1M tokens, SGLang's KVLayout.V4 caches with
 the split FP4 index-K pages. Refusals, each a list of reasons or None:
 
@@ -36,9 +36,9 @@ TP_SIZES = (4, 8)
 them for its TP group's size, ``TP``."""
 SPEC_TOKENS = D.DSPARK_W
 ROWS_PER_REQ = D.ROWS_PER_REQ
-MAX_REQUESTS = 8 if TP == 4 else 1  # TP8 over two hosts: checked at one request only
-"""Requests a step: a launch is built for each count 1 .. `MAX_REQUESTS` (the
-buffers' capacity, `dims.MAX_REQ`, is wider); a wider batch runs SGLang's path."""
+MAX_REQUESTS = 16 if TP == 4 else 1  # TP8 over two hosts: checked at one request only
+"""Requests a step: a launch is built for each count 1 .. `MAX_REQUESTS` (at
+most the buffers' capacity, `dims.MAX_REQ`); a wider batch runs SGLang's path."""
 WIDTHS = tuple(n * ROWS_PER_REQ for n in range(1, MAX_REQUESTS + 1))
 MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = D.LAYERS, D.DRAFT_LAYERS
