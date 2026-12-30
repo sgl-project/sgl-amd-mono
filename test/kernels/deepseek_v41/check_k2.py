@@ -34,6 +34,7 @@ SWA_BLOCK, COMP_BLOCK = 64, 128
 SWA_PAGES, COMP_PAGES = 48, 32
 POSITIONS = 4096
 WIDTHS = SPEC.devices["gfx950"].widths
+SKEWED_EXPERTS = 6  # --skewed: the experts every row picks (the target's top-k)
 
 
 def page_bytes(block):
@@ -194,6 +195,13 @@ def main():
     ap.add_argument("--widths", default="", help="comma-separated widths to run")
     # K2 reads wo_b in aiter's (16, 16) preshuffle; the references keep row-major
     ap.add_argument("--shuffled", action="store_true")
+    # the generic builds where the tuned ones apply (the runner's ``generic``), and each
+    # width's outputs saved for the bitwise generic-against-tuned comparison
+    ap.add_argument("--generic", action="store_true")
+    ap.add_argument("--dump", default="", help="directory for each rank's outputs")
+    # every row routed to the same top-k experts (their router bias raised): each holds
+    # every row, so a pipelined down round outgrows its LDS block and reads MID directly
+    ap.add_argument("--skewed", action="store_true")
     args = ap.parse_args()
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(rank)
@@ -214,11 +222,15 @@ def main():
 
     d = Dims(tp)
     w, _, _ = make_weights(tp, rank, dev)
+    if args.skewed:
+        w["bias"][:SKEWED_EXPERTS] += 4.0
     mw = mono_weights(w)
     mw.check(tp)
     if args.timeline:  # the runner builds its launches with stage marks
         os.environ["SGLANG_AMD_MONO_TIMELINE"] = "1"
-    runner = DSV41MonoRunner(tp, rank, cpu, dev, shuffled=args.shuffled)
+    runner = DSV41MonoRunner(
+        tp, rank, cpu, dev, shuffled=args.shuffled, generic=args.generic
+    )
 
     # the KV caches are alike on every rank; the heads, wo_a and wo_b are this rank's
     gc = torch.Generator(device=dev).manual_seed(5)
@@ -254,7 +266,7 @@ def main():
     )
     aw.check(d)
 
-    fails, steps = [], []
+    fails, steps, dump = [], [], {}
     widths = tuple(int(w) for w in args.widths.split(",")) if args.widths else WIDTHS
     for M in widths:
         # alike on every rank: the step's metadata
@@ -281,7 +293,9 @@ def main():
             torch.cuda.synchronize()
             if rank == 0:
                 print(k2_timeline(M, runner.timeline(M).cpu()), flush=True)
-        lay, sc = scratch_layout(M, tp, **runner.route_at(M)), runner.scratch(M)
+        tuned = runner.tuned(M)
+        lay = scratch_layout(M, tp, tuned=tuned, **runner.route_at(M))
+        sc = runner.scratch(M)
         live = torch.tensor([t not in pad for t in range(M)], device=dev)
         # XO: the attention, combine and inverse RoPE
         o = lay["xo"][0]
@@ -325,6 +339,11 @@ def main():
             "ffn stages": same,
         }
         outs = (out, res_o, post_o, comb_o, pre_o)
+        if args.dump:
+            for name, t in zip(("out", "res", "post", "comb", "pre"), outs):
+                dump[f"M{M}:{name}"] = t.cpu()
+            dump[f"M{M}:xo"], dump[f"M{M}:x8b"] = xo.cpu(), x8b.cpu()
+            dump[f"M{M}:partial"] = own.cpu()
         # an index source's K2 builds the table from K1's slots and top-k: same table and outputs
         slot, keys = source_keys(M, lists, dev)
         runner.kt.fill_(-7)
@@ -348,6 +367,9 @@ def main():
             pair.append(runner.k2(aw, mw, M, pos, swa_raw, SWA_BLOCK, comp, COMP_BLOCK))
         torch.cuda.synchronize()
         checks["window only"] = all(torch.equal(a, b) for a, b in zip(*pair))
+        if args.dump:
+            for name, t in zip(("out", "res", "post", "comb", "pre"), pair[1]):
+                dump[f"M{M}:window:{name}"] = t.cpu()
         if token_par(M, tp):
             # token parallel: this rank's rows of every output, bit for bit
             n = M // tp
@@ -454,6 +476,9 @@ def main():
               f"{bad_replays} mismatching checks", flush=True)  # fmt: skip
     if bad_replays:
         fails.append("replay")
+    if args.dump:
+        os.makedirs(args.dump, exist_ok=True)
+        torch.save(dump, os.path.join(args.dump, f"k2_rank{rank}.pt"))
     finish(fails, dev)
 
 
