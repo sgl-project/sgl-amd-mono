@@ -322,11 +322,16 @@ def conv_silu(z):
 
 def tl_exp_fma(x):
     """``tl.exp`` as the stock decode kernel's code computes it: llvm.exp2's
-    range scaling (x < -126: +64, then 2^-64) contracted with x * log2(e)."""
-    small = x * fx.Float32(LOG2E) < fx.Float32(-126.0)
-    arg = fmath.fma(
-        x, fx.Float32(LOG2E), small.select(fx.Float32(64.0), fx.Float32(0.0))
-    )
+    range scaling (x * log2(e) < -126: +64, then 2^-64), the +64 contracted
+    with x * log2(e) up to Triton 3.8, added to the rounded product from 3.9
+    (``D.CONTRACT_EXP_LOG``)."""
+    t = x * fx.Float32(LOG2E)
+    small = t < fx.Float32(-126.0)
+    off = small.select(fx.Float32(64.0), fx.Float32(0.0))
+    if D.CONTRACT_EXP_LOG:
+        arg = fmath.fma(x, fx.Float32(LOG2E), off)
+    else:
+        arg = t + off
     return _ldexp(
         _llvm_f32("llvm.amdgcn.exp2.f32", arg), small.select(fx.Int32(-64), fx.Int32(0))
     )
@@ -334,7 +339,8 @@ def tl_exp_fma(x):
 
 def tl_log_fma(y):
     """``tl.log`` as the stock decode kernel's code computes it: llvm.log's
-    expansion (v_log_f32 times an extended ln 2) with its last add contracted."""
+    expansion (v_log_f32 times an extended ln 2), its last add contracted up to
+    Triton 3.8, hi + lo from 3.9 (``D.CONTRACT_EXP_LOG``)."""
     small = y < fx.Float32(F32_TINY)
     r = _llvm_f32(
         "llvm.amdgcn.log.f32", _ldexp(y, small.select(fx.Int32(32), fx.Int32(0)))
@@ -342,7 +348,10 @@ def tl_log_fma(y):
     hi = r * fx.Float32(LN2_HI)
     lo = fx.Float32(fmath.fma(r, fx.Float32(LN2_HI), -hi))
     lo = fx.Float32(fmath.fma(r, fx.Float32(LN2_LO), lo))
-    ln = fx.Float32(fmath.fma(r, fx.Float32(LN2_HI), lo))
+    if D.CONTRACT_EXP_LOG:
+        ln = fx.Float32(fmath.fma(r, fx.Float32(LN2_HI), lo))
+    else:
+        ln = hi + lo
     ln = (fmath.absf(r) < fx.Float32(float("inf"))).select(ln, r)
     return ln - small.select(fx.Float32(LN2_32), fx.Float32(0.0))
 
@@ -885,7 +894,7 @@ def build(key: K1Build):
         red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
         rst: fx.Array[fx.Float32, D.max_tokens(key.tp), 16]
 
-    keyed = key_tuple(key, SOURCES)
+    keyed = key_tuple(key, SOURCES) + D.STOCK_KEY
     name = kernel_symbol(
         "qwen38_dense_k1",
         s=s,

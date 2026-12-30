@@ -77,6 +77,29 @@ from .ops import KernelAbi, pow2, sigmoid, step_tag
 
 SOURCES = kernel_sources(__name__)
 
+
+def _stock_triton() -> tuple[int, int]:
+    """(major, minor) of the Triton that compiles the stock kernels."""
+    import triton
+
+    major, minor = triton.__version__.split(".")[:2]
+    return int(major), int(minor)
+
+
+# Where the stock kernels' bits depend on the Triton that compiles them: the
+# split-K reduce's ``tl.sum`` over the splits adds a butterfly on Triton 3.8 and
+# adjacent pairs on 3.7 and 3.9 (``split_total``); llvm.exp2's range offset and
+# llvm.log's last add are contracted into FMAs up to 3.8 and follow a rounded
+# product from 3.9 (``dense_gdn.tl_exp_fma``, ``tl_log_fma``). Both are in every
+# build's key: FlyDSL keys a build by its sources and closure only.
+STOCK_TRITON = _stock_triton()
+REDUCE_BUTTERFLY = STOCK_TRITON == (3, 8)
+CONTRACT_EXP_LOG = STOCK_TRITON < (3, 9)
+STOCK_KEY = (
+    ("reduce_butterfly", REDUCE_BUTTERFLY),
+    ("contract_exp_log", CONTRACT_EXP_LOG),
+)
+
 HIDDEN = 5120
 INTER = 17408
 ROWS = 16
@@ -119,16 +142,20 @@ def d_splits(s: int, tp: int) -> int:
 
 def split_total(vals):
     """fp32 split partials added as the stock split-K reduce: ``tl.sum`` over
-    the split axis padded with zeros to a power of 2, as a butterfly: split i
-    plus split i + n / 2, halving n (3 splits (p0 + p2) + p1, 4 splits
-    (p0 + p2) + (p1 + p3)); one split is the chain itself. Split counts up to 2
-    add in any order the same."""
+    the split axis padded with zeros to a power of 2, halving n, in adjacent
+    pairs (3 splits (p0 + p1) + p2, 4 splits (p0 + p1) + (p2 + p3)), on Triton
+    3.8 as a butterfly, split i plus split i + n / 2 (3 splits (p0 + p2) + p1,
+    4 splits (p0 + p2) + (p1 + p3); ``REDUCE_BUTTERFLY``); one split is the
+    chain itself. Split counts up to 2 add in any order the same."""
     v = list(vals)
     while len(v) & (len(v) - 1):
         v.append(fx.Float32(0.0))
     while len(v) > 1:
         h = len(v) // 2
-        v = [v[i] + v[i + h] for i in range(h)]
+        if REDUCE_BUTTERFLY:
+            v = [v[i] + v[i + h] for i in range(h)]
+        else:
+            v = [v[2 * i] + v[2 * i + 1] for i in range(h)]
     return v[0]
 
 
@@ -1093,7 +1120,7 @@ def build(key: FfnBuild):
         rst: fx.Array[fx.Float32, max_tokens(key.tp), 16]
         hp: fx.Array[fx.Float32, s * 2 * ROWS, 16]
 
-    keyed = key_tuple(key, SOURCES)
+    keyed = key_tuple(key, SOURCES) + STOCK_KEY
     name = kernel_symbol(
         "qwen38_dense_ffn",
         s=s,

@@ -303,10 +303,17 @@ def stock_splits(fails):
                 fails.append(f"stock {name} TP{tp} splits")
 
 
-def split_sum(p, pairs="butterfly"):
+# The split-K reduce order ``dense_ffn.split_total`` takes on this Triton, and
+# the other one, which the crafted weights below must tell apart from it.
+ORDER = "butterfly" if D.REDUCE_BUTTERFLY else "adjacent"
+OTHER_ORDER = "adjacent" if D.REDUCE_BUTTERFLY else "butterfly"
+
+
+def split_sum(p, pairs=ORDER):
     """fp32 split partials [n, M, N] added as ``dense_ffn.split_total`` (padded
-    with zeros to a power of 2, split i + split i + n / 2, halving n), or with
-    adjacent pairs (``pairs="adjacent"``, the order K1 and K2 used before)."""
+    with zeros to a power of 2, halving n), by default in its order on this
+    Triton: adjacent pairs (``pairs="adjacent"``) or split i + split i + n / 2
+    (``pairs="butterfly"``, Triton 3.8)."""
     v = list(p)
     while len(v) & (len(v) - 1):
         v.append(torch.zeros_like(v[0]))
@@ -343,8 +350,8 @@ def order_weights(g, k, blocks):
 
 def stock_split_order(fails):
     """The stock split-K reduce adds the partials as ``split_total``, and the
-    crafted weights tell that order apart from adjacent pairs, at the GEMMs with
-    more than 2 splits up to 8 rows."""
+    crafted weights tell that order apart from the other one (``OTHER_ORDER``),
+    at the GEMMs with more than 2 splits up to 8 rows."""
     g = torch.Generator(device="cuda").manual_seed(5)
     for name, (k, splits, blocks) in ORDER_CASES.items():
         w, ws = order_weights(g, k, blocks)
@@ -358,7 +365,7 @@ def stock_split_order(fails):
                 assert p.dim() == 3 and p.size(0) == splits, (name, tuple(p.shape))
                 if not torch.equal(split_sum(p).to(BF), y):
                     bad.append((s, draw))
-                if torch.equal(split_sum(p, "adjacent").to(BF), y):
+                if torch.equal(split_sum(p, OTHER_ORDER).to(BF), y):
                     blind.append((s, draw))
         report(fails, f"stock {name} reduce is split_total's order", bad, 64)
         report(fails, f"stock {name} crafted weights tell the orders apart", blind, 64)
@@ -382,7 +389,7 @@ def oproj_order(fails, sizes):
         x, res_ref = gemma_norm(o, residual, ln_w)
         out_ref = linear(act(linear(x, w13, w13s)), w2, w2s)
         p = linear_parts(core, w_o, w_os)
-        blind = torch.equal(split_sum(p, "adjacent").to(BF), o)
+        blind = torch.equal(split_sum(p, OTHER_ORDER).to(BF), o)
         key = D.FfnBuild(tokens=s, eps=EPS, shuffled=True, oproj=True)
         out = torch.empty(s, D.HIDDEN, dtype=BF, device="cuda")
         res_out = torch.empty_like(out)
@@ -408,7 +415,7 @@ def oproj_order(fails, sizes):
         )
         exact = torch.equal(res_out, res_ref) and torch.equal(out, out_ref)
         errors = guard_errors(epoch)
-        print(f"K2 o_proj order TP1 width {s}: adjacent pairs differ {not blind}, "
+        print(f"K2 o_proj order TP1 width {s}: {OTHER_ORDER} differs {not blind}, "
               f"K2 exact {exact}, guard words {errors}", flush=True)  # fmt: skip
         if blind or not exact or any(errors):
             fails.append(f"K2 o_proj order TP1 width {s}")
