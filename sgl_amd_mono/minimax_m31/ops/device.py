@@ -715,13 +715,13 @@ def wait(record, load, pending, first=None):
     return wait_peer(record, load, pending, first)
 
 
-def wait_until(record, address, read, target, *, signed=False):
-    """Poll a target sequence, including wrapping signed counters."""
+def wait_until(record, address, read, target):
+    """Poll until the sequence reaches ``target``. The difference stays right when it wraps."""
 
     def load():
         return read(address)
 
     def pending(value):
-        return value - target < 0 if signed else value < target
+        return value - target < 0
 
     return wait(record, load, pending)

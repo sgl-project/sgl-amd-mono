@@ -521,7 +521,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
                 flag,
                 _read_sequence,
                 seq,
-                signed=True,
             )
         fx.gpu.barrier()
         _llvm.FenceOp(_llvm.AtomicOrdering.acquire, syncscope="")

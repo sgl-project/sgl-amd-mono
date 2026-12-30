@@ -52,6 +52,11 @@ SOURCES = kernel_sources(__name__)
 # No tickets or atomics on a shared word: a workgroup stores its call count into its own flag word on every receiver
 # once its stores are released, and the waiters spin on the words they need. Call counts live on the device (one per
 # workgroup slot), so the handshake replays in CUDA graphs; every rank issues the same calls.
+#
+# The counts wrap, so no wait orders them directly. SC_IQ and SC_DONE words that only large batches use can hold a
+# count from long ago, and are never ahead of the call that reads them: those waits compare for equality. SC_FLAGS is
+# written on every call but can be one ahead, because a rank with nothing to score does not wait for the queries:
+# that wait takes the signed difference.
 
 WORLD = 4
 SYS = 0x11  # sc0 | sc1: system-coherent
@@ -556,9 +561,9 @@ def compile_score_push(ql: int, small: bool):
                 if want:
                     f = _flag_read(w_addr)
                 polls, started = fx.Int32(0), fx.Int32(0)
-                while fx.Int64(fx.rocdl.ballot(T.i64, want & (f < calls))) != 0:
+                while fx.Int64(fx.rocdl.ballot(T.i64, want & (f != calls))) != 0:
                     fx.rocdl.s_sleep(1)
-                    if want & (f < calls):
+                    if want & (f != calls):
                         f = _flag_read(w_addr)
                     polls, started = check_peer(
                         mine + fx.Int64(FLAG_BYTES), polls, started
@@ -825,20 +830,20 @@ def compile_score_push(ql: int, small: bool):
         bo.buffer_store(calls, own, SC_DONE + pid, mask=tx == 0, cache_modifier=SYS)
 
         def collect():
-            def done_min():
-                lo = calls
+            def pending():
+                left = fx.Int32(0)
                 for i in range_constexpr(SC_MAX_WG // (64 * NW)):
                     w = tx + i * (64 * NW)
                     if w < i32_nwg:
                         f = _flag_read(mine + fx.Int64((SC_DONE + w) * 4))
-                        lo = _min(lo, f)
-                return lo
+                        left = (f != calls).select(fx.Int32(1), left)
+                return left
 
-            lo = done_min()
+            left = pending()
             polls, started = fx.Int32(0), fx.Int32(0)
-            while fx.Int64(fx.rocdl.ballot(T.i64, lo < calls)) != 0:
+            while fx.Int64(fx.rocdl.ballot(T.i64, left != 0)) != 0:
                 fx.rocdl.s_sleep(1)
-                lo = done_min()
+                left = pending()
                 polls, started = check_peer(mine + fx.Int64(FLAG_BYTES), polls, started)
             fx.gpu.barrier()
 
@@ -846,7 +851,7 @@ def compile_score_push(ql: int, small: bool):
             if tx < WORLD:
                 f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
                 polls, started = fx.Int32(0), fx.Int32(0)
-                while f < calls:
+                while f - calls < 0:
                     fx.rocdl.s_sleep(1)
                     f = _flag_read(mine + fx.Int64((SC_FLAGS + tx) * 4))
                     polls, started = check_peer(

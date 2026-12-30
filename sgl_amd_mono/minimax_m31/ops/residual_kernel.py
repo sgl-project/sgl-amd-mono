@@ -86,7 +86,7 @@ def _spin(mine, address, expected, read=_flag_read):
     from . import device as dev
     from . import peer
 
-    dev.wait_until(mine - fx.Int64(peer.PREFIX), address, read, expected, signed=True)
+    dev.wait_until(mine - fx.Int64(peer.PREFIX), address, read, expected)
 
 
 @flyc.jit
