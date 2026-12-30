@@ -45,8 +45,6 @@ def _check(rows):
         positive = tuple(t.clone() for t in out)
         x.neg_()
         graph.replay()
-    comm.close()
-    comm.close()
     expected = reference(1, residual, weight)
     torch.testing.assert_close(eager, expected, atol=0, rtol=0)
     torch.testing.assert_close(positive, expected, atol=0, rtol=0)

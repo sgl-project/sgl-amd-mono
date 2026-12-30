@@ -113,13 +113,7 @@ class MarkovTP4Walker(OwnerExchange):
         self.vocab_start = rank * V_SHARD
 
     def supports(self, bs: int, gamma: int, v_shard: int, hidden: int) -> bool:
-        return (
-            not self.closed
-            and 1 <= bs <= 12
-            and gamma >= 1
-            and v_shard == V_SHARD
-            and hidden == R
-        )
+        return 1 <= bs <= 12 and gamma >= 1 and v_shard == V_SHARD and hidden == R
 
     def walk(
         self,
@@ -223,9 +217,6 @@ class DraftWalk:
 
     def warm_up(self):
         self.walker.warmup(self.w1, self.w2_shard, gamma=GAMMA)
-
-    def close(self):
-        self.walker.close()
 
     def reset_after_capture(self):
         self.walker.reset_after_capture()

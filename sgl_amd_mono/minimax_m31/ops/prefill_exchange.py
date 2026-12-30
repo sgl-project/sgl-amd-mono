@@ -20,9 +20,10 @@ from itertools import accumulate
 import torch
 import torch.distributed as dist
 
-from . import ipc, peer
+from sgl_amd_mono.common.peer import hip_runtime
+
+from . import peer
 from .compiled import run_compiled
-from .ipc import load_hip_runtime
 from .peer import exchange
 from .peer_kernel import compile_fence_publish, compile_sum4
 from .prefill_exchange_kernel import (
@@ -47,8 +48,8 @@ from .warm_up import entry
 # ctypes binding to the HSA runtime HIP itself loaded (the SDMA copies), and to HIP's stream memory operations.
 #
 # The binding must reach the runtime that owns this process's device context: an image can ship several
-# ``libhsa-runtime64.so`` copies, as it ships several HIP runtimes (``sgl_amd_mono.minimax_m31.ops.ipc``), so the
-# library is taken from the process's own mappings after torch has initialized HIP.
+# ``libhsa-runtime64.so`` copies, as it ships several HIP runtimes (``common.peer.hip_runtime``), so the library is
+# taken from the process's own mappings after torch has initialized HIP.
 
 HSA_AGENT_INFO_DEVICE = 17
 HSA_DEVICE_TYPE_GPU = 1
@@ -118,7 +119,7 @@ def hsa() -> ctypes.CDLL:
 
 @functools.cache
 def hip() -> ctypes.CDLL:
-    lib = load_hip_runtime()
+    lib = hip_runtime()
     lib.hipStreamWriteValue64.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -326,10 +327,10 @@ class SdmaPush:
                 pools=[pool_bytes],
             )
         self.pool = torch.as_tensor(
-            ipc.DeviceBytes(self.pool_ptrs[rank], pool_bytes), device=device
+            peer.DeviceBytes(self.pool_ptrs[rank], pool_bytes), device=device
         )
         self.group = cpu_group
-        peer.prepare(rank, self.flag_ptrs, device, nflags)
+        peer.write_guard(rank, self.flag_ptrs, device, nflags)
         self.guard = self.flag_ptrs[rank] + nflags
         agents = gpu_agents()
         self.agents = [
@@ -521,37 +522,6 @@ class SdmaPush:
 
     def release_held(self) -> None:
         del self._held[:-1]
-
-    def drain(self) -> None:
-        """Host: wait until every push's copies are done, and drop the held sources."""
-        for slot in self.ring:
-            slot.wait(self._sig_wait, self.rank)
-        self._held.clear()
-
-    def close(self):
-        if not self.pool_ptrs:
-            return
-        self.drain()
-        self.pool = None
-        peer.release(
-            self.rank,
-            self.group,
-            self.device,
-            self.pool_ptrs,
-            self.flag_ptrs,
-            self.seq_ptrs,
-        )
-        destroy = self._hsa.hsa_signal_destroy
-        destroy.argtypes = [Signal]
-        failures = [
-            rc
-            for slot in self.ring
-            for signal in (slot.trigger, *slot.done, *slot.fdone)
-            if (rc := destroy(signal))
-        ]
-        self.ring.clear()
-        if failures:
-            raise RuntimeError(f"SDMA teardown failed: signals={failures}")
 
 
 # The sequence-parallel attention phase's unpacking all-to-all, as a per-phase-stream communicator: the packed
@@ -778,7 +748,7 @@ class SlotsReduceScatterComm:
         (self.chunk_flags,) = peer.share(
             rank, cpu_group, STAGE_PULL_FLAG_BYTES + peer.GUARD_BYTES
         )
-        peer.prepare(rank, self.chunk_flags, self.device, STAGE_PULL_FLAG_BYTES)
+        peer.write_guard(rank, self.chunk_flags, self.device, STAGE_PULL_FLAG_BYTES)
         torch.cuda.synchronize(self.device)
         dist.barrier(group=cpu_group)
         self.stage_pull, self.publish, self.pull = _slots4_kernels()
@@ -786,10 +756,6 @@ class SlotsReduceScatterComm:
         self.pull32 = compile_device_pull(32)
         self.direct_push_128 = _direct_push(128)
         self.direct_push_256 = _direct_push(256)
-
-    def close(self):
-        peer.release(self.pools.rank, self.pools.group, self.device, self.chunk_flags)
-        self.pools.close()
 
     def _check_inputs(self, slots, shared):
         """Validate the slot layout and collective row range."""
@@ -1193,13 +1159,6 @@ class SeqParallelHandoffs:
         dummy = torch.zeros((WORLD, 16), dtype=torch.uint8, device=device)
         self._qkv_a2a_pull(dummy.data_ptr(), 16)
         torch.accelerator.synchronize()
-
-    def close(self):
-        self._qkv_pools.close()
-        self.norm_gather.close()
-        self.rs.close()
-        self.ag.pools.close()
-        self.pools.close()
 
     def _qkv_a2a_pull(self, dst_ptr: int, block_bytes: int):
 
@@ -2129,13 +2088,6 @@ class SdmaSeqParallelHandoffs:
 
         SeqParallelHandoffs.warm_up(self, o_weight, o_scale, moe_weights)
 
-    def close(self):
-        self.t.close()
-
-    def drain(self) -> None:
-        """Host: every push done; the held sources dropped."""
-        self.t.drain()
-
 
 # One eager prefill lane and an optional pair with disjoint SDMA engines.
 
@@ -2149,7 +2101,7 @@ def _runtime_error(group, device, paired):
     error = None
     try:
         peer.check_device(device)
-        if paired and hsa_init(hsa()) != hsa_init(load_hip_runtime()):
+        if paired and hsa_init(hsa()) != hsa_init(hip_runtime()):
             raise RuntimeError("SDMA and PyTorch selected different HSA runtimes")
     except Exception as exc:
         error = repr(exc)
@@ -2188,11 +2140,6 @@ class PrefillExchange:
 
     def __call__(self, x):
         return shard(x, self.rank)
-
-    def close(self):
-        for lane in reversed(self.dual):
-            lane.close()
-        self.single.close()
 
 
 def prepare(group, projection, experts, max_rows, *, paired, overlap):

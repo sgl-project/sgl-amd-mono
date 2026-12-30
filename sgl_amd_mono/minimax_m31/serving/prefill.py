@@ -137,9 +137,6 @@ class Pair:
     def __init__(self):
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="m31-sdma")
 
-    def close(self):
-        self._pool.shutdown(wait=True)
-
     def run(self, fn):
         resume = [Event(), Event()]
         yielded = [Event(), Event()]
@@ -413,14 +410,10 @@ class Prefill:
             paired=paired,
             overlap=_OVERLAP.get,
         )
-        tp.on_destroy(self.exchange.close)
         self.exchange.warm_up()
         self.pair = None
         if paired:
             self.pair = Pair()
-            # Destruction runs in reverse registration order. Join the workers
-            # before closing IPC handles and tearing down the CPU group.
-            tp.on_destroy(self.pair.close)
 
     def lanes(self, fb, x):
         if (

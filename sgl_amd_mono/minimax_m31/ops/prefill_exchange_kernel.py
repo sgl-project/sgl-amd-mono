@@ -32,7 +32,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from . import device as dev
-from . import ipc, peer, peer_kernel
+from . import peer, peer_kernel
 from .add_rmsnorm_kernel import _block_sum8
 from .compiled import PRELOAD_HINTS, run_compiled
 from .device import (
@@ -115,7 +115,7 @@ class Pools:
                 rank, group, max(_ALIGN, sets * FLAG_STRIDE), pools=[nbytes]
             )
         self.pool = torch.as_tensor(
-            ipc.DeviceBytes(self.pool_ptrs[rank], nbytes), device=device
+            peer.DeviceBytes(self.pool_ptrs[rank], nbytes), device=device
         )
         # per set: the sequence (the flag's next value) and the phase count
         self.seq = [0] * sets
@@ -124,7 +124,7 @@ class Pools:
         # The allocator zeroed and synchronized the uncached flags and tickets
         # before publishing the IPC handle. Each guard starts 16 bytes later.
         for s in range(sets):
-            peer.prepare(rank, self.flag_ptrs, device, s * FLAG_STRIDE + 16)
+            peer.write_guard(rank, self.flag_ptrs, device, s * FLAG_STRIDE + 16)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
         logger.info(
@@ -133,10 +133,6 @@ class Pools:
             SLOTS,
             slot_bytes / 2**20,
         )
-
-    def close(self):
-        self.pool = None
-        peer.release(self.rank, self.group, self.device, self.pool_ptrs, self.flag_ptrs)
 
     def slot(self, set_id: int) -> tuple[int, int]:
         """Begin a phase of ``set_id``: (byte offset of its slot in every pool,
@@ -1180,17 +1176,13 @@ class NormAllGatherComm:
                 pools=[2 * self.stride],
             )
         self.pool = torch.as_tensor(
-            ipc.DeviceBytes(self.pointers[rank], 2 * self.stride), device=device
+            peer.DeviceBytes(self.pointers[rank], 2 * self.stride), device=device
         )
         self.counter = torch.zeros(1, dtype=torch.int32, device=device)
         self.group = group
-        peer.prepare(rank, self.flags, device, GATHER_FLAG_BYTES)
+        peer.write_guard(rank, self.flags, device, GATHER_FLAG_BYTES)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
-
-    def close(self):
-        self.pool = None
-        peer.release(self.rank, self.group, self.device, self.pointers, self.flags)
 
     def supports(self, rows):
         """Supported padded shard rows; a zero-row collective is a no-op."""

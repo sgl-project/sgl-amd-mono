@@ -14,7 +14,7 @@ import torch.distributed as dist
 from sgl_amd_mono.common.operators import lookup
 
 from . import device as dev
-from . import draft_block_kernel, ipc, peer
+from . import draft_block_kernel, peer
 from .compiled import run_compiled
 from .draft_block_kernel import (
     I,
@@ -191,7 +191,7 @@ class Bf16ArNormComm(GraphInputs):
     call has observed every peer start that call; therefore all peers finished
     the call two slots ago. This prevents a fast rank overwriting a slow peer's
     previous input. Graph calls require the ``capture()`` context. All ranks call the
-    same operations in the same order; close only after graph work completes.
+    same operations in the same order.
     """
 
     def __init__(self, rank, group, device):
@@ -209,10 +209,10 @@ class Bf16ArNormComm(GraphInputs):
         )
         ptr = self.bufs[rank]
         torch.as_tensor(
-            ipc.DeviceBytes(ptr, draft_block_kernel.FLAG_BYTES), device=device
+            peer.DeviceBytes(ptr, draft_block_kernel.FLAG_BYTES), device=device
         ).zero_()
         torch.as_tensor(
-            ipc.DeviceBytes(
+            peer.DeviceBytes(
                 ptr + draft_block_kernel.ONESHOT_WFLAG_OFF,
                 draft_block_kernel.ONESHOT_WFLAG_BYTES,
             ),
@@ -226,7 +226,7 @@ class Bf16ArNormComm(GraphInputs):
         )
         self.stage = (
             torch.as_tensor(
-                ipc.DeviceBytes(self.stage_ptrs[rank], stage_bytes), device=device
+                peer.DeviceBytes(self.stage_ptrs[rank], stage_bytes), device=device
             )
             .view(torch.bfloat16)
             .view(2, draft_block_kernel.MAX_ROWS, dev.H)
@@ -243,13 +243,11 @@ class Bf16ArNormComm(GraphInputs):
             device=device,
         )
         self._eager_call = 0
-        peer.prepare(rank, self.bufs, device, -peer.PREFIX)
+        peer.write_guard(rank, self.bufs, device, -peer.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
     def _launch(self, x, residual, weight, eps, tile, quantized, owner=False):
-        if not self.bufs:
-            raise RuntimeError("communicator is closed")
         m = x.shape[0]
         if not (0 < m <= draft_block_kernel.MAX_ROWS and tuple(x.shape) == (m, dev.H)):
             raise ValueError("expected 1..2048 rows of hidden 6144")
@@ -390,17 +388,6 @@ class Bf16ArNormComm(GraphInputs):
                 for tile in (0, 16):
                     self.ar_add_rmsnorm_mxfp8(x, x, weight, eps, tile, owner)
 
-    def close(self):
-        self.stage = None
-        peer.release(
-            self.rank,
-            self.group,
-            self.device,
-            self.stage_ptrs,
-            guarded=(self.bufs,),
-            borrowed=self._opened,
-        )
-
 
 # DSpark residual reductions and MXFP8 inputs for the next local projection.
 
@@ -409,9 +396,6 @@ class DraftBlock:
     def __init__(self, group, weight, eps, gate):
         self.weight, self.eps, self.gate = weight, eps, gate
         self.comm = Bf16ArNormComm(dist.get_rank(group), group, weight.device)
-
-    def close(self):
-        self.comm.close()
 
     def capture(self):
         return self.comm.capture()

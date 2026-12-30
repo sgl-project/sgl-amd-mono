@@ -32,18 +32,14 @@ def _check(row_counts):
     op = concat_gather.prepare(concat_linear.prepare(w), rank, dist.group.WORLD)
     assert not isinstance(op, str), op
     op.warm_up()
-    try:
-        for m in row_counts:
-            taps = tuple(
-                torch.randint(-5, 6, (m, 6144), device="cuda", generator=gen).bfloat16()
-                for _ in range(5)
-            )
-            assert op.blocker(taps, taps[-1]) == "out overlaps tap 4"
-            result = op(taps, torch.empty_like(taps[0]))
-            assert torch.equal(result, reference(taps))
-    finally:
-        op.close()
-        op.close()
+    for m in row_counts:
+        taps = tuple(
+            torch.randint(-5, 6, (m, 6144), device="cuda", generator=gen).bfloat16()
+            for _ in range(5)
+        )
+        assert op.blocker(taps, taps[-1]) == "out overlaps tap 4"
+        result = op(taps, torch.empty_like(taps[0]))
+        assert torch.equal(result, reference(taps))
 
 
 def test_buffers_are_reused_and_wrap(tmp_path):

@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import os
 
 import torch
 import torch.distributed as dist
 
-_IPC_HANDLE_BYTES = 64
 _IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
 _DEVICE_MALLOC_UNCACHED = 0x3
 # a peer maps an IPC handle in 2 MiB granules, so a partial last granule faults there
@@ -32,34 +32,26 @@ class PeerMemoryError(RuntimeError):
 
 
 class _IpcHandle(ctypes.Structure):
-    _fields_ = [("reserved", ctypes.c_byte * _IPC_HANDLE_BYTES)]
+    _fields_ = [("reserved", ctypes.c_byte * 64)]
 
 
 @functools.cache
 def hip_runtime():
-    """The HIP runtime this process loaded (torch's), not a second copy."""
-    path = None
-    with open("/proc/self/maps") as maps:
-        for line in maps:
-            if "libamdhip64" in line:
-                path = line.split()[-1]
-                break
-    lib = ctypes.CDLL(path or "libamdhip64.so", mode=ctypes.RTLD_GLOBAL)
+    """The HIP runtime torch uses, found through torch's own library. A process can map a
+    second, uninitialized copy (UCX and NIXL load one), and /proc/self/maps lists the
+    copies by address, not by owner."""
+    lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
+    out = ctypes.POINTER(ctypes.c_void_p)
     sig = {
-        "hipExtMallocWithFlags": [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_size_t,
-            ctypes.c_uint,
-        ],
+        "hipExtMallocWithFlags": [out, ctypes.c_size_t, ctypes.c_uint],
         "hipMemset": [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t],
-        "hipFree": [ctypes.c_void_p],
-        "hipIpcGetMemHandle": [ctypes.POINTER(_IpcHandle), ctypes.c_void_p],
-        "hipIpcOpenMemHandle": [
-            ctypes.POINTER(ctypes.c_void_p),
-            _IpcHandle,
-            ctypes.c_uint,
+        "hipMemGetAddressRange": [
+            out,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
         ],
-        "hipIpcCloseMemHandle": [ctypes.c_void_p],
+        "hipIpcGetMemHandle": [ctypes.POINTER(_IpcHandle), ctypes.c_void_p],
+        "hipIpcOpenMemHandle": [out, _IpcHandle, ctypes.c_uint],
         "hipGetErrorString": [ctypes.c_int],
     }
     for name, args in sig.items():
@@ -75,37 +67,55 @@ def _check(err: int, what: str) -> None:
         raise RuntimeError(f"{what}: {msg.decode() if msg else err}")
 
 
-def _alloc_uncached(nbytes: int) -> int:
+def allocate(nbytes: int, *, uncached: bool = True) -> int:
+    """A buffer on the current device for peers to map, never freed. Uncached ones start
+    zeroed. Zeroing a cached one could leave dirty lines in this GPU's caches, to land
+    later on top of what a peer wrote."""
     size = -(-nbytes // _GRANULE) * _GRANULE
     ptr = ctypes.c_void_p()
     _check(
         hip_runtime().hipExtMallocWithFlags(
-            ctypes.byref(ptr), size, _DEVICE_MALLOC_UNCACHED
+            ctypes.byref(ptr), size, _DEVICE_MALLOC_UNCACHED if uncached else 0
         ),
-        "hipExtMallocWithFlags",
+        f"hipExtMallocWithFlags({size})",
     )
-    _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
     if ptr.value is None:
         raise RuntimeError("hipExtMallocWithFlags returned a null pointer")
+    if uncached:
+        _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
     return int(ptr.value)
 
 
-def _handle(ptr: int) -> bytes:
+def export_handle(ptr: int) -> bytes:
+    """The IPC handle of the allocation that starts at ``ptr``."""
     h = _IpcHandle()
     _check(
         hip_runtime().hipIpcGetMemHandle(ctypes.byref(h), ctypes.c_void_p(ptr)),
         "hipIpcGetMemHandle",
     )
-    return bytes(ctypes.string_at(ctypes.byref(h), _IPC_HANDLE_BYTES))
+    return bytes(h)
 
 
-def _open(handle: bytes) -> int:
-    h = _IpcHandle()
-    ctypes.memmove(ctypes.byref(h), handle, _IPC_HANDLE_BYTES)
+def allocation_base(ptr: int) -> int:
+    """Where the allocation that holds ``ptr`` starts. Handles name whole allocations."""
+    base, size = ctypes.c_void_p(), ctypes.c_size_t()
+    _check(
+        hip_runtime().hipMemGetAddressRange(
+            ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(ptr)
+        ),
+        "hipMemGetAddressRange",
+    )
+    return int(base.value)
+
+
+def open_handle(handle: bytes) -> int:
+    """Map a peer's allocation on the current device."""
     out = ctypes.c_void_p()
     _check(
         hip_runtime().hipIpcOpenMemHandle(
-            ctypes.byref(out), h, _IPC_MEM_LAZY_ENABLE_PEER_ACCESS
+            ctypes.byref(out),
+            _IpcHandle.from_buffer_copy(handle),
+            _IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
         ),
         "hipIpcOpenMemHandle",
     )
@@ -114,7 +124,9 @@ def _open(handle: bytes) -> int:
     return int(out.value)
 
 
-class _DeviceBytes:
+class DeviceBytes:
+    """Device memory as bytes, for ``torch.as_tensor``: a view, not an owner."""
+
     def __init__(self, ptr: int, nbytes: int):
         self.__cuda_array_interface__ = {
             "shape": (nbytes,),
@@ -130,14 +142,15 @@ class PeerBuffer:
 
     def __init__(self, nbytes: int, group, rank: int, npes: int, device: torch.device):
         self.rank = rank
-        self.local = _alloc_uncached(nbytes)
-        # a view, not an owner of the memory under it
-        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
+        self.local = allocate(nbytes)
+        self.bytes = torch.as_tensor(DeviceBytes(self.local, nbytes), device=device)
         self._opened: list[int] = []
         addresses = [self.local]
         if npes > 1:
             handles: list = [None] * npes
-            dist.all_gather_object(handles, (nbytes, _handle(self.local)), group=group)
+            dist.all_gather_object(
+                handles, (nbytes, export_handle(self.local)), group=group
+            )
             addresses, failure = [], None
             try:
                 for peer, (size, handle) in enumerate(handles):
@@ -149,7 +162,7 @@ class PeerBuffer:
                     if peer == rank:
                         addresses.append(self.local)
                     else:
-                        base = _open(handle)
+                        base = open_handle(handle)
                         self._opened.append(base)
                         addresses.append(base)
             except RuntimeError as err:  # every rank must still reach the agreement

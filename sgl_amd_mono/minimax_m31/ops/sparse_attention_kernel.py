@@ -22,6 +22,7 @@ from flydsl.expr import rocdl as _rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common.peer import hip_runtime
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from .attention_common import (
@@ -56,7 +57,6 @@ from .device import _as_f32, _bits, _global_i32_ptr
 from .device import _maxf_nn as _maxf_nnan
 from .device import pk_bf16
 from .index_topk_kernel import CAND_DWORDS, SEL_DWORDS, row_top16_prologue_ids
-from .ipc import load_hip_runtime
 from .warm_up import launcher
 
 SOURCES = kernel_sources(__name__)
@@ -135,7 +135,7 @@ _SUPPORTED_XCD_COUNT = 8
 def _query_xcd_count(device_index: int) -> int:
     """Return the device's XCD count, or zero when HIP cannot report it."""
     try:
-        get_attribute = load_hip_runtime().hipDeviceGetAttribute
+        get_attribute = hip_runtime().hipDeviceGetAttribute
         get_attribute.argtypes = [
             ctypes.POINTER(ctypes.c_int),
             ctypes.c_int,

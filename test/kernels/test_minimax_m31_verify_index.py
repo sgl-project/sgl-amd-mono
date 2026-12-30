@@ -18,8 +18,8 @@ if (
 
 from minimax_m31.ranks import WORLD, run_ranks  # noqa: E402
 
+from sgl_amd_mono.common.peer import DeviceBytes  # noqa: E402
 from sgl_amd_mono.minimax_m31.ops import verify_index  # noqa: E402
-from sgl_amd_mono.minimax_m31.ops.ipc import DeviceBytes  # noqa: E402
 from sgl_amd_mono.minimax_m31.ops.verify_index import score_local  # noqa: E402
 from sgl_amd_mono.minimax_m31.ops.verify_index_kernel import (  # noqa: E402
     CNT_SC,
@@ -104,23 +104,20 @@ def _check_wrap():
         top, _ = step._score(query.to(torch.float8_e4m3fn), slab, 0, 1)
         return top[0], (query, signs.float(), table, lengths)
 
-    try:
-        pool.warm_up()
-        for call in range(8):
-            torch.cuda.synchronize()
-            dist.barrier()
-            if rank == call % WORLD:
-                time.sleep(0.05)  # the others wait for this rank's queries
-            top, inputs = launch((3, 40)[call % 2], pages)
-            assert torch.equal(top, reference_top16(*inputs)), call
-        # One to three pages leave some ranks nothing to score. They may start the next
-        # call before the others finish this one.
-        results = [launch(3, 3) for _ in range(64)]
-        for top, inputs in results:
-            assert torch.equal(top, reference_top16(*inputs))
-        assert int(pool.cp.counts[CNT_SC]) < 0
-    finally:
-        pool.close()
+    pool.warm_up()
+    for call in range(8):
+        torch.cuda.synchronize()
+        dist.barrier()
+        if rank == call % WORLD:
+            time.sleep(0.05)  # the others wait for this rank's queries
+        top, inputs = launch((3, 40)[call % 2], pages)
+        assert torch.equal(top, reference_top16(*inputs)), call
+    # One to three pages leave some ranks nothing to score. They may start the next
+    # call before the others finish this one.
+    results = [launch(3, 3) for _ in range(64)]
+    for top, inputs in results:
+        assert torch.equal(top, reference_top16(*inputs))
+    assert int(pool.cp.counts[CNT_SC]) < 0
 
 
 def test_four_ranks_match_pytorch_while_the_count_wraps(tmp_path):

@@ -230,7 +230,7 @@ class ConcatLinearComm:
         self.device = linear._packed.device
         self.slot_bytes = MAX_ROWS * OUT * 2
         (self.bufs,) = peer.share(rank, group, DATA_OFF + 2 * self.slot_bytes)
-        peer.prepare(rank, self.bufs, self.device, 16)
+        peer.write_guard(rank, self.bufs, self.device, 16)
         self.counts = torch.zeros(256, dtype=torch.int32, device=self.device)
         self.call = 0
         torch.cuda.synchronize()
@@ -295,9 +295,6 @@ class ConcatLinearComm:
         tap = torch.zeros((MAX_ROWS, HIDDEN), dtype=torch.bfloat16, device=self.device)
         for rows in (8, 256, 512, 1024, MAX_ROWS):
             self([tap[:rows]] * TAPS)
-
-    def close(self):
-        peer.release(self.rank, self.group, self.device, self.bufs)
 
 
 def prepare(linear, rank, group):

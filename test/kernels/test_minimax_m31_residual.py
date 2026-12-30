@@ -111,45 +111,42 @@ def _check(mode):
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    try:
-        with torch.cuda.stream(stream):
-            op.warm_up()
-            for rows in ROWS:
-                sign = 2 * torch.randint(2, (rows, H), generator=gen, device=device) - 1
-                # a different magnitude in each row
-                magnitude = 2 ** (torch.arange(rows, device=device) % 5)
-                sign = (sign * magnitude[:, None]).bfloat16()
-                inputs, partials = _inputs(mode, rows, sign)
-                # 1 + 2 + 4 + 8 from the ranks and 1 from here: each row is ±16 * magnitude
-                res = sign.clone()
-                expected = reference(partials, res, weight)
-                for owned in (False, True) if rows >= OWNED_FROM else (False,):
-                    where = (mode, rows, "owned" if owned else "full")
+    with torch.cuda.stream(stream):
+        op.warm_up()
+        for rows in ROWS:
+            sign = 2 * torch.randint(2, (rows, H), generator=gen, device=device) - 1
+            # a different magnitude in each row
+            magnitude = 2 ** (torch.arange(rows, device=device) % 5)
+            sign = (sign * magnitude[:, None]).bfloat16()
+            inputs, partials = _inputs(mode, rows, sign)
+            # 1 + 2 + 4 + 8 from the ranks and 1 from here: each row is ±16 * magnitude
+            res = sign.clone()
+            expected = reference(partials, res, weight)
+            for owned in (False, True) if rows >= OWNED_FROM else (False,):
+                where = (mode, rows, "owned" if owned else "full")
 
-                    def run():
-                        return op(
-                            res,
-                            weight,
-                            EPS,
-                            gemm_weight=gemm_weight,
-                            owned_residual=owned,
-                            **inputs,
-                        )
+                def run():
+                    return op(
+                        res,
+                        weight,
+                        EPS,
+                        gemm_weight=gemm_weight,
+                        owned_residual=owned,
+                        **inputs,
+                    )
 
-                    assert op.blocker(res, weight, EPS, **inputs) is None
-                    verify(run(), expected, rows, owned, (*where, "eager"))
-                    graph = torch.cuda.CUDAGraph()
-                    with op.capture(), torch.cuda.graph(graph, stream=stream):
-                        result = run()
-                    for x in (res, *inputs.values()):
-                        x.neg_()
-                    graph.replay()
-                    negated = tuple(-x for x in expected)
-                    verify(result, negated, rows, owned, (*where, "replay"))
-                    for x in (res, *inputs.values()):
-                        x.neg_()
-    finally:
-        op.close()
+                assert op.blocker(res, weight, EPS, **inputs) is None
+                verify(run(), expected, rows, owned, (*where, "eager"))
+                graph = torch.cuda.CUDAGraph()
+                with op.capture(), torch.cuda.graph(graph, stream=stream):
+                    result = run()
+                for x in (res, *inputs.values()):
+                    x.neg_()
+                graph.replay()
+                negated = tuple(-x for x in expected)
+                verify(result, negated, rows, owned, (*where, "replay"))
+                for x in (res, *inputs.values()):
+                    x.neg_()
 
 
 @pytest.mark.parametrize("mode", ("bf16", "mxfp8", "slots"))

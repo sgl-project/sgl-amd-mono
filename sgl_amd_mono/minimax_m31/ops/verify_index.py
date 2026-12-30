@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
-from . import ipc, peer, verify_index_kernel
+from . import peer, verify_index_kernel
 from .compiled import current_stream as _current_stream
 from .compiled import run_compiled
 from .pages import index_pages, page_table
@@ -89,21 +89,16 @@ class IndexExchange:
         )
         self.scores, self.queries, self.flags = peer.share(self.rank, group, *sizes)
         flags = torch.as_tensor(
-            ipc.DeviceBytes(self.flags[self.rank], verify_index_kernel.FLAG_BYTES),
+            peer.DeviceBytes(self.flags[self.rank], verify_index_kernel.FLAG_BYTES),
             device=device,
         )
         flags.zero_()
-        peer.prepare(self.rank, self.flags, device, verify_index_kernel.FLAG_BYTES)
+        peer.write_guard(self.rank, self.flags, device, verify_index_kernel.FLAG_BYTES)
         self.counts = torch.zeros(
             verify_index_kernel.CNT_WORDS, dtype=torch.int32, device=device
         )
         torch.accelerator.synchronize(device)
         dist.barrier(group=group)
-
-    def close(self):
-        peer.release(
-            self.rank, self.group, self.device, self.scores, self.queries, self.flags
-        )
 
     def score_topk(
         self,
@@ -185,9 +180,6 @@ class IndexPool:
         self.bound = bound
         self.draft_rows = draft_rows
         self.cp = IndexExchange(group, device, _score_width(bound), draft_rows)
-
-    def close(self):
-        self.cp.close()
 
     def blocker(self, req_to_token, request_ids, lengths, bound):
         if (

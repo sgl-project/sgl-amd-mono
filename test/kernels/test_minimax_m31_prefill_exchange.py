@@ -66,8 +66,6 @@ def _check_push(neighbor_only):
             # readers must finish before peers overwrite the same slice
             stream.synchronize()
             dist.barrier(group=group)
-    tx.close()
-    tx.close()
     for i, actual in enumerate(snapshots):
         assert torch.equal(actual, reference_push(i, rank, srcs, width, device))
 
@@ -83,27 +81,24 @@ def _check_reduce(row_counts):
 
     with torch.cuda.stream(stream):
         comm = SlotsReduceScatterComm(rank, dist.group.WORLD, device, max(row_counts))
-        try:
-            comm.warm_up()
-            for n in row_counts:
-                slots = torch.empty((n, 4, 6144), dtype=torch.bfloat16, device=device)
-                for dst, slab in enumerate(slots.chunk(WORLD)):
-                    slab.fill_(2 ** (rank + dst) / 4)
-                local = slots.new_full((n // WORLD, 6144), rank + 1)
-                residual = torch.full_like(local, 2)
-                weight = slots.new_zeros((6144,))
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
-                    outputs = comm.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
-                        slots, local, residual, weight, 1e-6
-                    )
-                graph.replay()
-                verify(outputs, 1)
-                slots.neg_()
-                graph.replay()
-                verify(outputs, -1)
-        finally:
-            comm.close()
+        comm.warm_up()
+        for n in row_counts:
+            slots = torch.empty((n, 4, 6144), dtype=torch.bfloat16, device=device)
+            for dst, slab in enumerate(slots.chunk(WORLD)):
+                slab.fill_(2 ** (rank + dst) / 4)
+            local = slots.new_full((n // WORLD, 6144), rank + 1)
+            residual = torch.full_like(local, 2)
+            weight = slots.new_zeros((6144,))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                outputs = comm.slots4_only_reduce_scatter_add_rmsnorm_mxfp8(
+                    slots, local, residual, weight, 1e-6
+                )
+            graph.replay()
+            verify(outputs, 1)
+            slots.neg_()
+            graph.replay()
+            verify(outputs, -1)
 
 
 @pytest.mark.parametrize("neighbor_only", (False, True), ids=("all_peers", "neighbor"))

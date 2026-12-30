@@ -32,22 +32,19 @@ def _check():
     local = weight.chunk(WORLD)[dist.get_rank()].clone()
     gather = vocab_gather.prepare(dist.group.WORLD, local)
     assert not isinstance(gather, str), gather
-    try:
-        gather.warm_up()
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for dtype in (torch.int32, torch.int64):
-                ids = torch.tensor(TOKENS, dtype=dtype, device="cuda")
-                assert torch.equal(gather(ids), reference(weight, ids))
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream):
-                    result = gather(ids)
-                ids.copy_(ids.flip(0))
-                graph.replay()
-                assert torch.equal(result, reference(weight, ids))
-    finally:
-        gather.close()
+    gather.warm_up()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for dtype in (torch.int32, torch.int64):
+            ids = torch.tensor(TOKENS, dtype=dtype, device="cuda")
+            assert torch.equal(gather(ids), reference(weight, ids))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                result = gather(ids)
+            ids.copy_(ids.flip(0))
+            graph.replay()
+            assert torch.equal(result, reference(weight, ids))
 
 
 def test_matches_indexing(tmp_path):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A failed or unfinished copy between GPUs is never read or overwritten."""
 
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
@@ -54,83 +54,33 @@ def test_stream_must_eventually_release_trigger(monkeypatch):
         prefill_exchange._wait_for_copy(Mock(return_value=1), object(), object())
 
 
-def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
-    import torch
-    import torch.distributed as dist
-
-    hip = Mock()
-    hip.hipIpcCloseMemHandle.return_value = 0
-    hip.hipFree.return_value = 0
-    monkeypatch.setattr(peer, "load_hip_runtime", lambda: hip)
-    monkeypatch.setattr(torch.cuda, "synchronize", hip.wait)
-    monkeypatch.setattr(dist, "barrier", hip.barrier)
-    guarded = [n * 4096 + peer.PREFIX for n in range(1, 5)]
-    raw = [n * 4096 for n in range(5, 9)]
-    graph = {b"capture": 100}
-    for _ in range(2):
-        peer.release(1, "gloo", "cuda:1", raw, guarded=(guarded,), borrowed=graph)
-    assert not guarded and not raw and not graph
-    assert hip.mock_calls == [
-        call.wait("cuda:1"),
-        call.barrier(group="gloo"),
-        call.hipIpcCloseMemHandle(100),
-        *(call.hipIpcCloseMemHandle(n * 4096) for n in (5, 7, 8, 1, 3, 4)),
-        call.barrier(group="gloo"),
-        call.hipFree(6 * 4096),
-        call.hipFree(2 * 4096),
-    ]
-
-
 @pytest.mark.parametrize("step", ["allocate", "map"])
 @pytest.mark.parametrize("failing", [1, 3])
-def test_failed_sharing_raises_on_every_rank_and_frees_it_all(
-    monkeypatch, step, failing
-):
+def test_failed_sharing_raises_on_every_rank(monkeypatch, step, failing):
+    """Rank 1 runs here. It, or rank 3, can't allocate or can't map."""
     import torch
-    import torch.distributed as dist
 
-    # Rank 1 runs here and shares two buffers. Its second allocation or its third
-    # mapping fails, or rank 3 reports that one of its own did.
-    base, failed_here = 4096, failing == 1
-    steps, allocated = ["allocate", "handles", "map"], []
+    failed_here, steps = failing == 1, ["allocate", "handles", "map"]
 
     def exchange(obj, rank, group):
         now = steps.pop(0)
         if now == "handles":
-            return [[b"%d%d" % (peer, i) for i in range(2)] for peer in range(4)]
+            return [[b"handle"]] * 4
         assert (obj is not None) == (now == step and failed_here)
         return [None] * failing + ["out of memory" if now == step else None]
 
-    def allocate(size):
-        if step == "allocate" and failed_here and allocated:
-            raise RuntimeError("out of memory")
-        allocated.append(size)
-        return len(allocated) * base, b"own"
+    def call(name):
+        def run(*args, **kwargs):
+            if step == name and failed_here:
+                raise RuntimeError("out of memory")
+            return 4096
 
-    def open_mem_handle(raw):
-        if step == "map" and failed_here and raw == b"20":
-            raise RuntimeError("out of memory")
-        return (10 + int(raw)) * base
+        return run
 
-    hip = Mock()
     monkeypatch.setattr(peer, "exchange", exchange)
-    monkeypatch.setattr(peer, "allocate_shared_buffer_and_handle", allocate)
-    monkeypatch.setattr(peer, "open_mem_handle", open_mem_handle)
-    monkeypatch.setattr(peer, "load_hip_runtime", lambda: hip)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
-    monkeypatch.setattr(dist, "barrier", hip.barrier)
+    monkeypatch.setattr(peer, "allocate", call("allocate"))
+    monkeypatch.setattr(peer, "open_handle", call("map"))
+    monkeypatch.setattr(peer, "export_handle", lambda ptr: b"handle")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     with pytest.raises(RuntimeError, match="out of memory"):
-        peer.share(1, "gloo", 64, guarded=[64])
-
-    if step == "allocate":
-        closed, freed = [], [1] if failed_here else [1, 2]
-    else:
-        # Handles 00 and 01, then 20 and 21, then 30 and 31.
-        closed = [10, 11] if failed_here else [10, 11, 30, 31, 40, 41]
-        freed = [1, 2]
-    calls = [(c[0], c.args[0].value // base) for c in hip.mock_calls if c.args]
-    assert calls == [("hipIpcCloseMemHandle", n) for n in closed] + [
-        ("hipFree", n) for n in freed
-    ]
-    if step == "map":  # the peers close before this rank frees
-        assert hip.mock_calls[len(closed)] == call.barrier(group="gloo")
+        peer.share(1, "gloo", 64)

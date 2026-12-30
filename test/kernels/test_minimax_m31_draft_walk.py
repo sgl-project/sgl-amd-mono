@@ -106,19 +106,16 @@ def _check(requests, temperature):
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    try:
-        with torch.cuda.stream(stream):
-            walk.warm_up()
-            verify(lambda: walk(*args))
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                walk(*args)
-            walk.reset_after_capture()
-            for _ in range(3):
-                anchor.add_(1)
-                verify(graph.replay)
-    finally:
-        walk.close()
+    with torch.cuda.stream(stream):
+        walk.warm_up()
+        verify(lambda: walk(*args))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            walk(*args)
+        walk.reset_after_capture()
+        for _ in range(3):
+            anchor.add_(1)
+            verify(graph.replay)
 
 
 @pytest.mark.parametrize("requests,temperature", CASES.values(), ids=CASES)

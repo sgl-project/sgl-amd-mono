@@ -701,7 +701,7 @@ def wait_local(load, pending, first=None):
                 _stop_launch()
 
 
-# TP4 setup, guard records and IPC teardown.
+# TP4 guard records.
 #
 # Each rank writes its own wait record before the communicator's first barrier.
 # Word seven holds the writer rank. Four 64-bit IPC addresses

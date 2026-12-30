@@ -225,7 +225,6 @@ def _install_vocab_gather(model, tp, device):
     )
     if vg is None:
         return
-    tp.on_destroy(vg.close)
     vg.warm_up()
     vg.warm_up_norm(model.layers[0].input_layernorm.weight)
     embed._m31_vocab_gather = vg
@@ -257,7 +256,6 @@ def install(target):
     )
     if decoder is None:
         return
-    tp.on_destroy(decoder.close)
     decoder.warm_up()
     target._m31_post_norm_capture = decoder.capture
     _install_vocab_gather(target.model, tp, device)

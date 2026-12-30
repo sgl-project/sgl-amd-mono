@@ -211,8 +211,7 @@ def test_draft_sampler_writes_sglangs_buffers_for_small_batches(kernels, monkeyp
 
     walk = Walk()
     monkeypatch.setattr(sampler.draft_walk, "prepare", lambda *args: walk)
-    closers = []
-    group = SimpleNamespace(cpu_group=None, on_destroy=closers.append)
+    group = SimpleNamespace(cpu_group=None)
     weight = SimpleNamespace(weight=None)
     model = SimpleNamespace(
         markov_head=SimpleNamespace(
@@ -238,10 +237,10 @@ def test_draft_sampler_writes_sglangs_buffers_for_small_batches(kernels, monkeyp
         dict(step_logits=whole_vocab),
     ):
         steps = sampler.bind(model, **{**buffers, **change})
-        assert steps(1) is None and not closers
+        assert steps(1) is None and not hasattr(model, "_m31_draft_walk")
 
     steps = sampler.bind(model, **buffers)
-    assert model._m31_draft_walk is walk and closers == [walk.close]
+    assert model._m31_draft_walk is walk
     assert steps(12) is not None and steps(13) is None
     hidden = torch.ones(2 * 7, sampler.WIDTH, dtype=torch.bfloat16)
     tokens, _ = steps(2)(hidden, torch.tensor([10, 20]))

@@ -6,7 +6,6 @@
 #   amd_kernels/embedding/vocab_gather_gemma_mxfp8_h6144/host.py
 """Token embeddings read from four vocabulary shards, optionally normalized and quantized in the same launch."""
 
-import ctypes
 import functools
 import struct
 
@@ -18,6 +17,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from sgl_amd_mono.common.peer import allocation_base, export_handle
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from .compiled import PRELOAD_HINTS, run_compiled
@@ -36,7 +36,6 @@ from .device import (
     xcd_grid,
     xcd_row,
 )
-from .ipc import allocation_handle, load_hip_runtime
 from .peer import connect, exchange
 from .peer_kernel import _load_clean, compile_fence_publish
 
@@ -397,7 +396,7 @@ class VocabGather:
 
     Construct once on each of four TP ranks after loading weights. Shards have
     the same vocabulary size, rank order, hidden 6144, and contiguous bf16 data.
-    The weights remain alive and immutable until ``close()``. No GPU copy is
+    The weights must stay in place and unchanged from here on. No GPU copy is
     retained. Eager and graph calls launch the same stateless FlyDSL kernel.
     """
 
@@ -414,7 +413,7 @@ class VocabGather:
             or dist.get_rank(group) != rank
         ):
             raise ValueError("select this rank device before mapping weights")
-        self.weight, self.rank, self.group = weight, rank, group
+        self.weight = weight
         self.shard_vocab = weight.shape[0]
         # A prior GPU load/preshuffle may leave dirty owner L2 lines. Publish
         # every XCD once before exposing these immutable weights to peers.
@@ -425,15 +424,16 @@ class VocabGather:
         )
         error = None
         try:
-            base, handle = allocation_handle(weight.data_ptr())
+            base = allocation_base(weight.data_ptr())
+            handle = export_handle(base)
         except RuntimeError as exc:
             base, handle, error = 0, b"", str(exc)
         torch.cuda.synchronize(weight.device)
         shards = exchange((weight.data_ptr() - base, self.shard_vocab), rank, group)
         if any(vocab != self.shard_vocab for _, vocab in shards):
             raise ValueError("unequal vocabulary shards")
-        (self.mapped,) = connect(rank, group, [(base, handle)], error)
-        pointers = [p + offset for p, (offset, _) in zip(self.mapped, shards)]
+        (mapped,) = connect(rank, group, [(base, handle)], error)
+        pointers = [p + offset for p, (offset, _) in zip(mapped, shards)]
         self.peers = torch.tensor(pointers, dtype=torch.int64, device=weight.device)
         torch.cuda.synchronize(weight.device)
         dist.barrier(group=group)
@@ -478,17 +478,6 @@ class VocabGather:
     def warm_up(self):
         for dtype in (torch.int32, torch.int64):
             self(torch.zeros(1, dtype=dtype, device=self.weight.device))
-
-    def close(self):
-        torch.cuda.synchronize(self.weight.device)
-        dist.barrier(group=self.group)
-        hip = load_hip_runtime()
-        hip.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
-        for r, p in enumerate(self.mapped):
-            if r != self.rank:
-                rc = hip.hipIpcCloseMemHandle(ctypes.c_void_p(p))
-                assert rc == 0, rc
-        self.mapped.clear()
 
 
 def prepare(group, weight):

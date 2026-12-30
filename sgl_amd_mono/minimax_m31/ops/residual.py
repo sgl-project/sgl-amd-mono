@@ -13,11 +13,11 @@ import torch
 import torch.distributed as dist
 
 from sgl_amd_mono.common.operators import lookup
+from sgl_amd_mono.common.peer import allocation_base, export_handle, open_handle
 
-from . import ipc, peer, residual_kernel
+from . import peer, residual_kernel
 from .compiled import run_compiled
 from .device import H
-from .ipc import allocation_handle, open_mem_handle
 from .mxfp8_linear import _f32_bits, _out_or_empty, code_tile_rows_for
 from .peer import exchange
 from .residual_kernel import compile_ar_mxfp8
@@ -79,10 +79,10 @@ class GraphInputs:
         index: dict[int, int] = {}
         metas = []
         for p in new:
-            base, raw = allocation_handle(p)
+            base = allocation_base(p)
             if base not in index:
                 index[base] = len(handles)
-                handles.append(raw)
+                handles.append(export_handle(base))
             metas.append((index[base], p - base))
         every = exchange((handles, metas), self.rank, self.group)
         rows = torch.empty((len(new), WORLD), dtype=torch.int64)
@@ -94,9 +94,9 @@ class GraphInputs:
                     continue
                 for raw in hs:
                     if raw not in self._opened:
-                        self._opened[raw] = open_mem_handle(raw)
+                        self._opened[raw] = open_handle(raw)
                 rows[:, r] = torch.tensor([self._opened[hs[i]] + off for i, off in ms])
-        except (RuntimeError, ValueError) as exc:
+        except RuntimeError as exc:
             error = str(exc)
         peer.agree(error, self.rank, self.group)
         self.table[self._filled : self._filled + len(new)].copy_(rows)
@@ -155,24 +155,15 @@ class ArNormComm(GraphInputs):
         super().__init__(rank, group, device)
         (self.bufs,) = peer.share(rank, group, guarded=[residual_kernel.BUF_BYTES])
         flags = torch.as_tensor(
-            ipc.DeviceBytes(self.bufs[rank], residual_kernel.FLAG_BYTES), device=device
+            peer.DeviceBytes(self.bufs[rank], residual_kernel.FLAG_BYTES), device=device
         )
         flags.zero_()
         self.counts = torch.zeros(
             residual_kernel.MAX_ROWS, dtype=torch.int32, device=device
         )
-        peer.prepare(rank, self.bufs, device, -peer.PREFIX)
+        peer.write_guard(rank, self.bufs, device, -peer.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
-
-    def close(self):
-        peer.release(
-            self.rank,
-            self.group,
-            self.device,
-            guarded=(self.bufs,),
-            borrowed=self._opened,
-        )
 
 
 class SlotsArNormComm:
@@ -194,16 +185,15 @@ class SlotsArNormComm:
             b + residual_kernel.SLOTS4_ONESHOT_BUF_BYTES + peer.PREFIX
             for b in self.bufs
         ]
-        peer.prepare(rank, self.bufs, device, residual_kernel.SLOTS4_ONESHOT_BUF_BYTES)
+        peer.write_guard(
+            rank, self.bufs, device, residual_kernel.SLOTS4_ONESHOT_BUF_BYTES
+        )
         self.counts = torch.zeros(
             residual_kernel.SLOTS4_STM_MAX_ROWS, dtype=torch.int32, device=device
         )
-        peer.prepare(rank, self.bufs, device, -peer.PREFIX)
+        peer.write_guard(rank, self.bufs, device, -peer.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
-
-    def close(self):
-        peer.release(self.rank, self.group, self.device, guarded=(self.bufs,))
 
     @staticmethod
     def supports(rows):
@@ -414,20 +404,9 @@ class StagedArNormComm:
             residual_kernel.STM_MAX_ROWS, dtype=torch.int32, device=device
         )
         for buffers in (self.bufs, self.stream_bufs, self.bufs8, self.register_bufs):
-            peer.prepare(rank, buffers, device, -peer.PREFIX)
+            peer.write_guard(rank, buffers, device, -peer.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
-
-    def close(self):
-        if self._inplace is not None:
-            self._inplace.close()
-            self._inplace = None
-        peer.release(
-            self.rank,
-            self.group,
-            self.device,
-            guarded=(self.bufs, self.stream_bufs, self.bufs8, self.register_bufs),
-        )
 
     oneshot_max_rows = 13
     oneshot_max_rows_mxfp8 = 15
@@ -889,7 +868,8 @@ def graph_input_error() -> str | None:
     if any(s["is_expandable"] for s in torch.cuda.memory_snapshot()):
         return "not with PyTorch expandable segments (graph inputs are shared by IPC handle)"
     try:
-        allocation_handle(torch.empty((320, 6144), device="cuda").data_ptr())
+        sample = torch.empty((320, 6144), device="cuda")
+        export_handle(allocation_base(sample.data_ptr()))
     except RuntimeError as exc:
         return str(exc)
     return None
@@ -992,11 +972,6 @@ class DecoderArNorm:
             owned_residual=owned_residual,
         )
         return (q, s), residual
-
-    def close(self):
-        """Collectively release the peer mappings after the last graph replay."""
-        self.slots.close()
-        self.staged.close()
 
 
 def prepare(group, weight, eps, moe, *, local_error=None):

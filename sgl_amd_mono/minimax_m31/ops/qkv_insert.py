@@ -12,10 +12,10 @@ import threading
 import torch
 
 from sgl_amd_mono.common.operators import lookup
+from sgl_amd_mono.common.peer import hip_runtime
 
 from . import mxfp8_linear, pages, qkv_insert_kernel
 from .compiled import run_compiled
-from .ipc import load_hip_runtime
 from .qkv_insert_kernel import K, N
 from .tables import QKV_FUSED_LARGE
 
@@ -42,7 +42,7 @@ _COUNTERS: dict[tuple[torch.device, tuple], torch.Tensor] = {}
 @functools.cache
 def _capture_info_api():
     """The HIP capture ID distinguishes graphs built on the same stream (stdlib ctypes, no device launch)."""
-    lib = load_hip_runtime()
+    lib = hip_runtime()
     fn = lib.hipStreamGetCaptureInfo
     fn.argtypes = [
         ctypes.c_void_p,

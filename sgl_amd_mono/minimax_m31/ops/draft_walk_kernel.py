@@ -17,7 +17,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from . import device as dev
-from . import ipc, peer
+from . import peer
 from .device import _i32, _log_normal, _lshr, _swap
 from .peer_kernel import SYS, _read_sequence, sel4
 from .tables import NO_INDEX, V_SHARD, V_TOTAL, R
@@ -39,37 +39,27 @@ class OwnerExchange:
         self.rank, self.group = rank, group
         self.counter = torch.zeros(1, dtype=torch.int32, device=device)
         self.device = self.counter.device
-        self.closed = False
         with torch.cuda.device(self.device):
             self.ptrs, self.flags = peer.share(
                 rank, group, 2 * slot_bytes, FLAG_BYTES + peer.GUARD_BYTES
             )
             self.pool = torch.as_tensor(
-                ipc.DeviceBytes(self.ptrs[rank], 2 * slot_bytes), device=self.device
+                peer.DeviceBytes(self.ptrs[rank], 2 * slot_bytes), device=self.device
             )
-            peer.prepare(rank, self.flags, self.device, FLAG_BYTES)
+            peer.write_guard(rank, self.flags, self.device, FLAG_BYTES)
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
 
     def reset_after_capture(self):
         """Reset every rank after warm-up. Preserve the IPC guard and its sticky flags."""
-        if self.closed:
-            raise RuntimeError("the TP4 owner exchange is closed")
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
         self.counter.zero_()
         torch.as_tensor(
-            ipc.DeviceBytes(self.flags[self.rank], FLAG_BYTES), device=self.device
+            peer.DeviceBytes(self.flags[self.rank], FLAG_BYTES), device=self.device
         ).zero_()
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
-
-    def close(self):
-        if self.closed:
-            return
-        self.pool = None
-        peer.release(self.rank, self.group, self.device, self.ptrs, self.flags)
-        self.closed = True
 
 
 # The DSpark Markov walk over TP4: next-token bias GEMM, Gumbel-max and the four-rank reduce, up to 12 requests.
