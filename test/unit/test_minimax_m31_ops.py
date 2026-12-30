@@ -13,7 +13,9 @@ from sgl_amd_mono.minimax_m31.ops import (
     sparse_attention,
 )
 from sgl_amd_mono.minimax_m31.ops import sparse_attention_kernel as stage
-from sgl_amd_mono.minimax_m31.ops import verify_index
+from sgl_amd_mono.minimax_m31.ops import (
+    verify_index,
+)
 from sgl_amd_mono.minimax_m31.ops.pages import index_pages, score_width
 from sgl_amd_mono.minimax_m31.ops.warm_up import _build, _run_workers, _spec
 from sgl_amd_mono.minimax_m31.serving.prepare import prepare

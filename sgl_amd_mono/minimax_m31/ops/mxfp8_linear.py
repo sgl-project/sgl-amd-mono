@@ -36,7 +36,12 @@ from .tables import (
     SHAPES,
 )
 from .tables import Config as _Config
-from .tables import Key, covers, lookup, warmup_rows
+from .tables import (
+    Key,
+    covers,
+    lookup,
+    warmup_rows,
+)
 
 # Compile cache + launch wrappers of the Gemma add + RMSNorm kernels.
 
