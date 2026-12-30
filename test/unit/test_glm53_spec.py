@@ -26,8 +26,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.glm53 import HF_CONFIG, check
+from sgl_amd_mono.glm53 import check
 from sgl_amd_mono.glm53 import spec as glm53
+from sgl_amd_mono.glm53.config import HF_CONFIG
 from sgl_amd_mono.glm53.gfx950.weights import rope_tables
 
 # GLM-5.3's layer structure and quantization (its config.json)
@@ -1129,6 +1130,20 @@ def test_every_bound_names_an_output_the_check_reports():
 def test_the_check_rejects_an_output_it_does_not_list():
     with pytest.raises(ValueError, match="dense.mlp_out.rel"):
         check._bounds("layer 1", {"dense.mlp_out.rel": 0.0})
+
+
+def test_only_the_long_rows_have_the_wider_bound_on_the_o_proj_output():
+    ref = torch.ones(3, 8)
+    off = torch.tensor([[1.0], [1.16], [1.16]])
+    got = check.attn_values(ref * off, ref, torch.tensor([30, 2405, 102005]))
+    assert got == pytest.approx(
+        {"dense.attn.rel": 0.16 / 2**0.5, "dense.attn_long.rel": 0.16}
+    )
+    got = check.attn_values(ref[:1] * 1.16, ref[:1], torch.tensor([2405]))
+    bounds = glm53.NUMERICS.bounds
+    assert got["dense.attn.rel"] > bounds["dense.attn.rel"] == 0.15
+    # 0.152 at 102K keys is a healthy job's; x1.2 on the o_proj scales gives 0.197 up
+    assert 0.152 < bounds["dense.attn_long.rel"] < 0.197
 
 
 def test_the_dense_check_reads_the_launch_s_o_proj_partials():

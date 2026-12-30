@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Symmetric peer memory for in-kernel TP collectives, through this process's HIP runtime.
 
 ``create_shared_buffer`` supports only CUDA. Construction is collective, and all
@@ -88,6 +89,8 @@ def _alloc_uncached(nbytes: int, flags: int = _DEVICE_MALLOC_UNCACHED) -> int:
         "hipExtMallocWithFlags",
     )
     _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
+    if ptr.value is None:
+        raise RuntimeError("hipExtMallocWithFlags returned a null pointer")
     return int(ptr.value)
 
 
@@ -110,6 +113,8 @@ def _open(handle: bytes) -> int:
         ),
         "hipIpcOpenMemHandle",
     )
+    if out.value is None:
+        raise RuntimeError("hipIpcOpenMemHandle returned a null pointer")
     return int(out.value)
 
 

@@ -1,5 +1,5 @@
 """The SGLang methods DeepSeek-V4-Pro's span launches stand in for, pinned by
-source digest on SGLang e44ddda929.
+source digest on SGLang 17c0bb6bf2.
 
 ``layer_launch.py`` switches each served layer's ``forward`` to two launches for the
 length of a routed DSpark verify step, with SGLang's indexer scoring and sparse
@@ -32,8 +32,9 @@ import pytest
 
 ROOT = Path(find_spec("sglang").origin).resolve().parent
 
-# (file under the sglang package, definition) -> (sha256 prefix of its source,
-# what in sgl_amd_mono/deepseek_v4 stands in for it or follows it)
+# (file under the sglang package, definition) -> (sha256 prefix of its source, "new|old"
+# where the launch stands in for the definition as either SGLang version has it; what in
+# sgl_amd_mono/deepseek_v4 stands in for it or follows it)
 PINNED = {
     ("srt/models/deepseek_v4_platform_stage.py", "NonCudaDecoderMixin.forward"): (
         "41cbbdddd8cb7288",
@@ -41,8 +42,10 @@ PINNED = {
         "boundary and the attention's front in the pre launch, SGLang's sparse "
         "attention, the rest of the layer in the post launch)",
     ),
+    # SGLang #60271: the switch in front of the fused verify store is gone; it was on by
+    # default, and that branch is the one that stays
     ("srt/models/deepseek_v4.py", "MQALayer._forward_prepare"): (
-        "241684749d7c188c",
+        "10f331281471fa25|241684749d7c188c",
         "the pre launch (the front and the compressors) and "
         "layer_launch.LayerForward._attention_after_pre, which runs the indexer's "
         "scoring as this method calls it",
@@ -50,9 +53,10 @@ PINNED = {
     # SGLang #45729: a branch for decode DP under prefill CP, where
     # cp_decode_attn_mode is "dp". SGLang grants that mode to DeepSeek-V4.1 on SM90
     # alone (arg_groups/model_hook.py), so a routed step does not take the branch;
-    # without it the same statements run
+    # without it the same statements run. SGLang #60271: the error raised with the fused
+    # verify store switched off is gone, with the switch
     ("srt/models/deepseek_v4.py", "MQALayer.forward"): (
-        "f0bef75e07064fb1",
+        "04cdfeed9bc0a3f3|f0bef75e07064fb1",
         "layer_launch.LayerForward._attention and _arm (the order: the prepare, the "
         "sparse attention on the pre launch's packed Q, wo_a, wo_b)",
     ),
@@ -71,11 +75,14 @@ PINNED = {
         "layer_launch.LayerForward._run calls it where the attention gave no fused "
         "decode output",
     ),
+    # SGLang #58234, here and in HashTopK.forward and forward_gate: a router that also
+    # sorts for the experts, armed by SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT (off by
+    # default). Unarmed, the three run the statements they ran
     (
         "srt/models/deepseek_v4_platform_stage.py",
         "NonCudaDecoderMixin._run_moe_ffn_dp_sync",
     ): (
-        "94eb58d81bb97d2e",
+        "d00b9b71637e6c90|94eb58d81bb97d2e",
         "the post launch's FFN half, which moves no rows as MoeRowTransport does "
         "(layer_launch.server_blockers: no attention DP, no MoE all-to-all)",
     ),
@@ -134,7 +141,7 @@ PINNED = {
         "the post launch's router",
     ),
     ("srt/layers/moe/hash_topk.py", "HashTopK.forward"): (
-        "1e614ea78363163d",
+        "e551d3f23e24954d|1e614ea78363163d",
         "the post launch's router on a layer routed by the token id: what the hash "
         "top-k is handed (tid2eid, the shared expert's slots, the routed scale, the "
         "scoring function), the weights in float32 on HIP, the scale on the output, "
@@ -163,11 +170,14 @@ PINNED = {
         "the pre launch's boundary A and the post launch's closing boundary: the "
         "fused mHC post + pre of layers 1 and up, and what it returns",
     ),
+    # SGLang #48094: the Triton boundary is handed the next RMSNorm's weight and eps and
+    # folds that norm in on gfx1250 with a bf16 weight, nowhere else. On gfx950 it calls
+    # its kernel and returns what it did; AITER's boundary is not touched
     (
         "srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py",
         "try_mhc_fused_post_pre_boundary",
     ): (
-        "c9312d8f5bfd3ccd",
+        "69220c2577490e3b|c9312d8f5bfd3ccd",
         "the same two boundaries (AITER's kernel first, else the Triton one)",
     ),
     (
@@ -180,7 +190,7 @@ PINNED = {
         "eps, the order of the results)",
     ),
     ("srt/models/deepseek_v4.py", "DeepseekV4DecoderLayerBase.hc_pre"): (
-        "6ec07cdde8a4b0c1",
+        "e161e4ab934935db",
         "the pre launch's boundary A of the model's first layer (hc_pre alone); also "
         "every boundary of the draft's stages (draft_stage)",
     ),
@@ -221,7 +231,7 @@ PINNED = {
         "run (the draft's FFN as well)",
     ),
     ("srt/models/deepseek_common/amd/deepseek_v2_hip_moe.py", "forward_gate"): (
-        "c4888a2be76740ee",
+        "1732a25b27f81000|c4888a2be76740ee",
         "the post launch's router: the split-K router, which this model does not "
         "take (the draft's FFN as well)",
     ),
@@ -267,7 +277,7 @@ def test_what_a_launch_stands_in_for_has_not_drifted(file, name):
     assert name in _definitions(file), f"{file} has no {name} any more"
     want, mirror = PINNED[file, name]
     got = _digest(file, name)
-    assert got == want, (
+    assert got in want.split("|"), (
         f"{name} ({file}) changed ({want} -> {got}). In sgl_amd_mono/deepseek_v4, "
         f"{mirror} stands in for it: read the diff, update the launch or the glue if "
         f"a routed verify step is affected, then put {got} here."

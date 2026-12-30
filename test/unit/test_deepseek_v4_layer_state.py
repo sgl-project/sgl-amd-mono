@@ -442,7 +442,6 @@ def test_sglang_calls_resolve_against_sglang():
     from importlib.util import find_spec
     from pathlib import Path
 
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsv4 import unified_kv_gate
     from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -481,7 +480,6 @@ def test_sglang_calls_resolve_against_sglang():
         is_hip,
     ):
         assert callable(f)
-    assert isinstance(envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get(), bool)
     # whether the decode hands wo_a its MXFP8 input: a bool on any build (False
     # without AITER)
     from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.runtime import (

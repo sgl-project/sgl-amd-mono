@@ -1,5 +1,5 @@
 """The SGLang methods DeepSeek-V4-Pro's DSpark draft kernels stand in for, pinned by
-source digest on SGLang f2b45e51cf.
+source digest on SGLang 17c0bb6bf2.
 
 ``gfx950/t1/draft_host.py`` runs the draft's forward
 (``draft_stage.py``: the embedding launch, the stages' launches, SGLang's final
@@ -102,7 +102,7 @@ PINNED = {
     # SGLang #53221: the NPU's returns moved behind `_model_ops`, which is None off
     # NPU; what a HIP server runs is unchanged
     ("srt/models/deepseek_v4_mhc.py", "post"): (
-        "e59d486c87645a59",
+        "0f24236b372ed045",
         "draft_stage's final hc_post (called as is)",
     ),
     ("srt/speculative/dspark_components/dspark_draft.py", "draft_markov_block"): (

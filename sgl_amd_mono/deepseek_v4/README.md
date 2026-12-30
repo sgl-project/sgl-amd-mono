@@ -378,8 +378,8 @@ settings, change no launch and are not listed.
 | `SGLANG_AMD_MONO_FAULT_INJECT` | unset | `rank:site:after`: the fail-stop tests' stall of that rank's `post` or cross-layer launch at the wait `site`, once `after` launches of the family have run. Read when the template is imported and built into every rank's kernel (a span's kernel is one build for all the ranks; it is armed by the launch's rank argument): other kernels than the served ones |
 
 The new code reads no other variable of its own. Which server runs the span launches is decided from the server's
-configuration, four of SGLang's switches among it, read through SGLang's `envs`: `SGLANG_USE_AITER`,
-`SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY`, `SGLANG_OPT_USE_ONLINE_COMPRESS` and `SGLANG_EXPERIMENTAL_ONLINE_C128_MTP`.
+configuration, three of SGLang's switches among it, read through SGLang's `envs`: `SGLANG_USE_AITER`,
+`SGLANG_OPT_USE_ONLINE_COMPRESS` and `SGLANG_EXPERIMENTAL_ONLINE_C128_MTP`.
 
 ## Files
 

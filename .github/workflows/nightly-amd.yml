@@ -29,6 +29,10 @@ on:
         description: "Add server-speed (main against the monokernel-off reference)"
         type: boolean
         default: false
+      download:
+        description: "Only download every model's checkpoints to each CI node (after adding a model, or for a new or wiped node)"
+        type: boolean
+        default: false
       image:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
         default: ""
@@ -53,6 +57,7 @@ jobs:
       mode: ${{ steps.matrix.outputs.mode }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       sha: ${{ steps.matrix.outputs.sha }}
+      date: ${{ steps.matrix.outputs.date }}
       image: ${{ steps.image.outputs.image }}
     steps:
       - uses: actions/checkout@v4
@@ -72,6 +77,7 @@ jobs:
           matrix="$(python3 scripts/ci/models.py "$mode" --models "$MODELS" $SPEED)"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
           echo "matrix: $matrix"
 
       - name: Image
@@ -89,8 +95,35 @@ jobs:
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
           echo "image: $IMAGE"
 
+  # Every model's checkpoints on every node, so that a test job does not wait for them
+  download:
+    needs: plan
+    if: inputs.download || needs.plan.outputs.mode == 'weekly'
+    name: download (${{ matrix.node }})
+    runs-on: [self-hosted, sgl-amd-mono-mi355x]
+    timeout-minutes: 1440
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [crsuse2-m2m-v3-010, crsuse2-m2m-v3-022, crsuse2-m2m-v3-060, crsuse2-m2m-v3-123]
+    env:
+      CI_NODE: ${{ matrix.node }}
+      CI_IMAGE: ${{ needs.plan.outputs.image }}
+      CI_PR_SHA: ${{ needs.plan.outputs.sha }}
+      CI_BASE_SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: harness
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - run: bash harness/scripts/ci/slurm_launch.sh all download
+
   test:
     needs: plan
+    if: ${{ !inputs.download }}
     # `nightly (<model>)` or `weekly (<model>)`, as the PR test's `test (<model>)`;
     # queue_status.py finds the scheduled nightly's jobs by the `nightly (` prefix.
     name: ${{ needs.plan.outputs.mode }} (${{ matrix.model }})
@@ -147,7 +180,7 @@ jobs:
 
   report:
     needs: [plan, test]
-    if: always() && needs.plan.result == 'success'
+    if: always() && needs.plan.result == 'success' && !inputs.download
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -163,6 +196,25 @@ jobs:
         with:
           path: artifacts
 
+      # What failed at the last scheduled run, for the report to tell the new failures.
+      # Only those runs keep it: one started by hand may run other models or images. If
+      # it cannot be read, the report goes on without it and hands nothing on, so the
+      # next one compares with the same run.
+      - name: Earlier failures
+        id: earlier
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          runs="$(gh run list -w nightly-amd.yml -e schedule -s completed -L 10 --json databaseId -q '.[].databaseId')"
+          for run in $runs; do
+            n="$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts?name=nightly-state" --jq .total_count)"
+            [[ "$n" != 0 ]] || continue
+            gh run download "$run" -n nightly-state
+            break
+          done
+
       - name: Report
         env:
           GH_TOKEN: ${{ github.token }}
@@ -176,6 +228,15 @@ jobs:
           expect="$(jq -r 'map(.model) | join(",")' <<< "$MATRIX")"
           python3 harness/scripts/ci/report.py --nightly --results results --expect "$expect" \
             --title "AMD ${{ needs.plan.outputs.mode }} (main)" \
-            --run-url "$RUN_URL" --out report.md > /dev/null || rc=$?
+            --run-url "$RUN_URL" --date "${{ needs.plan.outputs.date }}" \
+            --failures failures.json --out report.md > /dev/null || rc=$?
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'schedule' && steps.earlier.outcome == 'success'
+        with:
+          name: nightly-state
+          path: failures.json
+          retention-days: 90
+          overwrite: true
