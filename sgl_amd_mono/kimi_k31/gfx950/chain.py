@@ -34,8 +34,8 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
+from sgl_amd_mono.common.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import sreg
-from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages.attnres import attnres_row, red_words, scalars
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import (

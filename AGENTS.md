@@ -42,6 +42,7 @@ Enforced by `scripts/lint/check_env_vars.py` (pre-commit + Lint CI):
 - **Built at load:** Allocate buffers and compile kernels for all covered widths at build — never inside a step or graph capture.
 - **In-place weights:** Read SGLang's loaded weights directly; log any one-time load-time layout copy.
 - **Declared numerics:** State exact vs. tolerance bounds in `Numerics` and test accordingly; every rank gets identical all-reduce bits.
+- **Profiling instrumentation:** Use FlyDSL 0.6 native `flydsl.expr.ktrace` (`fx.ktrace.mark` / `range` / `capture`) for new standalone `gfx950` kernels; use `common/stamps.py` for zero-`vmcnt` LDS-buffered all-CTA tick matrices (`stamp_begin`/`stamp`/`mark`/`stamp_flush`) and `gfx950` ATT/SQTT markers (`sqtt_stage`/`sqtt_handoff`). Do not add model-local stamp implementations or mid-kernel global timeline stores.
 
 ## PRs & Verification
 

@@ -52,7 +52,12 @@ from sgl_amd_mono.common.plan import (
     first_task,
     pair_layout,
 )
-from sgl_amd_mono.common.stamps import stamp
+from sgl_amd_mono.common.stamps import (
+    SQTT_WAIT_BEGIN,
+    SQTT_WAIT_END,
+    mark,
+    sqtt_handoff,
+)
 from sgl_amd_mono.common.sync import (
     preg,
     publish,
@@ -1366,21 +1371,26 @@ def run_moe(c, key, bid, before_ug=None):
     route0, shared0 = c["rs"].route0, c["rs"].shared0
     shared_tasks = c["d"].shared_tasks
     ug_tasks = c["rs"].max_u * c["rs"].ug_parts
+    tl_on = c.get("tls") is not None
     for t in range(first_task(bid, XQ0), s, BLOCKS):
+        if tid == 0:
+            sqtt_handoff(tl_on, SQTT_WAIT_BEGIN, t)
         await_x(c, [t])
+        if tid == 0:
+            sqtt_handoff(tl_on, SQTT_WAIT_END, t)
         stage_xq(c, t)
         publish(c["put"], c["x8rdy"], t, 1, tid == 0)
-    stamp(c, 19)
+    mark(c, 19)
     multi = len(token_tiles(s)) > 1
     for task in range(first_task(bid, c["rs"].router0), router_tasks, BLOCKS):
         # wide, the gate rows go out before x's wait (narrower it is slower: ROCm/ATOM)
         wvs = router_weights(c, task) if const_expr(s >= ROUTER_EARLY_FROM) else None
         await_x(c, list(range(s)))
         stage_router(c, task, wvs)
-    stamp(c, 20)
+    mark(c, 20)
     for t in range(first_task(bid, route0), s, BLOCKS):
         stage_route(c, t)
-    stamp(c, 21)
+    mark(c, 21)
     c["xl"], c["xsl"] = c["x8l"], c["x8sl"]
     # one shared unit a CTA at most: straight-line code, so LLVM does not hoist its loads
     assert c["rs"].shared_units <= BLOCKS
@@ -1399,7 +1409,7 @@ def run_moe(c, key, bid, before_ug=None):
             n = fx.min(fx.Int32(TILE), s - t0)
             load_x8_rows(c, "x8", "x8s", c["x8l"], c["x8sl"], lambda j: t0 + j, n)
             stage_shared(c, unit % shared_tasks, gops, t0, n)
-    stamp(c, 22)
+    mark(c, 22)
     if const_expr(before_ug is not None):
         before_ug()
     c["xl"], c["xsl"] = c["x8rl"], c["x8rsl"]
@@ -1426,7 +1436,7 @@ def run_moe(c, key, bid, before_ug=None):
         if loaded == 0:
             # no ug task here: the down stage still reads the route table
             load_route(c, c["tab"])
-    stamp(c, 24)
+    mark(c, 24)
     assert BLOCKS < DOWN_TASKS <= 2 * BLOCKS
     # every CTA its tile; the first DOWN_TASKS - BLOCKS CTAs to arrive take the extra tiles
     down_task = first_task(bid, DOWN0)
@@ -1435,12 +1445,12 @@ def run_moe(c, key, bid, before_ug=None):
         stage_down(c, [down_task, BLOCKS + rank])
     else:
         stage_down(c, [down_task])
-    stamp(c, 25)
+    mark(c, 25)
     # token parallel: this rank's rows' sums alone, ``out`` from its first row
     cr = c if const_expr(c["own"] is None) else c["own_view"]
     for task in range(first_task(bid, RED0), RED_TASKS, BLOCKS):
         stage_reduce(cr, task)
-    stamp(c, 26)
+    mark(c, 26)
 
 
 def await_x(c, tokens):

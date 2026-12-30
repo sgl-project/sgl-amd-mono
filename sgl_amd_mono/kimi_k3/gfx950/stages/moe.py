@@ -88,6 +88,11 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.stamps import (
+    stamp,
+    stamp_begin,
+    stamp_flush,
+)
 from sgl_amd_mono.common.sync import (
     POLL_MAX,
     Mailbox,
@@ -105,12 +110,13 @@ from sgl_amd_mono.common.sync import (
 )
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import BETA, LBETA
-from sgl_amd_mono.kimi_k3.gfx950.stamps import (
-    mark,
-    stamp,
-    stamp_begin,
-    stamp_flush,
-)
+
+
+def mark(c, k):
+    if c.get("tl_k2", False):
+        stamp(True, c["tls"], c["tid"], k)
+
+
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
 SOURCES = kernel_sources(__name__)

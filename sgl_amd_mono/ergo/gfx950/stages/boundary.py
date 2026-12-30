@@ -25,7 +25,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.stamps import stamp
+from sgl_amd_mono.common.stamps import mark
 from sgl_amd_mono.ergo.gfx950 import layout as L
 from sgl_amd_mono.ergo.gfx950.base import WAVES, row_sum
 from sgl_amd_mono.ergo.gfx950.ops import (
@@ -308,9 +308,9 @@ def stage_attn_boundary(c, j):
             [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
              p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1],
         )  # fmt: skip
-    stamp(c, 2)
+    mark(c, 2)
     load_stats(c, c["stat1"], 4)
-    stamp(c, 3)
+    mark(c, 3)
     fw0, fw1 = _f2(a["ffn_w"], col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
@@ -406,9 +406,9 @@ def stage_ffn_boundary(c, j):
              p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
              q0 * q0 + q1 * q1],
         )  # fmt: skip
-    stamp(c, 18)
+    mark(c, 18)
     load_stats(c, c["stat2"], 10)
-    stamp(c, 19)
+    mark(c, 19)
     nw0, nw1 = _f2(a["next_w"], col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
