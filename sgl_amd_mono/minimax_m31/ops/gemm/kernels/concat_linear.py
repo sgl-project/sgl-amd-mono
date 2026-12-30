@@ -19,7 +19,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.ops import mfma_bf16, rsrc, written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ..tables import HIDDEN, OUT, TAPS, Tile
+from ....gfx950.tables import HIDDEN, OUT, TAPS, Tile
 
 SOURCES = kernel_sources(__name__)
 

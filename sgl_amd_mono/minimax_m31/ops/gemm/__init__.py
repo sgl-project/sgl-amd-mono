@@ -20,7 +20,7 @@ def prepare_mxfp8_linear(
     Use E4M3 codes and one E8M0 scale per 32 values along K. Accumulate
     in FP32 and round to BF16. gemm/mxfp8 checks exact power-of-two
     cases and defines block rounding before packing."""
-    from . import tables
+    from ...gfx950 import tables
     from .mxfp8_linear import _PreparedLinear, _weight_blocker, preshuffle_mxfp8_weight
 
     if reason := _weight_blocker(weight, weight_scale):
@@ -65,7 +65,8 @@ def prepare_lm_head(weight):
     The target uses BF16 weights. The draft uses E4M3 with E8M0 scales
     per 32 values. Both accumulate in FP32. gemm/bf16_n50016_k6144 and
     gemm/mxfp8_n50016_k6144 check exact results on integer products."""
-    from .lm_head import K, LanguageHead, N, supports
+    from ...gfx950.tables import K, N
+    from .lm_head import LanguageHead, supports
 
     if not supports(weight) or not weight.is_cuda:
         return f"expected a contiguous BF16 head [{N},{K}] on the active device"

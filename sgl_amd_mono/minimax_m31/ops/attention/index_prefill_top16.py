@@ -5,12 +5,17 @@
 
 import torch
 
-from ..common.host_stream import current_stream
-from ..common.warm_up import entry
+from ...gfx950.launch import (
+    INDEX_DIM,
+    INDEX_TOPK,
+    PAGE_TOKENS,
+    current_stream,
+    score_width,
+)
+from ...gfx950.stages.index_topk import PREFILL_STRIPS
+from ...gfx950.warm_up import entry
 from .index_prefill import nvfp4_index_score_prefill
 from .index_topk import select_top16
-from .kernels.index_topk import PREFILL_STRIPS
-from .pages import INDEX_DIM, INDEX_TOPK, PAGE_TOKENS, score_width
 
 INDEX_HEADS = (1, 2, 4)
 MAX_SEQ_LEN = 1 << 20  # the top-k's 8192 blocks

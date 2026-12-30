@@ -5,9 +5,8 @@ from __future__ import annotations
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.draft_gfx950 import compile_stage1
-from .kernels.draft_stage2 import compile_stage2_combine
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.draft_verify import compile_stage1, compile_stage2_combine
 
 VARIANTS = {"prefix16": {"s1_wpe": 2, "s2_wpe": 2}}
 

@@ -12,8 +12,8 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common import peers
-from ...common.device import _gptr
+from ....gfx950.stages import device as dev
+from ....gfx950.stages.device import _gptr
 
 SOURCES = kernel_sources(__name__)
 
@@ -58,7 +58,7 @@ def _spin(mine, a, e):
         # Epoch differences stay signed so wraparound is well defined.
         return (value - e) < 0
 
-    peers.wait(mine + fx.Int64(16), load, pending)
+    dev.wait(mine + fx.Int64(16), load, pending)
 
 
 @functools.cache

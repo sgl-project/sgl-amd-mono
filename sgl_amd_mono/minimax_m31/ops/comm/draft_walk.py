@@ -3,8 +3,8 @@
 
 import torch.distributed as dist
 
+from ...gfx950.tables import V_SHARD, R
 from .sampler_walk import MarkovTP4Walker
-from .sampler_walk_constants import V_SHARD, R
 
 GAMMA = 7
 WORLD = 4

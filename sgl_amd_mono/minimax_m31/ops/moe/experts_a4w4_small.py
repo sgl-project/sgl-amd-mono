@@ -4,8 +4,8 @@
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.sort_a16w4 import max_sorted_rows, moe_sort_a16w4
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.expert_sort import max_sorted_rows, moe_sort_a16w4
 
 
 def a4w4_experts(
@@ -39,7 +39,7 @@ def a4w4_experts(
     sh_out = torch.empty((n, 6144), device=xq.device, dtype=torch.bfloat16)
 
     if n <= 16:
-        from .kernels.inline_fused import a4w4_experts_inline_fused
+        from ...gfx950.stages.expert_fused import a4w4_experts_inline_fused
 
         return a4w4_experts_inline_fused(
             xq,
@@ -63,7 +63,7 @@ def a4w4_experts(
         )
 
     if id_rows:
-        from .kernels.id_chain import compile_id_down, compile_id_gate
+        from ...gfx950.stages.expert_sort import compile_id_down, compile_id_gate
 
         _sh_bm = n // 2
         _id_sh_tn = 128 if n == 32 else 256
@@ -114,7 +114,7 @@ def a4w4_experts(
         )
         return out, sh_out
 
-    from .kernels.fused_bm32_kw1 import a4w4_experts_fused_kw
+    from ...gfx950.stages.expert_fused import a4w4_experts_fused_kw
 
     _sh_kw = 4 if n <= 128 else (2 if n <= 224 else 1)
     _kw1 = 2 if 225 <= n <= 304 else 1

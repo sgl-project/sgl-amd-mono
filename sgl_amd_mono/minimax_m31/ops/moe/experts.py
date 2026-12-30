@@ -6,13 +6,10 @@ from dataclasses import dataclass
 
 import torch
 
+from ...gfx950.stages.shared_expert import SharedFullWeights, warm_up_shared_dense_full
+from ...gfx950.tables import TOPK, E, H, I
 from .chain import MoeWeights, mxfp4_moe, warm_up_mxfp4_moe
-from .kernels.shared_dense import (
-    SharedFullWeights,
-    warm_up_shared_dense_full,
-)
 from .prepared_input import MoeInput, MoeInputCompact
-from .tables import TOPK, E, H, I
 
 SWIGLU_OAI = (1.702, 7.0, 1.0)  # alpha, limit, beta (up + beta)
 

@@ -7,9 +7,9 @@ import functools
 
 import torch
 
-from ..common.launch import run_compiled
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.draft_block import I, compile_swiglu_oai_mxfp8
 from .add import _f32_bits
-from .kernels.swiglu import I, compile_swiglu_oai_mxfp8
 
 _get_kernel = functools.cache(compile_swiglu_oai_mxfp8)
 

@@ -5,28 +5,27 @@
 import torch
 import torch.distributed as dist
 
-from ..common import hip_runtime as ops
-from ..common import peers
-from ..common.launch import run_compiled
-from ..common.peers import exchange
+from ...gfx950 import launch
+from ...gfx950.launch import exchange, run_compiled
 
 
 class ConcatLinearComm:
     def __init__(self, linear, rank, group):
-        from ..gemm.concat_linear import MAX_ROWS, OUT
+        from ...gfx950.tables import OUT
+        from ..gemm.concat_linear import MAX_ROWS
         from .kernels.concat import DATA_OFF
 
         self.linear, self.rank, self.group = linear, rank, group
         self.device = linear._packed.device
         self.slot_bytes = MAX_ROWS * OUT * 2
-        ptr, handle = ops.allocate_shared_buffer_and_handle(
+        ptr, handle = launch.allocate_shared_buffer_and_handle(
             DATA_OFF + 2 * self.slot_bytes
         )
         every = exchange(handle, rank, group)
         self.bufs = [
-            ptr if r == rank else ops.open_mem_handle(every[r]) for r in range(4)
+            ptr if r == rank else launch.open_mem_handle(every[r]) for r in range(4)
         ]
-        peers.prepare(rank, self.bufs, self.device, 16)
+        launch.prepare(rank, self.bufs, self.device, 16)
         self.counts = torch.zeros(256, dtype=torch.int32, device=self.device)
         self.call = 0
         torch.cuda.synchronize()
@@ -36,7 +35,8 @@ class ConcatLinearComm:
         if reason := self.linear.blocker(taps):
             return reason
         if out is not None:
-            from ..gemm.concat_linear import HIDDEN, _check_output
+            from ...gfx950.tables import HIDDEN
+            from ..gemm.concat_linear import _check_output
 
             if reason := _check_output(taps, out, HIDDEN):
                 return reason
@@ -65,7 +65,7 @@ class ConcatLinearComm:
     def _gather(self, taps, out):
         from sgl_amd_mono.common.operators import lookup
 
-        from ..gemm.concat_linear import CONCAT
+        from ...gfx950.tables import CONCAT
         from .kernels.concat import compile_reduce_gather
 
         rows = out.shape[0]
@@ -89,11 +89,12 @@ class ConcatLinearComm:
         )
 
     def warm_up(self):
-        from ..gemm.concat_linear import HIDDEN, MAX_ROWS, TAPS
+        from ...gfx950.tables import HIDDEN, TAPS
+        from ..gemm.concat_linear import MAX_ROWS
 
         tap = torch.zeros((MAX_ROWS, HIDDEN), dtype=torch.bfloat16, device=self.device)
         for rows in (8, 256, 512, 1024, MAX_ROWS):
             self([tap[:rows]] * TAPS)
 
     def close(self):
-        peers.release(self.rank, self.group, self.device, self.bufs)
+        launch.release(self.rank, self.group, self.device, self.bufs)

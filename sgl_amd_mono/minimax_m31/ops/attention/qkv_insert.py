@@ -13,29 +13,25 @@ import torch
 
 from sgl_amd_mono.common.operators import lookup
 
-from ..common.hip_runtime import load_hip_runtime
-from ..common.launch import run_compiled
-from ..gemm import mxfp8_linear as _gemm
-from . import pages
-from .kernels import qkv as _kernel
-from .kernels import qkv_fused_large as _fused_large
-from .kernels import qkv_reduce_insert as _reduce_insert
-from .kernels import qkv_writer as writer
-from .tables import QKV_FUSED_LARGE
+from ...gfx950 import launch
+from ...gfx950.launch import load_hip_runtime, run_compiled
+from ...gfx950.stages import qkv_insert
+from ...gfx950.tables import QKV_FUSED_LARGE
+from ..gemm import mxfp8_linear
 
-N, K = _kernel.N, _kernel.K
+N, K = qkv_insert.N, qkv_insert.K
 # One launch through 64 rows: the last arriver at 1-16, cooperative eight-row owners at 17-64.
 FUSED_MAX_ROWS = 64
 
 
 @functools.cache
 def _fused_launcher(rows: int):
-    return _kernel.compile_qkv_insert(rows)
+    return qkv_insert.compile_qkv_insert(rows)
 
 
 _COUNTER_SETS = 512  # eager streams and retained graph captures per device; each graph shares its set serially
 _COUNTER_WORDS = (
-    3 * _kernel.HEADS * _kernel.CNT_STRIDE
+    3 * qkv_insert.HEADS * qkv_insert.CNT_STRIDE
 )  # up to three row blocks at 129-192
 _COUNTER_LOCK = (
     threading.Lock()
@@ -186,7 +182,7 @@ def _fused(
 
 @functools.cache
 def _reduce_launcher(tp: int, sk: int):
-    return _reduce_insert.compile_reduce_insert(tp, sk)
+    return qkv_insert.compile_reduce_insert(tp, sk)
 
 
 def _reduce(qkv, ins, eps):
@@ -225,7 +221,7 @@ def _reduce(qkv, ins, eps):
 
 @functools.cache
 def _fused_large_launcher(rt: int, kw: int, sb: bool):
-    return _fused_large.compile_qkv_fused_kw(rt, kw, sb)
+    return qkv_insert.compile_qkv_fused_kw(rt, kw, sb)
 
 
 def _fused_large_run(
@@ -288,7 +284,7 @@ def _try_insert(
     Return True for a completed insert, the projection for the unfused writer, or False before launching."""
     if not (1 <= m <= 1152):
         return False
-    if not _gemm.prequant_code_tile_rows(m, N, K, torch.bfloat16):
+    if not mxfp8_linear.prequant_code_tile_rows(m, N, K, torch.bfloat16):
         return False
     if m <= FUSED_MAX_ROWS or 129 <= m <= 192:
         _fused(
@@ -302,7 +298,7 @@ def _try_insert(
         )
         return True
     if m <= 288:
-        qkv = _gemm.mxfp8_gemm_shuffled(
+        qkv = mxfp8_linear.mxfp8_gemm_shuffled(
             activation,
             activation_scale,
             weight,
@@ -311,7 +307,7 @@ def _try_insert(
             m,
             defer_reduce=True,
         )
-        if isinstance(qkv, _gemm.SkPartials):
+        if isinstance(qkv, mxfp8_linear.SkPartials):
             _reduce(qkv, ins, eps)
             return True
         return qkv
@@ -323,7 +319,7 @@ def _try_insert(
 
 
 def _main_pages(k, v):
-    slab = pages.main_slab(k, v)
+    slab = launch.main_slab(k, v)
     if slab is None or not slab.is_cuda:
         return None
     return slab.view(-1, 2, 128, 72)
@@ -337,7 +333,7 @@ def _index_pages(index, main):
     ):
         return None
     try:
-        return pages.index_pages(index)
+        return launch.index_pages(index)
     except ValueError:
         return None
 
@@ -351,8 +347,8 @@ class QkvInsert:
 
     def warm_up(self):
         warmup_sglang(self.trig.device)
-        writer.compile_writer(True)
-        writer.compile_writer(False)
+        qkv_insert.compile_writer(True)
+        qkv_insert.compile_writer(False)
 
     @staticmethod
     def _pages(caches):
@@ -427,7 +423,7 @@ class QkvInsert:
         targets = self._targets(pos, slots, weights, caches)
         if targets is None:
             return None
-        return writer.run_writer(
+        return qkv_insert.run_writer(
             projected.contiguous(), targets, eps, fp8_index=fp8_index
         )
 
@@ -463,4 +459,4 @@ class QkvInsert:
                 return q, placeholder, placeholder, iq, placeholder
         if raw is False:
             raw = linear(x)
-        return writer.run_writer(raw, targets, eps)
+        return qkv_insert.run_writer(raw, targets, eps)

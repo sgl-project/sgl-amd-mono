@@ -13,7 +13,7 @@ def check(case):
     rows, fp8_index = case
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.attention.kernels.qkv_writer import run_writer
+    from sgl_amd_mono.minimax_m31.gfx950.stages.qkv_insert import run_writer
 
     from .reference import reference
 

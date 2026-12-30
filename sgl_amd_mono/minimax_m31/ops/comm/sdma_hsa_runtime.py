@@ -4,7 +4,7 @@
 """ctypes binding to the HSA runtime HIP itself loaded (the SDMA copies), and to HIP's stream memory operations.
 
 The binding must reach the runtime that owns this process's device context: an image can ship several
-``libhsa-runtime64.so`` copies, as it ships several HIP runtimes (``sgl_amd_mono.minimax_m31.ops.common.hip_runtime``), so the
+``libhsa-runtime64.so`` copies, as it ships several HIP runtimes (``sgl_amd_mono.minimax_m31.gfx950.launch``), so the
 library is taken from the process's own mappings after torch has initialized HIP.
 """
 
@@ -14,7 +14,7 @@ import os
 
 import torch
 
-from ..common.hip_runtime import load_hip_runtime
+from ...gfx950.launch import load_hip_runtime
 
 HSA_AGENT_INFO_DEVICE = 17
 HSA_DEVICE_TYPE_GPU = 1

@@ -7,11 +7,11 @@ import functools
 
 import torch
 
-from ..common.host_stream import current_stream as _current_stream
-from ..common.launch import run_compiled
-from ..common.warm_up import launcher
-from .kernels.index_topk import IDX_BITS, PREFILL_STRIPS, compile_topk_prefill
-from .pages import INDEX_TOPK, PAGE_TOKENS, score_width
+from ...gfx950.launch import INDEX_TOPK, PAGE_TOKENS
+from ...gfx950.launch import current_stream as _current_stream
+from ...gfx950.launch import run_compiled, score_width
+from ...gfx950.stages.index_topk import IDX_BITS, PREFILL_STRIPS, compile_topk_prefill
+from ...gfx950.warm_up import launcher
 
 
 @functools.cache

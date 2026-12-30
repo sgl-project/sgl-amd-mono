@@ -7,8 +7,10 @@ from dataclasses import dataclass
 
 import torch
 
-from .kernels.shared_quant import shared_quant
-from .tables import SHARED_DENSE, SMALL_MAX, lookup
+from sgl_amd_mono.common.operators import lookup
+
+from ...gfx950.stages.shared_expert import shared_quant
+from ...gfx950.tables import SHARED_DENSE, SMALL_MAX
 
 # One side stream per device (``shared_parallel_for``), shared by every layer's SharedWeights: torch's caching
 # allocator keeps one block pool per stream, and per-layer streams hold ~20 GiB of shared-expert outputs per rank
@@ -99,7 +101,7 @@ def shared_expert(x, w, *, x_quant=None, scales_tiled=False, stream=None):
     if dense is None:
         raise ValueError(f"the standalone shared expert takes >= 96 rows, got {n}")
     q, s = shared_quant(x, stream=stream) if x_quant is None else x_quant
-    from .kernels.shared_dense import shared_dense
+    from ...gfx950.stages.shared_expert import shared_dense
 
     return shared_dense(
         q,

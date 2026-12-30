@@ -14,22 +14,18 @@ import struct
 import torch
 import torch.distributed as dist
 
-from ..common import hip_runtime as ops
-from ..common import peers as ipc
-from ..common.launch import run_compiled
-from ..common.peers import exchange
-from .kernels.pull import compile_fence_publish, compile_sum4
-from .kernels.pull_byte_stage import compile_byte_stage
-from .kernels.pull_device_sequence import (
+from ...gfx950 import launch
+from ...gfx950.launch import exchange, run_compiled
+from ...gfx950.stages.prefill_exchange import (
+    STAGE_PULL_FLAG_BYTES,
+    Pools,
+    compile_byte_stage,
     compile_device_pull,
-)
-from .kernels.pull_slots4_direct_push_norm import compile_slots4_direct_push_norm
-from .kernels.pull_slots4_stage_pull_unroll4 import (
-    FLAG_BYTES,
+    compile_slots4_direct_push_norm,
     compile_slots4_stage_pull_unroll4,
+    compile_slots4_stage_rows,
 )
-from .kernels.pull_slots4_stage_rows import compile_slots4_stage_rows
-from .pull_host import WORLD, Pools
+from ...gfx950.stages.pull import WORLD, compile_fence_publish, compile_sum4
 
 H = 6144
 MAX_ROWS = 32768
@@ -61,14 +57,15 @@ class SlotsReduceScatterComm:
         )
         self.counter = torch.zeros(1, dtype=torch.int32, device=self.device)
         # the stage + pull launch's per-chunk flags (uncached, zeroed, mapped by the peers)
-        ptr, handle = ops.allocate_shared_buffer_and_handle(
-            FLAG_BYTES + ipc.GUARD_BYTES
+        ptr, handle = launch.allocate_shared_buffer_and_handle(
+            STAGE_PULL_FLAG_BYTES + launch.GUARD_BYTES
         )
         handles = exchange(handle, rank, cpu_group)
         self.chunk_flags = [
-            ptr if r == rank else ops.open_mem_handle(h) for r, h in enumerate(handles)
+            ptr if r == rank else launch.open_mem_handle(h)
+            for r, h in enumerate(handles)
         ]
-        ipc.prepare(rank, self.chunk_flags, self.device, FLAG_BYTES)
+        launch.prepare(rank, self.chunk_flags, self.device, STAGE_PULL_FLAG_BYTES)
         torch.cuda.synchronize(self.device)
         dist.barrier(group=cpu_group)
         self.stage_pull, self.publish, self.pull = _slots4_kernels()
@@ -78,7 +75,7 @@ class SlotsReduceScatterComm:
         self.direct_push_256 = _direct_push(256)
 
     def close(self):
-        ipc.release(self.pools.rank, self.pools.group, self.device, self.chunk_flags)
+        launch.release(self.pools.rank, self.pools.group, self.device, self.chunk_flags)
         self.pools.close()
 
     def _check_inputs(self, slots, shared):

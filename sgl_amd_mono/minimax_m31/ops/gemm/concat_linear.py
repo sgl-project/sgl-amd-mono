@@ -8,8 +8,8 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from sgl_amd_mono.common.operators import Prepared, lookup
 
+from ...gfx950.tables import CONCAT, HIDDEN, OUT, TAPS, Tile
 from .kernels.concat_linear import build_gemm, build_sum
-from .tables import CONCAT, HIDDEN, OUT, TAPS, Tile
 
 K = TAPS * HIDDEN
 WEIGHT_SHAPE = OUT, K

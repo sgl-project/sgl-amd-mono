@@ -3,10 +3,14 @@
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.draft_head import MT_MAX, compile_mxfp8_gemm_n50016_k6144
-from .kernels.draft_head_quant import K4_BLOCKS, quantize_k6144
-from .lm_head_constants import K, N
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.lm_head import (
+    K4_BLOCKS,
+    MT_MAX,
+    compile_mxfp8_gemm_n50016_k6144,
+    quantize_k6144,
+)
+from ...gfx950.tables import K, N
 
 MAX_M = 2048
 _WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}

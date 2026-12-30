@@ -9,7 +9,8 @@ separate publication above). The payload never uses an atomic output add; only f
 
 import torch
 
-from .pull_host import WORLD, Collectives, Pools
+from ...gfx950.stages.prefill_exchange import Collectives, Pools
+from ...gfx950.stages.pull import WORLD
 
 
 class FencedAllGatherComm:
@@ -22,13 +23,13 @@ class FencedAllGatherComm:
     def all_to_all_unpack_shuffled(self, coll: Collectives, packed: torch.Tensor):
         """Packed 2048-code / 64-scale attention rows ``[4 rows, 2112]`` -> o_proj_full's inputs: codes
         ``[rows, 8192]`` and shuffled E8M0 scales."""
-        from .kernels.pull_unpack_q2048_shuffled import all_to_all_unpack_q2048_shuffled
+        from ...gfx950.stages.prefill_exchange import all_to_all_unpack_q2048_shuffled
 
         return all_to_all_unpack_q2048_shuffled(coll, packed)
 
     def warm_up(self):
         """Compile both publication forms of the unpack before eager serving."""
-        from .kernels.pull_unpack_q2048_shuffled import FENCE_MAX_TOKENS
+        from ...gfx950.stages.prefill_exchange import FENCE_MAX_TOKENS
 
         stream = torch.cuda.current_stream(self.p.device)
         for rows in (32, FENCE_MAX_TOKENS // WORLD + 32):

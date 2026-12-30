@@ -11,10 +11,14 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
-from ...common.device import (
+from ....gfx950.launch import PRELOAD_HINTS
+from ....gfx950.stages.device import (
+    H,
     _block_sum,
+    _code_off,
     _codes,
     _e8m0,
+    _scale_off,
     _set_fp16_ovfl,
     bf16x8,
     pk_bf16,
@@ -24,9 +28,7 @@ from ...common.device import (
     xcd_grid,
     xcd_row,
 )
-from ...common.h6144_layout import H, _code_off, _scale_off
-from ...common.launch import PRELOAD_HINTS
-from .shared import _load_clean
+from ....gfx950.stages.pull import _load_clean
 
 SOURCES = kernel_sources(__name__)
 

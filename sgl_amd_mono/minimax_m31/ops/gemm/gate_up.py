@@ -7,8 +7,8 @@ import struct
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.gate_up_swiglu_bf16 import compile_mxfp8_gateup_swiglu_bf16
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.draft_block import compile_mxfp8_gateup_swiglu_bf16
 
 _kernel = functools.cache(compile_mxfp8_gateup_swiglu_bf16)
 

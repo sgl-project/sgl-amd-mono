@@ -8,13 +8,16 @@ from itertools import accumulate
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.pull import compile_fence_publish
-from .kernels.pull_byte_stage import compile_byte_stage
-from .kernels.pull_device_sequence import compile_device_pull
-from .kernels.pull_multi import compile_device_pull_multi
-from .kernels.pull_publish import WGS, compile_stage_publish
-from .pull_host import WORLD, Pools
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.prefill_exchange import (
+    PUBLISH_WGS,
+    Pools,
+    compile_byte_stage,
+    compile_device_pull,
+    compile_device_pull_multi,
+    compile_stage_publish,
+)
+from ...gfx950.stages.pull import WORLD, compile_fence_publish
 
 # Joined TP4 gate: one staging/publication launch through 4096 compact shard rows.
 STAGE_MAX_BYTES = 4096 * 7328
@@ -90,7 +93,9 @@ class AllGatherComm:
         if pair is not None and total <= STAGE_MAX_BYTES:
             # Each field gets one group plus its proportional share, with
             # any leftover groups assigned to the final field.
-            bounds = accumulate(1 + n * (WGS - fields) // total for n in sizes[:-1])
+            bounds = accumulate(
+                1 + n * (PUBLISH_WGS - fields) // total for n in sizes[:-1]
+            )
             run_compiled(
                 pair[0],
                 *(x.data_ptr() for x in ins),

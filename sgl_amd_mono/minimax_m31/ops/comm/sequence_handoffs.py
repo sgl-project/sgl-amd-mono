@@ -18,8 +18,8 @@ Initialize and warm all communicators before the first eager prefill.
 
 import torch
 
-from ..common.warm_up import entry
-from .kernels.sequence_mxfp8_pack_q2048 import ROW_BYTES, mxfp8_pack_q2048
+from ...gfx950.stages.prefill_exchange import ROW_BYTES, mxfp8_pack_q2048
+from ...gfx950.warm_up import entry
 
 WORLD = 4
 H = 6144
@@ -99,7 +99,7 @@ def _shard_compute(kind, x, scales=None, o_weight=None, o_scale=None, residual=N
 
 
 def _shard_mode(kind, *args, moe_weights=None, **kwargs):
-    """What a call fixes about its kernels besides the row count (``sgl_amd_mono.minimax_m31.ops.common.warm_up``)."""
+    """What a call fixes about its kernels besides the row count (``sgl_amd_mono.minimax_m31.gfx950.warm_up``)."""
     if kind not in ("moe", "moe_local_shared"):
         return (kind,)
     return (
@@ -172,11 +172,13 @@ class SeqParallelHandoffs:
     def __init__(
         self, rank: int, cpu_group, device: torch.device, max_tokens: int = MAX_TOKENS
     ):
-        from .kernels.pull_norm_gather_h6144 import NormAllGatherComm
-        from .kernels.pull_unpack_q2048_shuffled import FENCE_MAX_TOKENS
+        from ...gfx950.stages.prefill_exchange import (
+            FENCE_MAX_TOKENS,
+            NormAllGatherComm,
+            Pools,
+        )
         from .pull_all_gather_fence_h6144 import FencedAllGatherComm
         from .pull_gather_host import AllGatherComm
-        from .pull_host import Pools
         from .pull_slots4_host import SlotsReduceScatterComm
 
         max_tokens = min(max(max_tokens, MIN_TOKENS), MAX_TOKENS)
@@ -215,7 +217,7 @@ class SeqParallelHandoffs:
         self._ev_shared_start = torch.cuda.Event()
         self._ev_shared_done = torch.cuda.Event()
         self._shared_pending = False
-        from .kernels.pull_a2a_qkv import compile_fence_pull_a2a_3peers
+        from ...gfx950.stages.prefill_exchange import compile_fence_pull_a2a_3peers
 
         self._qkv_pools = Pools(
             rank,
@@ -239,7 +241,7 @@ class SeqParallelHandoffs:
         self.pools.close()
 
     def _qkv_a2a_pull(self, dst_ptr: int, block_bytes: int):
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
 
         p = self._qkv_pools
         self._qkv_seq += 1
@@ -264,7 +266,7 @@ class SeqParallelHandoffs:
         w_full: torch.Tensor,
         ws_full: torch.Tensor,
     ) -> torch.Tensor:
-        from .kernels.qkv import mxfp8_qkv_full_peer_slab
+        from ...gfx950.stages.prefill_exchange import mxfp8_qkv_full_peer_slab
 
         p = self._qkv_pools
         next_slot_off = (self._qkv_seq & 1) * p.slot_bytes
@@ -374,7 +376,7 @@ class SeqParallelHandoffs:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """This rank's heads of every token ``[t, Q]`` -> the o_proj input of this rank's rows: codes ``[rows, 4 Q]``,
         scales in o_proj_full's GEMM layout."""
-        from .pull_host import Collectives
+        from ...gfx950.stages.prefill_exchange import Collectives
 
         t, d = attn_output.shape
         padded = WORLD * rows
@@ -407,7 +409,7 @@ class SeqParallelHandoffs:
         rows = residual.shape[0]
         xq, xs = self._unpacked(attn_output, rows)
         if shared_full is not None:
-            from ..moe.kernels.shared_dense import shared_dense_full
+            from ...gfx950.stages.shared_expert import shared_dense_full
             from ..moe.shared_expert import side_stream
 
             local, r = shard_compute(

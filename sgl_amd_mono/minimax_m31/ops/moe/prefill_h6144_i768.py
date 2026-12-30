@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .kernels.epilogue import _NUM_XCDS
+from ...gfx950.stages.expert_common import _NUM_XCDS
 
 H, I = 6144, 768  # noqa: E741
 
@@ -36,8 +36,8 @@ class Mxfp4PrefillScales:
         cls, w13_scale: torch.Tensor, w2_scale: torch.Tensor
     ) -> "Mxfp4PrefillScales":
         """From the checkpoint's row-major e8m0 ``[E, 2I, H/32]`` (gate rows, then up rows) and ``[E, H, I/32]``."""
-        from ..common.shuffle import e8m0_shuffle
-        from .kernels.fp4 import interleave_w13_scales
+        from ...gfx950.launch import e8m0_shuffle
+        from ...gfx950.stages.expert_common import interleave_w13_scales
 
         e = w13_scale.shape[0]
         w13 = e8m0_shuffle(w13_scale.reshape(e * 2 * I, -1)).view(e, 2 * I, -1)

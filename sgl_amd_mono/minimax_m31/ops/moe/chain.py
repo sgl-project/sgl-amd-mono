@@ -8,16 +8,17 @@ from dataclasses import dataclass
 
 import torch
 
-from ..common.warm_up import entry
-from .tables import (
+from sgl_amd_mono.common.operators import lookup
+
+from ...gfx950.tables import (
     ROUTER_QUANT_FROM,
     SHARED_DUAL_QUANT,
     TOPK,
     H,
-    lookup,
     router_quant_placement,
     variant_for,
 )
+from ...gfx950.warm_up import entry
 
 
 @dataclass
@@ -53,7 +54,11 @@ class MoeWeights:
     ):
         """The checkpoint layout (row-major uint8 MXFP4 values / e8m0 scales, gate rows then up rows; a
         ``SharedWeights``, which ``mxfp4_moe`` needs) -> the entry's layouts, built once before graph capture."""
-        from .layout import router_line_layout, w2_layout, w13_layout
+        from ...gfx950.stages.expert_common import (
+            router_line_layout,
+            w2_layout,
+            w13_layout,
+        )
         from .prefill_h6144_i768 import Mxfp4PrefillScales
 
         scales = Mxfp4PrefillScales.from_row_major(w13_scale, w2_scale)
@@ -80,7 +85,7 @@ def _check_weights(w):
 
 
 def _route_parts(parts, w):
-    from .kernels.router_topk import splitk_biased_topk
+    from ...gfx950.stages.router import splitk_biased_topk
 
     m = parts.shape[0]
     ids = torch.empty((m, TOPK), dtype=torch.int32, device=parts.device)
@@ -93,8 +98,8 @@ def _route_quant_small(x, w, *, s8_tiles=False):
     """Below ``ROUTER_QUANT_FROM`` rows: the split-K router, then the top-4 with the MXFP4 + MXFP8 input quant in one
     launch (at ``ROUTER_QUANT`` rows the quant workgroups join the router launch) -> ((q4, s4), (q8, s8),
     topk weights, topk ids); ``s8_tiles``: the FP8 scales in the shared GEMMs' tiled layout."""
-    from .kernels.router_gemm import router_gemm_partials
-    from .kernels.router_topk_mxfp4_mxfp8_quant import (
+    from ...gfx950.stages.router import (
+        router_gemm_partials,
         splitk_biased_topk_mxfp4_mxfp8_quant,
     )
     from .router_gemm_topk_mxfp4_mxfp8_quant import router_gemm_topk_mxfp4_mxfp8_quant
@@ -119,7 +124,7 @@ def _route_quant_small(x, w, *, s8_tiles=False):
 def _prepare(x, w):
     """From ``ROUTER_QUANT_FROM`` rows, where the shared input quant runs apart: the fused router + MXFP4 input quant on
     the line-layout gate, then the split-K top-4 -> ((q4, s4), topk weights, topk ids)."""
-    from .kernels.router_quant import route_and_quantize
+    from ...gfx950.stages.router import route_and_quantize
 
     prepared, _, parts = route_and_quantize(x, w.router_weight_lines)
     wt, ids = _route_parts(parts, w)
@@ -143,9 +148,11 @@ def mxfp4_moe_experts(x_quant, topk_weights, topk_ids, w, *, between=None):
             "below 769 rows the routed experts run with the shared expert folded in"
         )
     if "bm128" in variant:
-        from .experts_a4w4_bm128 import a4w4_experts
+        from .experts_a4w4_bm128 import a4w4_experts as a4w4_experts_bm128
 
-        out = a4w4_experts(x_quant, w.w13, w.w2, w.a4w4_scales, topk_weights, topk_ids)
+        out = a4w4_experts_bm128(
+            x_quant, w.w13, w.w2, w.a4w4_scales, topk_weights, topk_ids
+        )
         if between is not None:
             between()
         return out
@@ -207,7 +214,7 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
     tiled_shared = n >= ROUTER_QUANT_FROM
     if dual:
         if tiled_shared:
-            from .kernels.router_quant import route_and_quantize
+            from ...gfx950.stages.router import route_and_quantize
 
             prepared, xq8, parts_router = route_and_quantize(
                 x, w.router_weight_lines, shared_scales="tiles"
@@ -237,10 +244,10 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
         # to 8192 rows the shared stream forks before the top-k, above after it (measured overlap)
         wt, ids = _route_parts(parts_router, w)
     if folded:
-        from .experts_a4w4_small import a4w4_experts
+        from .experts_a4w4_small import a4w4_experts as a4w4_experts_small
 
         # At 32 and 64 rows, build rows directly from the top-k IDs.
-        parts, shared = a4w4_experts(
+        parts, shared = a4w4_experts_small(
             prepared,
             w.w13,
             w.w2,
@@ -251,9 +258,9 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
             id_rows=n in (32, 64),
         )
     elif shared_persistent:
-        from .experts_a4w4_bm128 import a4w4_experts
+        from .experts_a4w4_bm128 import a4w4_experts as a4w4_experts_bm128
 
-        parts, shared = a4w4_experts(
+        parts, shared = a4w4_experts_bm128(
             prepared, w.w13, w.w2, w.a4w4_scales, wt, ids, shared=(*xq8, sw)
         )
     else:
@@ -263,7 +270,7 @@ def mxfp4_moe(x, w, *, return_partials=False, between=None):
         shared.record_stream(current)
     if return_partials:
         return parts, shared
-    from .kernels.reduce_slots_shared import reduce_slots_shared
+    from ...gfx950.stages.shared_expert import reduce_slots_shared
 
     return reduce_slots_shared(parts, shared)
 
@@ -319,7 +326,7 @@ WARM_UP_TOKENS = (
 
 
 def _mode(x, w, *, return_partials=False, between=None):
-    """What a call fixes about its kernels besides the token count (``sgl_amd_mono.minimax_m31.ops.common.warm_up``)."""
+    """What a call fixes about its kernels besides the token count (``sgl_amd_mono.minimax_m31.gfx950.warm_up``)."""
     from .prepared_input import MoeInput, MoeInputCompact
 
     kind = (
@@ -367,10 +374,10 @@ def _node_workers() -> int:
 
 def warm_up_mxfp4_moe(w, *, partials=False, workers=None):
     """Loads every variant of the BF16-input reduced mode, and of the partials mode with ``partials``, into this
-    process before serving, once per mode and device: the first call compiles them all (``sgl_amd_mono.minimax_m31.ops.common.warm_up``,
+    process before serving, once per mode and device: the first call compiles them all (``sgl_amd_mono.minimax_m31.gfx950.warm_up``,
     ``workers`` processes, default ``_node_workers()``; the count stays for the process), then one call per
     ``WARM_UP_TOKENS`` size; one layer's weights serve every layer."""
-    from ..common import warm_up
+    from ...gfx950 import warm_up
 
     dev = w.router_weight.device
     todo = [

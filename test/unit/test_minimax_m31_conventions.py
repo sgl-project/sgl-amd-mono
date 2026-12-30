@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from sgl_amd_mono.common.operators import Rows
+from sgl_amd_mono.minimax_m31.gfx950 import tables
 from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as gemm
 from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear
 
@@ -69,9 +70,7 @@ def test_serving_prepares_every_public_operator():
     assert used == public
 
 
-@pytest.mark.parametrize("family", ["attention", "comm", "gemm", "moe"])
-def test_row_ranges_are_ordered_and_name_a_source(family):
-    tables = import_module(f"sgl_amd_mono.minimax_m31.ops.{family}.tables")
+def test_row_ranges_are_ordered_and_name_a_source():
     found = [
         t
         for t in vars(tables).values()
@@ -144,30 +143,15 @@ def test_references_do_not_import_the_operators():
         assert not any(name.startswith("sgl_amd_mono.") for name in imports), ref
 
 
-def test_schedule_inspection_loads_no_kernels():
-    # A fresh interpreter avoids masking import regressions through sys.modules.
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+def test_tables_load_no_device_library():
+    # A fresh interpreter: this one has imported torch already.
+    code = """
 import sys
-from sgl_amd_mono.minimax_m31.ops import attention, comm, gemm, moe
-from sgl_amd_mono.minimax_m31.ops.attention import tables as _
-from sgl_amd_mono.minimax_m31.ops.comm import tables as _
-from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear, tables
-from sgl_amd_mono.minimax_m31.ops.moe import tables as _
-assert tables.SHAPES
-assert mxfp8_linear.mxfp8_linear_shapes()
-prefix = "sgl_amd_mono.minimax_m31.ops."
-loaded = {k.removeprefix(prefix) for k in sys.modules if k.startswith(prefix)}
-assert "gemm.mxfp8_linear" in loaded, loaded
-assert not any(".kernels" in m for m in loaded), loaded
-""",
-        ],
-        check=True,
-        cwd=ROOT,
-    )
+import sgl_amd_mono.minimax_m31.gfx950.tables
+heavy = {"torch", "flydsl", "aiter"} & set(sys.modules)
+assert not heavy, heavy
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=ROOT)
 
 
 def test_linear_blocker_uses_metadata_and_matches_entry():

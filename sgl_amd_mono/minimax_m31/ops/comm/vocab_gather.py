@@ -8,10 +8,14 @@ import functools
 import torch
 import torch.distributed as dist
 
-from ..common.hip_runtime import allocation_handle, load_hip_runtime, open_mem_handle
-from ..common.launch import run_compiled
-from ..common.peers import exchange
-from .kernels.pull import compile_fence_publish
+from ...gfx950.launch import (
+    allocation_handle,
+    exchange,
+    load_hip_runtime,
+    open_mem_handle,
+    run_compiled,
+)
+from ...gfx950.stages.pull import compile_fence_publish
 from .kernels.vocab_gather import H, compile_vocab_gather
 
 

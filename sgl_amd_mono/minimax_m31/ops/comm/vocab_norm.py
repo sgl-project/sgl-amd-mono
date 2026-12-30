@@ -8,7 +8,7 @@ import struct
 
 import torch
 
-from ..common.launch import run_compiled
+from ...gfx950.launch import run_compiled
 from .kernels.vocab_norm import compile_vocab_gather_gemma_mxfp8
 
 get_kernel = functools.cache(compile_vocab_gather_gemma_mxfp8)

@@ -6,11 +6,11 @@ import functools
 
 import torch
 
-from ..common.launch import run_compiled
-from ..common.warm_up import entry
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.lm_head import MT_MAX, compile_head
+from ...gfx950.tables import K, N
+from ...gfx950.warm_up import entry
 from . import draft_head
-from .kernels.lm_head import MT_MAX, compile_head
-from .lm_head_constants import K, N
 
 MAX_M = 2048
 

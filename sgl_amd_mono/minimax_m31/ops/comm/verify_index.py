@@ -8,9 +8,9 @@ import os
 
 import torch
 
+from ...gfx950 import launch
+from ...gfx950.launch import index_pages, page_table
 from ..attention import index_decode
-from ..attention.pages import index_pages, page_table
-from ..common import hip_runtime
 from .index import MAX_ROWS, IndexExchange
 
 _PAGE = 128
@@ -35,7 +35,7 @@ def _check_hip_runtime() -> None:
     # Multiple HIP runtimes can be loaded in one process. An IPC allocation
     # through the wrong library would silently place every rank on device 0.
 
-    hip = hip_runtime.load_hip_runtime()
+    hip = launch.load_hip_runtime()
     torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
     ordinal = ctypes.c_int(-1)
     if (

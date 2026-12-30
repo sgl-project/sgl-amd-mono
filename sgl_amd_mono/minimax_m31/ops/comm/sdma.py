@@ -19,11 +19,10 @@ import time
 import torch
 import torch.distributed as dist
 
-from ..common import hip_runtime as ops
-from ..common import peers as ipc
-from ..common.launch import run_compiled
-from . import sdma_hsa_runtime as rt
-from .kernels.sdma_wait import compile_wait3_u64_gte
+from ...gfx950 import launch
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.prefill_exchange import compile_wait3_u64_gte
+from . import sdma_hsa_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +64,11 @@ def _wait_for_copy(wait, signal, trigger=None):
     deadline = None
     while True:
         status = wait(
-            signal, rt.HSA_SIGNAL_CONDITION_LT, 1, 1 << 20, rt.HSA_WAIT_STATE_ACTIVE
+            signal,
+            sdma_hsa_runtime.HSA_SIGNAL_CONDITION_LT,
+            1,
+            1 << 20,
+            sdma_hsa_runtime.HSA_WAIT_STATE_ACTIVE,
         )
         if status == 0:
             return
@@ -74,10 +77,10 @@ def _wait_for_copy(wait, signal, trigger=None):
         if trigger is not None:
             pending = wait(
                 trigger,
-                rt.HSA_SIGNAL_CONDITION_LT,
+                sdma_hsa_runtime.HSA_SIGNAL_CONDITION_LT,
                 1,
                 1 << 20,
-                rt.HSA_WAIT_STATE_ACTIVE,
+                sdma_hsa_runtime.HSA_WAIT_STATE_ACTIVE,
             )
             if pending < 0:
                 raise RuntimeError(f"SDMA trigger failed with signal {pending}")
@@ -107,12 +110,12 @@ class _Slot:
     )
 
     def __init__(self, word: int):
-        self.trigger = rt.signal()
-        self.trigger_ptr = rt.value_pointer(self.trigger)
-        self.trigger_arr = (rt.Signal * 1)(self.trigger)
-        self.done = [rt.signal() for _ in range(WORLD)]
-        self.done_arr = [(rt.Signal * 1)(d) for d in self.done]
-        self.fdone = [rt.signal() for _ in range(WORLD)]
+        self.trigger = sdma_hsa_runtime.signal()
+        self.trigger_ptr = sdma_hsa_runtime.value_pointer(self.trigger)
+        self.trigger_arr = (sdma_hsa_runtime.Signal * 1)(self.trigger)
+        self.done = [sdma_hsa_runtime.signal() for _ in range(WORLD)]
+        self.done_arr = [(sdma_hsa_runtime.Signal * 1)(d) for d in self.done]
+        self.fdone = [sdma_hsa_runtime.signal() for _ in range(WORLD)]
         self.word = word
         self.used = []  # peers whose signals this slot's last push armed
 
@@ -152,26 +155,28 @@ class SdmaPush:
             self.offsets.append(off)
             off += _round_up(n, REGION_ALIGN)
         self.region_bytes = list(region_bytes)
-        ptr, handle, self.pool = ops.allocate_pool(max(off, REGION_ALIGN), device)
+        ptr, handle, self.pool = launch.allocate_pool(max(off, REGION_ALIGN), device)
         nflags = _round_up(len(self.offsets) * WORLD * FLAG_STRIDE, 4096)
-        flag_ptr, flag_handle = ops.allocate_shared_buffer_and_handle(
-            nflags + ipc.GUARD_BYTES
+        flag_ptr, flag_handle = launch.allocate_shared_buffer_and_handle(
+            nflags + launch.GUARD_BYTES
         )
         # the sequence words the flag copies read (uncached: a stream write must reach HBM before an engine reads it)
-        self.seq_words, _ = ops.allocate_shared_buffer_and_handle(RING * 8)
-        peers = ipc.exchange((handle, flag_handle, rt.pci_key(device)), rank, cpu_group)
+        self.seq_words, _ = launch.allocate_shared_buffer_and_handle(RING * 8)
+        peers = launch.exchange(
+            (handle, flag_handle, sdma_hsa_runtime.pci_key(device)), rank, cpu_group
+        )
         self.pool_ptrs = [
-            ptr if r == rank else ops.open_pool(h, device)
+            ptr if r == rank else launch.open_pool(h, device)
             for r, (h, _, _) in enumerate(peers)
         ]
         self.flag_ptrs = [
-            flag_ptr if r == rank else ops.open_mem_handle(h)
+            flag_ptr if r == rank else launch.open_mem_handle(h)
             for r, (_, h, _) in enumerate(peers)
         ]
         self.group = cpu_group
-        ipc.prepare(rank, self.flag_ptrs, device, nflags)
+        launch.prepare(rank, self.flag_ptrs, device, nflags)
         self.guard = flag_ptr + nflags
-        agents = rt.gpu_agents()
+        agents = sdma_hsa_runtime.gpu_agents()
         self.agents = [agents[key] for _, _, key in peers]
         self._preferred_engines = (
             tuple(preferred_engines)
@@ -183,7 +188,7 @@ class SdmaPush:
         self.pushes = 0
         self.seq = [0] * len(self.offsets)
         self._held: list[tuple] = []
-        self._hip, self._hsa = rt.hip(), rt.hsa()
+        self._hip, self._hsa = sdma_hsa_runtime.hip(), sdma_hsa_runtime.hsa()
         self._seq_tbl = _seq_table(device)
         self._seq_tbl_ptr = self._seq_tbl.data_ptr()
         self._seq_tbl_len = _SEQ_TABLE_LEN
@@ -229,7 +234,7 @@ class SdmaPush:
             if p == self.rank:
                 continue
             mask = ctypes.c_uint32()
-            rc = rt.hsa().hsa_amd_memory_copy_engine_status(
+            rc = sdma_hsa_runtime.hsa().hsa_amd_memory_copy_engine_status(
                 self.agents[p], me, ctypes.byref(mask)
             )
             free = [e for e in range(32) if mask.value >> e & 1] if rc == 0 else []
@@ -371,9 +376,11 @@ class SdmaPush:
             return
         self.drain()
         self.pool = None
-        ipc.release(self.rank, self.group, self.device, self.pool_ptrs, self.flag_ptrs)
+        launch.release(
+            self.rank, self.group, self.device, self.pool_ptrs, self.flag_ptrs
+        )
         destroy = self._hsa.hsa_signal_destroy
-        destroy.argtypes = [rt.Signal]
+        destroy.argtypes = [sdma_hsa_runtime.Signal]
         failures = [
             rc
             for slot in self.ring
@@ -381,7 +388,7 @@ class SdmaPush:
             if (rc := destroy(signal))
         ]
         self.ring.clear()
-        hip = ops.load_hip_runtime()
+        hip = launch.load_hip_runtime()
         hip.hipFree.argtypes = [ctypes.c_void_p]
         rc = hip.hipFree(self.seq_words)
         if rc or failures:

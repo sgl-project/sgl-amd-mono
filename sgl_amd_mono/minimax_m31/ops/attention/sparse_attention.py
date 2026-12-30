@@ -3,9 +3,9 @@
 
 import torch
 
+from ...gfx950.launch import index_pages, main_slab, page_table, score_width
 from . import index_prefill_top16, prefill
 from .pack import pack_nvfp4_prefill
-from .pages import index_pages, main_slab, page_table, score_width
 from .sparse_decode import SparseDecodePlan
 
 

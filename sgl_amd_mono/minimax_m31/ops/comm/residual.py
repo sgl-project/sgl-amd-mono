@@ -8,7 +8,7 @@ import functools
 import torch
 import torch.distributed as dist
 
-from ..common.launch import available
+from ...gfx950.launch import available
 
 
 def _expandable_segments() -> bool:
@@ -140,7 +140,7 @@ class DecoderArNorm:
 
 def peer_blocker(group, device, local_error=None):
     """Reach the same decision on every peer before opening any mappings."""
-    from ..common.peers import exchange
+    from ...gfx950.launch import exchange
     from .reduce_residual_host import check_ipc
 
     if dist.get_world_size(group) != 4:

@@ -15,26 +15,23 @@ import torch.distributed as dist
 
 from sgl_amd_mono.common.operators import lookup
 
-from ..common import hip_runtime as ops
-from ..common import peers as ipc
-from ..common.hip_runtime import load_hip_runtime
-from ..common.launch import run_compiled
+from ...gfx950 import launch
+from ...gfx950.launch import load_hip_runtime, run_compiled
+from ...gfx950.stages import device as dev
+from ...gfx950.stages import residual
+from ...gfx950.stages.residual import compile_ar_mxfp8
+from ...gfx950.tables import MAX_DECODE_ROWS, SLOTS_STREAM, SLOTS_STREAM_FROM
 from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
-from .kernels import reduce_residual_common as _c
-from .kernels import reduce_residual_slots4_oneshot as _slots4_1x
-from .kernels import reduce_residual_slots4_stream as _slots4_stream
-from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
 from .reduce_norm_ipc import GraphInputs
-from .tables import MAX_DECODE_ROWS, SLOTS_STREAM, SLOTS_STREAM_FROM
 
-WORLD = _c.WORLD
-H = _c.H
+WORLD = residual.WORLD
+H = dev.H
 
 
 @functools.cache
 def _small_slots(oneshot, wave_handoffs, scoped_ftz, reducer_only):
     if oneshot:
-        return _slots4_1x.compile_slots4_ar_add_rmsnorm_mxfp8_oneshot()
+        return residual.compile_slots4_ar_add_rmsnorm_mxfp8_oneshot()
     return compile_ar_mxfp8(
         "slots", wave_handoffs, scoped_ftz, reducer_only=reducer_only
     )
@@ -42,7 +39,7 @@ def _small_slots(oneshot, wave_handoffs, scoped_ftz, reducer_only):
 
 @functools.lru_cache(maxsize=None)
 def _slots4_int8_kernel(owned_res: bool = True):
-    from .kernels.reduce_residual_mxfp8_int8 import compile_ar_mxfp8_reg_int8
+    from ...gfx950.stages.residual import compile_ar_mxfp8_reg_int8
 
     return compile_ar_mxfp8_reg_int8(owned_res=owned_res, slots=True)
 
@@ -54,7 +51,7 @@ def _slots4_stream_int8_kernel(
     sub_s: int | None = None,
     p2_push: bool = False,
 ):
-    from .kernels.reduce_residual_slots4_stream_int8 import (
+    from ...gfx950.stages.residual import (
         compile_slots4_ar_add_rmsnorm_mxfp8_stream_int8,
     )
 
@@ -85,7 +82,7 @@ def check_ipc(device):
     stream.synchronize()
     runtime = load_hip_runtime()
     expected = ctypes.cast(runtime.hipGetDevice, ctypes.c_void_p).value
-    lib = ops.ipc_runtime()
+    lib = launch.ipc_runtime()
     current = ctypes.c_int(-1)
     if (
         ctypes.cast(lib.hipGetDevice, ctypes.c_void_p).value != expected
@@ -95,26 +92,28 @@ def check_ipc(device):
     ):
         raise RuntimeError("TP4 IPC runtime, device or stream mismatch")
     sample = torch.empty((320, 6144), dtype=torch.bfloat16, device=device)
-    ops.allocation_handle(sample.data_ptr())
+    launch.allocation_handle(sample.data_ptr())
 
 
 class ArNormComm(GraphInputs):
     def __init__(self, rank: int, group, device: torch.device):
         super().__init__(rank, group, device)
-        ptr, handle = ipc.allocate_guarded(_c.BUF_BYTES)
-        peers = ipc.exchange(handle, rank, group)
+        ptr, handle = launch.allocate_guarded(residual.BUF_BYTES)
+        peers = launch.exchange(handle, rank, group)
         self.bufs = [
-            ptr if r == rank else ipc.open_guarded(peers[r]) for r in range(WORLD)
+            ptr if r == rank else launch.open_guarded(peers[r]) for r in range(WORLD)
         ]
-        flags = torch.as_tensor(ipc.DeviceBytes(ptr, _c.FLAG_BYTES), device=device)
+        flags = torch.as_tensor(
+            launch.DeviceBytes(ptr, residual.FLAG_BYTES), device=device
+        )
         flags.zero_()
-        self.counts = torch.zeros(_c.MAX_ROWS, dtype=torch.int32, device=device)
-        ipc.prepare(rank, self.bufs, device, -ipc.PREFIX)
+        self.counts = torch.zeros(residual.MAX_ROWS, dtype=torch.int32, device=device)
+        launch.prepare(rank, self.bufs, device, -launch.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
     def close(self):
-        ipc.release(
+        launch.release(
             self.rank,
             self.group,
             self.device,
@@ -132,26 +131,28 @@ class SlotsArNormComm:
 
     def __init__(self, rank: int, group, device: torch.device):
         self.rank, self.group, self.device = rank, group, device
-        ptr, handle = ipc.allocate_guarded(
-            _slots4_1x.ONESHOT_BUF_BYTES + ipc.PREFIX + _slots4_stream.STREAM_BUF_BYTES
+        ptr, handle = launch.allocate_guarded(
+            residual.SLOTS4_ONESHOT_BUF_BYTES
+            + launch.PREFIX
+            + residual.SLOTS4_STM_BUF_BYTES
         )
-        peers = ipc.exchange(handle, rank, group)
+        peers = launch.exchange(handle, rank, group)
         self.bufs = [
-            ptr if r == rank else ipc.open_guarded(peers[r]) for r in range(WORLD)
+            ptr if r == rank else launch.open_guarded(peers[r]) for r in range(WORLD)
         ]
         self.stream_bufs = [
-            b + _slots4_1x.ONESHOT_BUF_BYTES + ipc.PREFIX for b in self.bufs
+            b + residual.SLOTS4_ONESHOT_BUF_BYTES + launch.PREFIX for b in self.bufs
         ]
-        ipc.prepare(rank, self.bufs, device, _slots4_1x.ONESHOT_BUF_BYTES)
+        launch.prepare(rank, self.bufs, device, residual.SLOTS4_ONESHOT_BUF_BYTES)
         self.counts = torch.zeros(
-            _slots4_stream.MAX_ROWS, dtype=torch.int32, device=device
+            residual.SLOTS4_STM_MAX_ROWS, dtype=torch.int32, device=device
         )
-        ipc.prepare(rank, self.bufs, device, -ipc.PREFIX)
+        launch.prepare(rank, self.bufs, device, -launch.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
     def close(self):
-        ipc.release(self.rank, self.group, self.device, guarded=(self.bufs,))
+        launch.release(self.rank, self.group, self.device, guarded=(self.bufs,))
 
     @staticmethod
     def supports(rows):

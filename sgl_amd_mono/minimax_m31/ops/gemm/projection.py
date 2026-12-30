@@ -6,8 +6,8 @@ import functools
 
 import torch
 
-from ..common.launch import run_compiled
-from .tables import (
+from ...gfx950.launch import run_compiled
+from ...gfx950.tables import (
     _PROJECTION,
     _PROJECTION_128,
     _PROJECTION_SINGLE,
@@ -20,7 +20,7 @@ from .tables import (
 
 @functools.cache
 def _projection_128(n, k):
-    from .kernels.projection_128 import compile_tile
+    from ...gfx950.stages.mxfp8_gemm import compile_tile
 
     return compile_tile(n, k)
 
@@ -55,7 +55,7 @@ def _decode_output(config: Config, a_bf16: bool):
         and config.w_cm is None
     ):
         # M97-128 keeps its producer's 64-row code tile and deterministic K order.
-        from .kernels.output_decode_astage import compile_mxfp8_gemm_n6144_k2048_astage
+        from ...gfx950.stages.mxfp8_gemm import compile_mxfp8_gemm_n6144_k2048_astage
 
         return compile_mxfp8_gemm_n6144_k2048_astage()
     return None
@@ -63,7 +63,7 @@ def _decode_output(config: Config, a_bf16: bool):
 
 @functools.cache
 def _projection(n, k, single, split_k):
-    from .kernels.projection import compile_projection
+    from ...gfx950.stages.mxfp8_gemm import compile_projection
 
     return compile_projection(n, k, FOURWAVE_GRID_MAX, single=single, split_k=split_k)
 

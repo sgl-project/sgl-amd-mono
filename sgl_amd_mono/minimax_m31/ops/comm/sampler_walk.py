@@ -8,16 +8,16 @@ from typing import Optional
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.sampler_walk import (
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.draft_walk import (
     GRID_WGS,
     MAX_BS,
     SLOT_BYTES,
+    OwnerExchange,
     compile_markov_tp4_ipc_reduce,
     compile_markov_w2_gumbel_argmax,
 )
-from .owner_exchange import OwnerExchange
-from .sampler_walk_constants import V_SHARD, V_TOTAL, R
+from ...gfx950.tables import V_SHARD, V_TOTAL, R
 
 
 @functools.cache

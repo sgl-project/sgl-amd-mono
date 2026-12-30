@@ -23,11 +23,11 @@ def prepare_experts(
     Use MXFP4 for routed experts and MXFP8 for the shared expert.
     moe/h6144_i768_e128_top4 checks exact top-four membership and
     the rounded sum for constant inputs."""
+    from ...gfx950.stages.shared_expert import SharedFullWeights
+    from ...gfx950.tables import E, H
     from .chain import MoeWeights
     from .experts import Experts, unsupported_reason
-    from .kernels.shared_dense import SharedFullWeights
     from .shared_expert import SharedWeights
-    from .tables import E, H
 
     if reason := unsupported_reason(*tensors, swiglu=swiglu):
         return reason

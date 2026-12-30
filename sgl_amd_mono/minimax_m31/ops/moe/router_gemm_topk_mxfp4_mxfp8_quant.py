@@ -9,10 +9,9 @@ import struct
 
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.router_gemm import get_router, router_config
-from .kernels.router_topk_sorted import get_sorted
-from .tables import router_quant_placement
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.router import get_router, get_sorted, router_config
+from ...gfx950.tables import router_quant_placement
 
 H, E, K = 6144, 128, 4
 

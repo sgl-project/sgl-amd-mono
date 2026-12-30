@@ -4,7 +4,7 @@
 import torch
 import torch.distributed as dist
 
-from .kernels.qkv import warmup_qkv_peer_slab
+from ...gfx950.stages.prefill_exchange import warmup_qkv_peer_slab
 from .sequence import SdmaSeqParallelHandoffs
 from .sequence_handoffs import H, SeqParallelHandoffs, shard
 
@@ -14,9 +14,9 @@ def _runtime_error(group, device, paired):
     import ctypes
     import os
 
-    from ..common import hip_runtime as runtime
-    from ..common.peers import exchange
-    from . import sdma_hsa_runtime as sdma
+    from ...gfx950 import launch
+    from ...gfx950.launch import exchange
+    from . import sdma_hsa_runtime
 
     def address(symbol):
         return ctypes.cast(symbol, ctypes.c_void_p).value
@@ -24,10 +24,10 @@ def _runtime_error(group, device, paired):
     error = None
     try:
         torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
-        handles = [runtime.ipc_runtime()]
+        handles = [launch.ipc_runtime()]
         if paired:
-            handles.append(sdma.hip())
-            if address(sdma.hsa().hsa_init) != address(torch_lib.hsa_init):
+            handles.append(sdma_hsa_runtime.hip())
+            if address(sdma_hsa_runtime.hsa().hsa_init) != address(torch_lib.hsa_init):
                 raise RuntimeError("SDMA and PyTorch selected different HSA runtimes")
 
         stream = torch.cuda.Stream(device=device)

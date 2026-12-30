@@ -8,10 +8,10 @@ import math
 
 import torch
 
-from ..common.host_stream import current_stream as _current_stream
-from ..common.launch import run_compiled
-from ..common.warm_up import launcher
-from .kernels import index_prefill as _kernel
+from ...gfx950.launch import current_stream as _current_stream
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages import index_topk
+from ...gfx950.warm_up import launcher
 
 # Workgroups to aim for: query tiles see causal windows of different lengths, so more, shorter segments (>= 4 blocks)
 # balance the tail; 2048 was best of a 512..4096 sweep.
@@ -59,10 +59,10 @@ def _cdiv(a: int, b: int) -> int:
 @launcher
 def _get_kernel(heads: int, shared: bool):
     if shared:
-        from .kernels.index_prefill_shared import compile_score_prefill_shared
+        from ...gfx950.stages.index_topk import compile_score_prefill_shared
 
         return compile_score_prefill_shared(heads)
-    return _kernel.compile_score_prefill(heads)
+    return index_topk.compile_score_prefill(heads)
 
 
 SMALL_WORK = 4096
@@ -86,7 +86,7 @@ def nvfp4_index_score_prefill(
     """Score NVFP4 pages using FP8 query and key fragments."""
     batch = cu_seqlens_q.shape[0] - 1
     total_q, heads, _ = q_idx.shape
-    assert _cdiv(max_seq_len, _kernel.BLK) <= score.shape[2]
+    assert _cdiv(max_seq_len, index_topk.BLK) <= score.shape[2]
     exe, nseg, qt, grid, shared = _score_plan(
         heads,
         batch,
@@ -130,7 +130,7 @@ def _score_plan(
     total_q=None,
 ):
     """The scorer, segments, query tiles, grid and route of a call; shared by the standalone and gathered chains."""
-    max_blocks = _cdiv(max_seq_len, _kernel.BLK)
+    max_blocks = _cdiv(max_seq_len, index_topk.BLK)
     work = max_blocks * _cdiv(max_query_len, 256) * batch * heads
     shared = max_query_len * heads <= 128 or work < SMALL_WORK
     target = TARGET_WORKGROUPS
@@ -138,7 +138,7 @@ def _score_plan(
         target = SMALL_TARGET
     elif not shared and max_seq_len - max_query_len < 32768 and max_seq_len >= 16384:
         target = 1024
-    tile_q = 128 if shared else _kernel.TILE_Q
+    tile_q = 128 if shared else index_topk.TILE_Q
     qt = _cdiv(max_query_len * heads, tile_q)
     # Use active query tiles (bounded by total_q) so ragged cached batches do not
     # let ghost tiles crush nseg down to 1-2 across long-prefix requests.
@@ -147,8 +147,8 @@ def _score_plan(
         if total_q is not None
         else qt * batch
     )
-    # kernels/index_prefill.py: segments of whole 4-block store groups; shared: single blocks
-    min_seg = 1 if shared else _kernel.GROUP
+    # stages/index_topk.py: segments of whole 4-block store groups; shared: single blocks
+    min_seg = 1 if shared else index_topk.GROUP
     max_nseg = max(1, min(MAX_SEGMENTS, max_blocks // min_seg))
     nseg = max(1, min(max_nseg, target // max(1, active_qt)))
     slots = WORKGROUPS_PER_CU * _num_cus(device)

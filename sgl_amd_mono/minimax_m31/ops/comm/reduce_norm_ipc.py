@@ -7,8 +7,7 @@ import contextlib
 
 import torch
 
-from ..common.hip_runtime import allocation_handle, open_mem_handle
-from ..common.peers import exchange
+from ...gfx950.launch import allocation_handle, exchange, open_mem_handle
 
 WORLD = 4
 MAX_ENTRIES = 1 << 15

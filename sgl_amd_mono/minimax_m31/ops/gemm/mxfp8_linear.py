@@ -16,17 +16,29 @@ from contextvars import ContextVar
 
 import torch
 
-from ..common.launch import PRELOAD_HINTS
+from ...gfx950.launch import PRELOAD_HINTS
+from ...gfx950.tables import (
+    DECODE_KERNEL,
+    FOURWAVE_GRID_MAX,
+    INPUTS,
+    MAX_ROWS,
+    ROUTES,
+    SHAPES,
+)
+from ...gfx950.tables import Config as _Config
+from ...gfx950.tables import (
+    Key,
+    covers,
+    lookup,
+    warmup_rows,
+)
 from .projection import DECODE_OVERRIDES, LAUNCHERS
-from .tables import DECODE_KERNEL, FOURWAVE_GRID_MAX, INPUTS, MAX_ROWS, ROUTES, SHAPES
-from .tables import Config as _Config
-from .tables import Key, covers, lookup, warmup_rows
 
 MXFP8_VALUE_DTYPE = torch.float8_e4m3fn
 MXFP8_SCALE_DTYPE = torch.uint8
 
 
-# The decode-tier kernel (gemm/kernels/decode.py) rows: tile_m = 16 * row tiles, tile_n =
+# The decode-tier kernel (stages/mxfp8_gemm.py) rows: tile_m = 16 * row tiles, tile_n =
 # 16 * column tiles, waves_m = K-waves, split_k = K split over workgroups, waves_n =
 # scheduling barriers on / off, la_w / la_a = the lookahead pair; the activation goes in
 # the weight's (16, 16) layout (mxfp8_e4m3_quantize_shuffled).
@@ -35,13 +47,13 @@ _DECODE_KERNEL = DECODE_KERNEL
 # pre-quantized activation (mxfp8_gemm) runs such a row as a plain decode row
 _DECODE_FQ_KERNEL = "decode_fq"
 _DECODE_KERNELS = (_DECODE_KERNEL, _DECODE_FQ_KERNEL)
-# the LDS-staged kernel (gemm/kernels/staged.py)
+# the LDS-staged kernel (stages/mxfp8_gemm.py)
 _STAGED_KERNEL = "staged_ab"
 # rows whose activation is the weight's (16, 16) code layout (the decode-tier rows): only a
 # producer that writes that layout (``prequant_code_tile_rows``) or a caller that quantizes
 # itself (allow_decode) may select them
 _SHUFFLED_A_KERNELS = _DECODE_KERNELS
-# the persistent 4-wave kernel (gemm/kernels/four_wave.py): a 256x256 tile per workgroup of 4
+# the persistent 4-wave kernel (stages/mxfp8_gemm.py): a 256x256 tile per workgroup of 4
 # waves, min(tiles, 256) workgroups; `_nt` = non-temporal output stores (the output
 # larger than the 256 MB infinity cache); row-major codes, preshuffled scales, N % 256 == 0
 _FOURWAVE_KERNEL = "4wave"
@@ -100,17 +112,16 @@ def _gemm_launcher(kernel: str, _constexprs):
     import flydsl.compiler as flyc
 
     if kernel == _STAGED_KERNEL:
-        from .kernels.staged import launch_gemm
+        from ...gfx950.stages.mxfp8_gemm import launch_staged_gemm
 
-        hints = None
+        exe, hints = flyc.jit(launch_staged_gemm.func), None
     elif kernel == "aiter":
-        from .kernels.aiter import launch_gemm
+        from ...gfx950.stages.mxfp8_gemm import launch_gemm
 
-        hints = PRELOAD_HINTS
+        exe, hints = flyc.jit(launch_gemm.func), PRELOAD_HINTS
     else:
         raise ValueError(f"Unknown MXFP8 GEMM kernel: {kernel}")
 
-    exe = flyc.jit(launch_gemm.func)
     if hints is not None:
         exe.compile_hints = hints
     return exe
@@ -124,7 +135,7 @@ def _fourwave_launcher(
     tiles: tuple,
     grid_max: int = 256,
 ):
-    from .kernels.four_wave import compile_mxfp8_gemm_4w
+    from ...gfx950.stages.mxfp8_gemm import compile_mxfp8_gemm_4w
 
     return compile_mxfp8_gemm_4w(
         K=k, use_xcd_remap=xcd_swizzle, store_nt=nt, tiles=tiles, grid_max=grid_max
@@ -162,7 +173,7 @@ def _fourwave_plan(m: int, n: int, config: _Config) -> list[tuple[tuple, int, in
 def _launch_fourwave(config, activation, activation_scale, weight, weight_scale, out):
     """The persistent 4-wave kernel on the whole output (M any: rows beyond M read zero
     and their stores are dropped by the buffer bounds; N % 256 == 0 by the row check)."""
-    from ..common.launch import run_compiled
+    from ...gfx950.launch import run_compiled
 
     m, k = activation.shape
     n = out.shape[1]
@@ -193,7 +204,7 @@ def _decode_launcher(n, k, config: _Config, a_bf16: bool):
         if exe is not None:
             return exe
 
-    from .kernels.decode import compile_mxfp8_gemm_decode
+    from ...gfx950.stages.mxfp8_gemm import compile_mxfp8_gemm_decode
 
     fold = _decode_fold(config) if a_bf16 else 1
     return compile_mxfp8_gemm_decode(
@@ -224,7 +235,7 @@ def _dummy_i32(device):
 def _reduce_launcher(_constexprs):
     import flydsl.compiler as flyc
 
-    from .kernels.aiter import launch_splitk_reduce
+    from ...gfx950.stages.mxfp8_gemm import launch_splitk_reduce
 
     exe = flyc.jit(launch_splitk_reduce.func)
     exe.compile_hints = PRELOAD_HINTS
@@ -242,7 +253,7 @@ class SkPartials:
 def preshuffle_mxfp8_weight(
     weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from ..common.shuffle import shuffle_scale_a16w4, shuffle_weight
+    from ...gfx950.launch import shuffle_scale_a16w4, shuffle_weight
 
     return (
         shuffle_weight(weight, layout=(16, 16)),
@@ -267,8 +278,8 @@ def mxfp8_e4m3_quantize_aiter(
     x: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Row-major E4M3 codes and E8M0 scales in AITER's shuffled layout, from the FlyDSL
-    streaming kernel in ``kernels/mxfp8_quant.py`` with the same rounding as Triton."""
-    from .kernels import mxfp8_quant
+    streaming kernel in ``stages/mxfp8_gemm.py`` with the same rounding as Triton."""
+    from ...gfx950.stages import mxfp8_gemm as gemm
 
     m, k = x.shape
     if k % 256 != 0:
@@ -277,7 +288,7 @@ def mxfp8_e4m3_quantize_aiter(
     quant = torch.empty((m, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
     padded_m = (m + 31) // 32 * 32
     scale = torch.empty((padded_m, k // 32), dtype=MXFP8_SCALE_DTYPE, device=x.device)
-    mxfp8_quant.quantize(x, quant, scale)
+    gemm.quantize(x, quant, scale)
     return quant, scale
 
 
@@ -287,7 +298,7 @@ def mxfp8_e4m3_quantize_shuffled(
     """Quantize for the decode-tier GEMM: codes in the weight's (16, 16) preshuffled
     layout, rows padded to ``block_m`` (the padding rows get zero codes, the GEMM masks
     their outputs), scales in AITER's shuffled layout (the FlyDSL kernel)."""
-    from .kernels import mxfp8_quant
+    from ...gfx950.stages import mxfp8_gemm as gemm
 
     m, k = x.shape
     if k % 256 != 0 or block_m % 16 != 0:
@@ -300,7 +311,7 @@ def mxfp8_e4m3_quantize_shuffled(
     scale = torch.empty(
         ((rows + 31) // 32 * 32, k // 32), dtype=MXFP8_SCALE_DTYPE, device=x.device
     )
-    mxfp8_quant.quantize(x, quant, scale, shuffled=True)
+    gemm.quantize(x, quant, scale, shuffled=True)
     return quant, scale
 
 
@@ -687,7 +698,7 @@ def _launch_decode(
     """One launch of the decode kernel over the whole [M, N] output (plus the split-K
     reduce when the row splits K over workgroups); ``a_bf16``: the activation is the bf16
     tensor itself and the kernel quantizes it."""
-    from ..common.launch import ptr_arg, run_compiled
+    from ...gfx950.launch import ptr_arg, run_compiled
 
     m, n = out.shape
     k = weight.shape[1]
@@ -718,7 +729,7 @@ def _launch_decode(
 def _launch_tiled(config, activation, activation_scale, weight, weight_scale, out):
     """``out = A @ W^T`` on an AITER or LDS-staged row (``config.tile_n`` divides N), with
     the split-K reduce when the row splits K."""
-    from ..common.launch import ptr_arg, run_compiled
+    from ...gfx950.launch import ptr_arg, run_compiled
 
     m, k = activation.shape
     n = out.shape[1]
@@ -880,7 +891,7 @@ def _warmup_weight(weight, weight_scale, max_num_tokens, out_dtype) -> None:
                 )
     # the activation quantizer's variants: (K, layout, rows per wave), the row-major
     # codes switch to PREFILL_RPW from PREFILL_ROWS rows
-    from .kernels.mxfp8_quant import PREFILL_ROWS
+    from ...gfx950.stages.mxfp8_gemm import PREFILL_ROWS
 
     for rows in (1, PREFILL_ROWS):
         if rows > max_num_tokens:

@@ -7,7 +7,8 @@ CASES = {"scale_bytes": None, "partial_tile": 7, "wide_tile": 193}
 def check(case):
     import torch
 
-    from sgl_amd_mono.minimax_m31.ops.gemm import draft_head as op
+    from sgl_amd_mono.minimax_m31.gfx950.stages import lm_head
+    from sgl_amd_mono.minimax_m31.ops.gemm import draft_head
 
     from .reference import K, N, reference_mxfp8_gemm_n50016_k6144
 
@@ -24,7 +25,7 @@ def check(case):
             tiles = (rows + 15) // 16
             q = torch.empty((rows, K), dtype=torch.uint8, device="cuda")
             s = torch.full((tiles, 12, 64), -1, dtype=torch.int32, device="cuda")
-            op.quantize_k6144(x[:rows], q, s)
+            lm_head.quantize_k6144(x[:rows], q, s)
             assert torch.equal(q, codes.view(torch.uint8)[:rows])
             padded = scales.new_zeros((tiles * 16, K // 32))
             padded[:rows] = scales[:rows]
@@ -48,7 +49,7 @@ def check(case):
     x = rows(case)
     pool = rows(257)
     ids = torch.randint(len(pool), (N,), generator=gen, device=x.device)
-    packed = op.pack_mxfp8_weight(pool.index_select(0, ids))
+    packed = draft_head.pack_mxfp8_weight(pool.index_select(0, ids))
     expected = reference_mxfp8_gemm_n50016_k6144(x, pool).index_select(1, ids)
-    actual = op.mxfp8_gemm_n50016_k6144(x, packed)
+    actual = draft_head.mxfp8_gemm_n50016_k6144(x, packed)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)

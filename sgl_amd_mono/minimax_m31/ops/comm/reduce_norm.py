@@ -10,15 +10,17 @@ import torch.distributed as dist
 
 from sgl_amd_mono.common.operators import lookup
 
-from ..common import hip_runtime as ops
-from ..common import peers as ipc
-from ..common.launch import run_compiled
+from ...gfx950 import launch
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages import device as dev
+from ...gfx950.stages import draft_block
+from ...gfx950.stages.draft_block import (
+    compile_allreduce_gemma_bf16_mxfp8,
+    compile_allreduce_gemma_bf16_oneshot_pull_ack,
+)
+from ...gfx950.tables import NORM_ROWS_PER_GROUP
 from ..norm.add import _f32_bits
-from .kernels import reduce_norm_common as C
-from .kernels.reduce_norm import compile_allreduce_gemma_bf16_mxfp8
-from .kernels.reduce_norm_oneshot import compile_allreduce_gemma_bf16_oneshot_pull_ack
 from .reduce_norm_ipc import GraphInputs
-from .tables import NORM_ROWS_PER_GROUP
 
 
 @functools.cache
@@ -66,40 +68,51 @@ class Bf16ArNormComm(GraphInputs):
         if torch.cuda.current_device() != device.index or dist.get_rank(group) != rank:
             raise ValueError("select this rank device before creating the communicator")
         super().__init__(rank, group, device)
-        ptr, handle = ipc.allocate_guarded(C.BUF_BYTES)
-        peers = ipc.exchange(handle, rank, group)
-        self.bufs = [ptr if r == rank else ipc.open_guarded(peers[r]) for r in range(4)]
-        torch.as_tensor(ipc.DeviceBytes(ptr, C.FLAG_BYTES), device=device).zero_()
+        ptr, handle = launch.allocate_guarded(draft_block.BUF_BYTES)
+        peers = launch.exchange(handle, rank, group)
+        self.bufs = [
+            ptr if r == rank else launch.open_guarded(peers[r]) for r in range(4)
+        ]
         torch.as_tensor(
-            ipc.DeviceBytes(ptr + C.ONESHOT_WFLAG_OFF, C.ONESHOT_WFLAG_BYTES),
+            launch.DeviceBytes(ptr, draft_block.FLAG_BYTES), device=device
+        ).zero_()
+        torch.as_tensor(
+            launch.DeviceBytes(
+                ptr + draft_block.ONESHOT_WFLAG_OFF, draft_block.ONESHOT_WFLAG_BYTES
+            ),
             device=device,
         ).zero_()
-        self.counts = torch.zeros(C.MAX_ROWS, dtype=torch.int32, device=device)
-        self.oneshot_counts = torch.zeros(
-            C.ONESHOT_ROWS, dtype=torch.int32, device=device
+        self.counts = torch.zeros(
+            draft_block.MAX_ROWS, dtype=torch.int32, device=device
         )
-        sptr, shandle = ops.allocate_shared_buffer_and_handle(2 * C.MAX_ROWS * C.H * 2)
-        every = ipc.exchange(shandle, rank, group)
+        self.oneshot_counts = torch.zeros(
+            draft_block.ONESHOT_ROWS, dtype=torch.int32, device=device
+        )
+        sptr, shandle = launch.allocate_shared_buffer_and_handle(
+            2 * draft_block.MAX_ROWS * dev.H * 2
+        )
+        every = launch.exchange(shandle, rank, group)
         self.stage_ptrs = [
-            sptr if r == rank else ops.open_mem_handle(every[r]) for r in range(4)
+            sptr if r == rank else launch.open_mem_handle(every[r]) for r in range(4)
         ]
         self.stage = (
             torch.as_tensor(
-                ipc.DeviceBytes(sptr, 2 * C.MAX_ROWS * C.H * 2), device=device
+                launch.DeviceBytes(sptr, 2 * draft_block.MAX_ROWS * dev.H * 2),
+                device=device,
             )
             .view(torch.bfloat16)
-            .view(2, C.MAX_ROWS, C.H)
+            .view(2, draft_block.MAX_ROWS, dev.H)
         )
         self.stage_table = torch.tensor(
             [
-                [p + slot * C.MAX_ROWS * C.H * 2 for p in self.stage_ptrs]
+                [p + slot * draft_block.MAX_ROWS * dev.H * 2 for p in self.stage_ptrs]
                 for slot in range(2)
             ],
             dtype=torch.int64,
             device=device,
         )
         self._eager_call = 0
-        ipc.prepare(rank, self.bufs, device, -ipc.PREFIX)
+        launch.prepare(rank, self.bufs, device, -launch.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
@@ -107,7 +120,7 @@ class Bf16ArNormComm(GraphInputs):
         if not self.bufs:
             raise RuntimeError("communicator is closed")
         m = x.shape[0]
-        if not (0 < m <= C.MAX_ROWS and tuple(x.shape) == (m, C.H)):
+        if not (0 < m <= draft_block.MAX_ROWS and tuple(x.shape) == (m, dev.H)):
             raise ValueError("expected 1..2048 rows of hidden 6144")
         if (
             x.device != self.device
@@ -127,7 +140,7 @@ class Bf16ArNormComm(GraphInputs):
                 "residual must be bf16 with a row stride divisible by eight"
             )
         if (
-            tuple(weight.shape) != (C.H,)
+            tuple(weight.shape) != (dev.H,)
             or weight.dtype != x.dtype
             or not weight.is_contiguous()
         ):
@@ -147,13 +160,13 @@ class Bf16ArNormComm(GraphInputs):
             xs = self.stage_table[slot].data_ptr()
         padded = (m + max(tile, 1) - 1) // max(tile, 1) * max(tile, 1)
         out = torch.empty(
-            (padded if quantized else m, C.H),
+            (padded if quantized else m, dev.H),
             dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,
             device=self.device,
         )
         scales = (
             torch.empty(
-                ((padded + 31) // 32 * 32, C.H // 32),
+                ((padded + 31) // 32 * 32, dev.H // 32),
                 dtype=torch.uint8,
                 device=self.device,
             )
@@ -162,7 +175,7 @@ class Bf16ArNormComm(GraphInputs):
         )
         res = torch.empty_like(x)
         owner = owner and m >= OWNER_MIN_ROWS
-        if m <= C.ONESHOT_ROWS and not owner:
+        if m <= draft_block.ONESHOT_ROWS and not owner:
             run_compiled(
                 _oneshot_kernel(tile > 0, quantized),
                 m,
@@ -240,7 +253,7 @@ class Bf16ArNormComm(GraphInputs):
             (896, (False, True)),
             (1792, (False, True)),
         ):
-            x = torch.zeros((rows, C.H), dtype=torch.bfloat16, device=self.device)
+            x = torch.zeros((rows, dev.H), dtype=torch.bfloat16, device=self.device)
             for owner in forms:
                 self.ar_add_rmsnorm(x, x, weight, eps, owner)
                 for tile in (0, 16):
@@ -248,7 +261,7 @@ class Bf16ArNormComm(GraphInputs):
 
     def close(self):
         self.stage = None
-        ipc.release(
+        launch.release(
             self.rank,
             self.group,
             self.device,

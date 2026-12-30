@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
 # Modified from Inferact/amd-kernels@3b70bbe: amd_kernels/moe/mxfp4_h6144_i768_e128_top4/experts_a4w4_bm128.py
 """The W4A4 expert host on 128-row blocks (513-4096 tokens; 449-3583 with the shared expert): one routing-sort launch
-writes the tile map and, to ``SORT_SCALES_MAX_TOKENS``, the sorted scale tiles (``kernels/sort_scales_all.py``), then
+writes the tile map and, to ``SORT_SCALES_MAX_TOKENS``, the sorted scale tiles (``moe_sort_scales_all``), then
 GEMM1 + GEMM2 run in one launch (``gemm12_a4w4``; with the shared expert ``gemm12_a4w4_shared_a8w8``).
 """
 
@@ -35,7 +35,7 @@ def gemm12_for(n_tokens: int) -> bool:
 
 @functools.cache
 def _gemm12(num_experts, topk, n_split, n_tokens=2049, *, adaptive=False):
-    from .kernels.gemm12_a4w4 import compile_moe_gemm12_mxfp4_h6144_i768
+    from ...gfx950.stages.expert_gemm import compile_moe_gemm12_mxfp4_h6144_i768
 
     return compile_moe_gemm12_mxfp4_h6144_i768(
         E=num_experts,
@@ -48,7 +48,7 @@ def _gemm12(num_experts, topk, n_split, n_tokens=2049, *, adaptive=False):
 
 @functools.cache
 def _gemm12_shared(n_tokens, adaptive, nt):
-    from .kernels.gemm12_a4w4_shared_a8w8 import (
+    from ...gfx950.stages.expert_gemm import (
         compile_moe_gemm12_mxfp4_shared_mxfp8_h6144_i768,
     )
 
@@ -64,7 +64,7 @@ _ready: dict = {}
 
 
 def gemm12_ready_counters(device):
-    from .kernels.a16w4_utils import READY_STRIDE
+    from ...gfx950.stages.expert_common import READY_STRIDE
 
     key = torch.device(device).index
     if key not in _ready:
@@ -91,12 +91,14 @@ def a4w4_experts(
     combined persistent launch, which borrows the otherwise unused last ready-arena slot: the routed blocks stay below
     that slot and every call restores both shared metadata words to zero.
     """
-    from ..common.launch import run_compiled
-    from .kernels.scale_sort_tile_map import scale_sort_tile_map
-    from .kernels.sort_count_all import moe_sort_count_all
-    from .kernels.sort_scales_all import moe_sort_scales_all
-    from .sort import SortBuffers
-    from .tile_map import tile_map_grid
+    from ...gfx950.launch import run_compiled
+    from ...gfx950.stages.expert_common import tile_map_grid
+    from ...gfx950.stages.expert_sort import (
+        SortBuffers,
+        moe_sort_count_all,
+        moe_sort_scales_all,
+        scale_sort_tile_map,
+    )
 
     xq, xs = x_quant
     n = xq.shape[0]

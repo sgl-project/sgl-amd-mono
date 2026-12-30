@@ -4,8 +4,8 @@
 
 import torch
 
-from ..common.host_stream import current_stream as _current_stream
-from ..common.launch import run_compiled
+from ...gfx950.launch import current_stream as _current_stream
+from ...gfx950.launch import run_compiled
 from .index_prefill import _cdiv, nvfp4_e4m3_lut
 
 TARGET_WAVES = 3072
@@ -20,7 +20,7 @@ def _end_bytes(t: torch.Tensor) -> int:
 
 def score_local(query, pages, score, table, lengths, bound):
     """Score one head and eight verify rows per request on the local rank."""
-    from .kernels.index_local import compile_score
+    from ...gfx950.stages.verify_index import compile_score
 
     reqs = lengths.numel()
     if reqs not in (1, 2) or query.shape != (reqs * 8, 128):

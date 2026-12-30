@@ -4,12 +4,14 @@
 import pytest
 import torch
 
+from sgl_amd_mono.minimax_m31.gfx950.stages import sparse_attention
 from sgl_amd_mono.minimax_m31.ops import comm
-from sgl_amd_mono.minimax_m31.ops.attention import draft_verify as attention_draft
-from sgl_amd_mono.minimax_m31.ops.attention import prepare_draft_verify
-from sgl_amd_mono.minimax_m31.ops.attention import sparse_decode as attention
-from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear as linear
-from sgl_amd_mono.minimax_m31.ops.gemm import prepare_mxfp8_linear
+from sgl_amd_mono.minimax_m31.ops.attention import (
+    draft_verify,
+    prepare_draft_verify,
+    sparse_decode,
+)
+from sgl_amd_mono.minimax_m31.ops.gemm import mxfp8_linear, prepare_mxfp8_linear
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):
@@ -41,20 +43,20 @@ def test_draft_decline_leaves_the_destination_intact(monkeypatch):
         output.zero_()
         raise RuntimeError("launch failed")
 
-    monkeypatch.setattr(attention_draft, "draft_prefix_stage1", partial_write)
+    monkeypatch.setattr(draft_verify, "draft_prefix_stage1", partial_write)
     with pytest.raises(RuntimeError, match="launch failed"):
         prepare_draft_verify()(**args)
 
 
 def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
-    monkeypatch.setattr(attention.fused, "alloc_fused_scratch", lambda *args: object())
+    monkeypatch.setattr(sparse_attention, "alloc_fused_scratch", lambda *args: object())
     monkeypatch.setattr(
-        attention.fused,
+        sparse_decode,
         "flash_decode_nvfp4_fused",
         lambda *args, **kw: kw["scratch_bufs"],
     )
     q = torch.empty(8, 16, 128)
-    first, second = attention.SparseDecodePlan(8), attention.SparseDecodePlan(8)
+    first, second = sparse_decode.SparseDecodePlan(8), sparse_decode.SparseDecodePlan(8)
     scratch = first(q)
     assert scratch is not None
     assert first(q) is scratch
@@ -64,7 +66,7 @@ def test_sparse_scratch_is_private_to_each_plan(monkeypatch):
 @pytest.mark.parametrize("size", [1, 2, 8])
 def test_local_projection_is_independent_of_peer_support(size, monkeypatch):
     monkeypatch.setattr(comm.dist, "get_world_size", lambda group: size)
-    assert (6144, 2048) in linear.tuned_shapes()
+    assert (6144, 2048) in mxfp8_linear.tuned_shapes()
     assert "four ranks" in comm.prepare_concat_gather(None, 0, None)
 
 

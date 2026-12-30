@@ -5,15 +5,15 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from sgl_amd_mono.minimax_m31.ops.comm import residual as ar
-from sgl_amd_mono.minimax_m31.ops.common import hip_runtime, peers
+from sgl_amd_mono.minimax_m31.gfx950 import launch
+from sgl_amd_mono.minimax_m31.ops.comm import residual
 
 
 @pytest.mark.parametrize(
     "ranks,hidden,expected", [(2, 6144, "4 ranks"), (4, 3072, "6144")]
 )
 def test_unsupported_shape(ranks, hidden, expected):
-    assert expected in ar.unsupported_reason(ranks, hidden)
+    assert expected in residual.unsupported_reason(ranks, hidden)
 
 
 def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
@@ -23,14 +23,14 @@ def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
     hip = Mock()
     hip.hipIpcCloseMemHandle.return_value = 0
     hip.hipFree.return_value = 0
-    monkeypatch.setattr(hip_runtime, "load_hip_runtime", lambda: hip)
+    monkeypatch.setattr(launch, "load_hip_runtime", lambda: hip)
     monkeypatch.setattr(torch.cuda, "synchronize", hip.wait)
     monkeypatch.setattr(dist, "barrier", hip.barrier)
-    guarded = [n * 4096 + peers.PREFIX for n in range(1, 5)]
+    guarded = [n * 4096 + launch.PREFIX for n in range(1, 5)]
     raw = [n * 4096 for n in range(5, 9)]
     graph = {b"capture": 100}
     for _ in range(2):
-        peers.release(1, "gloo", "cuda:1", raw, guarded=(guarded,), borrowed=graph)
+        launch.release(1, "gloo", "cuda:1", raw, guarded=(guarded,), borrowed=graph)
     assert not guarded and not raw and not graph
     assert hip.mock_calls == [
         call.wait("cuda:1"),
@@ -45,13 +45,13 @@ def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
 
 def test_guard_layout_does_not_shift_exported_handle(monkeypatch):
     reserve = Mock(return_value=(4096, b"token"))
-    monkeypatch.setattr(hip_runtime, "allocate_shared_buffer_and_handle", reserve)
-    monkeypatch.setattr(hip_runtime, "open_mem_handle", lambda handle: 8192)
-    pointer, handle = peers.allocate_guarded(2048)
-    reserve.assert_called_once_with(2048 + peers.PREFIX)
-    assert pointer == 4096 + peers.PREFIX
-    assert peers.open_guarded(handle) == 8192 + peers.PREFIX
-    assert peers.PREFIX % 128 == 0 and peers.PREFIX >= peers.GUARD_BYTES
+    monkeypatch.setattr(launch, "allocate_shared_buffer_and_handle", reserve)
+    monkeypatch.setattr(launch, "open_mem_handle", lambda handle: 8192)
+    pointer, handle = launch.allocate_guarded(2048)
+    reserve.assert_called_once_with(2048 + launch.PREFIX)
+    assert pointer == 4096 + launch.PREFIX
+    assert launch.open_guarded(handle) == 8192 + launch.PREFIX
+    assert launch.PREFIX % 128 == 0 and launch.PREFIX >= launch.GUARD_BYTES
 
 
 def test_ipc_export_is_binary_and_views_keep_their_base(monkeypatch):
@@ -79,10 +79,10 @@ def test_ipc_export_is_binary_and_views_keep_their_base(monkeypatch):
         hipIpcGetMemHandle=export,
         hipIpcOpenMemHandle=attach,
     )
-    monkeypatch.setattr(hip_runtime, "ipc_runtime", lambda: hip)
-    base, handle = hip_runtime.allocation_handle(4224)
+    monkeypatch.setattr(launch, "ipc_runtime", lambda: hip)
+    base, handle = launch.allocation_handle(4224)
     assert (base, handle) == (4096, raw)
-    assert hip_runtime.open_mem_handle(handle) == 8192
+    assert launch.open_mem_handle(handle) == 8192
     for malformed in (raw[:-1], raw + b"\x00"):
         with pytest.raises(ValueError, match="64 IPC bytes"):
-            hip_runtime.open_mem_handle(malformed)
+            launch.open_mem_handle(malformed)

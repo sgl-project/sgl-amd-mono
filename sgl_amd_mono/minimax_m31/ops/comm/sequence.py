@@ -18,7 +18,7 @@ import struct
 
 import torch
 
-from .kernels.sequence_mxfp8_pack_q2048 import ROW_BYTES
+from ...gfx950.stages.prefill_exchange import ROW_BYTES
 from .sequence_handoffs import (
     _COMPACT,
     MAX_TOKENS,
@@ -81,28 +81,28 @@ _INT8_RS_ROWB = H + (H // 32) * 2  # 6528 B
 
 @functools.cache
 def _copy6_compact_kernel():
-    from .kernels.sequence_copy6_compact import compile_copy6_compact
+    from ...gfx950.stages.prefill_exchange import compile_copy6_compact
 
     return compile_copy6_compact()
 
 
 @functools.cache
 def _copy4_routed_kernel():
-    from .kernels.sequence_copy6_compact import compile_copy4_routed
+    from ...gfx950.stages.prefill_exchange import compile_copy4_routed
 
     return compile_copy4_routed()
 
 
 @functools.cache
 def _stage_rows_only_int8_kernel():
-    from .kernels.pull_slots4_stage_rows_int8 import compile_slots4_only_stage_rows_int8
+    from ...gfx950.stages.prefill_exchange import compile_slots4_only_stage_rows_int8
 
     return compile_slots4_only_stage_rows_int8()
 
 
 @functools.cache
 def _sum_norm_ptrs_int8_shared_kernel():
-    from .kernels.pull_sum4_add_rmsnorm_mxfp8 import (
+    from ...gfx950.stages.prefill_exchange import (
         compile_sum4_ptrs_int8_add_shared_rmsnorm_mxfp8,
     )
 
@@ -155,11 +155,11 @@ class SdmaSeqParallelHandoffs:
 
     @staticmethod
     def _kernels():
-        from .kernels.pull import compile_sum4
-        from .kernels.pull_unpack_q2048_shuffled import _kernel
+        from ...gfx950.stages.prefill_exchange import _unpack_kernel
+        from ...gfx950.stages.pull import compile_sum4
         from .pull_slots4_host import _stage_rows
 
-        return _kernel(_UNPACK_WGS, False), _stage_rows(), compile_sum4()
+        return _unpack_kernel(_UNPACK_WGS, False), _stage_rows(), compile_sum4()
 
     def _warm_transport(self) -> None:
         """Compile the local kernels the SDMA phases launch (zero payloads, no collective)."""
@@ -193,7 +193,7 @@ class SdmaSeqParallelHandoffs:
             [stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)], rows
         )
         gemma_add_rmsnorm_mxfp8_row_major(out, res, w, 1e-6)
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
 
         dsrcs = [
             torch.zeros((rows, cols), dtype=dt, device=dev) for cols, dt in _COMPACT
@@ -224,7 +224,7 @@ class SdmaSeqParallelHandoffs:
         self, srcs: list[int], rows: int, flags: list[int] | None = None, seq: int = 1
     ):
         """Codes ``[rows, 4 Q]`` + scales in o_proj_full's layout from the four ranks' packed blocks at ``srcs``."""
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
 
         unpack = self._kernels()[0]
         codes = torch.empty((rows, WORLD * Q), dtype=torch.uint8, device=self.device)
@@ -244,7 +244,7 @@ class SdmaSeqParallelHandoffs:
 
     def _stage(self, slots, shared) -> torch.Tensor:
         """Slot sum + shared of every token -> a bf16 ``[4 rows, H]`` stage buffer (``slots4_stage_rows``)."""
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
 
         total = slots.shape[0]
         assert (
@@ -265,7 +265,7 @@ class SdmaSeqParallelHandoffs:
 
     def _stage_only_int8(self, slots) -> torch.Tensor:
         """4-slot routed sum (no shared) + block-32 BF16-scale INT8 -> ``[4 rows, 6528]`` uint8."""
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
 
         total = slots.shape[0]
         assert slots.shape == (total, 4, H) and total % WORLD == 0
@@ -294,7 +294,7 @@ class SdmaSeqParallelHandoffs:
         wait_seq: int = 0,
     ):
         """Persistent 6-wave ``sum4_ptrs_int8_add_shared_rmsnorm_mxfp8`` with optional fused 3-peer SDMA RS wait."""
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
 
         rows = residual.shape[0]
         assert (
@@ -324,7 +324,7 @@ class SdmaSeqParallelHandoffs:
 
     def _sum4(self, srcs: list[int], rows: int) -> torch.Tensor:
         """The fixed-order sum of four bf16 ``[rows, H]`` slabs at ``srcs`` (the reduce-scatter's ``sum4``)."""
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
 
         out = torch.empty((rows, H), dtype=torch.bfloat16, device=self.device)
         run_compiled(
@@ -434,13 +434,13 @@ class SdmaSeqParallelHandoffs:
         between=_noop,
         shared_full=None,
     ):
-        from ..common.launch import run_compiled
+        from ...gfx950.launch import run_compiled
         from ..moe.prepared_input import MoeInput, MoeInputCompact
 
         rows = residual.shape[0]
         xq, xs = self._unpacked(attn_output, rows, between)
         if shared_full is not None:
-            from ..moe.kernels.shared_dense import shared_dense_full
+            from ...gfx950.stages.shared_expert import shared_dense_full
 
             local, r = shard_compute(
                 "moe_local_shared",
@@ -596,7 +596,7 @@ class SdmaSeqParallelHandoffs:
     ) -> torch.Tensor:
         """Run the fused [rows, 10240] QKV-Full MXFP8 GEMM into 4 peer slabs (local slab directly into
         CODES region, 3 remote slabs into contiguous send buf), then SDMA-push 31.46 MB QKV A2A."""
-        from .kernels.qkv import mxfp8_qkv_full_peer_slab
+        from ...gfx950.stages.prefill_exchange import mxfp8_qkv_full_peer_slab
 
         block = rows * 2560 * 2
         reg_ptr = self.t.region(CODES).data_ptr()

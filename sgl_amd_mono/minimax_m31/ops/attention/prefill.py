@@ -8,8 +8,8 @@ import functools
 import numpy as np
 import torch
 
-from ..common.launch import run_compiled
-from .kernels.prefill import compile_prefill
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages.sparse_attention import compile_prefill
 
 D, HG, BLK, TOPK = 128, 16, 128, 16
 LOG2E_F32 = np.float32(1.4426950409)

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import torch
 
-from ..common.warm_up import entry
+from ...gfx950.warm_up import entry
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,7 @@ class MoeInput:
 
     def compact(self):
         """The 7328 B/token payload (packing costs a launch); release this object's FP4 codes after packing."""
-        from .kernels.sidecar_pack import pack_mxfp4_sidecar
+        from ...gfx950.stages.shared_expert import pack_mxfp4_sidecar
 
         if self.shared_codes is None or self.shared_scales is None:
             raise ValueError("compact input requires shared MXFP8 operands")
@@ -74,7 +74,7 @@ class MoeInput:
         return MoeInputCompact(*compact.tensors()[:-1], mask)
 
     def validate(self, w):
-        from .tables import TOPK, H, variant_for
+        from ...gfx950.tables import TOPK, H, variant_for
 
         if (
             not isinstance(self.routed_codes, torch.Tensor)
@@ -135,7 +135,7 @@ class MoeInputCompact:
         )
 
     def _validate(self, *, check_mask=True):
-        from .tables import variant_for
+        from ...gfx950.tables import variant_for
 
         if (
             not isinstance(self.shared_codes, torch.Tensor)
@@ -170,7 +170,7 @@ class MoeInputCompact:
 
     def expand(self):
         """Reconstruct FP4 codes bit for bit; keep routing, scales and shared codes."""
-        from .kernels.sidecar_unpack import unpack_mxfp4_sidecar
+        from ...gfx950.stages.shared_expert import unpack_mxfp4_sidecar
 
         self._validate()
         q = unpack_mxfp4_sidecar(
@@ -196,8 +196,8 @@ def prepare_mxfp4_moe(x, w):
     quantizers at every M; both scales are row-major, even if M is not a multiple of 32. Returns only tensor payloads;
     the caller owns the gather and the fused tail after it.
     """
+    from ...gfx950.tables import ROUTER_QUANT_FROM, H, variant_for
     from .chain import _check_weights, _route_parts, _route_quant_small
-    from .tables import ROUTER_QUANT_FROM, H, variant_for
 
     if (
         not isinstance(x, torch.Tensor)
@@ -213,7 +213,7 @@ def prepare_mxfp4_moe(x, w):
     if n < ROUTER_QUANT_FROM:
         (q, s), (q8, s8), wt, ids = _route_quant_small(x, w)
     else:
-        from .kernels.router_quant import route_and_quantize
+        from ...gfx950.stages.router import route_and_quantize
 
         (q, s), (q8, s8), parts = route_and_quantize(
             x, w.router_weight_lines, shared_scales="rows"
@@ -223,7 +223,7 @@ def prepare_mxfp4_moe(x, w):
 
 
 def _prepare_mode(x, w):
-    """What a preparation fixes about its kernels besides the token count (``sgl_amd_mono.minimax_m31.ops.common.warm_up``)."""
+    """What a preparation fixes about its kernels besides the token count (``sgl_amd_mono.minimax_m31.gfx950.warm_up``)."""
     return w.shared_weights is not None, w.router_weight_lines is not None
 
 
@@ -235,7 +235,7 @@ def _prepare_sizes(mode):
 
 def _prepare_inputs(mode, n, x, w):
     """One warm-up call at ``n`` tokens (zeros: the dispatch depends on shapes only)."""
-    from .tables import H
+    from ...gfx950.tables import H
 
     return (
         torch.zeros((n, H), device=w.router_weight.device, dtype=torch.bfloat16),
@@ -252,8 +252,8 @@ prepare_mxfp4_moe = entry(
 
 
 def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
+    from ...gfx950.tables import variant_for
     from .chain import mxfp4_moe_experts
-    from .tables import variant_for
 
     x.validate(w)
     q4 = (x.routed_codes, x.routed_scales)
@@ -282,17 +282,17 @@ def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
     )
     current = torch.cuda.current_stream(x.routed_codes.device)
     if folded:
-        from .experts_a4w4_small import a4w4_experts
+        from .experts_a4w4_small import a4w4_experts as a4w4_experts_small
 
-        parts, shared = a4w4_experts(
+        parts, shared = a4w4_experts_small(
             q4, w.w13, w.w2, w.a4w4_scales, x.topk_weights, x.topk_ids, shared=(*q8, sw)
         )
         if between is not None:
             between()
     elif shared_persistent:
-        from ..common.launch import run_compiled
-        from .experts_a4w4_bm128 import a4w4_experts
-        from .kernels.shared_dense import _shuffle_scales
+        from ...gfx950.launch import run_compiled
+        from ...gfx950.stages.shared_expert import _shuffle_scales
+        from .experts_a4w4_bm128 import a4w4_experts as a4w4_experts_bm128
 
         ss = torch.empty(
             ((n + 31) // 32 * 32, 192), device=x.shared_scales.device, dtype=torch.uint8
@@ -300,7 +300,7 @@ def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
         run_compiled(
             _shuffle_scales(6144), x.shared_scales.view(-1), ss.view(-1), n, current
         )
-        parts, shared = a4w4_experts(
+        parts, shared = a4w4_experts_bm128(
             q4,
             w.w13,
             w.w2,
@@ -329,6 +329,6 @@ def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
             shared.record_stream(current)
     if return_partials:
         return parts, shared
-    from .kernels.reduce_slots_shared import reduce_slots_shared
+    from ...gfx950.stages.shared_expert import reduce_slots_shared
 
     return reduce_slots_shared(parts, shared)

@@ -11,14 +11,13 @@ and scores each alternate between two IPC slots on successive forwards.
 import torch
 import torch.distributed as dist
 
+from ...gfx950 import launch
+from ...gfx950.launch import current_stream as _current_stream
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages import verify_index
 from ..attention.index_decode import _end_bytes
-from ..common import hip_runtime as hip_ipc
-from ..common import peers as ipc
-from ..common.host_stream import current_stream as _current_stream
-from ..common.launch import run_compiled
-from .kernels import index as _kernel
 
-WORLD = _kernel.WORLD
+WORLD = verify_index.WORLD
 MAX_ROWS = 1024
 
 
@@ -51,32 +50,35 @@ class IndexExchange:
         self.slot_bytes = MAX_ROWS * max_width * 4
         sizes = (
             2 * self.slot_bytes,
-            2 * WORLD * MAX_ROWS * _kernel.D,
-            _kernel.FLAG_BYTES + ipc.GUARD_BYTES,
+            2 * WORLD * MAX_ROWS * verify_index.D,
+            verify_index.FLAG_BYTES + launch.GUARD_BYTES,
         )
-        mine = [hip_ipc.allocate_shared_buffer_and_handle(size) for size in sizes]
+        mine = [launch.allocate_shared_buffer_and_handle(size) for size in sizes]
         peers = _exchange([handle for _, handle in mine], self.rank, group)
 
         def addresses(index):
             return [
                 mine[index][0]
                 if rank == self.rank
-                else hip_ipc.open_mem_handle(handles[index])
+                else launch.open_mem_handle(handles[index])
                 for rank, handles in enumerate(peers)
             ]
 
         self.scores, self.queries, self.flags = map(addresses, range(len(sizes)))
         flags = torch.as_tensor(
-            ipc.DeviceBytes(self.flags[self.rank], _kernel.FLAG_BYTES), device=device
+            launch.DeviceBytes(self.flags[self.rank], verify_index.FLAG_BYTES),
+            device=device,
         )
         flags.zero_()
-        ipc.prepare(self.rank, self.flags, device, _kernel.FLAG_BYTES)
-        self.counts = torch.zeros(_kernel.CNT_WORDS, dtype=torch.int32, device=device)
+        launch.prepare(self.rank, self.flags, device, verify_index.FLAG_BYTES)
+        self.counts = torch.zeros(
+            verify_index.CNT_WORDS, dtype=torch.int32, device=device
+        )
         torch.accelerator.synchronize(device)
         dist.barrier(group=group)
 
     def close(self):
-        ipc.release(
+        launch.release(
             self.rank, self.group, self.device, self.scores, self.queries, self.flags
         )
 
@@ -92,13 +94,13 @@ class IndexExchange:
         topk_idx,
     ):
         """Exchange queries, publish scores and write IDs before reusing a slot."""
+        from ...gfx950.stages.verify_index import compile_score_push
         from ..attention.index_prefill import nvfp4_e4m3_lut
-        from .kernels.index_decode_score import compile_score_push
 
         rows, requests = iq.shape[0], seq_lens.numel()
         assert 0 < rows <= MAX_ROWS and rows == requests * self.query_len
-        assert iq.dtype == torch.float8_e4m3fn and iq.shape == (rows, _kernel.D)
-        assert iq.is_contiguous() and requests <= _kernel.SC_MAX_REQS
+        assert iq.dtype == torch.float8_e4m3fn and iq.shape == (rows, verify_index.D)
+        assert iq.is_contiguous() and requests <= verify_index.SC_MAX_REQS
         assert 0 < width <= self.max_width <= 16384 and width % 64 == 0
         assert topk_idx.dtype == torch.int32 and topk_idx.stride(2) == 1
         assert topk_idx.shape == (1, rows, 16)

@@ -13,23 +13,19 @@ import torch.distributed as dist
 
 from sgl_amd_mono.common.operators import lookup
 
-from ..common import peers as ipc
-from ..common.launch import run_compiled
-from ..common.peers import exchange
-from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
-from .kernels import reduce_residual_mxfp8_oneshot as _oneshot8
-from .kernels import reduce_residual_oneshot as _oneshot
-from .kernels import reduce_residual_register as _register
-from .kernels import reduce_residual_stream as _stream
-from .kernels.reduce_residual_mxfp8 import compile_ar_mxfp8
-from .reduce_residual_host import WORLD, ArNormComm, H
-from .tables import (
+from ...gfx950 import launch
+from ...gfx950.launch import exchange, run_compiled
+from ...gfx950.stages import residual
+from ...gfx950.stages.residual import compile_ar_mxfp8
+from ...gfx950.tables import (
     MAX_DECODE_ROWS,
     PARTIAL_MXFP8,
     PARTIAL_STREAM,
     PARTIAL_STREAM_FROM,
     TWO_PHASE_FROM,
 )
+from ..norm.add import _f32_bits, _out_or_empty, code_tile_rows_for
+from .reduce_residual_host import WORLD, ArNormComm, H
 
 # registered graphs: the one-shot reads the peers' inputs in place and acks the reads (below the two-stage crossover)
 ONESHOT_PULL_ACK_MAX_ROWS = 11
@@ -48,29 +44,29 @@ def _disjoint_input_outputs(x, *outputs):
 
 @functools.cache
 def _oneshot_ack_kernel():
-    return _oneshot.compile_ar_add_rmsnorm_oneshot(registered=True)
+    return residual.compile_ar_add_rmsnorm_oneshot(registered=True)
 
 
 @functools.cache
 def _oneshot8_ack_kernel(cached_local=False):
-    return _oneshot8.compile_ar_add_rmsnorm_mxfp8_oneshot(
+    return residual.compile_ar_add_rmsnorm_mxfp8_oneshot(
         registered=True, cached_local=cached_local
     )
 
 
 @functools.cache
 def _oneshot_kernel(wide_flags=False, owner_order=False):
-    return _oneshot.compile_ar_add_rmsnorm_oneshot(owner_order, wide_flags)
+    return residual.compile_ar_add_rmsnorm_oneshot(owner_order, wide_flags)
 
 
 @functools.cache
 def _oneshot8_kernel(owner_order=False):
-    return _oneshot8.compile_ar_add_rmsnorm_mxfp8_oneshot(owner_order)
+    return residual.compile_ar_add_rmsnorm_mxfp8_oneshot(owner_order)
 
 
 @functools.cache
 def _register_kernel(wave: bool, scoped: bool):
-    return _register.compile_ar_add_rmsnorm_register(wave, scoped)
+    return residual.compile_ar_add_rmsnorm_register(wave, scoped)
 
 
 @functools.cache
@@ -80,14 +76,12 @@ def _register8_kernel(wave: bool, scoped: bool):
 
 @functools.cache
 def _pull_kernel(wave: bool):
-    return _register.compile_ar_add_rmsnorm_register(wave, True, registered=True)
+    return residual.compile_ar_add_rmsnorm_register(wave, True, registered=True)
 
 
 @functools.lru_cache(maxsize=None)
 def _reg_int8_kernel(owned_res: bool = True):
-    from .kernels.reduce_residual_register_int8 import (
-        compile_ar_add_rmsnorm_register_int8,
-    )
+    from ...gfx950.stages.residual import compile_ar_add_rmsnorm_register_int8
 
     return compile_ar_add_rmsnorm_register_int8(owned_res=owned_res)
 
@@ -99,7 +93,7 @@ def _stream_int8_kernel(
     sub_s: int | None = None,
     p2_push: bool = False,
 ):
-    from .kernels.reduce_residual_stream_int8 import compile_ar_add_rmsnorm_stream_int8
+    from ...gfx950.stages.residual import compile_ar_add_rmsnorm_stream_int8
 
     return compile_ar_add_rmsnorm_stream_int8(
         rpw=rpw, owned_res=owned_res, sub_s=sub_s, p2_push=p2_push
@@ -108,14 +102,14 @@ def _stream_int8_kernel(
 
 @functools.lru_cache(maxsize=None)
 def _mxfp8_reg_int8_kernel(rpw: int, owned_res: bool = True):
-    from .kernels.reduce_residual_mxfp8_int8 import compile_ar_mxfp8_reg_int8
+    from ...gfx950.stages.residual import compile_ar_mxfp8_reg_int8
 
     return compile_ar_mxfp8_reg_int8(rpw=rpw, owned_res=owned_res)
 
 
 @functools.lru_cache(maxsize=None)
 def _mxfp8_stream_int8_kernel(rpw: int, owned_res: bool = True):
-    from .kernels.reduce_residual_mxfp8_int8 import compile_ar_mxfp8_stream_int8
+    from ...gfx950.stages.residual import compile_ar_mxfp8_stream_int8
 
     return compile_ar_mxfp8_stream_int8(rpw=rpw, owned_res=owned_res)
 
@@ -133,41 +127,48 @@ class StagedArNormComm:
     def __init__(self, rank: int, group, device: torch.device):
         self.rank, self.group, self.device = rank, group, device
         self._inplace = None
-        ptr, handle = ipc.allocate_guarded(_oneshot.ONESHOT_BUF_BYTES)
-        sptr, shandle = ipc.allocate_guarded(_stream.STREAM_BUF_BYTES)
-        optr, ohandle = ipc.allocate_guarded(_oneshot8.ONESHOT_BUF_BYTES)
-        rptr, rhandle = ipc.allocate_guarded(_register.REGISTER_BUF_BYTES)
+        ptr, handle = launch.allocate_guarded(residual.ONESHOT_BUF_BYTES)
+        sptr, shandle = launch.allocate_guarded(residual.STM_BUF_BYTES)
+        optr, ohandle = launch.allocate_guarded(residual.MXFP8_ONESHOT_BUF_BYTES)
+        rptr, rhandle = launch.allocate_guarded(residual.REGISTER_BUF_BYTES)
         peers = exchange((handle, shandle, ohandle, rhandle), rank, group)
         self.bufs = [
-            ptr if r == rank else ipc.open_guarded(peers[r][0]) for r in range(WORLD)
+            ptr if r == rank else launch.open_guarded(peers[r][0]) for r in range(WORLD)
         ]
         self.stream_bufs = [
-            sptr if r == rank else ipc.open_guarded(peers[r][1]) for r in range(WORLD)
+            sptr if r == rank else launch.open_guarded(peers[r][1])
+            for r in range(WORLD)
         ]
         self.bufs8 = [
-            optr if r == rank else ipc.open_guarded(peers[r][2]) for r in range(WORLD)
+            optr if r == rank else launch.open_guarded(peers[r][2])
+            for r in range(WORLD)
         ]
         self.register_bufs = [
-            rptr if r == rank else ipc.open_guarded(peers[r][3]) for r in range(WORLD)
+            rptr if r == rank else launch.open_guarded(peers[r][3])
+            for r in range(WORLD)
         ]
         self.register_counts = torch.zeros(
-            _register.MAX_ROWS, dtype=torch.int32, device=device
+            residual.REG_MAX_ROWS, dtype=torch.int32, device=device
         )
-        self.counts8 = torch.zeros(_oneshot8.MAX_ROWS, dtype=torch.int32, device=device)
+        self.counts8 = torch.zeros(
+            residual.MXFP8_ONESHOT_MAX_ROWS, dtype=torch.int32, device=device
+        )
         # one count array per flag domain: a long run of one protocol must not push another's flags past the signed
         # comparison window
-        self.counts = torch.zeros(_oneshot.MAX_ROWS, dtype=torch.int32, device=device)
+        self.counts = torch.zeros(
+            residual.ONESHOT_MAX_ROWS, dtype=torch.int32, device=device
+        )
         self.ack_counts = torch.zeros(
-            _oneshot.MAX_ROWS, dtype=torch.int32, device=device
+            residual.ONESHOT_MAX_ROWS, dtype=torch.int32, device=device
         )
         self.ack_counts8 = torch.zeros(
-            _oneshot8.MAX_ROWS, dtype=torch.int32, device=device
+            residual.MXFP8_ONESHOT_MAX_ROWS, dtype=torch.int32, device=device
         )
         self.stream_counts = torch.zeros(
-            _stream.MAX_ROWS, dtype=torch.int32, device=device
+            residual.STM_MAX_ROWS, dtype=torch.int32, device=device
         )
         for buffers in (self.bufs, self.stream_bufs, self.bufs8, self.register_bufs):
-            ipc.prepare(rank, buffers, device, -ipc.PREFIX)
+            launch.prepare(rank, buffers, device, -launch.PREFIX)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
@@ -175,7 +176,7 @@ class StagedArNormComm:
         if self._inplace is not None:
             self._inplace.close()
             self._inplace = None
-        ipc.release(
+        launch.release(
             self.rank,
             self.group,
             self.device,

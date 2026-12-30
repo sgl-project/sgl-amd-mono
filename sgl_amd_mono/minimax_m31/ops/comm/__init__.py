@@ -50,10 +50,11 @@ def prepare_draft_walk(group, key, w1, w2):
 
     comm/draft_walk_ranks4 checks the tokens and corrected logits exactly
     on integer products, through graph capture and replay."""
-    from .draft_walk import WORLD, DraftWalk
-    from .sampler_walk_constants import V_TOTAL, R
+    from ...gfx950.tables import V_TOTAL, R
+    from .draft_walk import WORLD as WALK_WORLD
+    from .draft_walk import DraftWalk
 
-    if dist.get_world_size(group) != WORLD:
+    if dist.get_world_size(group) != WALK_WORLD:
         return "the draft walk needs four peers"
     if w1.shape != (V_TOTAL, R) or w2.shape != (V_TOTAL, R):
         return "expected full Markov embedding and projection weights"
@@ -113,7 +114,7 @@ def prepare_vocab_gather(group, weight):
 
     Gather rows in token order without arithmetic or rounding.
     comm/vocab_gather checks exact values across shard boundaries."""
-    from ..common.peers import exchange
+    from ...gfx950.launch import exchange
     from .kernels.vocab_gather import H
     from .vocab_gather import VocabGather
 

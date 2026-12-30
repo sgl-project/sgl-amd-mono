@@ -8,20 +8,19 @@ import struct
 
 import torch
 
-from ..common.h6144_layout import H
-from ..common.launch import run_compiled
-from .kernels import add as _add_rmsnorm
-from .kernels import add_mxfp8 as _add_rmsnorm_mxfp8
+from ...gfx950.launch import run_compiled
+from ...gfx950.stages import add
+from ...gfx950.stages.device import H
 
 
 @functools.cache
 def _add_rmsnorm_kernel():
-    return _add_rmsnorm.compile_add_rmsnorm()
+    return add.compile_add_rmsnorm()
 
 
 @functools.cache
 def _add_rmsnorm_mxfp8_kernel(tiled: bool):
-    return _add_rmsnorm_mxfp8.compile_add_rmsnorm_mxfp8(tiled)
+    return add.compile_add_rmsnorm_mxfp8(tiled)
 
 
 def _f32_bits(v: float) -> int:
