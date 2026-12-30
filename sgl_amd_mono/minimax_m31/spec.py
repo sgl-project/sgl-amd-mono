@@ -200,9 +200,7 @@ def _sparse_ids(model) -> list[int]:
     return [i for i, layer in enumerate(model.model.layers) if layer.is_layer_sparse]
 
 
-def model_disable_reasons(
-    model: torch.nn.Module, hf_config: Any, copies: dict
-) -> list[str]:
+def model_disable_reasons(model: Any, hf_config: Any, copies: dict) -> list[str]:
     reasons = []
     sparse = _sparse_ids(model)
     if not sparse or sparse != list(range(sparse[0], len(model.model.layers))):
@@ -399,7 +397,7 @@ class _Built:
             forward_batch.residual_stream = original
 
 
-def build(model: torch.nn.Module, hf_config: Any, ctx: BuildContext):
+def build(model: Any, hf_config: Any, ctx: BuildContext):
     from types import SimpleNamespace
 
     from sglang.srt.distributed import get_tp_group

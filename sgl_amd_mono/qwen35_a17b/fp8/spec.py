@@ -483,7 +483,7 @@ class _Built:
         return lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, None)
 
 
-def _build(model: torch.nn.Module, hf_config: Any, ctx: BuildContext):
+def _build(model: Any, hf_config: Any, ctx: BuildContext):
     del hf_config
     from sglang.srt.runtime_context import get_parallel
 

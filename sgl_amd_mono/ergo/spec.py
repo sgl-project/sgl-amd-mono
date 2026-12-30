@@ -18,8 +18,6 @@ from sglang.kernels.plugin_kernels.amd.spec import (
 from .gfx950 import layout as L
 
 if TYPE_CHECKING:
-    import torch
-
     from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 SGLANG_READS = {
@@ -93,7 +91,7 @@ def _dense_scale(tensor, dtype, local, rows, cols):
     )
 
 
-def _model(model: torch.nn.Module, hf_config: Any, copies: dict) -> list[str]:
+def _model(model: Any, hf_config: Any, copies: dict) -> list[str]:
     import torch
 
     m = model.model
@@ -141,7 +139,7 @@ def _model(model: torch.nn.Module, hf_config: Any, copies: dict) -> list[str]:
     return []
 
 
-def _build(model: torch.nn.Module, hf_config: Any, ctx: BuildContext):
+def _build(model: Any, hf_config: Any, ctx: BuildContext):
     from .gfx950.runner import ErgoRunner
 
     return ErgoRunner(model, ctx)

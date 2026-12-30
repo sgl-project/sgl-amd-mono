@@ -38,7 +38,6 @@ if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.spec import Spec
 
     class ServerArgsView(
-        Model,
         ExecDeterministic,
         ExecDllm,
         ExecOffload,
@@ -59,5 +58,6 @@ if TYPE_CHECKING:
         ExecFeatures,
         Mm,
         Serving,
+        Model,
     ):
         """Static view of SGLang's resolved ``ServerArgs`` / ``ResolvingConfig``."""
