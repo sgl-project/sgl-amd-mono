@@ -10,7 +10,8 @@ The package is an SGLang
 [general plugin](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/plugin.mdx).
 Start SGLang with `--enable-amd-monokernel` and it checks the setup at startup,
 builds the kernels after the model loads, and runs the covered steps with them;
-every other step runs SGLang's own code. With both plugin flags off, SGLang runs its own forward.
+every other step runs SGLang's own code. With both plugin flags off, SGLang runs
+its own forward.
 Where a model has another implementation of its kernels,
 `--enable-amd-monokernel <name>` (e.g. `gluon`) runs that one instead of the
 model's default; this needs an SGLang whose `--enable-amd-monokernel` takes a
@@ -29,6 +30,7 @@ value.
 | GLM-5.3, GLM-5.2 (bf16 or MXFP4) | MI355X | 4; 8; 2 (MXFP4 only) | Decode, MTP target verify and NextN draft | [glm53](sgl_amd_mono/glm53/README.md) |
 | Kimi-K3.1 | MI350X, MI355X | 8 | DSpark and DFLASH target verify | [kimi_k31](sgl_amd_mono/kimi_k31/spec.py) |
 | MiniMax-M3.1-Flash | MI350X | 4 | Decode and DSpark target verify (o_proj and the FFN of the sparse layers) | [minimax_m31](sgl_amd_mono/minimax_m31/spec.py) |
+| MiniMax-M3.1-Flash, full forward (`--model-forward-backend mono`) | MI350X | 4 | Prefill, decode, DSpark-7 target verify and draft | [below](#minimax-m31-flash-on-rocm) |
 | Qwen3.5-397B-A17B-FP8 | MI355X | 4; 8 (MTP verify: 4) | Decode and MTP target verify | [qwen35_a17b](sgl_amd_mono/qwen35_a17b/README.md) |
 | Qwen3.8-2.4T-A95B (MXFP4) | MI355X | 8 | Decode and NEXTN target verify | [qwen38_a95b_mxfp4](sgl_amd_mono/qwen38_a95b_mxfp4/README.md) |
 | Qwen3.8-Flash-Next (MXFP4 or block FP8) | MI355X | 1 | NEXTN target verify and MTP draft | [qwen38_flash_next](sgl_amd_mono/qwen38_flash_next/README.md) |
@@ -80,24 +82,31 @@ on the decode server only.
 With a compatible SGLang, `--model-forward-backend mono` selects the
 [MiniMax text forward](sgl_amd_mono/minimax_m31/serving/forward.py) on four gfx950
 GPUs. Omit it for the built-in SGLang forward. Leave both
-`--enable-megakernel` and `--enable-amd-monokernel` off.
+`--enable-megakernel` and `--enable-amd-monokernel` off. It serves
+`MiniMaxAI/MiniMax-M3.1-Flash` and `amd/MiniMax-M3.1-Flash-Quark-MXFP4`.
 
 ```sh
-SGLANG_USE_AITER=1 sglang serve \
-  --model-path amd/MiniMax-M3.1-Flash-Quark-MXFP4 \
+SGLANG_USE_AITER=1 ROCM_QUICK_REDUCE_QUANTIZATION=NONE sglang serve \
+  --model-path MiniMaxAI/MiniMax-M3.1-Flash \
   --trust-remote-code --language-model-only --tp-size 4 --fp8-gemm-backend aiter \
   --speculative-algorithm DSPARK --speculative-dspark-block-size 7 \
   --speculative-draft-kv-cache-dtype fp8_e4m3 \
   --speculative-use-block-verification --model-forward-backend mono
 ```
 
-With DSpark-7 and block verification, Mono prepares the Quark projections
-and MXFP4 experts before serving. The target uses packed NVFP4 KV and index
-pages of 128 tokens. The draft has its own FP8 E4M3 cache. SGLang allocates
-the slots, captures the transformer body, then samples and accepts the tokens.
-Mono samples the drafts itself for up to 12 requests in a step.
-Use `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8` to keep the ordinary SGLang
-weight and cache layouts. Omit the speculative flags for ordinary decoding.
+SGLang's ROCm image exports `ROCM_QUICK_REDUCE_QUANTIZATION=INT8`, which this
+forward refuses.
+
+With DSpark-7 and block verification, Mono prepares the MXFP8 projections and
+MXFP4 experts before serving, converting NVFP4 experts to MXFP4. The target uses
+packed NVFP4 KV and index pages of 128 tokens. The draft has its own FP8 E4M3
+cache. SGLang allocates the slots, captures the transformer body, then samples
+and accepts the tokens. Mono samples the drafts itself for up to 12 requests in
+a step. Prefills of 4096 rows or more run sequence-parallel outside the captured
+graphs, so `--cuda-graph-max-bs-prefill` defaults to 2048 here.
+
+Use `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8` to keep the ordinary SGLang weight and
+cache layouts. Omit the speculative flags for ordinary decoding.
 
 The entry point registers one `MegakernelSpec` for each supported model
 architecture on ROCm. Its hooks prepare the target and draft classes, select
