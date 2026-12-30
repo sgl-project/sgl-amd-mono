@@ -16,7 +16,7 @@ from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
 from ..gfx950 import mxfp8_linear
-from . import prepare
+from .prepare import prepare
 
 SGLANG_READS = {
     "srt/layers/quantization/base_config.py": ("LinearMethodBase",),

@@ -8,7 +8,7 @@ from functools import partial
 import torch
 
 from ..gfx950 import draft_verify
-from . import prepare
+from .prepare import prepare
 
 SGLANG_READS = {
     "kernels/ops/attention/verify_mla.py": ("MAX_N_SPLITS", "_get_vmla", "can_handle"),

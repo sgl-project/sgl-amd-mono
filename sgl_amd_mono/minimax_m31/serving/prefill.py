@@ -23,8 +23,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.runtime_context import get_parallel
 
 from ..gfx950 import mxfp8_linear, prefill_exchange
-from . import layers, packed, prepare
+from . import layers, packed
 from .prefill_pair import MAX_BATCH, Pair, can_split, partitions, split_batches
+from .prepare import prepare
 
 SGLANG_READS = {
     "srt/distributed/parallel_state.py": ("get_attn_tp_group", "get_tp_group"),

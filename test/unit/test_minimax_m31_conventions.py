@@ -13,6 +13,7 @@ import torch
 
 from sgl_amd_mono.common.operators import Rows
 from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear, tables
+from sgl_amd_mono.minimax_m31.serving.prepare import prepare
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "sgl_amd_mono"
@@ -49,7 +50,7 @@ def test_an_operator_is_one_file_and_at_most_one_stage():
 
 
 def test_package_files_hold_a_docstring_only():
-    for path in GFX950.rglob("__init__.py"):
+    for path in (PACKAGE / "minimax_m31").rglob("__init__.py"):
         (doc,) = ast.parse(path.read_text()).body
         assert isinstance(doc, ast.Expr) and isinstance(doc.value.value, str), path
 
@@ -160,3 +161,10 @@ def test_prepare_refusal_leaves_checkpoint_intact():
     reason = mxfp8_linear.prepare(w.view(torch.float8_e4m3fn), s, max_rows=32)
     assert "coverage" in reason
     assert torch.equal(w, before[0]) and torch.equal(s, before[1])
+
+
+def test_a_refusal_names_the_operator():
+    w = torch.empty(256, 128, dtype=torch.float8_e4m3fn)
+    s = torch.empty(256, 4, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="^mxfp8_linear: "):
+        prepare(mxfp8_linear.prepare, w, s, max_rows=0)

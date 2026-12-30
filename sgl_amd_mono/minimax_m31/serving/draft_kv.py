@@ -12,7 +12,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
 from ..gfx950 import draft_commit
-from . import prepare
+from .prepare import prepare
 
 SGLANG_READS = {
     "srt/environ.py": ("envs",),

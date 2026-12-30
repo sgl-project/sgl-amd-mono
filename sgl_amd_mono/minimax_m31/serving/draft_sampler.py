@@ -9,7 +9,7 @@ from sglang.srt.models.dspark import VanillaMarkov
 from sglang.srt.runtime_context import get_spec
 
 from ..gfx950 import draft_walk
-from . import prepare
+from .prepare import prepare
 
 SGLANG_READS = {
     "srt/distributed/device_communicators/vocab_gather.py": ("NcclVocabGather",),

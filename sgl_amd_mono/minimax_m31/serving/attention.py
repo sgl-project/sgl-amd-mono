@@ -19,7 +19,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
 
 from ..gfx950 import sparse_attention, verify_index
-from . import insert, packed, prepare
+from . import insert, packed
+from .prepare import prepare
 
 SGLANG_READS = {
     "kernels/ops/attention/minimax_sparse/common/nvfp4.py": ("Nvfp4Cache",),

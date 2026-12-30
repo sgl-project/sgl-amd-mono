@@ -26,7 +26,7 @@ from sglang.srt.runtime_context import (
 )
 
 from ..gfx950 import residual, vocab_gather
-from . import optional
+from .prepare import optional
 
 SGLANG_READS = {
     "srt/environ.py": ("envs",),

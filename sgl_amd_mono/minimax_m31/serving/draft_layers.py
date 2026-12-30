@@ -15,7 +15,8 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.runtime_context import get_forward, get_parallel
 
 from ..gfx950 import draft_block
-from . import optional, projection
+from . import projection
+from .prepare import optional
 
 SGLANG_READS = {
     "srt/environ.py": ("envs",),

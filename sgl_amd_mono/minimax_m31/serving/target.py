@@ -13,7 +13,8 @@ from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
 from ..gfx950 import experts, lm_head
-from . import post_norm, prefill, prepare, projection, qkv
+from . import post_norm, prefill, projection, qkv
+from .prepare import prepare
 
 SGLANG_READS = {
     "srt/layers/layer_boundary/__init__.py": ("append_stages",),

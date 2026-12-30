@@ -11,7 +11,8 @@ from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.runtime_context import get_spec
 
 from ..gfx950 import concat_gather
-from . import draft_kv, draft_layers, post_norm, prepare
+from . import draft_kv, draft_layers, post_norm
+from .prepare import prepare
 
 SGLANG_READS = {
     "srt/models/dspark.py": ("DSparkDraftMixin",),

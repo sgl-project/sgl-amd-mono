@@ -12,7 +12,7 @@ from sglang.srt.model_executor.forward_context import get_forward_context
 from sglang.srt.models.minimax_common.amd.minimax_m3_hip import nvfp4_layer_caches
 
 from ..gfx950 import qkv_insert
-from . import prepare as prepare_op
+from .prepare import prepare as prepare_op
 
 SGLANG_READS = {
     "srt/layers/attention/minimax_sparse/rocm_backend.py": (

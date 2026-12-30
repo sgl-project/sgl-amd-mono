@@ -20,7 +20,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.runtime_context import get_forward
 
 from ..gfx950 import mxfp8_linear
-from . import optional
+from .prepare import optional
 
 SGLANG_READS = {
     "srt/layers/layer_boundary/residual/add_norm.py": ("NormQuantReadout",),
