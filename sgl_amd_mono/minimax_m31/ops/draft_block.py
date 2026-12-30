@@ -479,8 +479,7 @@ def prepare(group, weight, eps, gate, *, eligible):
     The next projection can consume E4M3 codes and one E8M0 byte per
     32 channels. test_minimax_m31_draft_block.py checks the BF16 output
     exactly on representable inputs."""
-    error = "incompatible draft norms or reductions"
-    error = graph_input_error() if eligible else error
-    if reason := peer.blocker(group, weight.device, error):
+    error = "incompatible draft norms or reductions" if not eligible else None
+    if reason := peer.blocker(group, weight.device, error or graph_input_error()):
         return reason
     return DraftBlock(group, weight, eps, gate)
