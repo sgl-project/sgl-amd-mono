@@ -69,6 +69,31 @@ def scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
     return pair_layout(pairs.items())
 
 
+def k1_lds(tokens: int):
+    """K1's seam LDS: the reductions, a slice's rows and its projections."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+
+    return SeamLds
+
+
+def ffn_lds(tokens: int):
+    """The FFN seam's LDS: K1's and the owed post-mix rows a slice folds in (``pend_lds``)."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+        pl: fx.Array[fx.Float32, tokens * COLS, 16]
+
+    return SeamLds
+
+
 def attn_peer_bytes(tokens: int, tp: int) -> int:
     """ATTN: ``[source rank][token][hidden / 2]`` bf16 pairs."""
     return tp * tokens * HIDDEN // 2 * 8
@@ -337,20 +362,29 @@ def stage_norm(c, t, store):
     mine = tid < 256
     cols = [tt * 8 + 2048 * ch for ch in range(3)]
     at = [fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
-    # the norm weights first: they do not wait on the LIN rows
-    wts = [[ld_bf(a["norm_w"], at[ch] + j) for j in range(8)] for ch in range(3)]
+    # the norm weights first (8 bf16 in one 16 B load), then the LIN row (4 pairs,
+    # 8 bf16, in one load a chunk): scalar 2 B loads had the norm's latency bound
+    wts = []
+    for ch in range_constexpr(3):
+        wv = fx.Vector(
+            bo.buffer_load(rsrc(a["norm_w"]), at[ch] // 2, vec_width=4, dtype=T.i32)
+        )
+        wts.append(
+            [z for k in range_constexpr(4) for z in (bf_lo(wv[k]), bf_hi(wv[k]))]
+        )
     words = c["poll"](
         [
-            (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1)
+            (c["lin"], (t * HIDDEN + at[ch]) // 2 + 2 * h, 2)
             for ch in range(3)
-            for k in range(4)
+            for h in range(2)
         ]
     )
     xs = []
     for ch in range_constexpr(3):
         v = []
-        for k in range_constexpr(4):
-            v += [bf_lo(words[4 * ch + k][0]), bf_hi(words[4 * ch + k][0])]
+        for h in range_constexpr(2):
+            for k in range_constexpr(2):
+                v += [bf_lo(words[2 * ch + h][k]), bf_hi(words[2 * ch + h][k])]
         xs.append([(cols[ch] < HIDDEN).select(x, fx.Float32(0.0)) for x in v])
     sgl = c.get("sgl", False)
     if const_expr(sgl):
@@ -418,14 +452,15 @@ def reduce_attn_pair(c, task, idx):
 def stage_push(c, task, part):
     """Push this rank's attention partial at this slice's 32 columns to every rank's ATTN region."""
     s, tid, tp = c["S"], c["tid"], c["d"].tp
-    for pas in range_constexpr(0, s * COLS // 2, THREADS):
+    # four columns a thread: one 16 B store a rank, not two 8 B ones
+    for pas in range_constexpr(0, s * COLS // 4, THREADS):
         idx = plus(pas, tid)
-        if idx < s * COLS // 2:
-            t = idx // (COLS // 2)
-            col = task * COLS + 2 * (idx % (COLS // 2))
+        if idx < s * COLS // 4:
+            t = idx // (COLS // 4)
+            col = task * COLS + 4 * (idx % (COLS // 4))
             w = bo.buffer_load(
-                rsrc(part), (t * HIDDEN + col) // 2, vec_width=1, dtype=T.i32
+                rsrc(part), (t * HIDDEN + col) // 2, vec_width=2, dtype=T.i32
             )
             pair = attn_region_pair(c["rank"], t, s, col)
             for p in range_constexpr(tp):
-                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])
+                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w[0], w[1]])

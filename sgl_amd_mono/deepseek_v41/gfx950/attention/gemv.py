@@ -78,27 +78,36 @@ def gemv_loads(
     """Issue this wave's weight loads for steps kbeg .. kbeg + nsteps (``shuffled``:
     the weight is in aiter's (16, 16) preshuffle)."""
     nsteps = k // 128 if nsteps is None else nsteps
-    if const_expr(pred is None):
-        r_w, r_ws = rsrc(w), rsrc(ws)
-    else:
-        # a masked-off CTA reads through a zero-size buffer: zeros, no traffic
-        nb = pred.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
-        r_w, r_ws = rsrc(w, nb), rsrc(ws, nb)
     if const_expr(tiled):
         row0 = row0 + 16 * (c["wave"] // split)
-    return [
-        _step_load(
-            c,
-            r_w,
-            r_ws,
-            k,
-            row0,
-            kbeg + (st if live is None else fx.min(st, nsteps - 1)),
-            pred,
-            shuffled,
+    out = []
+    for st, live in _steps(c, nsteps, split, tiled):
+        if const_expr(live is None):
+            m = pred
+        elif const_expr(pred is None):
+            m = live
+        else:
+            m = pred & live
+        # a masked-off (or past-the-end) step reads through a zero-size buffer:
+        # zeros, no traffic (its MFMA still adds zero)
+        if const_expr(m is None):
+            r_w, r_ws = rsrc(w), rsrc(ws)
+        else:
+            nb = m.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+            r_w, r_ws = rsrc(w, nb), rsrc(ws, nb)
+        out.append(
+            _step_load(
+                c,
+                r_w,
+                r_ws,
+                k,
+                row0,
+                kbeg + (st if live is None else fx.min(st, nsteps - 1)),
+                pred,
+                shuffled,
+            )
         )
-        for st, live in _steps(c, nsteps, split, tiled)
-    ]
+    return out
 
 
 def _step_mfma(c, nsteps, xl, xsl, st, ops, acc, live, rows, halves=False):

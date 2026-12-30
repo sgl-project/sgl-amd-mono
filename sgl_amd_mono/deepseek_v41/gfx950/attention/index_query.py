@@ -29,7 +29,7 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import first_task
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import ld_f32, plus
 
-from .device import BLOCKS, WAVES, ld_i32
+from .device import BLOCKS, CM_SYS, WAVES, ld_i32
 from .gemv import _step_load, _step_mfma
 from .plan import HIDDEN, Q_RANK, ROPE, ROWS
 
@@ -42,6 +42,7 @@ IQ_BATCH = 5  # a chain's weight steps in flight together (registers)
 IW_SPLIT = 512
 IW_SPLITS = HIDDEN // IW_SPLIT  # 10
 IW_STEPS = IW_SPLIT // 32  # 16 MFMAs a partial
+IW_LOAD_AHEAD = 4  # K steps whose operands are in flight together
 IW_CHAINS = IW_SPLITS * (HEADS // 16)  # (split, 16-head tile)
 FP4_AMAX_FLOOR = 6 * 2.0**-126
 INV6 = float(np.float32(1.0 / 6.0))  # Triton's fp32 constant
@@ -72,7 +73,7 @@ def fused(s: int, tok_par: bool = False) -> bool:
 # ---------------------------------------------------------------- iw
 
 
-def _iw_chains(c, x, w, t0, n, splits, ht, lds):
+def _iw_chains(c, x, w, t0, n, splits, ht, lds, ahead):
     """Head-weight partials, a chain each, their steps interleaved (one load
     trip for all): rows t0 .. t0 + n of x [T, HIDDEN] bf16 against heads 16 ht ..
     of w [HEADS, HIDDEN], K 512 split .. in 32-K MFMA steps -> ``lds``
@@ -83,27 +84,34 @@ def _iw_chains(c, x, w, t0, n, splits, ht, lds):
     live = row < n
     t = plus(t0, fx.min(row, n - 1))
     accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in splits]
-    for st in range_constexpr(IW_STEPS):
-        for j in range_constexpr(len(splits)):
-            k = splits[j] * IW_SPLIT + st * 32 + k8
-            xv = fx.Vector(
-                bo.buffer_load(
-                    rsrc(x),
-                    (t * HIDDEN + k) // 2,
-                    vec_width=4,
-                    dtype=T.i32,
-                    cache_modifier=CM_DEV,
+    # a batch of K steps' operands in flight together (one load's latency a
+    # batch, not a step), then their MFMAs in step order; a short row tile has
+    # fewer waves' worth of work, so it keeps more loads in flight
+    for st0 in range_constexpr(0, IW_STEPS, ahead):
+        batch = []
+        for st in range_constexpr(st0, min(st0 + ahead, IW_STEPS)):
+            for j in range_constexpr(len(splits)):
+                k = splits[j] * IW_SPLIT + st * 32 + k8
+                xv = fx.Vector(
+                    bo.buffer_load(
+                        rsrc(x),
+                        (t * HIDDEN + k) // 2,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
                 )
-            )
-            xv = live.select(xv, fx.Vector.filled(4, 0, fx.Int32))
-            wv = fx.Vector(
-                bo.buffer_load(
-                    rsrc(w),
-                    ((16 * ht + row) * HIDDEN + k) // 2,
-                    vec_width=4,
-                    dtype=T.i32,
+                xv = live.select(xv, fx.Vector.filled(4, 0, fx.Int32))
+                wv = fx.Vector(
+                    bo.buffer_load(
+                        rsrc(w),
+                        ((16 * ht + row) * HIDDEN + k) // 2,
+                        vec_width=4,
+                        dtype=T.i32,
+                    )
                 )
-            )
+                batch.append((j, xv, wv))
+        for j, xv, wv in batch:
             accs[j] = mfma_bf16(
                 xv.bitcast(fx.BFloat16), wv.bitcast(fx.BFloat16), accs[j]
             )
@@ -116,7 +124,7 @@ def _iw_chains(c, x, w, t0, n, splits, ht, lds):
 
 
 @flyc.jit
-def stage_iw(c, x, w, out, scale, t0, n, ht, lds, push=None):
+def stage_iw(c, x, w, out, scale, t0, n, ht, lds, ahead, push=None):
     """Head tile ht's head weights of rows t0 .. t0 + n -> ``out`` [T, HEADS]
     bf16: its IW_SPLITS partials, split s on wave s % WAVES (waves 0 .. take two,
     interleaved), summed in split order; ``lds`` holds them [split][16 rows][16
@@ -125,9 +133,9 @@ def stage_iw(c, x, w, out, scale, t0, n, ht, lds, push=None):
     tid, wave = c["tid"], c["wave"]
     twice = IW_SPLITS - WAVES  # the waves with a second split
     if wave < twice:
-        _iw_chains(c, x, w, t0, n, [wave, wave + WAVES], ht, lds)
+        _iw_chains(c, x, w, t0, n, [wave, wave + WAVES], ht, lds, ahead)
     else:
-        _iw_chains(c, x, w, t0, n, [wave], ht, lds)
+        _iw_chains(c, x, w, t0, n, [wave], ht, lds, ahead)
     gpu.barrier()
     if tid < n * 8:
         r, h = tid // 8, 2 * (tid % 8)
@@ -323,7 +331,7 @@ def run_iw(c, a, rows, iw0, lds, row0=0, push=None):
         gpu.barrier()
         stage_iw(
             c, a["normed_out"], a["iw_w"], a["iw_out"], a["iw_scale"], plus(row0, t0),
-            n, task % 2, lds, push,
+            n, task % 2, lds, 8 if rows <= 8 else IW_LOAD_AHEAD, push,
         )  # fmt: skip
 
 
@@ -347,5 +355,5 @@ def iw_from(c, iwg, t):
     """Row t, another rank's: its head weights from IWG (bf16 pairs) -> ``iw_out``."""
     tid = c["tid"]
     if tid < HEADS // 2:
-        (w,) = c["mb"].poll([(iwg, t * (HEADS // 2) + tid, 1)])
+        (w,) = c["mb"].poll([(iwg, t * (HEADS // 2) + tid, 1)], cm=CM_SYS)
         bo.buffer_store(w[0], rsrc(c["args"]["iw_out"]), t * (HEADS // 2) + tid)
