@@ -344,8 +344,6 @@ def test_every_bucket_is_a_served_width_so_its_launch_sort_is_read(
         monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
     else:
         monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", value=override)
-    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT", value="1")
-    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK", value="1")
     monkeypatch.setattr(presort, "sort_kind", lambda: "aux16")
     for L in wide.SUPPORTED_L:
         for b in wide.buckets(L=L):

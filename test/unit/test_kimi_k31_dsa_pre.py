@@ -66,7 +66,6 @@ def test_dsa_pre_off_when_dcp_replicates_q_before_its_buffers_exist(
 ) -> None:
     """``_dcp_q_replicated()`` still reads False when the wide runner is built, so the
     setting alone must keep ``dsa_pre`` off."""
-    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", raising=False)
     _set_dcp_replicate_q_proj(monkeypatch, True)
     assert wide._dsa_pre_weights(_fake_dsa_layer(dcp_size=8, qrep=False)) is None
     assert wide._dsa_pre_weights(_fake_dsa_layer(dcp_size=8, qrep=None)) is None
@@ -74,8 +73,7 @@ def test_dsa_pre_off_when_dcp_replicates_q_before_its_buffers_exist(
 
 
 def test_dsa_pre_eligibility_gates(monkeypatch) -> None:
-    """Negative-branch contract: DCP fail-closed, biased projections, and env bools."""
-    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", raising=False)
+    """Negative-branch contract: DCP fail-closed and biased projections."""
     _set_dcp_replicate_q_proj(monkeypatch, False)
     ok = wide._dsa_pre_weights(_fake_dsa_layer(dcp_size=1, qrep=None))
     assert ok is not None
@@ -92,13 +90,6 @@ def test_dsa_pre_eligibility_gates(monkeypatch) -> None:
 
     no_qn = wide._dsa_pre_weights(_fake_dsa_layer(qn=False))
     assert no_qn is not None and no_qn[3] is False and no_qn[0]["w_kc"] is None
-
-    for truthy in ("1", "true", "YES", "on"):
-        monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", truthy)
-        assert wide._dsa_pre_weights(_fake_dsa_layer()) is not None
-    for falsy in ("0", "false", "NO", "off"):
-        monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", falsy)
-        assert wide._dsa_pre_weights(_fake_dsa_layer()) is None
 
 
 def test_dsa_pre_scratch_monotone_for_partial_buckets() -> None:
@@ -219,21 +210,13 @@ def test_dsa_pre_gpu_parity_and_inactive_row_isolation(bucket: int, rows: int) -
             )
 
 
-def test_dsa_pre_dcp_none_and_invalid_env_and_spec_key(monkeypatch) -> None:
-    """Bug regressions: DCP8 callable returning None fails closed; invalid env raises;
+def test_dsa_pre_dcp_none_and_spec_key(monkeypatch) -> None:
+    """Bug regressions: DCP8 callable returning None fails closed;
     specialization_key separates m=8 from m=16 (Triton %16 specialization)."""
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", "1")
     _set_dcp_replicate_q_proj(monkeypatch, False)
     layer = _fake_dsa_layer(dcp_size=8, qrep=False)
     layer.self_attn._dcp_q_replicated = lambda: None
     assert wide._dsa_pre_weights(layer) is None
-
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", "invalid_bool")
-    with pytest.raises(ValueError, match="SGLANG_AMD_MONO_K31_WIDE_DSA_PRE"):
-        wide._dsa_pre_weights(_fake_dsa_layer())
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", "")
-    assert wide._dsa_pre_weights(_fake_dsa_layer()) is not None
-    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", raising=False)
 
     assert dpre.specialization_key(8, q_eps=1e-6, kv_eps=1e-6, qn=True) != (
         dpre.specialization_key(16, q_eps=1e-6, kv_eps=1e-6, qn=True)

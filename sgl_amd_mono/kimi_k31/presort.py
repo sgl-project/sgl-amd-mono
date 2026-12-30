@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hand aiter's 2-stage MoE the routed experts' sort that the wide launch made
-(``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT=1``, ``gfx950/stages/moe_front.sort_rows``), two kinds:
+(``gfx950/stages/moe_front.sort_rows``), two kinds:
 
 "sgl"   instead of SGLang's small-sort Triton kernel (sglang/kernels/ops/moe/moe_sorting_small.py), which does
         the same three jobs: the BM = 32 sort, the mxfp8 quant of the latent, and zeroing the output (the launch
