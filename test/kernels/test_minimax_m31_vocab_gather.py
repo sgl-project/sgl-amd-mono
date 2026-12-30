@@ -15,7 +15,7 @@ if (
 
 from minimax_m31.ranks import WORLD, run_ranks  # noqa: E402
 
-from sgl_amd_mono.minimax_m31.gfx950 import vocab_gather  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops import vocab_gather  # noqa: E402
 
 TOKENS = (0, 7, 8, 15, 16, 23, 24, 31, 8)
 

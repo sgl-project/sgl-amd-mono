@@ -166,13 +166,13 @@ def _register_model_forward() -> None:
         providers.register(
             architecture=architecture,
             target="rocm",
-            path="sgl_amd_mono.minimax_m31.forward:SPEC",
+            path="sgl_amd_mono.minimax_m31.serving.forward:SPEC",
         )
 
     if not _FORWARD_HOOK_INSTALLED:
         from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 
-        from .minimax_m31.settings import resolve_defaults
+        from .minimax_m31.serving.settings import resolve_defaults
 
         register_resolution_hook("handle_model_specific_adjustments")(resolve_defaults)
         _FORWARD_HOOK_INSTALLED = True

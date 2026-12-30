@@ -78,7 +78,7 @@ on the decode server only.
 ### MiniMax M3.1 Flash on ROCm
 
 With a compatible SGLang, `--model-forward-backend mono` selects the
-[MiniMax text forward](sgl_amd_mono/minimax_m31/forward.py) on four gfx950
+[MiniMax text forward](sgl_amd_mono/minimax_m31/serving/forward.py) on four gfx950
 GPUs. Omit it for the built-in SGLang forward. Leave both
 `--enable-megakernel` and `--enable-amd-monokernel` off.
 
@@ -106,7 +106,7 @@ backends. SGLang calls the same builder on both workers and captures the
 provider's transformer body for breakable prefill graphs.
 
 The [serving code](sgl_amd_mono/minimax_m31/serving) calls the
-[model-local operators](sgl_amd_mono/minimax_m31/gfx950) directly. An optional
+[model-local operators](sgl_amd_mono/minimax_m31/ops) directly. An optional
 fusion can decline a shape before it writes output. Once the loader packs
 weights, a missing required operator or layout mismatch stops startup.
 

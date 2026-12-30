@@ -12,7 +12,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950.draft_commit import commit_fp8_prefix  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops.draft_commit import commit_fp8_prefix  # noqa: E402
 
 # (requests, draft rows per request, whether some slots and positions are invalid)
 CASES = {

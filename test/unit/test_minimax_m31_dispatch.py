@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear, tables
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear, tables
 
 
 def test_negotiated_shapes_require_every_mode_and_producer(monkeypatch):
@@ -141,7 +141,7 @@ def test_warmup_visits_all_input_transitions_and_remainder_tiles():
 
 
 def test_decode_override_requires_local_shape_and_compatible_input(monkeypatch):
-    from sgl_amd_mono.minimax_m31.gfx950.stages import mxfp8_gemm as gemm
+    from sgl_amd_mono.minimax_m31.ops import mxfp8_gemm_kernel as gemm
 
     config = tables.lookup(tables.Key(6144, 2048), 97).config
     monkeypatch.setattr(

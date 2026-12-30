@@ -13,7 +13,7 @@ if (
     pytest.skip("gfx950 only", allow_module_level=True)
 
 from sgl_amd_mono.common.operators import gap  # noqa: E402
-from sgl_amd_mono.minimax_m31.gfx950 import concat_linear as op  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops import concat_linear as op  # noqa: E402
 
 
 def reference(taps, weight):

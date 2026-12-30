@@ -3,7 +3,7 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950.stages import expert_common
+from sgl_amd_mono.minimax_m31.ops import expert_common
 
 
 def test_mxfp4_interleaves_separate_gate_up_rows():

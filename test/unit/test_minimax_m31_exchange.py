@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 pytest.importorskip("flydsl")
-from sgl_amd_mono.minimax_m31.gfx950 import prefill_exchange
+from sgl_amd_mono.minimax_m31.ops import prefill_exchange
 
 
 def test_slot_reuse_waits_for_zero_signal():

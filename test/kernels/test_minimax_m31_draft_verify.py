@@ -12,7 +12,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950 import draft_verify  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops import draft_verify  # noqa: E402
 
 WINDOW = 4095
 DRAFTS = 7

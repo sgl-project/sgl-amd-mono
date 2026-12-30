@@ -14,7 +14,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear  # noqa: E402
 
 ROUNDING = {"o_rounding_decode": (4, 6144, 8192), "o_rounding_split": (419, 6144, 8192)}
 SPLIT = (513, 6144, 8192)

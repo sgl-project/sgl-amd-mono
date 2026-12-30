@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear
 
 
 def test_deferred_qkv_never_reads_past_the_norm_tiles():

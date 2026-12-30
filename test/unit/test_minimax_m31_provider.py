@@ -30,7 +30,7 @@ def hooks(monkeypatch):
     """Each registered hook by target, without patching SGLang for other tests."""
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    from sgl_amd_mono.minimax_m31.forward import SPEC
+    from sgl_amd_mono.minimax_m31.serving.forward import SPEC
 
     registered = {}
     monkeypatch.setattr(
@@ -46,7 +46,7 @@ def hooks(monkeypatch):
 
 
 def test_packed_kv_follows_the_loader_and_keeps_sglangs_answer(hooks, monkeypatch):
-    from sgl_amd_mono.minimax_m31 import forward
+    from sgl_amd_mono.minimax_m31.serving import forward
 
     hook, _ = hooks[f"{MODEL_CONFIG}.uses_minimax_m3_packed_nvfp4_kv"]
     for packed, stock, expected in (

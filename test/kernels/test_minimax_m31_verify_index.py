@@ -12,7 +12,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950.verify_index import score_local  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops.verify_index import score_local  # noqa: E402
 
 PAGES = 1600
 # the lengths of one request, split over the GPU, or of two that run independently

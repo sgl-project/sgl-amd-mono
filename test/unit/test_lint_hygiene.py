@@ -269,6 +269,13 @@ class TestCheckRepoHygiene(unittest.TestCase):
                     "def ok_kernel():\n"
                     "    pass\n"
                 ),
+                "sgl_amd_mono/m/ops/k.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "import flydsl.compiler as flyc\n"
+                    "@flyc.kernel(name='ok')\n"
+                    "def ok_kernel():\n"
+                    "    pass\n"
+                ),
             }
         )
         self.assertEqual(len(errors), 2)
@@ -276,6 +283,7 @@ class TestCheckRepoHygiene(unittest.TestCase):
         self.assertIn("NEW HEAVY_CONFIG_IMPORT sgl_amd_mono/m/config.py", joined)
         self.assertIn("NEW FLYDSL_KERNEL_OUTSIDE_ISA sgl_amd_mono/m/k.py", joined)
         self.assertNotIn("sgl_amd_mono/m/gfx950/", joined)
+        self.assertNotIn("sgl_amd_mono/m/ops/", joined)
 
     def test_repo_passes_hygiene_check(self):
         self.assertEqual(check_repo_hygiene.check_against_baseline(), [])

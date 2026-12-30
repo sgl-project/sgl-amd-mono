@@ -5,7 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from sgl_amd_mono.minimax_m31.gfx950 import launch, residual
+from sgl_amd_mono.minimax_m31.ops import ipc, peer, residual
 
 
 @pytest.mark.parametrize(
@@ -22,14 +22,14 @@ def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
     hip = Mock()
     hip.hipIpcCloseMemHandle.return_value = 0
     hip.hipFree.return_value = 0
-    monkeypatch.setattr(launch, "load_hip_runtime", lambda: hip)
+    monkeypatch.setattr(peer, "load_hip_runtime", lambda: hip)
     monkeypatch.setattr(torch.cuda, "synchronize", hip.wait)
     monkeypatch.setattr(dist, "barrier", hip.barrier)
-    guarded = [n * 4096 + launch.PREFIX for n in range(1, 5)]
+    guarded = [n * 4096 + peer.PREFIX for n in range(1, 5)]
     raw = [n * 4096 for n in range(5, 9)]
     graph = {b"capture": 100}
     for _ in range(2):
-        launch.release(1, "gloo", "cuda:1", raw, guarded=(guarded,), borrowed=graph)
+        peer.release(1, "gloo", "cuda:1", raw, guarded=(guarded,), borrowed=graph)
     assert not guarded and not raw and not graph
     assert hip.mock_calls == [
         call.wait("cuda:1"),
@@ -44,13 +44,13 @@ def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
 
 def test_guard_layout_does_not_shift_exported_handle(monkeypatch):
     reserve = Mock(return_value=(4096, b"token"))
-    monkeypatch.setattr(launch, "allocate_shared_buffer_and_handle", reserve)
-    monkeypatch.setattr(launch, "open_mem_handle", lambda handle: 8192)
-    pointer, handle = launch.allocate_guarded(2048)
-    reserve.assert_called_once_with(2048 + launch.PREFIX)
-    assert pointer == 4096 + launch.PREFIX
-    assert launch.open_guarded(handle) == 8192 + launch.PREFIX
-    assert launch.PREFIX % 128 == 0 and launch.PREFIX >= launch.GUARD_BYTES
+    monkeypatch.setattr(peer, "allocate_shared_buffer_and_handle", reserve)
+    monkeypatch.setattr(peer, "open_mem_handle", lambda handle: 8192)
+    pointer, handle = peer.allocate_guarded(2048)
+    reserve.assert_called_once_with(2048 + peer.PREFIX)
+    assert pointer == 4096 + peer.PREFIX
+    assert peer.open_guarded(handle) == 8192 + peer.PREFIX
+    assert peer.PREFIX % 128 == 0 and peer.PREFIX >= peer.GUARD_BYTES
 
 
 def test_ipc_export_is_binary_and_views_keep_their_base(monkeypatch):
@@ -78,10 +78,10 @@ def test_ipc_export_is_binary_and_views_keep_their_base(monkeypatch):
         hipIpcGetMemHandle=export,
         hipIpcOpenMemHandle=attach,
     )
-    monkeypatch.setattr(launch, "ipc_runtime", lambda: hip)
-    base, handle = launch.allocation_handle(4224)
+    monkeypatch.setattr(ipc, "ipc_runtime", lambda: hip)
+    base, handle = ipc.allocation_handle(4224)
     assert (base, handle) == (4096, raw)
-    assert launch.open_mem_handle(handle) == 8192
+    assert ipc.open_mem_handle(handle) == 8192
     for malformed in (raw[:-1], raw + b"\x00"):
         with pytest.raises(ValueError, match="64 IPC bytes"):
-            launch.open_mem_handle(malformed)
+            ipc.open_mem_handle(malformed)

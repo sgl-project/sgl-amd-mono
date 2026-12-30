@@ -13,8 +13,8 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950 import lm_head  # noqa: E402
-from sgl_amd_mono.minimax_m31.gfx950.stages import lm_head as stage  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops import lm_head  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops import lm_head_kernel as stage  # noqa: E402
 
 N, K = 50016, 6144
 # a partial tile, then the wide one

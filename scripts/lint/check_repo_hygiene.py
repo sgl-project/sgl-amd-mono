@@ -120,10 +120,10 @@ def scan_file(source: str, rel: str) -> dict[str, list[int]]:
                 if node.module.split(".")[0] in HEAVY_CONFIG_IMPORTS:
                     findings["heavy_config_import"].append(node.lineno)
 
-    in_isa_or_common = (len(parts) >= 2 and parts[1] == "common") or bool(
-        ISA_DIRS & set(parts)
+    may_hold_kernels = (
+        parts[1:2] == ("common",) or parts[2:3] == ("ops",) or ISA_DIRS & set(parts)
     )
-    if not in_isa_or_common:
+    if not may_hold_kernels:
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef):
                 for decorator in node.decorator_list:
@@ -209,7 +209,8 @@ _RULE_HELP = {
         "keep `config.py` pure Python (no torch/flydsl/aiter/triton/sglang imports)"
     ),
     "flydsl_kernel_outside_isa": (
-        "place `@flyc.kernel` definitions under `<model>/<isa>/` (`gfx950/` or `gfx1250/`)"
+        "place `@flyc.kernel` definitions under `<model>/<isa>/` (`gfx950/` or `gfx1250/`) "
+        "or `<model>/ops/`"
     ),
 }
 

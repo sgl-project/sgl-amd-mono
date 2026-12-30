@@ -5,13 +5,13 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from sgl_amd_mono.minimax_m31.gfx950 import (
+from sgl_amd_mono.minimax_m31.ops import (
     concat_gather,
     draft_verify,
     mxfp8_linear,
     sparse_attention,
 )
-from sgl_amd_mono.minimax_m31.gfx950.stages import sparse_attention as stage
+from sgl_amd_mono.minimax_m31.ops import sparse_attention_kernel as stage
 
 
 def test_draft_decline_leaves_the_destination_intact(monkeypatch):

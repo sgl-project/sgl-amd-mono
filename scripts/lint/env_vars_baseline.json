@@ -64,7 +64,7 @@
       "SGLANG_AMD_MONO_K31_WIDE_OPT",
       "SGLANG_AMD_MONO_K31_WIDE_TL_DUMP"
     ],
-    "sgl_amd_mono/minimax_m31/settings.py": [
+    "sgl_amd_mono/minimax_m31/serving/settings.py": [
       "ROCM_QUICK_REDUCE_QUANTIZATION"
     ],
     "sgl_amd_mono/muse_spark/draft.py": [
@@ -209,7 +209,7 @@
     ]
   },
   "writes": {
-    "sgl_amd_mono/minimax_m31/settings.py": [
+    "sgl_amd_mono/minimax_m31/serving/settings.py": [
       "envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
       "envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE"
     ],

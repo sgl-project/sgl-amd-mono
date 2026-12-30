@@ -10,7 +10,7 @@ from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.runtime_context import get_spec
 
-from ..gfx950 import concat_gather
+from ..ops import concat_gather
 from . import draft_kv, draft_layers, post_norm
 from .prepare import prepare
 
@@ -110,7 +110,7 @@ class DraftModel(DSparkMiniMaxDraftModel):
             self._m31_fc_full_w.copy_(full)
             return
         # The CPU tests import this module, and concat_linear needs AITER.
-        from ..gfx950 import concat_linear
+        from ..ops import concat_linear
 
         self._m31_fc_linear = prepare(concat_linear.prepare, weight)
         self._m31_fc_linear.warm_up()

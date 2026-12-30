@@ -12,7 +12,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
-from ..gfx950 import experts, lm_head
+from ..ops import experts, lm_head
 from . import post_norm, prefill, projection, qkv
 from .prepare import prepare
 

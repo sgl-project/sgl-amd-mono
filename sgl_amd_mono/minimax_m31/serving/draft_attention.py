@@ -7,7 +7,7 @@ from functools import partial
 
 import torch
 
-from ..gfx950 import draft_verify
+from ..ops import draft_verify
 from .prepare import prepare
 
 SGLANG_READS = {

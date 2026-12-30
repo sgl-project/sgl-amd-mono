@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950 import experts, tables
+from sgl_amd_mono.minimax_m31.ops import experts, tables
 
 
 def test_quark_input_layout():

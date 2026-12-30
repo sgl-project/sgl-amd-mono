@@ -25,7 +25,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 
-from ..gfx950 import residual, vocab_gather
+from ..ops import residual, vocab_gather
 from .prepare import optional
 
 SGLANG_READS = {

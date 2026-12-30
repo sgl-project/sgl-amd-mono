@@ -13,7 +13,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950.sparse_attention import (  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops.sparse_attention import (  # noqa: E402
     SparseDecodePlan,
     nvfp4_sparse_prefill,
     pack_nvfp4_prefill,

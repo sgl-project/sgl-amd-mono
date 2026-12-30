@@ -13,7 +13,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950.stages.qkv_insert import run_writer  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops.qkv_insert_kernel import run_writer  # noqa: E402
 
 GUARD = 0xAB
 # (rows, whether the index queries are E4M3)

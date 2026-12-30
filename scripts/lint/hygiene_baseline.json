@@ -1,7 +1,6 @@
 {
   "flydsl_kernel_outside_isa": {
     "sgl_amd_mono/deepseek_v4/verify_meta/kernel.py": 1,
-    "sgl_amd_mono/minimax_m31/ffn.py": 1,
     "sgl_amd_mono/muse_spark/tpx_fp8x.py": 2
   },
   "isa_isolation": {

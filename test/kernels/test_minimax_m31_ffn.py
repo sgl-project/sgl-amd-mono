@@ -19,8 +19,8 @@ if (
     pytest.skip("gfx950 only", allow_module_level=True)
 
 from sgl_amd_mono.common import guard  # noqa: E402
-from sgl_amd_mono.minimax_m31 import a16w8, ffn  # noqa: E402
-from sgl_amd_mono.minimax_m31.runner import FfnRunner  # noqa: E402
+from sgl_amd_mono.minimax_m31.gfx950 import a16w8, ffn  # noqa: E402
+from sgl_amd_mono.minimax_m31.gfx950.runner import FfnRunner  # noqa: E402
 
 R = ffn.EXPERTS
 H, INTER = ffn.HIDDEN, ffn.INTER
@@ -276,8 +276,8 @@ def test_o_proj_is_sglangs_to_rounding(weights, s):
 _STALLED_LAUNCH = """
 import torch
 import test_minimax_m31_ffn as t
-from sgl_amd_mono.minimax_m31 import ffn
-from sgl_amd_mono.minimax_m31.runner import FfnRunner
+from sgl_amd_mono.minimax_m31.gfx950 import ffn
+from sgl_amd_mono.minimax_m31.gfx950.runner import FfnRunner
 
 w = t.weights._get_wrapped_function()()
 dev = torch.device("cuda")

@@ -3,7 +3,7 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950 import draft_verify
+from sgl_amd_mono.minimax_m31.ops import draft_verify
 
 
 def test_split_budget():

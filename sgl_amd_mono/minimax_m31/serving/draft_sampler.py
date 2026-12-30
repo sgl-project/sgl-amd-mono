@@ -8,7 +8,7 @@ from sglang.srt.distributed.device_communicators.vocab_gather import NcclVocabGa
 from sglang.srt.models.dspark import VanillaMarkov
 from sglang.srt.runtime_context import get_spec
 
-from ..gfx950 import draft_walk
+from ..ops import draft_walk
 from .prepare import prepare
 
 SGLANG_READS = {

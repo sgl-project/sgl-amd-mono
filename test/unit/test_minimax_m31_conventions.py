@@ -12,26 +12,20 @@ import pytest
 import torch
 
 from sgl_amd_mono.common.operators import Rows
-from sgl_amd_mono.minimax_m31.gfx950 import mxfp8_linear, tables
+from sgl_amd_mono.minimax_m31.ops import mxfp8_linear, tables
 from sgl_amd_mono.minimax_m31.serving.prepare import prepare
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "sgl_amd_mono"
-GFX950 = PACKAGE / "minimax_m31/gfx950"
-
+MODEL = PACKAGE / "minimax_m31"
+OPS = MODEL / "ops"
 
 OPERATORS = set(
     """concat_gather concat_linear draft_block draft_commit draft_verify draft_walk
     experts lm_head mxfp8_linear prefill_exchange qkv_insert residual
     sparse_attention verify_index vocab_gather""".split()
 )
-SUPPORT = {"launch", "tables", "warm_up"}
-STAGES = set(
-    """add attention device draft_block draft_verify draft_walk expert_common
-    expert_fused expert_gemm expert_sort index_topk lm_head mxfp8_gemm
-    prefill_exchange pull qkv_insert residual router shared_expert
-    sparse_attention verify_index""".split()
-)
+HELPERS = set("compiled ipc packing pages peer tables warm_up".split())
 
 
 def _imports(tree, package):
@@ -43,34 +37,40 @@ def _imports(tree, package):
             yield from (f"{base}.{a.name}" for a in node.names)
 
 
-def test_an_operator_is_one_file_and_at_most_one_stage():
-    found = {str(p.relative_to(GFX950)) for p in GFX950.rglob("*.py")}
-    names = {"__init__", *OPERATORS, *SUPPORT, "stages/__init__"}
-    assert found == {f"{n}.py" for n in names | {f"stages/{s}" for s in STAGES}}
+def _is_kernel_code(name):
+    return name == "device" or name.endswith(("_kernel", "_common"))
+
+
+def test_a_file_name_says_what_the_file_holds():
+    names = {p.stem for p in OPS.rglob("*.py")} - {"__init__"}
+    assert {p.parent for p in OPS.rglob("*.py")} == {OPS}
+    assert {n for n in names if not _is_kernel_code(n)} == OPERATORS | HELPERS
+    for name in names - OPERATORS:
+        builds = "@flyc.kernel(" in (OPS / f"{name}.py").read_text()
+        assert builds == name.endswith("_kernel"), name
 
 
 def test_package_files_hold_a_docstring_only():
-    for path in (PACKAGE / "minimax_m31").rglob("__init__.py"):
+    for path in MODEL.rglob("__init__.py"):
         (doc,) = ast.parse(path.read_text()).body
         assert isinstance(doc, ast.Expr) and isinstance(doc.value.value, str), path
 
 
 def test_imports_go_one_way():
-    # serving, then the operators, then stages/, then the tables and launch helpers
-    package = "sgl_amd_mono.minimax_m31.gfx950"
+    # serving, then the operators, then kernel code, then the helpers
+    package = "sgl_amd_mono.minimax_m31.ops"
     models = {p.parent.name for p in PACKAGE.glob("*/__init__.py")} - {"common"}
 
     def level(name):
         if not name.startswith(package + "."):
             return 0
         first = name.removeprefix(package + ".").split(".")[0]
-        return 2 if first in OPERATORS else first == "stages"
+        return 2 if first in OPERATORS else _is_kernel_code(first)
 
-    for path in GFX950.rglob("*.py"):
+    for path in OPS.glob("*.py"):
         parts = path.relative_to(ROOT).with_suffix("").parts
         own = level(".".join(parts))
-        tree = ast.parse(path.read_text())
-        for name in _imports(tree, ".".join(parts[:-1])):
+        for name in _imports(ast.parse(path.read_text()), ".".join(parts[:-1])):
             top, *rest = name.split(".")
             assert top != "sglang", (path, name)
             if top == "aiter":
@@ -81,10 +81,23 @@ def test_imports_go_one_way():
                 assert level(name) <= own, (path, name)
 
 
+def test_the_whole_layer_kernel_and_the_operators_are_isolated():
+    package = "sgl_amd_mono.minimax_m31"
+    whole_layer = {"gfx950", "spec", "check"}
+    for path in MODEL.rglob("*.py"):
+        parts = path.relative_to(MODEL).with_suffix("").parts
+        other = {"ops", "serving"} if parts[0] in whole_layer else whole_layer
+        own_package = ".".join([package, *parts[:-1]])
+        for name in _imports(ast.parse(path.read_text()), own_package):
+            if name.startswith(package + "."):
+                first = name.removeprefix(package + ".").split(".")[0]
+                assert first not in other, (path, name)
+
+
 def test_serving_prepares_every_operator():
     calls = {
         ast.unparse(node.args[0])
-        for path in (PACKAGE / "minimax_m31/serving").glob("*.py")
+        for path in (MODEL / "serving").glob("*.py")
         for node in ast.walk(ast.parse(path.read_text()))
         if isinstance(node, ast.Call) and node.args
     }
@@ -92,7 +105,7 @@ def test_serving_prepares_every_operator():
         assert f"{name}.prepare" in calls, name
         functions = {
             node.name: node
-            for node in ast.parse((GFX950 / f"{name}.py").read_text()).body
+            for node in ast.parse((OPS / f"{name}.py").read_text()).body
             if isinstance(node, ast.FunctionDef)
         }
         assert ast.get_docstring(functions["prepare"]), name
@@ -139,7 +152,7 @@ def test_tables_load_no_device_library():
     # A fresh interpreter: this one has imported torch already.
     code = """
 import sys
-import sgl_amd_mono.minimax_m31.gfx950.tables
+import sgl_amd_mono.minimax_m31.ops.tables
 heavy = {"torch", "flydsl", "aiter"} & set(sys.modules)
 assert not heavy, heavy
 """

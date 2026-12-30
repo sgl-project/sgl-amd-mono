@@ -6,8 +6,8 @@ from unittest.mock import Mock, call
 import pytest
 
 pytest.importorskip("flydsl")
-from sgl_amd_mono.minimax_m31.gfx950.draft_walk import MarkovTP4Walker
-from sgl_amd_mono.minimax_m31.gfx950.stages import draft_walk
+from sgl_amd_mono.minimax_m31.ops import draft_walk_kernel
+from sgl_amd_mono.minimax_m31.ops.draft_walk import MarkovTP4Walker
 
 
 def test_reset_is_collective_and_excludes_failure_record(monkeypatch):
@@ -19,13 +19,13 @@ def test_reset_is_collective_and_excludes_failure_record(monkeypatch):
 
     def view(pointer, device):
         attrs = pointer.__cuda_array_interface__
-        assert attrs["shape"] == (draft_walk.FLAG_BYTES,)
+        assert attrs["shape"] == (draft_walk_kernel.FLAG_BYTES,)
         assert attrs["data"][0] == 3072
         return events.flags
 
-    monkeypatch.setattr(draft_walk.torch, "as_tensor", view)
-    monkeypatch.setattr(draft_walk.torch.cuda, "synchronize", events.sync)
-    monkeypatch.setattr(draft_walk.dist, "barrier", events.barrier)
+    monkeypatch.setattr(draft_walk_kernel.torch, "as_tensor", view)
+    monkeypatch.setattr(draft_walk_kernel.torch.cuda, "synchronize", events.sync)
+    monkeypatch.setattr(draft_walk_kernel.dist, "barrier", events.barrier)
     obj.reset_after_capture()
     assert events.mock_calls == [
         call.sync("cuda:2"),

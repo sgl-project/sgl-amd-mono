@@ -15,7 +15,7 @@ if (
 
 from minimax_m31.ranks import WORLD, run_ranks  # noqa: E402
 
-from sgl_amd_mono.minimax_m31.gfx950.prefill_exchange import (  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops.prefill_exchange import (  # noqa: E402
     RING,
     SdmaPush,
     SlotsReduceScatterComm,

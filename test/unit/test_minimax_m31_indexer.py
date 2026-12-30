@@ -3,8 +3,8 @@
 
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950 import launch, verify_index
-from sgl_amd_mono.minimax_m31.gfx950.launch import score_width
+from sgl_amd_mono.minimax_m31.ops import peer, verify_index
+from sgl_amd_mono.minimax_m31.ops.pages import score_width
 
 
 def test_score_strip_width_includes_every_page():
@@ -16,7 +16,7 @@ def test_score_strip_width_includes_every_page():
 
 
 def test_verify_refuses_more_rows_than_the_exchange_holds():
-    from sgl_amd_mono.minimax_m31.gfx950.verify_index import IndexPool
+    from sgl_amd_mono.minimax_m31.ops.verify_index import IndexPool
 
     pool = object.__new__(IndexPool)
     pool.bound = 1 << 21
@@ -40,7 +40,7 @@ def test_release_rank_owned_buffers_once(monkeypatch):
             calls.extend(table)
             table.clear()
 
-    monkeypatch.setattr(launch, "release", release)
+    monkeypatch.setattr(peer, "release", release)
     comm = object.__new__(verify_index.IndexExchange)
     comm.rank, comm.group, comm.device = 0, "tp4", "cuda:0"
     comm.scores, comm.queries, comm.flags = (

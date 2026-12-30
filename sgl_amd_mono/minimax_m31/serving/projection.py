@@ -15,7 +15,7 @@ import torch
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
-from ..gfx950 import mxfp8_linear
+from ..ops import mxfp8_linear
 from .prepare import prepare
 
 SGLANG_READS = {

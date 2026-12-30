@@ -15,7 +15,7 @@ if (
 
 from minimax_m31.ranks import run_ranks  # noqa: E402
 
-from sgl_amd_mono.minimax_m31.gfx950.draft_block import Bf16ArNormComm  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops.draft_block import Bf16ArNormComm  # noqa: E402
 
 ROWS = {"oneshot": 7, "staged": 257}
 

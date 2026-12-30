@@ -6,12 +6,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.gfx950.launch import (
+from sgl_amd_mono.minimax_m31.ops.packing import (
     e8m0_shuffle,
     shuffle_scale_a16w4,
     shuffle_weight,
 )
-from sgl_amd_mono.minimax_m31.gfx950.warm_up import _build, _run_workers, _spec
+from sgl_amd_mono.minimax_m31.ops.warm_up import _build, _run_workers, _spec
 
 
 def test_mxfp8_weight_tile_bytes():
@@ -73,7 +73,7 @@ def test_warmup_worker_imports_from_outside_checkout(monkeypatch, tmp_path):
 
 
 def test_index_page_views_use_named_cache_fields():
-    from sgl_amd_mono.minimax_m31.gfx950.launch import index_pages
+    from sgl_amd_mono.minimax_m31.ops.pages import index_pages
 
     slab = torch.empty((2, 9216), dtype=torch.uint8)
     cache = SimpleNamespace(

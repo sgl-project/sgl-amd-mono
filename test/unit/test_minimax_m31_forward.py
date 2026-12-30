@@ -15,7 +15,7 @@ registry = pytest.importorskip("sglang.kernels.plugin_kernels.megakernel.spec")
 
 def test_forward_registration_is_optional_and_exact(monkeypatch):
     from sgl_amd_mono import _model_forward_api
-    from sgl_amd_mono.minimax_m31.forward import SPEC
+    from sgl_amd_mono.minimax_m31.serving.forward import SPEC
 
     api = _model_forward_api()
     if api is None:
@@ -34,7 +34,7 @@ def test_forward_registration_is_optional_and_exact(monkeypatch):
             architectures=[arch], isa="rocm", allow_default=False
         )
         assert spec is SPEC and not reason
-        assert path == "sgl_amd_mono.minimax_m31.forward:SPEC"
+        assert path == "sgl_amd_mono.minimax_m31.serving.forward:SPEC"
         assert api.find_target_registration([arch], target="cuda") is None
 
 
@@ -63,7 +63,7 @@ def _attention(*, hidden_states, positions, forward_batch):
 
 @pytest.mark.parametrize("rows", [0, 1, 8, 17])
 def test_text_outputs_cache_and_late_dspark_taps(rows):
-    from sgl_amd_mono.minimax_m31.forward import build
+    from sgl_amd_mono.minimax_m31.serving.forward import build
 
     embeddings = torch.arange(40, dtype=torch.float32).view(20, 2)
     layer = SimpleNamespace(
@@ -159,7 +159,7 @@ def test_text_outputs_cache_and_late_dspark_taps(rows):
 def test_draft_matches_loaded_model(rows):
     from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 
-    from sgl_amd_mono.minimax_m31.forward import DraftForward
+    from sgl_amd_mono.minimax_m31.serving.forward import DraftForward
 
     # Exercise the real draft call convention without allocating the checkpoint.
     class Draft(DSparkMiniMaxDraftModel):

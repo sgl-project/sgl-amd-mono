@@ -14,7 +14,7 @@ if (
 ):
     pytest.skip("gfx950 only", allow_module_level=True)
 
-from sgl_amd_mono.minimax_m31.gfx950 import experts  # noqa: E402
+from sgl_amd_mono.minimax_m31.ops import experts  # noqa: E402
 
 ROWS = {"decode": 7, "router_quant": 96, "bm128": 1024, "prefill": 4097}
 

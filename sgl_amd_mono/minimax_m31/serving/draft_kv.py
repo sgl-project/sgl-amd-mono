@@ -11,7 +11,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
-from ..gfx950 import draft_commit
+from ..ops import draft_commit
 from .prepare import prepare
 
 SGLANG_READS = {

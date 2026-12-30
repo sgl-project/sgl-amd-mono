@@ -18,7 +18,7 @@ from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
 
-from ..gfx950 import sparse_attention, verify_index
+from ..ops import sparse_attention, verify_index
 from . import insert, packed
 from .prepare import prepare
 

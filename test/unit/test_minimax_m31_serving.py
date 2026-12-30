@@ -89,7 +89,7 @@ def test_auto_packed_requires_both_loaders(monkeypatch):
     from sglang.srt import runtime_context
     from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 
-    from sgl_amd_mono.minimax_m31 import forward
+    from sgl_amd_mono.minimax_m31.serving import forward
 
     target = SimpleNamespace(model=object())
     draft = DSparkMiniMaxDraftModel.__new__(DSparkMiniMaxDraftModel)
