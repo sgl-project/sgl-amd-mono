@@ -22,7 +22,7 @@ and peer buffers. What SGLang would give it is made here:
 The step's work is the same every step: the same keys are selected and the same experts
 routed (up to float atomics). No draft launch runs between the target launches.
 
-With ``--stamps PREFIX`` the build is the layer-stamps build (``SGLANG_AMD_MONO_LAYER_STAMPS``)
+With ``--stamps PREFIX`` the build is the layer-stamps build (``overrides.LAYER_STAMPS``)
 and every ``--every``-th timed step is appended to ``PREFIX.rank<r>.bin`` (the runner's
 records).
 
@@ -31,7 +31,7 @@ reference (``inputs.fill_step``), then, with ``--compile``, compiles the target 
 launchers as the runner does (``COMPILE_ONLY``) and prints their ELF md5.
 ``--smoke``: a small GPU op and the peer buffer handshake on every rank, nothing else.
 
-The runner's ``SGLANG_AMD_MONO_DSV41_MAX_ROWS`` (the serve rows the buffers are laid out for)
+``overrides.SERVE_MAX_ROWS`` (the serve rows the buffers are laid out for)
 works here too. ``HARNESS_ROT_TRACE=1`` keeps every timed target launch's CTA start stamps (a
 device copy a step, no host wait) and prints the cluster class of each launch and the target
 time by class; ``HARNESS_REVOTE=N`` gives the request a new id every N timed steps, so the
@@ -97,16 +97,14 @@ def parse(argv=None):
     return ap.parse_args(argv)
 
 
-def set_env(a) -> None:
+def set_overrides(a) -> None:
     """The deployment the plugin reads at import: TP size, page size, the stamps."""
-    os.environ["SGLANG_AMD_MONO_DSV41_TP"] = str(a.tp)
-    os.environ["SGLANG_AMD_MONO_DSV41_PAGE_SIZE"] = str(a.page)
+    from sgl_amd_mono.deepseek_v41.gfx1250 import overrides
+
+    overrides.TP, overrides.PAGE_SIZE = a.tp, a.page
     if a.stamps:
-        os.environ["SGLANG_AMD_MONO_LAYER_STAMPS"] = a.stamps
-        os.environ["SGLANG_AMD_MONO_LAYER_STAMPS_EVERY"] = str(a.every)
-        os.environ["SGLANG_AMD_MONO_LAYER_STAMPS_IDS"] = "1" if a.ids else "0"
-    else:
-        os.environ.pop("SGLANG_AMD_MONO_LAYER_STAMPS", None)
+        overrides.LAYER_STAMPS = a.stamps
+        overrides.LAYER_STAMPS_EVERY, overrides.LAYER_STAMPS_IDS = a.every, a.ids
 
 
 # ------------------------------------------------------------------ weights
@@ -849,7 +847,7 @@ def run(a):
 
 def main(argv=None):
     a = parse(argv)
-    set_env(a)
+    set_overrides(a)
     if a.dry_run:
         return dry_run(a)
     if a.smoke:

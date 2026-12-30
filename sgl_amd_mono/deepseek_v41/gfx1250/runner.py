@@ -42,7 +42,7 @@ import time
 import numpy as np
 import torch
 
-from . import buffers
+from . import buffers, overrides
 from .config import ROWS_PER_REQ, TP, WIDTHS, admission_refusal
 from .inputs import NGRAM, OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
 from .kernels import dims as D
@@ -60,15 +60,12 @@ KERNEL_MODULES = (
 STATUS_SLOTS = (
     4  # page-locked STOP/stamp slots of the fused rounds (read two launches later)
 )
-# A layer-stamps build (from vLLM's VLLM_DSV41_MONO_LAYER_STAMPS): a file prefix. Every CTA stamps up to twelve
-# points of each layer and the launches' tails (``step.build(layer_stamps=True)``); every LSTAMP_EVERY steps the host
-# waits for the device and appends that step's stamps to ``<prefix>.rank<r>.bin`` (``layer_stamp_record``).
-# With SGLANG_AMD_MONO_LAYER_STAMPS_IDS=1 a record also carries the target layers' routed
-# expert ids; with SGLANG_AMD_MONO_LAYER_STAMPS_INDEX=1 the build stamps 8 more points inside
+# A layer-stamps build (the harness; ``overrides.LAYER_STAMPS``: a file prefix). Every CTA stamps up to twelve
+# points of each layer and the launches' tails (``step.build(layer_stamps=True)``); every LAYER_STAMPS_EVERY steps the
+# host waits for the device and appends that step's stamps to ``<prefix>.rank<r>.bin`` (``layer_stamp_record``).
+# With LAYER_STAMPS_IDS a record also carries the target layers' routed expert ids; with
+# LAYER_STAMPS_INDEX the build stamps 8 more points inside
 # each indexer layer's index chain (the width plan's lstamp_idx). Both launches' code differs, and the sampled step loses its overlap: compare the totals with a default run.
-LAYER_STAMPS_ENV = "SGLANG_AMD_MONO_LAYER_STAMPS"
-LSTAMP_EVERY = int(os.environ.get("SGLANG_AMD_MONO_LAYER_STAMPS_EVERY", "256"))
-LSTAMP_IDS = os.environ.get("SGLANG_AMD_MONO_LAYER_STAMPS_IDS", "0") == "1"
 LSTAMP_MAGIC2 = 0x32504D54534C  # "LSTMP2"
 # The draft launch's drafts ("mids") sit MIDS_ROOM bytes into their buffer, so one request's step ids [bonus, drafts] can be
 # an int32 view that ends in them (``step_ids_on_mids``): the draft launch then writes the next step's ids 1..5 itself.
@@ -424,7 +421,7 @@ class StepRunner:
             n: torch.zeros(b, dtype=torch.uint8, device=self.device)
             for n, b in buffers.scratch_bytes(self.K, NL + NDR).items()
         }
-        prefix = os.environ.get(LAYER_STAMPS_ENV)
+        prefix = overrides.LAYER_STAMPS
         if prefix:  # (layer-stamps build) tcom grows by the draft launch's start and exit stamps (step.COM_DT0)
             self.scratch["tcom"] = torch.zeros(
                 max(self.scratch["tcom"].numel(), (M.COM_DT0 + 1 + D.CTAS) * 8),
@@ -1035,7 +1032,7 @@ class StepRunner:
         # the next step)
         self.check_previous()
         self._steps += 1
-        if self._layer_stamps and self._steps % LSTAMP_EVERY == 0:
+        if self._layer_stamps and self._steps % overrides.LAYER_STAMPS_EVERY == 0:
             self._dump_layer_stamps()
 
     def _dump_layer_stamps(self) -> None:
@@ -1054,7 +1051,7 @@ class StepRunner:
         )
         ids = (
             self._lstamp_ids.cpu().numpy().reshape(D.LAYERS, M.LSTAMP_IDW)
-            if LSTAMP_IDS
+            if overrides.LAYER_STAMPS_IDS
             else None
         )
         self._lstamp_file.write(

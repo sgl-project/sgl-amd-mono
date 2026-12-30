@@ -7,7 +7,6 @@
 - The launch order of the rounds with the early launch off (TP4), on, and on with the
   guard failing (the late path), with a fake runner and recorded launches."""
 
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -244,7 +243,7 @@ def test_the_glue_flags_a_host_bound_below_the_next_start():
 
 def _glue_then_check(corrupt):
     """(interpreted) ``_early_glue`` and ``_round_mids`` on a runtime's buffers, then the
-    next round's ``_check_early`` (``SGLANG_AMD_MONO_EARLY_DRAFT_CHECK=1``), after corrupting
+    next round's ``_check_early`` (``EARLY_CHECK``), after corrupting
     one of the buffers the glue wrote. Returns "ok <checked>" or the error."""
     page, seq, acc, slot = 16, 40, 2, 1
     s = _state(seq, acc, 3, page, 20, torch.Generator().manual_seed(3))
@@ -463,8 +462,7 @@ def test_the_guard_refuses_a_next_round_past_the_page_tables():
 
 def test_the_early_launch_is_on_at_tp8_only():
     assert DR.EARLY_DRAFT == (DR.D.TP == 8)
-    hook = os.environ.get("SGLANG_AMD_MONO_EARLY_DRAFT_CHECK") == "1"
-    assert DR.EARLY_CHECK == (DR.EARLY_DRAFT and hook)
+    assert DR.EARLY_CHECK is False
 
 
 # ---------------------------------------------------------------- the rounds

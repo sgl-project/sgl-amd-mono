@@ -1,13 +1,12 @@
 """The atomport knobs of the gfx1250 step (ROCm/ATOM #4622's TP8 c1 settings):
 
-- ``SGLANG_AMD_MONO_DSV41_MAX_ROWS``: the serve rows the receive buffer, scratch and request tables are laid out for.
+- ``overrides.SERVE_MAX_ROWS``: the serve rows the receive buffer, scratch and request tables are laid out for.
   Unset, every layout stays the 96-row one. 6 gives the c1 layout (TP8: two 24 MiB receive halves, ATOM's RECV_HALF);
-  12 fits at TP4 only. dims and the width plan read the same env.
+  12 fits at TP4 only. dims and the width plan read the same value.
 - the cluster rotation vote of the runner, its only path: the step is built with rotation. The class of a launch comes
   from its CTA start stamps, and the rotation is ``(-class) % 4``."""
 
 import inspect
-import os
 import subprocess
 import sys
 
@@ -20,6 +19,8 @@ torch = pytest.importorskip("torch")
 from sgl_amd_mono.deepseek_v41.gfx1250 import runner as RN  # noqa: E402
 
 PROBE = (
+    "from sgl_amd_mono.deepseek_v41.gfx1250 import overrides\n"
+    "overrides.TP, overrides.SERVE_MAX_ROWS = {tp}, {rows}\n"
     "from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D, step as M, rows as R\n"
     "from sgl_amd_mono.deepseek_v41.gfx1250.plan import width_plan as WP\n"
     "from sgl_amd_mono.deepseek_v41.gfx1250 import runner as RN\n"
@@ -29,12 +30,10 @@ PROBE = (
 
 
 def _probe(tp, rows):
-    env = dict(os.environ, SGLANG_AMD_MONO_DSV41_TP=str(tp))
-    env.pop("SGLANG_AMD_MONO_DSV41_MAX_ROWS", None)
-    if rows is not None:
-        env["SGLANG_AMD_MONO_DSV41_MAX_ROWS"] = str(rows)
     p = subprocess.run(
-        [sys.executable, "-c", PROBE], env=env, capture_output=True, text=True
+        [sys.executable, "-c", PROBE.format(tp=tp, rows=rows)],
+        capture_output=True,
+        text=True,
     )
     return p.returncode, p.stdout.split(), p.stderr
 

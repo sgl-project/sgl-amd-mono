@@ -205,7 +205,10 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
 
 def check_mode() -> bool:
-    return os.environ.get(config.CHECK_ENV, "0") == "1"
+    """``SGLANG_AMD_MONO_CHECK=1``: SGLang's path serves every step, and the step kernel's
+    target launch runs beside each one-request verify step on the same inputs and caches
+    (``check.py``); otherwise the kernel serves decode rounds (``dspark_runtime.py``)."""
+    return os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
 
 
 def forced_acceptance_from_env() -> tuple[int, float] | None:

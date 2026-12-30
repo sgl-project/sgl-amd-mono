@@ -83,7 +83,7 @@ def test_an_experts_w13_and_w2_have_the_kernels_shapes_and_pads():
 
 
 def test_an_expert_stack_fills_in_any_order():
-    # the stack's widths are the kernels' (dims at import: TP4, or TP8 under SGLANG_AMD_MONO_DSV41_TP=8)
+    # the stack's widths are the kernels' (dims at import: TP4, or overrides.TP)
     E, tp, rank = 2, D.TP, 1
     full = {
         "w1": (
@@ -297,7 +297,7 @@ def _cfg(**kw):
 
 
 def test_check_and_serving_modes_are_admitted():
-    assert config.config_reasons(_cfg(), {config.CHECK_ENV: "1"}) == []
+    assert config.config_reasons(_cfg(), {"SGLANG_AMD_MONO_CHECK": "1"}) == []
     assert config.config_reasons(_cfg(), {}) == []  # serving
 
 
@@ -311,7 +311,7 @@ def test_check_and_serving_modes_are_admitted():
     ],
 )
 def test_a_deployment_the_step_cannot_address_is_refused(kw, word):
-    reasons = config.config_reasons(_cfg(**kw), {config.CHECK_ENV: "1"})
+    reasons = config.config_reasons(_cfg(**kw), {"SGLANG_AMD_MONO_CHECK": "1"})
     assert len(reasons) == 1 and word in reasons[0]
 
 
@@ -346,7 +346,7 @@ def test_a_build_laid_out_for_another_tp_is_refused(monkeypatch):
 
 def test_a_masked_device_is_refused():
     reasons = config.config_reasons(
-        _cfg(), {config.CHECK_ENV: "1", "HSA_CU_MASK": "0:0-127"}
+        _cfg(), {"SGLANG_AMD_MONO_CHECK": "1", "HSA_CU_MASK": "0:0-127"}
     )
     assert "HSA_CU_MASK" in reasons[0]
 

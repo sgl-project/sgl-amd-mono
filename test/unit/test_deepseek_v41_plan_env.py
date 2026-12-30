@@ -34,12 +34,9 @@ def test_stale_yf_variables_change_nothing(monkeypatch, tp):
     assert [WP.lflags_switches(ly, 40, 3) for ly in range(43)] == sw
 
 
-def test_only_the_build_env_and_the_stamps_hook_read_the_environment():
+def test_only_the_build_env_reads_the_environment():
     envs = {k.name: k.env for k in WP.KNOBS if k.env}
-    assert envs == {
-        "xnack_cg": "LLVM_GFX1250_ANY_XNACK_CODEGEN",
-        "lstamp_idx": "SGLANG_AMD_MONO_LAYER_STAMPS_INDEX",
-    }
+    assert envs == {"xnack_cg": "LLVM_GFX1250_ANY_XNACK_CODEGEN"}
 
 
 def test_the_tp_defaults_are_the_measured_c1_setups():

@@ -1,5 +1,5 @@
 """The idxfront2 changes of the gfx1250 step kernel: F2 / F3 / F5 the only path (no knob, no key entry), F1 / D1 gone;
-the layer-stamps knob SGLANG_AMD_MONO_LAYER_STAMPS_INDEX off by default; the LL word layouts of F2 / F3 (kernels/index_query.py) give every
+the layer-stamps knob overrides.LAYER_STAMPS_INDEX off by default; the LL word layouts of F2 / F3 (kernels/index_query.py) give every
 writer its own 128 B lines, store each instruction's lanes contiguously and map every word back to the plain buffers'
 value; F5 only moves work whose inputs and outputs do not meet."""
 
@@ -32,7 +32,7 @@ def _keyed(env):
 
 
 def test_the_sub_stamps_knob_is_off_by_default():
-    assert WP.Proc(**WP.proc_from({})).lstamp_idx is False
+    assert WP.PROC.lstamp_idx is False
 
 
 def test_no_idxfront2_knob_is_left():
@@ -44,11 +44,9 @@ def test_no_idxfront2_knob_is_left():
     assert not set(GONE) & _keyed({})
 
 
-def test_the_sub_stamps_knob_is_a_process_constant():
-    assert (
-        WP.Proc(**WP.proc_from({"SGLANG_AMD_MONO_LAYER_STAMPS_INDEX": "1"})).lstamp_idx
-        is True
-    )
+def test_the_sub_stamps_knob_is_a_process_constant(monkeypatch):
+    monkeypatch.setattr(WP.overrides, "LAYER_STAMPS_INDEX", True)
+    assert WP.Proc(**WP.proc_from()).lstamp_idx is True
     # the import-time constant of this process (the CPU tests do not set it): the default build's 12 points
     assert step.LSTAMP_PARTS == (20 if step.LSTAMP_IDX else 12)
 

@@ -7,6 +7,8 @@ DeepSeek-V4.1-Flash, TP over ``TP`` ranks (the one place it is set, from the ser
 TP; the step's row counts are capacities (a build's actual rows, 6 a request, are its TR).
 """
 
+from .. import overrides
+
 # what this module reads from SGLang: the page size and the TP size (test_contract.py pins them)
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_schedule", "get_parallel"),
@@ -34,11 +36,9 @@ NOPE = 448  # (7 blocks of 64, a UE8M0 scale byte each: a block's records, then 
 REC_FLOOR = 1e-4  # the amax floor of a record's 64-block and of an index key
 def _page_shift() -> int:
     """log2 of SGLang's KV page (``--page-size``): a sliding-window page and the full-pool page the compressed and
-    index caches are addressed by. ``SGLANG_AMD_MONO_DSV41_PAGE_SIZE`` overrides it (a compile-only build with no
+    index caches are addressed by. ``overrides.PAGE_SIZE`` replaces it (a compile-only build with no
     server config); 64 without either."""
-    import os
-
-    size = os.environ.get("SGLANG_AMD_MONO_DSV41_PAGE_SIZE")
+    size = overrides.PAGE_SIZE
     if not size:
         try:
             from sglang.srt.runtime_context import get_schedule
@@ -67,14 +67,11 @@ DSPARK_W = 5  # draft tokens a request (a draft block's rows)
 
 def _deployment_tp() -> int:
     """The TP this process serves: SGLang's TP group, once it exists (the step modules are imported after the workers'
-    groups are built; spec._build refuses a build whose TP group is not this). ``SGLANG_AMD_MONO_DSV41_TP`` overrides it
-    (a test hook: the CPU tests and compile-only builds at TP8). No group and no override: 4, the deployment the step was
+    groups are built; spec._build refuses a build whose TP group is not this). ``overrides.TP`` replaces it
+    ( the CPU tests and compile-only builds at TP8). No group and no override: 4, the deployment the step was
     first written for."""
-    import os
-
-    tp = os.environ.get("SGLANG_AMD_MONO_DSV41_TP")
-    if tp:
-        return int(tp)
+    if overrides.TP:
+        return overrides.TP
     try:
         from sglang.srt.runtime_context import get_parallel
 
@@ -93,22 +90,18 @@ MOE_IPAD = -(-MOE_I // MOE_PAD_ALIGN) * MOE_PAD_ALIGN  # MOE_I as the production
 VR = VOCAB // TP  # vocab rows a rank (TP4: 32320)
 # The widest step the serving config builds, in target rows (6 a request): the single source of every row-count-dependent size (receive buffer slices and tail, LDS
 # regions, scratch, flag areas, the request tables). A build with SERVE_MAX_ROWS <= 48 (8 requests) keeps every constant at its c1 value; rows.py and the kernels import it.
-MAX_ROWS_ENV = "SGLANG_AMD_MONO_DSV41_MAX_ROWS"
 SERVE_MAX_ROWS_DEFAULT = 96   # (vLLM port) the c16 layout; the runner serves one request a step
 
 
 def _serve_max_rows() -> int:
-    """The widest step this process lays its buffers out for. ``MAX_ROWS_ENV`` overrides the default 96: a multiple of 6
+    """The widest step this process lays its buffers out for. ``overrides.SERVE_MAX_ROWS`` replaces the default 96: a multiple of 6
     from 6 to 96. Up to 16 rows the receive buffer takes the c1 layout (ATOM #4622 builds TP8 c1 with 12): 6 at TP4 or
-    TP8, 12 at TP4 only (rows.SAMP_BYTES). plan/width_plan.py reads the same env; step._wp_assert checks that the two
+    TP8, 12 at TP4 only (rows.SAMP_BYTES). plan/width_plan.py reads the same value; step._wp_assert checks that the two
     agree."""
-    import os
-
-    v = os.environ.get(MAX_ROWS_ENV)
-    if not v:
+    n = overrides.SERVE_MAX_ROWS
+    if n is None:
         return SERVE_MAX_ROWS_DEFAULT
-    n = int(v)
-    assert n % 6 == 0 and 6 <= n <= 96, f"{MAX_ROWS_ENV}={v}: a multiple of 6 from 6 to 96"
+    assert n % 6 == 0 and 6 <= n <= 96, f"SERVE_MAX_ROWS={n}: a multiple of 6 from 6 to 96"
     return n
 
 

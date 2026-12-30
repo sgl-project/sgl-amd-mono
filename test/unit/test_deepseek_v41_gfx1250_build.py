@@ -80,6 +80,8 @@ def test_the_preparation_launch_compiles():
 
 
 _OTHER_TP_BUILD = """
+from sgl_amd_mono.deepseek_v41.gfx1250 import overrides
+overrides.TP = {tp}
 from sgl_amd_mono.deepseek_v41.gfx1250 import config as C, device_query as Q
 from sgl_amd_mono.deepseek_v41.gfx1250.code_objects import launcher_code_objects
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D, step
@@ -97,7 +99,7 @@ def test_the_step_builds_at_the_other_tp_width():
     """The kernels' widths come from the TP size at import, so the TP width this process
     did not import (TP8 when the CPU tests run at TP4) builds in a child process."""
     tp = 8 if D.TP == 4 else 4
-    env = dict(os.environ, SGLANG_AMD_MONO_DSV41_TP=str(tp), COMPILE_ONLY="1")
+    env = dict(os.environ, COMPILE_ONLY="1")
     env["FLYDSL_GPU_ARCH"] = C.ARCH
     env.setdefault("SGLANG_AMD_MONO_BLOCKS", str(D.CTAS))
     out = subprocess.run(

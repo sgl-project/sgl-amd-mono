@@ -8,8 +8,7 @@ no torch (CPU-checkable on any host: ``check.py``; the reviewed per-width table:
 As gfx950's hi/v41/schedules.py:
 
 * ``KNOBS``     every build parameter / process constant with its default (``TP_DEFAULTS``: the values that differ by TP),
-                how it enters the JIT key, its origin commit and its owner; no environment variable sets one (the
-                layer stamps' index sub-points aside, a timestamp hook);
+                how it enters the JIT key, its origin commit and its owner; no environment variable sets one;
 * ``rules``     each segment gate's default (``_seg``: the predicate the kernel evaluated inline before P2, verbatim);
 * ``SCHEDULE``  ``SCHEDULE[(seg, TR)]``: per-width exceptions to the rules, written with ``_put`` (empty: every value is the
                 rule's -- P5 writes band results here, each entry with its reviewer);
@@ -31,10 +30,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field, fields, replace
 
+from .. import overrides
+
 # ---------------------------------------------------------------------------------------------- replicated constants
 # (cross-checked against dims / front / moe in step._wp_assert at every build)
-MAX_ROWS_ENV = "SGLANG_AMD_MONO_DSV41_MAX_ROWS"                 # dims.MAX_ROWS_ENV (a process constant, read once here)
-SERVE_MAX_ROWS = int(os.environ.get(MAX_ROWS_ENV) or 96)        # dims.SERVE_MAX_ROWS (96 unless the env sets it)
+SERVE_MAX_ROWS = overrides.SERVE_MAX_ROWS or 96                 # dims.SERVE_MAX_ROWS (96 unless overrides sets it)
 TOPK, DRAFT_TOPK = 6, 3
 NPCAP = 288 if SERVE_MAX_ROWS <= 48 else 6 * SERVE_MAX_ROWS   # moe.UDIR_NP_MAX
 RPG = 6                                                          # moe.RPG (240 routed CTAs // 40 a row)
@@ -264,7 +264,7 @@ KNOBS = (
          note="wtp's same-ELF switch form: both placements compiled, lflags 38 (wtpsw) picks; off (default) = the delivery form"),
     Knob("wtp_min", "param", None, 36, _int(36), "nondef", keydef=36, origin="ug-round-impl", owner="ug-round-impl / band-mid",
          note="wtp's lower width: target rows >= this (36)"),
-    Knob("lstamp_idx", "proc", "SGLANG_AMD_MONO_LAYER_STAMPS_INDEX", False, _eq1, "never", origin="tp8 idxfront2 layer stamps", owner="tp8-idxfront",
+    Knob("lstamp_idx", "proc", None, False, _eq1, "never", origin="tp8 idxfront2 layer stamps", owner="tp8-idxfront",
          note="layer stamps only: the layer-stamps build (step.build(layer_stamps=True)) gets 8 more points a layer (LSTAMP_PARTS 12 -> 20: the index chain's sub-points 12..19); step.build keys it itself (('layer_stamps', 'idx')); no code change where layer_stamps is off"),
     Knob("rks_alloc", "proc", None, False, _eq1, "never", origin="router-union", owner="router-union",
          note="host only: allocate the rks buffer (1.18 MB) and append its tp slot (no traced-code change: the other tp slots keep their indices); required wherever rks is on"),
@@ -379,7 +379,7 @@ TP_DEFAULTS = {
 
 
 def _tp(tp):
-    """The TP a plan is for: tp, else the kernels' (dims.TP: the TP group, or the SGLANG_AMD_MONO_DSV41_TP test hook)."""
+    """The TP a plan is for: tp, else the kernels' (dims.TP: the TP group, or overrides.TP)."""
     if tp is None:
         from ..kernels import dims
 
@@ -394,17 +394,9 @@ PROC_NAMES = tuple(k.name for k in KNOBS if k.kind == "proc")
 ENVK_ORDER = ("dnpd_wide", "dnloop", "shaop", "rdiag", "v41_diag", "midlean", "midlean_min", "midlean_dmin")   # step's pre-P2 envk order (+ post2's midlean_min)
 
 
-def _knob_from(env, k):
-    v = env.get(k.env) if k.env else None
-    if v is None:
-        return k.default
-    return k.parse(v)
-
-
-def proc_from(env=None) -> dict:
+def proc_from() -> dict:
     """The import-time process constants (pre-P2 module globals of moe / device / attention, read once per process)."""
-    env = os.environ if env is None else env
-    return {n: _knob_from(env, KNOB[n]) for n in PROC_NAMES}
+    return dict({n: KNOB[n].default for n in PROC_NAMES}, lstamp_idx=overrides.LAYER_STAMPS_INDEX)
 
 
 @dataclass(frozen=True)
@@ -1011,7 +1003,7 @@ def _check_entries():
     for k in KNOBS:
         assert k.key in ("always", "nontarget", "nondef", "envk", "never"), k
         assert k.kind in ("param", "proc", "build_env"), k
-        assert k.env is None or k.kind == "build_env" or k.name == "lstamp_idx", ("a knob read from the environment", k.name)
+        assert k.env is None or k.kind == "build_env", ("a knob read from the environment", k.name)
     assert tuple(n for n in ENVK_ORDER) == tuple(k.name for k in KNOBS if k.key == "envk"), "envk order"
 
 
@@ -1213,15 +1205,13 @@ def params_from(tp=None, **given) -> dict:
 
 
 def resolve(TR, trd=None, part="all", ndr=3, moe_ids="ids", env=None, over=None, tp=None, **given) -> WidthPlan:
-    """The plan of one build. ``env``: the environment mapping (default os.environ: the xnack codegen env; the process
-    constants then come from it too, else from PROC); ``over``: explicit overrides (a dict of knob values, for tests);
+    """The plan of one build. ``env``: the environment mapping (default os.environ) the xnack codegen env comes from; ``over``: explicit overrides (a dict of knob values, for tests);
     ``tp``: the TP (default: the kernels'); ``given``: step.build's explicit arguments (None = not given)."""
     p = params_from(tp, **given)
     for n, v in (over or {}).items():
         assert n in p, ("over: not a build parameter", n)
         p[n] = v
     assert 0 <= p["rpollth"] <= 160, ("rpollth: an owner count 0 (off) .. 160", p["rpollth"])
-    proc = PROC if env is None else Proc(**proc_from(env))
     e = os.environ if env is None else env
     trd = TR if trd is None else trd
     segs, sched = [], []
@@ -1231,7 +1221,7 @@ def resolve(TR, trd=None, part="all", ndr=3, moe_ids="ids", env=None, over=None,
         segs.append((DRAFT, trd, "ids"))   # the draft segment always routes by "ids" (step.py: moe_ids="ids" if DRS)
     out = []
     for s, rows, mids in segs:
-        sp = _seg(s, TR, rows, p, mids, proc.__dict__)
+        sp = _seg(s, TR, rows, p, mids, PROC.__dict__)
         ex = SCHEDULE.get((s, TR), {})
         dev = tuple((s, g, v) for g, v in sorted(ex.items()) if getattr(sp, g) != v)
         if dev:
@@ -1242,7 +1232,7 @@ def resolve(TR, trd=None, part="all", ndr=3, moe_ids="ids", env=None, over=None,
         if (sp.ugfix or sp.ugq) and not (sp.dnu and sp.uet):   # (cN C1) ugfix / ugq follow the RESOLVED uet / union down (a SCHEDULE entry may clear them)
             sp = replace(sp, ugfix=False, ugq=False)
         out.append(sp)
-    return WidthPlan(TR=TR, trd=trd, part=part, proc=proc, xnack_cg=e.get(KNOB["xnack_cg"].env),
+    return WidthPlan(TR=TR, trd=trd, part=part, proc=PROC, xnack_cg=e.get(KNOB["xnack_cg"].env),
                      wide_step=TR > 8, enga=TR <= 16, segs=tuple(out), sched=tuple(sched), **p)
 
 

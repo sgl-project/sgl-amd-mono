@@ -22,7 +22,6 @@ every rank runs it on every verify step, so the collectives inside line up.
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 
@@ -36,9 +35,6 @@ VERIFY = "sglang.srt.speculative.dspark_components.dspark_verify"
 ROWS = D.ROWS_PER_REQ
 LAYER_STEPS = 3  # steps whose window records are compared layer by layer
 LONG_POSITION = 640  # past index_topk (512) by a margin
-DUMP_ENV = (
-    "SGLANG_AMD_MONO_CHECK_DUMP"  # a directory: rank 0 saves those steps' tensors there
-)
 
 # by file under sglang/ (test_contract.py pins them)
 SGLANG_READS = {
@@ -182,21 +178,9 @@ class Checker:
         torch.cuda.synchronize()
         host_ms = self.ev[0].elapsed_time(self.ev[1])
         out = orig(executor, *args, batch=batch, verify_input=verify_input, **kwargs)
-        self._dump = None
         if layered:
             sglang_records = self._window_records(pool, swa_locs)
             self._compare_layers(kernel_records, sglang_records)
-            if r.rank == 0 and os.environ.get(DUMP_ENV):
-                self._dump = {
-                    "ids": self.ids.cpu(),
-                    "positions": self.positions.cpu(),
-                    "lookback": self.lookback.cpu(),
-                    "kernel_records": kernel_records.cpu(),
-                    "sglang_records": sglang_records.cpu(),
-                    "layer0_reference": self._ref0.cpu(),
-                    "kernel_hidden": hidden.cpu(),
-                    "kernel_tokens": tokens.cpu(),
-                }
         self._compare(
             out.logits_output.next_token_logits,
             hidden,
@@ -238,7 +222,7 @@ class Checker:
             )
             for a, b in ((0, n), (n, kernel.shape[-1]))
         ]
-        ref = self._ref0 = self._layer0_reference()
+        ref = self._layer0_reference()
         self._sglang_layer0_linear()
         to_ref = [
             torch.nn.functional.cosine_similarity(x[0, :, a:b], ref[:, a:b], dim=-1)
@@ -362,13 +346,6 @@ class Checker:
         cos = torch.nn.functional.cosine_similarity(ref, mine, dim=-1)
         top_ref, top_mine = ref.argmax(-1), mine.argmax(-1)
         same = top_ref == top_mine
-        if self._dump is not None:
-            self._dump["kernel_logits"] = mine.cpu()
-            self._dump["sglang_logits"] = ref.cpu()
-            path = os.path.join(os.environ[DUMP_ENV], f"check_step{self.steps + 1}.pt")
-            torch.save(self._dump, path)
-            logger.info("gfx1250 step check %d: saved %s", self.steps + 1, path)
-            self._dump = None
         self.steps += 1
         self.rows += ROWS
         self.top_same += int(same.sum())

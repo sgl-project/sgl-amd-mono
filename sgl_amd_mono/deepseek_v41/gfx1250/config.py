@@ -36,19 +36,7 @@ TP_SIZES = (4, 8)
 them for its TP group's size, ``TP``."""
 SPEC_TOKENS = D.DSPARK_W
 ROWS_PER_REQ = D.ROWS_PER_REQ
-MAX_REQUESTS_ENV = "SGLANG_AMD_MONO_DSV41_MAX_REQUESTS"
-MULTI_REQUESTS = 8 if TP == 4 else 1  # TP8 over two hosts: checked at one request only
-
-
-def max_requests(value: str | None = None) -> int:
-    """The most requests a step serves: `MAX_REQUESTS_ENV` when set, else `MULTI_REQUESTS`."""
-    n = int(value) if value else MULTI_REQUESTS
-    if not 1 <= n <= MULTI_REQUESTS:
-        raise ValueError(f"{MAX_REQUESTS_ENV}={n}: 1 .. {MULTI_REQUESTS} at TP{TP}")
-    return n
-
-
-MAX_REQUESTS = max_requests(os.environ.get(MAX_REQUESTS_ENV))
+MAX_REQUESTS = 8 if TP == 4 else 1  # TP8 over two hosts: checked at one request only
 """Requests a step: a launch is built for each count 1 .. `MAX_REQUESTS` (the
 buffers' capacity, `dims.MAX_REQ`, is wider); a wider batch runs SGLang's path."""
 WIDTHS = tuple(n * ROWS_PER_REQ for n in range(1, MAX_REQUESTS + 1))
@@ -161,12 +149,6 @@ def model_refusal(text_config: Any) -> str | None:
             )
         )
     return first_refusal(checks)
-
-
-CHECK_ENV = "SGLANG_AMD_MONO_CHECK"
-"""1: check mode (SGLang's path serves every step, and the step kernel's target launch
-runs beside each one-request verify step on the same inputs and caches, ``check.py``); otherwise
-the kernel serves decode rounds (``dspark_runtime.py``)."""
 
 
 def config_reasons(

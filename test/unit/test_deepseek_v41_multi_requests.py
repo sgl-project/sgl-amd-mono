@@ -3,7 +3,7 @@
 - ``_fill_windows``, ``_round_prologue_multi`` and ``_round_epilogue_multi`` write, for each
   request of a batch, the bytes the one-request launches write for it, and nothing else.
   Run under Triton's interpreter.
-- The served widths and the environment variable that bounds them.
+- The served widths.
 - Each width records its launches' end addresses in a slot of its own."""
 
 import pytest
@@ -139,16 +139,8 @@ def test_a_batch_writes_what_its_requests_write_alone():
     assert res == [[]] * len(CASES)
 
 
-@pytest.mark.parametrize("n", range(1, config.MULTI_REQUESTS + 1))
-def test_max_requests(n):
-    assert config.max_requests(str(n)) == n
-
-
 def test_widths():
-    assert config.max_requests(None) == config.max_requests("") == config.MULTI_REQUESTS
-    for bad in ("0", "-1", str(config.MULTI_REQUESTS + 1)):
-        with pytest.raises(ValueError):
-            config.max_requests(bad)
+    assert config.MAX_REQUESTS == (8 if config.TP == 4 else 1)
     assert config.WIDTHS == tuple(6 * n for n in range(1, config.MAX_REQUESTS + 1))
     assert all(
         config.step_rows_served(6 * n, n) for n in range(1, config.MAX_REQUESTS + 1)

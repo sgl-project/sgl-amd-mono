@@ -23,7 +23,7 @@ At TP8 (``EARLY_DRAFT``), a round whose next round's rows SGLang has already all
 ends with ``_round_glue`` instead: one launch writes the round's results and also the
 next round's page tables, positions, first verify id and Engram lookback. The draft
 launch then follows at once, and the next round skips steps 1-3. The test hook
-``SGLANG_AMD_MONO_EARLY_DRAFT_CHECK=1`` also checks each such round against steps 1-3
+``EARLY_CHECK`` (tests only) also checks each such round against steps 1-3
 (with host syncs; for tests only).
 
 A round of 2 .. ``config.MAX_REQUESTS`` requests (``_round_multi``) does steps 1-5 for the
@@ -39,7 +39,6 @@ round the kernel serves takes its drafts from SGLang's proposal.
 from __future__ import annotations
 
 import logging
-import os
 from typing import Optional
 
 import torch
@@ -1093,7 +1092,7 @@ class Gfx1250DSparkRuntime:
         )
 
     def _check_early(self, batch, slot: int, prefix_bound: int, k: int) -> None:
-        """(``SGLANG_AMD_MONO_EARLY_DRAFT_CHECK=1``) This round's window and step inputs, which
+        """(``EARLY_CHECK``) This round's window and step inputs, which
         the last round's glue and ``_round_mids`` wrote, against what steps 1-3 of a
         round on the held draft launch write (host syncs). Raises on a difference."""
         P = self.pages.page
@@ -1156,8 +1155,8 @@ OUT_SLOTS = 8
 # a round's next draft launch follows its target launch at once when SGLang has
 # allocated the next round's rows (``_round_glue``): the TP8 setup (on at TP8 only)
 EARLY_DRAFT = D.TP == 8
-# (test hook) each early round is also checked against the late path (host syncs)
-EARLY_CHECK = EARLY_DRAFT and os.environ.get("SGLANG_AMD_MONO_EARLY_DRAFT_CHECK") == "1"
+# tests set it: each early round is also checked against the late path (host syncs)
+EARLY_CHECK = False
 
 
 @triton.jit

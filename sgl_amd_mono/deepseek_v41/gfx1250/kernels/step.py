@@ -94,7 +94,7 @@ LITE_BYTES = 4 * CTAS
 # The last row (LSTAMP_TAIL) holds the launches' tails (LST_T_*). Past the stamps: the target layers' routed expert ids
 # (the top-k CTA's picks, i32 [LAYERS][LSTAMP_IDW]). The runner grows the receive buffer to hold them.
 LSTAMP_OFF = -(-(LITE_OFF + LITE_BYTES) // 4096) * 4096
-# (idxfront2, layer stamps: WP.PROC.lstamp_idx, SGLANG_AMD_MONO_LAYER_STAMPS_INDEX=1) 8 more points a layer, inside the index chain
+# (idxfront2, layer stamps: WP.PROC.lstamp_idx, overrides.LAYER_STAMPS_INDEX) 8 more points a layer, inside the index chain
 # each is stamped by lane 0 of the wave that does the work, and only by the CTA group named (the other CTAs' words
 # of the point are not written: an analysis takes the group): 12 the front's A2 (+ pubflag) wait passed (every CTA); 13 iq
 # done on wave 0 (its KV_C count, or F3's LL puts; every CTA); 14 stage C done on an index layer (every CTA); 15 the iquant
@@ -755,7 +755,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     if rotate:
         assert CTAS == 16 * CL == 256, "rot_bid: 16 clusters of 16 CTAs"
         keyed = keyed + (("rotate", True),)
-    if SERVE_MAX_ROWS != D.SERVE_MAX_ROWS_DEFAULT:   # (dims.MAX_ROWS_ENV) another receive / scratch layout: keyed only off the default
+    if SERVE_MAX_ROWS != D.SERVE_MAX_ROWS_DEFAULT:   # (overrides.SERVE_MAX_ROWS) another receive / scratch layout: keyed only off the default
         keyed = keyed + (("serve_max_rows", SERVE_MAX_ROWS),)
     # (cN width plan P2) every width-dependent build value from the plan (plan/width_plan.py, the reviewed table plan/WIDTH_PLAN.md):
     # DEFAULT -> the TP's values (WP.TP_DEFAULTS) -> this call's explicit
