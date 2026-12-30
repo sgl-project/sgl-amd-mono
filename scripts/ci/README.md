@@ -296,8 +296,10 @@ stay in; their server checks warn. A dispatch with
   refactor or an API move across packages: `server-accuracy` on every model would
   hold both GPU runners for most of a day. To run it on such a PR anyway, run the
   workflow by hand with `models`;
-- a model whose tests changed (`test/...`) but not its package code runs neither:
-  the served kernels are the base branch's;
+- a model whose GPU tests changed (`test/kernels/`, `test/e2e/`) but not its
+  package code runs neither: the served kernels are the base branch's. Changes
+  under `test/unit/` run only `common` (never model jobs), since `unit-tests`
+  only runs in `common` and `unit-tests (CPU)`;
 - every PR runs `common`, before any model.
 
 ### Sides

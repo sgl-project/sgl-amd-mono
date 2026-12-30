@@ -38,11 +38,15 @@ REGISTRY, TABLES = "sgl_amd_mono/__init__.py", ("SPECS", "IMPLEMENTATIONS")
 
 
 def package_of(path: str):
-    """The model package a path belongs to: sgl_amd_mono/<pkg>/..., or a test of it."""
+    """The model package a path belongs to: sgl_amd_mono/<pkg>/..., or a GPU test of it.
+
+    ``test/unit/`` runs only in ``test (common)`` and ``unit-tests (CPU)``, never in
+    ``test (<model>)``, so unit-test paths return None here.
+    """
     parts = Path(path).parts
     if len(parts) > 2 and parts[0] == "sgl_amd_mono":
         return parts[1]
-    if len(parts) > 2 and parts[0] == "test":
+    if len(parts) > 2 and parts[0] == "test" and parts[1] != "unit":
         name = Path(path).stem
         # test/kernels/<pkg>/..., test/e2e/<pkg>_server.py, test/*/test_<pkg>_*.py:
         # the longest package name that prefixes the file's or its directory's name
@@ -197,6 +201,8 @@ def models_for(files, pr_dir: Path):
             f"{', '.join(left_out)} not in the PR test (a dispatch with models runs it)"
         )
         return {"common": (why, False, False)}
+    if any(f.startswith("test/unit/") for f in changed):
+        return {"common": ("only unit tests changed", False, False)}
     return {"common": ("no model in the CI changed", False, False)}
 
 

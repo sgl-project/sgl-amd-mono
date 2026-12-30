@@ -93,3 +93,35 @@ def test_the_registry_reads_as_its_two_tables():
     }
     for key, m in scope.MODELS.items():
         assert m["archs"][0] in {arch for _, arch, _ in specs}, key
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("test/unit/test_ergo_forward_drift.py", None),
+        ("test/unit/test_kimi_k31_spec.py", None),
+        ("test/kernels/test_ergo_kernels.py", "ergo"),
+        ("test/kernels/glm53/time_layers.py", "glm53"),
+        ("test/e2e/test_ergo_server.py", "ergo"),
+        ("sgl_amd_mono/ergo/spec.py", "ergo"),
+    ],
+)
+def test_package_of_excludes_unit_tests(path, expected):
+    assert scope.package_of(path) == expected
+
+
+def test_unit_test_only_pr_runs_common_only(tmp_path):
+    files = [
+        {"filename": "test/unit/test_ergo_forward_drift.py"},
+        {"filename": "test/unit/test_kimi_k31_forward_drift.py"},
+    ]
+    models = scope.models_for(files, tmp_path)
+    assert set(models) == {"common"}
+    assert models["common"] == ("only unit tests changed", False, False)
+
+
+def test_gpu_test_only_pr_still_runs_its_model(tmp_path):
+    files = [{"filename": "test/kernels/test_ergo_kernels.py"}]
+    models = scope.models_for(files, tmp_path)
+    assert set(models) == {"ergo"}
+    assert models["ergo"][1:] == (False, False)
