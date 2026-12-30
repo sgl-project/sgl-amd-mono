@@ -45,6 +45,7 @@ import dataclasses
 import hashlib
 from dataclasses import dataclass
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import range_constexpr
@@ -55,15 +56,10 @@ from sgl_amd_mono.common import sync as _sync
 from sgl_amd_mono.common.ops import CM_SYS, load_ptr64, rsrc, sfresh64
 from sgl_amd_mono.common.plan import kernel_sources
 
-from ..stages.compat import traced
 from . import post_ffn as PF
-from . import (  # noqa: F401  (this layer's groups and the down + boundary A group)
-    post_groups as KF,
-)
+from . import post_groups as KF  # noqa: F401
 from . import pre_boundary as PM
-from . import (  # noqa: F401  (the next layer's groups: in this module's source digest)
-    pre_compressor as PC,
-)
+from . import pre_compressor as PC  # noqa: F401
 from . import pre_front as PFR  # noqa: F401
 from . import span_plan as LA
 from . import span_runtime as LR
@@ -220,7 +216,7 @@ def variant_id(c) -> int:
     return v - (1 << 32) if v >= (1 << 31) else v
 
 
-@traced
+@flyc.jit
 def variant_check(c):
     """``variant_check`` on the CTA that runs it. Slot [rank] of the peer region ``c["peer_off"]`` in this
     parity's half: (id, tag), stored by that rank into every rank's region; a lane leaves the poll when its own slot
@@ -255,7 +251,7 @@ def variant_check(c):
             fail(site)
 
 
-@traced
+@flyc.jit
 def variant_gbody(c, u):
     """The variant check: the one task of the group ``sig``."""
     variant_check(c)

@@ -24,6 +24,7 @@ the same launch reads it). With the defaults each group compiles to the stage la
 (compiled and compared with its ISA).
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
@@ -36,7 +37,6 @@ from ..stages import attn_back as AB
 from ..stages import attn_back_mhc as BM
 from ..stages import mhc_boundary_ar as MA
 from ..stages import mhc_boundary_kernel as KM
-from ..stages.compat import traced
 from . import boundary_stages as PBND
 
 SOURCES = kernel_sources(__name__)
@@ -72,7 +72,7 @@ def woa_ctx(S: int, tid, u, lds, a: dict, o_cm: int = 0, stamps=0):
     return c
 
 
-@traced
+@flyc.jit
 def a_store_cm(c, ld, accs):
     """``attn_back.a_store`` (plain o rows) with o's store policy ``c["o_cm"]``."""
     S, NT = c["S"], c["NT"]
@@ -386,7 +386,7 @@ def b_x_loads_cm(c):
     return out
 
 
-@traced
+@flyc.jit
 def stage_slice_wob(c, b):
     """``attn_back_mhc.stage_slice_wob`` (the slice's partial from this launch's wo_b of tiles 2 b, 2 b + 1,
     its sum over the ranks, the boundary's slice stage), o's loads with ``c["wob"]["o_cm"]``, the boundary's
@@ -431,7 +431,7 @@ def slice_wob_weights(c, b):
     return wts
 
 
-@traced
+@flyc.jit
 def slice_wob_rest(c, b, wts):
     """``stage_slice_wob`` after ``slice_wob_weights`` and the wait: o's loads, the boundary slice's loads, then the
     same compute / sum / slice stage (the arithmetic and its order are ``stage_slice_wob``'s)."""
@@ -465,7 +465,7 @@ def tail_row(c, t):
     PBND.stage_row_ar_v2_cm(c, t)
 
 
-@traced
+@flyc.jit
 def tail_body(c, u):
     """Task u: slice u (u < 224) or row u - 224. The waits (all under the launch's guard; the group must be
     resident: the slices' red2 sums wait on every slice):

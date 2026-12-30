@@ -27,6 +27,7 @@ pushes) by far more than the whole all-reduce after down costs.
 
 from __future__ import annotations
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import range_constexpr
@@ -34,8 +35,6 @@ from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import CM_SYS, bf2_f32, bf16_pair, rsrc
 from sgl_amd_mono.common.sync import _spin
-
-from .compat import traced
 
 HIDDEN = 7168
 WORDS = HIDDEN // 2  # bf16 pairs a row
@@ -188,7 +187,7 @@ def gather_oct(c, tile, t, o):
     return got
 
 
-@traced
+@flyc.jit
 def tile_allreduce(c, tile, load, store):
     """The whole two-shot sum of one 32-column tile, on the CTA that holds this rank's
     partial of it (e.g. the down task of the tile, after its last expert): threads

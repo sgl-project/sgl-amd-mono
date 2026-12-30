@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """A GEMV weight the launches read in place, in the format SGLang stored it.
 
 K1's in_proj (``attention.kda``) and the layer launch's o_proj (``stages.oproj``)

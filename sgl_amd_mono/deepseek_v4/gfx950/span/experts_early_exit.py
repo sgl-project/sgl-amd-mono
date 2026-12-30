@@ -10,6 +10,7 @@ so most CTAs run 2-3 live ug tasks of 5 and most waves 4 live down slots of 7. H
 index; ``down_compute_lds`` has no barrier).
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
@@ -17,14 +18,13 @@ from sgl_amd_mono.common.ops import uniform
 from sgl_amd_mono.common.plan import kernel_sources
 
 from ..stages import route as R
-from ..stages.compat import traced
 from . import experts as EX
 from . import post_ffn as PF
 
 SOURCES = kernel_sources(__name__)
 
 
-@traced
+@flyc.jit
 def ug_chain(c, m, n_tasks, k):
     """Pair task k of this CTA (live): its MFMAs, the next task's loads, its epilogue; then the next task if it is
     live (``EX.ug_body_15``'s order: the next loads go out after this task's MFMAs, before its epilogue)."""
@@ -41,7 +41,7 @@ def ug_chain(c, m, n_tasks, k):
             ug_chain(c, nxt, n_tasks, k + 1)
 
 
-@traced
+@flyc.jit
 def ug_body_15e(c, n_tasks):
     """``EX.ug_body_15`` with the dead tasks not run."""
     bid = c["bid"]
@@ -85,13 +85,13 @@ def ug_body_e(rcx, tid, u, lane, lv, a, x_cm=0, mid_cm=0):
     ug_body_15e(c, n_u * EX.PAIRS)
 
 
-@traced
+@flyc.jit
 def _slot(c, ld):
     if ld["live"]:
         EX.down_compute_lds(c, ld)
 
 
-@traced
+@flyc.jit
 def down_tab_rest_e(c, n_u, lds):
     """``PF.down_tab_rest`` with a wave's dead slots (past the step's slot count) not computed."""
     wave = c["wave"]

@@ -29,6 +29,7 @@ declare the same names (``pre_boundary.SHARED``) to drop the duplicate parameter
 
 import contextlib
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -41,7 +42,6 @@ from sgl_amd_mono.common.plan import kernel_sources
 from ..stages import allreduce as A
 from ..stages import mhc_boundary_ar as MA
 from ..stages import mhc_boundary_kernel as KM
-from ..stages.compat import traced
 from . import experts as EX
 from . import experts_early_exit as KE
 from . import post_attention as PB
@@ -68,7 +68,7 @@ def _struct(cname, flds):
 
 
 # ---------------------------------------------------------------- bodies (the runtime's c -> the group's context)
-@traced
+@flyc.jit
 def woa_gbody(c, u):
     a = c["a"]
     kc = PB.woa_ctx(
@@ -206,7 +206,7 @@ def _wait_many(c, srcs, u):
 WOB_WEIGHTS_FIRST = True
 
 
-@traced
+@flyc.jit
 def wob_gbody(c, u):
     a = c["a"]
     S = c["S"]
@@ -296,7 +296,7 @@ def _route_ctx(c, red):
     ), ra
 
 
-@traced
+@flyc.jit
 def router_gbody(c, u):
     v = c["lds"]
     rcx, _ = _route_ctx(c, v.rred.ptr)
@@ -313,7 +313,7 @@ def router_gbody(c, u):
         PF.route_select(rcx, u - PF.GEMV_TASKS, v.sel.ptr)
 
 
-@traced
+@flyc.jit
 def ug_gbody(c, u):
     v = c["lds"]
     rcx, _ = _route_ctx(c, v.red.ptr)
@@ -343,7 +343,7 @@ def ug_gbody(c, u):
 DOWN_WEIGHTS_FIRST = True
 
 
-@traced
+@flyc.jit
 def down_gbody(c, u):
     v = c["lds"]
     a = c["a"]
@@ -402,7 +402,7 @@ def down_gbody(c, u):
         )
 
 
-@traced
+@flyc.jit
 def down_a_gbody(c, u):
     """down + the FFN's TP8 sum + the NEXT layer's boundary A (``post_ffn.down3_*``). Slices: the
     route table, the first W2 slots, one poll for wob (B.*) and ug (mid), the down, the sum, the boundary's slice

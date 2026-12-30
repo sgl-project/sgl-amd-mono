@@ -45,7 +45,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int64, T
 
 from sgl_amd_mono.common import guard as _guard
-from sgl_amd_mono.common import ops as _ops
 from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
@@ -63,10 +62,6 @@ from sgl_amd_mono.common.plan import kernel_sources
 from sgl_amd_mono.common.sync import _spin
 
 from . import rank_epoch as XE
-
-# a helper with traced control flow: the 10-19 tree's ``ops.traced`` (FlyDSL 0.3), else ``flyc.jit`` (FlyDSL 0.5,
-# where a jit function called while tracing a kernel is inlined with the AST rewrite)
-traced = getattr(_ops, "traced", None) or flyc.jit
 
 H = 7168
 HC = 4
@@ -425,7 +420,7 @@ def stamp(c, slot, who=0):
         _stamp_if(c, slot, who, clk)
 
 
-@traced
+@flyc.jit
 def _stamp_if(c, slot, who, clk):
     if c["tid"] == who:
         lo = fx.Int32(clk & fx.Int64(0xFFFFFFFF))
@@ -650,7 +645,7 @@ def publish_mix_v2_pk(c, b, idx):
     )
 
 
-@traced
+@flyc.jit
 def stage_slice_v2(c, b, pre=None):
     S, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     if const_expr(pre is None):
@@ -694,7 +689,7 @@ def stage_slice_v2(c, b, pre=None):
         stage_tasks(c, b)
 
 
-@traced
+@flyc.jit
 def stage_slice(c, b, pre=None):
     """Slice ``b``: residual columns, and the partial mixes of every row -> mailbox."""
     S, tid = c["S"], c["tid"]
@@ -810,7 +805,7 @@ def poll_row(c, t):
 RD_G = 42
 
 
-@traced
+@flyc.jit
 def _poll_row_direct(c, t):
     tid = c["tid"]
     NB = c["NB"]
@@ -831,7 +826,7 @@ def _poll_row_direct(c, t):
         fx.ptr_store(a1, c["red"] + (g * MIX + 2 * j + 1))
 
 
-@traced
+@flyc.jit
 def _fold_row_direct(c):
     """Threads (w, n) < 8 x 24: groups g = w, w + 8, ... in order -> msum[w][n] (row_gates sums the 8 in order)."""
     tid = c["tid"]
@@ -893,7 +888,7 @@ def gates_math(c, n, m, sq, gr):
     return hw_rsq(arg), direct, z, sg, prev
 
 
-@traced
+@flyc.jit
 def row_gates(c, t, tot_l):
     """Wave 0: the mixes of row t -> pre, rms_y (LDS), post (out), comb logits (LDS). ``tot_l``: lane e < 11
     holds sum R'^2 (e = 0) and the Gram's entries (1..10)."""
@@ -953,7 +948,7 @@ def norm_out(y, w, inv):
     return (fx.Float32(y.to(fx.BFloat16)) * w) * inv
 
 
-@traced
+@flyc.jit
 def row_direct_norm(c, rbw, live):
     """Cancelling streams (p^T G p <= 1e-3 of its diagonal, as stock decides): sum y^2 over the fold itself."""
     misc, gs, lane, wave = c["misc"], c["gsum"], c["lane"], c["wave"]
@@ -974,7 +969,7 @@ def row_direct_norm(c, rbw, live):
     gpu.barrier()
 
 
-@traced
+@flyc.jit
 def stage_row(c, t, pre=None):
     """Row t: phase A (own R', sum R'^2, Gram), poll the slices' partial mixes, gates, y + norm, Sinkhorn."""
     tid, lane, wave = c["tid"], c["lane"], c["wave"]
@@ -1040,19 +1035,19 @@ def stage_row(c, t, pre=None):
     stamp(c, 5, (WAVES - 1) * 64)
 
 
-@traced
+@flyc.jit
 def _clear_gl_flag(c):
     if c["tid"] == 0:
         fx.ptr_store(fx.Float32(0.0), c["gl"] + 4 * 32 * 5 + 1)
 
 
-@traced
+@flyc.jit
 def _clear_flag(c):
     if c["tid"] == 0:
         fx.ptr_store(fx.Float32(0.0), c["misc"] + 6)
 
 
-@traced
+@flyc.jit
 def wait_lds_flag(c):
     """Spin until wave 0 has published this launch's gates in LDS (misc[6] = the launch tag)."""
     tag = c["tag"]
@@ -1062,7 +1057,7 @@ def wait_lds_flag(c):
         v = fx.ptr_load(c["misc"] + 6).bitcast(fx.Int32)
 
 
-@traced
+@flyc.jit
 def sinkhorn_early(c, t, tot_l):
     """Wave 7 (es): comb logits of row t from the summed mixes (red2) and the Gram trace, then the Sinkhorn."""
     lane = c["lane"]
@@ -1088,13 +1083,13 @@ def sinkhorn_core(c, t, v):
     _store_comb(c, t, v)
 
 
-@traced
+@flyc.jit
 def _store_comb(c, t, v):
     if c["lane"] < 16:
         st(c["args"]["comb_out"], t * HC * HC + c["lane"], v)
 
 
-@traced
+@flyc.jit
 def stage_sinkhorn(c, t):
     """Wave 7: comb' of row t (lane 4 r + q holds comb[r][q]; lanes 16.. are copies). Row sums by quad DPP,
     column sums by two row rotations (one DPP add each)."""
@@ -1130,14 +1125,14 @@ def reduce_task(c, task):
     _put_copies(c, t, e, v)
 
 
-@traced
+@flyc.jit
 def _put_copies(c, t, e, v):
     lane = c["lane"]
     if lane < NQ:
         put_pair(c, qidx(c, t, e, lane), v)
 
 
-@traced
+@flyc.jit
 def stage_tasks(c, b):
     """After its publish, wave k of slice b reduces task k NB + b (S W tasks: waves 0 .. ceil(S W / NB) - 1)."""
     wave = c["wave"]
@@ -1278,7 +1273,7 @@ def local_gates_poll(c, t, b):
     return p, hw_rsq(ssy / fx.Float32(float(H)) + fx.Float32(EPS))
 
 
-@traced
+@flyc.jit
 def slice_gates_lds(c, b):
     """lgq: wave 0 lanes < 16 (rows r, r + 16) form the rows' gates once per slice -> LDS gl[t][5], then the flag."""
     lane = c["lane"]
@@ -1298,7 +1293,7 @@ def _gates_row_to_lds(c, t, b):
     fx.ptr_store(ry, c["gl"] + (t * 5 + 4))
 
 
-@traced
+@flyc.jit
 def wait_gl_flag(c):
     tag = c["tag"]
     v = fx.ptr_load(c["gl"] + 4 * 32 * 5 + 1).bitcast(fx.Int32)
@@ -1344,7 +1339,7 @@ def slice_y(c, t, col0, rbw, wv, ok):
     store_x(c, t, col0, outs, ok)
 
 
-@traced
+@flyc.jit
 def store_x(c, t, col0, outs, ok):
     if ok:
         st(
@@ -1354,7 +1349,7 @@ def store_x(c, t, col0, outs, ok):
         )
 
 
-@traced
+@flyc.jit
 def stage_slice_v3(c, b, pre=None):
     S, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     if const_expr(pre is None):
@@ -1453,7 +1448,7 @@ def poll_row_v3(c, t):
     fx.ptr_store(v, c["msum"] + (wave * 40 + lane))
 
 
-@traced
+@flyc.jit
 def row_gates_v3(c, t):
     """Wave 0: row t's sums -> gates (mailbox, for the slices), post (out), comb logits (LDS)."""
     lane = c["lane"]
@@ -1482,7 +1477,7 @@ def row_gates_v3(c, t):
         fx.ptr_store(z, misc + (8 + lane))
 
 
-@traced
+@flyc.jit
 def stage_row_v3(c, t):
     lane, wave = c["lane"], c["wave"]
     stamp(c, 1)
@@ -1708,7 +1703,7 @@ def build_mhc(S: int, opts: dict | None = None, role: int = ROLE_BOTH):
     return launch
 
 
-@traced
+@flyc.jit
 def run_mhc(c, bid, role, ep, ncta):
     NB = c["NB"]
     sl = c["slice_fn"]
@@ -1725,7 +1720,7 @@ def run_mhc(c, bid, role, ep, ncta):
         arrive(c, ep, ncta)
 
 
-@traced
+@flyc.jit
 def arrive(c, ep, ncta):
     """The last CTA of the launch to get here moves the epoch on (every CTA read it at its start)."""
     if c["tid"] == 0:

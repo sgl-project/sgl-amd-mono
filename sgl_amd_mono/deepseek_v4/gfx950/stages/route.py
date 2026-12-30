@@ -42,6 +42,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu
@@ -61,7 +62,11 @@ from sgl_amd_mono.common.ops import (
 )
 from sgl_amd_mono.common.plan import THREADS, WAVES, pair_layout
 
-from .compat import hw_log2, traced
+
+def _hw_log2(x):
+    """v_log_f32 (no denormal fixups: callers' inputs are >= 1)."""
+    return fx.Float32(rocdl.log(T.f32, fx.Float32(x).ir_value()))
+
 
 HIDDEN = 7168
 EXPERTS = 384
@@ -185,7 +190,7 @@ def logit_x_loads(c, task, t0, n):
 PREFETCH_TICKS = 800  # 8 us of the 100 MHz clock: about when x is ready
 
 
-@traced
+@flyc.jit
 def _until_clock(t):
     now = guard.clock()
     while now < t:
@@ -193,7 +198,7 @@ def _until_clock(t):
         now = guard.clock()
 
 
-@traced
+@flyc.jit
 def stage_logits(c, task, wops):
     """Partial logits of task's 16 experts over its K part, every row -> ``logit``."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
@@ -235,7 +240,8 @@ def score(x):
     sp = fx.Float32(
         (x > fx.Float32(20.0)).select(
             x,
-            hw_log2(fx.Float32(1.0) + hw_exp2(x * fx.Float32(LOG2E))) * fx.Float32(LN2),
+            _hw_log2(fx.Float32(1.0) + hw_exp2(x * fx.Float32(LOG2E)))
+            * fx.Float32(LN2),
         )
     )
     return fx.Float32(fmath.sqrt(sp))
@@ -294,7 +300,7 @@ def _wave_max(v):
     return fx.Float32(butterfly(v, (32, 16, 8, 4, 2, 1), fx.max))
 
 
-@traced
+@flyc.jit
 def write_route(c, t, pid, pw):
     """Lanes 0 .. 6 of the wave: row t's picks -> ``route`` copies (and the plain outputs)."""
     lane, s, rc = c["lane"], c["S"], c["rc"]
@@ -313,7 +319,7 @@ def topk8_words(s) -> int:
     return 2 * EXPERTS
 
 
-@traced
+@flyc.jit
 def stage_topk8(c, t, sel_lds):
     """``stage_topk`` with the poll and the scoring spread over the CTA's 8 waves (48
     experts each), the sort and merge on wave 0. ``sel_lds``: ``topk8_words`` f32 of LDS.
@@ -350,7 +356,7 @@ def stage_topk8(c, t, sel_lds):
     gpu.barrier()
 
 
-@traced
+@flyc.jit
 def merge_top6(c, vals, orig, es):
     """The sort network and k-way merge of ``pick_top6`` on given (selection, plain) scores."""
     lane = c["lane"]
@@ -411,12 +417,12 @@ def hash_weight(x):
     """hash_topk_triton's sqrt(max(x, 0) + log(1 + exp(-|x|)))."""
     ax = fx.Float32(fx.max(x, -x))
     e = hw_exp2(-ax * fx.Float32(LOG2E))
-    lg = hw_log2(fx.Float32(1.0) + e) * fx.Float32(LN2)
+    lg = _hw_log2(fx.Float32(1.0) + e) * fx.Float32(LN2)
     sp = fx.Float32(fx.max(x, fx.Float32(0.0))) + lg
     return fx.Float32(fmath.sqrt(sp))
 
 
-@traced
+@flyc.jit
 def stage_hash(c, t):
     """Row t of a hash layer on wave 0: the table's six experts, renormalized; shared 1 / scale."""
     lane, wave = c["lane"], c["wave"]
@@ -441,7 +447,7 @@ def stage_hash(c, t):
 # ---------------------------------------------------------------- consumers
 
 
-@traced
+@flyc.jit
 def load_route_table(c, ids_lds, w_lds, copy=0):
     """Every row's 7 picks from ``route`` into LDS (a thread a pick): ``ids_lds[t * 7 + k]``
     (Int32) and ``w_lds[t * 7 + k]`` (Float32), then a CTA barrier. ``copy``: which of the

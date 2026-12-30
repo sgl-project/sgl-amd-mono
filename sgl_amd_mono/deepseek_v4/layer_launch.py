@@ -2402,8 +2402,11 @@ class LayerForward:
                     rows = named.get("hidden_states", given[0] if given else None)
                     if isinstance(rows, torch.Tensor):
                         self._ref_x = rows.detach().clone()
-                except Exception:  # noqa: BLE001 (a log's read: never the forward's)
-                    pass
+                except Exception as exc:  # noqa: BLE001 (diagnostic capture must not break forward)
+                    logger.warning(
+                        "monokernel check: failed to capture reference MoE inputs: %s",
+                        exc,
+                    )
                 return sglang(*given, **named)
 
             return forward

@@ -10,13 +10,12 @@ puts it in LDS; every wave takes it from LDS after a CTA barrier, which is right
     ep = XE.read_epoch(load_word, tid, slot_ptr, on_read=lambda v: <thread 0's mark>)
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
 
-from .compat import traced
 
-
-@traced
+@flyc.jit
 def _publish(load_word, tid, slot_ptr, on_read):
     if tid == 0:
         v = load_word()

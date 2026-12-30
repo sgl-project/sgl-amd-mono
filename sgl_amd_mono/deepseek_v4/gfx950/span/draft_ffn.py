@@ -32,7 +32,6 @@ from sgl_amd_mono.common.sync import Mailbox, sreg
 from ..stages import allreduce as A
 from ..stages import rank_epoch as XE
 from ..stages import route as R
-from ..stages.compat import traced
 from . import experts_wide as F
 from . import fault as FI
 
@@ -74,7 +73,7 @@ def peer_geometry(S, tp=8):
     return half, 0, 2 * half
 
 
-@traced
+@flyc.jit
 def route_part(rcx, bid, sel):
     """CTAs 0 .. 167: a gate GEMV task each (its gate rows issued first); CTAs 168 .. 181: row bid - 168's picks
     (they wait on the GEMV tasks' partial logits)."""
@@ -90,7 +89,7 @@ def route_part(rcx, bid, sel):
                 R.stage_topk8(rcx, t, sel)
 
 
-@traced
+@flyc.jit
 def sum_tail(c, ow, out, scale):
     """Block ``bid`` (< 224) of this rank's partial (LDS ``ow`` [t][16 words]) through the two-shot sum -> ``out``
     (threads 0 .. 4 S - 1: row tid // 4, oct tid % 4). ``scale`` (a hash layer): this rank's bf16 partial times it,
@@ -130,7 +129,7 @@ def sum_tail(c, ow, out, scale):
             )
 
 
-@traced
+@flyc.jit
 def arrive(tid, epoch, ep):
     """The launch's last CTA to get here re-arms the count and moves the epoch on (nobody waits)."""
     if tid == 0:

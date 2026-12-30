@@ -57,11 +57,6 @@ from sgl_amd_mono.common.ops import (
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources
 from sgl_amd_mono.common.sync import _spin
 
-try:  # the image's base (FlyDSL 0.3): helpers are AST-rewritten by ``traced``
-    from sgl_amd_mono.common.ops import traced
-except ImportError:  # the latest base (FlyDSL 0.5): ``flyc.jit`` traces device helpers
-    traced = flyc.jit
-
 _STREAM = fx.Stream(None)
 
 # ---------------------------------------------------------------- shapes (TP8 rank)
@@ -198,7 +193,7 @@ def stamp(c, k):
         _stamp(c, k)
 
 
-@traced
+@flyc.jit
 def _stamp(c, k):
     t = guard.clock()
     if c["tid"] == 0:
@@ -401,7 +396,7 @@ def a_mfmas(c, ld, cs):
     return accs
 
 
-@traced
+@flyc.jit
 def a_store(c, ld, accs, tagged):
     """The 8 heads' partial sums -> LDS -> summed in head order -> bf16 o rows (plain, or as
     tagged pairs)."""
@@ -601,7 +596,7 @@ def b_compute(c, xs, ws_tiles):
     return tots
 
 
-@traced
+@flyc.jit
 def b_store(c, tiles, lives, tots):
     """The waves' partial sums -> LDS -> summed in wave order -> bf16 partial rows."""
     S, NT = c["S"], c["NT"]
@@ -814,7 +809,7 @@ def wait_units(c):
     _spin(load_all, lambda v: v[1] != tag)
 
 
-@traced
+@flyc.jit
 def raise_flag(c, u):
     if c["tid"] == 0:
         bo.buffer_store(
@@ -825,7 +820,7 @@ def raise_flag(c, u):
         )
 
 
-@traced
+@flyc.jit
 def run_fused(c):
     tid, bid = c["tid"], c["bid"]
     stamp(c, 0)
@@ -1019,7 +1014,7 @@ def wob_stage(c, b):
     wob_to_lds(c, tots)
 
 
-@traced
+@flyc.jit
 def b_ar(c):
     """After ``wob_stage``: push the CTA's block (the two-shot sentinel), owner sum, gather -> attn_out."""
     from . import allreduce as AR
@@ -1041,7 +1036,7 @@ def b_ar(c):
         )
 
 
-@traced
+@flyc.jit
 def bar_work(c, sym, peers, rank, ep, half, sent_off):
     from . import allreduce as AR
 
@@ -1053,7 +1048,7 @@ def bar_work(c, sym, peers, rank, ep, half, sent_off):
     stamp(c, 5)
 
 
-@traced
+@flyc.jit
 def epoch_end_dev(c, epoch, ep):
     """``common.epoch.epoch_end`` whose epoch store is device scope (sc1), as the next launch reads it."""
     from sgl_amd_mono.common.epoch import EPOCH_MARKS, spin_until
