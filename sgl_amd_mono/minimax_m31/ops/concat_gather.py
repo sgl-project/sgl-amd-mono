@@ -254,8 +254,6 @@ class ConcatLinearComm:
     def __call__(self, taps, out=None):
         from .concat_linear import MAX_ROWS
 
-        if reason := self.blocker(taps, out):
-            raise ValueError(reason)
         if out is None:
             out = taps[0].new_empty(taps[0].shape)
         rows = out.size(0)

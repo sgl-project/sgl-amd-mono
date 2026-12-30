@@ -204,8 +204,6 @@ class IndexPool:
         return None
 
     def __call__(self, req_to_token, request_ids, lengths, bound):
-        if reason := self.blocker(req_to_token, request_ids, lengths, bound):
-            raise ValueError(reason)
         return IndexStep(self, req_to_token, request_ids, lengths, bound)
 
     def warm_up(self):

@@ -124,7 +124,7 @@ def packed_disable_reasons(cfg):
     if envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static" or cfg.speculative_adaptive:
         reasons.append("requires static verification")
     if os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE").upper() != "NONE":
-        # The ROCm image exports INT8. SGLang picks INT4 when it is unset.
+        # The ROCm image exports INT8. SGLang has already set INT4 here if it was unset.
         reasons.append("requires ROCM_QUICK_REDUCE_QUANTIZATION=NONE")
     if (
         cfg.enable_layernorm_sp

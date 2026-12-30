@@ -145,19 +145,6 @@ def draft_prefix_stage1(
     balanced: bool = False,
 ) -> None:
     """Launch gfx950 FlyDSL FP8 draft prefix attention Stage 1 into ``att_out`` / ``att_lse``."""
-    if (
-        qo_indptr.dtype != torch.int64
-        or kv_indptr.dtype != torch.int32
-        or kv_indices.dtype != torch.int64
-        or q_extend.dtype != torch.bfloat16
-        or q_extend.ndim != 3
-        or q_extend.shape[1] != 16
-        or q_extend.shape[2] != 128
-    ):
-        raise ValueError(
-            f"Unsupported draft_prefix_gqa16_d128 operands: q={tuple(q_extend.shape)}/{q_extend.dtype}, "
-            f"qo={qo_indptr.dtype}, kv={kv_indptr.dtype}, idx={kv_indices.dtype}"
-        )
     exe = compile_stage1(int(waves_per_eu), int(sliding_window_size), bool(balanced))
     run_compiled(
         exe,
@@ -189,31 +176,6 @@ def draft_prefix_stage1(
 
 
 class DraftVerify:
-    def warm_up(self):
-        compile_stage1(2, 4096, True)
-        for rows in (1, 2, 4):
-            compile_stage2_combine(rows, 2, True, True)
-
-    def blocker(self, **kwargs):
-        fields = (
-            "q_extend",
-            "k_buffer",
-            "v_buffer",
-            "qo_indptr",
-            "kv_indptr",
-            "kv_indices",
-            "sliding_window_size",
-            "k_scale",
-            "v_scale",
-            "l_ext",
-            "l_pad",
-        )
-        _, reason = can_serve(
-            bs=kwargs["qo_indptr"].numel() - 1,
-            **{name: kwargs[name] for name in fields},
-        )
-        return reason or None
-
     def __call__(
         self,
         *,

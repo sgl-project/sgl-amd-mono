@@ -37,14 +37,11 @@ class Logits(LogitsProcessor):
         self, hidden_states, lm_head, embedding_bias=None, *, out=None
     ):
         head = getattr(lm_head, "_m31_head", None)
-        if (
-            embedding_bias is None
-            and head is not None
-            and head.blocker(hidden_states) is None
-        ):
-            if out is not None and head.blocker(hidden_states, out=out) is not None:
-                out = None
-            return head(hidden_states, out=out)
+        if embedding_bias is None and head is not None:
+            if head.blocker(hidden_states, out=out) is None:
+                return head(hidden_states, out=out)
+            if out is not None and head.blocker(hidden_states) is None:
+                return head(hidden_states)
         return super()._compute_lm_head(hidden_states, lm_head, embedding_bias, out=out)
 
 

@@ -22,7 +22,6 @@ def wrap(runner, backend):
             "packed draft attention requires the gfx950 MiniMax Triton backend"
         )
     op = prepare(draft_verify.prepare)
-    op.warm_up()
     backend.verify_mla_draft_fwd = torch.compiler.disable(partial(_verify, op))
     return backend
 

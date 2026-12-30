@@ -259,17 +259,6 @@ def _fused_large_run(
     )
 
 
-def warmup_sglang(device: torch.device) -> None:
-    """Eagerly initialize counter pool and compile all SGLang row-major fused/reduce launchers."""
-    _counters(device)
-    for rows in (8, 16, 32, 48, 64, 144, 192):
-        _fused_launcher(rows)
-    for tp, sk in ((1, 3), (2, 2), (1, 2)):
-        _reduce_launcher(tp, sk)
-    for row in QKV_FUSED_LARGE:
-        _fused_large_launcher(*row.config)
-
-
 def _try_insert(
     activation: torch.Tensor,
     activation_scale: torch.Tensor,
@@ -345,9 +334,8 @@ class QkvInsert:
         self.unit = torch.ones(1, device=cos_sin.device, dtype=torch.float32)
 
     def warm_up(self):
-        warmup_sglang(self.trig.device)
-        qkv_insert_kernel.compile_writer(True)
-        qkv_insert_kernel.compile_writer(False)
+        """Zero the counters outside graph capture. Each kernel compiles on its first call."""
+        _counters(self.trig.device)
 
     @staticmethod
     def _pages(caches):
