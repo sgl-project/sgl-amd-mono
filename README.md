@@ -45,10 +45,12 @@ on request.
 
 ## Installation
 
-Use SGLang's ROCm image, which provides SGLang, FlyDSL and AITER. The package
-needs an SGLang with the monokernel plugin interface
-(`sglang.kernels.plugin_kernels.amd`); the DeepSeek-V4.1-Flash step glue also
-builds HIP C++ at first use, so it needs `hipcc` and `ninja`. Then:
+Use SGLang's ROCm image (`rocm/sgl-dev:v1.0.1-rocm10-mi35x-20261230` or newer),
+which provides SGLang, FlyDSL and AITER. The package needs an SGLang with the
+monokernel plugin interface (`sglang.kernels.plugin_kernels.amd`) and
+`sgl-project/sglang#63026` (preserves exact `cuda_graph_bs` sizes under
+`--disable-cuda-graph-padding`, e.g. for Kimi-K3.1); the DeepSeek-V4.1-Flash
+step glue also builds HIP C++ at first use, so it needs `hipcc` and `ninja`. Then:
 
 ```bash
 git clone https://github.com/sgl-project/sgl-amd-mono.git

@@ -78,3 +78,22 @@ def test_rejects_ambiguous_duplicate_definition_names(tmp_path):
     target.write_text(source, encoding="utf-8")
     with pytest.raises(ValueError, match="multiple definitions"):
         ast_drift.ast_digest("srt/models/m.py", "M.forward", root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "rebind_source",
+    [
+        "class M:\n    def forward(self, x):\n        return x\n    forward = lambda self, x: x + 1\n",
+        "class M:\n    def forward(self, x):\n        return x\nM.forward = lambda self, x: x + 1\n",
+        'class M:\n    def forward(self, x):\n        return x\nsetattr(M, "forward", lambda self, x: x + 1)\n',
+        "class M:\n    if True:\n        def forward(self, x):\n            return x\n",
+    ],
+    ids=["class_body_assign", "attr_assign", "setattr", "conditional_def"],
+)
+def test_rejects_reassigned_or_conditional_forward_binding(tmp_path, rebind_source):
+    """Reassigning Class.forward must fail drift checks instead of hashing the stale def."""
+    target = tmp_path / "srt/models/rebound.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(rebind_source, encoding="utf-8")
+    with pytest.raises(ValueError, match="reassigns"):
+        ast_drift.ast_digest("srt/models/rebound.py", "M.forward", root=tmp_path)
