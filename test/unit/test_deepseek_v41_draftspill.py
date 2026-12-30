@@ -4,7 +4,7 @@
 
 - draft_noah / target_noah compile the draft / target launch with LLVM's amdgpu-anti-hints off (FlyDSL 0.5.5's
   LLVM turns them on, and the 256-VGPR step then spills more);
-- both are on at TP8, and draft_noah at TP4 (TP_DEFAULTS); each is absent from every build's key when off, keyed once when
+- both are on at TP4 and TP8 (TP_DEFAULTS); each is absent from every build's key when off, keyed once when
   set, and changes only the launch it names; off, the launch's LLVM options are the parent's."""
 
 import pytest
@@ -38,13 +38,12 @@ def test_per_tp_defaults():
     for part in ("target", "draft"):
         p4 = WP.resolve(TR, 5, part=part, env={}, tp=4)
         p8 = WP.resolve(TR, 5, part=part, env={}, tp=8)
-        assert p4.draft_noah and not p4.target_noah
+        assert p4.draft_noah and p4.target_noah
         assert p8.draft_noah and p8.target_noah
     assert "unroll_amdgpu" not in WP.KNOB
-    for k in _keys(tp=4).values():
-        assert set(dict(k)) & set(KNOBS) == {"draft_noah"}
-    for k in _keys(tp=8).values():
-        assert {"draft_noah", "target_noah"} <= set(dict(k))
+    for tp in (4, 8):
+        for k in _keys(tp=tp).values():
+            assert {"draft_noah", "target_noah"} <= set(dict(k))
 
 
 @pytest.mark.parametrize("tr", WP.SERVED)
@@ -91,16 +90,13 @@ def test_the_options_are_llvm_options_of_this_flydsl():
 
 
 def test_build_log_text():
-    p = dict(WP.params_from(tp=4), draft_noah=False)
+    p = dict(WP.params_from(tp=4), draft_noah=False, target_noah=False)
     assert RN.llvm_knobs_text(p) == ""
-    assert (
-        RN.llvm_knobs_text(WP.params_from(tp=4))
-        == ", LLVM anti-hints off for the draft"
-    )
-    assert (
-        RN.llvm_knobs_text(WP.params_from(tp=8))
-        == ", LLVM anti-hints off for the draft and target"
-    )
+    for tp in (4, 8):
+        assert (
+            RN.llvm_knobs_text(WP.params_from(tp=tp))
+            == ", LLVM anti-hints off for the draft and target"
+        )
     assert (
         RN.llvm_knobs_text(dict(p, draft_noah=True))
         == ", LLVM anti-hints off for the draft"

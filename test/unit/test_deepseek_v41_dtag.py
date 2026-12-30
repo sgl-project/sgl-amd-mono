@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""D -> E4 hand-off by tags of the gfx1250 step kernel (plan/width_plan.py dtag): on at TP8, off at TP4 (TP_DEFAULTS), absent
+"""D -> E4 hand-off by tags of the gfx1250 step kernel (plan/width_plan.py dtag): on at TP4 and TP8 (TP_DEFAULTS), absent
 from every build's key when off, its gate (one-pass widths of <= 8 rows, target and draft), and the layout it relies on. It
 moves D's MXFP8 output from o8 / os into tagged ypart regions: every byte E4's WMMA reads and every scale dword it reads must
 be the byte / code D wrote for the same (row, head, dim) in o8 / os, so E4's inputs, and with its unchanged WMMA order and
@@ -34,9 +34,11 @@ def _keyed(tp):
 
 def test_dtag_per_tp_and_keyed_only_when_on():
     for part in ("target", "draft"):
-        assert _plan(4, part).dtag is False
-        assert _plan(8, part).dtag is True
-    assert "dtag" not in _keyed(4) and "dtag" in _keyed(8)
+        for tp in (4, 8):
+            assert _plan(tp, part).dtag is True
+            off = _plan(tp, part, over=dict(dtag=False))
+            assert off.dtag is False and "dtag" not in {name for name, _ in off.key()}
+    assert "dtag" in _keyed(4) and "dtag" in _keyed(8)
 
 
 def _kw(rows, tp, e4a=False):
@@ -46,8 +48,8 @@ def _kw(rows, tp, e4a=False):
 
 @pytest.mark.parametrize("rows", [5, 6, 8])
 def test_dtag_gate_one_pass_narrow(rows):
-    assert _kw(rows, 8) == dict(dtagr=1)
-    assert _kw(rows, 4) == {}
+    for tp in (4, 8):
+        assert _kw(rows, tp) == dict(dtagr=1)
     assert _kw(rows, 8, e4a=True) == {}  # E4's both-forms build: not covered
 
 

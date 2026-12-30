@@ -166,6 +166,8 @@ KNOBS = (
          note="sample_once_p's entry in one load round trip (logits / q row as b128 vectors issued before the LDS stores; nucl by one fold) at these step target TRs; (): off"),
     Knob("psf_split", "param", None, 2, _int_or(2), "nondef", keydef=0, origin="post-split-impl d2b", owner="post-split-impl / tr72..96 (+ band-mid 66)",
          note="d2b postsplit of the FFN post (tp3_sum -> pflag): owner helpers take its odd passes, target TR >= psf_min (psf_min, default 66; default 0: off, unchanged). 1: compiled in with BOTH paths, the lflags switch 61 (psfsw, default on) picks at run time; 2: compiled in as the only path (bit 61 ignored, no second copy: the delivery form)"),
+    Knob("ps_w", "param", None, (), _set, "nondef", keydef=(), origin="tp4-speed", owner="band-narrow / band-mid-36-66",
+         note="(per TP, TP_DEFAULTS) d2 postsplit of the attention post also at these target TRs below 66, where the d2b split (postsplitf) is on: y1 / y2 sit at LDS 8192 there, past the helpers' scratch; (): off"),
     Knob("ps_split_dmin", "param", None, 97, _int(97), "nondef", keydef=97, origin="draft-owner", owner="draft-owner / tr78..96",
          note="d2 postsplit on the DRAFT layers where trd >= this (and trd >= 65: Y2LF(trd) >= 8192, the helpers' scratch); 97: off at every width"),
     Knob("smpn_w", "param", None, (), _set, "nondef", keydef=(), origin="sample-tail", owner="sample-tail / TR owners",
@@ -192,6 +194,8 @@ KNOBS = (
          note="lflags switches folded to constants ON (delivery: \"1\" = every CNC bit); keyed as (1 << bit, ...)"),
     Knob("rpc3_1p", "param", None, True, _eq1, "nondef", keydef=False, origin="c0e6a5423", owner="band-mid-36-66",
          note="D one pass with RPC 3 at 30 < rows <= 42"),
+    Knob("rpc1_max", "param", None, 8, _int_or(8), "nondef", keydef=8, origin="tp4-speed", owner="band-narrow",
+         note="(per TP, TP_DEFAULTS) D with one row a row cluster (RPC 1) up to this many rows, 8..15, both segments by their own rows: one pass, a cluster a row (12 rows: 192 D CTAs, not 96 with two rows each)"),
     Knob("aprime_max", "param", None, 0, _int_or(0), "nondef", keydef=0, origin="c1433d911", owner="integrate-hangfix / TR owners",
          note="starve (a') form of recv_owner's arrival wait (other waves read the 4 flags once, LDS tag on a miss; no per-layer barrier) at the segment's rows <= this; else (a)'s bar_lds. Both forms hang-free (one global poller a CTA)"),
     Knob("stopcold", "param", None, True, _eq1, "nondef", keydef=False, origin="integrate-hangfix stk5 (STOP audit)", owner="integrate-hangfix",
@@ -375,8 +379,13 @@ KNOBS = (
 )
 # The knob values that differ by TP: the c1 setup of each TP. A knob not named here takes its Knob default at both.
 TP_DEFAULTS = {
-    4: dict(draft_noah=True),   # with iod on, the 6-row draft spills 144 B a lane under the anti-hints and 12 B without them (72 B with iod off)
-    8: dict(pollsw=3, draft_noah=True, target_noah=True, xlamp=True, tkpr=True, rasm=True, rpollth=150, dtag=True),
+    # draft_noah: with iod on, the 6-row draft spills 144 B a lane under the anti-hints and 12 B without them (72 B with iod off)
+    # idxrs_min, wtp_min, rpc1_max, psf_min, ps_w: the target launch 1-6 % shorter at 12..60 rows, 6 rows as before (measured at both;
+    # the rank split needs a request a rank: 4 at TP4, 8 at TP8)
+    # target_noah, dtag at TP4: 2-10 % shorter at 36..96 rows (fewer spills; 24 rows -2 %, 30 rows 0 .. +1.5 %), 6 rows -1 % (dtag)
+    4: dict(draft_noah=True, target_noah=True, dtag=True, idxrs_min=24, wtp_min=24, rpc1_max=12, psf_min=36, ps_w=(36, 42, 48, 54, 60)),
+    8: dict(pollsw=3, draft_noah=True, target_noah=True, xlamp=True, tkpr=True, rasm=True, rpollth=150, dtag=True,
+            idxrs_min=48, wtp_min=24, rpc1_max=12, psf_min=36, ps_w=(36, 42, 48, 54, 60)),
 }
 
 
@@ -471,11 +480,12 @@ def wg_tp8p(rows, v):
     return (v & TP8P_WON) if rows <= TP8P_WON_ROWS else 0
 
 
-def rpc(rows, rpc3_1p):
-    """attention._rpc: 1 up to 8 rows, 2 up to 64, 3 past; rpc3_1p (default ON) gives 3 at 30 < rows <= RPC3_1P_MAX."""
+def rpc(rows, rpc3_1p, rpc1_max=8):
+    """attention._rpc: 1 up to rpc1_max (8) rows, 2 up to 64, 3 past; rpc3_1p (default ON) gives 3 at 30 < rows <= RPC3_1P_MAX.
+    The two-pass gates (d1m / d1e / d1p: more than 16 row clusters) do not depend on rpc1_max <= 15."""
     if wg_rpc3_1p(rows, TARGET, rpc3_1p):   # (attention._rpc: either segment, by its rows)
         return 3
-    return 1 if rows <= 8 else 2 if rows <= 64 else 3
+    return 1 if rows <= rpc1_max else 2 if rows <= 64 else 3
 
 
 # ---------------------------------------------------------------------------------------------- the named width predicates
@@ -720,6 +730,7 @@ class DGeom:
     d1p_rows: tuple = ()
     d1e: bool = False      # (attn-d-onepass d1e) the early pass-0 merge (the ids region doubles, kvl1)
     d1m: bool = False      # (attn-d-onepass d1m) pass-0 merges by pass-1-idle CTAs (its flag region in plog_map)
+    rpc1_max: int = 8      # one row a row cluster up to these rows (<= 15: one pass; smaller than the DGEOM_ALL maximum everywhere)
 
 
 D1P_CANDIDATES = ((97, ()), (97, (54, 60, 65, 70, 75, 80)), (48, ()))   # (d1p) off, the candidate row set, d1p_min=48
@@ -888,11 +899,12 @@ def _seg(seg, TR, rows, p, moe_ids, proc):
         mts_a=m > 3, mts_c=m > 3, iqmts=m > 3, e4m=m > 1,
         drflag=(not tgt) and mcnt_on(TR) and rows > 8,
         dmid=(not tgt) and ud and mcnt_on(TR),
-        rpc=rpc(rows, p["rpc3_1p"]), mixsplit=rows >= 18,
+        rpc=rpc(rows, p["rpc3_1p"], p["rpc1_max"]), mixsplit=rows >= 18,
         sggc3=tgt and rows > 32,
         sgdrf=wg_sgdrf(rows, seg, TR, p["sgdrf_max"]) and ud,
         mx0all=wg_mx0all(rows, seg, p["mx0w"]),
-        postsplit=wg_postsplit(rows, seg, p["ps_split"], p["ps_split_dmin"]) and ids,
+        postsplit=(wg_postsplit(rows, seg, p["ps_split"], p["ps_split_dmin"])
+                   or (tgt and rows in p["ps_w"] and wg_postsplitf(rows, seg, p["psf_split"], p["psf_min"], p["tp8p"]))) and ids,
         postsplitf=wg_postsplitf(rows, seg, p["psf_split"], p["psf_min"], p["tp8p"]),
         tp8p=wg_tp8p(rows, int(p["tp8p"])),
         cblds=wg_cblds(rows, seg, p["cb_lds"]),
@@ -1079,6 +1091,7 @@ class WidthPlan:
     dtag: bool                    # (tp8-dtag) D -> E4 by tagged regions in ypart (no o8 / os, no dflag)
     dycnt: int                    # (cN c1s1 S1) the DY arrival counters (0 off, 1 on)
     midlane: int                  # (cN c1s1 S1b) the MID rows: one counter wait a staging + LDS broadcast + one-lane re-read (0 off, 1 on)
+    ps_w: tuple                   # the attention post's d2 split at these target TRs too (with postsplitf)
     hppcnt: int                   # (cN c1s1 S2) hpp2 on the C arrival counter (0 off, 1 on)
     rxlane: int                   # (cN c1s1 S3) recv_owner's one-lane re-read (0 off, 1 on)
     tklane: bool                  # (cN C1-1) the top-k hand-off: one lane on the copy's arrival counter, then one read of the picks
@@ -1097,6 +1110,7 @@ class WidthPlan:
     xhb_tmin: int                 # (cN-stk11-xht) the same on the target's last layer from these target rows (97: off)
     xhb_early: bool               # (cN-stk11-xht) chunk 0's loads before the part2 / rsq phase
     rpc3_1p: bool                 # (build parameters, were import-time process constants) D one pass at RPC 3, 30 < rows <= 42
+    rpc1_max: int                 # D with one row a row cluster up to these rows (DGeom)
     d1w: bool                     # (band-mid R6) D softmax max in one wave (SegPlan.d1w)
     d1p_min: int                  # (attn-d-onepass) d1p from these rows up (DGeom)
     d1p_rows: tuple               # (attn-d-onepass) d1p at these rows (DGeom)
@@ -1148,7 +1162,7 @@ class WidthPlan:
     @property
     def dg(self):
         """D's geometry knobs of this build (DGeom)."""
-        return DGeom(rpc3_1p=self.rpc3_1p, d1p_min=self.d1p_min, d1p_rows=tuple(self.d1p_rows), d1m=bool(self.d1m), d1e=bool(self.d1e))
+        return DGeom(rpc3_1p=self.rpc3_1p, d1p_min=self.d1p_min, d1p_rows=tuple(self.d1p_rows), d1m=bool(self.d1m), d1e=bool(self.d1e), rpc1_max=self.rpc1_max)
 
     def cnc_bits(self):
         """cn_const as lflags bit values (the kernel's lfl(): ON as a constant)."""
@@ -1206,7 +1220,7 @@ def params_from(tp=None, **given) -> dict:
     for n in PARAM_NAMES:
         if given.get(n) is not None:
             v = given[n]
-            p[n] = (parse_cn_const(v) if n == "cn_const" else tuple(v) if n in ("mx0w", "e4pf_w", "e4qp_w", "apcnt_w", "smpv_w", "smpn_w", "smpd_w", "d1p_rows", "ctxks_w") else
+            p[n] = (parse_cn_const(v) if n == "cn_const" else tuple(v) if n in ("mx0w", "e4pf_w", "e4qp_w", "apcnt_w", "smpv_w", "smpn_w", "smpd_w", "d1p_rows", "ctxks_w", "ps_w") else
                     bool(v) if isinstance(KNOB[n].default, bool) else int(v))
     return p
 
@@ -1218,6 +1232,7 @@ def resolve(TR, trd=None, part="all", ndr=3, moe_ids="ids", env=None, over=None,
     for n, v in (over or {}).items():
         assert n in p, ("over: not a build parameter", n)
         p[n] = v
+    assert 8 <= p["rpc1_max"] <= 15, ("rpc1_max: 8 .. 15 rows (one pass)", p["rpc1_max"])
     assert 0 <= p["rpollth"] <= 160, ("rpollth: an owner count 0 (off) .. 160", p["rpollth"])
     e = os.environ if env is None else env
     trd = TR if trd is None else trd

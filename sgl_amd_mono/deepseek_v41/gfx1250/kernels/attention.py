@@ -227,10 +227,10 @@ def wg_d1e(rows, seg, dg):
 
 
 def _rpc(TR, dg):
-    """Rows a D row cluster (TR = the build's row count: the target's, or the draft's TRD). 1 up to 8 rows (c1), 2 up to 64 (ncl <= 32: at most two passes of 16
+    """Rows a D row cluster (TR = the build's row count: the target's, or the draft's TRD). 1 up to 8 rows (c1; dg.rpc1_max), 2 up to 64 (ncl <= 32: at most two passes of 16
     clusters: the validated structure), 3 past 64 (ncl 22..32, still two passes; QV 48 = 3 x HPAD; D's LDS 285,552 B, 9.4 KB under RKEEP: lds_map asserts it).
     The RPC 3 code is ADDITIVE (second RoPE / quantize round under const_expr): for TR <= 64 the traced code is the old code, op for op."""
-    return WP.rpc(TR, dg.rpc3_1p)   # (width plan: rpc3_1p at 30 < rows <= 42, else 1 / 2 / 3 at <= 8 / <= 64 / past)
+    return WP.rpc(TR, dg.rpc3_1p, dg.rpc1_max)   # (width plan: rpc3_1p at 30 < rows <= 42, else 1 / 2 / 3 at <= 8 / <= 64 / past)
 
 
 def smem_layout(TR, dg):

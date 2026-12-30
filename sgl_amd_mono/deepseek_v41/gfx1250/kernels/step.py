@@ -614,7 +614,8 @@ def _psf_check(E, TR, flo):
 def _ps_check(E, TR, flo):
     """(band-wide d2 postsplit; plain python, build time) the split's LDS tag words stay below the helper-word area."""
     assert flo + FS.PS_TAG(TR) + 64 <= E["HWOFF"], ("postsplit tag words past HWOFF", TR, flo + FS.PS_TAG(TR), E["HWOFF"])
-    assert Y2LF(TR) >= 8192, ("postsplit: the helpers' LDS scratch (to 8192) runs into y2", TR, Y2LF(TR))   # (draft-owner: the draft's rows too)
+    y2 = _y2lf(E, TR, E.get("DRS", False))   # (ps_w: 8192 where the d2b split is on)
+    assert y2 >= 8192, ("postsplit: the helpers' LDS scratch (to 8192) runs into y2", TR, y2)   # (draft-owner: the draft's rows too)
 
 
 
