@@ -16,6 +16,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sgl_amd_mono import _model_forward_api
 
 from .settings import (
+    ARCHITECTURES,
     allows_packed_kv,
     is_supported_checkpoint,
     packed_disable_reasons,
@@ -404,11 +405,7 @@ def register_hooks():
     @plugin_hook("sglang.srt.model_loader.loader.get_model_architecture")
     def select(result, model_config):
         cls, name = result
-        if name not in {
-            "MiniMaxM3SparseForConditionalGeneration",
-            "MiniMaxM3SparseForCausalLM",
-            "DSparkMiniMaxDraftModel",
-        }:
+        if name not in ARCHITECTURES | {"DSparkMiniMaxDraftModel"}:
             return result
         return model_class(cls, draft=model_config.is_draft_model), name
 

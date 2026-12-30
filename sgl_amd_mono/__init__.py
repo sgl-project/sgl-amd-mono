@@ -172,9 +172,14 @@ def _register_model_forward() -> None:
     if not _FORWARD_HOOK_INSTALLED:
         from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 
-        from .minimax_m31.serving.settings import resolve_defaults
+        from .minimax_m31.serving import settings
 
-        register_resolution_hook("handle_model_specific_adjustments")(resolve_defaults)
+        register_resolution_hook("handle_cuda_graph_config")(
+            settings.resolve_graph_defaults
+        )
+        register_resolution_hook("handle_model_specific_adjustments")(
+            settings.resolve_defaults
+        )
         _FORWARD_HOOK_INSTALLED = True
 
 

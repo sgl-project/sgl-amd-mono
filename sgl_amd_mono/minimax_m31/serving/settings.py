@@ -12,6 +12,11 @@ SGLANG_READS = {
     "srt/arg_groups/model_overrides/minimax_m3_hip.py": ("is_m31_quark_export",),
 }
 
+ARCHITECTURES = {
+    "MiniMaxM3SparseForConditionalGeneration",
+    "MiniMaxM3SparseForCausalLM",
+}
+
 
 def is_supported_checkpoint(hf_config):
     """AMD's Quark export, or MiniMax's own checkpoint with NVFP4 experts."""
@@ -35,33 +40,45 @@ def allows_packed_kv():
     return envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower() == "auto"
 
 
+def _serves(server_args, cfg):
+    """Whether this launch runs the packed M3.1 forward with DSpark."""
+    if cfg.model_forward_backend != "mono" or cfg.speculative_algorithm != "DSPARK":
+        return False
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+
+    hf = model_config_of(server_args).hf_config
+    return (
+        bool(ARCHITECTURES.intersection(hf.architectures or ()))
+        and is_supported_checkpoint(hf)
+        and allows_packed_kv()
+    )
+
+
+def resolve_graph_defaults(server_args, previous):
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
+
+    cfg = resolving_view(server_args)
+    if cfg.cuda_graph_max_bs_prefill is None and _serves(server_args, cfg):
+        # Sequence-parallel prefill starts at 4096 rows and never runs inside a graph.
+        declare_resolution(
+            server_args, "handle_cuda_graph_config", cuda_graph_max_bs_prefill=2048
+        )
+    previous(server_args)
+
+
 def resolve_defaults(server_args, previous):
     from sglang.srt.arg_groups.model_override_base import resolving_view
 
     cfg = resolving_view(server_args)
-    if cfg.model_forward_backend == "mono" and cfg.speculative_algorithm == "DSPARK":
-        from sglang.srt.arg_groups.model_override_base import model_config_of
-        from sglang.srt.environ import envs
-
-        hf = model_config_of(server_args).hf_config
-        if (
-            any(
-                arch
-                in {
-                    "MiniMaxM3SparseForConditionalGeneration",
-                    "MiniMaxM3SparseForCausalLM",
-                }
-                for arch in (hf.architectures or ())
-            )
-            and is_supported_checkpoint(hf)
-            and allows_packed_kv()
-        ):
-            _packed_defaults(server_args, cfg, envs)
+    if _serves(server_args, cfg):
+        _packed_defaults(server_args, cfg)
     previous(server_args)
 
 
-def _packed_defaults(server_args, cfg, envs):
+def _packed_defaults(server_args, cfg):
     from sglang.srt.arg_groups.overrides import declare_resolution
+    from sglang.srt.environ import envs
 
     defaults = {}
     if cfg.page_size is None:

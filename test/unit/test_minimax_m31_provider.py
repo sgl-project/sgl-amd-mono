@@ -73,6 +73,31 @@ def test_supported_checkpoints(quantization, supported):
     assert is_supported_checkpoint(config) is supported
 
 
+@pytest.mark.parametrize("chosen", [None, 4096])
+def test_long_prefills_stay_out_of_the_graphs(monkeypatch, chosen):
+    from sglang.srt.arg_groups import model_override_base
+
+    from sgl_amd_mono.minimax_m31.serving import settings
+
+    hf = SimpleNamespace(
+        architectures=["MiniMaxM3SparseForConditionalGeneration"],
+        quantization_config=MXFP8 | NVFP4_EXPERTS,
+    )
+    monkeypatch.setattr(
+        model_override_base, "model_config_of", lambda _: SimpleNamespace(hf_config=hf)
+    )
+    for backend, expected in (("mono", chosen or 2048), (None, chosen)):
+        args = SimpleNamespace(
+            model_forward_backend=backend,
+            speculative_algorithm="DSPARK",
+            cuda_graph_max_bs_prefill=chosen,
+        )
+        seen = []
+        settings.resolve_graph_defaults(args, seen.append)
+        view = model_override_base.resolving_view(args)
+        assert view.cuda_graph_max_bs_prefill == expected and seen == [args]
+
+
 def test_packed_kv_follows_the_loader_and_keeps_sglangs_answer(hooks, monkeypatch):
     from sgl_amd_mono.minimax_m31.serving import forward
 
