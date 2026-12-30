@@ -108,26 +108,21 @@ def _install_monokernel_resolution_hook() -> None:
     except ImportError:
         return
 
-    def _make_scope_hook(hook_name: str):
-        def _scope_resolving_cfg(
-            server_args: ServerArgsView, previous: Callable[[ServerArgsView], None]
-        ) -> None:
-            from sgl_amd_mono.kimi_k31.resolution import preserve_exact_decode_graphs
-
-            cfg = cast("ServerArgsView", resolving_view(server_args))
-            cfg_token = _RESOLVING_CFG.set(cfg)
-            try:
-                with preserve_exact_decode_graphs(server_args, cfg, hook_name):
-                    previous(server_args)
-            finally:
-                _RESOLVING_CFG.reset(cfg_token)
-
-        return _scope_resolving_cfg
+    def _scope_resolving_cfg(
+        server_args: ServerArgsView, previous: Callable[[ServerArgsView], None]
+    ) -> None:
+        cfg_token = _RESOLVING_CFG.set(
+            cast("ServerArgsView", resolving_view(server_args))
+        )
+        try:
+            previous(server_args)
+        finally:
+            _RESOLVING_CFG.reset(cfg_token)
 
     # SGLang renamed handle_amd_monokernel -> handle_monokernel in #46625.
     for hook_name in ("handle_monokernel", "handle_amd_monokernel"):
         try:
-            register_resolution_hook(hook_name)(_make_scope_hook(hook_name))
+            register_resolution_hook(hook_name)(_scope_resolving_cfg)
             _MONOKERNEL_HOOK_INSTALLED = True
             return
         except ValueError:
