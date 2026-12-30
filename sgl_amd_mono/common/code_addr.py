@@ -1,42 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device address and size of a loaded GPU kernel's code, by symbol name, through ROCr's loader extension
-(each loaded code object kept in memory: its ELF symbol table + the load delta). The layer launch's code
-prefetch reads its table (layer.prefetch_code)."""
+"""Device address and size of loaded GPU kernels via ROCr's loader extension.
+
+Reads each in-memory agent code object's ELF symbol table plus its ROCr load
+delta so layer launches can prefetch kernel code.
+"""
+
+from __future__ import annotations
 
 import ctypes
+import functools
 import struct
 
-_hsa = ctypes.CDLL("libhsa-runtime64.so.1")
-_T = None
-CB_EXE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p)
-CB_LCO = ctypes.CFUNCTYPE(
+_CB_EXE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p)
+_CB_LCO = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p
 )
 
 
-def _table():
-    global _T
-    if _T is None:
-        t = (ctypes.c_void_p * 7)()
-        rc = _hsa.hsa_system_get_major_extension_table(
-            ctypes.c_uint16(0x201),
-            ctypes.c_uint16(1),
-            ctypes.c_size_t(ctypes.sizeof(t)),
-            t,
-        )
-        assert rc == 0, rc
-        _T = t
-    return _T
+@functools.cache
+def _hsa() -> ctypes.CDLL:
+    return ctypes.CDLL("libhsa-runtime64.so.1")
 
 
-def _elf_funcs(elf):
+@functools.cache
+def _table() -> ctypes.Array[ctypes.c_void_p]:
+    table = (ctypes.c_void_p * 7)()
+    rc = _hsa().hsa_system_get_major_extension_table(
+        ctypes.c_uint16(0x201),
+        ctypes.c_uint16(1),
+        ctypes.c_size_t(ctypes.sizeof(table)),
+        table,
+    )
+    assert rc == 0, f"hsa_system_get_major_extension_table failed with rc={rc}"
+    return table
+
+
+def _elf_funcs(elf: bytes) -> dict[str, tuple[int, int]]:
+    if elf[:4] != b"\x7fELF":
+        return {}
     shoff = struct.unpack_from("<Q", elf, 0x28)[0]
     shentsize, shnum, _ = struct.unpack_from("<HHH", elf, 0x3A)
     secs = [
         struct.unpack_from("<IIQQQQIIQQ", elf, shoff + i * shentsize)
         for i in range(shnum)
     ]
-    out = {}
+    out: dict[str, tuple[int, int]] = {}
     for s in secs:
         if s[1] == 2:  # SHT_SYMTAB
             st = secs[s[6]]
@@ -45,49 +53,51 @@ def _elf_funcs(elf):
                     "<IBBHQQ", elf, s[4] + j * 24
                 )
                 if info & 0xF == 2 and sz:  # STT_FUNC
-                    e = elf.index(b"\0", st[4] + nm)
-                    out[elf[st[4] + nm : e].decode()] = (val, sz)
+                    end = elf.index(b"\0", st[4] + nm)
+                    out[elf[st[4] + nm : end].decode()] = (val, sz)
     return out
 
 
-def all_kernels():
-    """{name: [(device address, bytes), ...]} over every loaded agent code object of this process."""
+def all_kernels() -> dict[str, list[tuple[int, int]]]:
+    """Return ``{symbol: [(device_addr, size_bytes), ...]}`` for all loaded code objects."""
     t = _table()
-    it_exe = ctypes.CFUNCTYPE(ctypes.c_int, CB_EXE, ctypes.c_void_p)(t[6])
-    it_lco = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, CB_LCO, ctypes.c_void_p)(
+    it_exe = ctypes.CFUNCTYPE(ctypes.c_int, _CB_EXE, ctypes.c_void_p)(t[6])
+    it_lco = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, _CB_LCO, ctypes.c_void_p)(
         t[3]
     )
     info = ctypes.CFUNCTYPE(
         ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p
     )(t[4])
-    found = {}
+    found: dict[str, list[tuple[int, int]]] = {}
 
-    def lco_cb(exe, lco, data):
+    def lco_cb(exe: int, lco: int, data: int) -> int:
         kind, stype = ctypes.c_uint32(), ctypes.c_uint32()
         base, size, delta = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_int64()
         info(lco, 2, ctypes.byref(kind))
         info(lco, 4, ctypes.byref(stype))
-        if kind.value != 2 or stype.value != 2:  # agent code objects held in memory
+        if kind.value != 2 or stype.value != 2:  # in-memory agent code objects only
             return 0
         info(lco, 5, ctypes.byref(base))
         info(lco, 6, ctypes.byref(size))
         info(lco, 8, ctypes.byref(delta))
+        elf = ctypes.string_at(base.value, size.value)
         try:
-            elf = ctypes.string_at(base.value, size.value)
-            for n, (v, sz) in _elf_funcs(elf).items():
-                found.setdefault(n, []).append((v + delta.value, sz))
+            funcs = _elf_funcs(elf)
         # skip non-ELF or truncated code objects; other errors propagate
         except (struct.error, ValueError, UnicodeDecodeError, IndexError):
             pass
+        else:
+            for name, (val, sz) in funcs.items():
+                found.setdefault(name, []).append((val + delta.value, sz))
         return 0
 
-    lcb = CB_LCO(lco_cb)
+    lcb = _CB_LCO(lco_cb)
 
-    def exe_cb(exe, data):
+    def exe_cb(exe: int, data: int) -> int:
         it_lco(exe, lcb, None)
         return 0
 
-    ecb = CB_EXE(exe_cb)
+    ecb = _CB_EXE(exe_cb)
     rc = it_exe(ecb, None)
-    assert rc == 0, rc
+    assert rc == 0, f"hsa executable iterator failed with rc={rc}"
     return found
