@@ -327,8 +327,6 @@ class DraftForward(_Forward):
 
         if not isinstance(model, DSparkMiniMaxDraftModel):
             raise ValueError(f"unexpected DSpark draft {type(model).__name__}")
-        if _packed_requested() and not getattr(model, "_m31_draft_ready", False):
-            raise RuntimeError("the packed MiniMax draft loader was not installed")
         self.model = model
 
     @torch.no_grad()
@@ -373,6 +371,10 @@ class DraftForward(_Forward):
 def build(model, hf_config, context):
     from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 
+    # SGLang looks up load_weights and precompile_kernels_after_loading by name. The
+    # second marks the model if the first ran, so a rename stops the server here.
+    if _packed_requested() and not getattr(model, "_m31_loaded", False):
+        raise RuntimeError("SGLang did not run the MiniMax Mono load steps")
     if isinstance(model, DSparkMiniMaxDraftModel):
         return DraftForward(model, hf_config, context)
 
@@ -382,8 +384,6 @@ def build(model, hf_config, context):
     built = forward(model)
     if hasattr(model.model, "_m31_sp"):
         built.dspark_runtime = "sgl_amd_mono.minimax_m31.serving.dspark:DSparkRuntime"
-    elif _packed_requested():
-        raise RuntimeError("the packed MiniMax checkpoint loader was not installed")
     return built
 
 

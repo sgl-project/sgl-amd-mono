@@ -16,6 +16,7 @@ from ..ops import mxfp8_linear
 from .prepare import prepare
 
 SGLANG_READS = {
+    "srt/layers/linear.py": ('"apply_into"',),
     "srt/layers/quantization/base_config.py": ("LinearMethodBase",),
     "srt/layers/quantization/fp8.py": ("Fp8LinearMethod",),
 }

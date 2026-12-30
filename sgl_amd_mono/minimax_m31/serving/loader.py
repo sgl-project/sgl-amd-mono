@@ -19,9 +19,22 @@ from .prepare import prepare
 SGLANG_READS = {
     "srt/layers/layer_boundary/__init__.py": ("append_stages",),
     "srt/layers/layer_boundary/factories.py": ("layer_stack",),
-    "srt/layers/logits_processor.py": ("LogitsProcessor",),
-    "srt/models/minimax_m3.py": ("stage_facts", "layer_id", "bf16_router_gemm"),
+    "srt/layers/logits_processor.py": ("LogitsProcessor._compute_lm_head",),
+    "srt/model_executor/model_runner_components/load_model_utils.py": (
+        '"precompile_kernels_after_loading"',
+    ),
+    "srt/models/minimax_m3.py": (
+        "stage_facts",
+        "layer_id",
+        "bf16_router_gemm",
+        "MiniMaxM3SparseForCausalLM.load_weights",
+        "MiniMaxM3SparseForCausalLM.precompile_kernels_after_loading",
+    ),
     "srt/runtime_context.py": ("get_parallel",),
+    "srt/speculative/dspark_components/dspark_worker_v2.py": (
+        "_SupportsDSparkTargetHiddenProjection.set_dspark_target_hidden_projector",
+        "_SupportsDSparkTargetHiddenProjection.should_project_dspark_target_hidden",
+    ),
     "srt/layers/quantization/minimax_m3_nvfp4.py": ("MiniMaxM3Nvfp4MoE",),
     "srt/layers/quantization/minimax_m3_nvfp4_hip.py": ("_requantize_experts",),
     "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
@@ -303,3 +316,4 @@ class TargetLoader:
     def precompile_kernels_after_loading(self):
         post_norm.install(self)
         super().precompile_kernels_after_loading()
+        self._m31_loaded = hasattr(self.model, "_m31_sp")

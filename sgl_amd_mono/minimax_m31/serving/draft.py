@@ -31,8 +31,15 @@ SGLANG_READS = {
         "is_in_breakable_cuda_graph",
     ),
     "srt/runtime_context.py": ("get_forward", "get_parallel", "get_spec"),
-    "srt/models/dspark.py": ("DSparkDraftMixin",),
-    "srt/models/dspark_minimax.py": ("DSparkMiniMaxDraftModel",),
+    "srt/models/dspark.py": (
+        "DSparkDraftMixin.attach_shared_modules",
+        "DSparkDraftMixin.compute_base_logits",
+        "DSparkDraftMixin.write_target_hidden_kv",
+    ),
+    "srt/models/dspark_minimax.py": (
+        "DSparkMiniMaxDraftModel.load_weights",
+        "MiniMaxDraftBackbone.project_target_hidden",
+    ),
     "srt/distributed/communication_op.py": ("tensor_model_parallel_all_gather",),
 }
 
@@ -278,7 +285,6 @@ def install_fused_runtime(model):
     )
     if runtime is None:
         return
-    tp.on_destroy(runtime.close)
     runtime.warm_up()
     model._m31_draft_runtime = runtime
     model._m31_post_norm_capture = runtime.capture
@@ -415,6 +421,7 @@ class DraftModel(DSparkMiniMaxDraftModel):
         from sglang.srt.runtime_context import get_parallel
 
         install_fused_runtime(self)
+        self._m31_loaded = getattr(self, "_m31_draft_ready", False)
         weight = getattr(self.fc, "weight", None)
         if (
             weight is None
@@ -440,5 +447,4 @@ class DraftModel(DSparkMiniMaxDraftModel):
                 tp.rank_in_group,
                 tp.cpu_group,
             )
-            tp.on_destroy(self._m31_fc_comm.close)
             self._m31_fc_comm.warm_up()

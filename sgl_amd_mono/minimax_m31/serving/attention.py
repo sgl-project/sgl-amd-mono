@@ -37,8 +37,16 @@ SGLANG_READS = {
     "srt/layers/attention/minimax_sparse/hybrid_backend.py": (
         "MiniMaxHybridAttnBackend",
     ),
+    "srt/layers/attention/minimax_sparse/base.py": (
+        "MiniMaxSparseBaseBackend._init_linear_verify_metadata",
+    ),
+    "srt/layers/attention/minimax_sparse/bf16_backend.py": (
+        "MiniMaxBF16SparseAttnBackend.forward_extend",
+        "MiniMaxBF16SparseAttnBackend.forward_decode",
+    ),
     "srt/layers/attention/minimax_sparse/rocm_backend.py": (
-        "MiniMaxROCmSparseAttnBackend",
+        "MiniMaxROCmSparseAttnBackend.init_forward_metadata_out_graph",
+        "MiniMaxROCmSparseAttnBackend._prepare_prefill_topk_reuse",
     ),
     "srt/layers/moe/utils.py": ("is_tbo_enabled",),
     "srt/model_executor/forward_batch_info.py": ("ForwardBatch",),
@@ -161,7 +169,6 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
             self.speculative_num_draft_tokens,
             self._m31_sparse,
         )
-        group.on_destroy(self._amd_index_pool.close)
         self._amd_index_pool.warm_up()
         # The linear verifier reads accepted lengths from device memory.
         self.needs_cpu_seq_lens = False

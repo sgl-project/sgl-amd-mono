@@ -21,7 +21,9 @@ SGLANG_READS = {
     "srt/distributed/device_communicators/vocab_gather.py": ("NcclVocabGather",),
     "srt/models/dspark.py": ("VanillaMarkov",),
     "srt/runtime_context.py": ("get_spec",),
-    "srt/model_executor/runner/decode_cuda_graph_runner.py": ("DecodeCudaGraphRunner",),
+    "srt/model_executor/runner/decode_cuda_graph_runner.py": (
+        "DecodeCudaGraphRunner._capture_one_stream",
+    ),
     "srt/speculative/spec_tp_sync.py": (
         "SpecTpSyncSite",
         "DSPARK_ACCEPT_SAMPLE",
@@ -87,7 +89,6 @@ def bind(
         head.markov_w1.weight,
         head.markov_w2.weight,
     )
-    group.on_destroy(walk.close)
     walk.warm_up()
     model._m31_draft_walk = walk
 

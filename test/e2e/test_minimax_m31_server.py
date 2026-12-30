@@ -34,6 +34,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
+from sgl_amd_mono.minimax_m31 import ops
 from sgl_amd_mono.minimax_m31.spec import NUMERICS
 
 LAUNCH_TIMEOUT = 3600
@@ -157,6 +158,16 @@ class TestModelForward(_Serving, CustomTestCase):
     SERVER_ARGS, PARALLEL = FORWARD_ARGS, 64
     RUNS = "Installed minimax_m31 (target)"
     LAUNCH = {"extra_env": FORWARD_ENV, "plugin_args": ()}
+
+    def test_every_operator_runs(self):
+        # an operator that declines, or that SGLang never asks for, only costs speed
+        operators = {
+            path.stem
+            for path in Path(ops.__path__[0]).glob("*.py")
+            if "\ndef prepare(" in path.read_text()
+        }
+        active = re.findall(r"M3\.1 (\w+): active", _logs(self.logs))
+        self.assertEqual(set(active), operators)
 
 
 class TestMonokernelCheck(CustomTestCase):

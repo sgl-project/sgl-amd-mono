@@ -85,7 +85,7 @@ def test_draft_attention_declines_without_writing():
     assert torch.all(o == 7)
 
 
-def test_auto_packed_requires_both_loaders(monkeypatch):
+def test_packed_models_refuse_to_build_unless_loaded(monkeypatch):
     from sglang.srt import runtime_context
     from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 
@@ -107,15 +107,14 @@ def test_auto_packed_requires_both_loaders(monkeypatch):
         "get_spec",
         lambda: SimpleNamespace(speculative_algorithm="DSPARK"),
     )
-    with pytest.raises(RuntimeError, match="checkpoint loader"):
-        forward.build(target, None, None)
-    with pytest.raises(RuntimeError, match="draft loader"):
-        forward.DraftForward(draft, None, None)
+    for model in (target, draft):
+        with pytest.raises(RuntimeError, match="load steps"):
+            forward.build(model, None, None)
 
     monkeypatch.setattr(forward, "allows_packed_kv", lambda: False)
     assert forward.model_class(type(target), draft=False) is type(target)
     assert forward.build(target, None, None).model is target
-    assert forward.DraftForward(draft, None, None).model is draft
+    assert forward.build(draft, None, None).model is draft
 
 
 def test_short_prefill_uses_real_rows_before_padding(monkeypatch):
