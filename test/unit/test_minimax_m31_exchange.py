@@ -79,3 +79,31 @@ def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
         call.hipFree(6 * 4096),
         call.hipFree(2 * 4096),
     ]
+
+
+@pytest.mark.parametrize("failing", [1, 3])
+def test_failed_mapping_raises_on_every_rank_and_closes_the_rest(monkeypatch, failing):
+    handles, base = [b"0", b"1", b"2", b"3"], 4096
+    errors = [None] * 4
+    errors[failing] = "hipIpcOpenMemHandle failed: 1"
+
+    def exchange(obj, rank, group):
+        # the handles first, then the outcome. Rank 1 runs here.
+        if isinstance(obj, bytes):
+            return handles
+        assert (obj is not None) == (failing == 1)
+        return errors
+
+    def open_mem_handle(raw):
+        if failing == 1 and raw == b"3":
+            raise RuntimeError(errors[1])
+        return (int(raw) + 1) * base
+
+    hip = Mock()
+    monkeypatch.setattr(peer, "exchange", exchange)
+    monkeypatch.setattr(peer, "open_mem_handle", open_mem_handle)
+    monkeypatch.setattr(peer, "load_hip_runtime", lambda: hip)
+    with pytest.raises(RuntimeError, match="hipIpcOpenMemHandle failed"):
+        peer.share((2 * base + peer.PREFIX, b"1"), 1, "gloo", peer.PREFIX)
+    closed = [c.args[0].value for c in hip.hipIpcCloseMemHandle.call_args_list]
+    assert closed == [base, 3 * base] + ([] if failing == 1 else [4 * base])

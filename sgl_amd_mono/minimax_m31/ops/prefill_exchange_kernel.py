@@ -111,18 +111,10 @@ class Pools:
         self.sets, self.slot_bytes = sets, slot_bytes
         nbytes = sets * SLOTS * slot_bytes
         ptr, handle, self.pool = ipc.allocate_pool(nbytes, device)
-        flag_ptr, flag_handle = ipc.allocate_shared_buffer_and_handle(
-            max(_ALIGN, sets * FLAG_STRIDE)
-        )
-        peers = peer.exchange((handle, flag_handle), rank, group)
-        self.pool_ptrs = [
-            ptr if r == rank else ipc.open_pool(h, device)
-            for r, (h, _) in enumerate(peers)
-        ]
-        self.flag_ptrs = [
-            flag_ptr if r == rank else ipc.open_mem_handle(h)
-            for r, (_, h) in enumerate(peers)
-        ]
+        flags = ipc.allocate_shared_buffer_and_handle(max(_ALIGN, sets * FLAG_STRIDE))
+        with torch.cuda.device(device):
+            self.pool_ptrs = peer.share((ptr, handle), rank, group)
+        self.flag_ptrs = peer.share(flags, rank, group)
         # per set: the sequence (the flag's next value) and the phase count
         self.seq = [0] * sets
         self.phase = [0] * sets
@@ -1179,18 +1171,12 @@ class NormAllGatherComm:
         self.scale_off = max_rows * H
         self.stride = self.scale_off + max_rows * (H // 32)
         ptr, handle, self.pool = ipc.allocate_pool(2 * self.stride, device)
-        flag, fh = ipc.allocate_shared_buffer_and_handle(
+        flags = ipc.allocate_shared_buffer_and_handle(
             GATHER_FLAG_BYTES + peer.GUARD_BYTES
         )
-        peers = peer.exchange((handle, fh), rank, group)
-        self.pointers = [
-            ptr if r == rank else ipc.open_pool(h, device)
-            for r, (h, _) in enumerate(peers)
-        ]
-        self.flags = [
-            flag if r == rank else ipc.open_mem_handle(h)
-            for r, (_, h) in enumerate(peers)
-        ]
+        with torch.cuda.device(device):
+            self.pointers = peer.share((ptr, handle), rank, group)
+        self.flags = peer.share(flags, rank, group)
         self.counter = torch.zeros(1, dtype=torch.int32, device=device)
         self.group = group
         peer.prepare(rank, self.flags, device, GATHER_FLAG_BYTES)

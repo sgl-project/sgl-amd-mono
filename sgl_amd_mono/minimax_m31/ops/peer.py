@@ -7,6 +7,8 @@ follow, then four system-scope error flags, one per possible failing rank.
 Each pointer is the peer address *as seen by the writer*.
 """
 
+import ctypes
+
 import torch
 
 from .ipc import (
@@ -37,16 +39,41 @@ def exchange(obj, rank: int, group) -> list:
     return [item[0] for item in out]
 
 
+def agree(error, rank: int, group) -> None:
+    """Raise on every rank if one of them has an error, so none waits for it."""
+    errors = exchange(error, rank, group)
+    if any(errors):
+        raise RuntimeError(f"mapping peer memory failed, by rank: {errors}")
+
+
+def share(buffer, rank: int, group, offset: int = 0) -> list[int]:
+    """Every rank's address of ``buffer``, this rank's (address, IPC handle), mapped on
+    the current device. ``offset`` is where the address starts in its allocation. If a
+    mapping fails on one rank, every rank closes its own and raises."""
+    address, handle = buffer
+    handles = exchange(handle, rank, group)
+    addresses, error = [], None
+    try:
+        for peer, raw in enumerate(handles):
+            addresses.append(address if peer == rank else open_mem_handle(raw) + offset)
+    except (RuntimeError, ValueError) as exc:
+        error = str(exc)
+    try:
+        agree(error, rank, group)
+    except RuntimeError:
+        close = load_hip_runtime().hipIpcCloseMemHandle
+        for peer, ptr in enumerate(addresses):
+            if peer != rank:
+                close(ctypes.c_void_p(ptr - offset))
+        raise
+    return addresses
+
+
 def allocate_guarded(nbytes):
     """Return the flag base, with an IPC-visible guard just before it."""
 
     address, handle = allocate_shared_buffer_and_handle(nbytes + PREFIX)
     return address + PREFIX, handle
-
-
-def open_guarded(handle):
-
-    return open_mem_handle(handle) + PREFIX
 
 
 def prepare(rank, pointers, device, offset):
@@ -65,8 +92,6 @@ def prepare(rank, pointers, device, offset):
 
 def release(rank, group, device, *allocations, guarded=(), borrowed=None):
     """Close remote HIP mappings on all ranks before freeing any local owner."""
-    import ctypes
-
     import torch.distributed as dist
 
     tables = [(table, 0) for table in allocations]

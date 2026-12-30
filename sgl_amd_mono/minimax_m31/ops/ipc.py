@@ -119,11 +119,6 @@ def allocate_shared_buffer_and_handle(nbytes: int) -> tuple[int, bytes]:
         raise
 
 
-def open_pool(handle: bytes, device: torch.device) -> int:
-    with torch.cuda.device(device):
-        return open_mem_handle(handle)
-
-
 def open_mem_handle(raw: bytes) -> int:
     """A peer's buffer mapped here (``hipIpcOpenMemHandle``, lazy peer access)."""
     hip = ipc_runtime()

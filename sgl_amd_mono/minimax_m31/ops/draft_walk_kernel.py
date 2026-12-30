@@ -19,7 +19,6 @@ from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from . import device as dev
 from . import ipc, peer
 from .device import _i32, _log_normal, _lshr, _swap
-from .peer import exchange
 from .peer_kernel import SYS, _read_sequence, sel4
 from .tables import NO_INDEX, V_SHARD, V_TOTAL, R
 
@@ -42,21 +41,12 @@ class OwnerExchange:
         self.device = self.counter.device
         self.closed = False
         with torch.cuda.device(self.device):
-            ptr, handle = ipc.allocate_shared_buffer_and_handle(2 * slot_bytes)
-            flag, fh = ipc.allocate_shared_buffer_and_handle(
-                FLAG_BYTES + peer.GUARD_BYTES
-            )
-            handles = exchange((handle, fh), rank, group)
-            self.ptrs = [
-                ptr if r == rank else ipc.open_mem_handle(h)
-                for r, (h, _) in enumerate(handles)
-            ]
-            self.flags = [
-                flag if r == rank else ipc.open_mem_handle(h)
-                for r, (_, h) in enumerate(handles)
-            ]
+            slots = ipc.allocate_shared_buffer_and_handle(2 * slot_bytes)
+            flags = ipc.allocate_shared_buffer_and_handle(FLAG_BYTES + peer.GUARD_BYTES)
+            self.ptrs = peer.share(slots, rank, group)
+            self.flags = peer.share(flags, rank, group)
             self.pool = torch.as_tensor(
-                ipc.DeviceBytes(ptr, 2 * slot_bytes), device=self.device
+                ipc.DeviceBytes(slots[0], 2 * slot_bytes), device=self.device
             )
             peer.prepare(rank, self.flags, self.device, FLAG_BYTES)
         torch.cuda.synchronize(self.device)

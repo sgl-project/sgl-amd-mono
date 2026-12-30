@@ -18,7 +18,6 @@ from . import device as dev
 from . import ipc, peer
 from .compiled import run_compiled
 from .device import _gptr
-from .peer import exchange
 
 SOURCES = kernel_sources(__name__)
 
@@ -230,13 +229,8 @@ class ConcatLinearComm:
         self.linear, self.rank, self.group = linear, rank, group
         self.device = linear._packed.device
         self.slot_bytes = MAX_ROWS * OUT * 2
-        ptr, handle = ipc.allocate_shared_buffer_and_handle(
-            DATA_OFF + 2 * self.slot_bytes
-        )
-        every = exchange(handle, rank, group)
-        self.bufs = [
-            ptr if r == rank else ipc.open_mem_handle(every[r]) for r in range(4)
-        ]
+        buffer = ipc.allocate_shared_buffer_and_handle(DATA_OFF + 2 * self.slot_bytes)
+        self.bufs = peer.share(buffer, rank, group)
         peer.prepare(rank, self.bufs, self.device, 16)
         self.counts = torch.zeros(256, dtype=torch.int32, device=self.device)
         self.call = 0

@@ -203,11 +203,9 @@ class Bf16ArNormComm(GraphInputs):
         if torch.cuda.current_device() != device.index or dist.get_rank(group) != rank:
             raise ValueError("select this rank device before creating the communicator")
         super().__init__(rank, group, device)
-        ptr, handle = peer.allocate_guarded(draft_block_kernel.BUF_BYTES)
-        peers = peer.exchange(handle, rank, group)
-        self.bufs = [
-            ptr if r == rank else peer.open_guarded(peers[r]) for r in range(4)
-        ]
+        buffer = peer.allocate_guarded(draft_block_kernel.BUF_BYTES)
+        self.bufs = peer.share(buffer, rank, group, peer.PREFIX)
+        ptr = self.bufs[rank]
         torch.as_tensor(
             ipc.DeviceBytes(ptr, draft_block_kernel.FLAG_BYTES), device=device
         ).zero_()
@@ -224,16 +222,13 @@ class Bf16ArNormComm(GraphInputs):
         self.oneshot_counts = torch.zeros(
             draft_block_kernel.ONESHOT_ROWS, dtype=torch.int32, device=device
         )
-        sptr, shandle = ipc.allocate_shared_buffer_and_handle(
+        stage = ipc.allocate_shared_buffer_and_handle(
             2 * draft_block_kernel.MAX_ROWS * dev.H * 2
         )
-        every = peer.exchange(shandle, rank, group)
-        self.stage_ptrs = [
-            sptr if r == rank else ipc.open_mem_handle(every[r]) for r in range(4)
-        ]
+        self.stage_ptrs = peer.share(stage, rank, group)
         self.stage = (
             torch.as_tensor(
-                ipc.DeviceBytes(sptr, 2 * draft_block_kernel.MAX_ROWS * dev.H * 2),
+                ipc.DeviceBytes(stage[0], 2 * draft_block_kernel.MAX_ROWS * dev.H * 2),
                 device=device,
             )
             .view(torch.bfloat16)

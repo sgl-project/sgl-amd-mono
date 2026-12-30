@@ -36,8 +36,8 @@ from .device import (
     xcd_grid,
     xcd_row,
 )
-from .ipc import allocation_handle, load_hip_runtime, open_mem_handle
-from .peer import exchange
+from .ipc import allocation_handle, load_hip_runtime
+from .peer import exchange, share
 from .peer_kernel import _load_clean, compile_fence_publish
 
 SOURCES = kernel_sources(__name__)
@@ -425,20 +425,11 @@ class VocabGather:
         )
         base, handle = allocation_handle(weight.data_ptr())
         torch.cuda.synchronize(weight.device)
-        every = exchange(
-            (handle, weight.data_ptr() - base, self.shard_vocab), rank, group
-        )
-        if any(v[2] != self.shard_vocab for v in every):
+        shards = exchange((weight.data_ptr() - base, self.shard_vocab), rank, group)
+        if any(vocab != self.shard_vocab for _, vocab in shards):
             raise ValueError("unequal vocabulary shards")
-        self.opened = {}
-        pointers = []
-        for r, (raw, offset, _) in enumerate(every):
-            if r == rank:
-                pointers.append(weight.data_ptr())
-            else:
-                if raw not in self.opened:
-                    self.opened[raw] = open_mem_handle(raw)
-                pointers.append(self.opened[raw] + offset)
+        self.mapped = share((base, handle), rank, group)
+        pointers = [p + offset for p, (offset, _) in zip(self.mapped, shards)]
         self.peers = torch.tensor(pointers, dtype=torch.int64, device=weight.device)
         torch.cuda.synchronize(weight.device)
         dist.barrier(group=group)
@@ -489,10 +480,11 @@ class VocabGather:
         dist.barrier(group=self.group)
         hip = load_hip_runtime()
         hip.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
-        for p in self.opened.values():
-            rc = hip.hipIpcCloseMemHandle(ctypes.c_void_p(p))
-            assert rc == 0, rc
-        self.opened.clear()
+        for r, p in enumerate(self.mapped):
+            if r != self.rank:
+                rc = hip.hipIpcCloseMemHandle(ctypes.c_void_p(p))
+                assert rc == 0, rc
+        self.mapped.clear()
 
 
 def prepare(group, weight):

@@ -316,25 +316,19 @@ class SdmaPush:
         self.region_bytes = list(region_bytes)
         ptr, handle, self.pool = ipc.allocate_pool(max(off, REGION_ALIGN), device)
         nflags = _round_up(len(self.offsets) * WORLD * FLAG_STRIDE, 4096)
-        flag_ptr, flag_handle = ipc.allocate_shared_buffer_and_handle(
-            nflags + peer.GUARD_BYTES
-        )
+        flags = ipc.allocate_shared_buffer_and_handle(nflags + peer.GUARD_BYTES)
         # the sequence words the flag copies read (uncached: a stream write must reach HBM before an engine reads it)
         self.seq_words, _ = ipc.allocate_shared_buffer_and_handle(RING * 8)
-        peers = peer.exchange((handle, flag_handle, pci_key(device)), rank, cpu_group)
-        self.pool_ptrs = [
-            ptr if r == rank else ipc.open_pool(h, device)
-            for r, (h, _, _) in enumerate(peers)
-        ]
-        self.flag_ptrs = [
-            flag_ptr if r == rank else ipc.open_mem_handle(h)
-            for r, (_, h, _) in enumerate(peers)
-        ]
+        with torch.cuda.device(device):
+            self.pool_ptrs = peer.share((ptr, handle), rank, cpu_group)
+        self.flag_ptrs = peer.share(flags, rank, cpu_group)
         self.group = cpu_group
         peer.prepare(rank, self.flag_ptrs, device, nflags)
-        self.guard = flag_ptr + nflags
+        self.guard = flags[0] + nflags
         agents = gpu_agents()
-        self.agents = [agents[key] for _, _, key in peers]
+        self.agents = [
+            agents[key] for key in exchange(pci_key(device), rank, cpu_group)
+        ]
         self._preferred_engines = (
             tuple(preferred_engines)
             if preferred_engines is not None
@@ -773,13 +767,10 @@ class SlotsReduceScatterComm:
         )
         self.counter = torch.zeros(1, dtype=torch.int32, device=self.device)
         # the stage + pull launch's per-chunk flags (uncached, zeroed, mapped by the peers)
-        ptr, handle = ipc.allocate_shared_buffer_and_handle(
+        flags = ipc.allocate_shared_buffer_and_handle(
             STAGE_PULL_FLAG_BYTES + peer.GUARD_BYTES
         )
-        handles = exchange(handle, rank, cpu_group)
-        self.chunk_flags = [
-            ptr if r == rank else ipc.open_mem_handle(h) for r, h in enumerate(handles)
-        ]
+        self.chunk_flags = peer.share(flags, rank, cpu_group)
         peer.prepare(rank, self.chunk_flags, self.device, STAGE_PULL_FLAG_BYTES)
         torch.cuda.synchronize(self.device)
         dist.barrier(group=cpu_group)

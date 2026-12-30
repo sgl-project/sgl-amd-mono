@@ -18,7 +18,7 @@ from sgl_amd_mono.common.operators import lookup
 from . import ipc, peer, residual_kernel
 from .compiled import available, run_compiled
 from .device import H
-from .ipc import allocation_handle, load_hip_runtime, open_mem_handle
+from .ipc import allocation_handle, open_mem_handle
 from .mxfp8_linear import _f32_bits, _out_or_empty, code_tile_rows_for
 from .peer import exchange
 from .residual_kernel import compile_ar_mxfp8
@@ -87,16 +87,19 @@ class GraphInputs:
             metas.append((index[base], p - base))
         every = exchange((handles, metas), self.rank, self.group)
         rows = torch.empty((len(new), WORLD), dtype=torch.int64)
-        for r, (hs, ms) in enumerate(every):
-            if r == self.rank:
-                rows[:, r] = torch.tensor(new, dtype=torch.int64)
-                continue
-            bases = []
-            for raw in hs:
-                if raw not in self._opened:
-                    self._opened[raw] = open_mem_handle(raw)
-                bases.append(self._opened[raw])
-            rows[:, r] = torch.tensor([bases[i] + off for i, off in ms])
+        rows[:, self.rank] = torch.tensor(new, dtype=torch.int64)
+        error = None
+        try:
+            for r, (hs, ms) in enumerate(every):
+                if r == self.rank:
+                    continue
+                for raw in hs:
+                    if raw not in self._opened:
+                        self._opened[raw] = open_mem_handle(raw)
+                rows[:, r] = torch.tensor([self._opened[hs[i]] + off for i, off in ms])
+        except (RuntimeError, ValueError) as exc:
+            error = str(exc)
+        peer.agree(error, self.rank, self.group)
         self.table[self._filled : self._filled + len(new)].copy_(rows)
         torch.cuda.synchronize(self.device)
         self._filled += len(new)
@@ -158,17 +161,14 @@ def check_ipc(device):
         raise ValueError("select the requested device before initializing TP4 IPC")
     stream = torch.cuda.Stream(device=device)
     stream.synchronize()
-    runtime = load_hip_runtime()
-    expected = ctypes.cast(runtime.hipGetDevice, ctypes.c_void_p).value
     lib = ipc.ipc_runtime()
     current = ctypes.c_int(-1)
     if (
-        ctypes.cast(lib.hipGetDevice, ctypes.c_void_p).value != expected
-        or lib.hipGetDevice(ctypes.byref(current))
+        lib.hipGetDevice(ctypes.byref(current))
         or current.value != selected
         or lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
     ):
-        raise RuntimeError("TP4 IPC runtime, device or stream mismatch")
+        raise RuntimeError("TP4 IPC device or stream mismatch")
     sample = torch.empty((320, 6144), dtype=torch.bfloat16, device=device)
     ipc.allocation_handle(sample.data_ptr())
 
@@ -176,13 +176,10 @@ def check_ipc(device):
 class ArNormComm(GraphInputs):
     def __init__(self, rank: int, group, device: torch.device):
         super().__init__(rank, group, device)
-        ptr, handle = peer.allocate_guarded(residual_kernel.BUF_BYTES)
-        peers = peer.exchange(handle, rank, group)
-        self.bufs = [
-            ptr if r == rank else peer.open_guarded(peers[r]) for r in range(WORLD)
-        ]
+        buffer = peer.allocate_guarded(residual_kernel.BUF_BYTES)
+        self.bufs = peer.share(buffer, rank, group, peer.PREFIX)
         flags = torch.as_tensor(
-            ipc.DeviceBytes(ptr, residual_kernel.FLAG_BYTES), device=device
+            ipc.DeviceBytes(self.bufs[rank], residual_kernel.FLAG_BYTES), device=device
         )
         flags.zero_()
         self.counts = torch.zeros(
@@ -211,15 +208,12 @@ class SlotsArNormComm:
 
     def __init__(self, rank: int, group, device: torch.device):
         self.rank, self.group, self.device = rank, group, device
-        ptr, handle = peer.allocate_guarded(
+        buffer = peer.allocate_guarded(
             residual_kernel.SLOTS4_ONESHOT_BUF_BYTES
             + peer.PREFIX
             + residual_kernel.SLOTS4_STM_BUF_BYTES
         )
-        peers = peer.exchange(handle, rank, group)
-        self.bufs = [
-            ptr if r == rank else peer.open_guarded(peers[r]) for r in range(WORLD)
-        ]
+        self.bufs = peer.share(buffer, rank, group, peer.PREFIX)
         self.stream_bufs = [
             b + residual_kernel.SLOTS4_ONESHOT_BUF_BYTES + peer.PREFIX
             for b in self.bufs
@@ -413,23 +407,15 @@ class StagedArNormComm:
     def __init__(self, rank: int, group, device: torch.device):
         self.rank, self.group, self.device = rank, group, device
         self._inplace = None
-        ptr, handle = peer.allocate_guarded(residual_kernel.ONESHOT_BUF_BYTES)
-        sptr, shandle = peer.allocate_guarded(residual_kernel.STM_BUF_BYTES)
-        optr, ohandle = peer.allocate_guarded(residual_kernel.MXFP8_ONESHOT_BUF_BYTES)
-        rptr, rhandle = peer.allocate_guarded(residual_kernel.REGISTER_BUF_BYTES)
-        peers = exchange((handle, shandle, ohandle, rhandle), rank, group)
-        self.bufs = [
-            ptr if r == rank else peer.open_guarded(peers[r][0]) for r in range(WORLD)
-        ]
-        self.stream_bufs = [
-            sptr if r == rank else peer.open_guarded(peers[r][1]) for r in range(WORLD)
-        ]
-        self.bufs8 = [
-            optr if r == rank else peer.open_guarded(peers[r][2]) for r in range(WORLD)
-        ]
-        self.register_bufs = [
-            rptr if r == rank else peer.open_guarded(peers[r][3]) for r in range(WORLD)
-        ]
+        self.bufs, self.stream_bufs, self.bufs8, self.register_bufs = (
+            peer.share(peer.allocate_guarded(size), rank, group, peer.PREFIX)
+            for size in (
+                residual_kernel.ONESHOT_BUF_BYTES,
+                residual_kernel.STM_BUF_BYTES,
+                residual_kernel.MXFP8_ONESHOT_BUF_BYTES,
+                residual_kernel.REGISTER_BUF_BYTES,
+            )
+        )
         self.register_counts = torch.zeros(
             residual_kernel.REG_MAX_ROWS, dtype=torch.int32, device=device
         )

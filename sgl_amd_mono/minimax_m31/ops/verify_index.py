@@ -5,9 +5,6 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
-
 import torch
 import torch.distributed as dist
 
@@ -67,15 +64,6 @@ def score_local(query, pages, score, table, lengths, bound):
 MAX_ROWS = 1024
 
 
-def _exchange(obj, rank: int, group) -> list:
-    out = [[None] for _ in range(WORLD)]
-    out[rank][0] = obj
-    ranks = sorted(dist.get_process_group_ranks(group=group))
-    for i, r in enumerate(ranks):
-        dist.broadcast_object_list(out[i], src=r, group=group, device="cpu")
-    return [o[0] for o in out]
-
-
 def _grid(requests, query_len):
     """gfx950 grid sizes selected over 16K to 336K token contexts."""
     if requests <= 16:
@@ -99,18 +87,10 @@ class IndexExchange:
             2 * WORLD * MAX_ROWS * verify_index_kernel.D,
             verify_index_kernel.FLAG_BYTES + peer.GUARD_BYTES,
         )
-        mine = [ipc.allocate_shared_buffer_and_handle(size) for size in sizes]
-        peers = _exchange([handle for _, handle in mine], self.rank, group)
-
-        def addresses(index):
-            return [
-                mine[index][0]
-                if rank == self.rank
-                else ipc.open_mem_handle(handles[index])
-                for rank, handles in enumerate(peers)
-            ]
-
-        self.scores, self.queries, self.flags = map(addresses, range(len(sizes)))
+        self.scores, self.queries, self.flags = (
+            peer.share(ipc.allocate_shared_buffer_and_handle(size), self.rank, group)
+            for size in sizes
+        )
         flags = torch.as_tensor(
             ipc.DeviceBytes(self.flags[self.rank], verify_index_kernel.FLAG_BYTES),
             device=device,
@@ -198,22 +178,6 @@ def _score_width(bound: int) -> int:
     if pages <= _WINDOW:
         return padded(pages)
     return _WINDOW + padded(pages - _WINDOW)
-
-
-def _check_hip_runtime() -> None:
-    # Multiple HIP runtimes can be loaded in one process. An IPC allocation
-    # through the wrong library would silently place every rank on device 0.
-
-    hip = ipc.load_hip_runtime()
-    torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
-    ordinal = ctypes.c_int(-1)
-    if (
-        ctypes.cast(hip.hipGetDevice, ctypes.c_void_p).value
-        != ctypes.cast(torch_lib.hipGetDevice, ctypes.c_void_p).value
-        or hip.hipGetDevice(ctypes.byref(ordinal))
-        or ordinal.value != torch.cuda.current_device()
-    ):
-        raise RuntimeError("MiniMax index IPC must use the active PyTorch HIP runtime")
 
 
 class IndexPool:
@@ -364,5 +328,8 @@ def prepare(group, device, bound, draft_rows, attention):
         return "index scoring requires 4 ranks and 4 or 8 draft rows"
     if not 0 < bound <= 2 * _WINDOW * _PAGE:
         return f"index bound must be 1..{2 * _WINDOW * _PAGE} tokens"
-    _check_hip_runtime()
+    from .residual import peer_blocker
+
+    if reason := peer_blocker(group, device):
+        return reason
     return IndexPool(group, device, bound, draft_rows, attention)
