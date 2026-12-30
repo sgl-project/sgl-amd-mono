@@ -28,7 +28,8 @@ ROWS = (
     *(224, 228, 256, 260, 384, 388, 448, 452, 512, 516, 640, 644, 768, 772, 832, 836),
     1024,
 )
-# from here a rank may return only the residual rows it reduced
+# From here a rank may return only the residual rows it reduced. A BF16 output then
+# reaches the other ranks as INT8.
 OWNED_FROM = 128
 
 
@@ -37,6 +38,15 @@ def reference(partials, res, weight):
     x = sum(p.double() for p in partials) + res.double()
     norm = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + EPS)
     return (norm * (1 + weight.double())).bfloat16(), x.bfloat16()
+
+
+def reference_int8(x):
+    """BF16 after a round trip through INT8 with one BF16 scale per 32 channels."""
+    blocks = x.float().reshape(x.shape[0], -1, 32)
+    peak = blocks.abs().amax(dim=-1, keepdim=True)
+    scale = (peak * (1 / 126.5)).bfloat16().float()
+    codes = (blocks / scale).round().clamp(-127, 127)
+    return (codes * scale).bfloat16().reshape_as(x)
 
 
 def reference_quantize(x):
@@ -89,6 +99,7 @@ def _check(mode):
             res, want_res = res[mine], want_res[mine]
         assert torch.equal(res, want_res), (*where, "residual")
         if gemm_weight is None:
+            want = reference_int8(want) if owned else want
             assert torch.equal(out, want), (*where, "output")
             return
         codes, scales = _row_major(*out)

@@ -1078,8 +1078,10 @@ def prepare(group, weight, eps, moe, *, local_error=None):
     """Reduce the four partials, add the residual and apply Gemma RMSNorm.
 
     The output is BF16, or E4M3 codes with one E8M0 scale per 32 channels.
-    test_minimax_m31_residual.py checks both, and the residual, exactly on
-    rows of one magnitude."""
+    From 128 rows the partials cross between ranks as INT8 with one BF16 scale
+    per 32 channels. So does the BF16 output with ``owned_residual``.
+    test_minimax_m31_residual.py checks the outputs and the residual exactly
+    on rows of one magnitude."""
 
     if reason := peer_blocker(group, weight.device, local_error):
         return reason
