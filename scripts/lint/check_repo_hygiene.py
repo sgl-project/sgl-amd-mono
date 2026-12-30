@@ -27,7 +27,7 @@ PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 BASELINE_PATH = Path(__file__).resolve().with_name("hygiene_baseline.json")
 
 EXCLUDED_PREFIXES = ("sgl_amd_mono/muse_spark/muse_tlx/kernels/",)
-SUBSTRING_ISA_LITERALS = frozenset({"gfx95", "gfx12", "gfx94", "gfx90"})
+SUBSTRING_ISA_LITERALS = frozenset({"gfx95", "gfx12", "gfx125", "gfx94", "gfx90"})
 HEAVY_CONFIG_IMPORTS = frozenset({"torch", "flydsl", "aiter", "triton", "sglang"})
 ISA_DIRS = frozenset({"gfx950", "gfx1250"})
 
