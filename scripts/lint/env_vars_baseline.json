@@ -210,8 +210,6 @@
   },
   "writes": {
     "sgl_amd_mono/minimax_m31/settings.py": [
-      "ROCM_QUICK_REDUCE_QUANTIZATION",
-      "envs.SGLANG_AITER_CAPTURE_COPY_IN",
       "envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
       "envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE"
     ],

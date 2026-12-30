@@ -55,11 +55,7 @@ def _packed_defaults(server_args, cfg, envs):
     if defaults:
         declare_resolution(server_args, "handle_model_specific_adjustments", **defaults)
 
-    # SGLang would compress this checkpoint's TP reductions to INT4.
-    os.environ.setdefault("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
     for field, value in (
-        # Peers can otherwise read stale graph memory when a gather is replayed.
-        (envs.SGLANG_AITER_CAPTURE_COPY_IN, True),
         # Fewer launches between the draft and the verify graph.
         (envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE, True),
         (envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD, True),
@@ -91,7 +87,8 @@ def packed_disable_reasons(cfg):
     if envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static" or cfg.speculative_adaptive:
         reasons.append("requires static verification")
     if os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE").upper() != "NONE":
-        reasons.append("requires uncompressed TP reductions")
+        # The ROCm image exports INT8. SGLang picks INT4 when it is unset.
+        reasons.append("requires ROCM_QUICK_REDUCE_QUANTIZATION=NONE")
     if (
         cfg.enable_layernorm_sp
         or cfg.enable_attn_tp_input_scattered
