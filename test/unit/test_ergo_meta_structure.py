@@ -62,6 +62,12 @@ def _build_meta_ergo(*, tp_size: int = 4):
                 role="test",
             )
             get_parallel().override_permanently(
+                tp_group=SimpleNamespace(
+                    rank_in_group=0, world_size=tp_size, cpu_group=None
+                ),
+                attn_tp_group=SimpleNamespace(
+                    rank_in_group=0, world_size=tp_size, cpu_group=None
+                ),
                 pp_group=SimpleNamespace(
                     is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
                 ),
