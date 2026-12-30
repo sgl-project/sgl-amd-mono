@@ -153,7 +153,7 @@ class TestMonokernelMtp(CustomTestCase):
         # wider ones the normal path. A verify row that attends the wrong keys of
         # its draft chain lowers the accept length before the score
         metrics = _gsm8k()
-        info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info").json()
+        info = requests.get(DEFAULT_URL_FOR_TEST + "/server_info").json()
         accept = info["internal_states"][0]["avg_spec_accept_length"]
         print(f"{metrics=} {accept=}")
         self.assertGreater(metrics["score"], GSM8K_BOUND)
