@@ -93,6 +93,30 @@ def test_draft_matches_pytorch(rows):
     assert torch.equal(actual, reference_mxfp8(x, pool).index_select(1, ids))
 
 
+def test_captured_draft_survives_a_larger_batch():
+    gen = torch.Generator(device="cuda").manual_seed(59)
+
+    def integers(count):
+        return torch.randint(
+            -3, 4, (count, K), device="cuda", generator=gen, dtype=torch.int8
+        ).bfloat16()
+
+    x, pool = integers(7), integers(257)
+    ids, weight = _shard(pool, gen)
+    packed = lm_head.pack_mxfp8_weight(weight)
+    out = lm_head.mxfp8_gemm_n50016_k6144(x, packed)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        lm_head.mxfp8_gemm_n50016_k6144(x, packed, out)
+    lm_head.mxfp8_gemm_n50016_k6144(integers(1100), packed)
+    # takes the graph's workspace if the larger batch replaced and freed it
+    other = torch.zeros((1024, K), dtype=torch.uint8, device="cuda")
+    x.copy_(integers(7))
+    graph.replay()
+    assert torch.equal(out, reference_mxfp8(x, pool).index_select(1, ids))
+    assert not other.any()
+
+
 def test_draft_quantizes_every_finite_magnitude():
     # Each one is a block maximum once, including the region with scale byte zero.
     bits = torch.arange(176 * (K // 32), device="cuda") % 0x7F80

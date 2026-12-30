@@ -23,19 +23,15 @@ MAX_M = 2048
 _WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
-def preallocate_workspace(
-    max_rows: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sized for ``MAX_M`` rows once: captured graphs keep its addresses."""
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    m16 = (max_rows + 15) // 16
     ws = _WS.get(idx)
-    if ws is None or ws[0].shape[0] < max_rows or ws[1].shape[0] < m16:
-        cap = max(max_rows, 1024)
-        cap16 = (cap + 15) // 16
-        q_buf = torch.empty((cap, K), dtype=torch.uint8, device=device)
-        s_buf = torch.empty((cap16, K4_BLOCKS, 64), dtype=torch.int32, device=device)
-        ws = (q_buf, s_buf)
-        _WS[idx] = ws
+    if ws is None:
+        ws = _WS[idx] = (
+            torch.empty((MAX_M, K), dtype=torch.uint8, device=device),
+            torch.empty((MAX_M // 16, K4_BLOCKS, 64), dtype=torch.int32, device=device),
+        )
     return ws
 
 
@@ -81,7 +77,7 @@ def mxfp8_gemm_n50016_k6144(
         return out
 
     m16 = (m + 15) // 16
-    q_ws, s_ws = preallocate_workspace(m, x.device)
+    q_ws, s_ws = _workspace(x.device)
     xq = q_ws[:m]
     xs = s_ws[:m16]
     quantize_k6144(x, xq, xs)
@@ -111,7 +107,7 @@ def mxfp8_gemm_n50016_k6144(
 
 def warmup_mxfp8_gemm_n50016_k6144(device: torch.device) -> None:
     """Precompile all tile variants before CUDA graph capture."""
-    preallocate_workspace(1024, device)
+    _workspace(device)
     w_q = torch.zeros((N // 16, K // 128, 16, 128), dtype=torch.uint8, device=device)
     w_s = torch.zeros((N // 16, K4_BLOCKS, 64), dtype=torch.int32, device=device)
     # Representative M values covering every (mt, mh, tiles) bucket
@@ -237,7 +233,6 @@ class LanguageHead:
     def __init__(self, weight):
         self.target = shuffle_weight(weight)
         self.draft = pack_mxfp8_weight(weight)
-        preallocate_workspace(1024, weight.device)
 
     def warm_up(self):
         _warm_up(self.target)
