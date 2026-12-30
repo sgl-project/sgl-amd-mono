@@ -948,13 +948,11 @@ def _prepare_mode(x, w):
 
 
 def _prepare_sizes(mode):
-
     return WARM_UP_TOKENS
 
 
 def _prepare_inputs(mode, n, x, w):
     """One warm-up call at ``n`` tokens (zeros: the dispatch depends on shapes only)."""
-
     return (
         torch.zeros((n, H), device=w.router_weight.device, dtype=torch.bfloat16),
         w,
@@ -970,7 +968,6 @@ prepare_mxfp4_moe = entry(
 
 
 def _mxfp4_moe_prepared(x, w, *, return_partials, between=None):
-
     x.validate(w)
     q4 = (x.routed_codes, x.routed_scales)
     if x.shared_codes is None:
@@ -1397,7 +1394,6 @@ WARM_UP_TOKENS = (
 
 def _mode(x, w, *, return_partials=False, between=None):
     """What a call fixes about its kernels besides the token count (``sgl_amd_mono.minimax_m31.ops.warm_up``)."""
-
     kind = (
         "compact"
         if isinstance(x, MoeInputCompact)
@@ -1415,7 +1411,6 @@ def _mode(x, w, *, return_partials=False, between=None):
 
 def _inputs(mode, n, x, w, *, return_partials=False, between=None):
     """One warm-up call of the mode at ``n`` tokens (zeros: the dispatch depends on shapes only)."""
-
     xn = torch.zeros((n, H), device=w.router_weight.device, dtype=torch.bfloat16)
     if mode[0] != "bf16":
         xn = prepare_mxfp4_moe(xn, w)

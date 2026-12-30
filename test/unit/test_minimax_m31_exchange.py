@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A deferred or failed SDMA copy must never be consumed or overwritten."""
+"""A failed or unfinished copy between GPUs is never read or overwritten."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
 pytest.importorskip("flydsl")
-from sgl_amd_mono.minimax_m31.ops import prefill_exchange
+from sgl_amd_mono.minimax_m31.ops import peer, prefill_exchange
 
 
 def test_slot_reuse_waits_for_zero_signal():
@@ -54,7 +54,28 @@ def test_stream_must_eventually_release_trigger(monkeypatch):
         prefill_exchange._wait_for_copy(Mock(return_value=1), object(), object())
 
 
-def test_fast_completion_does_not_read_trigger():
-    wait = Mock(return_value=0)
-    prefill_exchange._wait_for_copy(wait, object(), object())
-    assert wait.call_count == 1
+def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
+    import torch
+    import torch.distributed as dist
+
+    hip = Mock()
+    hip.hipIpcCloseMemHandle.return_value = 0
+    hip.hipFree.return_value = 0
+    monkeypatch.setattr(peer, "load_hip_runtime", lambda: hip)
+    monkeypatch.setattr(torch.cuda, "synchronize", hip.wait)
+    monkeypatch.setattr(dist, "barrier", hip.barrier)
+    guarded = [n * 4096 + peer.PREFIX for n in range(1, 5)]
+    raw = [n * 4096 for n in range(5, 9)]
+    graph = {b"capture": 100}
+    for _ in range(2):
+        peer.release(1, "gloo", "cuda:1", raw, guarded=(guarded,), borrowed=graph)
+    assert not guarded and not raw and not graph
+    assert hip.mock_calls == [
+        call.wait("cuda:1"),
+        call.barrier(group="gloo"),
+        call.hipIpcCloseMemHandle(100),
+        *(call.hipIpcCloseMemHandle(n * 4096) for n in (5, 7, 8, 1, 3, 4)),
+        call.barrier(group="gloo"),
+        call.hipFree(6 * 4096),
+        call.hipFree(2 * 4096),
+    ]

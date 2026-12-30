@@ -520,7 +520,7 @@ class StagedArNormComm:
         """Registered small rows switch to per-wave hand-offs through 96 rows."""
         return (49 if mxfp8 else 37) <= rows <= 96
 
-    def supports(self, rows: int, mxfp8: bool = False) -> bool:
+    def supports(self, rows: int) -> bool:
         """All-reduce row counts supported for either output, eager and graphs."""
         return 4 <= rows <= MAX_DECODE_ROWS and rows % 4 == 0
 
@@ -802,7 +802,7 @@ class StagedArNormComm:
         if gemm_weight is not None:
             code_tile_rows = code_tile_rows_for(rows, gemm_weight)
         assert code_tile_rows is not None
-        assert self.supports(rows, True), rows
+        assert self.supports(rows), rows
         assert x.shape == (rows, H) and x.dtype == torch.bfloat16
         assert x.stride(1) == 1 and x.stride(0) % 8 == 0
         assert residual.shape == (rows, H) and residual.dtype == torch.bfloat16

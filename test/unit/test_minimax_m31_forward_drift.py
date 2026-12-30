@@ -40,5 +40,5 @@ def test_text_forward_has_not_drifted(module, cls, digest):
     actual = hashlib.sha256(code.encode()).hexdigest()[:16]
     assert actual == digest, (
         f"{cls}.forward changed to {actual}. Review the text path, residual "
-        "boundaries and DSpark taps in minimax_m31/forward.py before repinning."
+        "boundaries and DSpark taps in minimax_m31/serving/forward.py before repinning."
     )

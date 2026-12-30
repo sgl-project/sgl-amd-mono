@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify schedule eligibility before any checkpoint is repacked."""
+"""Kernel choice by row count: the boundaries, the fallbacks and the warm-up rows."""
 
 from dataclasses import replace
 
 import pytest
 import torch
 
-from sgl_amd_mono.minimax_m31.ops import mxfp8_linear, tables
+from sgl_amd_mono.minimax_m31.ops import (
+    draft_verify,
+    mxfp8_linear,
+    sparse_attention_kernel,
+    tables,
+)
 
 
 def test_negotiated_shapes_require_every_mode_and_producer(monkeypatch):
@@ -187,3 +192,93 @@ def test_editing_one_input_table_changes_only_that_route(monkeypatch, edited):
     mxfp8_linear.mxfp8_gemm_prequant(codes, scales, w, s, bf16, m)
     expected = ["candidate" if x == edited else "incumbent" for x in ("bf16", "row_major", "prequant")]  # fmt: skip
     assert launched == expected
+
+
+def test_deferred_qkv_never_reads_past_the_norm_tiles():
+    # With speculative decoding, a rectangular decode batch can straddle
+    # several producer and split-K thresholds before it reaches 1,024 rows.
+    n, k = 2560, 6144
+    for m in range(1, 1025):
+        tile = mxfp8_linear.prequant_code_tile_rows(m, n, k)
+        selected = mxfp8_linear._select_prequant_config(m, n, k, torch.bfloat16)
+        consumer = mxfp8_linear._deferred_qkv_config(m, n, k, selected)
+        if not tile:
+            assert consumer.kernel not in mxfp8_linear._SHUFFLED_A_KERNELS
+            continue
+        assert consumer.tile_m % 16 == 0
+        producer_rows = -(-m // tile) * tile
+        consumer_rows = -(-m // consumer.tile_m) * consumer.tile_m
+        assert consumer_rows <= producer_rows, (m, selected, consumer)
+
+
+@pytest.mark.parametrize("n,k", [(2560, 6144), (6144, 2048), (6144, 8192)])
+def test_row_major_codes_never_select_a_tiled_decode_kernel(n, k):
+    for m in (1, 7, 32, 49, 64, 97, 112, 128, 384, 2048, 32768):
+        cfg = mxfp8_linear._select_config(m, n, k, allow_decode=False)
+        assert cfg.kernel not in mxfp8_linear._SHUFFLED_A_KERNELS
+        if cfg.kernel not in ("aiter", "staged_ab", "4wave", "4wave_nt"):
+            assert mxfp8_linear.LAUNCHERS.get(cfg.kernel) is not None
+
+
+@pytest.mark.parametrize(
+    "n,name",
+    [
+        (1, "a4w4_small"),
+        (768, "a4w4_small"),
+        (769, "a4w4_bm128"),
+        (2047, "a4w4_bm128"),
+        (2048, "a4w4_bm128_router_quant"),
+        (4096, "a4w4_bm128_router_quant"),
+        (4097, "a4w4_router_quant"),
+        (32768, "a4w4_router_quant"),
+    ],
+)
+def test_moe_dispatch(n, name):
+    assert tables.variant_for(n) == name
+
+
+@pytest.mark.parametrize("n", [-1, 0, 87382])
+def test_invalid_moe_dispatch(n):
+    with pytest.raises(ValueError, match="token count"):
+        tables.variant_for(n)
+
+
+def test_decode_splits():
+    assert [
+        sparse_attention_kernel.stock_chunks_for(rows)
+        for rows in (1, 32, 33, 64, 65, 128, 129)
+    ] == [
+        8,
+        8,
+        4,
+        4,
+        2,
+        2,
+        1,
+    ]
+
+
+def test_tail_storage():
+    for rows in range(257, 409):
+        heavy, tpx, splits, grid = sparse_attention_kernel._schedule(rows, 256, 8)
+        if splits == 1:
+            assert tpx == 0 and grid >= rows
+        else:
+            assert heavy == 256
+            assert 2 <= splits <= 4
+            assert rows <= heavy + 8 * tpx < rows + 8
+            assert grid == heavy + 8 * tpx * splits
+        assert sparse_attention_kernel._schedule(rows, 256, 0) == (0, 0, 1, rows)
+    assert sparse_attention_kernel.maybe_alloc_fp8_scratch(409, None) is None
+
+
+def test_split_budget():
+    assert [draft_verify.choose_splits(n) for n in (1, 8, 9, 32, 33, 64, 112)] == [
+        32,
+        32,
+        16,
+        16,
+        15,
+        8,
+        4,
+    ]

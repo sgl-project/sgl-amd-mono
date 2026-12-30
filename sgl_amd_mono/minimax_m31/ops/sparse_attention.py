@@ -496,7 +496,6 @@ def nvfp4_sparse_prefill(
     block_table: torch.Tensor,
     query_req_id: torch.Tensor,
     query_abs_pos: torch.Tensor,
-    num_kv_heads: int,
     sm_scale: float,
     out: torch.Tensor,
     pack_out: torch.Tensor | None = None,
@@ -557,7 +556,7 @@ def warm_up_prefill(dev):
     dst = torch.empty((n, HG * 132), dtype=torch.uint8, device=dev)
     for packed in (None, dst):
         nvfp4_sparse_prefill(
-            q0, kv, idx, table, zeros, zeros, 1, D**-0.5, out, pack_out=packed
+            q0, kv, idx, table, zeros, zeros, D**-0.5, out, pack_out=packed
         )
 
 
@@ -579,7 +578,6 @@ def flash_decode_nvfp4_fp8(
     req_to_token: torch.Tensor,
     seq_lens: torch.Tensor,
     slot_ids: torch.Tensor,
-    block_size: int,
     topk_idx: torch.Tensor,
     sm_scale: float,
     v_scale: float,
@@ -748,7 +746,6 @@ def flash_decode_nvfp4_fused(
     req_to_token,
     seq_lens,
     slot_ids,
-    block_size,
     topk_idx,
     sm_scale,
     v_scale,
@@ -890,7 +887,6 @@ class SparseDecodePlan:
                     table,
                     lengths,
                     slots,
-                    128,
                     ids,
                     128**-0.5,
                     1.0,
@@ -1036,7 +1032,6 @@ class SparseDecode:
             self.req_to_token,
             self.lengths,
             self.slot_ids,
-            128,
             top,
             128**-0.5 * unit_scale(q_scale) * unit_scale(k_scale),
             unit_scale(v_scale),
@@ -1141,7 +1136,6 @@ class SparseAttention:
             workspace.table,
             ids,
             positions,
-            1,
             scale,
             out,
             pack_out=dst,

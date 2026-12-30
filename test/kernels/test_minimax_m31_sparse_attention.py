@@ -152,7 +152,7 @@ def _decode_inputs(rows):
     lengths = torch.full((rows,), 2048, dtype=torch.int32, device="cuda")
     slots = torch.zeros_like(lengths)
     table = torch.arange(2048, dtype=torch.int32, device="cuda").unsqueeze(0)
-    return [queries, k, v, table, lengths, slots, 128, selected, 128**-0.5, 1.0]
+    return [queries, k, v, table, lengths, slots, selected, 128**-0.5, 1.0]
 
 
 @pytest.mark.parametrize("rows", DECODE_ROWS.values(), ids=DECODE_ROWS)
@@ -160,7 +160,7 @@ def test_decode_averages_unit_values(rows):
     args = _decode_inputs(rows)
     q, k, v = args[:3]
     plan = SparseDecodePlan(rows)
-    assert plan.can_use_sparse_decode(q, k, v, args[7], 128)
+    assert plan.can_use_sparse_decode(q, k, v, args[6], 128)
     assert plan.is_contiguous_slab(k, v)
     # E2M1 +1, then -1 through the same scratch. With zero queries the exact
     # output is the mean of all the values, regardless of the page order.
@@ -181,7 +181,7 @@ def test_decode_selects_the_best_live_pages(width, live):
 
     # Map every logical page into the 16-page fixture, even for a 2M context.
     args = _decode_inputs(8)
-    table, lengths, selected = args[3], args[4], args[7]
+    table, lengths, selected = args[3], args[4], args[6]
     args[3] = table.repeat(1, width // 16)
     lengths.copy_(torch.arange(128 * live - 7, 128 * live + 1, device="cuda"))
     selected.fill_(-2)
@@ -214,7 +214,7 @@ def test_prefill_averages_unit_values(rows, packed):
     if packed:
         dst = torch.zeros((rows, 2112), dtype=torch.uint8, device="cuda")
     nvfp4_sparse_prefill(
-        q, kv, top, table, ids, positions, 1, 128**-0.5, out, pack_out=dst
+        q, kv, top, table, ids, positions, 128**-0.5, out, pack_out=dst
     )
     if packed:
         assert torch.isnan(out).all()

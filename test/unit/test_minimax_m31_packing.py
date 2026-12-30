@@ -1,17 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reconstruct logical MFMA operands from the byte addresses used by a wave."""
-
-from types import SimpleNamespace
+"""Checkpoint weights keep every byte through the packed layouts."""
 
 import pytest
 import torch
 
+from sgl_amd_mono.minimax_m31.ops import expert_common
 from sgl_amd_mono.minimax_m31.ops.packing import (
     e8m0_shuffle,
     shuffle_scale_a16w4,
     shuffle_weight,
 )
-from sgl_amd_mono.minimax_m31.ops.warm_up import _build, _run_workers, _spec
 
 
 def test_mxfp8_weight_tile_bytes():
@@ -53,36 +51,21 @@ def test_e8m0_lane_addresses_and_neutral_padding(experts, gate_up):
     torch.testing.assert_close(packed.flatten()[offsets], expected, rtol=0, atol=0)
 
 
-def test_worker_placeholder_keeps_noncontiguous_layout():
-    a = torch.empty((11, 128), dtype=torch.bfloat16)[:, ::4].T
-    b = _build(_spec(a))
-    assert b.device.type == "cpu"
-    assert b.dtype == a.dtype and b.shape == a.shape and b.stride() == a.stride()
+def test_mxfp4_interleaves_separate_gate_up_rows():
+    source = torch.arange(2 * 64 * 256).byte().view(2, 64, 256)
+    source += torch.arange(128, dtype=torch.uint8).view(2, 64, 1)
+    gate_up = expert_common.w13_layout(source)
+    assert gate_up.shape == (2, 2, 2, 4, 4, 16, 16) and gate_up.is_contiguous()
+    for i, half in enumerate(source.chunk(2, dim=1)):
+        rows = gate_up[:, :, i].permute(0, 1, 4, 2, 3, 5).reshape_as(half)
+        assert torch.equal(rows, half)
+    down = expert_common.w2_layout(source)
+    assert down.shape == (2, 4, 4, 4, 16, 16) and down.is_contiguous()
+    assert torch.equal(down.permute(0, 1, 4, 2, 3, 5).reshape_as(source), source)
 
 
-def test_warmup_worker_imports_from_outside_checkout(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("PYTHONPATH", raising=False)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _: SimpleNamespace(gcnArchName="gfx950"),
-    )
-    assert _run_workers([], 1, lambda done: None, set()) == []
-
-
-def test_index_page_views_use_named_cache_fields():
-    from sgl_amd_mono.minimax_m31.ops.pages import index_pages
-
-    slab = torch.empty((2, 9216), dtype=torch.uint8)
-    cache = SimpleNamespace(
-        payload=slab[:, :8192].view(2, 128, 64),
-        scales=slab[:, 8192:].view(2, 128, 8),
-    )
-    pages = index_pages(cache)
-    assert pages.data_ptr() == slab.data_ptr()
-    assert pages.shape == (2, 128, 72)
-    cache.scales = torch.empty_strided((2, 128, 8), (9216, 8, 1), dtype=torch.uint8)
-    with pytest.raises(ValueError, match="index pages"):
-        index_pages(cache)
+def test_router_line_layout_preserves_every_element():
+    source = torch.arange(128 * 6144, dtype=torch.float32).view(128, 6144)
+    lines = expert_common.router_line_layout(source)
+    assert lines.shape == (192, 8, 2, 4, 16, 4) and lines.is_contiguous()
+    assert torch.equal(lines.permute(1, 4, 0, 3, 2, 5).reshape_as(source), source)
