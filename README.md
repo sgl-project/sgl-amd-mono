@@ -126,7 +126,10 @@ sgl-amd-mono/
 ├── sgl_amd_mono/
 │   ├── __init__.py    # registers each model's spec with SGLang
 │   ├── common/        # HIP device runtime: guarded waits, epochs, peer memory
-│   └── <model>/       # one package per model: spec, forward, check, <isa>/ kernels
+│   └── <model>/       # one package per model: spec, config, check, draft
+│       ├── <isa>/     # whole-layer kernels, for --enable-amd-monokernel
+│       ├── ops/       # operators and their kernels, called by serving/
+│       └── serving/   # the model's own forward, for --model-forward-backend mono
 ├── scripts/ci/        # the AMD PR test and nightly
 └── test/
     ├── unit/          # CPU tests: the specs and the SGLang interface contract
