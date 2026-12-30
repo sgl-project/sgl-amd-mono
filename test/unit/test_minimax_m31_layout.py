@@ -21,6 +21,11 @@ def _imports(tree, package):
 
 def test_imports_go_one_way():
     whole_layer = {"gfx950", "spec", "check"}
+    other_models = tuple(
+        f"sgl_amd_mono.{p.name}."
+        for p in MODEL.parent.iterdir()
+        if p.is_dir() and p.name not in ("common", MODEL.name)
+    )
     for path in MODEL.rglob("*.py"):
         parts = path.relative_to(MODEL).with_suffix("").parts
         own_package = ".".join([PACKAGE, *parts[:-1]])
@@ -29,6 +34,7 @@ def test_imports_go_one_way():
             banned.add("serving")
         for name in _imports(ast.parse(path.read_text()), own_package):
             assert parts[0] != "ops" or name.split(".")[0] != "sglang", (path, name)
+            assert not name.startswith(other_models), (path, name)
             if name.startswith(PACKAGE + "."):
                 first = name.removeprefix(PACKAGE + ".").split(".")[0]
                 assert first not in banned, (path, name)
