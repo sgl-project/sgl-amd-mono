@@ -345,11 +345,13 @@ its `server-speed` is compared against the off side.
 A PR's two statuses fail when a check fails. `unit-tests (CPU)`, its own status:
 
 - `unit-tests (CPU)`: a unit test fails that does not fail the same way on the
-  PR's merge-base. `cpu_tests.py` runs `test/unit` on both: a failure the base has
-  too, with the same message (paths and addresses masked), is the base branch's and
-  is named, not failed; a PR that makes a failing test fail differently (a new
-  hash in a drift test, a worse value) is held to it. A test that fails only for
-  want of AITER or a GPU is named and left to `common`.
+  PR's merge-base. `cpu_tests.py` runs `test/unit` on the PR and, only when
+  non-GPU failures appear, re-runs those failing test files on the merge-base
+  (falling back to full `test/unit` if a failure cannot be mapped to a file): a
+  failure the base has too, with the same message (paths and addresses masked), is
+  the base branch's and is named, not failed; a PR that makes a failing test fail
+  differently (a new hash in a drift test, a worse value) is held to it. A test
+  that fails only for want of AITER or a GPU is named and left to `common`.
 
 `AMD PR test`:
 
