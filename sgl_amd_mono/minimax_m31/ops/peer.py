@@ -49,16 +49,41 @@ def agree(error, rank: int, group) -> None:
         raise RuntimeError(f"sharing peer memory failed, by rank: {errors}")
 
 
-def share(rank: int, group, *sizes: int, pools=(), guarded=()) -> list[list[int]]:
-    """Allocate buffers of these byte sizes on every rank and map the peers' copies on
-    the current device. Returns the four addresses of each: ``pools`` (coarse-grained),
-    then ``sizes`` (uncached), then ``guarded`` (uncached, with a guard before the
-    address). If one rank fails, every rank frees what it has and raises."""
+def connect(rank: int, group, buffers, error=None, offsets=None) -> list[list[int]]:
+    """Map the peers' copies of ``buffers``, this rank's (base, IPC handle) pairs, on the
+    current device. Returns the four addresses of each, ``offsets`` past its base. If one
+    rank has an ``error`` or can't map, every rank closes its mappings and raises."""
     import torch.distributed as dist
 
+    agree(error, rank, group)
+    offsets = offsets or [0] * len(buffers)
+    tables = [[base + offset] * 4 for (base, _), offset in zip(buffers, offsets)]
+    handles = exchange([handle for _, handle in buffers], rank, group)
+    opened = []
+    try:
+        for peer in (peer for peer in range(4) if peer != rank):
+            for table, raw, offset in zip(tables, handles[peer], offsets):
+                opened.append(open_mem_handle(raw))
+                table[peer] = opened[-1] + offset
+    except (RuntimeError, ValueError) as exc:
+        error = str(exc)
+    try:
+        agree(error, rank, group)
+    except RuntimeError:
+        for ptr in opened:
+            load_hip_runtime().hipIpcCloseMemHandle(ctypes.c_void_p(ptr))
+        dist.barrier(group=group)  # the caller may free what the peers had mapped
+        raise
+    return tables
+
+
+def share(rank: int, group, *sizes: int, pools=(), guarded=()) -> list[list[int]]:
+    """Allocate buffers of these byte sizes on every rank and connect them: ``pools``
+    (coarse-grained), then ``sizes`` (uncached), then ``guarded`` (uncached, with a guard
+    before the address). If one rank fails, every rank frees its buffers and raises."""
     device = torch.device("cuda", torch.cuda.current_device())
     offsets = [0] * (len(pools) + len(sizes)) + [PREFIX] * len(guarded)
-    owned, opened, error = [], [], None
+    owned, error = [], None
     try:
         for size in pools:
             owned.append(allocate_pool(size, device)[:2])
@@ -67,26 +92,11 @@ def share(rank: int, group, *sizes: int, pools=(), guarded=()) -> list[list[int]
     except RuntimeError as exc:
         error = str(exc)
     try:
-        agree(error, rank, group)
-        tables = [[base + off] * 4 for (base, _), off in zip(owned, offsets)]
-        handles = exchange([handle for _, handle in owned], rank, group)
-        try:
-            for peer in (peer for peer in range(4) if peer != rank):
-                for table, raw, offset in zip(tables, handles[peer], offsets):
-                    opened.append(open_mem_handle(raw))
-                    table[peer] = opened[-1] + offset
-        except (RuntimeError, ValueError) as exc:
-            error = str(exc)
-        agree(error, rank, group)
+        return connect(rank, group, owned, error, offsets)
     except RuntimeError:
-        hip = load_hip_runtime()
-        for ptr in opened:
-            hip.hipIpcCloseMemHandle(ctypes.c_void_p(ptr))
-        dist.barrier(group=group)  # no rank frees a buffer that a peer still maps
         for base, _ in owned:
-            hip.hipFree(ctypes.c_void_p(base))
+            load_hip_runtime().hipFree(ctypes.c_void_p(base))
         raise
-    return tables
 
 
 def check_device(device) -> None:

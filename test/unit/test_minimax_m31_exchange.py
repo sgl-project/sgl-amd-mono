@@ -132,4 +132,5 @@ def test_failed_sharing_raises_on_every_rank_and_frees_it_all(
     assert calls == [("hipIpcCloseMemHandle", n) for n in closed] + [
         ("hipFree", n) for n in freed
     ]
-    assert hip.mock_calls[len(closed)] == call.barrier(group="gloo")
+    if step == "map":  # the peers close before this rank frees
+        assert hip.mock_calls[len(closed)] == call.barrier(group="gloo")

@@ -37,7 +37,7 @@ from .device import (
     xcd_row,
 )
 from .ipc import allocation_handle, load_hip_runtime
-from .peer import exchange, share
+from .peer import connect, exchange
 from .peer_kernel import _load_clean, compile_fence_publish
 
 SOURCES = kernel_sources(__name__)
@@ -423,12 +423,16 @@ class VocabGather:
         run_compiled(
             compile_fence_publish(), ready.data_ptr(), 1, torch.cuda.current_stream()
         )
-        base, handle = allocation_handle(weight.data_ptr())
+        error = None
+        try:
+            base, handle = allocation_handle(weight.data_ptr())
+        except RuntimeError as exc:
+            base, handle, error = 0, b"", str(exc)
         torch.cuda.synchronize(weight.device)
         shards = exchange((weight.data_ptr() - base, self.shard_vocab), rank, group)
         if any(vocab != self.shard_vocab for _, vocab in shards):
             raise ValueError("unequal vocabulary shards")
-        self.mapped = share((base, handle), rank, group)
+        (self.mapped,) = connect(rank, group, [(base, handle)], error)
         pointers = [p + offset for p, (offset, _) in zip(self.mapped, shards)]
         self.peers = torch.tensor(pointers, dtype=torch.int64, device=weight.device)
         torch.cuda.synchronize(weight.device)
