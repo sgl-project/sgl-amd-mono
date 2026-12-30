@@ -51,8 +51,16 @@ def dispatched(monkeypatch):
     try:
         import flydsl.compiler as flyc
         from flydsl.expr.typing import Stream
+        from flydsl.utils import env as _flydsl_env  # noqa: F401
     except ImportError:
-        for name in ("flydsl", "flydsl.compiler", "flydsl.expr", "flydsl.expr.typing"):
+        for name in (
+            "flydsl",
+            "flydsl.compiler",
+            "flydsl.expr",
+            "flydsl.expr.typing",
+            "flydsl.utils",
+            "flydsl.utils.env",
+        ):
             monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
         flyc = sys.modules["flydsl.compiler"]
 
@@ -60,9 +68,22 @@ def dispatched(monkeypatch):
             def __init__(self, value=None):
                 self.value = value
 
+        class _CompileEnv:
+            @property
+            def compile_only(self) -> bool:
+                return os.environ.get("COMPILE_ONLY", "").lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+
         sys.modules["flydsl.expr.typing"].Stream = Stream
+        sys.modules["flydsl.utils.env"].compile = _CompileEnv()
+        sys.modules["flydsl.utils"].env = sys.modules["flydsl.utils.env"]
         sys.modules["flydsl"].compiler = flyc
         sys.modules["flydsl"].expr = sys.modules["flydsl.expr"]
+        sys.modules["flydsl"].utils = sys.modules["flydsl.utils"]
         sys.modules["flydsl.expr"].typing = sys.modules["flydsl.expr.typing"]
 
     def fake_compile(target, *args, compile_only=False, **kwargs):
@@ -351,7 +372,8 @@ def test_the_two_request_drafts_ffn_launch_is_compiled_once(monkeypatch, dispatc
     assert key == (12, False, True, 8)
     assert isinstance(launch, compiled.Launch) and launch.launch is launcher
     launch(1, 2, stream=STREAM)  # as ``DraftFfn.run`` calls it
-    assert dispatched == [(launcher, (1, 2, STREAM), False)]
+    assert [t for t, _, _ in dispatched.compiled] == [launcher]
+    assert dispatched.runs == [(launcher, (1, 2, STREAM))]
 
 
 @pytest.mark.parametrize("rows", [6, 12])
@@ -415,7 +437,9 @@ def test_the_two_request_post_launch_is_compiled_once(monkeypatch, dispatched):
     # one kernel a route, shared by the layers' hosts
     assert ph.PostHost(key).launch is host.launch and len(built) == 1
     host.compile()
-    assert dispatched == [(built[0], (0, 0, STREAM), True)]
+    assert len(dispatched.compiled) == 1
+    assert dispatched.compiled[0][:2] == (built[0], (0, 0))
+    assert dispatched.runs == []
 
     ints = lambda n=4: torch.zeros(n, dtype=torch.int32)  # noqa: E731
     host.rt = NS(epoch=ints(), scratch=ints(), sym=11, peers=12, rank=3)
@@ -437,11 +461,12 @@ def test_the_two_request_post_launch_is_compiled_once(monkeypatch, dispatched):
     }
     for _ in range(2):  # two layers' calls: the same compiled launch
         assert host.run("post", handle, ins, {}) == outs
-    for exe, args, compile_only in dispatched[1:]:
-        assert exe is built[0] and not compile_only
+    assert len(dispatched.compiled) == 1
+    assert len(dispatched.runs) == 2
+    for exe, args in dispatched.runs:
+        assert exe is built[0]
         # the runtime's five, the launch's 28 tensors, the stream last
         assert args[2:5] == (11, 12, 3) and args[-1] == STREAM and len(args) == 34
-    assert len(dispatched) == 3
 
 
 def test_the_step_metadata_launch_is_compiled_once_a_layout(monkeypatch, dispatched):

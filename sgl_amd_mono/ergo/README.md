@@ -2,7 +2,7 @@
 
 This plugin serves the native [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo)
 checkpoint with [Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark).
-It requires upstream SGLang's gfx950 Ergo path, AITER, and FlyDSL 0.5.0+.
+It requires upstream SGLang's gfx950 Ergo path, AITER, and FlyDSL 0.6.0+.
 Use [the recipe](../../test/e2e/ergo_server.py) with
 `--enable-amd-monokernel`. The flag is optional: with it off the normal
 SGLang model uses the same loaded weights.

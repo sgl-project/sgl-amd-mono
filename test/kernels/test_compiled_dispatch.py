@@ -140,3 +140,17 @@ def test_native_run_compiled_cold_compiles_once_then_reuses(monkeypatch):
     run_compiled(launch, out.data_ptr(), 55, s1)
     s1.synchronize()
     assert out.tolist() == [2, 55]
+
+    # Under COMPILE_ONLY=1, neither a warm nor a cold launcher executes on the GPU.
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    run_compiled(launch, out.data_ptr(), 66, s1)
+    s1.synchronize()
+    assert out.tolist() == [2, 55]
+
+    monkeypatch.undo()
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    cold = _make_increment_launch(flyc)
+    out_cold = torch.zeros(2, dtype=torch.int32, device="cuda")
+    run_compiled(cold, out_cold.data_ptr(), 77, s1)
+    s1.synchronize()
+    assert out_cold.tolist() == [0, 0]
