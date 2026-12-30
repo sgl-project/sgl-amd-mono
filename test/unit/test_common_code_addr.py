@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import struct
 import unittest
+from unittest import mock
 
 import sgl_amd_mono.common.code_addr as code_addr
 
@@ -56,6 +58,59 @@ class TestCodeAddr(unittest.TestCase):
             code_addr._elf_funcs(elf),
             {"kernel_alpha": (0x1000, 0x240), "kernel_beta": (0x4000, 0x100)},
         )
+
+    def test_all_kernels_propagates_unexpected_callback_errors(self):
+        """Unexpected errors inside the ctypes callback must propagate to the caller rather than being swallowed."""
+        elf = _build_minimal_elf64([("kernel_alpha", (1 << 4) | 2, 0x1000, 0x240)])
+        buf = ctypes.create_string_buffer(elf, len(elf))
+        buf_addr = ctypes.addressof(buf)
+        delta = 0x50000
+
+        it_lco_t = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_uint64, code_addr._CB_LCO, ctypes.c_void_p
+        )
+        info_t = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p
+        )
+        it_exe_t = ctypes.CFUNCTYPE(ctypes.c_int, code_addr._CB_EXE, ctypes.c_void_p)
+
+        @it_exe_t
+        def fake_it_exe(cb, data):
+            return cb(1, data)
+
+        @it_lco_t
+        def fake_it_lco(exe, cb, data):
+            return cb(exe, 2, data)
+
+        @info_t
+        def fake_info(lco, attr, out_ptr):
+            if attr in (2, 4):
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32))[0] = 2
+            elif attr == 5:
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint64))[0] = buf_addr
+            elif attr == 6:
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint64))[0] = len(elf)
+            elif attr == 8:
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_int64))[0] = delta
+            return 0
+
+        table = (ctypes.c_void_p * 7)()
+        table[3] = ctypes.cast(fake_it_lco, ctypes.c_void_p)
+        table[4] = ctypes.cast(fake_info, ctypes.c_void_p)
+        table[6] = ctypes.cast(fake_it_exe, ctypes.c_void_p)
+
+        with mock.patch.object(code_addr, "_table", return_value=table):
+            self.assertEqual(
+                code_addr.all_kernels(),
+                {"kernel_alpha": [(0x1000 + delta, 0x240)]},
+            )
+            with (
+                mock.patch.object(
+                    code_addr, "_elf_funcs", side_effect=RuntimeError("boom")
+                ),
+                self.assertRaisesRegex(RuntimeError, "boom"),
+            ):
+                code_addr.all_kernels()
 
 
 if __name__ == "__main__":

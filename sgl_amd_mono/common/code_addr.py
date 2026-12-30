@@ -69,35 +69,46 @@ def all_kernels() -> dict[str, list[tuple[int, int]]]:
         ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p
     )(t[4])
     found: dict[str, list[tuple[int, int]]] = {}
+    callback_error: list[BaseException] = []
 
     def lco_cb(exe: int, lco: int, data: int) -> int:
-        kind, stype = ctypes.c_uint32(), ctypes.c_uint32()
-        base, size, delta = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_int64()
-        info(lco, 2, ctypes.byref(kind))
-        info(lco, 4, ctypes.byref(stype))
-        if kind.value != 2 or stype.value != 2:  # in-memory agent code objects only
-            return 0
-        info(lco, 5, ctypes.byref(base))
-        info(lco, 6, ctypes.byref(size))
-        info(lco, 8, ctypes.byref(delta))
-        elf = ctypes.string_at(base.value, size.value)
         try:
-            funcs = _elf_funcs(elf)
-        # skip non-ELF or truncated code objects; other errors propagate
-        except (struct.error, ValueError, UnicodeDecodeError, IndexError):
-            pass
-        else:
-            for name, (val, sz) in funcs.items():
-                found.setdefault(name, []).append((val + delta.value, sz))
-        return 0
+            kind, stype = ctypes.c_uint32(), ctypes.c_uint32()
+            base, size, delta = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_int64()
+            info(lco, 2, ctypes.byref(kind))
+            info(lco, 4, ctypes.byref(stype))
+            if kind.value != 2 or stype.value != 2:  # in-memory agent code objects only
+                return 0
+            info(lco, 5, ctypes.byref(base))
+            info(lco, 6, ctypes.byref(size))
+            info(lco, 8, ctypes.byref(delta))
+            elf = ctypes.string_at(base.value, size.value)
+            try:
+                funcs = _elf_funcs(elf)
+            # skip non-ELF or truncated code objects
+            except (struct.error, ValueError, UnicodeDecodeError, IndexError):
+                pass
+            else:
+                for name, (val, sz) in funcs.items():
+                    found.setdefault(name, []).append((val + delta.value, sz))
+            return 0
+        except (
+            BaseException
+        ) as exc:  # ctypes swallows exceptions escaping CFUNCTYPE callbacks
+            callback_error.append(exc)
+            return 1
 
     lcb = _CB_LCO(lco_cb)
 
     def exe_cb(exe: int, data: int) -> int:
-        it_lco(exe, lcb, None)
-        return 0
+        if callback_error:
+            return 1
+        rc_lco = it_lco(exe, lcb, None)
+        return 1 if callback_error else rc_lco
 
     ecb = _CB_EXE(exe_cb)
     rc = it_exe(ecb, None)
+    if callback_error:
+        raise callback_error[0]
     assert rc == 0, f"hsa executable iterator failed with rc={rc}"
     return found
