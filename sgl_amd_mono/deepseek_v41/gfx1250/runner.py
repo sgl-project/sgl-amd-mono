@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 NL, NDR = D.LAYERS, D.DRAFT_LAYERS
 KERNELS = __package__ + ".kernels"
 KERNEL_MODULES = (
-    "device attention front moe draft_ctx head sample_common sample markov tail step prep"
+    "device attention front moe draft_ctx head sample_common sample markov tail step prep lds_clear"
 ).split()
 STATUS_SLOTS = (
     4  # page-locked STOP/stamp slots of the fused rounds (read two launches later)
@@ -652,6 +652,8 @@ class StepRunner:
                 blocks_per_cu,
                 code_object_target,
             )
+            if why is None:
+                why = self._clear_lds()
         except Exception as err:  # a compile that fails on this rank alone must still reach the agreement
             why = f"step kernel build: {type(err).__name__}: {err}"
         if not group_agree(why is None, self.cpu_group):
@@ -661,6 +663,18 @@ class StepRunner:
         if self.cpu_group is not None:
             torch.distributed.barrier(group=self.cpu_group)
         return launchers
+
+    def _clear_lds(self) -> str | None:
+        """Zeroes every CU's LDS (``kernels/lds_clear.py``): a process that died in its first
+        launch leaves the tags this process's first launch waits for, and that launch never
+        ends. Returns why the device cannot run the step (its CTAs were not all resident at
+        once), or None."""
+        words = torch.zeros(2, dtype=torch.int32, device=self.device)
+        self.K["lds_clear"].build()(words.data_ptr(), torch.cuda.current_stream())
+        came, saw = words.tolist()
+        if saw == D.CTAS:
+            return None
+        return f"{came} CTAs ran, {saw} of the step's {D.CTAS} were resident at once"
 
     def _launch_args(self) -> tuple:
         """A launch's arguments: the first four ranks' receive buffers, the hand-off
