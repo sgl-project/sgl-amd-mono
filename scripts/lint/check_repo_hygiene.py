@@ -1,24 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Pre-commit lint: enforce sgl-amd-mono packaging, ISA, SPDX, and exception hygiene.
+"""Pre-commit lint enforcing sgl-amd-mono packaging, layout, ISA, and code hygiene.
 
-Checks:
-1. ``pyproject.toml`` keeps ``[project].dependencies = []`` (SGLang, torch,
-   aiter, and flydsl come from SGLang's ROCm image).
-2. ISA directory isolation: files under ``gfx950/`` never import ``gfx1250`` or
-   ``GFX1250`` (and vice versa).
-3. Exact architecture gates: no substring ISA literals (``"gfx95"``,
-   ``"gfx12"``, ``"gfx94"``, ``"gfx90"``) in ``sgl_amd_mono/``.
-4. No silent broad exception swallows (``except:`` / ``except Exception:`` /
-   ``except BaseException:`` whose body is only ``pass``, ``...``, or
-   ``return None``).
-5. No duplicate docstrings or stray string-literal statements in module, class,
-   or function bodies.
-6. Every Python file under ``sgl_amd_mono/`` has an SPDX header in lines 1-3.
-
-Existing legacy sites are pinned in ``scripts/lint/hygiene_baseline.json`` as a
-shrink-only ratchet: new violations fail lint, and stale entries must be
-removed when cleaned up.
+Rules live in ``check_pyproject`` / ``scan_file`` (see ``_RULE_HELP``). Legacy
+violations are pinned in ``scripts/lint/hygiene_baseline.json`` as a shrink-only
+ratchet: new violations fail lint, and stale entries must be removed.
 """
 
 from __future__ import annotations
@@ -42,6 +28,8 @@ BASELINE_PATH = Path(__file__).resolve().with_name("hygiene_baseline.json")
 
 EXCLUDED_PREFIXES = ("sgl_amd_mono/muse_spark/muse_tlx/kernels/",)
 SUBSTRING_ISA_LITERALS = frozenset({"gfx95", "gfx12", "gfx94", "gfx90"})
+HEAVY_CONFIG_IMPORTS = frozenset({"torch", "flydsl", "aiter", "triton", "sglang"})
+ISA_DIRS = frozenset({"gfx950", "gfx1250"})
 
 
 def _is_excluded(rel: str) -> bool:
@@ -108,6 +96,48 @@ def scan_file(source: str, rel: str) -> dict[str, list[int]]:
     tree = ast.parse(source, filename=rel)
     parts = Path(rel).parts
 
+    if Path(rel).name == "__init__.py" and rel != "sgl_amd_mono/__init__.py":
+        for idx, stmt in enumerate(tree.body):
+            is_docstring = (
+                idx == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            )
+            if not is_docstring:
+                findings["non_empty_init"].append(stmt.lineno)
+                break
+
+    if Path(rel).name == "config.py":
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(
+                    alias.name.split(".")[0] in HEAVY_CONFIG_IMPORTS
+                    for alias in node.names
+                ):
+                    findings["heavy_config_import"].append(node.lineno)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] in HEAVY_CONFIG_IMPORTS:
+                    findings["heavy_config_import"].append(node.lineno)
+
+    in_isa_or_common = (len(parts) >= 2 and parts[1] == "common") or bool(
+        ISA_DIRS & set(parts)
+    )
+    if not in_isa_or_common:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                for decorator in node.decorator_list:
+                    target = (
+                        decorator.func if isinstance(decorator, ast.Call) else decorator
+                    )
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and target.attr == "kernel"
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "flyc"
+                    ):
+                        findings["flydsl_kernel_outside_isa"].append(node.lineno)
+
     if "gfx950" in parts or "gfx1250" in parts:
         other_dir = "gfx1250" if "gfx950" in parts else "gfx950"
         other_const = "GFX1250" if "gfx950" in parts else "GFX950"
@@ -171,6 +201,16 @@ _RULE_HELP = {
     "substring_isa": "use exact ISA checks (`== 'gfx950'`, `== 'gfx1250'`), not substrings",
     "silent_broad_except": "do not swallow errors in broad `except Exception: pass/return None`",
     "dead_string_stmt": "remove duplicate docstring or stray string-literal statement",
+    "non_empty_init": (
+        "keep non-root `__init__.py` SPDX + docstring only; put constants/helpers "
+        "in `config.py` or a submodule"
+    ),
+    "heavy_config_import": (
+        "keep `config.py` pure Python (no torch/flydsl/aiter/triton/sglang imports)"
+    ),
+    "flydsl_kernel_outside_isa": (
+        "place `@flyc.kernel` definitions under `<model>/<isa>/` (`gfx950/` or `gfx1250/`)"
+    ),
 }
 
 

@@ -6,7 +6,12 @@ See [README.md](README.md) for supported models, `test/e2e/<model>_server.py` fo
 ## Scope & Layout
 
 - **What belongs here:** model forwards, persistent kernels, and speculative-decoding glue (DSpark, DFLASH, MTP, EAGLE). General SGLang runtime/scheduler/AITER improvements go to `sgl-project/sglang`.
-- **Per-model layout:** `sgl_amd_mono/<model>/` holds model specs/forwards (`spec.py`, `forward.py`, `draft.py`, `check.py`) and ISA-specific directories (`gfx950/`, `gfx1250/`). A second kernel implementation lives in `sgl_amd_mono/<model>/<name>/` (registered in `IMPLEMENTATIONS[<name>]`, selected via `--enable-amd-monokernel <name>`), sharing host code (`weights.py`, `check.py`) but never importing the other implementation's kernels. Put shared runtime and setup helpers in `common/` (never copy-paste across models).
+- **Per-model layout** (enforced by `scripts/lint/check_repo_hygiene.py`):
+  - `<model>/__init__.py` and `<model>/<isa>/__init__.py`: SPDX + short docstring only (zero code, constants, or imports).
+  - `<model>/config.py`: pure-Python model constants (`HF_CONFIG`, `MAX_CTX`, etc.) shared by `spec.py`, `draft.py`, and CPU tests (zero `torch`/`flydsl`/`aiter`/`triton`/`sglang` imports).
+  - `<model>/spec.py` (and `draft.py`, `forward.py`, `check.py`): plugin contract + `SGLANG_READS`.
+  - `<model>/<isa>/` (`gfx950/`, `gfx1250/`): ISA-isolated kernels (`@flyc.kernel`) and `runner.py`.
+  - A second kernel implementation lives in `<model>/<name>/` (registered in `IMPLEMENTATIONS[<name>]`, selected via `--enable-amd-monokernel <name>`), sharing host code (`weights.py`, `check.py`) without importing the other implementation's kernels. Shared runtime/setup helpers live in `common/`.
 - **Operators:** An operator is one file, `<model>/<isa>/<op>.py`, with one public function, `prepare`. It returns a handle, or the reason it refused before changing anything. Its docstring states the rounding, the tolerance and the test. Large device code goes in `<isa>/stages/<op>.py`, and device code several operators use goes in `stages/` under what it computes. Imports go one way: operator, then `stages/`, then `tables.py` and the launch helpers. `tables.py` maps row ranges to configurations, says why, and imports no device library.
 - **Registration & packaging:** Keep `sgl_amd_mono/__init__.py` pure registration and `pyproject.toml` `[project].dependencies = []` (the ROCm image provides `torch`, `aiter`, and `flydsl`; check capabilities at runtime if needed).
 - **ISA isolation & exact gates:** `gfx950/` and `gfx1250/` must not import each other or branch on another ISA. Gate on exact ISA strings (`== "gfx950"`, `== "gfx1250"`), never substrings (`"gfx95"`) or range math.

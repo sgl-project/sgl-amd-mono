@@ -9,10 +9,15 @@ their forwards (``<model>/spec.py``, ``<model>/draft.py``) and its kernels per I
 entry point in ``pyproject.toml``), which registers each spec.
 """
 
+from __future__ import annotations
+
 import contextvars
 import importlib.util
 import os
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
+
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 __version__ = "0.1.0.dev0"
 
@@ -83,23 +88,13 @@ def backend_of(implementation: Any) -> str:
 
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
-SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
-        "register",
-        "register(model_type)",
-    ),
-    "srt/arg_groups/model_override_base.py": ("resolving_view",),
-    # Hook name may be handle_monokernel or legacy handle_amd_monokernel (#46625).
-    "srt/arg_groups/resolution_hooks.py": ("register_resolution_hook",),
-}
-
-_RESOLVING_CFG: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "sgl_amd_mono_resolving_cfg", default=None
+_RESOLVING_CFG: contextvars.ContextVar[Optional[ServerArgsView]] = (
+    contextvars.ContextVar("sgl_amd_mono_resolving_cfg", default=None)
 )
 _MONOKERNEL_HOOK_INSTALLED = False
 
 
-def resolving_config() -> Any:
+def resolving_config() -> Optional[ServerArgsView]:
     """Active ResolvingConfig inside handle_monokernel, or None outside it."""
     return _RESOLVING_CFG.get()
 
@@ -115,10 +110,12 @@ def _install_monokernel_resolution_hook() -> None:
         return
 
     def _make_scope_hook(hook_name: str):
-        def _scope_resolving_cfg(server_args, previous):
+        def _scope_resolving_cfg(
+            server_args: ServerArgsView, previous: Callable[[ServerArgsView], None]
+        ) -> None:
             from sgl_amd_mono.kimi_k31.resolution import preserve_exact_decode_graphs
 
-            cfg = resolving_view(server_args)
+            cfg = cast("ServerArgsView", resolving_view(server_args))
             cfg_token = _RESOLVING_CFG.set(cfg)
             try:
                 with preserve_exact_decode_graphs(server_args, cfg, hook_name):

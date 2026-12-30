@@ -48,7 +48,7 @@ repos:
         pass_filenames: false
         files: ^(sgl_amd_mono/.*\.py|scripts/lint/(check_env_vars\.py|env_vars_baseline\.json))$
       - id: check-repo-hygiene
-        name: enforce packaging, ISA isolation, SPDX, and silent-except hygiene
+        name: enforce packaging, layout, ISA, and code hygiene
         entry: python3 scripts/lint/check_repo_hygiene.py
         language: system
         pass_filenames: false

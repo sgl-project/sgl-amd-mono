@@ -215,6 +215,68 @@ class TestCheckRepoHygiene(unittest.TestCase):
         self.assertEqual(len(stale), 1)
         self.assertIn("STALE BASELINE", stale[0])
 
+    def test_rejects_non_empty_subpackage_init_and_allows_root_init(self):
+        errors = self._run(
+            {
+                "sgl_amd_mono/__init__.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    '"""Root plugin entrypoint."""\n'
+                    "SPECS = {}\n"
+                ),
+                "sgl_amd_mono/ok/__init__.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    '"""Clean subpackage docstring."""\n'
+                ),
+                "sgl_amd_mono/bad/__init__.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    '"""Subpackage with constants."""\n'
+                    "HF_CONFIG = {}\n"
+                ),
+                "sgl_amd_mono/bad_import/__init__.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\nfrom . import helper\n"
+                ),
+            }
+        )
+        self.assertEqual(len(errors), 2)
+        joined = "\n".join(errors)
+        self.assertNotIn("sgl_amd_mono/__init__.py", joined)
+        self.assertNotIn("sgl_amd_mono/ok/__init__.py", joined)
+        self.assertIn("NEW NON_EMPTY_INIT sgl_amd_mono/bad/__init__.py", joined)
+        self.assertIn("NEW NON_EMPTY_INIT sgl_amd_mono/bad_import/__init__.py", joined)
+
+    def test_rejects_heavy_config_imports_and_flydsl_kernels_outside_isa(self):
+        errors = self._run(
+            {
+                "sgl_amd_mono/m/config.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "import torch\n"
+                    "HF_CONFIG = {}\n"
+                ),
+                "sgl_amd_mono/m/k.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "import flydsl.compiler as flyc\n"
+                    "@flyc.kernel(name='bad')\n"
+                    "def bad_kernel():\n"
+                    "    pass\n"
+                ),
+                "sgl_amd_mono/m/gfx950/config.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\nHIDDEN = 4096\n"
+                ),
+                "sgl_amd_mono/m/gfx950/k.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "import flydsl.compiler as flyc\n"
+                    "@flyc.kernel(name='ok')\n"
+                    "def ok_kernel():\n"
+                    "    pass\n"
+                ),
+            }
+        )
+        self.assertEqual(len(errors), 2)
+        joined = "\n".join(errors)
+        self.assertIn("NEW HEAVY_CONFIG_IMPORT sgl_amd_mono/m/config.py", joined)
+        self.assertIn("NEW FLYDSL_KERNEL_OUTSIDE_ISA sgl_amd_mono/m/k.py", joined)
+        self.assertNotIn("sgl_amd_mono/m/gfx950/", joined)
+
     def test_repo_passes_hygiene_check(self):
         self.assertEqual(check_repo_hygiene.check_against_baseline(), [])
 
