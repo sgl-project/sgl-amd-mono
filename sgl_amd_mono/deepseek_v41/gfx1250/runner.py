@@ -42,7 +42,7 @@ import time
 import numpy as np
 import torch
 
-from . import buffers, overrides
+from . import buffers, build_pool, overrides
 from .config import ROWS_PER_REQ, TP, WIDTHS, admission_refusal
 from .inputs import NGRAM, OUT_SLOT_ROW, SP_ROWS, SamplingRows, fill_step, step_refusal
 from .kernels import dims as D
@@ -588,19 +588,20 @@ class StepRunner:
         from .device_query import blocks_per_cu, code_object_target, entry_symbol
 
         M = self.K["step"]
-        built = [
-            M.build(
-                rows,
-                self.rank,
-                NL=NL,
-                ndr=NDR,
-                trd=rows // ROWS_PER_REQ * D.DSPARK_W,
-                part=part,
-                sources=M.SOURCES,
-                kv_rec="fp8",
-                index_fp4=True,
-                rotate=True,
-                layer_stamps=self._layer_stamps,
+        jobs = [
+            (
+                (rows, self.rank),
+                dict(
+                    NL=NL,
+                    ndr=NDR,
+                    trd=rows // ROWS_PER_REQ * D.DSPARK_W,
+                    part=part,
+                    sources=M.SOURCES,
+                    kv_rec="fp8",
+                    index_fp4=True,
+                    rotate=True,
+                    layer_stamps=self._layer_stamps,
+                ),
             )
             for rows in self.widths
             for part in (
@@ -608,6 +609,7 @@ class StepRunner:
                 "draft",
             )  # launchers TARGET, DRAFT, then the next width's
         ]
+        built = [M.build(*args, **kwargs) for args, kwargs in jobs]
         look, S = self.tables.lookup, self.scratch
         prep = self.K["prep"].build(
             ROWS_PER_REQ,
@@ -629,11 +631,20 @@ class StepRunner:
             # compiled, not launched. The compiled functions are kept (``_launch``): a
             # first call would trace its launcher again, seconds of a served round
             stream = torch.cuda.current_stream()
-            args = [(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream)]
-            args += [(*self._launch_args(), stream)] * (len(launchers) - 1)
+            args = (*self._launch_args(), stream)
             self._fast = [
-                flyc.compile(launch, *x, compile_only=True)
-                for launch, x in zip(launchers, args)
+                flyc.compile(
+                    prep,
+                    *(self._ptab.data_ptr(), ROWS_PER_REQ, 1, stream),
+                    compile_only=True,
+                )
+            ]
+            made = build_pool.build_all(jobs, [i["KEY"] for _, i in built], TP)
+            self._fast += [
+                build_pool.adopt(launch, args, *m)
+                if m
+                else flyc.compile(launch, *args, compile_only=True)
+                for (launch, _), m in zip(built, made)
             ]
             props = torch.cuda.get_device_properties(self.device)
             binaries = [

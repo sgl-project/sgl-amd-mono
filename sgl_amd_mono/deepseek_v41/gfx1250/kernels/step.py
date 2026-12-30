@@ -1011,7 +1011,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     # Only the register assignment changes. Keyed through plan.key(); off, the options are as before
     if (plan.draft_noah and part != "target") or (plan.target_noah and part != "draft"):
         launch.compile_hints["llvm_options"] = {**launch.compile_hints["llvm_options"], "amdgpu-anti-hints": False}
-    return launch,dict(L, TPG=TPG, SMEM=HWOFF + 16 + hx.PFW_BYTES, BLOCK=BLOCK)   # (the launch's dynamic LDS: admission)
+    return launch,dict(L, TPG=TPG, SMEM=HWOFF + 16 + hx.PFW_BYTES, BLOCK=BLOCK, KEY=keyed)   # (SMEM: the launch's dynamic LDS, admission; KEY: the build's key, build_pool.py)
 
 
 # ==============================================================================================================

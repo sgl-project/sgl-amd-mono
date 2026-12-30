@@ -142,3 +142,42 @@ def test_the_step_builds_at_the_other_tp_width():
         isa, wave, scratch = built[part]
         assert (isa, wave) == (C.ARCH, 32)
         assert scratch <= SCRATCH_BOUNDS[tp][part], (part, scratch)
+
+
+def test_a_child_builds_the_launcher_this_process_would(monkeypatch):
+    """``build_pool``: the child's artifact is the one a compile here gives (cache key and
+    code object) and becomes a compiled function without a trace; a launcher the child
+    built under another key is left to this process."""
+    import flydsl.compiler as flyc
+
+    from sgl_amd_mono.deepseek_v41.gfx1250 import build_pool
+
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
+    job = (
+        (C.ROWS_PER_REQ, 1),
+        {
+            "part": "draft",
+            "sources": step.SOURCES,
+            "NL": C.NL,
+            "ndr": C.NDR,
+            "trd": C.SPEC_TOKENS,
+            "kv_rec": "fp8",
+            "index_fp4": True,
+            "rotate": True,
+        },
+    )
+    launch, info = step.build(*job[0], **job[1])
+    good, bad = build_pool.build_all([job, job], [info["KEY"], ("another",)], D.TP)
+    assert bad is None and good is not None
+    monkeypatch.setattr(
+        type(launch), "_trace", lambda *a, **k: pytest.fail("adopt traced")
+    )
+    adopted = build_pool.adopt(launch, build_pool.PLACEHOLDERS, *good)
+    monkeypatch.undo()
+    assert callable(adopted)
+    (elf,) = launcher_code_objects(launch)
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", C.ARCH)
+    here, _ = step.build(*job[0], **job[1])
+    flyc.compile(here, *build_pool.PLACEHOLDERS, compile_only=True)
+    assert here._last_compiled[0] == good[0]
+    assert launcher_code_objects(here) == [elf]
