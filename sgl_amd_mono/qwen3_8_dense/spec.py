@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.common.plan import BLOCKS
 
-from . import HF_CONFIG
+from .config import HF_CONFIG
 
 logger = logging.getLogger(__name__)
 

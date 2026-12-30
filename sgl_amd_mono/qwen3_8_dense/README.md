@@ -22,7 +22,7 @@ has a dense MLP.
 
 | file | contents |
 | --- | --- |
-| `__init__.py` | `HF_CONFIG`, the Qwen3.8-27B config values that the kernels are compiled for. The spec refuses a model with other values. |
+| `config.py` | `HF_CONFIG`, the Qwen3.8-27B config values that the kernels are compiled for. The spec refuses a model with other values. |
 | `spec.py` | the `MonoSpec`, its refusal reasons, the build and the forward `_Built.forward` (`_tp1`, `_tp2`) |
 | `check.py` | check mode, which `SGLANG_AMD_MONO_CHECK=1` turns on |
 | `gfx950/dense_gdn.py` | K1 as the FlyDSL kernel `dense_gdn_pre`, its build key `K1Build` and its scratch layout |

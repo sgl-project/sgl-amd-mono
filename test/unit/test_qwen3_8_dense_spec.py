@@ -18,8 +18,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.qwen3_8_dense import HF_CONFIG
 from sgl_amd_mono.qwen3_8_dense import spec as dense
+from sgl_amd_mono.qwen3_8_dense.config import HF_CONFIG
 
 ARCH = "Qwen3_5ForConditionalGeneration"
 # Qwen3.8-27B's config.json, as far as the spec reads it
