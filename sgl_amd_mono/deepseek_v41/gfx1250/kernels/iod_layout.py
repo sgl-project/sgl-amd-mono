@@ -3,7 +3,7 @@
 """The die-local ("IOD-aware") layout of the routed experts' weights and the map of their work units to CTAs.
 
 Under SPX + NPS1 the memory is interleaved over the GPU's two halves in 16 KiB granules, so half of a plain weight
-layout's reads cross the die link. With the width plan's process constant ``iod`` on (the default at TP4), every granule of a routed expert's
+layout's reads cross the die link. With the width plan's process constant ``iod`` on (the default), every granule of a routed expert's
 weights holds bytes of one *domain*'s work units only and sits on that domain's own side, and each CTA runs the units
 of the domain it is on. The home rule, the idea and ``origin_half`` are ROCm/aiter's (MIT; aiter #8728 / #9769,
 ``ops/flydsl/kernels/iod/compact_math.py`` and ``device.py``); the units and the CTA map are this kernel's.
@@ -15,11 +15,14 @@ domain costs locality, not values.
 Layout (from a 128 MiB aligned, physically contiguous origin): pair q = 32 KiB = one granule of each home; the
 granule of domain d in pair q is ``origin_half(q, d)``.
 
-- w13: expert e, 32-column group g (domain g // 9: an expert's MID row then has one 128 B line written from both dies,
-  not nine): 11 pairs from ``w13_pair(e, g)``: pair m < 10 the group's K steps
+- w13: expert e, 32-column group g (the first half of the groups is domain 0's: an expert's MID row then has one 128 B
+  line written from both dies, not nine): 11 pairs from ``w13_pair(e, g, ui)``: pair m < 10 the group's K steps
   4 m .. 4 m + 3 as [4 tiles][4 K steps][1 KiB], pair 10 its scale codes (the group's 10 KiB of the plain layout).
-- w2: expert e, block u = tile >> 5 of 32 output tiles (domain u & 1): 11 pairs of 3 tiles [5 KiB], then those
-  tiles' scale codes [5 K steps][16 rows][4 codes] at W2_SOFF.
+  TP8 has 9 groups an expert: the middle one (4) is stored twice, once for each domain, and domain 0 runs it for the
+  even union entries, domain 1 for the odd ones, so two entries give each domain 9 groups. (No extra memory: the K pad
+  of the plain layout, 3 groups an expert, is not stored.)
+- w2: expert e, block u = tile >> 5 of 32 output tiles (domain u & 1): B_PAIRS pairs of B_GT tiles (TP4: 11 of 3 tiles
+  of 5 KiB; TP8: 7 of 5 tiles of 3 KiB), then those tiles' scale codes [K steps][16 rows][4 codes] at W2_SOFF.
 
 CTA map: the step's launch dispatches clusters of 16 CTAs, and *cluster* k of the hardware index runs on domain
 ((k + c) & 7) >= 4, c = the launch rotation (``device.launch_rotation``; a launch without clusters has that rule on
@@ -31,23 +34,28 @@ from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D
 from sgl_amd_mono.deepseek_v41.gfx1250.plan import width_plan as WP
 
 NG = D.MOE_I // 32  # 32-column UG groups an expert
-MODE = WP.PROC.iod if NG % 2 == 0 else 0  # 1 on, 0 off and 2 / 3 test controls (2: the CTA map's domains swapped, every read remote); an odd group count (TP8) has no layout
+HG = NG // 2  # groups an expert each domain has at least; with NG odd, group HG is on both (NG = 2 HG + 1)
+MODE = WP.PROC.iod  # 1 on, 0 off and 2 / 3 test controls (2: the CTA map's domains swapped, every read remote)
 ON = MODE != 0
 MAPS = MODE in (1, 2)  # 3 (test): the layout alone, with the plain work maps (half of the reads remote)
 
 GRAN = 16384
 STEPS_G = 4  # K steps of a w13 granule (= a TDM segment of the UG, moe.UGT_S)
 G_PAIRS = D.HID // 128 // STEPS_G + 1  # pairs a group: its weights, then its scales
-W13_PAIRS = NG // 2 * G_PAIRS  # pairs an expert (99)
-B_TILES, B_PAIRS = 32, 11  # output tiles / pairs of a w2 block
+W13_PAIRS = (NG + 1) // 2 * G_PAIRS  # pairs an expert (TP4 99, TP8 55)
+B_TILES = 32  # output tiles of a w2 block
 W2_BLOCKS = D.HID // 16 // B_TILES  # 10
-W2_PAIRS = W2_BLOCKS // 2 * B_PAIRS  # pairs an expert (55)
 W2_TB = D.MOE_IPAD // 128 * 1024  # bytes of an output tile's weights
-W2_SOFF = 3 * W2_TB  # its scales in the granule: W2_SOFF + W2_SB r, 64 B a K step
+B_GT = GRAN // (W2_TB + W2_TB // 16)  # output tiles a granule (weights + scales): TP4 3, TP8 5
+B_PAIRS = -(-B_TILES // B_GT)  # pairs a block (TP4 11, TP8 7)
+W2_PAIRS = W2_BLOCKS // 2 * B_PAIRS  # pairs an expert (TP4 55, TP8 35)
+W2_SOFF = B_GT * W2_TB  # its scales in the granule: W2_SOFF + W2_SB r, 64 B a K step
 W2_SB = D.MOE_IPAD // 128 * 64
+_DIV = {3: (11, 5), 5: (13, 6)}  # x // B_GT for x < 32 as (x * m) >> s
 if ON:
     assert D.HID // 128 % STEPS_G == 0 and D.HID // 128 * 256 <= GRAN and W2_BLOCKS % 2 == 0
-    assert W2_BLOCKS * B_TILES * 16 == D.HID and W2_SOFF + 3 * W2_SB <= GRAN
+    assert W2_BLOCKS * B_TILES * 16 == D.HID and W2_SOFF + B_GT * W2_SB <= GRAN
+    assert B_GT in _DIV and all(x * _DIV[B_GT][0] >> _DIV[B_GT][1] == x // B_GT for x in range(B_TILES))
 
 NJ = 240  # jobs = routed CTAs (moe.CTAS_R), half of each domain
 CLUSTER = 16
@@ -60,29 +68,50 @@ def origin_half(q, d):
     return (d ^ 1 ^ (q >> 2) ^ (q >> 5) ^ (q >> 8) ^ (q >> 11)) & 1
 
 
-def w13_pair(e, g):
-    """(first pair, domain) of expert e's group g."""
-    d = g // (NG // 2)
-    return e * W13_PAIRS + (g - d * (NG // 2)) * G_PAIRS, d
+def _group_dom(g, ui):
+    """Domain of an expert's group g when union entry ui uses it (NG odd: the middle group's follows the entry's parity)."""
+    if NG % 2 == 0:
+        return g // HG
+    return (g + (ui & 1) + HG) // NG
+
+
+def w13_pair(e, g, ui):
+    """(first pair, domain) of expert e's group g, in the copy union entry ui reads (one copy but for the middle group of an odd NG)."""
+    d = _group_dom(g, ui)
+    return e * W13_PAIRS + (g - d * HG) * G_PAIRS, d
 
 
 def ug_group(n, d):
-    """Union group (entry x NG + g) of domain d's group number n (entry by entry, NG / 2 each)."""
-    ui = n // (NG // 2)
-    return n + (ui + d) * (NG // 2)
+    """Union group (entry x NG + g) of domain d's group number n, rising with n: entry by entry, NG / 2 each (NG odd: HG + 1 and
+    HG in turn, domain 0 the more on the even entries)."""
+    if NG % 2 == 0:
+        ui = n // HG
+        return n + (ui + d) * HG
+    p = n // NG   # two entries hold NG groups of each domain
+    r = n - p * NG
+    return p * (2 * NG) + r + d * (HG + 1) + (r + d + HG) // NG * HG
+
+
+def ug_count(U, d):
+    """Domain d's groups of the U = entries x NG union groups."""
+    return U // 2 if NG % 2 == 0 else (U + 1 - d) // 2
 
 
 def group_domain(G):
     """Domain of union group G."""
-    return (G // (NG // 2)) & 1
+    if NG % 2 == 0:
+        return (G // HG) & 1
+    ui = G // NG
+    return _group_dom(G - ui * NG, ui)
 
 
 def w2_place(e, tt):
-    """(pair, domain, r) of expert e's output tile tt: tile r < 3 of its granule. (x * 11) >> 5 = x // 3 for x < 32."""
+    """(pair, domain, r) of expert e's output tile tt: tile r < B_GT of its granule."""
     u = tt >> 5
     x = tt & 31
-    x3 = (x * 11) >> 5
-    return e * W2_PAIRS + (u >> 1) * B_PAIRS + x3, u & 1, x - x3 * 3
+    m, s = _DIV[B_GT]
+    xg = (x * m) >> s   # x // B_GT
+    return e * W2_PAIRS + (u >> 1) * B_PAIRS + xg, u & 1, x - xg * B_GT
 
 
 # ---- the CTA map

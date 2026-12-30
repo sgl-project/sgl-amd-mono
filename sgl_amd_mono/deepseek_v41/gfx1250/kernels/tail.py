@@ -121,7 +121,7 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
         assert HF.head_nph(ROWS_) == 1 and ROWS_ <= 16 and HF.TW_X is not None, ("headx: one 16-row group, TPC_T 4 / 8", ROWS_, HF.TPC_T)
         HF.head_once_r8(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, HF.TW_X, ROWS_, HF.TPC_T)
     else:
-        (HF.head_once_r8p if HF.head_nph(ROWS_) > 1 else HF.head_once_r8)(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, 2, ROWS_)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
+        (HF.head_once_r8p if HF.head_nph(ROWS_) > 1 else HF.head_once_r8)(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, HF.TW_X, ROWS_, HF.TPC_T)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB)
     handoff(tc + i64(LY.HEAD_DONE), t, False)
     if fx.const_expr(lsp is not None):   # (layer stamps) the head is done on every CTA
         hx.lite_put(lsp(1))
@@ -159,8 +159,8 @@ def target(tp, t, b, sm, tc, recv, rank, head_d=4, ctx=None, T=None, kv_fp4=Fals
 @ASTRewriter.transform
 def draft(tp, t, b, sm, tc, recv, rank, head_d=4, tep=None, TRD=5):
     P = {k: tptr(tp, k) for k in ('hw', 'anc', 'dh', 'dlog', 'mw1', 'mw2', 'mids', 'memb', 'mbest')}
-    (HF.head_once_r8p(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2, SF.geom(TRD)[0]) if HF.head_nph(SF.geom(TRD)[0]) > 1
-     else HF.head_once_r8(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2, SF.geom(TRD)[0], HF.TPC_T))   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB); (c16) rows past one 16-row group: the multi-pass head
+    QRD = SF.geom(TRD)[0]
+    (HF.head_once_r8p if HF.head_nph(QRD) > 1 else HF.head_once_r8)(P['dh'], P['hw'], P['dlog'], t, t % 32, t // 32, sm, b, 2, 2 if QRD <= 16 else HF.TW_X, QRD, HF.TPC_T)   # (h8) MXFP8 head: D = 2 (2 x 2 KB a wave in flight, as the bf16 head's 4 x 1 KB); (c16) rows past one 16-row group: the multi-pass head
     MPF.head_local(t)   # (no DRAFT_HEAD_DONE all-CTA handoff: Markov CTA b reads only head CTA b's tiles)
     MPF.markov_once(P['dlog'], P['anc'], P['mw1'], P['mw2'], P['mids'], P['memb'], P['mbest'], tc + i64(LY.MARKOV),
                     [r + i64(soff2()) for r in recv], rank, (101 if tep is None else hx.epoch32(tep, fx.Int32(hx.LAYER_SLOTS - 3), 0)), t, b, sm, tptr(tp, 'sparam'), tptr(tp, 'qlog'), tptr(tp, 'qids'),

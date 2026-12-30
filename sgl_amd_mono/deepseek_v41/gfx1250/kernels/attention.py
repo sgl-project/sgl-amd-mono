@@ -335,8 +335,8 @@ def mx_loop_g(ng, n, fa, fb, D, emit):
 def mx_loop_g2(ng, n, fa, fbs, D, emit):
     """(e4f3 e4a) mx_loop_g with ONE A ring shared by len(fbs) B operands: each A step feeds one WMMA a B (fbs[j](s): its operands,
     held in registers by the caller); the M groups back to back on the ring (group g's step s = global step g n + s). Each
-    accumulator's chain is K order 0..n - 1 from zero; emit(g, [acc_j]) after the group's last step. n % D == 0."""
-    assert n % D == 0
+    accumulator's chain is K order 0..n - 1 from zero; emit(g, [acc_j]) after the group's last step. The ring may be deeper
+    than a group (TP8's wo_b: n 2) and the last round of it partly empty."""
     tot = ng * n
     m = len(fbs)
     A, SA = [None] * D, [None] * D
@@ -345,7 +345,7 @@ def mx_loop_g2(ng, n, fa, fbs, D, emit):
     _sbar()
     cs = [fx.Vector.filled(8, 0.0, F32) for _ in range(m)]
     for ks in range(0, tot, D):
-        for i in range(D):
+        for i in range(min(D, tot - ks)):
             st = ks + i
             for j in range(m):
                 Bv, SBv = fbs[j](st % n)

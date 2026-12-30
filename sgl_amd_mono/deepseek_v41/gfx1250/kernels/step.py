@@ -38,7 +38,7 @@ from flydsl.expr.typing import Int64
 
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import device as hx
 from sgl_amd_mono.common.plan import kernel_sources
-from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import RECV_HALF_FOR, SAMP_BYTES, SERVE_MAX_ROWS, TPTG
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import RECV_HALF_FOR, SAMP_BYTES, SERVE_MAX_ROWS, TPDW, TPTG
 import os
 import sys
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D
@@ -134,7 +134,7 @@ assert ST.soff2() + 4096 <= ES.look_off(), "recv: Markov words overlap the Engra
 assert ES.look_end() == RECV_HALF and RECV_HALF % 16 == 0 and STOP_OFF == 2 * RECV_HALF, "recv: half end / STOP word"
 for _tr in (6, 12, SERVE_MAX_ROWS):   # the served widths: the Engram look block and the Engram kv words (inside a TP slot, past tp3's words) fit
     assert ES.look_ok(_tr), ("recv: Engram look block too large", _tr)
-    assert ES.eng_eoff(_tr) + ((_tr + 7) // 8) * ES.ENT * 32 <= TPTG(), ("recv: Engram kv words outside the slot", _tr)
+    assert ES.eng_eoff(_tr) + ((_tr + 7) // 8) * ES.ENT * 32 <= TPDW(), ("recv: Engram kv words outside the slot", _tr)
 RKOFF = LY.RKEEP        # LDS: the residual streams kept between the fronts
 # (build-time LDS map check, TP4 and TP8: the MoE's fixed absolute LDS regions, in address order, must not overlap; every one
 # of them only shrinks with TP, its start fixed)
@@ -769,8 +769,8 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         LM.check_idxfront(TR)
     if part != "draft" and TR <= 8:   # (idxfront2) build-time check only: the LL areas fit their buffers
         assert IS.ll_fits(TR), (TR, IS.ll_bytes(TR))
-    if plan.xlamp:   # (x1lamp) build-time check only: every launch on one receive buffer must use one format (a tagged launch leaves non-zero words a Lamport reader takes as data)
-        assert TR <= XL.MAX_ROWS and (TR if trd is None else trd) <= XL.MAX_ROWS and not split, ("xlamp: widths of at most %d rows, no rank split" % XL.MAX_ROWS, TR, trd, split)
+    if plan.xlamp:   # (x1lamp) build-time check only: widths past XL.MAX_ROWS keep the tagged format (_xlamp), away from the Lamport units (xlamp.unit0)
+        assert XL.shares(TR, TR if trd is None else trd) and not split, ("xlamp: widths of at most %d rows, no rank split" % XL.MAX_ROWS, TR, trd, split)
     idxx = bool(plan.idxrs_xonly)   # (idx-dedup DIAGNOSTIC xonly, width plan knob idxrs_xonly, keyed by the plan; never for delivery) every row selected locally, the split's exchange kept
     cn_const = plan.cnc_bits()   # (cN cnconst) the constant-ON switches as lflags bit values (layer_part's lfl / lfl_off and the body's tripwire)
     _wp_assert(plan, keyed, TR, TR if trd is None else trd, NL, ndr, part, moe_ids)   # (build-time assertion only, no device code)
@@ -792,7 +792,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
     HWOFF = lds_audit(TR, TRD, ndr, plan.dg, plan.dnloop, plan.mx0w, x8g_min=plan.x8g_min, y2hi=(part != "draft" and plan.seg(WP.TARGET).postsplitf), rasm=bool(plan.rasm) and TR <= FS.RASM_ROWS)   # (build-time LDS / CTA-role audit: no device code; plan/check.py --geom runs it over every served width)
     ENGAW = (part != "draft") and plan.seg(WP.TARGET).engaw   # (cN fixc3 C3a, engaw_min; plain python bool, default False) the target entry's Engram A quantized once over the kv CTAs
     if ENGAW:
-        assert ES.KS_ENT == 1 and not plan.enga and (TR + 15) // 16 > 1, ("engaw: needs the kv's K parts KS = 1 (TP4), MT > 1", ES.KS_ENT, TR)
+        assert not plan.enga and (TR + 15) // 16 > 1, ("engaw: needs MT > 1 (the kv's K parts KS = 1)", TR)
 
     @flyc.kernel(known_block_size=[BLOCK, 1, 1])
     def body(recv0: Int64, recv1: Int64, recv2: Int64, recv3: Int64, cnt: Int64, scale: fx.Float32, fp: Int64,
@@ -868,10 +868,10 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
                                    engkv=fptr(fp, "engkv"), eng8=fptr(fp, "eng8"), engs=fptr(fp, "engs"),
                                    enga_cnt=TCNT + i64(LY.ENG_A))
                         # (englook) the rows' hash + host lookup on the wave tasks past the kv's CTA-tasks
-                        ES.stage_englook(ckv, FS.FRONT_CTAS + ES.KV_CTAS,
-                                         CTAS - FS.FRONT_CTAS - ES.KV_CTAS, SL)
+                        ES.stage_englook(ckv, FS.FRONT_CTAS + ES.kv_ctas((TR + 15) // 16),
+                                         CTAS - FS.FRONT_CTAS - ES.kv_ctas((TR + 15) // 16), SL)
                         if fx.const_expr(plan.enga):   # (width plan: TR <= 16) (enga) the rows' A quantized once, on the englook CTAs past their lookups
-                            ES.stage_enga(ckv, FS.FRONT_CTAS + ES.KV_CTAS, SL)
+                            ES.stage_enga(ckv, FS.FRONT_CTAS + ES.kv_ctas((TR + 15) // 16), SL)
                         ES.stage_engkv_ent(ckv, FS.FRONT_CTAS, CTAS - FS.FRONT_CTAS, ES.ed_ent((TR + 15) // 16, HWOFF), SL,
                                            ES.kc_ent((TR + 15) // 16, HWOFF), wide=ENGAW)
                         hx.wait_storecnt0()
@@ -2586,7 +2586,10 @@ def layer_part(E, Ly, part):
     # ---- D (on cflag / kvflag) -> dflag;  D-idle CTAs: this layer's attention mix partials + Sinkhorn
     # (the merge stays in the hardware cluster: no separate A2 merge CTAs as in TileRT)
     if fx.const_expr(SP.e4a and SP.e4pf):   # (e4f3 e4a, width plan e4pf_w: TR66 only -- e4pf1) the E4 CTAs' wo_a tile -> L2 before D (no registers, no wait): their weight loads start only past whatever they run before E4 -- D's last pass (TR60 / 90 / 96), the attention-side mix (MX0 <= 192: TR36 / 66 ...) -- otherwise exposed
-        if (b >= AS.E4_CTA0) & lfl(E4ASW_BIT) & lfl(E4PFSW_BIT):
+        e4c = b >= AS.E4_CTA0
+        if fx.const_expr(AS.E4_CTA0 + 32 * AS.G < CTAS):   # (TP8: one group, so half of these CTAs have a tile, as stage_E4)
+            e4c = e4c & (b < AS.E4_CTA0 + 32 * AS.G)
+        if e4c & lfl(E4ASW_BIT) & lfl(E4PFSW_BIT):
             AS.e4_l2_prefetch(c, b, hx.opaque_v(fx.thread_idx.x))
     if fx.const_expr(not DRS):   # (anchor D) the code past here on a 256-byte boundary
         llvm.inline_asm(None, [], ".p2align 8", "", has_side_effects=True)

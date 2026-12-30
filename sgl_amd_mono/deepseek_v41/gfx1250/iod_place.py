@@ -94,24 +94,26 @@ def empty_stack(experts: int, device) -> dict[str, torch.Tensor]:
     return {"mw13": w13, "ms13": w13, "mw2": w2, "ms2": w2}
 
 
-def _slots(first, domain):
-    """Granule indices of pairs ``first[.., None] + 0 .. 10`` on each one's domain."""
-    q = first[..., None] + torch.arange(L.G_PAIRS)
+def _slots(first, domain, pairs):
+    """Granule indices of pairs ``first[.., None] + 0 .. pairs - 1`` on each one's domain."""
+    q = first[..., None] + torch.arange(pairs)
     return 2 * q + L.origin_half(q, domain[..., None])
 
 
 def pack_w13(dst: torch.Tensor, e0: int, w13: torch.Tensor, s13: torch.Tensor) -> None:
     """Experts e0 .. of the plain ``w13 [n, 2 PAD, H / 2]`` / ``s13 [n, 2 PAD / 32, H]`` into ``dst`` (the K pad's groups past NG are dropped)."""
     n, ng, m, s = w13.shape[0], L.NG, L.G_PAIRS - 1, L.STEPS_G
-    g = torch.arange(ng)
-    first, d = L.w13_pair(torch.arange(e0, e0 + n)[:, None], g)
-    at = _slots(first, d.expand(n, ng))
     w = w13.reshape(n, -1, m * s, 1024)[:, : 4 * ng].reshape(n, ng, 4, m, s, 1024)
     src = torch.zeros((n, ng, m + 1, L.GRAN), dtype=torch.uint8, device=dst.device)
     src[:, :, :m] = w.permute(0, 1, 3, 2, 4, 5).reshape(n, ng, m, L.GRAN)
     nb = m * s * 256
     src[:, :, m, :nb] = s13.reshape(n, -1, nb)[:, :ng]
-    dst.view(-1, L.GRAN)[at.reshape(-1).to(dst.device)] = src.view(-1, L.GRAN)
+    # an odd group count: the copy the odd union entries read too (it differs in the middle group alone)
+    for ui, g in ((0, torch.arange(ng)), (1, torch.arange(L.HG, L.HG + ng % 2))):
+        first, d = L.w13_pair(torch.arange(e0, e0 + n)[:, None], g, ui)
+        at = _slots(first, d.expand(first.shape), m + 1)
+        part = src[:, g.to(dst.device)] if ui else src
+        dst.view(-1, L.GRAN)[at.reshape(-1).to(dst.device)] = part.reshape(-1, L.GRAN)
 
 
 def pack_w2(dst: torch.Tensor, e0: int, w2: torch.Tensor, s2: torch.Tensor) -> None:
@@ -119,16 +121,18 @@ def pack_w2(dst: torch.Tensor, e0: int, w2: torch.Tensor, s2: torch.Tensor) -> N
     n, nu, nt, tb, sb = w2.shape[0], L.W2_BLOCKS, L.B_TILES, L.W2_TB, L.W2_SB
     u = torch.arange(nu)
     first = torch.arange(e0, e0 + n)[:, None] * L.W2_PAIRS + (u >> 1) * L.B_PAIRS
-    at = _slots(first, (u & 1).expand(n, nu))
+    at = _slots(first, (u & 1).expand(n, nu), L.B_PAIRS)
     w = w2.reshape(n, nu, nt, tb)
     # [32-row group][K step][2 tiles][16 rows][4 codes] -> a tile's K steps together
     s = s2.reshape(n, nu * nt // 2, sb // 64, 2, 64).permute(0, 1, 3, 2, 4)
     s = s.reshape(n, nu, nt, sb)
     src = torch.zeros((n, nu, L.B_PAIRS, L.GRAN), dtype=torch.uint8, device=dst.device)
-    for r in range(3):
-        k = len(range(r, nt, 3))
-        src[:, :, :k, r * tb : (r + 1) * tb] = w[:, :, r::3]
-        src[:, :, :k, L.W2_SOFF + r * sb : L.W2_SOFF + (r + 1) * sb] = s[:, :, r::3]
+    for r in range(L.B_GT):
+        k = len(range(r, nt, L.B_GT))
+        src[:, :, :k, r * tb : (r + 1) * tb] = w[:, :, r :: L.B_GT]
+        src[:, :, :k, L.W2_SOFF + r * sb : L.W2_SOFF + (r + 1) * sb] = s[
+            :, :, r :: L.B_GT
+        ]
     dst.view(-1, L.GRAN)[at.reshape(-1).to(dst.device)] = src.view(-1, L.GRAN)
 
 

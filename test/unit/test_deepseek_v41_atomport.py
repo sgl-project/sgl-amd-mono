@@ -38,11 +38,14 @@ def _probe(tp, rows):
     return p.returncode, p.stdout.split(), p.stderr
 
 
-@pytest.mark.parametrize("tp,half", [(4, 76 << 20), (8, 150 << 20)])
-def test_default_layout_unchanged(tp, half):
+# TP8: 32 slots, each with 8192 words more for the one-request width's Lamport units (rows.XLW)
+@pytest.mark.parametrize(
+    "tp,words,half", [(4, 278528, 76 << 20), (8, 278528 + 8192, 154 << 20)]
+)
+def test_default_layout(tp, words, half):
     rc, out, err = _probe(tp, None)
     assert rc == 0, err
-    assert list(map(int, out[:5])) == [96, 96, 96, 278528, half]
+    assert list(map(int, out[:5])) == [96, 96, 96, words, half]
 
 
 @pytest.mark.parametrize("tp,rows", [(4, 6), (4, 12), (8, 6)])

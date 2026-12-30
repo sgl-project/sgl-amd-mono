@@ -181,3 +181,40 @@ def test_a_child_builds_the_launcher_this_process_would(monkeypatch):
     flyc.compile(here, *build_pool.PLACEHOLDERS, compile_only=True)
     assert here._last_compiled[0] == good[0]
     assert launcher_code_objects(here) == [elf]
+
+
+_TP8_WIDE = """
+import sys
+from sgl_amd_mono.deepseek_v41.gfx1250 import overrides
+overrides.TP = 8
+from sgl_amd_mono.deepseek_v41.gfx1250 import config as C
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D, engram as ES, moe, rows as R
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels import head as H, step, xlamp as XL
+# the one-request width's units lie past every word a tagged step writes in a slot
+end = max(R.TP3W(96), ES.eng_eoff(96) + 12 * ES.ENT * 32, moe.RF_SLOT(63) + 1)
+assert end <= XL.unit0() and XL.unit0() + R.XLW() == R.TPTG()
+assert max(XL.tp1_bytes(6), XL.tp2_bytes(6)) <= R.XLW() * 16
+assert (H.TW_X, H.TPC_T) == (1, 4)
+rows = int(sys.argv[1])
+for part in ("target", "draft"):
+    launch, _ = step.build(rows, 1, part=part, sources=step.SOURCES, NL=C.NL, ndr=C.NDR,
+                           trd=rows // 6 * 5, kv_rec="fp8", index_fp4=True, rotate=True)
+    launch(0, 0, 0, 0, 0, 1.0, 0, 0, 0, C.NL, 0)
+    assert launch._last_compiled
+"""
+
+
+@pytest.mark.parametrize("rows", [24, 54])
+def test_the_wide_steps_build_at_tp8(rows):
+    """24 rows: the head keeps every row in LDS; 54: it runs in K phases. Both past one
+    16-row group, where the step had TP4's cuts only."""
+    env = dict(os.environ, COMPILE_ONLY="1", FLYDSL_GPU_ARCH=C.ARCH)
+    env.setdefault("SGLANG_AMD_MONO_BLOCKS", str(D.CTAS))
+    out = subprocess.run(
+        [sys.executable, "-c", _TP8_WIDE, str(rows)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert out.returncode == 0, out.stderr[-4000:]

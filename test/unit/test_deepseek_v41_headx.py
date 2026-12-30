@@ -46,9 +46,9 @@ def test_headx_wiring():
         "HF.head_once_r8(P['xh'], P['hw'], P['logits'], t, t % 32, t // 32, sm, b, 2, HF.TW_X, ROWS_, HF.TPC_T)"
         in call
     )
-    # the draft head is not touched
+    # the draft head: its own cut (TW 2) with one row group, the target's past it
     dsrc = inspect.getsource(TL.draft)
-    assert "headx" not in dsrc and "TW_X" not in dsrc
+    assert "headx" not in dsrc and "2 if QRD <= 16 else HF.TW_X" in dsrc
     bsrc = inspect.getsource(ST.build)
     assert "_hdx = _headx(TR)" in bsrc
     assert bsrc.count("headx=_hdx") == 2

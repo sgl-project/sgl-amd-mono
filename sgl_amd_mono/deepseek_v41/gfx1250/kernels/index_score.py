@@ -613,8 +613,12 @@ def stage_score_grouped(c):
         pc0 = hx.getpc()   # (here: the prefetch sits in a branch the compiler may move)
         if b % SCORE_L2_ONE_IN == 0:
             hx.code_prefetch_near(t, b, c["codeend"], SCORE_L2_KB, pc=pc0)
+    # (rank split: a wide step, never `early`) on a compressor layer the wait is the INDEX_QUANT handoff, which counts every
+    # CTA: one without a task must arrive too, else no CTA's wait ends (a context below CTAS x CHUNK keys)
+    if fx.const_expr("prewait" in c and "ixr" in c):
+        c["prewait"]()
     if nme > 0:   # (skip0) a CTA without a task (early path: the compressor rows' CTAs) skips the query wait and copy
-        if fx.const_expr("prewait" in c):
+        if fx.const_expr("prewait" in c and "ixr" not in c):
             c["prewait"]()
         stage_q_slots(c, sm, t, list(range(TR)))   # every row's query and head weights -> LDS slots 0..TR-1
     hx.bar()

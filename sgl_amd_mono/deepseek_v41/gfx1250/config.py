@@ -36,7 +36,7 @@ TP_SIZES = (4, 8)
 them for its TP group's size, ``TP``."""
 SPEC_TOKENS = D.DSPARK_W
 ROWS_PER_REQ = D.ROWS_PER_REQ
-MAX_REQUESTS = 16 if TP == 4 else 1  # TP8 over two hosts: checked at one request only
+MAX_REQUESTS = 16
 """Requests a step: a launch is built for each count 1 .. `MAX_REQUESTS` (at
 most the buffers' capacity, `dims.MAX_REQ`); a wider batch runs SGLang's path."""
 WIDTHS = tuple(n * ROWS_PER_REQ for n in range(1, MAX_REQUESTS + 1))

@@ -11,8 +11,8 @@ with every payload bit set) to NAN2 (two -NaN), so a sent word is never 0. The r
 whose two halves are not both 0xFFFF arrives bit for bit, so the sums are the same bits as the tagged form's.
 A reader checks each word it uses for != 0: a store torn into its 4 B words cannot pass a half-written unit.
 
-Layout. 8 B units at the start of each (region, source) slot of the receive half (the tagged form's 16 B units, same
-slot base): TP1 unit b * lstr(TR) + tt (owner b, thread tt < TPG2; lstr rounds TPG2 up to 16 units, so every owner's
+Layout. 8 B units in each (region, source) slot of the receive half, at its start or, where wider steps share the buffer,
+in its last rows.XLW words (unit0): TP1 unit b * lstr(TR) + tt (owner b, thread tt < TPG2; lstr rounds TPG2 up to 16 units, so every owner's
 units fill 128 B lines of its own), TP2 unit (r * NRC + s) * 32 + lane (one routed CTA's 256 B, two lines).
 
 Reset. The receive words must be 0 before each use. The buffer is zeroed at allocation (PeerBuffer: hipMemset) and by
@@ -33,7 +33,7 @@ from flydsl.expr import range_constexpr
 
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import device as hx
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D
-from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import TPTG
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import TPDW, TPTG, XLW
 
 I32, I64 = fx.Int32, fx.Int64
 
@@ -72,7 +72,12 @@ def tp2_read_unit(r, b, q):
 
 def slot_off(region, src):
     """Byte offset of a (region, source) slot in a receive half (the tagged form's: (region TP + src) TPTG 16 B words)."""
-    return (region * D.TP + src) * TPTG() * 16
+    return ((region * D.TP + src) * TPTG() + unit0()) * 16
+
+
+def unit0():
+    """The slot's first 16 B word of the units: its last XLW words where wider (tagged) steps share the receive buffer."""
+    return TPDW() if XLW() else 0
 
 
 def tp1_bytes(TR):
@@ -81,6 +86,14 @@ def tp1_bytes(TR):
 
 def tp2_bytes(TR):
     return TR * NRC * 32 * 8
+
+
+def shares(TR, TRD):
+    """(plain python) a build of TR target and TRD draft rows may run on this process's receive buffer: both segments on the
+    Lamport units, inside their area, or both on the tagged words with an area of their own for the units."""
+    if max(TR, TRD) <= MAX_ROWS:
+        return max(tp1_bytes(TR), tp2_bytes(TR)) <= (XLW() or TPTG()) * 16
+    return min(TR, TRD) > MAX_ROWS and XLW() > 0
 
 
 def reset_units(b, rank, TR, sites):
@@ -144,7 +157,7 @@ def dec(w):
 
 def base(rv, region, src):
     """rv (a rank's receive base of this step's half) + the (region, source) slot; region / src may be traced values."""
-    return rv + (I64(region * D.TP) + I64(src)) * I64(TPTG() * 16)
+    return rv + (I64(region * D.TP) + I64(src)) * I64(TPTG() * 16) + I64(unit0() * 16)
 
 
 def st8_sys(addr, w0, w1):

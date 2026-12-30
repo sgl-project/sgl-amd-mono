@@ -140,7 +140,7 @@ def test_a_batch_writes_what_its_requests_write_alone():
 
 
 def test_widths():
-    assert config.MAX_REQUESTS == (16 if config.TP == 4 else 1)
+    assert config.MAX_REQUESTS == 16
     assert config.WIDTHS == tuple(6 * n for n in range(1, config.MAX_REQUESTS + 1))
     assert all(
         config.step_rows_served(6 * n, n) for n in range(1, config.MAX_REQUESTS + 1)

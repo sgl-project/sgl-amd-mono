@@ -76,7 +76,19 @@ def TPTG(TR=None):
     if SERVE_MAX_ROWS <= 16:
         return D.TP_TG
     need = TP3W(SERVE_MAX_ROWS) + ((SERVE_MAX_ROWS + 7) // 8) * 400 * 32
-    return max(65536, -(-need // 8192) * 8192)
+    return max(65536, -(-need // 8192) * 8192) + XLW()
+
+
+def XLW():
+    """Words at the end of a slot for the Lamport units of the one-request width (xlamp.py), which no other width writes: its
+    reader takes any non-zero word as data, and a tagged launch leaves such words behind. TP8 only (the width plan's xlamp).
+    0 up to 16 serve rows: one width then, its units at the slot's start."""
+    return 8192 if D.TP == 8 and SERVE_MAX_ROWS > 16 else 0
+
+
+def TPDW():
+    """Words of a slot in front of the Lamport units: the tagged words' own part (Engram's and the arrival flags sit at its end)."""
+    return TPTG() - XLW()
 
 
 # ---- the receive half's tail (c4+): sampling slots, the draft context's main_proj slots, the Markov words, Engram's look words.

@@ -43,7 +43,7 @@ from sgl_amd_mono.deepseek_v41.gfx1250.plan import width_plan as WP   # (width p
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import moe_plan as MP
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import xlamp as XL
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels.attention import q8words, bf, e8m0_of, handoff, inv_pow2, rsq
-from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import MRW, PASSES, SERVE_MAX_ROWS, TPTG, X8LS as X8LS_FN
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import MRW, PASSES, SERVE_MAX_ROWS, TPDW, TPTG, X8LS as X8LS_FN
 
 H, I, TOPK, NE, CTAS = D.HID, D.MOE_I, D.TOPK, D.EXPERTS, D.CTAS
 UGU, NUG, DNU, NDN = 160, I // 32, D.MOE_IPAD // 128, H // 16   # UG groups (32 cols) a rank, the down's K units (128, padded), its 16-col output tiles
@@ -214,11 +214,11 @@ def w13_gran(wb, m):
     return _gran(base, q0 + m, d)
 
 
-def ug_at(c, ex, g):
+def ug_at(c, ex, g, ui):
     """(plain python) (wb, sb) of routed expert ex's (I64) UG group g: its first tile's weights / scale codes in the production layout.
-    (iod) wb = (the layer's base, the group's first pair, its domain), sb the group's scale granule: ug_unit / ug_body1t."""
+    (iod) wb = (the layer's base, the group's first pair, its domain; ui, the union entry, picks the copy of TP8's middle group), sb the group's scale granule: ug_unit / ug_body1t."""
     if IOD.ON:
-        q0, d = IOD.w13_pair(I32(ex), g)
+        q0, d = IOD.w13_pair(I32(ex), g, ui)
         return (c["w13"], q0, d), _gran(c["w13"], q0 + (IOD.G_PAIRS - 1), d)
     return c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC)
 
@@ -558,7 +558,7 @@ def moe_ug(c):
             n = fx.min(hx.lload(sm + O_CNT + e * 4, I32), I32(MAXTOK))
             pk = hx.lload(sm + O_LST + (e * MAXTOK + (tl < n).select(tl, I32(0))) * 4, I32)
             ex = i64(pslot(e, sm))
-            acc = ug_body(c, pk, *ug_at(c, ex, g))
+            acc = ug_body(c, pk, *ug_at(c, ex, g, ui))
         ug_epilogue(c, ui, g, n, acc)
     if fx.const_expr(SH8_DNOV):
         # the dedicated CTAs: once all NSHU shared units' MID is out (a counter among them), the shared down
@@ -772,7 +772,7 @@ def ug_routed_tile(c, U):
         n = fx.min(hx.lload(sm + O_CNT + e * 4, I32), I32(MAXTOK))
         pk = hx.lload(sm + O_LST + (e * MAXTOK + (tl < n).select(tl, I32(0))) * 4, I32)
         ex = i64(pslot(e, sm))
-        acc1 = ug_body1(c, pk, *ug_at(c, ex, g), tile)
+        acc1 = ug_body1(c, pk, *ug_at(c, ex, g, ui), tile)
         hx.bar()   # the previous round's epilogue has read the accumulators
         ow = sm + O_RED8 + (w * 32 + l) * 32
         hx.lstore(ow, fx.Vector.from_elements([acc1[i] for i in range(4)], F32), align=16)
@@ -1550,7 +1550,7 @@ def push_row(c, s, region, tag):
 
 
 RFLAG_HINT_TICKS = 2000000   # (cN rfhint) 20 ms at 100 MHz: the arrival flags' wait, a hint (past it the items' own tag waits)
-RF_SLOT = lambda s_: TPTG() - 64 + s_   # (cN rflag) the arrival flag of slice s_ in a source rank's block of a TP receive region: the 64 slots at the block's end (the data slots end at T_MAX x NRC x 32 << TPTG)
+RF_SLOT = lambda s_: TPDW() - 64 + s_   # (cN rflag) the arrival flag of slice s_ in a source rank's block of a TP receive region: the 64 slots at the block's end (the data slots end at T_MAX x NRC x 32 << TPTG)
 
 
 @ASTRewriter.transform
@@ -2155,8 +2155,8 @@ def _ug_striped_d(c):
 
 
 def _ug_block_d(c, i, U):
-    """(iod; plain python) job i's block [u0, u1) of its domain's U / 2 groups over the domain's 120 jobs (the draft packed, as ug_union's)."""
-    q, Ud, N = i >> 1, U // 2, CTAS_R // 2
+    """(iod; plain python) job i's block [u0, u1) of its domain's groups (IOD.ug_count) over the domain's 120 jobs (the draft packed, as ug_union's)."""
+    q, Ud, N = i >> 1, IOD.ug_count(U, i & 1), CTAS_R // 2
     u0, u1 = (Ud * q) // N, (Ud * (q + 1)) // N
     if c.get("ktop", TOPK) != TOPK:
         pkd = Ud <= I32(N)
@@ -3094,9 +3094,9 @@ def ug_union(c, i, TR):
         acc1 = fx.Vector.filled(8, 0.0, F32)
         if (hx.unlikely(live) if rd >= 1 else live):   # (c1 code size: a second round is rare, off the hot path)
             if fx.const_expr(U16):   # (ugt) the main waves' A by TDM through their LDS rings
-                acc1 = ug_body1t(c, pk, *ug_at(c, ex, g), w % 4)
+                acc1 = ug_body1t(c, pk, *ug_at(c, ex, g, ui), w % 4)
             else:
-                acc1 = ug_body1(c, pk, *ug_at(c, ex, g), w % 4)
+                acc1 = ug_body1(c, pk, *ug_at(c, ex, g, ui), w % 4)
         # the group's epilogue on its 4 waves, each its own tile's 8 cols (silu, bf16-exact) -- not on one wave over the
         # 4 tiles' sums, whose code runs once a round, I$-cold; the 32-col block's amax through LDS (one barrier), then ug_epi_w (bit for bit)
         x = []
@@ -3163,7 +3163,7 @@ def ug_union(c, i, TR):
             ex_l = i64(e_l)
             acc1_l = fx.Vector.filled(8, 0.0, F32)
             if hx.unlikely(live_l):
-                acc1_l = ug_body1t(c, pk_l, *ug_at(c, ex_l, g_l), w % 4)
+                acc1_l = ug_body1t(c, pk_l, *ug_at(c, ex_l, g_l, ui_l), w % 4)
             x_l = []
             am_l = F32(0.0)
             for q in range_constexpr(8):
@@ -3229,7 +3229,7 @@ def ug_union_help(c, i, TR):
             e, n, pk = uni_entry(c, ms, ui, l, lambda: uni_picks(c), TR)
         ex = i64(e)
         hx.diag_entry(ui, e | (n << 9))
-        acc1 = ug_body1(c, pk, *ug_at(c, ex, g), w % 4)
+        acc1 = ug_body1(c, pk, *ug_at(c, ex, g, ui), w % 4)
         x = []
         am = F32(0.0)
         for q in range_constexpr(8):
@@ -3752,7 +3752,7 @@ def ug_union_q(c, i, TR):
         e, n, pk = _uet_get(c, ui, TR)
         hx.diag_entry(ui, e | (n << 9))
         ex = i64(e)
-        acc1 = ug_body1t(c, pk, *ug_at(c, ex, g), qq)
+        acc1 = ug_body1t(c, pk, *ug_at(c, ex, g, ui), qq)
         x = []
         am = F32(0.0)
         for qv in range_constexpr(8):

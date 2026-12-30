@@ -15,7 +15,10 @@ from sgl_amd_mono.deepseek_v41.gfx1250.kernels import iod_layout as L  # noqa: E
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import moe as MS  # noqa: E402
 from sgl_amd_mono.deepseek_v41.gfx1250.plan import width_plan as WP  # noqa: E402
 
-pytestmark = pytest.mark.skipif(L.NG % 2 != 0, reason="TP4 only")
+
+def dom(g, ui):
+    """The domain of group g for union entry ui: half of the groups each; TP8's middle one (4 of 9) by the entry's parity."""
+    return {4: ui & 1}.get(g, int(g > 4)) if L.NG == 9 else g // 9
 
 
 def home(a):
@@ -65,16 +68,17 @@ def test_the_kernel_reads_the_plain_bytes_from_the_units_own_side(host):
         used[a : a + n] += 1
 
     for e in range(E):
-        for g in range(L.NG):
-            wb, sb = MS.ug_at(host, e, g)
+        for g, ui in [(g, 0) for g in range(L.NG)] + [(4, 1)] * (L.NG % 2):
+            side = dom(g, ui) ^ 1
+            wb, sb = MS.ug_at(host, e, g, ui)
             for tile in range(4):
                 T = g * 4 + tile
                 for ks in range(40):
                     a, s = MS.ug_unit(wb, sb, ks, tile)
                     o = T * MS.W13_TS + ks * 1024
-                    check(d13, used13, a, 1024, w13[e, o : o + 1024], g // 9 ^ 1)
+                    check(d13, used13, a, 1024, w13[e, o : o + 1024], side)
                     o = T // 2 * MS.W13_KC + ks * 128 + T % 2 * 64
-                    check(d13, used13, s, 64, s13[e, o : o + 64], g // 9 ^ 1)
+                    check(d13, used13, s, 64, s13[e, o : o + 64], side)
                 for m in range(10):  # the TDM segments
                     assert (
                         MS.w13_gran(wb, m) + tile * 4096
@@ -99,10 +103,10 @@ def test_the_kernel_reads_the_plain_bytes_from_the_units_own_side(host):
 
 def test_every_expert_is_on_its_side(host):
     for e in range(D.EXPERTS):
-        for g in range(L.NG):
-            wb, sb = MS.ug_at(host, e, g)
+        for g, ui in ((g, ui) for g in range(L.NG) for ui in (0, 1)):
+            wb, sb = MS.ug_at(host, e, g, ui)
             assert {home(MS.w13_gran(wb, m)) for m in range(10)} | {home(sb)} == {
-                g // 9 ^ 1
+                dom(g, ui) ^ 1
             }
             assert sb < D.EXPERTS * L.W13_PAIRS * 2 * L.GRAN
         for tt in range(0, MS.NDN, 7):
@@ -131,14 +135,52 @@ def test_the_cta_map_is_a_permutation_with_local_jobs(workers):
                 assert d == int((k + c) % 8 >= 4)
     for nr in (1, 2, 23, 60, 200):  # nr union entries: every group once, on its domain
         U = nr * L.NG
-        got = []
-        for job in range(L.NJ):
-            for s in range(U // L.NJ + 1):
-                G = L.ug_group((job >> 1) + s * 120, job & 1)
-                if G < U:
-                    got.append(G)
-                    assert L.group_domain(G) == G % L.NG // 9 == job & 1
+        own = [[G for G in range(U) if dom(G % L.NG, G // L.NG) == d] for d in (0, 1)]
+        assert 0 <= len(own[0]) - len(own[1]) <= 1
+        for d in (0, 1):
+            n = L.ug_count(U, d)
+            assert [L.ug_group(i, d) for i in range(n)] == own[d]
+            assert (
+                L.ug_group(n, d) >= U
+            )  # past the end: the loops' and the queues' stop
+            assert all(L.group_domain(G) == d for G in own[d])
+
+
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("striped", [False, True])
+def test_the_jobs_take_every_group_once(monkeypatch, striped, draft):
+    """The kernel's own two maps (block, striped) over the 240 jobs, its counts and bounds."""
+    monkeypatch.setattr(MS, "I32", int)
+    monkeypatch.setattr(MS.fx, "const_expr", bool)
+    monkeypatch.setattr(MS.fx, "min", min)
+
+    class Pkd(int):
+        def select(self, a, b):
+            return a if self else b
+
+    class N(int):  # a count whose comparison has .select, as a traced one
+        def __le__(self, o):
+            return Pkd(int(self) <= int(o))
+
+    count = L.ug_count
+    monkeypatch.setattr(L, "ug_count", lambda U, d: N(count(U, d)))
+    monkeypatch.setattr(L, "MAPS", True)
+    c = {"stripe": Pkd(1)} if striped else {}
+    if draft:
+        c["ktop"] = MS.TOPK - 1
+    for nr in (1, 2, 13, 26, 27, 60, 107, 200):
+        U, got = nr * L.NG, []
+        for i in range(L.NJ):
+            u0, u1 = MS._ug_block_d(c, i, U)
+            lim, n = MS._ug_lim(c, u1, U, i), MS._ug_cnt(c, u0, u1, i, U)
+            mine = [G for s in range(16) if (G := MS._ug_G(c, u0, i, s)) < lim]
+            assert len(mine) == n <= -(-U // L.NJ)
+            assert all(dom(G % L.NG, G // L.NG) == i & 1 for G in mine)
+            got += mine
         assert sorted(got) == list(range(U))
+
+
+def test_the_down_tiles_of_the_domains():
     for d in (0, 1):
         assert sorted(L.dtile(y, d) for y in range(160)) == [
             t for t in range(320) if t >> 5 & 1 == d
@@ -147,22 +189,24 @@ def test_the_cta_map_is_a_permutation_with_local_jobs(workers):
 
 def test_on_by_default_and_keyed(monkeypatch):
     assert WP.PROC.iod == 1 and L.ON
-    on = WP.resolve(6, 5, part="target", tp=4, env={})
+    on = WP.resolve(6, 5, part="target", tp=D.TP, env={})
     monkeypatch.setattr(WP.overrides, "IOD", 0)
     monkeypatch.setattr(WP, "PROC", WP.Proc(**WP.proc_from()))
-    off = WP.resolve(6, 5, part="target", tp=4, env={})
+    off = WP.resolve(6, 5, part="target", tp=D.TP, env={})
     assert set(on.key()) - set(off.key()) == {("iod", 1)}
 
 
-def test_tp8_has_no_layout():
+@pytest.mark.skipif(D.TP != 4, reason="this file at TP8, started from TP4")
+def test_the_same_at_tp8():
     code = (
+        "import sys, pytest\n"
         "from sgl_amd_mono.deepseek_v41.gfx1250 import overrides\n"
-        "overrides.TP = {tp}\n"
+        "overrides.TP = 8\n"
         "from sgl_amd_mono.deepseek_v41.gfx1250.kernels import iod_layout as L\n"
-        "print(L.MODE)\n"
+        "assert (L.NG, L.MODE) == (9, 1)\n"
+        "sys.exit(pytest.main(['-q', '-p', 'no:cacheprovider', sys.argv[1]]))\n"
     )
-    for tp, want in ((4, "1"), (8, "0")):
-        out = subprocess.run(
-            [sys.executable, "-c", code.format(tp=tp)], capture_output=True, text=True
-        )
-        assert out.stdout.strip() == want, out.stderr[-500:]
+    out = subprocess.run(
+        [sys.executable, "-c", code, __file__], capture_output=True, text=True
+    )
+    assert out.returncode == 0, (out.stdout + out.stderr)[-3000:]

@@ -73,13 +73,13 @@ HNB = TW_H * nr_of(NS8 // KP_T)          # (hpart) units in flight a wave (TP4: 
 TW_X = TPC_T // 4 if TPC_T in (4, 8) else None   # (h1x, headx) the target head's tiles a wave with K parts kept at 2 (TP4: 2 tiles, the default call; TP8: 1 tile, TPC 4)
 LDS8 = HRB + 8 * HNB * HSL       # (hda8) the head's LDS (launch smem >= this; the residual keep at 294912 untouched)
 def hnb(MTH):
-    """(c8) Ring units in flight a wave: HNB up to 32 rows (MTH <= 2); past it (MTH 3: the x rows are 254 KB) one K step of TW units
-    so the head's LDS (x rows + 8 rings) stays under the 320 KB."""
-    return HNB if MTH <= 2 else 4
+    """(c8) Ring units in flight a wave: HNB up to 32 rows (MTH <= 2; 8 at most with 2 row groups: TP8's 10 do not fit); past it
+    (MTH 3: the x rows are 254 KB) 4, so the head's LDS (x rows + 8 rings) stays under the 320 KB."""
+    return HNB if MTH == 1 else min(HNB, 8) if MTH == 2 else 4
 
 
 HEAD_LDS_CAP = 327680 - 16   # (c16) the CU's LDS less the helpers' wake word: a head whose x rows + rings do not fit runs its K in phases (head_once_r8p)
-HP_TW = 2                    # (c16) the phased head's wave groups (head_once_r8's TW)
+HP_TW = 2                    # (c16) the phased head's K parts a tile
 HP_NPH = 5                   # (c16) K phases: 4 K128 steps of each wave's K part (NS8 / HP_TW = 20 steps) a phase
 HP_SP = NS8 // HP_TW // HP_NPH
 HP_XSL = HP_TW * HP_SP * 128 + 16   # (c16) LDS row stride of a phase's x slab: the 2 K parts' SP steps, then 16 B padding
@@ -124,6 +124,28 @@ def _e8m0_of(amax):
 
 
 @ASTRewriter.transform
+def _reduce_parts(out, sm, b, l, m, acc, grp, kq, TW, KP, TPC):
+    """Row group m of a wide head: a group's KP waves (K part kq each) put their TW tiles' partials acc into LDS, then its first
+    TW waves each sum one tile's KP parts in K order and store it."""
+    hx.bar()
+    gbase = sm + grp * (TW * KP * 32 * 32)
+    for i in range_constexpr(TW):
+        hx.lstore(gbase + ((i * KP + kq) * 32 + l) * 32, acc[i])
+    hx.bar()
+    tile = b * TPC + grp * TW + kq
+    if fx.const_expr(KP > TW):
+        fin = (kq < TW) & (tile < NT)
+    else:
+        fin = tile < NT
+    if fin:
+        sacc = hx.lload(gbase + ((kq * KP + 0) * 32 + l) * 32, F32, 8)
+        for q in range_constexpr(1, KP):
+            sacc = sacc + hx.lload(gbase + ((kq * KP + q) * 32 + l) * 32, F32, 8)
+        for e in range_constexpr(8):
+            hx.gstore(out + (i64(l % 16 + 16 * m) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
+
+
+@ASTRewriter.transform
 def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
     """(h8) the MXFP8 head: x rows -> MXFP8 in LDS (every CTA, 16 rows), then per wave TW tiles x its K part (NS8 / TW
     K128 steps), A = the packed FP8 weights (D-deep ring, non-temporal), B = the x8 fragment from LDS (reused for the TW
@@ -139,10 +161,10 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
     MTH, XC8_, HRB_, _ = head_geom(QR)   # (c4) the head's row groups: MTH 16-row WMMA N tiles (MTH 1 = the c1 / c2 / TP8 code, unchanged)
     HNB_ = hnb(MTH)
     X8OFF_ = x8off(QR)
-    if MTH > 1:   # (c4) rows 16..: the multi-row-group loop below keeps the TW K parts a group (no hpart cut): TPC 8, KP == TW; its ring depth from hnb(MTH)
-        assert KP == TW and TPC == 8, ("head: MTH > 1 needs the TP4 tile / K-part cut", KP, TW, TPC)
-        NR = HNB_ // TW
-        HNBL = HNB_
+    if MTH > 1:   # (c4) rows 16..: the multi-row-group loop below, 2 K parts a tile (TP4: TW 2, TPC 8; TP8: TW 1, TPC 4); its ring depth from hnb(MTH)
+        assert KP == 2 and (TW, TPC) in ((2, 8), (1, 4)), ("head: MTH > 1 needs 2 K parts a tile", KP, TW, TPC)
+        NR = nr_x(NSW, HNB_ // TW)
+        HNBL = NR * TW
     t = hx.opaque_v(t)
     l = hx.opaque_v(l)
     w = hx.opaque_v(w)
@@ -231,7 +253,6 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
     else:   # (c4) rows 16.. (MTH x 16-row N tiles): the ring's A weights are loaded once a step and multiplied with every row group's x fragment
         acc = [[fx.Vector.filled(8, 0.0, F32) for _ in range(TW)] for _ in range(MTH)]
         assert NSW % D == 0
-        NR = HNB_ // TW
         for s0 in range(0, NSW, NR):
             for d in range_constexpr(NR):
                 s = s0 + d
@@ -243,7 +264,7 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
                     bp = [hx.lload(xr_m + ks * 128 + c * 32, I32, 4) for c in range(4)]
                     bvs.append(fx.Vector.from_elements([bp[c][e] for c in range(4) for e in range(4)], I32))
                     sbs.append(hx.lload(sm + XC8_ + (l % 16 + 16 * m) * (HID // 32) + ks * 4, I32))
-                rocdl.s_wait_asynccnt((HNB_ - TW) * 5)
+                rocdl.s_wait_asynccnt((HNBL - TW) * 5)
                 a = []
                 for i in range_constexpr(TW):
                     slot = ring + (d * TW + i) * HSL
@@ -260,32 +281,17 @@ def head_once_r8(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
                 hx.intrin(None, "llvm.amdgcn.sched.barrier", [fx.Int32(0)])
         rocdl.s_wait_asynccnt(0)
         for m in range_constexpr(MTH):
-            if fx.const_expr(TW == 1):
-                if b * 8 + w < NT:
-                    for e in range_constexpr(8):
-                        hx.gstore(out + (i64(l % 16 + 16 * m) * VR + i64(tiles[0] * 16 + (l // 16) * 8 + e)) * 4, acc[m][0][e])
-            else:
-                hx.bar()
-                gbase = sm + grp * (TW * TW * 32 * 32)
-                for i in range_constexpr(TW):
-                    hx.lstore(gbase + ((i * TW + kq) * 32 + l) * 32, acc[m][i])
-                hx.bar()
-                tile = b * 8 + grp * TW + kq
-                if tile < NT:
-                    sacc = hx.lload(gbase + ((kq * TW + 0) * 32 + l) * 32, F32, 8)
-                    for q in range_constexpr(1, TW):
-                        sacc = sacc + hx.lload(gbase + ((kq * TW + q) * 32 + l) * 32, F32, 8)
-                    for e in range_constexpr(8):
-                        hx.gstore(out + (i64(l % 16 + 16 * m) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
+            _reduce_parts(out, sm, b, l, m, acc[m], grp, kq, TW, KP, TPC)
 
 @ASTRewriter.transform
-def head_once_r8p(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
+def head_once_r8p(x, wb, out, t, l, w, sm, b, D, TW, QR=16, TPC=8):
     """(c16) head_once_r8 for QR rows whose x rows do not fit the LDS whole (head_nph > 1): the same MXFP8 WMMA head, the x rows staged in
     HP_NPH K phases -- phase ph holds columns [(kq NSW + ph HP_SP) 128, + HP_SP 128) of every row for each K part kq (a wave reads its own
     part), the codes of those steps -- through one slab (every wave done with the slab: a barrier; the slab copy waits every async copy).
-    The weight ring and the accumulation (acc [MTH][TW]) as head_once_r8's MTH > 1 path; the reduce through LDS past the last phase."""
-    assert TW == HP_TW
-    NSW = NS8 // TW
+    TW tiles a wave, TPC a CTA (TP4: 2 and 8; TP8: 1 and 4). The weight ring and the accumulation (acc [MTH][TW]) as head_once_r8's MTH > 1 path; the reduce through LDS past the last phase."""
+    KP = HP_TW
+    assert (TW, TPC) in ((2, 8), (1, 4)), (TW, TPC)
+    NSW = NS8 // KP
     MTH, XCB, HRB_, _ = head_geom(QR)
     HNB_ = hnb(MTH)
     X8OFF_ = x8off(QR)
@@ -295,9 +301,9 @@ def head_once_r8p(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
     l = hx.opaque_v(l)
     w = hx.opaque_v(w)
     b = hx.opaque_s(b)
-    kq = w % TW
-    grp = w // TW
-    tiles = [(b * 8 + grp * TW + i) % NT for i in range(TW)]
+    kq = w % KP
+    grp = w // KP
+    tiles = [(b * TPC + grp * TW + i) % NT for i in range(TW)]
     wt = [wb + i64(tiles[i]) * (NS8 * BLK8) + i64(kq * NSW) * BLK8 for i in range(TW)]
     assert HNB_ % TW == 0 and NSW >= HNB_ // TW
     NR = HNB_ // TW
@@ -310,8 +316,8 @@ def head_once_r8p(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
             hx.async_to_lds_b128(u + i64(cq * 512) + i64(l * 16), slot + cq * 512 + l * 16, 1)
         hx.async_to_lds_b128(u + i64(2048) + i64(fx.min(l, I32(3)) * 16), slot + 2048 + fx.min(l, I32(3)) * 16, 1)
 
-    NXR = QR * TW * (SP * 128 // 16)   # 16-byte copies of one phase's x slab: QR rows x TW parts x SP steps x 128 B
-    NXC = QR * TW                      # ... and its codes: one 16-byte copy (SP steps x 4 B) a (row, part)
+    NXR = QR * KP * (SP * 128 // 16)   # 16-byte copies of one phase's x slab: QR rows x KP parts x SP steps x 128 B
+    NXC = QR * KP                      # ... and its codes: one 16-byte copy (SP steps x 4 B) a (row, part)
     for s_ in range_constexpr(HNB_ // TW):
         for i in range_constexpr(TW):
             issA(ring + (s_ * TW + i) * HSL, i, s_)
@@ -324,8 +330,8 @@ def head_once_r8p(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
             isc = j >= I32(NXR)
             jj = isc.select(j - I32(NXR), j)
             per = SP * 128 // 16
-            r_ = isc.select(jj // TW, jj // (TW * per))
-            kq_ = isc.select(jj % TW, (jj % (TW * per)) // per)
+            r_ = isc.select(jj // KP, jj // (KP * per))
+            kq_ = isc.select(jj % KP, (jj % (KP * per)) // per)
             c_ = jj % per
             g = isc.select(i64(16 * MTH * HID) + i64(r_ * (HID // 32) + (kq_ * NSW + ph * SP) * 4), i64(r_ * HID) + i64((kq_ * NSW + ph * SP) * 128 + c_ * 16))
             ld = isc.select(XCB + r_ * HP_CSL + kq_ * (SP * 4), r_ * HP_XSL + kq_ * (SP * 128) + c_ * 16)
@@ -357,18 +363,7 @@ def head_once_r8p(x, wb, out, t, l, w, sm, b, D, TW, QR=16):
                 hx.intrin(None, "llvm.amdgcn.sched.barrier", [fx.Int32(0)])
     rocdl.s_wait_asynccnt(0)
     for m in range_constexpr(MTH):
-        hx.bar()
-        gbase = sm + grp * (TW * TW * 32 * 32)
-        for i in range_constexpr(TW):
-            hx.lstore(gbase + ((i * TW + kq) * 32 + l) * 32, acc[m][i])
-        hx.bar()
-        tile = b * 8 + grp * TW + kq
-        if tile < NT:
-            sacc = hx.lload(gbase + ((kq * TW + 0) * 32 + l) * 32, F32, 8)
-            for q in range_constexpr(1, TW):
-                sacc = sacc + hx.lload(gbase + ((kq * TW + q) * 32 + l) * 32, F32, 8)
-            for e in range_constexpr(8):
-                hx.gstore(out + (i64(l % 16 + 16 * m) * VR + i64(tile * 16 + (l // 16) * 8 + e)) * 4, sacc[e])
+        _reduce_parts(out, sm, b, l, m, acc[m], grp, kq, TW, KP, TPC)
 
 
 def geom(TW, NPH):

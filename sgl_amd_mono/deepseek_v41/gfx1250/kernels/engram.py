@@ -25,7 +25,7 @@ from sgl_amd_mono.deepseek_v41.gfx1250.kernels import device as hx
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D
 from flydsl.expr import gpu, rocdl
 from flydsl._mlir.dialects import llvm
-from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import TPTG, TP3W, LOOK_OFF_REL, TAIL_BYTES
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels.rows import TPDW, TPTG, TP3W, LOOK_OFF_REL, TAIL_BYTES
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels.attention import CTAS, T, e8m0_of, inv_pow2, ld_op, q8words
 
 F32, I32, BF16 = fx.Float32, fx.Int32, fx.BFloat16
@@ -81,7 +81,7 @@ def eng_eoff(TR):
     """Word offset of the Engram words in a source rank's slice of receive region par * 2 (past tp3's 256 x TPG words):
     ((TR + 7) // 8) row octets x ENT tiles x 16 cols x 2 words."""
     n = ((TR + 7) // 8) * ENT * 32
-    eo = TPTG() - n
+    eo = TPDW() - n
     assert eo >= TP3W(TR), (TR, eo)   # tp3's payload words (rows.TP3W)
     return eo
 
@@ -267,7 +267,16 @@ KV_CTA_BUDGET = 100
 KS_ENT = 1
 while (KS_ENT * 2 <= 8 and (EK // 128) % (KS_ENT * 2 * ED_ENT) == 0 and NSLOT * ENT * (KS_ENT * 2) // 8 <= KV_CTA_BUDGET):
     KS_ENT *= 2
-KV_CTAS = NSLOT * ENT * KS_ENT // 8   # CTAs the entry kv takes (stage_engkv_ent's CTA-tasks; the englook / enga CTAs follow)
+
+
+def ks_ent(MT):
+    """K parts a tile of a step with MT 16-row groups: KS_ENT with one group, else 1 (the wide forms cut A's K in chunks)."""
+    return KS_ENT if MT == 1 else 1
+
+
+def kv_ctas(MT):
+    """CTAs the entry kv takes (stage_engkv_ent's CTA-tasks; the englook / enga CTAs follow)."""
+    return NSLOT * ENT * ks_ent(MT) // 8
 
 
 ENGA_CTAS = NSLOT * 16 * EG // 256   # stage_enga's CTAs: a (slot, row, 32-group) a thread (MT 1: 16 rows a slot)
@@ -381,8 +390,7 @@ def stage_engkv_ent(c, e0, ncta, EDL, S, KC=None, wide=False):
     ob = osc + RA * EGC + w * (EDL * BST)
     obw = ob + (l // 8) * BRS + (l % 8) * 16
     obr = ob + (l % 16) * BRS + (l // 16) * 16
-    KS = KS_ENT                         # (engk2) K parts a tile (one wave each)
-    assert KS == 1 or MT == 1, ("engram entry kv: the K-part cut (engk2) is not combined with the MT > 1 rows / K chunks", KS, MT)
+    KS = ks_ent(MT)                     # (engk2) K parts a tile (one wave each)
     NKP = NK // KS                      # K128 steps a wave
     assert NKP % EDL == 0, (NKP, EDL)
     TPL = ENT * KS // 8                 # CTA-tasks a slot
