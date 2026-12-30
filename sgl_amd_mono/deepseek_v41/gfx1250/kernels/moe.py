@@ -38,6 +38,7 @@ from flydsl.expr import gpu, range_constexpr, rocdl
 
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import device as hx
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels import iod_layout as IOD   # (iod, width plan) the die-local expert weights: layout and CTA map
 from sgl_amd_mono.deepseek_v41.gfx1250.plan import width_plan as WP   # (width plan P3a: the process constants, read once by the plan)
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import moe_plan as MP
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import xlamp as XL
@@ -197,7 +198,41 @@ def ug_refill2(ra, wb, sb, lo, k1, kk, KB):
 
 def ug_unit(wb, sb, ks, tile):
     """(weights, scales) of UG unit (K step ks, tile of 4) of the group whose first tile is at wb / sb."""
+    if fx.const_expr(IOD.ON):
+        return w13_gran(wb, ks >> 2) + i64(tile * (4 * 1024) + (ks & 3) * 1024), sb + i64((tile // 2) * W13_KC + (tile % 2) * 64) + i64(ks) * 128
     return wb + i64(tile * W13_TS) + i64(ks) * 1024, sb + i64((tile // 2) * W13_KC + (tile % 2) * 64) + i64(ks) * 128
+
+
+def _gran(base, q, d):
+    """(iod; plain python) address of domain d's granule of pair q."""
+    return base + ((i64(q) << i64(15)) + i64(IOD.origin_half(q, d) << 14))
+
+
+def w13_gran(wb, m):
+    """(iod; plain python) address of a group's granule m (K steps 4 m .. + 3: [4 tiles][4 K steps][1 KiB]); wb from ug_at."""
+    base, q0, d = wb
+    return _gran(base, q0 + m, d)
+
+
+def ug_at(c, ex, g):
+    """(plain python) (wb, sb) of routed expert ex's (I64) UG group g: its first tile's weights / scale codes in the production layout.
+    (iod) wb = (the layer's base, the group's first pair, its domain), sb the group's scale granule: ug_unit / ug_body1t."""
+    if IOD.ON:
+        q0, d = IOD.w13_pair(I32(ex), g)
+        return (c["w13"], q0, d), _gran(c["w13"], q0 + (IOD.G_PAIRS - 1), d)
+    return c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC)
+
+
+SKS2 = 64 if IOD.ON else 128   # bytes between a down tile's scale codes of two K steps
+
+
+def dn_at(c, ex, tt):
+    """(plain python) (weights, scale codes) of routed expert ex's (I64) down tile tt: 5 K steps of 1024 B / 5 x 16 rows x 4 codes, SKS2 apart."""
+    if IOD.ON:
+        q, d, r = IOD.w2_place(I32(ex), tt)
+        a = _gran(c["w2"], q, d)
+        return a + i64(r * W2_TS), a + i64(IOD.W2_SOFF + r * IOD.W2_SB)
+    return c["w2"] + ex * W2_E + i64(tt) * W2_TS, c["s2"] + ex * S2_E + i64(tt // 2) * W2_KC + i64(tt % 2) * 64
 
 
 def avec(o):
@@ -523,7 +558,7 @@ def moe_ug(c):
             n = fx.min(hx.lload(sm + O_CNT + e * 4, I32), I32(MAXTOK))
             pk = hx.lload(sm + O_LST + (e * MAXTOK + (tl < n).select(tl, I32(0))) * 4, I32)
             ex = i64(pslot(e, sm))
-            acc = ug_body(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC))
+            acc = ug_body(c, pk, *ug_at(c, ex, g))
         ug_epilogue(c, ui, g, n, acc)
     if fx.const_expr(SH8_DNOV):
         # the dedicated CTAs: once all NSHU shared units' MID is out (a counter among them), the shared down
@@ -658,7 +693,8 @@ def ug_body1t(c, pk, wb, sb, tile):
     ND = max(0, NL + NB - NSEG)          # dummies (loop segments whose seg + NB is past the stream)
     assert NL + NB >= NSEG and NL % U == 0 and KB % S == 0
     base = c["sm"] + ugt_base(wv)
-    wt = wb + i64(tile * W13_TS)
+    wt = wb if IOD.ON else wb + i64(tile * W13_TS)
+    seg_at = (lambda k: w13_gran(wb, k) + i64(tile * SEG)) if IOD.ON else (lambda k: wt + i64(k) * (S * 1024))   # a K segment of the tile's stream (iod: of the group's granule k)
     stt = sb + i64((tile // 2) * W13_KC + (tile % 2) * 64)
     g1w = tdm_g1(S * 256, 1)
     g1d = tdm_g1(16, 1)
@@ -677,7 +713,7 @@ def ug_body1t(c, pk, wb, sb, tile):
         return (hx.lload(pa, I32, 4, align=16), hx.lload(pa + 512, I32, 4, align=16))
 
     for q in range_constexpr(NB):
-        tdm_ld(base + q * SEG, wt + i64(q * S * 1024), g1w)
+        tdm_ld(base + q * SEG, seg_at(q) if IOD.ON else wt + i64(q * S * 1024), g1w)
     rb = []
     for kk in range_constexpr(KB):
         rb.append(ldb(kk))
@@ -701,7 +737,7 @@ def ug_body1t(c, pk, wb, sb, tile):
                 sched_barrier()
             llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
             if seg + NB < NSEG:
-                tdm_ld(bb, wt + i64(seg + NB) * (S * 1024), g1w)
+                tdm_ld(bb, seg_at(seg + NB), g1w)
             else:
                 tdm_ld(bb, stt, g1d)
     for seg in range_constexpr(NL, NSEG):
@@ -736,7 +772,7 @@ def ug_routed_tile(c, U):
         n = fx.min(hx.lload(sm + O_CNT + e * 4, I32), I32(MAXTOK))
         pk = hx.lload(sm + O_LST + (e * MAXTOK + (tl < n).select(tl, I32(0))) * 4, I32)
         ex = i64(pslot(e, sm))
-        acc1 = ug_body1(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), tile)
+        acc1 = ug_body1(c, pk, *ug_at(c, ex, g), tile)
         hx.bar()   # the previous round's epilogue has read the accumulators
         ow = sm + O_RED8 + (w * 32 + l) * 32
         hx.lstore(ow, fx.Vector.from_elements([acc1[i] for i in range(4)], F32), align=16)
@@ -1038,9 +1074,8 @@ def moe_dn(c):
     def loads(inf):
         tile, ui, tt, e = inf
         ex = i64(pslot(e, sm))
-        wb = c["w2"] + ex * W2_E + i64(tt) * W2_TS
-        sb = c["s2"] + ex * S2_E + i64(tt // 2) * W2_KC + i64(tt % 2) * 64
-        return [lda(wb + i64(ks * 1024), sb + i64(ks * 128), lo) for ks in range(DNU)]
+        wb, sb = dn_at(c, ex, tt)
+        return [lda(wb + i64(ks * 1024), sb + i64(ks * SKS2), lo) for ks in range(DNU)]
 
     PD = DN_PD
     bnd = (uiA + 1) * NDN
@@ -1318,6 +1353,14 @@ def shdn_prefetch(c, s):
             hx.async_to_lds_b128(src + i64(t + 256 * k) * 16, sm + SHDL + (t + 256 * k) * 16, 1)
 
 
+@ASTRewriter.transform
+def shdn_prefetch_d(c, TR):
+    """(iod) shdn_prefetch of the slice this CTA's job takes in the down (none for a row group past the step's rows)."""
+    r, s = IOD.slice_of(hx.iod_job()[0])
+    if r < TR:
+        shdn_prefetch(c, s)
+
+
 def lda8_l(u, l):
     """lda8 from an LDS unit at byte offset u."""
     p = u + l * 64
@@ -1382,9 +1425,8 @@ def dn_row(c, s):
         DNPD_ = dnpd(c["NP"] // c["topk"], c["dnpdw"])   # (c16) tiles in flight: 3 up to TR 12, dnpd_wide (default 3) past it
         def tile_loads(j, k0=0, k1=DNU):
             tt = s * 8 + j0 + j
-            wb = c["w2"] + i64(e) * W2_E + i64(tt) * W2_TS
-            sb = c["s2"] + i64(e) * S2_E + i64(tt // 2) * W2_KC + i64(tt % 2) * 64
-            return [lda(wb + i64(ks * 1024), sb + i64(ks * 128), lo) for ks in range(k0, k1)]
+            wb, sb = dn_at(c, i64(e), tt)
+            return [lda(wb + i64(ks * 1024), sb + i64(ks * SKS2), lo) for ks in range(k0, k1)]
 
         ops = [tile_loads(j) for j in range(DNPD_ - 1)] + [tile_loads(DNPD_ - 1, 0, DNPRE)]   # (dnpre) the last tile part
         if fx.const_expr("udir" in c):   # the pick's MID row from its LL words -> this wave's LDS row
@@ -2098,11 +2140,28 @@ def _ug_G(c, u0, i, s):
     """(cN stripe, plain python) The routed UG group of CTA i's slot s (2 rd + wave half): contiguous block u0 + s (the original), or -- c["stripe"], the layer-table bit (lflags STRIPESW) -- striped
     i + s CTAS_R (moe_plan.striped, the single-c16 wide schedule: an expert's 18 groups land on 18 neighbouring CTAs, a hot expert's 16-pick units one a CU, not a CTA's whole block). Same groups, same body,
     same MID words: bit-identical; only the executing CTA changes. The draft keeps the block (no c["stripe"])."""
+    if IOD.MAPS:   # (iod) i = the CTA's job, u0 its block in its domain's group numbers (_ug_block_d): the same two maps over the domain's groups
+        return IOD.ug_group((i >> 1) + s * (CTAS_R // 2) if _ug_striped_d(c) else u0 + s, i & 1)
     if fx.const_expr("ugq" in c):   # (cN C1 ugq, ugq) the queue's static prefix: always the striped map (main quads slots 0 / 1, helper quads 2 / 3), whatever the stripe bit says
         return i + s * CTAS_R
     if "stripe" not in c:
         return u0 + s
     return c["stripe"].select(i + s * CTAS_R, u0 + s)
+
+
+def _ug_striped_d(c):
+    """(iod; plain python) the striped map (the queue's prefix, the widths with the stripe bit), else the block map."""
+    return "ugq" in c or "stripe" in c
+
+
+def _ug_block_d(c, i, U):
+    """(iod; plain python) job i's block [u0, u1) of its domain's U / 2 groups over the domain's 120 jobs (the draft packed, as ug_union's)."""
+    q, Ud, N = i >> 1, U // 2, CTAS_R // 2
+    u0, u1 = (Ud * q) // N, (Ud * (q + 1)) // N
+    if c.get("ktop", TOPK) != TOPK:
+        pkd = Ud <= I32(N)
+        return pkd.select(fx.min(q, Ud), u0), pkd.select(fx.min(q + 1, Ud), u1)
+    return u0, u1
 
 
 def _dm_and(c, cond):
@@ -2132,13 +2191,17 @@ def _mid_plim(c):
 
 def _ug_cnt(c, u0, u1, i, U):
     """(cN ugloop, plain python) the number of routed UG groups of CTA i: the block's u1 - u0, or striped ceil((U - i) / CTAS_R) (every i + s CTAS_R < U)."""
+    if IOD.MAPS:
+        return (U - i + (CTAS_R - 1)) // CTAS_R if _ug_striped_d(c) else u1 - u0
     if "stripe" not in c:
         return u1 - u0
     return c["stripe"].select((U - i + (CTAS_R - 1)) // CTAS_R, u1 - u0)
 
 
-def _ug_lim(c, u1, U):
+def _ug_lim(c, u1, U, i=None):
     """(plain python) the group bound of _ug_G: u1 (block) or U (striped: every slot of the stride that is < U)."""
+    if IOD.MAPS and not _ug_striped_d(c):   # (iod) (ug_group rises with its number)
+        return IOD.ug_group(u1, i & 1)
     if fx.const_expr("ugq" in c):   # (cN C1 ugq) the striped prefix: every slot < U
         return U
     if "stripe" not in c:
@@ -2154,7 +2217,7 @@ def _mcnt_release(c, u0, u1, rd, i=None, U=None):
     dmo = _dm_and(c, (c["w"] == 0) & (c["l"] < 2))   # (cN dmid) the draft's runtime switch
     if dmo:
         G = _ug_G(c, u0, i, rd * 2 + c["l"])
-        if G < _ug_lim(c, u1, U):
+        if G < _ug_lim(c, u1, U, i):
             a = c["mcnt"] + i64(G // NUG) * 8
             hx.atomic_umax64(a, _mcnt_hi(c))
             hx.atomic_add64(a, 1)
@@ -2938,6 +3001,8 @@ def ug_union(c, i, TR):
     bit for bit. c["u16"] (udir, the 16-wave CTA): the first round only -- a CTA's third / fourth group runs on the
     helpers alongside it (ug_union_help), not in a cold second round after it."""
     w, l, sm = c["w"], c["l"], c["sm"]
+    if fx.const_expr(IOD.MAPS):   # (iod) this CTA's job in place of its routed index
+        i = hx.iod_job()[0]
     tl = l % 16
     UD = "udir" in c
     U16 = "u16" in c
@@ -2956,7 +3021,9 @@ def ug_union(c, i, TR):
         hx.bar()
         nuni = ufl(hx.lload(sm + O_NUNI, I32))
         U = dn_nuni(c, nuni) * NUG
-    if fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
+    if fx.const_expr(IOD.MAPS):
+        u0, u1 = _ug_block_d(c, i, U)
+    elif fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
         pkd = U <= I32(CTAS_R)
         u0 = pkd.select(fx.min(i, U), (U * i) // (CTAS_R))
         u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (CTAS_R))
@@ -2980,7 +3047,7 @@ def ug_union(c, i, TR):
     for ri_ in range_constexpr(len(RDL)):
         rd = RDL[ri_]
         G = _ug_G(c, u0, i, rd * 2 + w // 4)
-        lim = _ug_lim(c, u1, U)
+        lim = _ug_lim(c, u1, U, i)
         live = G < lim
         Gc = fx.max(fx.min(G, lim - 1), I32(0))
         ui = Gc // NUG
@@ -3027,9 +3094,9 @@ def ug_union(c, i, TR):
         acc1 = fx.Vector.filled(8, 0.0, F32)
         if (hx.unlikely(live) if rd >= 1 else live):   # (c1 code size: a second round is rare, off the hot path)
             if fx.const_expr(U16):   # (ugt) the main waves' A by TDM through their LDS rings
-                acc1 = ug_body1t(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), w % 4)
+                acc1 = ug_body1t(c, pk, *ug_at(c, ex, g), w % 4)
             else:
-                acc1 = ug_body1(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), w % 4)
+                acc1 = ug_body1(c, pk, *ug_at(c, ex, g), w % 4)
         # the group's epilogue on its 4 waves, each its own tile's 8 cols (silu, bf16-exact) -- not on one wave over the
         # 4 tiles' sums, whose code runs once a round, I$-cold; the 32-col block's amax through LDS (one barrier), then ug_epi_w (bit for bit)
         x = []
@@ -3066,7 +3133,7 @@ def ug_union(c, i, TR):
         nlp = fx.min((_ug_cnt(c, u0, u1, i, U) + 1) // 2, I32(UGR))
         for rd in range(2, nlp):
             G_l = _ug_G(c, u0, i, rd * 2 + w // 4)
-            lim_l = _ug_lim(c, u1, U)
+            lim_l = _ug_lim(c, u1, U, i)
             live_l = G_l < lim_l
             Gc_l = fx.max(fx.min(G_l, lim_l - 1), I32(0))
             ui_l = Gc_l // NUG
@@ -3096,7 +3163,7 @@ def ug_union(c, i, TR):
             ex_l = i64(e_l)
             acc1_l = fx.Vector.filled(8, 0.0, F32)
             if hx.unlikely(live_l):
-                acc1_l = ug_body1t(c, pk_l, c["w13"] + ex_l * W13_E + i64(g_l) * (4 * W13_TS), c["s13"] + ex_l * S13_E + i64(g_l) * (2 * W13_KC), w % 4)
+                acc1_l = ug_body1t(c, pk_l, *ug_at(c, ex_l, g_l), w % 4)
             x_l = []
             am_l = F32(0.0)
             for q in range_constexpr(8):
@@ -3134,6 +3201,8 @@ def ug_union_help(c, i, TR):
     through LDS (the second round's slots) and a tag word a wave (mtag), each wave waits its group's 3 tags (bounded,
     s_sleep, no clock)."""
     w, l, sm = c["w"], c["l"], c["sm"]
+    if fx.const_expr(IOD.MAPS):
+        i = hx.iod_job()[0]
     hw = w - 8
     if fx.const_expr("uet" in c):   # (uet) the masks made and dropped a chunk at a time (the main waves' table is not ready yet)
         ms = None
@@ -3141,7 +3210,9 @@ def ug_union_help(c, i, TR):
     else:
         ms, nr = uni_masks(c)
     U = nr * NUG
-    if fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
+    if fx.const_expr(IOD.MAPS):
+        u0, u1 = _ug_block_d(c, i, U)
+    elif fx.const_expr(c.get("ktop", TOPK) != TOPK):   # (S5 h24) draft: U <= 240 -> CTA i does group i (packed)
         pkd = U <= I32(CTAS_R)
         u0 = pkd.select(fx.min(i, U), (U * i) // (CTAS_R))
         u1 = pkd.select(fx.min(i + 1, U), (U * (i + 1)) // (CTAS_R))
@@ -3149,7 +3220,7 @@ def ug_union_help(c, i, TR):
         u0 = (U * i) // (CTAS_R)
         u1 = (U * (i + 1)) // (CTAS_R)
     G = _ug_G(c, u0, i, 2 + hw // 4)
-    if hx.unlikely(G < _ug_lim(c, u1, U)):
+    if hx.unlikely(G < _ug_lim(c, u1, U, i)):
         ui = G // NUG
         g = G % NUG
         if fx.const_expr("uet" in c):
@@ -3158,7 +3229,7 @@ def ug_union_help(c, i, TR):
             e, n, pk = uni_entry(c, ms, ui, l, lambda: uni_picks(c), TR)
         ex = i64(e)
         hx.diag_entry(ui, e | (n << 9))
-        acc1 = ug_body1(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), w % 4)
+        acc1 = ug_body1(c, pk, *ug_at(c, ex, g), w % 4)
         x = []
         am = F32(0.0)
         for q in range_constexpr(8):
@@ -3397,6 +3468,21 @@ def _dyc_add_span(c, h, cg, t_lo, t_hi):
 
 
 @ASTRewriter.transform
+def _dyc_add_span_d(c, h, cg, t_lo, t_hi):
+    """(iod) _dyc_add_span of domain c["dnd"]'s tiles [t_lo, t_hi) (_dn_tt's numbering): a slice of the other domain gets none."""
+    l, sm = c["l"], c["sm"]
+    for j in range_constexpr(DYC_J):
+        idx = l + 32 * j
+        g = idx // NRC
+        s = idx % NRC
+        y8 = (((s >> 3) << 2) + (s & 3)) * 8   # the slice's first tile number in its domain
+        ov = fx.max(fx.min(t_hi, y8 + 8) - fx.max(t_lo, y8), I32(0))
+        v = _dyc_sel(cg, g) * ov
+        if (idx < DYC_N) & (((s >> 2) & 1) == c["dnd"]) & (v != I32(0)):
+            hx.latomic_add_i32(sm + h + idx * 4, v)
+
+
+@ASTRewriter.transform
 def _dyc_add_unit(c, h, cg, bk):
     """(cN c1s1, a queue unit: entry block bk = tiles [8 DNQ_TILES bk, + 8 DNQ_TILES) = slices DNQ_TILES bk ..) cell (g, s) += cg[g] x 8."""
     l, sm = c["l"], c["sm"]
@@ -3498,6 +3584,10 @@ assert NENT_MAX * 8 <= TKC_OFF and CCNT_OFF // 128 != TKC_OFF // 128 and TKC_OFF
 UGQ_NS = 4 * CTAS_R                          # (ugq) groups of the static prefix (main quads 0 / 1, helper quads 2 / 3: one each a CTA)
 UGQ_AW = DYC_END                             # LDS: (ugfix / ugq) the main waves' arrival words [2 parities][8 waves] x 8 B
 UGQ_END = UGQ_AW + 128
+UGQ1_OFF, DNQ1_OFF = 3712, 3456              # (iod) domain 1's UG / down queue words (domain 0's: UGQ_OFF / rcnt's DNQ_OFF), each its own line of the MID-counter slot
+assert NENT_MAX * 8 <= DNQ1_OFF and DNQ1_OFF + 128 <= CCNT_OFF and CCNT_OFF + 128 <= UGQ1_OFF and UGQ1_OFF + 128 <= TKC_OFF, "iod: the second queue words' lines"
+if IOD.ON:
+    assert UGT_S == IOD.STEPS_G and W2_TS == IOD.W2_TB and (CTAS_R, SC0, NSC) == (IOD.NJ, IOD.SC0, IOD.NSC) and (NUG, NDN) == (IOD.NG, IOD.W2_BLOCKS * IOD.B_TILES) and RPG * 40 == IOD.NJ and NRC == 40
 assert UGQ_AW % 8 == 0 and NENT_MAX * NUG < (1 << 16), "ugq: the arrival words 8 B aligned; a group id fits the word's 16 bits"
 
 
@@ -3599,6 +3689,21 @@ def _ugq_take(c, U):
 
 
 @ASTRewriter.transform
+def _ugq_take_d(c, U, dq):
+    """(iod) _ugq_take from domain dq's queue: its group number UGQ_NS / 2 + count (domain 1's word: c["ugq1"])."""
+    v = I32(0)
+    if ((c["w"] % 4) == 0) & (c["l"] == 0):
+        if U > I32(UGQ_NS):
+            a = (dq == 0).select(c["ugq"], c["ugq1"])
+            hx.atomic_umax64(a, _mcnt_hi(c))
+            old = hx.atomic_add64(a, 1)
+            v = fx.min(IOD.ug_group(I32(old & fx.Int64(0xFFFFFFFF)) + I32(UGQ_NS // 2), dq), U)
+        else:
+            v = U
+    return v
+
+
+@ASTRewriter.transform
 def _ugq_release(c, ok, uip):
     """(ugfix) the quad lead's lane 0, past a meet every wave of the quad entered after s_wait_storecnt 0: group uip's entry gets its arrival
     (_mcnt_release's umax + add). uip < 0: no previous group."""
@@ -3618,13 +3723,18 @@ def ug_union_q(c, i, TR):
     w, l = c["w"], c["l"]
     assert "udir" in c and "u16" in c and "uet" in c and "mcnt" in c and "dm" not in c and c.get("ktop", TOPK) == TOPK, "ug_union_q: the target's u16 / uet / mcnt path only"
     QU = "ugq" in c
+    if fx.const_expr(IOD.MAPS):   # (iod) its job for the prefix, then its domain's queue, then the other's
+        i, dq = hx.iod_job()
     nr = _uet_build(c)
     U = nr * NUG
-    u0 = (U * i) // (CTAS_R)
-    u1 = (U * (i + 1)) // (CTAS_R)
+    if fx.const_expr(IOD.MAPS):
+        u0, u1 = _ug_block_d(c, i, U)
+    else:
+        u0 = (U * i) // (CTAS_R)
+        u1 = (U * (i + 1)) // (CTAS_R)
     q = ufl(w // 4)
     qq = w % 4
-    lim = _ug_lim(c, u1, U)
+    lim = _ug_lim(c, u1, U, i)
     G = _ug_G(c, u0, i, q)
     k = I32(0)
     uip = I32(-1)
@@ -3634,11 +3744,15 @@ def ug_union_q(c, i, TR):
         g = G % NUG
         nx = I32(0)
         if fx.const_expr(QU):
-            nx = _ugq_take(c, U)   # (the returning add in flight through the group's K loop)
+            if fx.const_expr(IOD.MAPS):
+                own = (k == I32(0)) | (IOD.group_domain(G) == dq)   # (iod) not on the other domain's queue yet
+                nx = _ugq_take_d(c, U, own.select(dq, dq ^ 1))
+            else:
+                nx = _ugq_take(c, U)   # (the returning add in flight through the group's K loop)
         e, n, pk = _uet_get(c, ui, TR)
         hx.diag_entry(ui, e | (n << 9))
         ex = i64(e)
-        acc1 = ug_body1t(c, pk, c["w13"] + ex * W13_E + i64(g) * (4 * W13_TS), c["s13"] + ex * S13_E + i64(g) * (2 * W13_KC), qq)
+        acc1 = ug_body1t(c, pk, *ug_at(c, ex, g), qq)
         x = []
         am = F32(0.0)
         for qv in range_constexpr(8):
@@ -3649,6 +3763,9 @@ def ug_union_q(c, i, TR):
         hx.lstore(ab + (w * 32 + l) * 4, am)
         hx.wait_asynccnt0()   # (S2 oa2, as ug_union's round 0: this wave's shdn copies landed; a no-op past the first group)
         hx.wait_storecnt0()   # the previous group's MID puts (issued before this group's weight stream) acknowledged
+        if fx.const_expr(QU and IOD.MAPS):   # (iod) its own queue is empty: a group of the other domain's (remote reads, but no idle quad)
+            if ((qq == 0) & (l == 0)) & ((nx >= U) & own):
+                nx = _ugq_take_d(c, U, dq ^ 1)
         _ugq_arrive(c, k, nx)
         mr = _ugq_meet(c, k)
         ok = (mr >= I32(0)).select(I32(1), I32(0))
@@ -3687,25 +3804,33 @@ def dn_union(c, i, TR):
         nuni = ufl(hx.lload(sm + UNI_NW, I32))
     else:
         ms, nuni = uni_masks(c)   # (cN lazy, c["lazy"]) the total only; each entry re-derives the masks (opaque lane) instead of holding 12 x udir_layers masks across the entry loop and its barriers; below lazy_min they are held
-    U = nuni * NDN
-    u0 = (I32(i) * U) // CTAS_R
-    u1 = ((I32(i) + 1) * U) // CTAS_R
+    if fx.const_expr(IOD.MAPS):   # (iod) the job's domain's tiles only: NTE = 160 an entry, over the domain's 120 jobs (tile y -> _dn_tt)
+        job = hx.iod_job()[0]
+        c = dict(c, dnd=job & I32(1))
+        U = nuni * (NDN // 2)
+        u0 = ((job >> 1) * U) // (CTAS_R // 2)
+        u1 = (((job >> 1) + 1) * U) // (CTAS_R // 2)
+    else:
+        U = nuni * NDN
+        u0 = (I32(i) * U) // CTAS_R
+        u1 = ((I32(i) + 1) * U) // CTAS_R
+    NTE = NDN // 2 if IOD.MAPS else NDN   # tiles of an entry in this CTA's numbering
+    EMAX = -(-ug_ent_max(TR * c.get("ktop", TOPK)) // (CTAS_R // 2)) + 1 if IOD.MAPS else DNU_EMAX
     lo = lane_offs(l, False)
-    for ke in range_constexpr(DNU_EMAX):
-        ui = u0 // NDN + ke
-        if (ui * NDN < u1) & (ui < nuni):
+    for ke in range_constexpr(EMAX):
+        ui = u0 // NTE + ke
+        if (ui * NTE < u1) & (ui < nuni):
             e, n, pk = _ug_entry(c, ms, ui, l, None, TR)
-            t_lo = fx.max(u0, ui * NDN) - ui * NDN
-            t_hi = fx.min(u1, (ui + 1) * NDN) - ui * NDN
+            t_lo = fx.max(u0, ui * NTE) - ui * NTE
+            t_hi = fx.min(u1, (ui + 1) * NTE) - ui * NTE
             ntw = fx.max((t_hi - t_lo - ws + 7) // 8, I32(0))   # this wave's tiles of the entry
             if fx.const_expr("dnt" in c):   # (down-chain dnt) the entry's weight stream by TDM through the wave's UG ring
                 _dnt_entry(c, e, n, pk, ui, t_lo, ntw, l)
             else:
                 def aload(it_):
-                    tt_ = fx.min(t_lo + ws + it_ * 8, I32(NDN - 1))
-                    wb_ = c["w2"] + i64(e) * W2_E + i64(tt_) * W2_TS
-                    sb_ = c["s2"] + i64(e) * S2_E + i64(tt_ // 2) * W2_KC + i64(tt_ % 2) * 64
-                    return [lda(wb_ + i64(ks * 1024), sb_ + i64(ks * 128), lo) for ks in range(DNU)]
+                    tt_ = _dn_tt(c, fx.min(t_lo + ws + it_ * 8, I32(NTE - 1)))
+                    wb_, sb_ = dn_at(c, i64(e), tt_)
+                    return [lda(wb_ + i64(ks * 1024), sb_ + i64(ks * SKS2), lo) for ks in range(DNU)]
 
                 aq = aload(I32(0))   # the first tile's weights issued before the MID rows' wait
                 sched_barrier()
@@ -3725,7 +3850,7 @@ def dn_union(c, i, TR):
                 rowb = (tl < 8).select(sm + DNU_STG0 + tl * PALW, sm + DNU_STG1 + (tl - 8) * PALW)
                 B = [(ldb_l(rowb, ks, l), hx.lload(rowb + MROW + ks * 4, I32)) for ks in range(DNU)]
                 for it in range(ntw):
-                    tt = t_lo + ws + it * 8
+                    tt = _dn_tt(c, t_lo + ws + it * 8)
                     cur = aq
                     aq = aload(it + 1)   # the next tile's weights in flight during this tile's WMMAs
                     sched_barrier()
@@ -3740,7 +3865,7 @@ def dn_union(c, i, TR):
                 hx.bar()   # the staging is the next entry's
             if fx.const_expr("dyc" in c):   # (cN c1s1 S1) wave 0: the entry's tile-picks on this CTA into the histogram (past the entry: off its MID wait / weights)
                 if ws == 0:
-                    _dyc_add_span(c, DYC_L, _dyc_cg(c, n, pk, TR), t_lo, t_hi)
+                    (_dyc_add_span_d if IOD.MAPS else _dyc_add_span)(c, DYC_L, _dyc_cg(c, n, pk, TR), t_lo, t_hi)
 
 
 # ---- (down-chain dnt) the routed down's weight stream by TDM ---------------------------------------------------------------------
@@ -3755,15 +3880,20 @@ DNT_NB = UGT_WB // W2_TS                     # 3 tiles of 5 KB in a wave's 16 KB
 assert DNT_NB >= 2 and DNT_NB * W2_TS <= UGT_WB
 
 
+def _dn_tt(c, y):
+    """(plain python) dn_union's tile y of an entry -> the output tile: itself; (iod) domain c["dnd"]'s tile number y."""
+    return IOD.dtile(y, c["dnd"]) if IOD.MAPS else y
+
+
 def _dnt_w(c, e, tt):
     """(dnt; plain python) expert e's down tile tt: its 5 K steps' weights (W2_TS bytes, contiguous)."""
-    return c["w2"] + i64(e) * W2_E + i64(tt) * W2_TS
+    return dn_at(c, i64(e), tt)[0] if IOD.ON else c["w2"] + i64(e) * W2_E + i64(tt) * W2_TS
 
 
 def _dnt_s(c, e, tt, lo1):
     """(dnt; plain python) lane's scale codes of tile tt's 5 K steps (lda's third load), issued now."""
-    sb = c["s2"] + i64(e) * S2_E + i64(tt // 2) * W2_KC + i64(tt % 2) * 64
-    return [hx.gload(sb + i64(ks * 128) + lo1, I32, nt=True) for ks in range(DNU)]
+    sb = dn_at(c, i64(e), tt)[1] if IOD.ON else c["s2"] + i64(e) * S2_E + i64(tt // 2) * W2_KC + i64(tt % 2) * 64
+    return [hx.gload(sb + i64(ks * SKS2) + lo1, I32, nt=True) for ks in range(DNU)]
 
 
 def _dnt_a(bb, ks, l):
@@ -3777,7 +3907,7 @@ def _dnt_issue(c, e, tt, bb, real, g1t, g1d):
     if real:
         tdm_ld(bb, _dnt_w(c, e, tt), g1t)
     else:
-        tdm_ld(bb, c["s2"] + i64(e) * S2_E, g1d)
+        tdm_ld(bb, dn_at(c, i64(e), tt)[1] if IOD.ON else c["s2"] + i64(e) * S2_E, g1d)
 
 
 @ASTRewriter.transform
@@ -3811,9 +3941,10 @@ def _dnt_entry(c, e, n, pk, ui, t_lo, ntw, l):
     g1t = tdm_g1(W2_TS // 4, 1)
     g1d = tdm_g1(16, 1)
     lo1 = i64((l % 16) * 4)
+    NTE = NDN // 2 if IOD.MAPS else NDN
     sc = []
     for q in range_constexpr(NB):   # the first DNT_NB tiles issued before the MID rows' wait (dn_union: the first one)
-        tq_ = fx.min(t_lo + ws + q * 8, I32(NDN - 1))
+        tq_ = _dn_tt(c, fx.min(t_lo + ws + q * 8, I32(NTE - 1)))
         if I32(q) < ntw:
             _dnt_issue(c, e, tq_, ring + q * W2_TS, True, g1t, g1d)
         else:
@@ -3841,9 +3972,9 @@ def _dnt_entry(c, e, n, pk, ui, t_lo, ntw, l):
             tdm_wait(NB - 1)   # NB in flight: the oldest (slot q) has landed
             bb = ring + q * W2_TS
             if it < ntw:
-                _dnt_tile(c, bb, sc[q], B, n, pk, wt, t_lo + ws + it * 8, l)
+                _dnt_tile(c, bb, sc[q], B, n, pk, wt, _dn_tt(c, t_lo + ws + it * 8), l)
             llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)   # slot q's LDS reads done before the TDM rewrites it
-            tn_ = fx.min(t_lo + ws + (it + NB) * 8, I32(NDN - 1))
+            tn_ = _dn_tt(c, fx.min(t_lo + ws + (it + NB) * 8, I32(NTE - 1)))
             if it + NB < ntw:
                 _dnt_issue(c, e, tn_, bb, True, g1t, g1d)
             else:
@@ -3899,7 +4030,7 @@ def _dnt_unit(c, e, n, pk, ui, t0_, l):
         tdm_wait(min(T, NB + it) - it - 1)   # issued so far: min(T, NB + it); tile it is the oldest outstanding
         bb = ring + q * W2_TS
         if fx.const_expr(it + 1 == T):   # (take_ahead) the next unit's take before this unit's last stores
-            nxt = _dnq_take(c)
+            nxt = _dnq_take_d(c, 0, (t0_ - ws) >> 5) if IOD.MAPS else _dnq_take(c)
         _dnt_tile(c, bb, sc[q], B, n, pk, wt, t0_ + it * 8, l)
         if fx.const_expr(it + NB < T):
             llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
@@ -3925,6 +4056,7 @@ DNQ_TILES = 4                                # tiles a wave a unit (950 down_y_w
 DNQ_BLKS = NDN // (8 * DNQ_TILES)            # units an entry (10)
 assert DNQ_BLKS * 8 * DNQ_TILES == NDN
 assert RPG * DNQ_TILES <= 32 and NDN == 8 * NRC, "dycnt (_dyc_add_unit): a queue unit = DNQ_TILES whole slices of 8 tiles, one lane a (row group, slice) cell"
+assert not IOD.ON or (8 * DNQ_TILES == IOD.B_TILES and DNQ_BLKS % 2 == 0), "iod: a unit is one w2 block, unit parity = its domain"
 DNQ_OFF = 384                                # bytes into rcnt's layer slot (RCSTR 512: the 40 slice counters end at 320) -- the queue word on its own 128 B line
 DNQ_SLOT = DNU_PK                            # LDS: the taken unit's broadcast word (DNU_PK is written only in part 2, past dn_union's bar_all)
 DNQ_ENT = DNU_PK + 16                        # LDS: the union entry table [NENT_MAX] i32 = expert | layer << 16, built once a layer a CTA (_dnq_ent_build)
@@ -3986,6 +4118,34 @@ def _dnq_take(c):
 
 
 @ASTRewriter.transform
+def _dnq_take_d(c, wl, unit):
+    """(iod) wave wl's (0: the main waves, 8: the dn16 team) lane 0: the next unit 2 count + d of the queue of domain d: this CTA's own, or
+    the other's once the team is there (unit, its last one, is of the other domain; < 0: none yet). Domain 1's word: c["dnq1"]."""
+    v = I32(0)
+    if (hx.wave_s() == wl) & (c["l"] == 0):
+        dq = hx.iod_job()[1]
+        v = _dnq_add_d(c, (unit < I32(0)).select(dq, unit & I32(1)))
+    return v
+
+
+def _dnq_add_d(c, d):
+    """(iod; plain python, one lane) one take from domain d's queue word."""
+    a = (d == 0).select(c["dnq"], c["dnq1"])
+    hx.atomic_umax64(a, (fx.Int64(c["mep"]) & fx.Int64(0xFFFFFFFF)) << fx.Int64(32))
+    return I32(hx.atomic_add64(a, 1) & fx.Int64(0xFFFFFFFF)) * 2 + d
+
+
+@ASTRewriter.transform
+def _dnq_land_d(c, v, U, wl):
+    """(iod) before _dnq_land / _dnqh_land: the team's own queue is empty -> a take from the other domain's (lane 0; waits its value here)."""
+    if (hx.wave_s() == wl) & (c["l"] == 0):
+        dq = hx.iod_job()[1]
+        if (v >= U) & ((v & I32(1)) == dq):
+            v = _dnq_add_d(c, dq ^ 1)
+    return v
+
+
+@ASTRewriter.transform
 def _dnq_land(c, v):
     """(dnq) lane 0 of wave 0 stores its take v into DNQ_SLOT, the main waves' LDS barrier, every lane reads it (scalar)."""
     if (hx.wave_s() == 0) & (c["l"] == 0):
@@ -4035,13 +4195,15 @@ def dn_union_q(c, TR):
     l, sm = c["l"], c["sm"]
     ws = hx.wave_s()
     tl = l % 16
-    first = _dnq_take(c)   # the first unit's take in flight while the entry table is built
+    first = _dnq_take_d(c, 0, I32(-1)) if IOD.MAPS else _dnq_take(c)   # the first unit's take in flight while the entry table is built
     if fx.const_expr("uet" in c):   # (uet) the UG built this layer's table and count: read only
         nuni = ufl(hx.lload(c["sm"] + UNI_NW, I32))
     else:
         nuni = _dnq_ent_build(c)
     U = nuni * DNQ_BLKS
     lo = lane_offs(l, False)
+    if fx.const_expr(IOD.MAPS):
+        first = _dnq_land_d(c, first, U, 0)
     unit = _dnq_land(c, first)   # (its LDS barrier also publishes the entry table)
     while unit < U:
         ui = unit // DNQ_BLKS
@@ -4056,9 +4218,8 @@ def dn_union_q(c, TR):
         else:
             def aload(it_):
                 tt_ = fx.min(t0_ + it_ * 8, I32(NDN - 1))
-                wb_ = c["w2"] + i64(e) * W2_E + i64(tt_) * W2_TS
-                sb_ = c["s2"] + i64(e) * S2_E + i64(tt_ // 2) * W2_KC + i64(tt_ % 2) * 64
-                return [lda(wb_ + i64(ks * 1024), sb_ + i64(ks * 128), lo) for ks in range(DNU)]
+                wb_, sb_ = dn_at(c, i64(e), tt_)
+                return [lda(wb_ + i64(ks * 1024), sb_ + i64(ks * SKS2), lo) for ks in range(DNU)]
 
             aq = aload(0)   # the first tile's weights issued before the MID rows' wait
             sched_barrier()
@@ -4093,7 +4254,7 @@ def dn_union_q(c, TR):
                 for ks in range_constexpr(DNU):
                     acc = wmma_fp4(avec(cur[ks]), cur[ks][2], B[ks][0], B[ks][1], acc)
                 if fx.const_expr(it + 1 == DNQ_TILES):   # (take_ahead) the next unit's take before this unit's last stores
-                    nxt = _dnq_take(c)
+                    nxt = _dnq_take_d(c, 0, unit) if IOD.MAPS else _dnq_take(c)
                 if tl < n:
                     wb0 = i64(pk * (H // 2) + tt * 8 + (l // 16) * 4)
                     dwd = [_bf16_mul1(acc[2 * q], wt) | (_bf16_mul1(acc[2 * q + 1], wt) << 16) for q in range(4)]
@@ -4102,6 +4263,8 @@ def dn_union_q(c, TR):
         if fx.const_expr("dyc" in c):   # (cN c1s1 S1) wave 0: the unit's tile-picks (DNQ_TILES whole slices) into the histogram
             if ws == 0:
                 _dyc_add_unit(c, DYC_L, _dyc_cg(c, n, pk, TR), unit % DNQ_BLKS)
+        if fx.const_expr(IOD.MAPS):
+            nxt = _dnq_land_d(c, nxt, U, 0)
         unit = _dnq_land(c, nxt)   # the closing LDS barrier: the staging is the next unit's, and the take's broadcast
 
 
@@ -4191,11 +4354,13 @@ def dn_union_qh(c, TR):
     tw = hx.wave_s() - 8
     tl = l % 16
     lds_tag_wait(sm + UNI_TAG, c["mtag"], 6)   # the main waves' _uet_build: a helper without UG work can be here before it, and a stale entry is a wild expert index
-    first = _dnqh_take(c)
+    first = _dnq_take_d(c, 8, I32(-1)) if IOD.MAPS else _dnqh_take(c)
     nuni = ufl(hx.lload(sm + UNI_NW, I32))
     U = nuni * DNQ_BLKS
     lo = lane_offs(l, False)
     kb = I32(0)
+    if fx.const_expr(IOD.MAPS):
+        first = _dnq_land_d(c, first, U, 8)
     unit = _dnqh_land(c, first, kb)   # barrier 0: also every helper's dn_union_shared reads of SHDL are done
     kb = kb + 1
     while unit < U:
@@ -4205,9 +4370,8 @@ def dn_union_qh(c, TR):
 
         def aload(it_):
             tt_ = fx.min(t0_ + it_ * 8, I32(NDN - 1))
-            wb_ = c["w2"] + i64(e) * W2_E + i64(tt_) * W2_TS
-            sb_ = c["s2"] + i64(e) * S2_E + i64(tt_ // 2) * W2_KC + i64(tt_ % 2) * 64
-            return [lda(wb_ + i64(ks * 1024), sb_ + i64(ks * 128), lo) for ks in range(DNU)]
+            wb_, sb_ = dn_at(c, i64(e), tt_)
+            return [lda(wb_ + i64(ks * 1024), sb_ + i64(ks * SKS2), lo) for ks in range(DNU)]
 
         aq = aload(0)
         sched_barrier()
@@ -4243,7 +4407,7 @@ def dn_union_qh(c, TR):
             for ks in range_constexpr(DNU):
                 acc = wmma_fp4(avec(cur[ks]), cur[ks][2], B[ks][0], B[ks][1], acc)
             if fx.const_expr(it + 1 == DNQ_TILES):   # (take_ahead)
-                nxt = _dnqh_take(c)
+                nxt = _dnq_take_d(c, 8, unit) if IOD.MAPS else _dnqh_take(c)
             if (tl < n) & okm:   # (dn16 hbar-stop) no DY word from staging the team barrier did not order
                 wb0 = i64(pk * (H // 2) + tt * 8 + (l // 16) * 4)
                 dwd = [_bf16_mul1(acc[2 * q], wt) | (_bf16_mul1(acc[2 * q + 1], wt) << 16) for q in range(4)]
@@ -4252,6 +4416,8 @@ def dn_union_qh(c, TR):
         if fx.const_expr("dyc" in c):   # (cN c1s1 S1) the team's wave 8: the unit's tile-picks into the team's histogram (none from staging the team barrier did not order)
             if (tw == 0) & okm:
                 _dyc_add_unit(c, DYC_H, _dyc_cg(c, n, pk, TR), unit % DNQ_BLKS)
+        if fx.const_expr(IOD.MAPS):
+            nxt = _dnq_land_d(c, nxt, U, 8)
         unit = _dnqh_land(c, nxt, kb, okm)   # the staging is the next unit's, and the take's broadcast
         kb = kb + 1
 

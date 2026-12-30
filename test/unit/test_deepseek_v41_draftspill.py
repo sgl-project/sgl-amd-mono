@@ -4,7 +4,7 @@
 
 - draft_noah / target_noah compile the draft / target launch with LLVM's amdgpu-anti-hints off (FlyDSL 0.5.5's
   LLVM turns them on, and the 256-VGPR step then spills more);
-- they are on at TP8 and off at TP4 (TP_DEFAULTS); each is absent from every build's key when off, keyed once when
+- both are on at TP8, and draft_noah at TP4 (TP_DEFAULTS); each is absent from every build's key when off, keyed once when
   set, and changes only the launch it names; off, the launch's LLVM options are the parent's."""
 
 import pytest
@@ -38,11 +38,11 @@ def test_per_tp_defaults():
     for part in ("target", "draft"):
         p4 = WP.resolve(TR, 5, part=part, env={}, tp=4)
         p8 = WP.resolve(TR, 5, part=part, env={}, tp=8)
-        assert not (p4.draft_noah or p4.target_noah)
+        assert p4.draft_noah and not p4.target_noah
         assert p8.draft_noah and p8.target_noah
     assert "unroll_amdgpu" not in WP.KNOB
     for k in _keys(tp=4).values():
-        assert not set(dict(k)) & set(KNOBS)
+        assert set(dict(k)) & set(KNOBS) == {"draft_noah"}
     for k in _keys(tp=8).values():
         assert {"draft_noah", "target_noah"} <= set(dict(k))
 
@@ -50,7 +50,7 @@ def test_per_tp_defaults():
 @pytest.mark.parametrize("tr", WP.SERVED)
 @pytest.mark.parametrize("name", KNOBS)
 def test_set_is_keyed_once_at_every_width(tr, name):
-    off, on = _keys(tr), _keys(tr, over={name: True})
+    off, on = (_keys(tr, over=dict.fromkeys(KNOBS, False) | {name: v}) for v in (0, 1))
     for part in ("target", "draft"):
         k0, k1 = list(off[part]), list(on[part])
         assert (name, True) in k1
@@ -91,8 +91,12 @@ def test_the_options_are_llvm_options_of_this_flydsl():
 
 
 def test_build_log_text():
-    p = WP.params_from(tp=4)
+    p = dict(WP.params_from(tp=4), draft_noah=False)
     assert RN.llvm_knobs_text(p) == ""
+    assert (
+        RN.llvm_knobs_text(WP.params_from(tp=4))
+        == ", LLVM anti-hints off for the draft"
+    )
     assert (
         RN.llvm_knobs_text(WP.params_from(tp=8))
         == ", LLVM anti-hints off for the draft and target"

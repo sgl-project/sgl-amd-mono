@@ -266,6 +266,8 @@ KNOBS = (
          note="wtp's lower width: target rows >= this (36)"),
     Knob("lstamp_idx", "proc", None, False, _eq1, "never", origin="tp8 idxfront2 layer stamps", owner="tp8-idxfront",
          note="layer stamps only: the layer-stamps build (step.build(layer_stamps=True)) gets 8 more points a layer (LSTAMP_PARTS 12 -> 20: the index chain's sub-points 12..19); step.build keys it itself (('layer_stamps', 'idx')); no code change where layer_stamps is off"),
+    Knob("iod", "proc", None, 1, _int(1), "nondef", keydef=0, origin="aiter #8728 / #9769 port", owner="tp4",
+         note="die-local routed expert weights (kernels/iod_layout.py): the experts' layout in memory AND the up/gate / down work maps, so a process constant, not a build parameter (the weights are packed once a process); 1 on (the default), 0 off and 2 / 3: test controls, overrides.IOD (2 / 3: the domains swapped: every weight read remote / the layout with the plain work maps: half remote); TP4 only (an odd group count has no layout: off)"),
     Knob("rks_alloc", "proc", None, False, _eq1, "never", origin="router-union", owner="router-union",
          note="host only: allocate the rks buffer (1.18 MB) and append its tp slot (no traced-code change: the other tp slots keep their indices); required wherever rks is on"),
     Knob("cb1r_min", "param", None, 18, _int(97), "nondef", keydef=97, origin="dn-queue-impl A", owner="dn-queue-impl / TR owners (tr72..96)",
@@ -373,7 +375,7 @@ KNOBS = (
 )
 # The knob values that differ by TP: the c1 setup of each TP. A knob not named here takes its Knob default at both.
 TP_DEFAULTS = {
-    4: {},
+    4: dict(draft_noah=True),   # with iod on, the 6-row draft spills 144 B a lane under the anti-hints and 12 B without them (72 B with iod off)
     8: dict(pollsw=3, draft_noah=True, target_noah=True, xlamp=True, tkpr=True, rasm=True, rpollth=150, dtag=True),
 }
 
@@ -396,16 +398,21 @@ ENVK_ORDER = ("dnpd_wide", "dnloop", "shaop", "rdiag", "v41_diag", "midlean", "m
 
 def proc_from() -> dict:
     """The import-time process constants (pre-P2 module globals of moe / device / attention, read once per process)."""
-    return dict({n: KNOB[n].default for n in PROC_NAMES}, lstamp_idx=overrides.LAYER_STAMPS_INDEX)
+    v = dict({n: KNOB[n].default for n in PROC_NAMES}, lstamp_idx=overrides.LAYER_STAMPS_INDEX)
+    if overrides.IOD is not None:
+        v["iod"] = overrides.IOD
+    assert v["iod"] in (0, 1, 2, 3), ("iod: 0 .. 3", v["iod"])
+    return v
 
 
 @dataclass(frozen=True)
 class Proc:
-    """The process constants left: diagnostics only (no knob that changes delivered kernel code)."""
+    """The process constants left: diagnostics (no knob that changes delivered kernel code), and iod (the weights' layout: one a process)."""
     rdiag: bool
     v41_diag: bool
     rks_alloc: bool
     lstamp_idx: bool   # (idxfront2, layer stamps) the layer stamps' index sub-points (LSTAMP_PARTS 20)
+    iod: int           # die-local expert weights (kernels/iod_layout.py): 1 on, 0 / 2 / 3 test controls
 
 
 PROC = Proc(**proc_from())   # read ONCE at import, as the kernel modules' globals were: the kernels read PROC.<name>
@@ -1154,7 +1161,7 @@ class WidthPlan:
         for k in KNOBS:
             if k.key in ("never", "envk") or k.name == "xnack_cg":
                 continue
-            v = getattr(self, k.name)
+            v = self._v(k.name)
             if k.key == "always":
                 out.append((k.keyname or k.name, v))
             elif k.key == "nontarget":

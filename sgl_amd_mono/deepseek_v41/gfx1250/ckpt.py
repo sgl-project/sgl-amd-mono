@@ -25,7 +25,9 @@ import re
 
 import torch
 
+from . import iod_place
 from .kernels import dims as D
+from .kernels import iod_layout as IOD
 
 KIND = "checkpoint"  # the copies' kind in SGLang's startup log of the weight copies
 EXPERTS_KIND = "routed experts"
@@ -133,18 +135,22 @@ def routed_w2(down, down_s) -> tuple[torch.Tensor, torch.Tensor]:
 
 class ExpertStack:
     """One layer's routed experts in the kernel's layout, filled an expert at a time as
-    the loader yields its pieces (an expert's w13 once both its gate and up arrived)."""
+    the loader yields its pieces (an expert's w13 once both its gate and up arrived). With
+    the width plan's ``iod`` on that is the die-local layout (``iod_place``)."""
 
     def __init__(self, experts: int, device) -> None:
         def buf(*shape):
             return torch.empty((experts, *shape), dtype=torch.uint8, device=device)
 
-        self.tensors = {
-            "mw13": buf(2 * PAD, H // 2),
-            "ms13": buf(2 * PAD // 32, H // 32 * 32),
-            "mw2": buf(H, PAD // 2),
-            "ms2": buf(H // 32, PAD // 32 * 32),
-        }
+        if IOD.ON:
+            self.tensors = iod_place.empty_stack(experts, device)
+        else:
+            self.tensors = {
+                "mw13": buf(2 * PAD, H // 2),
+                "ms13": buf(2 * PAD // 32, H // 32 * 32),
+                "mw2": buf(H, PAD // 2),
+                "ms2": buf(H // 32, PAD // 32 * 32),
+            }
         self.pending: dict[int, dict[str, torch.Tensor]] = {}
         self.done13: set[int] = set()
         self.done2: set[int] = set()
@@ -158,17 +164,23 @@ class ExpertStack:
         got[f"{w}.{kind}"] = part.to(self.tensors["mw13"].device)
         T = self.tensors
         if all(k in got for k in ("w1.weight", "w3.weight", "w1.scale", "w3.scale")):
-            T["mw13"][e], T["ms13"][e] = routed_w13(
+            w, s = routed_w13(
                 got.pop("w1.weight"),
                 got.pop("w3.weight"),
                 got.pop("w1.scale"),
                 got.pop("w3.scale"),
             )
+            if IOD.ON:
+                iod_place.pack_w13(T["mw13"], e, w[None], s[None])
+            else:
+                T["mw13"][e], T["ms13"][e] = w, s
             self.done13.add(e)
         if all(k in got for k in ("w2.weight", "w2.scale")):
-            T["mw2"][e], T["ms2"][e] = routed_w2(
-                got.pop("w2.weight"), got.pop("w2.scale")
-            )
+            w, s = routed_w2(got.pop("w2.weight"), got.pop("w2.scale"))
+            if IOD.ON:
+                iod_place.pack_w2(T["mw2"], e, w[None], s[None])
+            else:
+                T["mw2"][e], T["ms2"][e] = w, s
             self.done2.add(e)
         if not got:
             self.pending.pop(e)

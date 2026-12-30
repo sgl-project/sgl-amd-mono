@@ -7,6 +7,9 @@ from __future__ import annotations
 
 TP: int | None = None  # else SGLang's TP group (``kernels/dims.py``)
 PAGE_SIZE: int | None = None  # else SGLang's KV page size
+IOD: int | None = (
+    None  # the die-local expert weights' mode (width plan ``iod``), else on
+)
 SERVE_MAX_ROWS: int | None = None  # the rows the buffers are laid out for, else 96
 
 # A layer-stamps build (``runner.py``): the record files' prefix, the steps between two

@@ -22,6 +22,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter as _ASTR
 from flydsl.expr import gpu, rocdl
 from flydsl._mlir.dialects import rocdl as _rd
 from flydsl.expr.typing import T, as_ir_value
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels import iod_layout as IOD   # (iod) the die-local expert weights: the CTA map
 from sgl_amd_mono.deepseek_v41.gfx1250.plan import width_plan as WP   # (width plan P3a: the process constants, read once by the plan)
 
 # ---------------------------------------------------------------- types
@@ -405,7 +406,7 @@ def diag_entry(ui, val):
 
 
 @_ASTR.transform
-def nb_enter(hwoff, stopa=None):
+def nb_enter(hwoff, stopa=None, workers=0):
     """(16-wave CTA, the body's first statement) wave 0 sets up MB (8 members) and HB (the 8 helpers + wave 0's wake
     signal), and zeroes the helpers' wake word (LDS byte hwoff past the dynamic LDS base: nb_park / nb_wake), a -1
     barrier, then each wave joins its own. Returns the wave index (scalar).
@@ -422,6 +423,8 @@ def nb_enter(hwoff, stopa=None):
             lstore(lds_base() + hwoff + PFW_OFF, fx.Int32(0), scope="workgroup")
         if fx.const_expr(stopa is not None and PFDEFER and WIDE_STEP):   # (sgpr-budget SGB_COLD) the STOP address stash, before the barrier
             lstore(lds_base() + hwoff + STOPA_OFF, fx.Int64(stopa()), scope="workgroup")
+        if fx.const_expr(IOD.MAPS):   # (iod) this CTA's job, once a launch, before the barrier
+            _iod_job_put(hwoff, workers)
     bar_all()
     if wv < 8:
         _rd.s_barrier_join(_nbar(NB_MAIN))
@@ -430,6 +433,45 @@ def nb_enter(hwoff, stopa=None):
         _rd.s_barrier_join(_nbar(NB_HELP))
         _rd.s_barrier_join(_nbar(NB_HELP))
     return wv
+
+
+def launch_rotation():
+    """(iod; from ROCm/aiter ``ops/flydsl/kernels/iod/device.py``, MIT) c = 4 - PIPE_ID - 4 QUEUE_ID mod 8 of HW_ID2: the XCC the launch's
+    dispatch starts on. In a cluster launch cluster k runs on domain ((k + c) & 7) >= 4 (measured, iod_port/probe/clus.hip)."""
+    v = fx.Int32(llvm.call_intrinsic(i32(), "llvm.amdgcn.s.getreg", [_v(fx.Int32(24 | (5 << 11)))], [], []))
+    return (fx.Int32(4) - (v >> 4) - (v << 2)) & fx.Int32(7)
+
+
+@_ASTR.transform
+def _iod_job_put(hwoff, workers):
+    """(iod) wave 0: this CTA's job | domain << 8 into LDS (hwoff + IODW_OFF). The rank of its role among its domain's routed CTAs
+    (IOD.job_prio's order; the last ``workers`` routed CTAs also run a shared tile): counted over the 256 roles by ballots. HW_ID2 is
+    read here only: every CTA of the launch must use one rotation (else the jobs are no permutation), and a preempted queue may
+    resume in another slot."""
+    l = fx.Int32(fx.thread_idx.x) % 32
+    b = fx.Int32(rot_bid())
+    c = launch_rotation()
+    rot = fx.Int32(0) if ROT[0] is None else (ROT[0] & fx.Int32(15))
+    d = IOD.role_domain(b, c, rot)
+    lb = IOD.SC0 + IOD.NSC + (IOD.NJ - workers - IOD.SC0)   # the first worker's role (past the shared CTAs)
+    p0 = IOD.job_prio(b, (b >= lb).select(fx.Int32(1), fx.Int32(0)))
+    r = fx.Int32(0)
+    for j in range_constexpr(8):
+        x = l + 32 * j
+        px = IOD.job_prio(x, (x >= lb).select(fx.Int32(1), fx.Int32(0)))
+        m = ((x < IOD.SC0) | (x >= IOD.SC0 + IOD.NSC)) & (IOD.role_domain(x, c, rot) == d) & (px < p0)
+        r = r + fx.Int32(intrin(i32(), "llvm.ctpop.i32", [intrin(i32(), "llvm.amdgcn.ballot.i32", [m])]))
+    job = IOD.job_of(d, r)
+    if fx.const_expr(IOD.MODE == 2):   # (the test control: the other domain's jobs and queues)
+        job = job ^ 1
+        d = d ^ 1
+    lstore(lds_base() + hwoff + IODW_OFF, job | (d << 8), scope="workgroup")
+
+
+def iod_job():
+    """(iod; plain python) this CTA's (job, domain), uniform (IOD.job_of / slice_of); undefined on a shared CTA."""
+    v = fx.Int32(intrin(i32(), "llvm.amdgcn.readfirstlane.i32", [lload(lds_base() + _HW + IODW_OFF, fx.Int32)]))
+    return v & fx.Int32(255), v >> 8
 
 
 def park_iters():   # (plain python, trace time: WIDE_STEP is the width's)
@@ -1061,6 +1103,9 @@ STOPA_OFF = 32    # (cN stopcold) bytes past _HW: this rank's STOP word ADDRESS 
                   # the cold STOP reads load it from LDS instead of rebuilding it from the kernel-argument table in every loop
                   # (rebuilding the address puts readlanes into the hot section)
 PFW_BYTES = 24 if PFDEFER else 0   # (pfdefer: 16 B of parked-failure words at _HW + 16 .. 31; + the STOP address at _HW + 32 .. 39)
+IODW_OFF = 16 + PFW_BYTES   # (iod) bytes past _HW: this CTA's job word (_iod_job_put)
+if IOD.MAPS:
+    PFW_BYTES += 8
 PFW_SITE_MAX = 4096   # (tr54-fault) a parked word pf_flush acts on: site + 1 of a registered site (device.site: ids + 1 < 4096)
 
 

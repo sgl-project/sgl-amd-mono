@@ -15,10 +15,18 @@ import pytest
 import torch
 import triton_interpreter
 
-from sgl_amd_mono.deepseek_v41.gfx1250 import ckpt, config, records, spec, tables
+from sgl_amd_mono.deepseek_v41.gfx1250 import (
+    ckpt,
+    config,
+    iod_place,
+    records,
+    spec,
+    tables,
+)
 from sgl_amd_mono.deepseek_v41.gfx1250 import weights as W
 from sgl_amd_mono.deepseek_v41.gfx1250.inputs import StepPages, engram_lookback
 from sgl_amd_mono.deepseek_v41.gfx1250.kernels import dims as D
+from sgl_amd_mono.deepseek_v41.gfx1250.kernels import iod_layout
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -114,18 +122,23 @@ def test_an_expert_stack_fills_in_any_order():
     stack = copies[(ckpt.EXPERTS_KIND, "layers.3")]
     assert stack.complete()
     I = D.MOE_I
-    want13, _ = ckpt.routed_w13(
+    want13, codes13 = ckpt.routed_w13(
         full["w1"][0][rank * I : (rank + 1) * I],
         full["w3"][0][rank * I : (rank + 1) * I],
         full["w1"][1][rank * I : (rank + 1) * I],
         full["w3"][1][rank * I : (rank + 1) * I],
     )
-    assert torch.equal(stack.tensors["mw13"][1], want13)
-    want2, _ = ckpt.routed_w2(
+    want2, codes2 = ckpt.routed_w2(
         full["w2"][0][:, rank * I // 2 : (rank + 1) * I // 2],
         full["w2"][1][:, rank * I // 32 : (rank + 1) * I // 32],
     )
-    assert torch.equal(stack.tensors["mw2"][0], want2)
+    plain = {"mw13": want13, "ms13": codes13, "mw2": want2, "ms2": codes2}
+    want = {k: torch.stack([v] * E) for k, v in plain.items()}
+    if iod_layout.ON:  # TP4: the die-local layout, else the plain one
+        want = iod_place.place(want)
+    assert set(stack.tensors) == set(want)
+    for k, v in want.items():
+        assert torch.equal(stack.tensors[k], v), k
 
 
 @pytest.mark.parametrize(

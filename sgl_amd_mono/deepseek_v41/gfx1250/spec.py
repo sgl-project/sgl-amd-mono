@@ -281,8 +281,11 @@ def _build(model, hf_config, ctx) -> _Built:
         ) from err
     # SGLang logs the copies by kind after the build: each expert stack's tensors as copies of their own
     for key in [k for k in ctx.copies if k[0] == ckpt.EXPERTS_KIND]:
+        seen = set()  # (a die-local stack's scales are its weights' tensor: one copy)
         for name, t in ctx.copies.pop(key).tensors.items():
-            ctx.copies[(*key, name)] = t
+            if id(t) not in seen:
+                ctx.copies[(*key, name)] = t
+            seen.add(id(t))
     if serving:
         logger.info(
             "gfx1250 step: serving decode rounds of up to %d requests (forced acceptance %s)",

@@ -809,7 +809,7 @@ def build(TR, rank, NL=D.LAYERS, ndr=D.DRAFT_LAYERS, trd=None, part="all", sourc
         hx.IPF_FLAGS_KB = hx.IPF_FLAGS_KB_DRAFT if part == "draft" else hx.IPF_FLAGS_KB_TARGET   # (ipw20) this launch's wait_flags window
         # (failure closure) a poll timing out in this launch stops every rank's later polls; the host fails the run
         stops = [(lambda o_=o_: atab(fp, f"recv{o_}")() + i64(STOP_OFF)) for o_ in range(D.TP)]   # (re-read in the slow path only)
-        wv = hx.nb_enter(HWOFF, stopa=stops[rank] if hx.sgb(hx.SGB_COLD) else None)   # (sgpr-budget SGB_COLD: the STOP address stash before nb_enter's barrier)
+        wv = hx.nb_enter(HWOFF, stopa=stops[rank] if hx.sgb(hx.SGB_COLD) else None, workers=MS.SHT - MS.NSC if part == "draft" or plan.segs[0].sgs else 0)   # (sgpr-budget SGB_COLD: the STOP address stash before nb_enter's barrier)
         recv = [recv0, recv1, recv2, recv3] + [atab(fp, f"recv{o}")() for o in range(4, D.TP)]   # (past 4 ranks: from the table, not kernel arguments)
         rbase = recv[rank]   # (layer stamps: the layer stamps' base, before tp_epoch_begin rebinds recv to the step's half)
         if fx.const_expr(rotate and part != "draft"):   # (rot, kt-lite) this CTA's start stamp, by hardware CTA index (not the rotated role)
@@ -1169,6 +1169,15 @@ def mcnt_region():
 
 RCSTR = 512   # (cN rflag) bytes a layer slot of the push arrival counters (MS.NRC = 40 slices x 8 B, padded)
 assert MS.NRC * 8 <= MS.DNQ_OFF and MS.DNQ_OFF % 128 == 0 and MS.DNQ_OFF + 8 <= RCSTR, "dn-queue C: the queue word must sit past the slice counters, on its own line, inside the layer slot"
+
+
+def _dnq_kw(PM, plog, Ly):
+    """(plain python) the routed down's queue word of layer Ly (rcnt's layer slot + DNQ_OFF); (iod) domain 1's in the MID-counter slot."""
+    kw = dict(dnq=plog(PM.rcnt) + i64(Ly) * RCSTR + i64(MS.DNQ_OFF))
+    if MS.IOD.MAPS:
+        assert PM.mcnt != 0, "iod: the second queue word needs the MID-counter slot"
+        kw["dnq1"] = plog(PM.mcnt) + i64(Ly) * PM.mcstr + i64(MS.DNQ1_OFF)
+    return kw
 
 
 def rcnt_base():
@@ -1739,7 +1748,8 @@ def layer_part(E, Ly, part):
     if fx.const_expr(part != 0):   # (16-wave CTA) part 1: the routed down, every wave; part 2: its push .. the layer's end
         mfl = plog(DNF) + i64(par) * PM.dstr
         shc, rr_, ss_ = MS.rslot(b)
-        cdn = dict(t=t, b=b, w=w, l=l, sm=sm + FLO, rank=rank, recv=c["recv"], row=fx.min(rr_, fx.Int32(TR - 1)), mflag=mfl,
+        rd_, sd_ = MS.IOD.slice_of(hx.iod_job()[0]) if MS.IOD.MAPS else (rr_, ss_)   # (iod) the down's row group and slice: the CTA's job's (slices of its own domain's tiles)
+        cdn = dict(t=t, b=b, w=w, l=l, sm=sm + FLO, rank=rank, recv=c["recv"], row=fx.min(rd_, fx.Int32(TR - 1)), mflag=mfl,
                    mtag=hx.epoch32(tep, Ly, 14), shact=mfl + i64(PM.shact), ids_lds=moe_ids == "ids",
                    ids=fptr(fp, moe_ids), ktop=RTOPK, w2=ltab(fp, Ly, "mw2")(), s2=ltab(fp, Ly, "ms2")(),
                    mid8=fptr(fp, "mid8"), midc=fptr(fp, "midc"), NP=TR * RTOPK, topk=RTOPK, h16=1, midl=SP.midlean, dnpdw=E["P"].dnpd_wide, dnl=E["P"].dnloop, shaop=E["P"].shaop, **(dict(dbg=fptr(fp, "aRout") + i64(3276800)) if MS.RDIAG else {}))
@@ -1789,7 +1799,7 @@ def layer_part(E, Ly, part):
                                     MS.dyc_zero(cdn, MS.DYC_L)
                             if fx.const_expr(SP.dnq and E["P"].dnq_lfl):   # (dn-queue C's same-ELF switch form) both placements compiled, lflags 21 (dnqsw) picks
                                 if lfl(DNQSW_BIT):
-                                    cdq = dict(cdn, dy=fptr(fp, "mout"), lazy=SP.lazy, dnq=plog(PM.rcnt) + i64(Ly) * RCSTR + i64(MS.DNQ_OFF), **({"dnqchk": 1} if SP.dnq_chk else {}), **({"dnqmf": 1} if SP.dnq_mf else {}))
+                                    cdq = dict(cdn, dy=fptr(fp, "mout"), lazy=SP.lazy, **_dnq_kw(PM, plog, Ly), **({"dnqchk": 1} if SP.dnq_chk else {}), **({"dnqmf": 1} if SP.dnq_mf else {}))
                                     if fx.const_expr(SP.uet):   # (uet) the UG's table: read only
                                         if fx.const_expr(E["P"].uet_lfl):   # (uet_lfl: the same-ELF switch form; default the table path only)
                                             if lfl(UETSW_BIT):
@@ -1813,7 +1823,7 @@ def layer_part(E, Ly, part):
                                     else:
                                         MS.dn_union(cdu, rr_ * MS.NRC + ss_, TR)
                             elif fx.const_expr(SP.dnq):   # (dn-queue C, width plan dnq_min) the routed units from the layer's queue word (rcnt's layer slot + DNQ_OFF), in arrival order
-                                cdq = dict(cdn, dy=fptr(fp, "mout"), lazy=SP.lazy, dnq=plog(PM.rcnt) + i64(Ly) * RCSTR + i64(MS.DNQ_OFF), **({"dnqchk": 1} if SP.dnq_chk else {}), **({"dnqmf": 1} if SP.dnq_mf else {}))
+                                cdq = dict(cdn, dy=fptr(fp, "mout"), lazy=SP.lazy, **_dnq_kw(PM, plog, Ly), **({"dnqchk": 1} if SP.dnq_chk else {}), **({"dnqmf": 1} if SP.dnq_mf else {}))
                                 if fx.const_expr(SP.uet):   # (uet) the UG's table: read only
                                     if fx.const_expr(E["P"].uet_lfl):   # (uet_lfl: the same-ELF switch form; default the table path only)
                                         if lfl(UETSW_BIT):
@@ -1837,13 +1847,13 @@ def layer_part(E, Ly, part):
                                 else:
                                     MS.dn_union(cdu, rr_ * MS.NRC + ss_, TR)
                         else:
-                            MS.dn_union_shared(cdn, rr_, TR)
+                            MS.dn_union_shared(cdn, rd_, TR)
                             if fx.const_expr(SP.dn16 and "dyc" in cdn):   # (cN c1s1 S1) the team's wave 8 alone fills the team's histogram (dn_union_qh may not run: lflags 21)
                                 if hx.wave_s() == 8:
                                     MS.dyc_zero(cdn, MS.DYC_H)
                             if fx.const_expr(SP.dn16):   # (down-chain dn16, width plan dn16: dnq + uet) past the shared down the helpers take routed units from the same queue
                                 assert SP.uet and not E["P"].uet_lfl, "dn16: the helpers read the UG's entry table (uet, table path only); dn_union_q's own table would sit over their barrier words"
-                                cdqh = dict(cdn, dy=fptr(fp, "mout"), lazy=SP.lazy, dnq=plog(PM.rcnt) + i64(Ly) * RCSTR + i64(MS.DNQ_OFF), uet=1, **({"dnqmf": 1} if SP.dnq_mf else {}))
+                                cdqh = dict(cdn, dy=fptr(fp, "mout"), lazy=SP.lazy, **_dnq_kw(PM, plog, Ly), uet=1, **({"dnqmf": 1} if SP.dnq_mf else {}))
                                 if fx.const_expr(E["P"].dnq_lfl):   # (dnq's same-ELF switch form: only where the main waves run the queue)
                                     if lfl(DNQSW_BIT):
                                         MS.dn_union_qh(cdqh, TR)
@@ -1857,47 +1867,47 @@ def layer_part(E, Ly, part):
                                 MS.dyc_flush(cdn, SP.dn16)
                         if fx.const_expr(SP.cb1r and E["P"].cb1r_lfl):   # (dn-queue A's same-ELF switch form) lflags 20 (cb1rsw) picks; cleared = part 2's per-pass combine
                             if lfl(CB1RSW_BIT):
-                                MS.dn_combine_push1(dict(cdn, dy=fptr(fp, "mout"), rr=rr_), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)
+                                MS.dn_combine_push1(dict(cdn, dy=fptr(fp, "mout"), rr=rd_), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)
                         elif fx.const_expr(SP.cb1r):   # (dn-queue A, width plan cb1r_min) every pass's combine + push in one round of the 16 waves (ends at the drain + bar_all); part 2 keeps push_done only
-                            MS.dn_combine_push1(dict(cdn, dy=fptr(fp, "mout"), rr=rr_), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)
+                            MS.dn_combine_push1(dict(cdn, dy=fptr(fp, "mout"), rr=rd_), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0), TR)
                 else:
                     DLM = MS.dn_loop_mode(TR, E["P"].dnloop)
                     if fx.const_expr(DLM in (0, 3)):   # (3: unrolled, compact DRED layout: the control of the loop modes)
-                        for p_ in range_constexpr(MS.dn_passes(TR)):   # (c2) a CTA's down covers rows rr_, rr_ + 6, ..: pass p_
-                            rowp = rr_ if p_ == 0 else rr_ + MS.RPG * p_
+                        for p_ in range_constexpr(MS.dn_passes(TR)):   # (c2) a CTA's down covers rows rd_, rd_ + 6, ..: pass p_
+                            rowp = rd_ if p_ == 0 else rd_ + MS.RPG * p_
                             if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                                MS.dn_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_)
+                                MS.dn_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_)
                     elif fx.const_expr(DLM == 1):   # (c16 proto A) every pass a runtime loop iteration (one copy of the pass's code)
                         for p_ in range(MS.dn_passes(TR)):
-                            rowp = rr_ + MS.RPG * p_
+                            rowp = rd_ + MS.RPG * p_
                             if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                                MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_)
+                                MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_)
                     else:   # (c16 proto B) pairs of passes: an outer runtime loop, two unrolled inside
                         for q_ in range((MS.dn_passes(TR) + 1) // 2):
                             for j_ in range_constexpr(2):
                                 p_ = 2 * q_ + j_
-                                rowp = rr_ + MS.RPG * p_
+                                rowp = rd_ + MS.RPG * p_
                                 if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                                    MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_)
+                                    MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_)
                 return
             DLM = MS.dn_loop_mode(TR, E["P"].dnloop)
             if fx.const_expr(DLM in (0, 3)):   # (3: unrolled, compact DRED layout: the control of the loop modes)
-                for p_ in range_constexpr(MS.dn_passes(TR)):   # (c2) a CTA's down covers rows rr_, rr_ + 6, ..: pass p_
-                    rowp = rr_ if p_ == 0 else rr_ + MS.RPG * p_
+                for p_ in range_constexpr(MS.dn_passes(TR)):   # (c2) a CTA's down covers rows rd_, rd_ + 6, ..: pass p_
+                    rowp = rd_ if p_ == 0 else rd_ + MS.RPG * p_
                     if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                        MS.dn_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_)
+                        MS.dn_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_)
             elif fx.const_expr(DLM == 1):   # (c16 proto A) every pass a runtime loop iteration (one copy of the pass's code)
                 for p_ in range(MS.dn_passes(TR)):
-                    rowp = rr_ + MS.RPG * p_
+                    rowp = rd_ + MS.RPG * p_
                     if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                        MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_)
+                        MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_)
             else:   # (c16 proto B) pairs of passes: an outer runtime loop, two unrolled inside
                 for q_ in range((MS.dn_passes(TR) + 1) // 2):
                     for j_ in range_constexpr(2):
                         p_ = 2 * q_ + j_
-                        rowp = rr_ + MS.RPG * p_
+                        rowp = rd_ + MS.RPG * p_
                         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                            MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_)
+                            MS.dn_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_)
             return
         DLM2 = MS.dn_loop_mode(TR, E["P"].dnloop)
         if fx.const_expr(MS.dnu_on(TR, RTOPK) and _dnu_wide(E, TR, DRS) and "udir" in cdn):   # (c16) union down: per pass, the row's packed partial from the DY words (dn_combine), then push_row
@@ -1907,59 +1917,59 @@ def layer_part(E, Ly, part):
                             NPSU_ = MS.dn_passes(TR)   # (cN dnu) a one-deep pipeline over the passes: the next pass's DY peeks are issued before this pass's sum / pack / push (no value that grows with the rows stays live: two passes' 6 peeks)
                             cdy_ = dict(cdn, dy=fptr(fp, "mout"), **({"cblds": 1} if SP.cblds else {}))   # (band-wide W6a) the per-pass barrier LDS-only
                             if fx.const_expr("dyc" in cdy_):   # (cN c1s1 S1) the CTA's DY counter (one lane, LDS broadcast) before the first peek
-                                cdy_ = dict(cdy_, dycok=MS.dyc_wait(cdy_, rr_, ss_, TR, (b < MS.SC0) | (b >= MS.SC0 + MS.NSC), False))
-                            nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, 0, rr_, TR), ss_)
+                                cdy_ = dict(cdy_, dycok=MS.dyc_wait(cdy_, rd_, sd_, TR, (b < MS.SC0) | (b >= MS.SC0 + MS.NSC), False))
+                            nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, 0, rd_, TR), sd_)
                             for p_ in range_constexpr(NPSU_):
                                 cur_ = nxt_
                                 if fx.const_expr(p_ + 1 < NPSU_):
-                                    nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, p_ + 1, rr_ + MS.RPG * (p_ + 1), TR), ss_)
-                                rowp = rr_ + MS.RPG * p_
+                                    nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, p_ + 1, rd_ + MS.RPG * (p_ + 1), TR), sd_)
+                                rowp = rd_ + MS.RPG * p_
                                 if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
                                     cp_ = MS.dnu_pass_c(cdy_, p_, rowp, TR)
-                                    MS.dn_combine_sum(cp_, ss_, cur_[0], cur_[1])
-                                    MS.push_row(cp_, ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
+                                    MS.dn_combine_sum(cp_, sd_, cur_[0], cur_[1])
+                                    MS.push_row(cp_, sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
                 elif fx.const_expr(not SP.cb1r):   # (dn-queue A) with cb1r part 1 did every pass's combine + push (dn_combine_push1)
                     NPSU_ = MS.dn_passes(TR)   # (cN dnu) a one-deep pipeline over the passes: the next pass's DY peeks are issued before this pass's sum / pack / push (no value that grows with the rows stays live: two passes' 6 peeks)
                     cdy_ = dict(cdn, dy=fptr(fp, "mout"), **({"cblds": 1} if SP.cblds else {}))   # (band-wide W6a) the per-pass barrier LDS-only
                     if fx.const_expr("dyc" in cdy_):   # (cN c1s1 S1) the CTA's DY counter (one lane, LDS broadcast) before the first peek
-                        cdy_ = dict(cdy_, dycok=MS.dyc_wait(cdy_, rr_, ss_, TR, (b < MS.SC0) | (b >= MS.SC0 + MS.NSC), False))
-                    nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, 0, rr_, TR), ss_)
+                        cdy_ = dict(cdy_, dycok=MS.dyc_wait(cdy_, rd_, sd_, TR, (b < MS.SC0) | (b >= MS.SC0 + MS.NSC), False))
+                    nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, 0, rd_, TR), sd_)
                     for p_ in range_constexpr(NPSU_):
                         cur_ = nxt_
                         if fx.const_expr(p_ + 1 < NPSU_):
-                            nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, p_ + 1, rr_ + MS.RPG * (p_ + 1), TR), ss_)
-                        rowp = rr_ + MS.RPG * p_
+                            nxt_ = MS.dn_combine_peek(MS.dnu_pass_c(cdy_, p_ + 1, rd_ + MS.RPG * (p_ + 1), TR), sd_)
+                        rowp = rd_ + MS.RPG * p_
                         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
                             cp_ = MS.dnu_pass_c(cdy_, p_, rowp, TR)
-                            MS.dn_combine_sum(cp_, ss_, cur_[0], cur_[1])
-                            MS.push_row(cp_, ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
+                            MS.dn_combine_sum(cp_, sd_, cur_[0], cur_[1])
+                            MS.push_row(cp_, sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
             else:
                 if fx.const_expr(DLM2 in (0, 3)):
                     for p_ in range_constexpr(MS.dn_passes(TR)):   # (c2) the passes' 128-col partials to the ranks' regions [r][s]
-                        rowp = rr_ if p_ == 0 else rr_ + MS.RPG * p_
+                        rowp = rd_ if p_ == 0 else rd_ + MS.RPG * p_
                         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                            MS.push_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))   # (S3 epz)
+                            MS.push_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))   # (S3 epz)
                 else:   # (c16 proto A / B) the push passes as a runtime loop (B: pairs unrolled inside)
                     for p_ in range(MS.dn_passes(TR)):
-                        rowp = rr_ + MS.RPG * p_
+                        rowp = rd_ + MS.RPG * p_
                         if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                            MS.push_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
+                            MS.push_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
         elif fx.const_expr(DLM2 in (0, 3)):
             for p_ in range_constexpr(MS.dn_passes(TR)):   # (c2) the passes' 128-col partials to the ranks' regions [r][s]
-                rowp = rr_ if p_ == 0 else rr_ + MS.RPG * p_
+                rowp = rd_ if p_ == 0 else rd_ + MS.RPG * p_
                 if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                    MS.push_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))   # (S3 epz)
+                    MS.push_row(MS.dn_pass_c(cdn, p_, TR) if p_ == 0 else dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))   # (S3 epz)
         else:   # (c16 proto A / B) the push passes as a runtime loop (B: pairs unrolled inside)
             for p_ in range(MS.dn_passes(TR)):
-                rowp = rr_ + MS.RPG * p_
+                rowp = rd_ + MS.RPG * p_
                 if ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)) & (rowp < TR):
-                    MS.push_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
+                    MS.push_row(dict(MS.dn_pass_c(cdn, p_, TR), row=fx.min(rowp, fx.Int32(TR - 1))), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
         if fx.const_expr(PM.rcnt != 0 and not DRS):   # (cN rflag) this CTA's pushes are done: drain, count (local, epoch-tagged), and the slice's 6th CTA sends one arrival flag to every rank
             if (b < MS.SC0) | (b >= MS.SC0 + MS.NSC):
-                MS.push_done(dict(cdn, rcnt=plog(PM.rcnt) + i64(Ly) * RCSTR, mep=tep + 1), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
+                MS.push_done(dict(cdn, rcnt=plog(PM.rcnt) + i64(Ly) * RCSTR, mep=tep + 1), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
         if fx.const_expr(SP.drflag):   # (width plan: draft, rcnt, TRD > 8) (borrow drflag) the draft layers (TRD > 8: push_row's wide words), runtime: the draft row's lflags bit 49 (drflag=0 clears it); the counters' layer slot Ly (NL ..) is in the fixed region (LAYER_SLOTS)
             if lfl(DRFLAG_BIT) & ((b < MS.SC0) | (b >= MS.SC0 + MS.NSC)):
-                MS.push_done(dict(cdn, rcnt=plog(PM.rcnt) + i64(Ly) * RCSTR, mep=tep + 1), ss_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
+                MS.push_done(dict(cdn, rcnt=plog(PM.rcnt) + i64(Ly) * RCSTR, mep=tep + 1), sd_, par * 2 + 1, hx.epoch32(tep, Ly, 0))
         # (tpov2) while the peers' rows are in flight: the FFN mix's Sinkhorn count, then the attention post's TP-independent
         # loads (R, pre, post, comb) issued; the post past the poll starts from them (was: all after the sum)
         tq5 = hx.opaque_v(fx.thread_idx.x)
@@ -2887,7 +2897,10 @@ def layer_part(E, Ly, part):
             if (ss_ == 0) & (b < FS.RCTA0):   # the row's x8 to global for the union UG (one CTA a row: the LDS row is
                 MS.f0_row(dict(crr, **({"x1e": 1} if (RF or X8R) else {})), rr_)          # read by nothing else; a router CTA's row: the shared CTA's) (router_fast / x8_row: x1 with the rstd partials)
                 MS.x8_pub(crr, rr_)
-            MS.shdn_prefetch(crr, ss_)
+            if fx.const_expr(not MS.IOD.MAPS):
+                MS.shdn_prefetch(crr, ss_)
+        if fx.const_expr(MS.IOD.MAPS):   # (iod) the shared down's slice of the CTA's job (part 1's rd_, sd_)
+            MS.shdn_prefetch_d(crr, TR)
         # every row's top-k (wave r = row r) and the expert union (each (expert, group) of the UG once, its rows as N):
         # the union's lists initialized while the scores are on their way (the barrier: a router CTA's last reads of its
         # partials share the LDS), each pick counted by its top-k lane (no reload, no barrier between)
@@ -3024,7 +3037,7 @@ def layer_part(E, Ly, part):
                 else:
                     if fx.const_expr(SP.ugfix):   # (cN C1 ugfix / ugq) the quads as workers (no CTA barrier a round); ugq: past the striped prefix the groups from the layer's queue word
                         assert PM.mcnt != 0 and MS.c1_slot_ok(PM.mcstr) and "mcnt" in crr_u and not E["P"].uet_chk, ("ugfix: the target's mcnt + uet path", TR)
-                        MS.ug_union_q(dict(crr_u, uet=1, **(dict(ugq=plog(PM.mcnt) + i64(Ly) * PM.mcstr + i64(MS.UGQ_OFF)) if SP.ugq else {})), rr_ * MS.NRC + ss_, TR)
+                        MS.ug_union_q(dict(crr_u, uet=1, **(dict(ugq=plog(PM.mcnt) + i64(Ly) * PM.mcstr + i64(MS.UGQ_OFF), **(dict(ugq1=plog(PM.mcnt) + i64(Ly) * PM.mcstr + i64(MS.UGQ1_OFF)) if MS.IOD.MAPS else {})) if SP.ugq else {})), rr_ * MS.NRC + ss_, TR)
                     else:
                         MS.ug_union(dict(crr_u, uet=1, **({"uetchk": 1} if E["P"].uet_chk else {})), rr_ * MS.NRC + ss_, TR)
             else:

@@ -41,17 +41,9 @@ def test_only_the_build_env_reads_the_environment():
 
 def test_the_tp_defaults_are_the_measured_c1_setups():
     p4, p8 = WP.params_from(tp=4), WP.params_from(tp=8)
-    assert p4["pollsw"] == 1 and not any(
-        p4[k]
-        for k in (
-            "draft_noah",
-            "target_noah",
-            "xlamp",
-            "tkpr",
-            "rasm",
-            "rpollth",
-            "dtag",
-        )
+    assert p4["pollsw"] == 1 and p4["draft_noah"]
+    assert not any(
+        p4[k] for k in ("target_noah", "xlamp", "tkpr", "rasm", "rpollth", "dtag")
     )
     assert p8["pollsw"] == 3 and p8["rpollth"] == 150
     assert all(

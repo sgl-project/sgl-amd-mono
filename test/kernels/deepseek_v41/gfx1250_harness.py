@@ -261,6 +261,12 @@ class RandomCheckpoint:
                 out[k] = torch.randint(
                     0, 256, sh, dtype=u8, generator=g, device=self.dev
                 )
+        from sgl_amd_mono.deepseek_v41.gfx1250 import iod_place
+
+        if iod_place.L.ON:  # the die-local layout: the same experts, packed as at load
+            out = (
+                iod_place.empty_stack(E, self.dev) if self.dry else iod_place.place(out)
+            )
         self.stacks[prefix] = out
         return out
 
