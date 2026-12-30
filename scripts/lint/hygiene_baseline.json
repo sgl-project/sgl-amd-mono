@@ -10,13 +10,9 @@
     "sgl_amd_mono/muse_spark/gfx950/config.py": 1
   },
   "missing_spdx": {
-    "sgl_amd_mono/common/code_addr.py": 1,
-    "sgl_amd_mono/common/peer.py": 1,
     "sgl_amd_mono/kimi_k3/gfx950/stages/wfmt.py": 1
   },
   "silent_broad_except": {
-    "sgl_amd_mono/common/arch.py": 1,
-    "sgl_amd_mono/common/code_addr.py": 1,
     "sgl_amd_mono/deepseek_v4/layer_launch.py": 1
   }
 }
