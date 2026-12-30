@@ -139,27 +139,16 @@ def _module_exports(path: Path) -> tuple[frozenset[str], bool]:
     return frozenset(names), is_dynamic
 
 
-def _handler_kinds(handler: ast.ExceptHandler) -> frozenset[str]:
-    """Return which import failure kinds (``missing_module`` / ``missing_export``) ``handler`` catches."""
+def _handler_catches(handler: ast.ExceptHandler) -> frozenset[str]:
     if handler.type is None:
         return frozenset({"missing_module", "missing_export"})
-    elts = (
-        list(handler.type.elts)
-        if isinstance(handler.type, ast.Tuple)
-        else [handler.type]
+    elts = handler.type.elts if isinstance(handler.type, ast.Tuple) else (handler.type,)
+    names = {e.id for e in elts if isinstance(e, ast.Name)}
+    if "ImportError" in names:
+        return frozenset({"missing_module", "missing_export"})
+    return (
+        frozenset({"missing_module"}) if "ModuleNotFoundError" in names else frozenset()
     )
-    kinds: set[str] = set()
-    for element in elts:
-        if isinstance(element, ast.Name):
-            if element.id == "ImportError":
-                kinds.update(("missing_module", "missing_export"))
-            elif element.id == "ModuleNotFoundError":
-                kinds.add("missing_module")
-    return frozenset(kinds)
-
-
-def _is_import_error_handler(handler: ast.ExceptHandler) -> bool:
-    return bool(_handler_kinds(handler))
 
 
 def _sglang_import_nodes(stmts: list[ast.stmt]) -> list[ast.Import | ast.ImportFrom]:
@@ -222,50 +211,31 @@ def check_sglang_imports(path: Path, root: Path = ROOT) -> list[str]:
         errors: list[tuple[str, str]] = []
         for node in stmts:
             if isinstance(node, ast.Try):
-                import_handlers = [
-                    handler
-                    for handler in node.handlers
-                    if _is_import_error_handler(handler)
-                ]
-                other_handlers = [
-                    handler
-                    for handler in node.handlers
-                    if not _is_import_error_handler(handler)
-                ]
+                import_handlers = [h for h in node.handlers if _handler_catches(h)]
+                other_handlers = [h for h in node.handlers if not _handler_catches(h)]
                 fallback_handlers = [
-                    handler
-                    for handler in import_handlers
-                    if _sglang_import_nodes(handler.body)
+                    h for h in import_handlers if _sglang_import_nodes(h.body)
                 ]
                 if fallback_handlers and _sglang_import_nodes(node.body):
                     try_errors = walk_stmts(node.body)
                     if try_errors:
-                        # Mirror Python's exception hierarchy: except ModuleNotFoundError
-                        # never catches an ImportError for a missing symbol on an existing module.
+                        # except ModuleNotFoundError never catches missing-symbol ImportError.
                         matching = [
-                            handler
-                            for handler in fallback_handlers
-                            if all(
-                                kind in _handler_kinds(handler)
-                                for kind, _ in try_errors
-                            )
+                            h
+                            for h in fallback_handlers
+                            if all(k in _handler_catches(h) for k, _ in try_errors)
                         ]
                         if not matching:
                             errors.extend(try_errors)
                         else:
-                            fallback_errors = [
-                                walk_stmts(handler.body) for handler in matching
-                            ]
-                            if all(fallback_errors):
-                                try_msgs = [msg for _, msg in try_errors]
-                                fb_msgs = [
-                                    [msg for _, msg in errs] for errs in fallback_errors
-                                ]
+                            fb_errors = [walk_stmts(h.body) for h in matching]
+                            if all(fb_errors):
                                 errors.append(
                                     (
                                         "missing_export",
                                         f"line {node.lineno}: all import branches failed "
-                                        f"(try: {try_msgs}; fallback: {fb_msgs})",
+                                        f"(try: {[m for _, m in try_errors]}; "
+                                        f"fallback: {[[m for _, m in e] for e in fb_errors]})",
                                     )
                                 )
                     for handler in import_handlers:
