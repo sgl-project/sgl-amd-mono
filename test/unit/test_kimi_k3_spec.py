@@ -6,11 +6,7 @@ way for every spec."""
 from types import SimpleNamespace
 
 import pytest
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
+from sglang.kernels.plugin_kernels.amd import spec as registry
 
 import sgl_amd_mono
 from sgl_amd_mono.kimi_k3 import spec as k3
@@ -978,40 +974,17 @@ def test_spec_widths_scope_resolving_config_over_published_runtime(monkeypatch):
     assert k3_spec.widths("gfx950") == narrow_only
 
 
-def test_legacy_handle_amd_monokernel_hook_scopes_resolving_config(
-    monkeypatch,
-):
-    """Legacy SGLang (#46036) registers under handle_amd_monokernel, scopes
-    resolving_config(), and register_specs() installs exactly one supported hook
-    against unmodified _OVERRIDABLE_HOOKS."""
-    resolution_hooks, legacy_hooks = _install_fresh_hook(
-        monkeypatch, hook_name="handle_amd_monokernel"
-    )
-    assert len(legacy_hooks.get("handle_amd_monokernel", ())) == 1
+def test_register_specs_installs_handle_monokernel_hook(monkeypatch):
+    """register_specs() installs one handle_monokernel hook against unmodified _OVERRIDABLE_HOOKS."""
+    from sglang.srt.arg_groups import resolution_hooks
 
-    legacy_sa = _plain_decode_cfg(
-        speculative_algorithm="DSPARK",
-        speculative_num_draft_tokens=8,
-        max_running_requests=12,
-    )
-    seen = []
-
-    def handle_amd_monokernel(sa):
-        cfg = sgl_amd_mono.resolving_config()
-        seen.append(cfg.speculative_num_draft_tokens)
-
-    resolution_hooks.run_hook(handle_amd_monokernel, legacy_sa)
-    assert seen == [8]
-    assert sgl_amd_mono.resolving_config() is None
-
-    # Verify register_specs() against unmodified _OVERRIDABLE_HOOKS installs 1 hook.
-    monkeypatch.undo()
     real_hooks: dict[str, list] = {}
     monkeypatch.setattr(sgl_amd_mono, "_MONOKERNEL_HOOK_INSTALLED", False)
     monkeypatch.setattr(resolution_hooks, "_HOOKS", real_hooks)
     sgl_amd_mono.register_specs()
     assert sgl_amd_mono._MONOKERNEL_HOOK_INSTALLED is True
-    assert sum(len(v) for v in real_hooks.values()) == 1
+    assert list(real_hooks) == ["handle_monokernel"]
+    assert len(real_hooks["handle_monokernel"]) == 1
 
 
 def test_wide_buckets_env_validation_and_live_spec_widths(monkeypatch):

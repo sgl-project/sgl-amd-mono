@@ -44,20 +44,12 @@ import logging
 import os
 from typing import Optional
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Requirements,
+)
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.qwen38_flash_next import spec as target
@@ -68,7 +60,7 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "DeviceLimits",
         "Feature",
         "MonoSpec",

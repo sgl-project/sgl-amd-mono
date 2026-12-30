@@ -124,22 +124,16 @@ def _install_monokernel_resolution_hook() -> None:
         finally:
             _RESOLVING_CFG.reset(cfg_token)
 
-    # SGLang renamed handle_amd_monokernel -> handle_monokernel in #46625.
-    for hook_name in ("handle_monokernel", "handle_amd_monokernel"):
-        try:
-            register_resolution_hook(hook_name)(_scope_resolving_cfg)
-            _MONOKERNEL_HOOK_INSTALLED = True
-            return
-        except ValueError:
-            continue
+    try:
+        register_resolution_hook("handle_monokernel")(_scope_resolving_cfg)
+        _MONOKERNEL_HOOK_INSTALLED = True
+    except ValueError:
+        return
 
 
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import register
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import register
+    from sglang.kernels.plugin_kernels.amd.spec import register
 
     # SGLANG_AMD_MONO_MUSE_DRAFT=0: the Muse Spark DFlash2 draft is not registered, so SGLang runs the draft's own
     # forward (a stack whose draft configuration the draft kernels do not read) while the target runs the kernels

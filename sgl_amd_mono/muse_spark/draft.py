@@ -33,23 +33,13 @@ import os
 import torch
 import triton
 import triton.language as tl
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-        StepMetadata,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-        StepMetadata,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Requirements,
+    StepMetadata,
+)
 
 from sgl_amd_mono.common.arch import GFX1250
 from sgl_amd_mono.common.plan import BLOCKS
@@ -98,7 +88,7 @@ _PAGED_KV_INDICES = getattr(StepMetadata, "PAGED_KV_INDICES", None)
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "DeviceLimits",
         "Feature",
         "MonoSpec",

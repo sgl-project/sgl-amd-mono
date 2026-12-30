@@ -10,14 +10,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        BuildContext,
-        MonoSpec,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import BuildContext, MonoSpec, Requirements
+from sglang.kernels.plugin_kernels.amd.spec import (
+    BuildContext,
+    MonoSpec,
+    Requirements,
+)
 
 from sgl_amd_mono.qwen35_a17b.config import is_block_fp8, quant_of
 from sgl_amd_mono.qwen35_a17b.fp8 import spec as fp8

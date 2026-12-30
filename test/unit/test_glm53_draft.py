@@ -18,12 +18,8 @@ import pytest
 import sglang
 import torch
 import triton_interpreter
+from sglang.kernels.plugin_kernels.amd import spec as registry
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
 from sgl_amd_mono.glm53 import check
@@ -263,10 +259,7 @@ def test_a_draft_step_the_launches_cannot_read_is_refused_in_capture(fb, caplog)
 def test_the_runtimes_forward_wraps_the_draft_wrapper():
     # build installs the draft wrapper, then SGLang wraps it: API v1 routes the
     # draft by the target's verify key, which never matches a draft step
-    try:
-        from sglang.srt.kernel_plugins.amd import binding as runtime
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels import runtime
+    from sglang.srt.kernel_plugins.amd import binding as runtime
 
     lm, draft, launched = _wrapped()
     served = frozenset(

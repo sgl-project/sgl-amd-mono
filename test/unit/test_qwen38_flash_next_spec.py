@@ -12,16 +12,9 @@ from unittest import mock
 
 import pytest
 import torch
+from sglang.kernels.plugin_kernels.amd import spec as registry
+from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-try:
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.guards import covered_capture_sizes
 
 import sgl_amd_mono
 from sgl_amd_mono.common.plan import key_tuple
@@ -253,10 +246,7 @@ def test_the_runtimes_forward_wraps_the_draft_wrapper():
     # build installs the draft wrapper, then SGLang wraps it: API v1 routes the
     # draft by the target's verify key, which never matches a draft step, so every
     # draft step reaches the draft wrapper
-    try:
-        from sglang.srt.kernel_plugins.amd import binding as runtime
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels import runtime
+    from sglang.srt.kernel_plugins.amd import binding as runtime
 
     lm, runner = _wrapped()
     served = frozenset(
@@ -264,11 +254,7 @@ def test_the_runtimes_forward_wraps_the_draft_wrapper():
         for r in range(1, 9)
     )
     built = mtp._Draft(lm, runner)
-    kw = dict(model=lm, built=built, served=served, spec=mtp.SPEC)
-    # SGLang before sgl-project/sglang#45389 also takes the backend name
-    if "backend" in inspect.signature(runtime._install_forward).parameters:
-        kw["backend"] = sgl_amd_mono.BACKEND
-    runtime._install_forward(**kw)
+    runtime._install_forward(model=lm, built=built, served=served, spec=mtp.SPEC)
     for mode, R, rows in TAKEN:
         fb = _step(mode, R, rows)
         lm.forward(fb.input_ids, "p", fb)

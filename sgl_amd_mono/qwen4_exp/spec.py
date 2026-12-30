@@ -15,14 +15,11 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        BuildContext,
-        MonoSpec,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import BuildContext, MonoSpec, Requirements
+from sglang.kernels.plugin_kernels.amd.spec import (
+    BuildContext,
+    MonoSpec,
+    Requirements,
+)
 
 from sgl_amd_mono.qwen4_35b_a3b import spec as a3b
 from sgl_amd_mono.qwen38_flash_next import spec as q38
@@ -45,16 +42,9 @@ def _requirement_reasons(
 ) -> list[str]:
     """``spec``'s requirements and features, as SGLang's monokernel guard checks them
     (``monokernel_disable_reasons``); dtype and TP are checked against this spec's."""
+    from sglang.srt.arg_groups.model_override_base import attention_backends_of
     from sglang.srt.environ import envs
-
-    try:
-        from sglang.srt.arg_groups.model_override_base import attention_backends_of
-        from sglang.srt.kernel_plugins.amd.binding import features_in_use
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.arg_groups.overrides import attention_backends_of
-        from sglang.srt.monokernels.guards import (  # ty: ignore[import-not-found]
-            features_in_use,
-        )
+    from sglang.srt.kernel_plugins.amd.binding import features_in_use
 
     req = spec.requires
     reasons = [
