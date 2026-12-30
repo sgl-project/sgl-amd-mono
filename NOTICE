@@ -56,5 +56,5 @@ Inferact/amd-kernels (Apache License 2.0, Copyright contributors to the
 amd-kernels project).
 The FlyDSL launch helper is adapted from ROCm/aiter
 (amd-aiter 0.1.21.post2). The MIT license above applies to
-sgl_amd_mono/minimax_m31/ops/common/launch.py, Copyright (C) 2024-2026,
+sgl_amd_mono/minimax_m31/gfx950/launch.py, Copyright (C) 2024-2026,
 Advanced Micro Devices, Inc. All rights reserved.
