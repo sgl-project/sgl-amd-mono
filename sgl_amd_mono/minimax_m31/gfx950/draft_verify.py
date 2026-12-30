@@ -283,6 +283,6 @@ def prepare():
     """Attend to the E4M3 prefix and live draft tokens.
 
     Combine split softmax partials before rounding to BF16. On uniform
-    attention, attention/draft_prefix_gqa16_d128 uses rtol=0.008 and atol=0."""
+    attention, test_minimax_m31_draft_verify.py uses rtol=0.008 and atol=0."""
 
     return DraftVerify()

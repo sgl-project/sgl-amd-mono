@@ -354,8 +354,8 @@ class IndexStep:
 def prepare(group, device, bound, draft_rows, attention):
     """Score replicated NVFP4 pages and exchange top-16 candidates.
 
-    indexer/d128_p128_local checks exact scores for signed unit keys.
-    attention/sparse_decode_gqa16_d128_p128_top16 checks ties inside decode."""
+    Scores are FP32. test_minimax_m31_verify_index.py checks them exactly for
+    signed unit keys, and test_minimax_m31_sparse_attention.py checks ties."""
 
     if dist.get_world_size(group) != 4 or draft_rows not in (4, 8):
         return "index scoring requires 4 ranks and 4 or 8 draft rows"

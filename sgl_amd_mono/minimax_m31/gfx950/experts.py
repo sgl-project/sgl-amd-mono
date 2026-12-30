@@ -1563,8 +1563,8 @@ def prepare(
     """Bind local routed experts and the optional full prefill shared expert.
 
     Use MXFP4 for routed experts and MXFP8 for the shared expert.
-    moe/h6144_i768_e128_top4 checks exact top-four membership and
-    the rounded sum for constant inputs."""
+    test_minimax_m31_experts.py checks the four chosen experts, their weights
+    and the rounded sum for constant inputs exactly."""
 
     if reason := unsupported_reason(*tensors, swiglu=swiglu):
         return reason

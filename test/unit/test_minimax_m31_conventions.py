@@ -110,16 +110,29 @@ def test_row_ranges_are_ordered_and_name_a_source():
         assert all(a.last < b.first for a, b in zip(table, table[1:]))
 
 
-def test_references_do_not_import_the_operators():
-    kernels = ROOT / "test/kernels"
-    cases = sorted(kernels.glob("*/*/cases.py"))
-    assert cases
-    for path in cases:
-        ref = path.with_name("reference.py")
-        tree = ast.parse(ref.read_text(), filename=str(ref))
-        package = ".".join(ref.parent.relative_to(kernels).parts)
-        imports = _imports(tree, package)
-        assert not any(name.startswith("sgl_amd_mono.") for name in imports), ref
+def test_every_operator_has_a_reference_of_its_own():
+    # A reference that called the operator would agree with any bug in it.
+    for name in OPERATORS:
+        path = ROOT / f"test/kernels/test_minimax_m31_{name}.py"
+        tree = ast.parse(path.read_text())
+        imported = {
+            alias.asname or alias.name.split(".")[0]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import | ast.ImportFrom)
+            for alias in node.names
+            if "sgl_amd_mono" in (getattr(node, "module", None) or alias.name)
+        }
+        references = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("reference")
+        ]
+        assert imported and references, path
+        for node in references:
+            used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+            used |= {n for n in _imports(node, "") if n.startswith("sgl_amd_mono")}
+            assert not used & imported, (path, node.name)
+            assert not any(n.startswith("sgl_amd_mono") for n in used), path
 
 
 def test_tables_load_no_device_library():

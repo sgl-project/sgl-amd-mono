@@ -504,7 +504,7 @@ def prepare(group, weight):
     """Map four BF16 embedding shards without duplicating the weights.
 
     Gather rows in token order without arithmetic or rounding.
-    comm/vocab_gather checks exact values across shard boundaries."""
+    test_minimax_m31_vocab_gather.py is exact across shard boundaries."""
 
     if dist.get_world_size(group) != 4:
         return "vocabulary gather requires four peers"

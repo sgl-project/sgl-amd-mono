@@ -286,8 +286,8 @@ class DraftWalk:
 def prepare(group, key, w1, w2):
     """Sample seven draft tokens per request. Each rank scores its own shard.
 
-    comm/draft_walk_ranks4 checks the tokens and corrected logits exactly
-    on integer products, through graph capture and replay."""
+    Corrected logits round once to BF16. test_minimax_m31_draft_walk.py checks
+    them and the tokens exactly on integer products."""
 
     if dist.get_world_size(group) != WORLD:
         return "the draft walk needs four peers"

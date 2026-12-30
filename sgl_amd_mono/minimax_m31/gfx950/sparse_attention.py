@@ -1142,8 +1142,7 @@ class SparseAttention:
 def prepare(device, cache_type):
     """Bind sparse attention using the caller's two-tensor NVFP4 cache type.
 
-    attention/pack_nvfp4_prefill checks bytes, including partial pages.
-    Under attention/, sparse_prefill_gqa16_d128_p128_top16 and
-    sparse_decode_gqa16_d128_p128_top16 check exact unit outputs."""
+    Outputs round once to BF16. test_minimax_m31_sparse_attention.py checks
+    the packed pages, the selected pages and unit outputs exactly."""
 
     return SparseAttention(torch.device(device), cache_type)

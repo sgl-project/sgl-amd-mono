@@ -312,7 +312,7 @@ def prepare(linear, rank, group):
     """Gather four BF16 projection shards in rank order, eager only.
 
     Use the same FP32 partial sums and final rounding as concat_linear.
-    The gather preserves the BF16 bits checked in gemm/concat_bf16."""
+    The gather keeps every bit: test_minimax_m31_concat_gather.py is exact."""
 
     if dist.get_world_size(group) != 4 or dist.get_rank(group) != rank:
         return "concat gather requires four ranks and the group-local rank"

@@ -2221,8 +2221,8 @@ class PrefillExchange:
 def prepare(group, projection, experts, max_rows, *, paired, overlap):
     """Bind a four-rank prefill lane and optionally two staggered lanes.
 
-    Payloads are transferred without conversion. comm/sdma_push_ranks4
-    checks exact rank and generation values after slot reuse."""
+    Pushes copy bytes. The slot reduction rounds to BF16 and then to MXFP8.
+    test_minimax_m31_prefill_exchange.py checks both exactly."""
     from .experts import set_dbo_query
 
     device = projection.weight.device
