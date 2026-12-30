@@ -21,7 +21,14 @@ import torch
 from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.precompile import compile_only
 
-from .config import GLM5_GLOBAL_HEADS, GLM5_GLOBAL_INTER, HIDDEN, KV_LORA, PE_DIM
+from .config import (
+    GLM5_GLOBAL_HEADS,
+    GLM5_GLOBAL_INTER,
+    HIDDEN,
+    KV_LORA,
+    PE_DIM,
+    glm5_attention_heads,
+)
 from .layout import EH_ARGS, HEAD_TILE, INDEX_DIM, layout
 
 TOPK = 2048
@@ -30,6 +37,13 @@ TOPK = 2048
 INDEX_PAGE_TOKENS = 64
 INDEX_PAGE_BYTES = INDEX_PAGE_TOKENS * (INDEX_DIM + 4)
 KV_ROW = KV_LORA + PE_DIM
+
+
+def topk_words(rows: int, dcp: int = 1) -> int:
+    """The int32 entries of a step's top-k buffer: each row's list, the entry past the
+    lists that takes the copies of a row's unused keys, then, under DCP, each row's
+    count of this rank's keys."""
+    return rows * TOPK + 1 + (rows if dcp > 1 else 0)
 
 
 class Glm53Build(msgspec.Struct, frozen=True):
@@ -43,7 +57,9 @@ class Glm53Build(msgspec.Struct, frozen=True):
     hnorm(h)); ``head``: the tail, on ``vocab_rows`` LM-head rows a rank;
     ``mxfp4``: the MoE and dense MLPs are MXFP4, not block FP8; ``native_fp4``:
     their rows as MXFP8 on the FP4 MFMA in ATOM's layout (GLM-5.2's checkpoint),
-    else the rows are MXFP4 too (``act_fp4``)."""
+    else the rows are MXFP4 too (``act_fp4``). ``dcp``: the decode context parallel
+    size (the TP size, or 1): a rank keeps the MLA rows of slots s with s % dcp ==
+    rank, at s // dcp, and attends them for every head of the group."""
 
     rows: int
     tp: int
@@ -62,9 +78,16 @@ class Glm53Build(msgspec.Struct, frozen=True):
     eh: bool = False
     mxfp4: bool = False
     native_fp4: bool = False
+    dcp: int = 1
 
     @property
     def heads(self) -> int:
+        """The heads a rank attends."""
+        return glm5_attention_heads(self.tp, self.dcp)
+
+    @property
+    def out_heads(self) -> int:
+        """The heads a rank projects (q_b, W_UV, o_proj)."""
         return GLM5_GLOBAL_HEADS // self.tp
 
     @property
@@ -202,7 +225,8 @@ class Glm53Runtime:
             key.with_indexer,
             key.index_max_seq,
             inter=key.inter,
-            output_heads=key.heads,
+            output_heads=key.out_heads,
+            dcp_size=key.dcp,
             tokens=key.tokens,
             head_vocab=key.vocab_rows * key.tp if key.head else 0,
             eh_tiles=key.eh_tiles,
@@ -221,7 +245,8 @@ class Glm53Runtime:
             kv_cache_layout="atom",
             kv_cache_dtype="fp8" if key.kv_fp8 else "bf16",
             inter=key.inter,
-            output_heads=key.heads,
+            output_heads=key.out_heads,
+            dcp_size=key.dcp,
             uv_scale_rows=128,
             # the other layers read the top-k buffer, not the index cache
             index_paged=key.with_indexer,
@@ -382,8 +407,16 @@ class Glm53LayerOp:
         _check("slots", step.slots, (W,), torch.int64)
         _check("indptr", step.indptr, (W + 1,), torch.int32)
         _check("req_ids", step.req_ids, (W,), torch.int32)
-        if step.topk.dtype != torch.int32 or step.topk.numel() < W * TOPK:
-            raise ValueError("needs an int32 top-k buffer of W x 2048 entries")
+        need = topk_words(W, rt.key.dcp)
+        if (
+            step.topk.dtype != torch.int32
+            or step.topk.numel() < need
+            or not step.topk.is_contiguous()
+        ):
+            raise ValueError(
+                f"needs a contiguous int32 top-k buffer of {need} entries, got "
+                f"{step.topk.dtype} {tuple(step.topk.shape)}"
+            )
         pt = step.page_table
         if pt.dtype != torch.int32 or pt.dim() != 2 or pt.stride(1) != 1:
             raise ValueError("needs an int32 page table with contiguous rows")

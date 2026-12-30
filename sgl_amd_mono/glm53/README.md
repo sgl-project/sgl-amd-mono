@@ -105,3 +105,22 @@ Long prompts at TP 2 also need two prefill fixes outside this package: one 13107
 `--chunked-prefill-size`) passes 2^31 elements in two Triton kernels' int32 offsets above 116,508 tokens at 32 heads a
 rank. sgl-project/sglang#50870 (merged) fixes the sparse MLA kernels; ROCm/aiter#7952 fixes AITER's
 `fused_qk_rope_cat_and_cache_mla`, which faults without it.
+
+## Decode context parallelism
+
+With `--dcp-size` equal to `--tp` (4 or 8), SGLang stores each request's MLA cache rows by position: rank r keeps the rows of
+slots s with s % tp == r, at row s // tp, and every rank keeps the whole index-K cache. A launch built with
+`Glm53Build.dcp` serves those caches:
+
+- q_b and W_UK project this rank's heads, as at TP, and every rank receives every head's absorbed query from the rank
+  that projects it (`qg_lat`, `qg_pe` in the peer buffer);
+- the indexer scores the whole sequence on every rank and selects the same top-2048; the `dcp_list` stage keeps, in
+  list order, the slots this rank holds, as its cache rows, and their count after the lists (`W * 2048 + 1 + s`), which
+  the launches that reuse the selection read;
+- the split attends this rank's keys for all heads, skipping the splits past its count; each head's partial (its
+  latent, max and sum) goes to the rank that projects the head, which merges the ranks' partials by their LSE and
+  applies W_UV;
+- a row's MLA row is written by the rank that keeps it; the index-K row by every rank.
+
+DCP launches have widths 2, 4 and 8 (`spec.DCP_ROWS`); a wider step runs SGLang's forward. The spec refuses DCP with
+HiCache. The NextN draft attends SGLang's replica of its cache and runs SGLang's path.

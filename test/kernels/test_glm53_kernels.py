@@ -24,7 +24,12 @@ weights, the MTP verify launches of widths 8 and 12 (MTP4 chains, and MTP6 chain
 with pad rows): the dense layers, the shared and indexer layers and the tail write
 only their live rows' caches, tag their selections and replay the eager step; the
 experts, routed slots repeated across rows included, within the AITER ops; and each
-row's exact top-k at about 8K and 100K keys on random and tied caches."""
+row's exact top-k at about 8K and 100K keys on random and tied caches. Under
+decode context parallelism over the TP group (``glm53/check_dcp.py``), an indexer launch
+and the shared launches reading its lists against the TP launches on the same
+inputs: the output within its bound, each rank's lists its cut of TP's, its MLA rows
+TP's at its slots, the same output on every rank, a replaying graph, and a top-k buffer
+without the per-row counts refused."""
 
 import os
 import subprocess
@@ -50,6 +55,7 @@ CHECK = Path(__file__).with_name("glm53") / "check_layer.py"
 TOPK = Path(__file__).with_name("glm53") / "check_topk.py"
 NEXTN = Path(__file__).with_name("glm53") / "check_nextn.py"
 MXFP4 = Path(__file__).with_name("glm53") / "check_mxfp4.py"
+DCP = Path(__file__).with_name("glm53") / "check_dcp.py"
 # the widths the spec builds at each TP size for decode and MTP4 (TP2's MTP widths 8
 # and 12 on A4W4 weights: TestMonoGlm53Tp2WideKernels)
 WIDTHS = {2: "4", 4: "2,4,8,12", 8: "2,4,8,12,16"}
@@ -58,20 +64,27 @@ WIDTHS = {2: "4", 4: "2,4,8,12", 8: "2,4,8,12,16"}
 # the nightly checks every width.
 
 
-def _widths() -> dict:
+# the widths of the decode context parallel launches (spec.DCP_ROWS)
+DCP_WIDTHS = {4: "2,4,8", 8: "2,4,8"}
+
+
+def _widths(table: dict = WIDTHS) -> dict:
     if os.environ.get("MONO_CI_QUICK_KERNELS"):
         return {
             tp: ",".join(dict.fromkeys((rows.split(",")[0], rows.split(",")[-1])))
-            for tp, rows in WIDTHS.items()
+            for tp, rows in table.items()
         }
-    return WIDTHS
+    return table
 
 
 @unittest.skipIf(_gfx950_gpus() < 8, "needs 8 gfx950 GPUs")
 class TestMonoGlm53Kernels(CustomTestCase):
-    def _check(self, *args: str, script: Path = CHECK, max_rows=None) -> None:
-        """``max_rows``: the rows a TP size's launches take at most (default 16)."""
-        for tp, widths in _widths().items():
+    def _check(
+        self, *args: str, script: Path = CHECK, max_rows=None, table: dict = WIDTHS
+    ) -> None:
+        """``max_rows``: the rows a TP size's launches take at most (default 16);
+        ``table``: the TP sizes and their widths."""
+        for tp, widths in _widths(table).items():
             cap = (max_rows or {}).get(tp, 16)
             rows = ",".join(w for w in widths.split(",") if int(w) <= cap)
             cmd = [
@@ -204,6 +217,11 @@ class TestMonoGlm53Kernels(CustomTestCase):
 
     def test_mxfp4_nextn_launches_equal_the_plain_ones_on_their_entry(self):
         self._check("--mxfp4", script=NEXTN)
+
+    def test_dcp_launches_equal_the_tp_ones(self):
+        # an indexer launch and two shared launches, one rowset ending in a pad row
+        for kv in ("bf16", "fp8"):
+            self._check("--kv", kv, script=DCP, table=DCP_WIDTHS)
 
 
 @unittest.skipIf(_gfx950_gpus() < 2, "needs 2 gfx950 GPUs")

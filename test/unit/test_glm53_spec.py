@@ -43,16 +43,21 @@ GLM53 = SimpleNamespace(
 )
 # the server arguments the spec reads before load: no speculative decoding
 NO_OFFLOAD = dict(
+    enable_hierarchical_cache=False,
     enable_lmcache=False,
     enable_flexkv=False,
     disaggregation_decode_enable_offload_kvcache=False,
 )
-CFG = SimpleNamespace(page_size=None, speculative_algorithm=None, **NO_OFFLOAD)
+NO_CP = dict(dcp_size=1, attn_cp_size=1, enable_prefill_cp=False)
+CFG = SimpleNamespace(
+    page_size=None, speculative_algorithm=None, tp_size=8, **NO_CP, **NO_OFFLOAD
+)
 # MTP: SGLang's GLM-5.3 default draft chain (NEXTN resolves to EAGLE)
 MTP = SimpleNamespace(
     **NO_OFFLOAD,
     page_size=None,
     tp_size=8,
+    **NO_CP,
     speculative_algorithm="EAGLE",
     speculative_eagle_topk=1,
     speculative_num_steps=3,
@@ -238,7 +243,10 @@ def test_the_build_launches_only_the_widths_of_its_tp_size_and_experts(
             mock.patch(
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=SimpleNamespace(
-                    tp_size=tp, tp_rank=0, tp_group=SimpleNamespace(cpu_group=None)
+                    tp_size=tp,
+                    tp_rank=0,
+                    tp_group=SimpleNamespace(cpu_group=None),
+                    attn_dcp_size=1,
                 ),
             ),
             mock.patch(
@@ -618,6 +626,69 @@ def test_the_layer_check_poisons_only_this_steps_index_scales():
     assert torch.equal(pages[:, values], before[:, values])
 
 
+def test_dcp_launches_stop_at_the_widths_they_are_checked_at():
+    assert glm53.tp_widths(4, dcp=4) == glm53.tp_widths(8, dcp=8) == (2, 4, 8)
+    assert max(glm53.tp_widths(4)) > 8 and max(glm53.tp_widths(8)) > 8
+
+
+@pytest.mark.parametrize("dcp", [1, 4])
+def test_a_launch_refuses_a_top_k_buffer_its_kernel_outgrows(dcp):
+    """A DCP launch stores each row's count of this rank's keys past the lists and later
+    launches read it there: the TP layout (W * 2048 + 1 entries) has no room for them,
+    so a launch must refuse it before it dispatches, as any strided buffer."""
+    from sgl_amd_mono.glm53.gfx950 import runner
+
+    W, i32, i64 = 4, torch.int32, torch.int64
+    key = SimpleNamespace(tokens=False, eh=False, with_indexer=False, dcp=dcp)
+    op = runner.Glm53LayerOp.__new__(runner.Glm53LayerOp)
+    op.w, op.layer = None, 0
+    op.rt = SimpleNamespace(
+        key=key, width=W, dispatch=lambda *a: pytest.fail("dispatched")
+    )
+    step = runner.Glm53Step(
+        positions=torch.zeros(W, dtype=i64),
+        slots=torch.zeros(W, dtype=i64),
+        indptr=torch.zeros(W + 1, dtype=i32),
+        req_ids=torch.zeros(W, dtype=i32),
+        # refused after the top-k buffer: an accepted buffer stops here
+        page_table=torch.zeros(W, 1, dtype=i64),
+        topk=torch.zeros(0, dtype=i32),
+    )
+    h = torch.zeros(W, runner.HIDDEN, dtype=torch.bfloat16)
+
+    def refused(topk):
+        with pytest.raises(ValueError) as e:
+            op.launch(h, None, None, None, msgspec.structs.replace(step, topk=topk))
+        return "top-k buffer" in str(e.value)
+
+    need = W * 2048 + 1 + (W if dcp > 1 else 0)
+    assert not refused(torch.zeros(need, dtype=i32))
+    assert refused(torch.zeros(need - 1, dtype=i32))
+    assert refused(torch.zeros(2 * need, dtype=i32)[::2])
+
+
+def test_dcp_is_served_only_over_the_tp_group():
+    """The launches split a request's keys over the ranks of the TP group: a DCP size
+    equal to the TP size is served (and the spec accepts SGLang's CONTEXT_PARALLEL),
+    any other size, attention CP and check mode under DCP each name themselves."""
+    assert glm53.Feature.CONTEXT_PARALLEL in glm53.SPEC.features
+    full = SimpleNamespace(**{**vars(CFG), "dcp_size": 8})
+    assert glm53._config_disable_reasons(full, GLM53) == []
+    for changes, needle in (
+        ({"dcp_size": 4}, "--dcp-size 4"),
+        ({"attn_cp_size": 2}, "attention context parallel"),
+        ({"enable_prefill_cp": True}, "attention context parallel"),
+        ({"tp_size": 2, "dcp_size": 2}, "TP4 and TP8"),
+        ({"dcp_size": 8, "enable_hierarchical_cache": True}, "HiCache"),
+    ):
+        cfg = SimpleNamespace(**{**vars(CFG), **changes})
+        assert needle in " ".join(glm53._config_disable_reasons(cfg, GLM53)), changes
+    with mock.patch.dict(glm53.os.environ, {"SGLANG_AMD_MONO_CHECK": "1"}):
+        assert "SGLANG_AMD_MONO_CHECK" in " ".join(
+            glm53._config_disable_reasons(full, GLM53)
+        )
+
+
 @pytest.mark.parametrize(
     "offload, refused",
     [
@@ -866,7 +937,7 @@ def tp8(monkeypatch):
     monkeypatch.setattr(
         runtime_context,
         "get_parallel",
-        lambda: SimpleNamespace(tp_size=8, tp_rank=0),
+        lambda: SimpleNamespace(tp_size=8, tp_rank=0, attn_dcp_size=1),
     )
     monkeypatch.setattr(weights, "head_weights", lambda *args: None)
     monkeypatch.setattr(weights, "embedding", lambda *args: None)

@@ -80,10 +80,18 @@ TP2_MXFP4_WIDTHS = (4, 8, 12)
 # TP4 12 rows 4.47 against 4.81). A TP size that is not here launches them at every
 # width it has
 NATIVE_FP4_ROWS = {4: 12, 8: 12}
+# the widest launch under decode context parallelism (every head of the model on each
+# rank); a wider step runs SGLang's path
+DCP_ROWS = 8
 
 
 def tp_widths(
-    tp: int, native_fp4: bool = False, *, a4w4: bool = False, draft_tokens: int = 0
+    tp: int,
+    native_fp4: bool = False,
+    *,
+    a4w4: bool = False,
+    draft_tokens: int = 0,
+    dcp: int = 1,
 ) -> tuple:
     if (
         tp == 2
@@ -97,6 +105,8 @@ def tp_widths(
     ):
         return TP2_MXFP4_WIDTHS
     widths = TP_WIDTHS.get(tp, WIDTHS)
+    if dcp > 1:
+        widths = tuple(w for w in widths if w <= DCP_ROWS)
     if not native_fp4:
         return widths
     cap = NATIVE_FP4_ROWS.get(tp, max(widths))
@@ -116,7 +126,11 @@ def _width(rows: int, widths: tuple = WIDTHS) -> int:
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "page_size",
+        "dcp_size",
+        "attn_cp_size",
+        "enable_prefill_cp",
         "enable_hisparse",
+        "enable_hierarchical_cache",
         "enable_lmcache",
         "enable_flexkv",
         "disaggregation_decode_enable_offload_kvcache",
@@ -204,6 +218,7 @@ SGLANG_READS = {
         '"tp_rank"',
         '"tp_size"',
         '"tp_group"',
+        '"attn_dcp_size"',
     ),
 }
 
@@ -339,6 +354,17 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         reasons.append(f"RoPE {rope_type!r}: the kernel's softmax scale is unscaled")
     if cfg.page_size not in (None, PAGE_SIZE):
         reasons.append(f"--page-size {cfg.page_size}: the DSA caches need {PAGE_SIZE}")
+    # DCP splits a request's keys over the ranks that run its heads' TP all-reduces
+    if (cfg.dcp_size or 1) not in (1, cfg.tp_size):
+        reasons.append(f"--dcp-size {cfg.dcp_size}: the launches need it equal to --tp")
+    elif (cfg.dcp_size or 1) == 2:
+        reasons.append("--dcp-size 2: the DCP launches are built for TP4 and TP8")
+    if (cfg.dcp_size or 1) > 1 and cfg.enable_hierarchical_cache:
+        reasons.append("HiCache under --dcp-size: untested on the launches")
+    if (cfg.attn_cp_size or 1) > 1 or cfg.enable_prefill_cp:
+        reasons.append("attention context parallel: only --dcp-size is served")
+    if (cfg.dcp_size or 1) > 1 and os.environ.get("SGLANG_AMD_MONO_CHECK") == "1":
+        reasons.append("SGLANG_AMD_MONO_CHECK reads the cache by slot, not under DCP")
     # a verify row sees the keys up to its own position: one draft chain per request
     if cfg.speculative_algorithm is not None and (
         cfg.speculative_eagle_topk != 1
@@ -462,8 +488,9 @@ class _Built:
         device,
         context_len,
         epochs=None,
+        dcp=1,
     ):
-        from sgl_amd_mono.glm53.gfx950.runner import Glm53Step
+        from sgl_amd_mono.glm53.gfx950.runner import Glm53Step, topk_words
 
         self.lm, self.model = lm, lm.model
         self._layers, self.runtimes, self.heads = layers, runtimes, heads
@@ -484,8 +511,7 @@ class _Built:
                 indptr=torch.zeros(w + 1, dtype=i32, device=device),
                 req_ids=torch.zeros(w, dtype=i32, device=device),
                 page_table=torch.zeros(w, 1, dtype=i32, device=device),
-                # the last entry takes the copies of a row's unused keys
-                topk=torch.zeros(w * TOPK + 1, dtype=i32, device=device),
+                topk=torch.zeros(topk_words(w, dcp), dtype=i32, device=device),
             )
             # layer 0's input: the step's token ids, -1 for a pad row
             self.ids[w] = torch.full((w,), -1, dtype=i32, device=device)
@@ -676,6 +702,8 @@ def _build(model, hf_config, ctx) -> _Built:
 
     p = get_parallel()
     tp, rank = p.tp_size, p.tp_rank
+    # 1, or the TP size (_config_disable_reasons): the DCP group is the TP group
+    dcp = p.attn_dcp_size
     device = model.model.layers[0].input_layernorm.weight.device
     copies = ctx.copies
     covered = _covered_layers(hf_config)
@@ -750,7 +778,7 @@ def _build(model, hf_config, ctx) -> _Built:
     # the keys an indexer row scores at most: the served context's, in whole tasks
     tasks = -(-context_len // INDEX_KEYS_PER_TASK)
     max_seq = tasks * INDEX_KEYS_PER_TASK
-    allowed = tp_widths(tp, native_fp4, a4w4=a4w4, draft_tokens=draft_tokens)
+    allowed = tp_widths(tp, native_fp4, a4w4=a4w4, draft_tokens=draft_tokens, dcp=dcp)
     cap = max(allowed)
     widths = sorted({_width(r, allowed) for r in ctx.widths if r <= cap})
     if not widths:
@@ -794,6 +822,7 @@ def _build(model, hf_config, ctx) -> _Built:
                 # rows and 64K keys 69 us a shared layer, the bf16 rows' dequant
                 # path 106 us. The MXFP4 checkpoint's own MLPs run MXFP4 rows.
                 native_fp4=native_fp4 and layers[ids[0]].w.mxfp4,
+                dcp=dcp,
             )
             rt = runtime(key)
             runtimes[w, kind] = rt
@@ -844,6 +873,7 @@ def _build(model, hf_config, ctx) -> _Built:
         device,
         context_len=context_len,
         epochs=epochs,
+        dcp=dcp,
     )
 
 
@@ -852,7 +882,13 @@ SPEC = MonoSpec(
     devices={
         "gfx950": DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
+    features=frozenset(
+        {
+            Feature.SPECULATIVE_DECODING,
+            Feature.CONTEXT_PARALLEL,
+            Feature.KV_OFFLOAD,
+        }
+    ),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),
