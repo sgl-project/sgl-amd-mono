@@ -99,6 +99,11 @@ def resolving_config() -> Optional[ServerArgsView]:
 
 
 def _install_monokernel_resolution_hook() -> None:
+    """Expose ``ResolvingConfig`` to specs during ``handle_monokernel``.
+
+    Requires SGLang >= sgl-project/sglang#63026 (20261230 ROCm image) so models
+    using ``--disable-cuda-graph-padding`` keep exact ``cuda_graph_bs`` sizes.
+    """
     global _MONOKERNEL_HOOK_INSTALLED
     if _MONOKERNEL_HOOK_INSTALLED:
         return
