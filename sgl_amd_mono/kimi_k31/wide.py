@@ -377,17 +377,12 @@ def _say(msg):
 
 def _launch_sort(b):
     """The sort kind bucket b's launches also make (with the output zeroing), or None
-    (``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT=1``, needs ``..._LAUNCH_TOPK=1``; m <= 64):
-    "aux16" (aiter's BM16 aux sort, handed over by ``aiter.presorted_moe.register_presorted_moe``) when aiter
-    has that API, else "sgl" (SGLang's BM32 small sort + mxfp8 quant, ``presort.injected``)."""
+    (m <= 64): "aux16" (aiter's BM16 aux sort, handed over by
+    ``aiter.presorted_moe.register_presorted_moe``) when aiter has that API, else "sgl"
+    (SGLang's BM32 small sort + mxfp8 quant, ``presort.injected``)."""
     from sgl_amd_mono.kimi_k31 import presort
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 
-    if not (
-        os.environ.get("SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT", "1") == "1"
-        and os.environ.get("SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK", "1") == "1"
-    ):
-        return None
     kind = presort.sort_kind()
     # the routed experts read the sort only when a step fills its bucket (rows == b); every
     # bucket is a width its L serves (unit tested), so a full step reaches each one
@@ -397,13 +392,10 @@ def _launch_sort(b):
 
 
 def _layer_opt() -> int:
-    """The KDA layer and DSA post launches' option bits (``kimi_k31.opt``): ``opt.WIDE_OPT`` (every bit, each bit
-    for bit the launch without it) unless ``SGLANG_AMD_MONO_K31_WIDE_OPT`` gives another word (debugging: 0 is the
-    launches before the bits)."""
+    """The KDA layer and DSA post launches' settled option bits (``kimi_k31.opt.WIDE_OPT``)."""
     from sgl_amd_mono.kimi_k31.opt import WIDE_OPT
 
-    env = os.environ.get("SGLANG_AMD_MONO_K31_WIDE_OPT")
-    return WIDE_OPT if env is None else int(env)
+    return WIDE_OPT
 
 
 def _tl_dump() -> str:
@@ -507,8 +499,6 @@ def _launch_topk_ok(moe) -> bool:
     """Whether the routed experts may take the launch's own top-16 (ids, w) instead of SGLang's
     ``self.topk``: the launch's route stage is sigmoid + bias, ungrouped top-16, renormalized (10.18), so only a
     STANDARD output whose post-processing is a no-op (no padding mask / EPLB remap / waterfill) qualifies."""
-    if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK", "1") != "1":
-        return False
     ok = getattr(moe, "_k31_launch_topk_ok", None)
     if ok is None:
         # SGLang's precomputed_topk_postprocess_is_noop is CUDA-only. On HIP, select_experts' post-processing
@@ -583,7 +573,7 @@ def _routed_a8w4(moe):
 
 def _routed(moe, lat, logits, ids, w, out, sortv=None):
     """SGLang's ``KimiK3MoE._forward_routed(lat, logits, lat, out)``, with the launch's (ids, w) in place of
-    ``self.topk`` when ``SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK=1`` (saves aiter's topk kernel a layer)."""
+    ``self.topk`` when eligible (saves aiter's topk kernel a layer)."""
     if not _launch_topk_ok(moe):
         return moe._forward_routed(lat, logits, lat, out)
     fn = _routed_a8w4(moe)
@@ -756,8 +746,6 @@ def _tail_fusable(layer) -> bool:
 
 def _dsa_fusable(layer) -> bool:
     """Whether a non-KDA (DSA) layer can run its post-attention chain in ``dsa_post``."""
-    if os.environ.get("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1") != "1":
-        return False
     attn = layer.self_attn
     if (
         not _tail_fusable(layer)
@@ -831,22 +819,8 @@ def _pre_o_proj(layer, x, positions, fb, zero_allocator):
             get_attn_tp_context().clear_attn_inputs()
 
 
-def _env_bool(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    v = raw.strip().lower()
-    if v in ("1", "true", "yes", "y", "on"):
-        return True
-    if v in ("0", "false", "no", "n", "off"):
-        return False
-    raise ValueError(f"invalid boolean value for {name}: {raw!r}")
-
-
 def _dsa_pre_weights(layer):
     """Return ``(weights_dict, q_eps, kv_eps, qn)`` for wide ``dsa_pre``, or ``None``."""
-    if not _env_bool("SGLANG_AMD_MONO_K31_WIDE_DSA_PRE", True):
-        return None
     from sgl_amd_mono.kimi_k31.gfx950 import dsa_pre as dpre
 
     attn = layer.self_attn
@@ -1038,9 +1012,7 @@ class Wide:
         self.epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
         # long enough for a capture variant's first compile on one rank while the
         # others already wait (every other variant is compiled by warmup())
-        ticks = guard.deadline_ticks(
-            float(os.environ.get("SGLANG_AMD_MONO_K31_WIDE_DEADLINE_S", "900"))
-        )
+        ticks = guard.deadline_ticks(900.0)
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32

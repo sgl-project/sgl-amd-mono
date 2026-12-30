@@ -220,12 +220,7 @@ def _fake_dsa_layer(
 def test_dsa_fusable_negative_gates(monkeypatch) -> None:
     """Every safety gate in _dsa_fusable rejects incompatible layers instead of mis-launching."""
     monkeypatch.setattr(wide, "_tail_fusable", lambda layer: True)
-    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", raising=False)
     assert wide._dsa_fusable(_fake_dsa_layer()) is True
-
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "0")
-    assert wide._dsa_fusable(_fake_dsa_layer()) is False
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
 
     for bad_kwargs in (
         {"block_write": True},
@@ -324,7 +319,6 @@ def test_dsa_post_takes_a_quark_fp8_o_proj(monkeypatch) -> None:
         bias=None,
     )
     monkeypatch.setattr(wide, "_tail_fusable", lambda _l: True)
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
     assert wide._dsa_fusable(layer) is True
 
 

@@ -55,13 +55,7 @@
       "SGLANG_AMD_MONO_K3_WIDE"
     ],
     "sgl_amd_mono/kimi_k31/wide.py": [
-      "<dynamic>",
       "SGLANG_AMD_MONO_K31_WIDE_BUCKETS",
-      "SGLANG_AMD_MONO_K31_WIDE_DEADLINE_S",
-      "SGLANG_AMD_MONO_K31_WIDE_DSA_POST",
-      "SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT",
-      "SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK",
-      "SGLANG_AMD_MONO_K31_WIDE_OPT",
       "SGLANG_AMD_MONO_K31_WIDE_TL_DUMP"
     ],
     "sgl_amd_mono/minimax_m31/serving/settings.py": [
