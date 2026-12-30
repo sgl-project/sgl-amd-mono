@@ -397,25 +397,13 @@ def _run_workers(items, workers, on_progress, failed) -> list:
     env["FLYDSL_GPU_ARCH"] = torch.cuda.get_device_properties(dev).gcnArchName.split(
         ":"
     )[0]
-    var = next(
-        (
-            v
-            for v in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
-            if os.environ.get(v)
-        ),
-        None,
-    )
-    sel = os.environ[var].split(",")[dev] if var else str(dev)
-    env[var or "HIP_VISIBLE_DEVICES"] = sel
-    # Some launchers mirror HIP_VISIBLE_DEVICES into CUDA_VISIBLE_DEVICES; a worker that narrows only one of the two sees
-    # them disagree and HIP aborts it ("Conflicting visibility of agent-N"), so narrow the mirror too
-    other = (
-        "CUDA_VISIBLE_DEVICES"
-        if var == "HIP_VISIBLE_DEVICES"
-        else "HIP_VISIBLE_DEVICES"
-    )
-    if var and os.environ.get(other) == os.environ[var]:
-        env[other] = sel
+    # Narrow every list the worker inherits: HIP aborts it when the two disagree
+    # ("Conflicting visibility of agent-N").
+    lists = [v for v in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES") if env.get(v)]
+    for v in lists:
+        env[v] = env[v].split(",")[dev]
+    if not lists:
+        env["HIP_VISIBLE_DEVICES"] = str(dev)
 
     # A fresh interpreter needs the directory containing the package.
     root = str(Path(sgl_amd_mono.__file__).resolve().parent.parent)

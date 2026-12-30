@@ -55,20 +55,14 @@ def _packed_defaults(server_args, cfg, envs):
     if defaults:
         declare_resolution(server_args, "handle_model_specific_adjustments", **defaults)
 
-    # The provider performs full-precision TP reductions and keeps draft
-    # and acceptance RNG streams synchronized across the four ranks.
+    # SGLang would compress this checkpoint's TP reductions to INT4.
     os.environ.setdefault("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
     for field, value in (
-        (envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP, True),
-        (envs.SGLANG_SPEC_TP_SYNC, "rng"),
-        (envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM, False),
+        # Peers can otherwise read stale graph memory when a gather is replayed.
         (envs.SGLANG_AITER_CAPTURE_COPY_IN, True),
-        (envs.SGLANG_MINIMAX_M3_INDEXER_CP, True),
+        # Fewer launches between the draft and the verify graph.
         (envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE, True),
         (envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD, True),
-        (envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD, True),
-        (envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS, True),
-        (envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, True),
     ):
         if not field.is_set():
             field.set(value)
@@ -92,8 +86,8 @@ def packed_disable_reasons(cfg):
         or cfg.speculative_draft_attention_backend != "triton"
     ):
         reasons.append("requires a Triton FP8 E4M3 draft")
-    if not envs.SGLANG_USE_AITER.get() or not envs.SGLANG_MINIMAX_M3_INDEXER_CP.get():
-        reasons.append("requires AITER and indexer context parallelism")
+    if not envs.SGLANG_USE_AITER.get():
+        reasons.append("requires AITER")
     if envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static" or cfg.speculative_adaptive:
         reasons.append("requires static verification")
     if os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE").upper() != "NONE":

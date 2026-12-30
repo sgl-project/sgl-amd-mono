@@ -8,9 +8,16 @@ from contextlib import nullcontext
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
+from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
 SGLANG_READS = {
     "srt/model_executor/runner/decode_cuda_graph_runner.py": ("DecodeCudaGraphRunner",),
+    "srt/speculative/spec_tp_sync.py": (
+        "SpecTpSyncSite",
+        "DSPARK_ACCEPT_SAMPLE",
+        "DSPARK_TARGET",
+        "require",
+    ),
 }
 
 
@@ -35,12 +42,15 @@ class DraftRunner(GraphRunner):
 
 
 class DSparkRuntime:
-    bindings = frozenset()
+    bindings = frozenset({"tp_sync"})
     target_graph_runner = GraphRunner
     draft_graph_runner = DraftRunner
 
     def __init__(self, binding, built):
-        pass
+        # Both decisions draw from the RNG. Every rank takes rank 0's.
+        binding.pull("tp_sync").require(
+            SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE, SpecTpSyncSite.DSPARK_TARGET
+        )
 
     def reset_cache(self):
         pass

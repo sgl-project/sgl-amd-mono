@@ -13,18 +13,8 @@ from ..common.launch import available
 
 def _expandable_segments() -> bool:
     """PyTorch's allocator hands out expandable segments (no ``hipIpcGetMemHandle`` on them, and the graph inputs are
-    shared by IPC handle)."""
-    import os
-
-    conf = ",".join(
-        os.environ.get(v, "")
-        for v in (
-            "PYTORCH_ALLOC_CONF",
-            "PYTORCH_CUDA_ALLOC_CONF",
-            "PYTORCH_HIP_ALLOC_CONF",
-        )
-    )
-    return "expandable_segments:true" in conf.replace(" ", "").lower()
+    shared by IPC handle). The loaded weights already hold segments to read this from."""
+    return any(s["is_expandable"] for s in torch.cuda.memory_snapshot())
 
 
 @functools.cache

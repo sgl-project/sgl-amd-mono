@@ -16,6 +16,7 @@ from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
 )
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.runtime_context import get_parallel
 
 from ..ops import attention, comm
 from . import insert, packed, prepare
@@ -38,6 +39,7 @@ SGLANG_READS = {
     ),
     "srt/layers/moe/utils.py": ("is_tbo_enabled",),
     "srt/model_executor/forward_batch_info.py": ("ForwardBatch",),
+    "srt/runtime_context.py": ("get_parallel",),
 }
 
 
@@ -88,9 +90,11 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
     def __init__(self, runner):
         super().__init__(runner)
 
+        parallel = get_parallel()
         if not (
             self.kv_is_nvfp4
-            and self.indexer_cp is not None
+            and parallel.tp_size == parallel.attn_tp_size == 4
+            and self.score_type == "max"
             and self._linear_verify
             and self._use_grouped_verify_indexer
             and self.speculative_num_draft_tokens in (4, 8)
@@ -105,12 +109,12 @@ class SparseAttention(MiniMaxROCmSparseAttnBackend):
             and not is_tbo_enabled()
         ):
             raise ValueError(
-                "MiniMax packed KV requires the gfx950 NVFP4 sparse backend and indexer CP"
+                "MiniMax packed KV requires TP4 and the gfx950 NVFP4 sparse backend"
             )
 
         attn = runner.model.model.layers[0].self_attn
         insert.prepare(attn.rotary_emb.cos_sin_cache)
-        group = self.indexer_cp.group
+        group = parallel.attn_tp_group
         self._tp4_batches = {}
         self._m31_sparse = prepare(
             attention.prepare_sparse_attention, group.device, Nvfp4Cache

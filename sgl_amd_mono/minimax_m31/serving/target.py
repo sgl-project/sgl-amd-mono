@@ -19,7 +19,7 @@ SGLANG_READS = {
     "srt/layers/layer_boundary/__init__.py": ("append_stages",),
     "srt/layers/layer_boundary/factories.py": ("layer_stack",),
     "srt/layers/logits_processor.py": ("LogitsProcessor",),
-    "srt/models/minimax_m3.py": ("stage_facts", "layer_id"),
+    "srt/models/minimax_m3.py": ("stage_facts", "layer_id", "bf16_router_gemm"),
     "srt/runtime_context.py": ("get_parallel",),
     "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
         "QuarkW4A4MXFp4MoE",
@@ -137,6 +137,12 @@ def prepare_mxfp4_moe(mlp):
     # modules without a quantization method, as for fused QKV.
     routed.quant_method = None
     mlp._mxfp4_moe.warm_up()
+
+
+def keep_router_fp32(mlp) -> None:
+    """Load the checkpoint's FP32 router unrounded. SRT allocates it in BF16."""
+    mlp.gate.float()
+    mlp.bf16_router_gemm = False
 
 
 class PackedQKV(nn.Module):
@@ -264,6 +270,8 @@ class TargetLoader:
             # SRT would otherwise convert QKV to a different scale layout
             # at the end of its checkpoint iterator.
             layer.self_attn._fuse_qkv_index_enabled = False
+            if layer.is_layer_sparse:
+                keep_router_fp32(layer.mlp)
 
     @torch.no_grad()
     def load_weights(self, weights):

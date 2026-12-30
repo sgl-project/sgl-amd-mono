@@ -64,6 +64,9 @@
       "SGLANG_AMD_MONO_K31_WIDE_OPT",
       "SGLANG_AMD_MONO_K31_WIDE_TL_DUMP"
     ],
+    "sgl_amd_mono/minimax_m31/settings.py": [
+      "ROCM_QUICK_REDUCE_QUANTIZATION"
+    ],
     "sgl_amd_mono/muse_spark/draft.py": [
       "SGLANG_AMD_MONO_DRAFT_FC_SHARD",
       "SGLANG_AMD_MONO_DRAFT_KERNELS",
@@ -220,6 +223,12 @@
     ],
     "sgl_amd_mono/minimax_m31/runner.py": [
       "FLYDSL_RUNTIME_CACHE_DIR"
+    ],
+    "sgl_amd_mono/minimax_m31/settings.py": [
+      "ROCM_QUICK_REDUCE_QUANTIZATION",
+      "envs.SGLANG_AITER_CAPTURE_COPY_IN",
+      "envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
+      "envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE"
     ],
     "sgl_amd_mono/muse_spark/gfx1250/runner.py": [
       "FLYDSL_RUNTIME_CACHE_DIR"

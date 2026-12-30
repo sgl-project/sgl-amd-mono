@@ -79,6 +79,32 @@ def test_attention_is_wrapped_only_on_models_the_loader_packed(
         assert hook(lambda *_: "stock", runner, object()) == expected
 
 
+def test_sglangs_own_router_accepts_the_fp32_weight(kernels):
+    from sglang.srt.models.minimax_m3 import MiniMaxM3MoE
+
+    from sgl_amd_mono.minimax_m31.serving.target import keep_router_fp32
+
+    linear = torch.nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)
+
+    class Gate(torch.nn.Module):
+        weight = property(lambda self: linear.weight)
+
+        def __init__(self):
+            super().__init__()
+            self.linear = linear
+
+        def forward(self, x):
+            return self.linear(x), None
+
+    mlp = SimpleNamespace(gate=Gate(), bf16_router_gemm=True)
+    keep_router_fp32(mlp)
+    weight = torch.rand(8, 64)
+    linear.weight.data.copy_(weight)
+    hidden = torch.rand(3, 64, dtype=torch.bfloat16)
+    logits = MiniMaxM3MoE._compute_router_logits(mlp, hidden)
+    assert torch.equal(logits, torch.nn.functional.linear(hidden.float(), weight))
+
+
 def test_draft_exchange_restarts_after_capture(kernels, monkeypatch):
     from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
         DecodeCudaGraphRunner,
@@ -95,6 +121,19 @@ def test_draft_exchange_restarts_after_capture(kernels, monkeypatch):
     runner(SimpleNamespace(model=SimpleNamespace(_m31_draft_walk=walk)))
     runner(SimpleNamespace(model=SimpleNamespace()))
     assert events == ["capture", "reset", "capture"]
+
+
+def test_ranks_share_the_decisions_drawn_from_the_rng(kernels, monkeypatch):
+    from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+
+    from sgl_amd_mono.minimax_m31.serving.runtime import DSparkRuntime
+
+    monkeypatch.delenv("SGLANG_SPEC_TP_SYNC", raising=False)
+    sync = SpecTpSync(SimpleNamespace(world_size=4, rank_in_group=0))
+    sites = (SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE, SpecTpSyncSite.DSPARK_TARGET)
+    assert not any(map(sync.enabled, sites))
+    DSparkRuntime(SimpleNamespace(pull={"tp_sync": sync}.__getitem__), None)
+    assert all(map(sync.enabled, sites))
 
 
 def test_draft_sampler_writes_sglangs_buffers_for_small_batches(kernels, monkeypatch):
