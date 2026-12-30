@@ -41,6 +41,7 @@ from .attention import back as mb_back
 from .attention import front as mb_front
 from .attention import index_query
 from .attention.plan import (
+    COPIES,
     WINDOW,
     WQKV_TASKS,
     Dims,
@@ -103,6 +104,27 @@ class MonoBuild(msgspec.Struct, frozen=True):
     iq: bool = False
     # wqkv, wq_b and wo_b in SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE's (16, 16) layout; wo_a row-major
     shuffled: bool = False
+    # the generic code where the tuned paths would apply (``DSV41MonoRunner(generic=)``:
+    # the kernel tests' bit-for-bit reference)
+    generic: bool = False
+    # the FFN launch (``build_mono_ffn``): its MoE and scratch are the generic ones
+    ffn: bool = False
+
+    @property
+    def tuned(self) -> bool:
+        """A target layer at TP2 (gfx950): its MoE takes the tuned paths, bit-exact against
+        the generic ones (``stages.moe``, from vLLM #63027 and #68124). No tuned path reads
+        the compress ratio, so every ratio takes them. Its scratch layout is its own
+        (``scratch_layout``)."""
+        return (
+            not self.generic
+            and not self.ffn
+            and self.tp == 2
+            and (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
+            and self.ug_groups in (1, 2)
+            # the shared offload needs that many CTAs (``moe.DSH_RANKS``)
+            and moe.DSH_RANKS <= BLOCKS
+        )
 
 
 ROUTE = ("experts", "topk", "ug_groups", "swa_width")
@@ -126,24 +148,38 @@ def _variant(key: MonoBuild) -> dict:
 
 
 def _moe_key(key: MonoBuild) -> MoeBuild:
-    return MoeBuild(key.tokens, key.tp, key.experts, key.topk, key.ug_groups)
+    return MoeBuild(
+        key.tokens, key.tp, key.experts, key.topk, key.ug_groups, tuned=key.tuned
+    )
 
 
 def _front_key(key: MonoBuild):
     return mb_front.FrontBuild(
-        key.tokens, key.tp, key.kt, key.swa_width, shuffled=key.shuffled
+        key.tokens,
+        key.tp,
+        key.kt,
+        key.swa_width,
+        shuffled=key.shuffled,
+        tuned=key.tuned,
     )
 
 
 def _back_key(key: MonoBuild):
     # 0: the window only (compress ratio 0); 1: also top-k compressed rows
     return mb_back.BackBuild(
-        key.tokens, key.tp, 1 if key.compressed else 0, shuffled=key.shuffled
+        key.tokens,
+        key.tp,
+        1 if key.compressed else 0,
+        shuffled=key.shuffled,
+        tuned=key.tuned,
     )
 
 
-def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
-    """Return each scratch region of width s -> (byte offset, bytes), without overlap."""
+def scratch_layout(
+    s: int, tp: int, timeline: bool = False, tuned: bool = False, **route
+) -> dict:
+    """Return each scratch region of width s -> (byte offset, bytes), without overlap
+    (``tuned``: a tuned build's layout, ``MonoBuild.tuned``, in a scratch of its own)."""
     d = Dims(tp)
     out: dict = {}
     off = 0
@@ -157,10 +193,13 @@ def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
         off = max(off, base + max(o + n for o, n in regions.values()))
         off = -(-off // 256) * 256
 
-    place(front_scratch(s, d))
+    place(front_scratch(s, d, tuned))
     place(seam.scratch_layout(s))
-    place(back_scratch(s, d, start=0))
-    regions = moe.scratch_layout(_moe_key(MonoBuild(s, tp, **route))).items()
+    place(back_scratch(s, d, start=0, tuned=tuned))
+    mkey = _moe_key(MonoBuild(s, tp, **route))
+    regions = moe.scratch_layout(
+        MoeBuild(s, tp, mkey.experts, mkey.topk, mkey.ug_groups, tuned=tuned)
+    ).items()
     mr = {n: v for n, v in regions if n not in COUNTERS}
     lo = min(o for o, _ in mr.values())
     place({n: (o - lo, n_) for n, (o, n_) in mr.items()})
@@ -172,9 +211,10 @@ def scratch_layout(s: int, tp: int, timeline: bool = False, **route) -> dict:
 
 
 def scratch_bytes(
-    s: int = MAX_TOKENS, tp: int = 2, timeline: bool = False, **route
+    s: int = MAX_TOKENS, tp: int = 2, timeline: bool = False, tuned=False, **route
 ) -> int:
-    return max(o + n for o, n in scratch_layout(s, tp, timeline, **route).values())
+    layout = scratch_layout(s, tp, timeline, tuned, **route)
+    return max(o + n for o, n in layout.values())
 
 
 def peer_half_bytes(tp: int) -> int:
@@ -214,18 +254,24 @@ def store_x8(c, t, col, ys, live):
 
 @flyc.jit
 def publish_x8(c, t):
-    """Token t's two XRDY flags (one a wqkv K half) once its X8 / X8S landed."""
+    """Token t's two XRDY flags (one a wqkv K half) once its X8 / X8S landed (a tuned
+    build: every copy, thread 2 j + h copy j's flag of half h)."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] < 2:
-        c["mb"].put(c["xrdy"], 2 * t + c["tid"], fx.Int32(1))
+    if const_expr(c["tuned"]):
+        if c["tid"] < 2 * COPIES:
+            at = c["tid"] // 2 * c["xrdy_stride"] + 2 * t + c["tid"] % 2
+            c["mb"].put(c["xrdy"], at, fx.Int32(1))
+    else:
+        if c["tid"] < 2:
+            c["mb"].put(c["xrdy"], 2 * t + c["tid"], fx.Int32(1))
     gpu.barrier()
 
 
 def build_mono_k1(key: MonoBuild):
     s, tp = key.tokens, key.tp
     assert 1 <= s <= MAX_TOKENS
-    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
+    layout = scratch_layout(s, tp, key.timeline, key.tuned, **route_of(key))
     fkey = _front_key(key)
     FrontLds = mb_front.front_lds(s, Dims(tp))
     # token parallel: the seam, wqkv and qkv on this rank's rows
@@ -260,6 +306,7 @@ def build_mono_k1(key: MonoBuild):
         i=key.index,
         **({"q": 1} if key.iq else {}),
         **_variant(key),
+        **({"tu": 1} if key.tuned else {}),
     )
     keyed = key_tuple(key, SOURCES)
     half = peer_half_bytes(tp)
@@ -370,7 +417,7 @@ def build_mono_k1(key: MonoBuild):
                 "iqs_out": iqs_out,
                 "iw_out": iw_out,
             }
-            flayout = {n: layout[n] for n in front_scratch(s, Dims(tp))}
+            flayout = {n: layout[n] for n in front_scratch(s, Dims(tp), key.tuned)}
             c = mb_front.front_context(
                 fkey, lds.front.peek(), fargs, scratch, tag, flayout
             )
@@ -695,7 +742,7 @@ def _seam_lds(s):
 def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     """Run the FFN seam, the MoE, its all-reduce into ``a["out"]``, and the epoch update."""
     s, tp = key.tokens, key.tp
-    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
+    layout = scratch_layout(s, tp, key.timeline, key.tuned, **route_of(key))
     mkey = _moe_key(key)
     rs = route_shape(mkey)
     # token parallel: the seam, norm and gates on this rank's rows
@@ -1006,7 +1053,7 @@ def build_mono_k2(key: MonoBuild):
     then ``run_ffn``."""
     s, tp = key.tokens, key.tp
     assert 1 <= s <= MAX_TOKENS
-    layout = scratch_layout(s, tp, key.timeline, **route_of(key))
+    layout = scratch_layout(s, tp, key.timeline, key.tuned, **route_of(key))
     bkey = _back_key(key)
     rs = route_shape(_moe_key(key))
     assert rs.experts // 64 in SORT_NETS
@@ -1025,7 +1072,13 @@ def build_mono_k2(key: MonoBuild):
         moe: MoeLds  # type: ignore[valid-type]
 
     name = kernel_symbol(
-        "dsv41_mono_k2", s=s, tp=tp, c=key.compressed, i=key.index, **_variant(key)
+        "dsv41_mono_k2",
+        s=s,
+        tp=tp,
+        c=key.compressed,
+        i=key.index,
+        **_variant(key),
+        **({"tu": 1} if key.tuned else {}),
     )
     keyed = key_tuple(key, SOURCES)
 
@@ -1125,7 +1178,7 @@ def build_mono_k2(key: MonoBuild):
                 "wob_s": wob_s,
                 "zrec": zrec,
             }
-            blayout = {n: layout[n] for n in back_scratch(s, Dims(tp))}
+            blayout = {n: layout[n] for n in back_scratch(s, Dims(tp), tuned=key.tuned)}
             views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
             c = mb_back.back_context(bkey, views, bargs, scratch, tag, blayout)
             if const_expr(key.timeline):
