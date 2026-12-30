@@ -35,10 +35,8 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
 )
 from sgl_amd_mono.common.stamps import (
-    SQTT_PUBLISH,
     TL_POINTS,
     mark,
-    sqtt_handoff,
     stamp_begin,
     stamp_flush,
 )
@@ -839,15 +837,11 @@ def run_ffn(
     for t in range(first_task(bid, NORM0), own_n, BLOCKS):
         seam.stage_norm(ca, t, store)
         publish(cb["put"], cb["xrdy"], plus(t0, t), 1, tid == 0)
-        if tid == 0:
-            sqtt_handoff(key.timeline, SQTT_PUBLISH, plus(t0, t))
     if const_expr(key.tok_par):
         for t in range(first_task(bid, GATHER0), s, BLOCKS):
             if t // own_n != rank:
                 gather_row(ca, preg(own, xg, "xg"), t, normed)
                 publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
-                if tid == 0:
-                    sqtt_handoff(key.timeline, SQTT_PUBLISH, t)
     gpu.barrier()
     mark(ca, 18)
 

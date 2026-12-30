@@ -52,12 +52,7 @@ from sgl_amd_mono.common.plan import (
     first_task,
     pair_layout,
 )
-from sgl_amd_mono.common.stamps import (
-    SQTT_WAIT_BEGIN,
-    SQTT_WAIT_END,
-    mark,
-    sqtt_handoff,
-)
+from sgl_amd_mono.common.stamps import mark
 from sgl_amd_mono.common.sync import (
     preg,
     publish,
@@ -1371,13 +1366,8 @@ def run_moe(c, key, bid, before_ug=None):
     route0, shared0 = c["rs"].route0, c["rs"].shared0
     shared_tasks = c["d"].shared_tasks
     ug_tasks = c["rs"].max_u * c["rs"].ug_parts
-    tl_on = c.get("tls") is not None
     for t in range(first_task(bid, XQ0), s, BLOCKS):
-        if tid == 0:
-            sqtt_handoff(tl_on, SQTT_WAIT_BEGIN, t)
         await_x(c, [t])
-        if tid == 0:
-            sqtt_handoff(tl_on, SQTT_WAIT_END, t)
         stage_xq(c, t)
         publish(c["put"], c["x8rdy"], t, 1, tid == 0)
     mark(c, 19)

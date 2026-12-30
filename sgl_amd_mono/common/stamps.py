@@ -18,8 +18,9 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.arch import GFX1250, WAVE
+from sgl_amd_mono.common.arch import ARCH, GFX1250, WAVE
 
+_GFX950 = ARCH == "gfx950"
 TL_POINTS = 48  # default CTA stamp row width (models may define their own)
 
 # projects/tracer amd-tracer/stages-v1 (0xA71...) stage marker kinds
@@ -128,7 +129,7 @@ def sqtt_stage(
     on: Any, stage: int, kind: int = SQTT_POINT, *, lane: int | None = None
 ) -> None:
     """Compile-time-gated gfx950 SQTT stage marker (no-op when disabled or non-gfx950)."""
-    if const_expr(bool(on) and not GFX1250):
+    if const_expr(bool(on) and _GFX950):
         _sqtt_emit(
             fx.Int32(_signed_i32(sqtt_stage_word(stage, kind, lane=lane))), lane=lane
         )
@@ -137,7 +138,7 @@ def sqtt_stage(
 @flyc.jit
 def sqtt_handoff(on: Any, role: int, instance: Any, *, edge: int = 1) -> None:
     """Compile-time-gated gfx950 SQTT producer/consumer handoff marker (``0xA72...``)."""
-    if const_expr(bool(on) and not GFX1250):
+    if const_expr(bool(on) and _GFX950):
         from flydsl.expr import rocdl
 
         base = _signed_i32(sqtt_handoff_base(role, edge=edge))
@@ -161,12 +162,10 @@ def stamp_begin(on: Any, tls: Any, tid: Any, points: int, mark0: bool = True) ->
 
 @flyc.jit
 def stamp(on: Any, tls: Any, tid: Any, k: Any) -> None:
-    """Record the 100 MHz clock at LDS slot ``k`` (and emit an SQTT point on gfx950)."""
+    """Record the 100 MHz clock at LDS slot ``k``."""
     if const_expr(bool(on)):  # noqa: SIM102
         if tid == 0:
             fx.ptr_store(_clock(), tls + k)
-            if const_expr(not GFX1250 and type(k) is int and 0 <= k < 1023):
-                sqtt_stage(True, k + 1, SQTT_POINT)
 
 
 @flyc.jit
