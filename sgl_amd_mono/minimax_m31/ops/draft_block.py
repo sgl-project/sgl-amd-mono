@@ -24,7 +24,7 @@ from .draft_block_kernel import (
     compile_swiglu_oai_mxfp8,
 )
 from .mxfp8_linear import _f32_bits, prequant_code_tile_rows
-from .residual import GraphInputs
+from .residual import GraphInputs, graph_input_error
 from .tables import NORM_ROWS_PER_GROUP
 
 # Compile cache + launch wrapper of the SwiGLU-OAI + MXFP8 quant kernel.
@@ -203,8 +203,10 @@ class Bf16ArNormComm(GraphInputs):
         if torch.cuda.current_device() != device.index or dist.get_rank(group) != rank:
             raise ValueError("select this rank device before creating the communicator")
         super().__init__(rank, group, device)
-        buffer = peer.allocate_guarded(draft_block_kernel.BUF_BYTES)
-        self.bufs = peer.share(buffer, rank, group, peer.PREFIX)
+        stage_bytes = 2 * draft_block_kernel.MAX_ROWS * dev.H * 2
+        self.stage_ptrs, self.bufs = peer.share(
+            rank, group, stage_bytes, guarded=[draft_block_kernel.BUF_BYTES]
+        )
         ptr = self.bufs[rank]
         torch.as_tensor(
             ipc.DeviceBytes(ptr, draft_block_kernel.FLAG_BYTES), device=device
@@ -222,14 +224,9 @@ class Bf16ArNormComm(GraphInputs):
         self.oneshot_counts = torch.zeros(
             draft_block_kernel.ONESHOT_ROWS, dtype=torch.int32, device=device
         )
-        stage = ipc.allocate_shared_buffer_and_handle(
-            2 * draft_block_kernel.MAX_ROWS * dev.H * 2
-        )
-        self.stage_ptrs = peer.share(stage, rank, group)
         self.stage = (
             torch.as_tensor(
-                ipc.DeviceBytes(stage[0], 2 * draft_block_kernel.MAX_ROWS * dev.H * 2),
-                device=device,
+                ipc.DeviceBytes(self.stage_ptrs[rank], stage_bytes), device=device
             )
             .view(torch.bfloat16)
             .view(2, draft_block_kernel.MAX_ROWS, dev.H)
@@ -482,9 +479,8 @@ def prepare(group, weight, eps, gate, *, eligible):
     The next projection can consume E4M3 codes and one E8M0 byte per
     32 channels. test_minimax_m31_draft_block.py checks the BF16 output
     exactly on representable inputs."""
-    from .residual import peer_blocker
-
-    error = None if eligible else "incompatible draft norms or reductions"
-    if reason := peer_blocker(group, weight.device, error):
+    error = "incompatible draft norms or reductions"
+    error = graph_input_error() if eligible else error
+    if reason := peer.blocker(group, weight.device, error):
         return reason
     return DraftBlock(group, weight, eps, gate)

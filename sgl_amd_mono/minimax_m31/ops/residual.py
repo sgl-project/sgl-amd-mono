@@ -7,7 +7,6 @@
 """The two TP4 decode reductions, each fused with the residual add and Gemma RMSNorm."""
 
 import contextlib
-import ctypes
 import functools
 
 import torch
@@ -16,7 +15,7 @@ import torch.distributed as dist
 from sgl_amd_mono.common.operators import lookup
 
 from . import ipc, peer, residual_kernel
-from .compiled import available, run_compiled
+from .compiled import run_compiled
 from .device import H
 from .ipc import allocation_handle, open_mem_handle
 from .mxfp8_linear import _f32_bits, _out_or_empty, code_tile_rows_for
@@ -151,33 +150,10 @@ def _slot_kernel(rows, owned):
     return _small_slots(rows <= 14, rows >= 29, rows <= 96, 29 <= rows <= 64)
 
 
-def check_ipc(device):
-    """Verify the device, stream and allocator before entering a collective."""
-    device = torch.device(device)
-    if device.type != "cuda":
-        raise ValueError("HIP IPC requires a CUDA device on ROCm")
-    selected = torch.cuda.current_device()
-    if device.index is not None and device.index != selected:
-        raise ValueError("select the requested device before initializing TP4 IPC")
-    stream = torch.cuda.Stream(device=device)
-    stream.synchronize()
-    lib = ipc.ipc_runtime()
-    current = ctypes.c_int(-1)
-    if (
-        lib.hipGetDevice(ctypes.byref(current))
-        or current.value != selected
-        or lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
-    ):
-        raise RuntimeError("TP4 IPC device or stream mismatch")
-    sample = torch.empty((320, 6144), dtype=torch.bfloat16, device=device)
-    ipc.allocation_handle(sample.data_ptr())
-
-
 class ArNormComm(GraphInputs):
     def __init__(self, rank: int, group, device: torch.device):
         super().__init__(rank, group, device)
-        buffer = peer.allocate_guarded(residual_kernel.BUF_BYTES)
-        self.bufs = peer.share(buffer, rank, group, peer.PREFIX)
+        (self.bufs,) = peer.share(rank, group, guarded=[residual_kernel.BUF_BYTES])
         flags = torch.as_tensor(
             ipc.DeviceBytes(self.bufs[rank], residual_kernel.FLAG_BYTES), device=device
         )
@@ -208,12 +184,12 @@ class SlotsArNormComm:
 
     def __init__(self, rank: int, group, device: torch.device):
         self.rank, self.group, self.device = rank, group, device
-        buffer = peer.allocate_guarded(
+        size = (
             residual_kernel.SLOTS4_ONESHOT_BUF_BYTES
             + peer.PREFIX
             + residual_kernel.SLOTS4_STM_BUF_BYTES
         )
-        self.bufs = peer.share(buffer, rank, group, peer.PREFIX)
+        (self.bufs,) = peer.share(rank, group, guarded=[size])
         self.stream_bufs = [
             b + residual_kernel.SLOTS4_ONESHOT_BUF_BYTES + peer.PREFIX
             for b in self.bufs
@@ -407,14 +383,15 @@ class StagedArNormComm:
     def __init__(self, rank: int, group, device: torch.device):
         self.rank, self.group, self.device = rank, group, device
         self._inplace = None
-        self.bufs, self.stream_bufs, self.bufs8, self.register_bufs = (
-            peer.share(peer.allocate_guarded(size), rank, group, peer.PREFIX)
-            for size in (
+        self.bufs, self.stream_bufs, self.bufs8, self.register_bufs = peer.share(
+            rank,
+            group,
+            guarded=(
                 residual_kernel.ONESHOT_BUF_BYTES,
                 residual_kernel.STM_BUF_BYTES,
                 residual_kernel.MXFP8_ONESHOT_BUF_BYTES,
                 residual_kernel.REGISTER_BUF_BYTES,
-            )
+            ),
         )
         self.register_counts = torch.zeros(
             residual_kernel.REG_MAX_ROWS, dtype=torch.int32, device=device
@@ -906,24 +883,15 @@ class StagedArNormComm:
 # Prepare both MiniMax TP4 decode reductions for graph replay.
 
 
-def _expandable_segments() -> bool:
-    """PyTorch's allocator hands out expandable segments (no ``hipIpcGetMemHandle`` on them, and the graph inputs are
-    shared by IPC handle). The loaded weights already hold segments to read this from."""
-    return any(s["is_expandable"] for s in torch.cuda.memory_snapshot())
-
-
-@functools.cache
-def unsupported_reason(world_size: int, hidden_size: int = 6144) -> str | None:
-    """None when this process can run the communicators, else why not: 4 ranks, hidden 6144, gfx950 with FlyDSL,
-    IPC-shareable graph inputs."""
-    if world_size != 4:
-        return f"needs 4 ranks (got {world_size})"
-    if hidden_size != 6144:
-        return f"needs hidden size 6144 (got {hidden_size})"
-    if not available():
-        return "needs gfx950 with FlyDSL"
-    if _expandable_segments():
+def graph_input_error() -> str | None:
+    """Why the peers can't map PyTorch's memory, which holds the graph inputs. The loaded
+    weights already hold segments to read this from."""
+    if any(s["is_expandable"] for s in torch.cuda.memory_snapshot()):
         return "not with PyTorch expandable segments (graph inputs are shared by IPC handle)"
+    try:
+        allocation_handle(torch.empty((320, 6144), device="cuda").data_ptr())
+    except RuntimeError as exc:
+        return str(exc)
     return None
 
 
@@ -1031,29 +999,6 @@ class DecoderArNorm:
         self.staged.close()
 
 
-def peer_blocker(group, device, local_error=None):
-    """Reach the same decision on every peer before opening any mappings."""
-
-    if dist.get_world_size(group) != 4:
-        return "the residual reduction requires four ranks"
-    local_error = local_error or unsupported_reason(4)
-    rank = dist.get_rank(group)
-    peers = exchange(device.index, rank, group)
-    try:
-        if len(set(peers)) != 4 or not all(
-            torch.cuda.can_device_access_peer(device.index, other)
-            for other in peers
-            if other != device.index
-        ):
-            return_reason = "expected four peer-accessible devices"
-        else:
-            check_ipc(device)
-            return_reason = local_error
-    except (RuntimeError, OSError, ValueError) as exc:
-        return_reason = str(exc)
-    return next((r for r in exchange(return_reason, rank, group) if r), None)
-
-
 def prepare(group, weight, eps, moe, *, local_error=None):
     """Reduce the four partials, add the residual and apply Gemma RMSNorm.
 
@@ -1063,7 +1008,8 @@ def prepare(group, weight, eps, moe, *, local_error=None):
     test_minimax_m31_residual.py checks the outputs and the residual exactly
     on rows of one magnitude."""
 
-    if reason := peer_blocker(group, weight.device, local_error):
+    error = local_error or graph_input_error()
+    if reason := peer.blocker(group, weight.device, error):
         return reason
     return DecoderArNorm(
         dist.get_rank(group), group, weight.device, weight, eps, moe=moe.weights

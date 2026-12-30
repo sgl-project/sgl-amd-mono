@@ -87,10 +87,7 @@ class IndexExchange:
             2 * WORLD * MAX_ROWS * verify_index_kernel.D,
             verify_index_kernel.FLAG_BYTES + peer.GUARD_BYTES,
         )
-        self.scores, self.queries, self.flags = (
-            peer.share(ipc.allocate_shared_buffer_and_handle(size), self.rank, group)
-            for size in sizes
-        )
+        self.scores, self.queries, self.flags = peer.share(self.rank, group, *sizes)
         flags = torch.as_tensor(
             ipc.DeviceBytes(self.flags[self.rank], verify_index_kernel.FLAG_BYTES),
             device=device,
@@ -326,8 +323,6 @@ def prepare(group, device, bound, draft_rows, attention):
         return "index scoring requires 4 ranks and 4 or 8 draft rows"
     if not 0 < bound <= 2 * _WINDOW * _PAGE:
         return f"index bound must be 1..{2 * _WINDOW * _PAGE} tokens"
-    from .residual import peer_blocker
-
-    if reason := peer_blocker(group, device):
+    if reason := peer.blocker(group, device):
         return reason
     return IndexPool(group, device, bound, draft_rows, attention)

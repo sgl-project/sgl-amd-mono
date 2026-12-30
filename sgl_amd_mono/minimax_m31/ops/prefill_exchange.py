@@ -314,17 +314,23 @@ class SdmaPush:
             self.offsets.append(off)
             off += _round_up(n, REGION_ALIGN)
         self.region_bytes = list(region_bytes)
-        ptr, handle, self.pool = ipc.allocate_pool(max(off, REGION_ALIGN), device)
+        pool_bytes = max(off, REGION_ALIGN)
         nflags = _round_up(len(self.offsets) * WORLD * FLAG_STRIDE, 4096)
-        flags = ipc.allocate_shared_buffer_and_handle(nflags + peer.GUARD_BYTES)
         # the sequence words the flag copies read (uncached: a stream write must reach HBM before an engine reads it)
-        self.seq_words, _ = ipc.allocate_shared_buffer_and_handle(RING * 8)
         with torch.cuda.device(device):
-            self.pool_ptrs = peer.share((ptr, handle), rank, cpu_group)
-        self.flag_ptrs = peer.share(flags, rank, cpu_group)
+            self.pool_ptrs, self.flag_ptrs, self.seq_ptrs = peer.share(
+                rank,
+                cpu_group,
+                nflags + peer.GUARD_BYTES,
+                RING * 8,
+                pools=[pool_bytes],
+            )
+        self.pool = torch.as_tensor(
+            ipc.DeviceBytes(self.pool_ptrs[rank], pool_bytes), device=device
+        )
         self.group = cpu_group
         peer.prepare(rank, self.flag_ptrs, device, nflags)
-        self.guard = flags[0] + nflags
+        self.guard = self.flag_ptrs[rank] + nflags
         agents = gpu_agents()
         self.agents = [
             agents[key] for key in exchange(pci_key(device), rank, cpu_group)
@@ -335,7 +341,7 @@ class SdmaPush:
             else PREFERRED_ENGINES
         )
         self.engines = self._pick_engines()
-        self.ring = [_Slot(self.seq_words + i * 8) for i in range(RING)]
+        self.ring = [_Slot(self.seq_ptrs[rank] + i * 8) for i in range(RING)]
         self.pushes = 0
         self.seq = [0] * len(self.offsets)
         self._held: list[tuple] = []
@@ -527,7 +533,14 @@ class SdmaPush:
             return
         self.drain()
         self.pool = None
-        peer.release(self.rank, self.group, self.device, self.pool_ptrs, self.flag_ptrs)
+        peer.release(
+            self.rank,
+            self.group,
+            self.device,
+            self.pool_ptrs,
+            self.flag_ptrs,
+            self.seq_ptrs,
+        )
         destroy = self._hsa.hsa_signal_destroy
         destroy.argtypes = [Signal]
         failures = [
@@ -537,13 +550,8 @@ class SdmaPush:
             if (rc := destroy(signal))
         ]
         self.ring.clear()
-        hip = ipc.load_hip_runtime()
-        hip.hipFree.argtypes = [ctypes.c_void_p]
-        rc = hip.hipFree(self.seq_words)
-        if rc or failures:
-            raise RuntimeError(
-                f"SDMA teardown failed: hipFree={rc}, signals={failures}"
-            )
+        if failures:
+            raise RuntimeError(f"SDMA teardown failed: signals={failures}")
 
 
 # The sequence-parallel attention phase's unpacking all-to-all, as a per-phase-stream communicator: the packed
@@ -767,10 +775,9 @@ class SlotsReduceScatterComm:
         )
         self.counter = torch.zeros(1, dtype=torch.int32, device=self.device)
         # the stage + pull launch's per-chunk flags (uncached, zeroed, mapped by the peers)
-        flags = ipc.allocate_shared_buffer_and_handle(
-            STAGE_PULL_FLAG_BYTES + peer.GUARD_BYTES
+        (self.chunk_flags,) = peer.share(
+            rank, cpu_group, STAGE_PULL_FLAG_BYTES + peer.GUARD_BYTES
         )
-        self.chunk_flags = peer.share(flags, rank, cpu_group)
         peer.prepare(rank, self.chunk_flags, self.device, STAGE_PULL_FLAG_BYTES)
         torch.cuda.synchronize(self.device)
         dist.barrier(group=cpu_group)
@@ -2135,35 +2142,15 @@ class SdmaSeqParallelHandoffs:
 
 def _runtime_error(group, device, paired):
     """Check all ranks before allocating shared buffers or waiting on peers."""
-    import ctypes
-    import os
 
-    def address(symbol):
-        return ctypes.cast(symbol, ctypes.c_void_p).value
+    def hsa_init(lib):
+        return ctypes.cast(lib.hsa_init, ctypes.c_void_p).value
 
     error = None
     try:
-        torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
-        handles = [ipc.ipc_runtime()]
-        if paired:
-            handles.append(hip())
-            if address(hsa().hsa_init) != address(torch_lib.hsa_init):
-                raise RuntimeError("SDMA and PyTorch selected different HSA runtimes")
-
-        stream = torch.cuda.Stream(device=device)
-        stream.synchronize()
-        for lib in handles:
-            # Ordinal alone can match even with the wrong runtime on device 0.
-            if address(lib.hipGetDevice) != address(torch_lib.hipGetDevice):
-                raise RuntimeError("IPC and PyTorch selected different HIP runtimes")
-            ordinal = ctypes.c_int(-1)
-            rc = lib.hipGetDevice(ctypes.byref(ordinal))
-            stream_rc = lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
-            if rc or ordinal.value != device.index or stream_rc:
-                raise RuntimeError(
-                    f"HIP IPC verification failed {rc=} {stream_rc=} "
-                    f"ordinal={ordinal.value} expected={device.index}"
-                )
+        peer.check_device(device)
+        if paired and hsa_init(hsa()) != hsa_init(load_hip_runtime()):
+            raise RuntimeError("SDMA and PyTorch selected different HSA runtimes")
     except Exception as exc:
         error = repr(exc)
     errors = exchange(error, dist.get_rank(group), group)

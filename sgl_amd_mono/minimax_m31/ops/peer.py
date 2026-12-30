@@ -11,9 +11,12 @@ import ctypes
 
 import torch
 
+from .compiled import available
 from .ipc import (
     DeviceBytes,
+    allocate_pool,
     allocate_shared_buffer_and_handle,
+    ipc_runtime,
     load_hip_runtime,
     open_mem_handle,
 )
@@ -43,37 +46,91 @@ def agree(error, rank: int, group) -> None:
     """Raise on every rank if one of them has an error, so none waits for it."""
     errors = exchange(error, rank, group)
     if any(errors):
-        raise RuntimeError(f"mapping peer memory failed, by rank: {errors}")
+        raise RuntimeError(f"sharing peer memory failed, by rank: {errors}")
 
 
-def share(buffer, rank: int, group, offset: int = 0) -> list[int]:
-    """Every rank's address of ``buffer``, this rank's (address, IPC handle), mapped on
-    the current device. ``offset`` is where the address starts in its allocation. If a
-    mapping fails on one rank, every rank closes its own and raises."""
-    address, handle = buffer
-    handles = exchange(handle, rank, group)
-    addresses, error = [], None
+def share(rank: int, group, *sizes: int, pools=(), guarded=()) -> list[list[int]]:
+    """Allocate buffers of these byte sizes on every rank and map the peers' copies on
+    the current device. Returns the four addresses of each: ``pools`` (coarse-grained),
+    then ``sizes`` (uncached), then ``guarded`` (uncached, with a guard before the
+    address). If one rank fails, every rank frees what it has and raises."""
+    import torch.distributed as dist
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    offsets = [0] * (len(pools) + len(sizes)) + [PREFIX] * len(guarded)
+    owned, opened, error = [], [], None
     try:
-        for peer, raw in enumerate(handles):
-            addresses.append(address if peer == rank else open_mem_handle(raw) + offset)
-    except (RuntimeError, ValueError) as exc:
+        for size in pools:
+            owned.append(allocate_pool(size, device)[:2])
+        for size in (*sizes, *(size + PREFIX for size in guarded)):
+            owned.append(allocate_shared_buffer_and_handle(size))
+    except RuntimeError as exc:
         error = str(exc)
     try:
         agree(error, rank, group)
+        tables = [[base + off] * 4 for (base, _), off in zip(owned, offsets)]
+        handles = exchange([handle for _, handle in owned], rank, group)
+        try:
+            for peer in (peer for peer in range(4) if peer != rank):
+                for table, raw, offset in zip(tables, handles[peer], offsets):
+                    opened.append(open_mem_handle(raw))
+                    table[peer] = opened[-1] + offset
+        except (RuntimeError, ValueError) as exc:
+            error = str(exc)
+        agree(error, rank, group)
     except RuntimeError:
-        close = load_hip_runtime().hipIpcCloseMemHandle
-        for peer, ptr in enumerate(addresses):
-            if peer != rank:
-                close(ctypes.c_void_p(ptr - offset))
+        hip = load_hip_runtime()
+        for ptr in opened:
+            hip.hipIpcCloseMemHandle(ctypes.c_void_p(ptr))
+        dist.barrier(group=group)  # no rank frees a buffer that a peer still maps
+        for base, _ in owned:
+            hip.hipFree(ctypes.c_void_p(base))
         raise
-    return addresses
+    return tables
 
 
-def allocate_guarded(nbytes):
-    """Return the flag base, with an IPC-visible guard just before it."""
+def check_device(device) -> None:
+    """Verify the device and stream before entering a collective."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("HIP IPC requires a CUDA device on ROCm")
+    selected = torch.cuda.current_device()
+    if device.index is not None and device.index != selected:
+        raise ValueError("select the requested device before initializing TP4 IPC")
+    stream = torch.cuda.Stream(device=device)
+    stream.synchronize()
+    lib = ipc_runtime()
+    current = ctypes.c_int(-1)
+    if (
+        lib.hipGetDevice(ctypes.byref(current))
+        or current.value != selected
+        or lib.hipStreamQuery(ctypes.c_void_p(stream.cuda_stream))
+    ):
+        raise RuntimeError("TP4 IPC device or stream mismatch")
 
-    address, handle = allocate_shared_buffer_and_handle(nbytes + PREFIX)
-    return address + PREFIX, handle
+
+def blocker(group, device, local_error=None) -> str | None:
+    """Reach the same decision on every peer before opening any mappings."""
+    import torch.distributed as dist
+
+    if dist.get_world_size(group) != 4:
+        return "peer memory requires four ranks"
+    if local_error is None and not available():
+        local_error = "needs gfx950 with FlyDSL"
+    rank = dist.get_rank(group)
+    peers = exchange(device.index, rank, group)
+    try:
+        if len(set(peers)) != 4 or not all(
+            torch.cuda.can_device_access_peer(device.index, other)
+            for other in peers
+            if other != device.index
+        ):
+            local_error = "expected four peer-accessible devices"
+        else:
+            check_device(device)
+    except (RuntimeError, OSError, ValueError) as exc:
+        local_error = str(exc)
+    return next((r for r in exchange(local_error, rank, group) if r), None)
 
 
 def prepare(rank, pointers, device, offset):

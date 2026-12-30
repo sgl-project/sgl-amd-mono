@@ -41,12 +41,11 @@ class OwnerExchange:
         self.device = self.counter.device
         self.closed = False
         with torch.cuda.device(self.device):
-            slots = ipc.allocate_shared_buffer_and_handle(2 * slot_bytes)
-            flags = ipc.allocate_shared_buffer_and_handle(FLAG_BYTES + peer.GUARD_BYTES)
-            self.ptrs = peer.share(slots, rank, group)
-            self.flags = peer.share(flags, rank, group)
+            self.ptrs, self.flags = peer.share(
+                rank, group, 2 * slot_bytes, FLAG_BYTES + peer.GUARD_BYTES
+            )
             self.pool = torch.as_tensor(
-                ipc.DeviceBytes(slots[0], 2 * slot_bytes), device=self.device
+                ipc.DeviceBytes(self.ptrs[rank], 2 * slot_bytes), device=self.device
             )
             peer.prepare(rank, self.flags, self.device, FLAG_BYTES)
         torch.cuda.synchronize(self.device)

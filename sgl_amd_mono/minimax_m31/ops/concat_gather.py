@@ -15,7 +15,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 
 from . import device as dev
-from . import ipc, peer
+from . import peer
 from .compiled import run_compiled
 from .device import _gptr
 
@@ -229,8 +229,7 @@ class ConcatLinearComm:
         self.linear, self.rank, self.group = linear, rank, group
         self.device = linear._packed.device
         self.slot_bytes = MAX_ROWS * OUT * 2
-        buffer = ipc.allocate_shared_buffer_and_handle(DATA_OFF + 2 * self.slot_bytes)
-        self.bufs = peer.share(buffer, rank, group)
+        (self.bufs,) = peer.share(rank, group, DATA_OFF + 2 * self.slot_bytes)
         peer.prepare(rank, self.bufs, self.device, 16)
         self.counts = torch.zeros(256, dtype=torch.int32, device=self.device)
         self.call = 0

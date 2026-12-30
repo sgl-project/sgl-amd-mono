@@ -81,29 +81,55 @@ def test_guarded_tables_preserve_base_and_close_peers_before_owner(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("step", ["allocate", "map"])
 @pytest.mark.parametrize("failing", [1, 3])
-def test_failed_mapping_raises_on_every_rank_and_closes_the_rest(monkeypatch, failing):
-    handles, base = [b"0", b"1", b"2", b"3"], 4096
-    errors = [None] * 4
-    errors[failing] = "hipIpcOpenMemHandle failed: 1"
+def test_failed_sharing_raises_on_every_rank_and_frees_it_all(
+    monkeypatch, step, failing
+):
+    import torch
+    import torch.distributed as dist
+
+    # Rank 1 runs here and shares two buffers. Its second allocation or its third
+    # mapping fails, or rank 3 reports that one of its own did.
+    base, failed_here = 4096, failing == 1
+    steps, allocated = ["allocate", "handles", "map"], []
 
     def exchange(obj, rank, group):
-        # the handles first, then the outcome. Rank 1 runs here.
-        if isinstance(obj, bytes):
-            return handles
-        assert (obj is not None) == (failing == 1)
-        return errors
+        now = steps.pop(0)
+        if now == "handles":
+            return [[b"%d%d" % (peer, i) for i in range(2)] for peer in range(4)]
+        assert (obj is not None) == (now == step and failed_here)
+        return [None] * failing + ["out of memory" if now == step else None]
+
+    def allocate(size):
+        if step == "allocate" and failed_here and allocated:
+            raise RuntimeError("out of memory")
+        allocated.append(size)
+        return len(allocated) * base, b"own"
 
     def open_mem_handle(raw):
-        if failing == 1 and raw == b"3":
-            raise RuntimeError(errors[1])
-        return (int(raw) + 1) * base
+        if step == "map" and failed_here and raw == b"20":
+            raise RuntimeError("out of memory")
+        return (10 + int(raw)) * base
 
     hip = Mock()
     monkeypatch.setattr(peer, "exchange", exchange)
+    monkeypatch.setattr(peer, "allocate_shared_buffer_and_handle", allocate)
     monkeypatch.setattr(peer, "open_mem_handle", open_mem_handle)
     monkeypatch.setattr(peer, "load_hip_runtime", lambda: hip)
-    with pytest.raises(RuntimeError, match="hipIpcOpenMemHandle failed"):
-        peer.share((2 * base + peer.PREFIX, b"1"), 1, "gloo", peer.PREFIX)
-    closed = [c.args[0].value for c in hip.hipIpcCloseMemHandle.call_args_list]
-    assert closed == [base, 3 * base] + ([] if failing == 1 else [4 * base])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(dist, "barrier", hip.barrier)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        peer.share(1, "gloo", 64, guarded=[64])
+
+    if step == "allocate":
+        closed, freed = [], [1] if failed_here else [1, 2]
+    else:
+        # Handles 00 and 01, then 20 and 21, then 30 and 31.
+        closed = [10, 11] if failed_here else [10, 11, 30, 31, 40, 41]
+        freed = [1, 2]
+    calls = [(c[0], c.args[0].value // base) for c in hip.mock_calls if c.args]
+    assert calls == [("hipIpcCloseMemHandle", n) for n in closed] + [
+        ("hipFree", n) for n in freed
+    ]
+    assert hip.mock_calls[len(closed)] == call.barrier(group="gloo")
