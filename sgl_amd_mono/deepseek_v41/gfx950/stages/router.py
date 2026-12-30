@@ -28,9 +28,8 @@ def _k0s(part, lane, wave):
     ]
 
 
-def router_weight_loads(w, task, part, lane, wave, w_cm=0):
-    """Issue a router tile's weight loads (``w_cm``: their cache policy)."""
-    row = task * ROWS + lane % 16
+def router_weight_loads(w, row, part, lane, wave, w_cm=0):
+    """Issue a router tile's weight loads at expert row ``row`` (``w_cm``: their cache policy)."""
     return [
         fx.Vector(
             bo.buffer_load(

@@ -54,10 +54,12 @@ from .gemv import (
     gemv_mfmas,
     rows_loads,
     rows_store,
+    stage_scales3,
     words_loads,
     words_store,
 )
 from .plan import (
+    COPIES,
     DATA,
     HALF,
     HEAD_DIM,
@@ -66,9 +68,13 @@ from .plan import (
     NOPE,
     ROPE,
     ROWS,
+    TOPK,
+    WINDOW,
     WOA_ROWS,
     Dims,
     cdiv,
+    flag_copy,
+    flag_stride,
     tile_rows,
     token_tiles,
 )
@@ -90,6 +96,7 @@ class BackBuild(msgspec.Struct, frozen=True):
     ratio: int  # 0: window only; 1 / 2: top-k over a compressed cache
     timeline: bool = False
     shuffled: bool = False  # wo_b in aiter's (16, 16) preshuffle (wo_a stays row-major)
+    window: int = WINDOW  # a window-only layer's keys at most (the DSpark draft's: 192)
 
 
 def plus(t0, v):
@@ -114,11 +121,15 @@ def p_row(d: Dims, s: int) -> int:
 
 
 @flyc.jit
-def publish(c, region, i):
-    """This CTA's stores visible device-wide, then the flag pair (region, i)."""
+def publish(c, region, i, stride=None):
+    """This CTA's stores visible device-wide, then the flag pair (region, i); with
+    ``stride``: each of its copies, a thread each (``plan.COPIES``)."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if c["tid"] == 0:
+    if const_expr(stride is not None):
+        if c["tid"] < COPIES:
+            c["mb"].put(region, c["tid"] * stride + i, fx.Int32(1))
+    elif c["tid"] == 0:
         c["mb"].put(region, i, fx.Int32(1))
 
 
@@ -134,14 +145,46 @@ def await_flags(c, region, n, index):
 # ---------------------------------------------------------------- keys
 
 
+@flyc.jit
+def raw_kv_len(c, t):
+    """Token t's key count from the step's own top-k and window inputs (an index
+    source, whose top-k came after K1: K2 resolves its keys in place)."""
+    a = c["args"]
+    live = ld_i32(a["slot"], a["slot_words"] * t) >= 0
+    nswa = live.select(fx.min(ld_i32(a["swa_lens"], t), fx.Int32(WINDOW)), fx.Int32(0))
+    ntopk = live.select(fx.min(ld_i32(a["topk_lens"], t), fx.Int32(TOPK)), fx.Int32(0))
+    return ntopk + nswa
+
+
+@flyc.jit
+def raw_key(c, t, k):
+    """``stage_kt``'s table entry for token t's key k, resolved in place: slot | 1 << 31
+    for a compressed row, a window slot otherwise, -1 for none."""
+    a = c["args"]
+    live = ld_i32(a["slot"], a["slot_words"] * t) >= 0
+    nswa = live.select(fx.min(ld_i32(a["swa_lens"], t), fx.Int32(WINDOW)), fx.Int32(0))
+    ntopk = live.select(fx.min(ld_i32(a["topk_lens"], t), fx.Int32(TOPK)), fx.Int32(0))
+    kv_len = ntopk + nswa
+    sidx = fx.min(fx.max(k - ntopk, 0), WINDOW - 1)
+    s_slot = ld_i32(a["swa_idx"], t * WINDOW + sidx)
+    val = ((k < kv_len) & (s_slot >= 0)).select(s_slot, fx.Int32(-1))
+    local = ld_i32(a["topk"], t * TOPK + fx.min(k, TOPK - 1))
+    c_val = (local >= 0).select(local | fx.Int32(-2147483648), fx.Int32(-1))
+    return (k < ntopk).select(c_val, val)
+
+
 def key_rec(c, t, k):
-    """(data address, scale address, valid) of token t's key k from K1's key
-    table: slot | 1 << 31 for a compressed row, a window slot otherwise, -1 for
-    none (it reads a zero record: its scores are masked, its values zeros)."""
+    """(data address, scale address, valid) of token t's key k: slot | 1 << 31 for a
+    compressed row, a window slot otherwise, -1 for none (it reads a zero record: its
+    scores are masked, its values zeros). An index source resolves its keys from the
+    step's top-k and window inputs (no table K2 has to build first)."""
     a, ratio = c["args"], c["ratio"]
-    # a table this launch wrote (``krdy``: an index source's) is read past the CU's cache
-    cm = CM_DEV if const_expr("krdy" in c) else 0
-    val = ld_i32(a["kt"], t * KEYS + fx.min(fx.max(k, 0), KEYS - 1), cm)
+    # a table this launch wrote is read past the CU's cache
+    cm = CM_DEV if const_expr("raw_keys" in c) else 0
+    if const_expr("raw_keys" in c):
+        val = raw_key(c, t, fx.min(fx.max(k, 0), KEYS - 1))
+    else:
+        val = ld_i32(a["kt"], t * KEYS + fx.min(fx.max(k, 0), KEYS - 1), cm)
     ok = val != fx.Int32(-1)
     slot = ok.select(val & fx.Int32(0x7FFFFFFF), fx.Int32(0))
     if const_expr(ratio > 0):
@@ -178,6 +221,32 @@ def _fp8_pair_f32(word, scale, hi):
 # ---------------------------------------------------------------- split
 
 
+def split_q_loads(c, t, d, live=None):
+    """Token t's q rows as the split's chunks take them: four 16 B words a thread.
+    ``live``: a chunk past a window-only layer's keys reads through a zero-size
+    buffer (no traffic), so a dead chunk costs no q load."""
+    qrow = d.heads * HEAD_DIM // 8
+    if const_expr(live is None):
+        r_q = rsrc(c["args"]["q"])
+    else:
+        nb = live.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+        r_q = rsrc(c["args"]["q"], nb)
+    out = []
+    for i in range_constexpr(cdiv(qrow, THREADS)):
+        u = fresh(c["tid"]) + THREADS * i
+        out.append(
+            fx.Vector(
+                bo.buffer_load(
+                    r_q,
+                    (t * d.q_rows) // 2 + fx.min(u, qrow - 1) * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+        )
+    return out
+
+
 @flyc.jit
 def stage_split(c, unit):
     """Flash-decoding over chunk ``unit % nchunk`` of token ``unit // nchunk``,
@@ -200,39 +269,50 @@ def stage_split(c, unit):
     g = lane // 16
     r16 = lane % 16
     k0 = ch * ck
-    # q does not depend on the key table: in flight before an index source's wait
     qrow = d.heads * HEAD_DIM // 8
-    qv = []
-    for i in range_constexpr(cdiv(qrow, THREADS)):
-        u = fresh(tid) + THREADS * i
-        qv.append(
-            fx.Vector(
-                bo.buffer_load(
-                    rsrc(a["q"]),
-                    (t * d.q_rows) // 2 + fx.min(u, qrow - 1) * 4,
-                    vec_width=4,
-                    dtype=T.i32,
-                )
-            )
-        )
-    if const_expr("krdy" in c):
-        # an index source's table: this launch builds it after the indexer ran
-        await_flags(c, c["krdy"], 1, lambda u: t)
-    # kv_len and this lane's key load together: the table holds -1 past a token's keys
-    kv_len = ld_i32(a["klen"], t, CM_DEV if const_expr("krdy" in c) else 0)
+    # the key table's indirection is two dependent loads: issue its first leg before
+    # the q rows so the record's address is ready when the q loads are in flight
     key = k0 + kt * 16 + r16
     data, sc, okv = key_rec(c, t, key)
+    if const_expr("raw_keys" in c):
+        # an index source: its keys resolve from the step's top-k and window inputs
+        kv_len = raw_kv_len(c, t)
+        qv = split_q_loads(c, t, d)
+    else:
+        # a window-only layer's chunks past its window read no q (zero-size buffer)
+        kv_len = ld_i32(a["klen"], t)
+        qv = split_q_loads(c, t, d, live=k0 < kv_len)
     if k0 < kv_len:
         # lane g's 16 B slices: e4m3 dims 64 c + 16 g .., bf16 rope dims 32 c + 8 g ..
-        scw = global_load(sc, words=2)
-        nope = [
-            global_load(data + fx.Int64(64 * c4 + 16 * g), words=4)
-            for c4 in range(NOPE // 64)
-        ]
-        rope = [
-            global_load(data + fx.Int64(NOPE + (cc * 32 + 8 * g) * 2), words=4)
-            for cc in range(ROPE // 32)
-        ]
+        # group 1's keys are the same rows group 0 stores to ``raw``; on the S6
+        # shapes it reads them back after the barrier instead of issuing the same
+        # global loads again. Larger shapes have the CTAs to spare and keep the
+        # original load path (their T0 draw is sensitive to the added LDS traffic).
+        rawb = sl["raw"] + (kt * 16 + r16) * (REC // 4)
+        if const_expr(s <= 6):
+            scw = fx.Vector.filled(2, 0, fx.Int32)
+            nope = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(NOPE // 64)]
+            rope = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(ROPE // 32)]
+            if hgi == 0:
+                scw = global_load(sc, words=2)
+                nope = [
+                    global_load(data + fx.Int64(64 * c4 + 16 * g), words=4)
+                    for c4 in range(NOPE // 64)
+                ]
+                rope = [
+                    global_load(data + fx.Int64(NOPE + (cc * 32 + 8 * g) * 2), words=4)
+                    for cc in range(ROPE // 32)
+                ]
+        else:
+            scw = global_load(sc, words=2)
+            nope = [
+                global_load(data + fx.Int64(64 * c4 + 16 * g), words=4)
+                for c4 in range(NOPE // 64)
+            ]
+            rope = [
+                global_load(data + fx.Int64(NOPE + (cc * 32 + 8 * g) * 2), words=4)
+                for cc in range(ROPE // 32)
+            ]
         for i in range_constexpr(cdiv(qrow, THREADS)):
             u = fresh(tid) + THREADS * i
             if u < qrow:
@@ -244,7 +324,6 @@ def stage_split(c, unit):
                 )
         # the raw rows to LDS for the PV: every head group loaded the same keys, group 0 stores
         if hgi == 0:
-            rawb = sl["raw"] + (kt * 16 + r16) * (REC // 4)
             for c4 in range_constexpr(NOPE // 64):
                 fx.ptr_store(nope[c4], rawb + (64 * c4 + 16 * g) // 4)
             for cc in range_constexpr(ROPE // 32):
@@ -252,6 +331,25 @@ def stage_split(c, unit):
             if g == 0:
                 fx.ptr_store(scw, rawb + DATA // 4)
         gpu.barrier()
+        if const_expr(s <= 6):
+            if hgi != 0:
+                scw = fx.ptr_load(
+                    rawb + DATA // 4, result_type=fx.Vector.make_type(2, fx.Int32)
+                )
+                nope = [
+                    fx.ptr_load(
+                        rawb + (64 * c4 + 16 * g) // 4,
+                        result_type=fx.Vector.make_type(4, fx.Int32),
+                    )
+                    for c4 in range_constexpr(NOPE // 64)
+                ]
+                rope = [
+                    fx.ptr_load(
+                        rawb + (NOPE + (cc * 32 + 8 * g) * 2) // 4,
+                        result_type=fx.Vector.make_type(4, fx.Int32),
+                    )
+                    for cc in range_constexpr(ROPE // 32)
+                ]
         stamp(c, 5)
         # QK: MFMA K chunk 2 c + h is nope dims 64 c + 16 g + 8 h .., q read in the same order
         scale = a["qk_scale"].bitcast(fx.Float32)
@@ -386,7 +484,11 @@ def stage_split(c, unit):
                         )
                     )
         stamp(c, 6)
-        # partial[t][ch][head][dim] bf16: lane (r16, g) owns 32 contiguous B, dims 64 w + 16 g ..
+        # partial[t][ch][head][dim] bf16: lane (r16, g) holds C rows 4 g + i ->
+        # dims 64 w + 16 g + 4 i + dt of head ht2 * 16 + r16. Store whole 64 B
+        # sectors: store j of lane g takes dims 32 j + 8 g .. from lane
+        # 2 j + g // 2 of its row (its words 4 (g % 2) ..).
+        odd = (g % 2) == 1
         for ht2 in range_constexpr(d.head_tiles):
             hh = ht2 * HEAD_TILE + r16
             words = []
@@ -396,15 +498,22 @@ def stage_split(c, unit):
                 )
                 w2 = v4.to(fx.BFloat16).bitcast(fx.Int32)
                 words += [w2[0], w2[1]]
-            off = (((t * nchunk + ch) * d.heads + hh) * HEAD_DIM + dbase + 16 * g) // 2
-            for hlf in range_constexpr(2):
+            row = ((t * nchunk + ch) * d.heads + hh) * HEAD_DIM + dbase
+            for j in range_constexpr(2):
+                src = r16 + 16 * (2 * j + g // 2)
+                out = [
+                    odd.select(
+                        lane_gather(words[4 + e], src), lane_gather(words[e], src)
+                    )
+                    for e in range(4)
+                ]
                 bo.buffer_store(
-                    fx.Vector.from_elements(words[4 * hlf : 4 * hlf + 4], fx.Int32),
+                    fx.Vector.from_elements(out, fx.Int32),
                     rsrc(c["part"]),
-                    off + 4 * hlf,
+                    (row + 32 * j + 8 * g) // 2,
                     cache_modifier=CM_DEV,
                 )
-        publish(c, c["srdy"], t * nchunk + ch)
+        publish(c, c["srdy"], t * nchunk + ch, c["srdy_stride"])
         stamp(c, 7)
 
 
@@ -442,32 +551,44 @@ def stage_combine(c, unit):
         for i in range(4)
     ]
     # the position, sink and RoPE above do not depend on the key table
-    if const_expr("krdy" in c):
-        # an index source's key count: written by this launch, past the CU's cache
-        await_flags(c, c["krdy"], 1, lambda u: t)
-    kv_len = ld_i32(a["klen"], t, CM_DEV if const_expr("krdy" in c) else 0)
+    if const_expr("raw_keys" in c):
+        # an index source: the count from the step's inputs, not a table K2 built
+        kv_len = raw_kv_len(c, t)
+    else:
+        kv_len = ld_i32(a["klen"], t)
     nlive = (kv_len + ck - 1) // ck
-    await_flags(c, c["srdy"], nlive, lambda u: t * nchunk + u)
+    scopy = flag_copy(c["bid"], c["srdy_stride"])
+    await_flags(c, c["srdy"], nlive, lambda u: scopy + t * nchunk + u)
+    # every chunk's (max, sum) and partials issued first: they depend on nothing but
+    # their own address, and a load used inside the loop's max chain waited a round trip
+    # a chunk (the combine read 80 KB a CTA one latency at a time)
+    stvs, pvs = [], []
+    for cc in range_constexpr(nchunk):
+        stvs.append(
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(c["pstat"]),
+                    ((t * nchunk + cc) * d.heads + h) * 2,
+                    vec_width=2,
+                    dtype=T.f32,
+                )
+            )
+        )
+        pvs.append(
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(c["part"]),
+                    (((t * nchunk + cc) * d.heads + h) * HEAD_DIM + d0) // 2,
+                    vec_width=4,
+                    dtype=T.i32,
+                )
+            )
+        )
     m = fx.Float32(NEG)
     ms, ls, vs = [], [], []
     for cc in range_constexpr(nchunk):
         live = cc < nlive
-        stv = fx.Vector(
-            bo.buffer_load(
-                rsrc(c["pstat"]),
-                ((t * nchunk + cc) * d.heads + h) * 2,
-                vec_width=2,
-                dtype=T.f32,
-            )
-        )
-        pv = fx.Vector(
-            bo.buffer_load(
-                rsrc(c["part"]),
-                (((t * nchunk + cc) * d.heads + h) * HEAD_DIM + d0) // 2,
-                vec_width=4,
-                dtype=T.i32,
-            )
-        )
+        stv, pv = stvs[cc], pvs[cc]
         mc = live.select(stv[0], fx.Float32(NEG))
         ms.append(mc)
         ls.append(live.select(stv[1], fx.Float32(0.0)))
@@ -502,7 +623,7 @@ def stage_combine(c, unit):
         t * (d.q_rows // 2) + (h * HEAD_DIM + d0) // 2,
         cache_modifier=CM_DEV,
     )
-    publish(c, c["crdy"], t * hg_n + hg)
+    publish(c, c["crdy"], t * hg_n + hg, c["crdy_stride"])
 
 
 # ---------------------------------------------------------------- wo_a / wo_b
@@ -548,7 +669,7 @@ def stage_woa(c, task, acc, t0, n):
     gpu.barrier()
 
 
-def wob_loads(c, task, pred=None):
+def wob_loads(c, task, pred=None, scl=None):
     a = c["args"]
     return gemv_loads(
         c,
@@ -558,6 +679,7 @@ def wob_loads(c, task, pred=None):
         task * ROWS,
         pred=pred,
         shuffled=c["shuffled"],
+        scl=scl,
     )
 
 
@@ -578,7 +700,9 @@ def stage_wob(c, task, ops, task2, ops2, has2, t0, n, mark=False):
     o_rows = c["d"].o_rows
     a = c["args"]
     gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red, ops, rows=n)
-    gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red + RED, ops2, rows=n)
+    # 192 of 256 CTAs get one wo_b task; their second chain is all zero-size loads
+    if has2:
+        gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red + RED, ops2, rows=n)
     gpu.barrier()
     if const_expr(mark):
         stamp(c, 15)
@@ -615,7 +739,10 @@ def back_plan(key):
     """(nchunk, n_split, n_comb, COMB0, WOA0, WOB0, early_wob) of a build."""
     s, d = key.tokens, Dims(key.tp)
     ck = chunk_keys(d, s)
-    nchunk = cdiv(KEYS, ck)
+    # a window-only layer reads at most its window's keys (its top-k lengths are
+    # zero); the other chunks would be scheduled CTAs that skip every load and a
+    # combine that masks them, so only the window's chunks exist
+    nchunk = cdiv(key.window, ck) if key.ratio == 0 else cdiv(KEYS, ck)
     n_split = s * nchunk
     n_comb = s * (d.heads // COMB_HEADS)
     COMB0 = n_split % BLOCKS
@@ -647,6 +774,7 @@ def back_lds_members(s: int, d: Dims) -> dict:
         red: fx.Array[fx.Float32, 2 * RED, 16]
         xl: fx.Array[fx.Int32, rows * lds_row(d.group_k // 4), 16]
         xsl: fx.Array[fx.Int32, rows * lds_row(d.group_k // 32), 16]
+        scl: fx.Array[fx.Int32, 96, 16]  # two wo_b tasks' E8M0 words
 
     return {"split": SplitLds, "gemv": GemvLds}
 
@@ -683,9 +811,13 @@ def back_context(key, lds, args: dict, scratch, tag, layout: dict) -> dict:
         "red": gml.red.ptr,
         "xl": gml.xl.ptr,
         "xsl": gml.xsl.ptr,
+        "scl": gml.scl.ptr,
         "d": d,
         "ratio": key.ratio,
         "shuffled": key.shuffled,
+        "srdy_stride": flag_stride(s * back_plan(key)[0]),
+        "crdy_stride": flag_stride(s * (d.heads // COMB_HEADS)),
+        "ardy_stride": flag_stride(d.woa_tasks * cdiv(s, ROWS)),
         "mb": Mailbox(tag),
         "nchunk": back_plan(key)[0],
         "sl": {"q": spl.q.ptr, "raw": spl.raw.ptr, "p": spl.p.ptr, "st": spl.st.ptr},
@@ -722,27 +854,32 @@ def run_back(c, key, bid):
     woa_unit = first_task(bid, WOA0)
     has_woa = woa_unit < units
     woa_t = fx.min(woa_unit % woa_tasks, woa_tasks - 1)
+    wob_unit = first_task(bid, WOB0)
+    # a task a CTA, or two on the first ``wob_tasks - BLOCKS``: every CTA runs every
+    # token tile for those tasks, so a task's weights are read once, not once a tile
+    # (nt of the 21 MB matrix, the stage's traffic before)
+    wob_ts = [wob_unit, wob_unit + BLOCKS]
+    # the two wo_b tasks' E8M0 words once, one round (a read a step of the weight
+    # stream that is the stage's time otherwise); wo_a's bf16 GEMV reads its own
+    nb = o_rows // 128
+    stage_scales3(
+        c, a["woa_s"], a["wob_s"], 0,
+        (fx.min(wob_ts[0], wob_tasks - 1) // 2) * nb,
+        (fx.min(wob_ts[1], wob_tasks - 1) // 2) * nb,
+        0, nb, c["scl"],
+    )  # fmt: skip
     ops = bf16_gemv_loads(
         c, a["woa"], a["woa_s"], group_k, woa_t * WOA_ROWS, WOA_SPLIT_K, pred=has_woa
     )
-    wob_unit = first_task(bid, WOB0)
-    if const_expr(nt == 1):
-        # one or two wo_b tasks a CTA, every one on the step's rows
-        wob_tile = 0
-        wob_ts = [wob_unit, wob_unit + BLOCKS]
-    else:
-        # a tile a CTA (ROCm/ATOM's tile tasks): rows read once, every task's weights in flight
-        wob_tile = wob_unit % nt
-        per_tile = (BLOCKS - wob_tile + nt - 1) // nt
-        most = -(-wob_tasks // (BLOCKS // nt))
-        wob_ts = [wob_unit // nt + k * per_tile for k in range(most)]
 
     def wob_weights():
-        # one tile: the first task is every CTA's (BLOCKS < wob_tasks), unmasked
         return [
-            wob_loads(c, t)
-            if nt == 1 and k == 0
-            else wob_loads(c, fx.min(t, wob_tasks - 1), pred=t < wob_tasks)
+            wob_loads(
+                c,
+                fx.min(t, wob_tasks - 1),
+                pred=t < wob_tasks,
+                scl=c["scl"] + nb * k,
+            )
             for k, t in enumerate(wob_ts)
         ]
 
@@ -758,11 +895,12 @@ def run_back(c, key, bid):
         # wo_a on token tile ``ti`` (its first ``n_tokens`` rows' flags awaited)
         t0, n = tiles[ti]
         grp = woa_t // (woa_tasks // groups)
+        ccopy = flag_copy(c["bid"], c["crdy_stride"])
         await_flags(
             c,
             c["crdy"],
             n_tokens,
-            lambda u: (t0 + u) * (heads // COMB_HEADS) + grp,
+            lambda u: ccopy + (t0 + u) * (heads // COMB_HEADS) + grp,
         )
         stamp(c, 9)
         # the group's XO rows a K half at a time, the next half's loads in flight
@@ -784,22 +922,21 @@ def run_back(c, key, bid):
                 if woa_unit // woa_tasks == ti:
                     woa_tile(ti, tiles[ti][1])
             stamp(c, 10)
-            publish(c, c["ardy"], woa_unit)
+            publish(c, c["ardy"], woa_unit, c["ardy_stride"])
         else:
             # every token tile in turn, the first waiting on every row's flags
             for ti in range_constexpr(nt):
                 woa_tile(ti, s if ti == 0 else 0)
             stamp(c, 10)
-            publish(c, c["ardy"], woa_t)
+            publish(c, c["ardy"], woa_t, c["ardy_stride"])
     stamp(c, 3)
     if const_expr(not early_wob):
         wops = wob_weights()
     stamp(c, 11)
-    if const_expr(woa_spread):
-        # this tile's wo_a units
-        await_flags(c, c["ardy"], woa_tasks, lambda u: wob_tile * woa_tasks + u)
-    else:
-        await_flags(c, c["ardy"], woa_tasks, lambda u: u)
+    acopy = flag_copy(bid, c["ardy_stride"])
+    if const_expr(not woa_spread):
+        # every wo_a task covers every token tile: wait for all of them here
+        await_flags(c, c["ardy"], woa_tasks, lambda u: acopy + u)
     stamp(c, 12)
     x8b = (
         c["x8b"],
@@ -813,7 +950,10 @@ def run_back(c, key, bid):
     )
 
     def wob_tile_run(ti):
-        # every wo_b task of this CTA on token tile ``ti``, two at a time
+        # this CTA's wo_b tasks on token tile ``ti``, two at a time
+        if const_expr(woa_spread):
+            # this tile's wo_a units (``woa_spread``: a unit a (task, tile))
+            await_flags(c, c["ardy"], woa_tasks, lambda u: acopy + ti * woa_tasks + u)
         t0, n = tiles[ti]
         rows_store(
             c,
@@ -847,6 +987,5 @@ def run_back(c, key, bid):
         stamp(c, 13)
 
     for ti in range_constexpr(nt):
-        if wob_tile == ti:
-            wob_tile_run(ti)
+        wob_tile_run(ti)
     stamp(c, 4)
