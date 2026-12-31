@@ -253,11 +253,9 @@ def test_dsa_step_enabled_mono_pre_handoff_and_cleanup(monkeypatch) -> None:
     )
     monkeypatch.setattr(dpre, "launch_dsa_pre", lambda *args, **kwargs: None)
     monkeypatch.setattr(wide, "_routed", lambda *args, **kwargs: None)
-    monkeypatch.setitem(
-        sys.modules,
-        "aiter.ops.flydsl.kernels.tensor_shim",
-        SimpleNamespace(_run_compiled=lambda fn, *args: None),
-    )
+    from sgl_amd_mono.common import precompile
+
+    monkeypatch.setattr(precompile, "run_compiled", lambda fn, *args: None)
 
     w = object.__new__(wide.Wide)
     w.slots_dsa = {3: 0}

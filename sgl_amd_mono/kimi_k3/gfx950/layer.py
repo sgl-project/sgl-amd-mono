@@ -24,7 +24,6 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -47,6 +46,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.precompile import run_compiled
 from sgl_amd_mono.common.stamps import (
     stamp,
     stamp_begin,
@@ -959,7 +959,7 @@ def k2_launch(
     assert not key.opt & OPT_TAG_X or scratch.numel() >= scratch_alloc_bytes(), (
         "OPT_TAG_X without scratch_alloc_bytes of scratch"
     )
-    _run_compiled(
+    run_compiled(
         build(key),
         core.data_ptr(),
         w_o.data_ptr(),

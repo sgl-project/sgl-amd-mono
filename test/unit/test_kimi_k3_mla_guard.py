@@ -363,7 +363,7 @@ def test_mla_pre_launch_refuses_an_indexer_layer_without_its_outputs(monkeypatch
     )
     monkeypatch.setattr(
         mp,
-        "_run_compiled",
+        "run_compiled",
         lambda fn, *args, **kwargs: fn(*args, **kwargs),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: "stream")

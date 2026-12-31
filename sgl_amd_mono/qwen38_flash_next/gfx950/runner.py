@@ -146,12 +146,12 @@ class _Base:
         launch = self._kernels.get(key)
         if launch is None:
             no_capture(f"building {key}")
-            from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+            from sgl_amd_mono.common.precompile import run_compiled
 
             from .kernel import build_qwen38_flash_next_kernel
 
             launch = self._kernels[key] = partial(
-                _run_compiled, build_qwen38_flash_next_kernel(key)
+                run_compiled, build_qwen38_flash_next_kernel(key)
             )
         return launch
 

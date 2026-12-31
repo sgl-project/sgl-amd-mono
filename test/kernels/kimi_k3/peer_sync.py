@@ -11,12 +11,12 @@ launch of the timing script uses, so nothing is zeroed between replays.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common.ops import load_ptr64, peer_bases
 from sgl_amd_mono.common.plan import THREADS
+from sgl_amd_mono.common.precompile import run_compiled
 from sgl_amd_mono.common.sync import Mailbox, preg
 from sgl_amd_mono.kimi_k3.gfx950.tag import TAG_SLOTS, step_tag
 
@@ -59,4 +59,4 @@ def _build():
 
 def peer_sync(peers, rank, epoch, stream):
     """``peers``: a PeerBuffer's device address table (BYTES or more a rank)."""
-    _run_compiled(_build(), peers.data_ptr(), rank, epoch.data_ptr(), stream)
+    run_compiled(_build(), peers.data_ptr(), rank, epoch.data_ptr(), stream)

@@ -149,10 +149,9 @@ def arms(args, m, rank, dev, build, half, call_one, nl, outs):
 
 
 def run(args, m, rank, dev, cpu):
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.common.peer import PeerBuffer
+    from sgl_amd_mono.common.precompile import run_compiled
     from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
     from sgl_amd_mono.kimi_k31.gfx950 import dsa_post as dp
     from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
@@ -345,7 +344,7 @@ def run(args, m, rank, dev, cpu):
 
     def call_one(i, launch=launch):
         pfx_bytes = pfx_full[i].shape[0] * H * 2 - col0
-        _run_compiled(
+        run_compiled(
             launch,
             cores[i].data_ptr(),
             wo[i].data_ptr(),

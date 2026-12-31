@@ -1428,8 +1428,7 @@ class Wide:
         import time
 
         L = self.L
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
+        from sgl_amd_mono.common.precompile import run_compiled
         from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
         from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
 
@@ -1500,7 +1499,7 @@ class Wide:
                     core_out=bufs["core"],
                 )
                 self.epoch[0] += 1
-                _run_compiled(
+                run_compiled(
                     self._build_launch(pk=pk, b=b, L=L, v=v, cfg=bufs["cfg"]),
                     *self._launch_args(pk, b, bufs, tab, 0, self.slots[pk.i]),
                     torch.cuda.current_stream(),
@@ -1540,7 +1539,7 @@ class Wide:
             for idx in warm_ids:
                 pk = self.dsa_layers[idx]
                 self.epoch[0] += 1
-                _run_compiled(
+                run_compiled(
                     self._build_dsa_launch(pk, b, bufs["cfg"]),
                     *self._dsa_launch_args(
                         pk,
@@ -1758,8 +1757,9 @@ class Wide:
     ):
         """One fusable DSA layer: attention up to ``forward_pre_o_proj``,
         ``dsa_post`` launch, then SGLang's routed experts onto ``lat_p[cur]``."""
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.srt.layers.layer_boundary.residual.batch import written_residual
+
+        from sgl_amd_mono.common.precompile import run_compiled
 
         layer = pk.layer
         h = layer.attn_boundary.prepare(hidden, fb, capture_gathered=None)
@@ -1804,7 +1804,7 @@ class Wide:
             core = _pre_o_proj(layer, h, positions, fb, zero_allocator)
         assert core.shape == (rows, KO), (core.shape, rows, KO)
         cur = 1 - ping
-        _run_compiled(
+        run_compiled(
             self._build_dsa_launch(
                 pk,
                 b,
@@ -1828,7 +1828,6 @@ class Wide:
         return cur
 
     def backbone(self, built, input_ids, fb, input_embeds):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
         from sglang.srt.distributed import tensor_model_parallel_all_gather
         from sglang.srt.layers.layer_boundary.residual.batch import (
             final_norm,
@@ -1838,6 +1837,8 @@ class Wide:
         )
         from sglang.srt.models.kimi_k3 import AuxHiddenStateList, _cdiv
         from sglang.srt.utils.common import BumpAllocator
+
+        from sgl_amd_mono.common.precompile import run_compiled
 
         m = self.bb
         hidden = m.embed_tokens(input_ids) if input_embeds is None else input_embeds
@@ -1978,7 +1979,7 @@ class Wide:
                     gc_kda = max(gc_kda, v["nvb_a"] + int(v["write_a"]))
                     gram = (nc_a, min(gc_kda, v["nvb_m"]))
                     gc_kda = max(gc_kda, v["nvb_m"])
-                _run_compiled(
+                run_compiled(
                     self._build_launch(
                         pk=pk,
                         b=b,
