@@ -49,27 +49,15 @@ from typing import Any
 
 import msgspec
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        StepMetadata,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        StepMetadata,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+    StepMetadata,
+)
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.deepseek_v41 import fused
@@ -88,7 +76,7 @@ ROPE_TABLES: list = []
 
 # by file under sglang/ (``f(p)``: a parameter, ``"x"``: a literal); test_contract.py pins them
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "MONOKERNEL_API_VERSION",
         "DeviceLimits",
         "Feature",

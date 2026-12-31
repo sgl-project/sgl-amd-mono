@@ -27,27 +27,15 @@ import os
 import torch
 import triton
 import triton.language as tl
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        StepMetadata,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        StepMetadata,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+    StepMetadata,
+)
 
 from sgl_amd_mono.common.arch import GFX1250
 from sgl_amd_mono.common.hooks import check_enabled
@@ -82,7 +70,7 @@ _VERIFY_SIDE_TABLES = getattr(StepMetadata, "VERIFY_SIDE_TABLES", None)
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "MONOKERNEL_API_VERSION",
         "DeviceLimits",
         "Feature",
@@ -95,7 +83,7 @@ SGLANG_READS = {
         "tokens_per_request",
         "unread_metadata",
     ),
-    "srt/kernel_plugins/amd/binding.py|srt/monokernels/runtime.py": (
+    "srt/kernel_plugins/amd/binding.py": (
         '"target_verify"',
         '"decode"',
     ),

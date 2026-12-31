@@ -28,6 +28,7 @@ the next launch reads it; ``CM_DEV`` = a later stage of the same launch reads it
 With the defaults the groups compile to the stage launches bit for bit.
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
@@ -39,7 +40,6 @@ from sgl_amd_mono.common.sync import Mailbox, sreg
 
 from ..stages import allreduce as A
 from ..stages import route as R
-from ..stages.compat import traced
 from . import experts as EX
 
 SOURCES = kernel_sources(__name__)
@@ -314,7 +314,7 @@ def down_part(tid, u, lv, a, post_scale=None, route_cm=0, mid_cm=0):
 # The route comes from the router's mailbox (tagged pairs, device scope) rather than ``ids`` / ``wts`` (plain
 # stores of the router: a later launch reads them). The down waits on every ug task first (``mid``), and every ug
 # task read the whole table before it finished, so the table is complete: its first poll returns it.
-@traced
+@flyc.jit
 def _table_store(rcx, ids_lds, w_lds, copy, first):
     """The route table's words (``first``: this thread's first poll, issued already) into LDS once current."""
     s, tid = rcx["S"], rcx["tid"]
@@ -543,7 +543,7 @@ def down3_kc(
     }
 
 
-@traced
+@flyc.jit
 def down3_slices(
     arc,
     kc,
@@ -577,7 +577,7 @@ def down3_slices(
         PBND.stage_slice_v2_cm(kc, u, pre=KM.with_x(pre, EX.x_from_xl(kc, u)))
 
 
-@traced
+@flyc.jit
 def down3_slice_tail(arc, kc, u, lv, a, write_out=True):
     """``down3_slices`` after the down (``down_tab_rest``): boundary A's slice loads, the block's sum into LDS ``xl``
     (and ``out``), boundary A's slice stage."""
@@ -591,7 +591,7 @@ def down3_slice_tail(arc, kc, u, lv, a, write_out=True):
     PBND.stage_slice_v2_cm(kc, u, pre=KM.with_x(pre, EX.x_from_xl(kc, u)))
 
 
-@traced
+@flyc.jit
 def tail_row_cm(arc, kc, t):
     """Row task t (``experts.tail_row``): its row's inputs (``kc["in_cm"]``), x of the whole row from the AG region,
     boundary A's row stage (outputs with ``kc["out_cm"]``)."""
@@ -606,7 +606,7 @@ def tail_row_cm(arc, kc, t):
     PBND.stage_row_cm(kc, t, pre=(rr, xv, pv, cv, wv))
 
 
-@traced
+@flyc.jit
 def down3_rows(arc, kc, u):
     if u >= DOWN_TASKS:
         tail_row_cm(arc, kc, u - DOWN_TASKS)

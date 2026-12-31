@@ -58,23 +58,10 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     uniform,
 )
-
-try:  # FlyDSL 0.3: helpers with traced control flow go through common.ops.traced
-    from sgl_amd_mono.common.ops import traced
-
-    _OLD_STACK = True
-except (
-    ImportError
-):  # FlyDSL 0.5 (the latest common): a jit function inlines as a helper
-    traced = flyc.jit
-    _OLD_STACK = False
-
-# The stage-1 output's MXFP8 rule, as the stock 7-row path quantizes it:
-# "bf16" (latest aiter, mxfp4_gemm1 fp8out: the activation rounded to bf16, then the
-# ceil(amax / 448) scale) or "f32" (the 10-19 image's FlyDSL stage 1: f32 values,
-# exponent rounded at mantissa 1.5, minus 8). Default: the stack this runs on.
-S1_QUANT = "f32" if _OLD_STACK else "bf16"
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources
+
+# Stage-1 output MXFP8 quantization rule: round to bf16 then ceil(amax / 448) scale.
+S1_QUANT = "bf16"
 
 _STREAM = fx.Stream(None)
 
@@ -211,7 +198,7 @@ def wave_route(ids, lane, eid=None):
 RT_WORDS = 448  # the route table: an expert's first pick (385 experts, 7 x 64 rounded)
 
 
-@traced
+@flyc.jit
 def route_lds(eid, tid, lane, tab):
     """``wave_route`` through an LDS table (CTA-wide, one barrier): every thread
     clears an entry, then each wave's lanes take an atomic min of their pick index
@@ -303,7 +290,7 @@ def x_loads(x, tid):
     return out
 
 
-@traced
+@flyc.jit
 def x_quant_store(xw, tid, x8l, xsl):
     """The loaded x groups as MXFP8 into LDS (stage-1 input quant: amax floored
     1e-10, ceil code, RNE)."""
@@ -401,7 +388,7 @@ def ug_gemm(c, e, grp):
     return accs
 
 
-@traced
+@flyc.jit
 def ug_epilogue(c, u, grp):
     """Sum the K quarters, SwiGLU (limit 10) -> bf16 -> MXFP8 per 32 columns into MID."""
     tid, lane, red = c["tid"], c["lane"], c["red"]
@@ -452,7 +439,7 @@ def ug_epilogue(c, u, grp):
         )
 
 
-@traced
+@flyc.jit
 def ug_task(c, task):
     task = fx.Int32(task)
     u = task // GROUPS
@@ -466,14 +453,14 @@ def ug_task(c, task):
     gpu.barrier()
 
 
-@traced
+@flyc.jit
 def run_ug(c, n_tasks):
     for task in range(c["bid"], n_tasks, BLOCKS):
         ug_task(c, task)
 
 
 # ---------------------------------------------------------------- down
-@traced
+@flyc.jit
 def down_slot(c, u):
     """Slot u's down tiles of this CTA's 32 columns for all 7 rows; each pick of the
     slot parks bf16(acc x w) in LDS CON[tile][row][k][16]."""
@@ -558,13 +545,13 @@ def down_slot(c, u):
             )
 
 
-@traced
+@flyc.jit
 def run_down(c, n_u):
     for u in range(c["wave"], n_u, WAVES):
         down_slot(c, u)
 
 
-@traced
+@flyc.jit
 def down_out(c):
     """Rows' sums over the top-k contributions in k order (f32) -> bf16 out."""
     tid, con, n1 = c["tid"], c["con"], c.get("n1", c["bid"])
@@ -679,14 +666,14 @@ def ug_mfma(c, ld):
     return accs
 
 
-@traced
+@flyc.jit
 def ug_tail(c, ld):
     """After a task's partials are in RED: the epilogue, if the task is real."""
     if ld["live"]:
         ug_epilogue(c, ld["u"], ld["grp"])
 
 
-@traced
+@flyc.jit
 def ug_body_v2(c, n_tasks):
     """The CTA's ug tasks bid, bid + 256, ..: each task's loads go out before the
     previous task's epilogue (and the first before the x quant)."""
@@ -805,7 +792,7 @@ def down_issue(c, u, n_u):
     return down_issue_b(c, down_issue_w(c, u, n_u))
 
 
-@traced
+@flyc.jit
 def down_compute(c, ld):
     """A slot's 2 x 3 MFMAs; each picking row parks bf16(acc x w) in CON."""
     lane = c["lane"]
@@ -885,7 +872,7 @@ def b_coop_issue(c):
     return got, codes
 
 
-@traced
+@flyc.jit
 def b_coop_store(c, bq):
     """Store ``b_coop_issue``'s rows and codes into LDS (B[pick][BROW], BS[pick][12])."""
     tid = c["tid"]
@@ -929,7 +916,7 @@ def down_body_v13(c, n_u):
         lds[i] = None
 
 
-@traced
+@flyc.jit
 def down_compute_lds(c, ld):
     """A slot's MFMAs with the rows' operands from LDS; each pick parks bf16(acc x w)."""
     lane = c["lane"]
@@ -1091,7 +1078,7 @@ def ug15_mfma(c, m):
     return accs
 
 
-@traced
+@flyc.jit
 def ug15_epilogue(c, m):
     """Sum the K eighths, SwiGLU (limit 10) -> bf16 into MIDB[pick][384] for each pick of
     the row that chose the slot's expert."""
@@ -1130,7 +1117,7 @@ def ug15_epilogue(c, m):
             )
 
 
-@traced
+@flyc.jit
 def ug_body_15(c, n_tasks):
     """The CTA's pair tasks bid, bid + 256, ..: each task's loads go out right after
     the previous task's MFMAs, before its epilogue."""
@@ -1186,7 +1173,7 @@ def b15_issue(c):
     return out
 
 
-@traced
+@flyc.jit
 def b15_store(c, bq):
     """MXFP8 (bf16 rows: ceil(amax / 448), RNE) of each group into LDS B / BS."""
     tid = c["tid"]
@@ -1259,7 +1246,7 @@ PROF0 = (
 PROF_WORDS = BLOCKS * 8
 
 
-@traced
+@flyc.jit
 def stamp(c, k, value=None):
     """Profiling build only: thread 0 records stamp k (the clock, or ``value``) of its CTA."""
     if const_expr(c.get("prof", False)):
@@ -1279,7 +1266,7 @@ def stamp(c, k, value=None):
             )
 
 
-@traced
+@flyc.jit
 def ug_publish(c, ld):
     """A finished ug task: its MID stores drained, then slot u's count += 1."""
     rocdl.s_waitcnt(vmcnt=0)
@@ -1379,7 +1366,7 @@ def ug_half_mfma(c, m, avs, half, accs):
     return accs
 
 
-@traced
+@flyc.jit
 def ug_body_h(c, n_tasks):
     """The CTA's ug tasks bid, bid + 256, ..: each half task's weights go out as soon
     as the half before it is consumed, so a wave always has a half in flight."""
@@ -1434,7 +1421,7 @@ def poll_done(c):
     )
 
 
-@traced
+@flyc.jit
 def wait_done(c, n_tasks, v):
     """Spin until every ug task of the launch is published (``v``: the first poll)."""
     n = fx.Int32(0)
@@ -1796,7 +1783,7 @@ def build_rug(
             epoch,
         ).launch(grid=(grid,), block=(THREADS,), stream=stream)
 
-    @traced
+    @flyc.jit
     def rug_split_body(rcx, lds, tid, bid, lane, x, w13, w13s, mid, mids, rc, pc):
         if bid < topk0:
             wops = _ROUTE.logit_weight_loads(rcx, bid)
@@ -1845,7 +1832,7 @@ ARRIVE_WORD = (
 )
 
 
-@traced
+@flyc.jit
 def launch_epoch(c, epoch, slot):
     """This launch's epoch, the same in every wave of the CTA (``slot``: an LDS word): thread 0
     reads it (device scope) and hands it to the other waves through LDS after a barrier, so no
@@ -1861,7 +1848,7 @@ def launch_epoch(c, epoch, slot):
     return fx.Int32(fx.ptr_load(slot))
 
 
-@traced
+@flyc.jit
 def epoch_arrive(c, epoch, ep, ncta):
     """The launch's last CTA to get here (an agent-scope add) re-arms the counter and moves the
     epoch on; nobody waits, so the epoch needs no CTA resident with the others."""
@@ -1891,7 +1878,7 @@ RUG_COPIES = 4
 _AR = None  # gfx950.stages.allreduce, bound by build_down2
 
 
-@traced
+@flyc.jit
 def ar_tail(c, ow, out):
     """Tile ``bid``'s 8-rank sum: threads 0 .. 27 take (row tid / 4, oct tid % 4) of the
     words ``down_out`` staged in LDS."""
@@ -2097,7 +2084,7 @@ UGD = 64  # ug-done marks: word UGD + bid of the object's flags buffer; words 0 
 AG_SMAX = 9  # the peer buffer is laid out for up to this many rows (one request a step)
 
 
-@traced
+@flyc.jit
 def rearm_other(c, own_o, chunk, nchunks, smax=AG_SMAX):
     """At a launch's start, CTA ``chunk`` of ``nchunks``: re-arm (SENT) its share of the OTHER
     parity's whole sentinel region (reduce-scatter and all-gather words as laid out for any row
@@ -2159,7 +2146,7 @@ def ag_base(c):
     return c["own"] + fx.Int64(c["sent_off"] + _AR.sent_bytes(c["S"], c["tp"]) // 2)
 
 
-@traced
+@flyc.jit
 def tail_ar(c, ow, xl, out, write_out):
     """Slice b: push tile b's words (LDS ``ow``) to the owner, the owner sums, read the sum back
     (kept, not re-armed) into LDS ``xl`` [t][16 words] (and ``out``)."""
@@ -2206,7 +2193,7 @@ def x_from_xl(kc, b):
     return x_of
 
 
-@traced
+@flyc.jit
 def tail_row(arc, kc, t, pcc=None):
     """Row CTA t: its row's boundary inputs (issued first), x of the whole row from the all-gather
     region (thread k < 448: tile k // 2, octs 2 (k % 2) + 0 / 1), then the boundary's row stage."""

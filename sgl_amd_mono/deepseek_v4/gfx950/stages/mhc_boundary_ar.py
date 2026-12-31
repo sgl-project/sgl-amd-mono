@@ -17,6 +17,7 @@ row CTA t
 parity): a rank is at most one launch ahead.
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl.expr import const_expr, range_constexpr, rocdl
@@ -25,8 +26,6 @@ from sgl_amd_mono.common.ops import CM_SYS, bf16_pair, bf_hi, bf_lo
 from sgl_amd_mono.common.plan import kernel_sources
 
 from . import mhc_boundary_kernel as KM
-
-traced = KM.traced
 
 WORDS = KM.H // 2  # bf16 pairs a row
 
@@ -165,7 +164,7 @@ def gather_oct(c, tile, t, o):
     return got
 
 
-@traced
+@flyc.jit
 def rearm_other(c, b):
     """At the launch's start: slice b re-arms tile b's octs in the other parity's AG region (the previous
     launch's, read by then). Safe: the next launch with that parity gets AG pushes only once every rank, this one
@@ -184,7 +183,7 @@ def rearm_other(c, b):
 
 
 # ---------------------------------------------------------------- the stages of the fused launch
-@traced
+@flyc.jit
 def ar_gather(c, b):
     """Slice b: its tile's S rows x 4 octs from the all-gather region -> LDS xl (and attn_out)."""
     S, tid = c["S"], c["tid"]
@@ -223,7 +222,7 @@ def x_from_lds(c, b):
 # all-gathers them; wave 0 (threads < 4 S) reads tile b back from the all-gather region. All of wave 7's loads
 # go out before its remote stores, so a later wait for them never waits on a remote store's ack (vmcnt counts
 # stores with loads, in order).
-@traced
+@flyc.jit
 def _push_tile(c, b, octs):
     S, lane = c["S"], c["lane"]
     for k in range_constexpr((4 * S + 63) // 64):
@@ -231,7 +230,7 @@ def _push_tile(c, b, octs):
             rs_push_oct(c, b, (lane + 64 * k) // 4, (lane + 64 * k) % 4, octs[k])
 
 
-@traced
+@flyc.jit
 def _owner_tile(c, b):
     S, lane = c["S"], c["lane"]
     for k in range_constexpr((4 * S + 63) // 64):
@@ -239,7 +238,7 @@ def _owner_tile(c, b):
             owner_reduce_oct(c, b, (lane + 64 * k) // 4, (lane + 64 * k) % 4)
 
 
-@traced
+@flyc.jit
 def _push_owner_split(c, b, octs):
     """S > 16 (4 S > 64 octs a tile): round k of the push and of the owner's sum on wave 7 - k, in parallel
     (one wave did them one after another)."""
@@ -258,7 +257,7 @@ def _push_owner_split(c, b, octs):
 # hand-off fewer after the slices' publish than v3 (slices' y): publish -> red2 sums -> row CTA. The row CTA needs
 # x of its whole row: it reads row t of every tile from this rank's AG region (thread k < 448: tile k // 2, octs
 # 2 (k % 2) + 0 / 1). The slices read those words too, so no reader re-arms them: the next launch does.
-@traced
+@flyc.jit
 def stage_row_ar_v2(c, t):
     """Row CTA t: its row's inputs (issued first), x of the row from this rank's AG region, then the v2 row stage."""
     tid = c["tid"]

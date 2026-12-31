@@ -37,25 +37,14 @@ import time
 from contextlib import contextmanager
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
 from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.precompile import compile_only
@@ -152,7 +141,7 @@ SGLANG_READS = {
         "logits_processor",
         "is_mrope_enabled",
     ),
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "DeviceLimits",
         "Feature",
         "MonoSpec",

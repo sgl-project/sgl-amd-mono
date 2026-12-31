@@ -481,7 +481,6 @@ def dffn(monkeypatch):
                     "route": (start + 1024, 100),
                 },
             ),
-            f"{stages}.compat": dict(traced=lambda f: f),
             f"{SPAN}.fault": dict(
                 key=lambda: (),
                 tag=lambda: "",

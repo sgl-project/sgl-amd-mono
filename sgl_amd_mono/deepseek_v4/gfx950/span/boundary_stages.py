@@ -12,6 +12,7 @@ launches from them and compares with the stage launch's ISA). Weights (fn, the n
 about a wait changes: every poll here is the stage launch's (``KM.poll_pairs``, ``KM.wait_lds_flag``).
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
@@ -19,7 +20,6 @@ from sgl_amd_mono.common.ops import CM_NT
 
 from ..stages import mhc_boundary_ar as MA
 from ..stages import mhc_boundary_kernel as KM
-from ..stages.compat import traced
 
 HC, H, MIX, K = KM.HC, KM.H, KM.MIX, KM.K
 
@@ -77,7 +77,7 @@ def store_resid_cm(c, t, col0, rp):
         )
 
 
-@traced
+@flyc.jit
 def stage_slice_v2_cm(c, b, pre=None):
     """``KM.stage_slice_v2`` with ``store_resid_cm``."""
     S, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
@@ -124,7 +124,7 @@ def stage_slice_v2_cm(c, b, pre=None):
 
 
 # ---------------------------------------------------------------- row stage
-@traced
+@flyc.jit
 def row_gates_cm(c, t, tot_l):
     """``KM.row_gates`` with post_out's store policy ``c["out_cm"]``."""
     lane = c["lane"]
@@ -152,7 +152,7 @@ def row_gates_cm(c, t, tot_l):
         fx.ptr_store(z, misc + (8 + lane))
 
 
-@traced
+@flyc.jit
 def _store_comb_cm(c, t, v):
     if c["lane"] < 16:
         KM.st(c["args"]["comb_out"], t * HC * HC + c["lane"], v, c["out_cm"])
@@ -169,7 +169,7 @@ def sinkhorn_core_cm(c, t, v):
     _store_comb_cm(c, t, v)
 
 
-@traced
+@flyc.jit
 def sinkhorn_early_cm(c, t, tot_l):
     """``KM.sinkhorn_early`` with comb_out's store policy ``c["out_cm"]``."""
     lane = c["lane"]
@@ -183,7 +183,7 @@ def sinkhorn_early_cm(c, t, tot_l):
     sinkhorn_core_cm(c, t, z)
 
 
-@traced
+@flyc.jit
 def stage_sinkhorn_cm(c, t):
     """``KM.stage_sinkhorn`` with comb_out's store policy ``c["out_cm"]``."""
     lane = c["lane"]
@@ -220,7 +220,7 @@ def row_norm_cm(c, t, rbw, wv):
         )
 
 
-@traced
+@flyc.jit
 def stage_row_cm(c, t, pre=None):
     """``KM.stage_row`` (phase A, the slices' summed mixes, gates, y + norm, Sinkhorn) with the outputs' store
     policy ``c["out_cm"]`` (x_out, post_out, comb_out)."""
@@ -309,7 +309,7 @@ def row_inputs_cm(c, t):
     return k, rr, pv, cv, wv
 
 
-@traced
+@flyc.jit
 def stage_row_ar_v2_cm(c, t):
     """``MA.stage_row_ar_v2`` (row task t: its row's inputs issued first, x of the row from this rank's AG region,
     the row stage) with ``row_inputs_cm`` and ``stage_row_cm``."""

@@ -18,12 +18,8 @@ import msgspec
 import pytest
 import torch
 import triton_interpreter
+from sglang.kernels.plugin_kernels.amd import spec as registry
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
 from sgl_amd_mono.glm53 import check
@@ -338,12 +334,8 @@ def test_tp2_a4w4_routes_mtp_target_verification(tokens, rows, builds):
 def test_tp2_wide_verify_and_fallback_through_sglangs_keyword_forward(
     tokens, widths, covered
 ):
+    from sglang.srt.kernel_plugins.amd import binding as runtime
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
-
-    try:
-        from sglang.srt.kernel_plugins.amd import binding as runtime
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels import runtime
 
     lm = _Lm()
     built = _built(lm, {}, {(w, k): None for w in widths for k in KINDS})
@@ -1243,11 +1235,7 @@ def test_the_tail_check_catches_a_wrong_final_norm(monkeypatch, caplog):
 
 def test_a_step_s_first_launch_waits_up_to_half_the_watchdog(monkeypatch):
     import sglang.srt.runtime_context as runtime_context
-
-    try:
-        from sglang.srt.kernel_plugins.amd.binding import deadline_s
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.guards import deadline_s
+    from sglang.srt.kernel_plugins.amd.binding import deadline_s
 
     first, other = SimpleNamespace(tokens=True), SimpleNamespace(tokens=False)
     longest = 5497  # the guard's longest deadline, in whole seconds

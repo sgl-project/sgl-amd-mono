@@ -16,13 +16,9 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import THREADS, WAVES
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
-    CM_NT,
-    mfma_bf16,
-    rsrc,
-    traced,
-)
+from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc
+from sgl_amd_mono.common.plan import THREADS, WAVES
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import traced
 
 ROWS = 16
 KCH = 128

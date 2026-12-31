@@ -24,6 +24,7 @@ The numerics are the experts' plus the router and the sum; the kernel check of t
 requests holds them against SGLang's (``test/kernels/deepseek_v4/check_span_post.py --batch 2``).
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr
@@ -34,7 +35,6 @@ from sgl_amd_mono.common.plan import kernel_sources
 
 from ..stages import allreduce as A
 from ..stages import route as R
-from ..stages.compat import traced
 from . import experts_wide as F
 
 SOURCES = kernel_sources(__name__)
@@ -71,7 +71,7 @@ def scratch_layout():
     return slay, rlay, _cdiv(end, 256) * 256
 
 
-@traced
+@flyc.jit
 def sum_tail(c, ow, out, scale):
     """Block ``bid`` (< 224) of this rank's partial (LDS ``ow`` [t][16 words]) through the two-shot sum -> ``out``
     (threads 0 .. 4 S - 1: row tid // 4, oct tid % 4). ``scale`` (a hash layer): this rank's bf16 partial times it,
@@ -111,7 +111,7 @@ def sum_tail(c, ow, out, scale):
             )
 
 
-@traced
+@flyc.jit
 def arrive(tid, epoch, ep):
     """The launch's last CTA to get here re-arms the count and moves the epoch on (nobody waits)."""
     if tid == 0:

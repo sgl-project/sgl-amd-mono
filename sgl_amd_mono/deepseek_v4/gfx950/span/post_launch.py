@@ -36,7 +36,6 @@ from ..stages import mhc_boundary_ar as MA
 from ..stages import mhc_boundary_kernel as KM
 from ..stages import rank_epoch as XE
 from ..stages import route as R
-from ..stages.compat import traced
 from . import experts_wide as F
 from . import fault as FI
 from . import post_attention as PB
@@ -91,7 +90,7 @@ def plan():
 
 
 # ---------------------------------------------------------------- runtime pieces (as post_groups.py's, every wave polls)
-@traced
+@flyc.jit
 def mark(c, M, u):
     wait_vmem()
     gpu.barrier()
@@ -389,7 +388,7 @@ def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
             F1.sum_tail(ac, fl.ow.ptr, out, scale)
             F1.arrive(tid, epoch, ep)
 
-    @traced
+    @flyc.jit
     def run_wob(c, lv, a, pb):
         u = c["bid"]
         if u < N["wob"]:
@@ -422,7 +421,7 @@ def build_post2(hash_route: bool, bias_bf16: bool, tp: int = 8, name=None):
                 PB.tail_row(kc, u - PB.TAIL_SLICES)
             mark(c, M["wob"], u)
 
-    @traced
+    @flyc.jit
     def route_part2(c, rcx, sel):
         """draft_ffn.route_part with B.x's wait: a GEMV CTA issues its first poll of wob's row marks, then its gate rows,
         then waits (x, CM_DEV loads, after); the top-k / hash CTAs read no x."""

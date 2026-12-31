@@ -32,7 +32,6 @@ from sgl_amd_mono.common.plan import kernel_sources
 from . import attn_back as AB
 from . import mhc_boundary_ar as MA
 from . import mhc_boundary_kernel as KM
-from .compat import traced
 
 
 def _wob_octs(c, b):
@@ -46,7 +45,7 @@ def _wob_octs(c, b):
     return out
 
 
-@traced
+@flyc.jit
 def stage_slice_wob(c, b):
     """Slice b: its partial computed here (wo_b of tiles 2 b, 2 b + 1), the push and the ranks' sum of its tile,
     then the boundary's slice stage on the gathered x."""
@@ -79,7 +78,7 @@ def stage_slice_wob(c, b):
     KM.stage_slice_v2(c, b, pre=KM.with_x(pre, MA.x_from_lds(c, b)))
 
 
-@traced
+@flyc.jit
 def run_wob(c, bid, ep, ncta):
     NB = c["NB"]
     if bid < NB:

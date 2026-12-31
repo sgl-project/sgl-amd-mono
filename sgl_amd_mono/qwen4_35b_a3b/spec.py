@@ -33,25 +33,14 @@ import importlib.util
 import logging
 
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
 from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
@@ -78,7 +67,7 @@ SSM_DTYPES = (torch.float32, torch.bfloat16)
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "MONOKERNEL_API_VERSION",
         "DeviceLimits",
         "Feature",
@@ -93,9 +82,7 @@ SGLANG_READS = {
         "deadline_s",
         "copies",
     ),
-    "srt/kernel_plugins/amd/binding.py|srt/monokernels/runtime.py": (
-        '"target_verify"',
-    ),
+    "srt/kernel_plugins/amd/binding.py": ('"target_verify"',),
     "srt/arg_groups/fields/*.py": (
         "speculative_algorithm",
         "speculative_eagle_topk",

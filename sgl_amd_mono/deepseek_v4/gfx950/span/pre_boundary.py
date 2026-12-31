@@ -36,11 +36,10 @@ from sgl_amd_mono.deepseek_v4.gfx950.stages import mhc_boundary_kernel as KM
 
 from .widths import wide
 
-traced = KM.traced
 SOURCES = kernel_sources(__name__)
 
 
-@traced
+@flyc.jit
 def mhc_body(c, u):
     """The stage launch's ``run_mhc`` (ROLE_BOTH) without the epoch's arrival: slice u, or row u - NB."""
     NB = c["NB"]
@@ -416,7 +415,7 @@ def _tree16(w):
     )
 
 
-@traced
+@flyc.jit
 def _wait_gs_flag(c, ptr):
     """Spin until the word at LDS ``ptr`` is this launch's tag (a wave's flag: its two warp sums are in LDS)."""
     tag = c["tag"]
@@ -426,7 +425,7 @@ def _wait_gs_flag(c, ptr):
         v = fx.ptr_load(ptr).bitcast(fx.Int32)
 
 
-@traced
+@flyc.jit
 def row_sumsq_first_nb(c, rbw, live):
     """``row_sumsq_first`` without the CTA barriers, on waves 0..6 only (7 x 64 lanes x 16 columns = H;
     wave 7's Triton warps are the tree's two zeros), so the norm does not wait for wave 7's Sinkhorn.
@@ -490,7 +489,7 @@ def row_norm_first(
         )
 
 
-@traced
+@flyc.jit
 def stage_row_first(c, t, pre=None):
     """Layer 0's row task: the stage launch's ``stage_row`` (early-Sinkhorn path: phase A, the slices' partial mixes, the
     gates, the Sinkhorn) with SGLang's layer-0 input norm (``row_sumsq_first`` / ``row_norm_first``) in place of the
@@ -556,7 +555,7 @@ BNDA_ARGS = (
 BNDA_ARGS_FIRST = BNDA_ARGS + ("x32",)  # layer 0's fp32 x (see L0_X32)
 
 
-@traced
+@flyc.jit
 def bnda_body(c, u):
     """Group ``bnda`` (order bndA): the stage launch's boundary (``mhc_body``) on task u, the layer's epoch / tag, its
     outputs stored at device scope (the only change against the stage launch's code: the cache policy of 4 stores)."""
@@ -590,7 +589,7 @@ def bnda_body(c, u):
     swap_st(prev)
 
 
-@traced
+@flyc.jit
 def _bnda_live(ctx, u, n):
     if u < n:
         mhc_body(ctx, u)

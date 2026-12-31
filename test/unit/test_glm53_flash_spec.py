@@ -10,11 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
+from sglang.kernels.plugin_kernels.amd import spec as registry
 
 import sgl_amd_mono
 from sgl_amd_mono.glm53_flash import spec as flash
@@ -673,11 +669,7 @@ def test_the_check_rejects_an_output_it_does_not_list():
 
 def test_a_step_s_first_launch_waits_up_to_half_the_watchdog(monkeypatch):
     import sglang.srt.runtime_context as runtime_context
-
-    try:
-        from sglang.srt.kernel_plugins.amd.binding import deadline_s
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.guards import deadline_s
+    from sglang.srt.kernel_plugins.amd.binding import deadline_s
 
     first, other = SimpleNamespace(tokens=True), SimpleNamespace(tokens=False)
     longest = 5497  # the guard's longest deadline, in whole seconds
