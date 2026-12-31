@@ -303,8 +303,9 @@ def _bytes(name: str, t: torch.Tensor, shape: tuple) -> torch.Tensor:
     return t.view(torch.uint8)
 
 
-def experts_reason(moe) -> Optional[str]:
-    """Why the kernel cannot read this MoE's experts in place, or None."""
+def experts_reason(moe, count: int = PHYSICAL_EXPERTS) -> Optional[str]:
+    """Why the kernel cannot read this MoE's ``count`` experts in place, or None
+    (N_EXPERTS: the shared one is a module of its own, which the caller fuses)."""
     experts = getattr(moe, "experts", None)
     w13 = getattr(experts, "w13_weight", None)
     if w13 is None:
@@ -325,10 +326,11 @@ def experts_reason(moe) -> Optional[str]:
         return None
     elif w13.dtype != torch.float8_e4m3fn:
         return f"needs block-FP8, MXFP4 or bf16 experts, got {w13.dtype}"
-    if w13.shape[0] != PHYSICAL_EXPERTS:
+    if w13.shape[0] != count:
+        fused = "fused as expert" if count > N_EXPERTS else "apart from expert"
         return (
-            f"needs the shared expert fused as expert {N_EXPERTS} "
-            f"({PHYSICAL_EXPERTS} experts), got {w13.shape[0]}"
+            f"needs the shared expert {fused} {N_EXPERTS} ({count} experts), "
+            f"got {w13.shape[0]}"
         )
     # an MXFP4 MoE keeps the runner on its quantization scheme
     runner = getattr(experts.quant_method, "runner", None) or getattr(
@@ -562,9 +564,11 @@ def _mxfp4_experts(experts):
     )
 
 
-def layer_weights(layer, idx: int, tp: int, copies: dict):
+def layer_weights(layer, idx: int, tp: int, copies: dict, fused=None):
     """A covered layer's tensors (``Glm53Weights``); a dense layer's MLP as expert
-    slices, with no router."""
+    slices, with no router. ``fused``: the experts with the shared one as expert
+    N_EXPERTS, where SGLang keeps that one apart (w13, its scales, w2, its), MXFP4, or
+    block FP8 for bf16 experts."""
     from .runner import Glm53Weights
 
     attn, moe = layer.self_attn, layer.mlp
@@ -639,12 +643,14 @@ def layer_weights(layer, idx: int, tp: int, copies: dict):
             dense=n,
             mxfp4=mxfp4,
         )
-    why = experts_reason(moe)
+    why = experts_reason(moe, PHYSICAL_EXPERTS if fused is None else N_EXPERTS)
     if why is not None:
         raise ValueError(why)
     experts = moe.experts
     mxfp4 = experts.w13_weight.dtype == torch.uint8
-    if experts.w13_weight.dtype == torch.bfloat16:
+    if fused is not None:
+        w_ug, s_ug, w_dn, s_dn = fused
+    elif experts.w13_weight.dtype == torch.bfloat16:
         # GLM-5.2's NextN layer: bf16 experts, copied once as shuffled block FP8
         inter = experts.w13_weight.shape[1] // 2
         shuffled = _bf16_experts_shuffled(experts)
@@ -679,8 +685,12 @@ def layer_weights(layer, idx: int, tp: int, copies: dict):
         "e_score_correction_bias",
         gate.e_score_correction_bias,
         (N_EXPERTS,),
-        (torch.float32,),
+        (torch.float32, torch.bfloat16),
     )
+    if bias.dtype == torch.bfloat16:
+        # SGLang holds GLM-5.4's in bf16: the kernel adds the same values
+        bias = bias.float()
+        copies["router bias f32", idx] = bias
     # the kernel reads every in-place FP8 weight of a launch in one layout
     if len(set(shuffles)) != 1:
         raise ValueError(

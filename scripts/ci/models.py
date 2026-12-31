@@ -382,6 +382,28 @@ MODELS = {
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8, 16],
     },
+    "glm54": {
+        "name": "GLM-5.4 (MXFP4)",
+        "blocked": "needs GLM-5.4 in SGLang (sgl-project/sglang#60922, and sgl-project/sglang#63022 on ROCm)",
+        # its launches are glm53's layer kernel
+        "packages": ["glm54", "glm53"],
+        "archs": [
+            "GlmLoopForConditionalGeneration",
+            "GlmLoopForConditionalGenerationNextN",
+        ],
+        "tp": 4,
+        "paths": {"GLM_54_MODEL_PATH": "OneNexus/GLM-5.4-MXFP4"},
+        "recipe": ("glm54_server", "ARGS"),
+        "kernel_tests": ["test/kernels/test_glm54_kernels.py"],
+        "e2e_tests": ["test/e2e/test_glm54_server.py"],
+        "microbench": [
+            "torchrun --nproc-per-node 4 test/kernels/glm53/time_layers.py --kind looped --rows 4,8,12 --mxfp4 --native-fp4"
+        ],
+        "evals": TEXT_EVALS,
+        # MTP verify steps of up to 3 requests (12 rows); 4 and 8 show the fallback
+        "concurrency": [1, 2, 3, 4, 8],
+        "gate_concurrency": [1, 3],
+    },
     "glm53_mxfp4_tp2": {
         "name": "GLM-5.3 (MXFP4), TP2",
         # Weekly run only: its TP2 kernel cases run under glm53 on nightly, weekly,

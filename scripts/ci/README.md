@@ -300,8 +300,8 @@ checks (the table above). The PR test runs every entry but those with
 Qwen3.5-397B-A17B, Qwen3.8-2.4T-A95B, Qwen4-35B-A3B), or ones whose kernel
 cases run under another entry (GLM-5.2 MXFP4, GLM-5.3 MXFP4 TP8/TP2, Kimi-K3
 Quark). Entries with
-kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash)
-stay in; their server checks warn. A dispatch with
+kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash,
+GLM-5.4) stay in; their server checks warn. A dispatch with
 `models` still runs any entry, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs the fast

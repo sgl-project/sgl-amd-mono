@@ -626,7 +626,7 @@ def test_non_agentx_models_excluded_from_automatic_gpu_ci(tmp_path, model):
 
 def test_glm53_pr_runs_single_job_while_mxfp4_variants_stay_weekly(tmp_path):
     models = scope.models_for([{"filename": "sgl_amd_mono/glm53/spec.py"}], tmp_path)
-    assert set(models) == {"glm53"}
+    assert set(models) == {"glm53", "glm54"}  # glm54 launches glm53's layer kernel
 
     weekly_raw = subprocess.check_output(
         [sys.executable, str(ROOT / "scripts/ci/models.py"), "weekly"],

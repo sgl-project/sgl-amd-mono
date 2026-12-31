@@ -42,6 +42,8 @@ SPECS = {
     ("DSparkDraftModel", "qwen3"): "sgl_amd_mono.ergo.draft:SPEC",
     ("GlmMoeDsaForCausalLM", None): "sgl_amd_mono.glm53.spec:SPEC",
     ("GlmMoeDsaForCausalLMNextN", None): "sgl_amd_mono.glm53.draft:SPEC",
+    ("GlmLoopForConditionalGeneration", None): "sgl_amd_mono.glm54.spec:SPEC",
+    ("GlmLoopForConditionalGenerationNextN", None): "sgl_amd_mono.glm54.draft:SPEC",
     # MiniMax-M3.1-Flash, under the MiniMax-M3 architecture
     ("MiniMaxM3SparseForCausalLM", None): "sgl_amd_mono.minimax_m31.spec:SPEC",
     (
