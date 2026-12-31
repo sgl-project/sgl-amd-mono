@@ -14,7 +14,7 @@ import json
 import re
 import sys
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Set
 from pathlib import Path
 
 try:
@@ -86,7 +86,7 @@ def _imports(tree: ast.Module, package: list[str]) -> Iterator[tuple[int, list[s
                 yield node.lineno, [*base, alias.name]
 
 
-def _crosses_parts(name: list[str], parts: tuple[str, ...], models: set[str]) -> bool:
+def _crosses_parts(name: list[str], parts: tuple[str, ...], models: Set[str]) -> bool:
     """Whether a file at ``<pkg>/<model>/<part>...`` may not import ``name``."""
     package, model, part = parts[0], parts[1], Path(parts[2]).stem
     if part == "ops" and name[0] == "sglang":
@@ -119,7 +119,7 @@ def _is_silent_body(body: list[ast.stmt]) -> bool:
 
 
 def scan_file(
-    source: str, rel: str, models: set[str] = frozenset()
+    source: str, rel: str, models: Set[str] = frozenset()
 ) -> dict[str, list[int]]:
     """Return ``rule -> [linenos]`` for a single source file. ``models`` are the
     package's model directories."""

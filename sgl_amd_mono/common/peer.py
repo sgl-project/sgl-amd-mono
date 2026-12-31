@@ -108,6 +108,8 @@ def allocation_base(ptr: int) -> int:
         ),
         "hipMemGetAddressRange",
     )
+    if base.value is None:
+        raise RuntimeError("hipMemGetAddressRange returned a null pointer")
     return int(base.value)
 
 
