@@ -82,12 +82,12 @@ on the decode server only.
 ### MiniMax M3.1 Flash on ROCm
 
 `--model-forward-backend mono` runs the whole text model on this package's kernels,
-on 4 x MI350X. It serves `MiniMaxAI/MiniMax-M3.1-Flash` and
-`amd/MiniMax-M3.1-Flash-Quark-MXFP4`. Don't combine it with `--enable-amd-monokernel`.
+on 4 x MI350X. It serves `amd/MiniMax-M3.1-Flash-Quark-MXFP4` and
+`MiniMaxAI/MiniMax-M3.1-Flash`. Don't combine it with `--enable-amd-monokernel`.
 
 ```bash
 SGLANG_USE_AITER=1 ROCM_QUICK_REDUCE_QUANTIZATION=NONE sglang serve \
-  --model-path MiniMaxAI/MiniMax-M3.1-Flash \
+  --model-path amd/MiniMax-M3.1-Flash-Quark-MXFP4 \
   --trust-remote-code --language-model-only --tp-size 4 --fp8-gemm-backend aiter \
   --speculative-algorithm DSPARK --speculative-dspark-block-size 7 \
   --speculative-draft-kv-cache-dtype fp8_e4m3 \
@@ -96,7 +96,6 @@ SGLANG_USE_AITER=1 ROCM_QUICK_REDUCE_QUANTIZATION=NONE sglang serve \
 
 - `ROCM_QUICK_REDUCE_QUANTIZATION=NONE` is required; SGLang's ROCm image sets `INT8`.
 - `--cuda-graph-max-bs-prefill` defaults to 2048 and can't exceed 4096.
-- Without DSpark, or with `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8`, SGLang's own layers run.
 
 ## Repository structure
 
