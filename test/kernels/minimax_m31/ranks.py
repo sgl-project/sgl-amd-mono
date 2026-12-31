@@ -21,6 +21,9 @@ def _run(rank, rendezvous, check, args):
     )
     try:
         check(*args)
+        # A peer may still be reading this rank's buffers.
+        torch.cuda.synchronize()
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 

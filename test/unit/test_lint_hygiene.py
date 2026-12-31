@@ -311,6 +311,7 @@ class TestCheckRepoHygiene(unittest.TestCase):
                     f"{spdx}from .gfx950 import ffn\n"
                     "from sgl_amd_mono.other import spec\n"
                     "import sgl_amd_mono.m.serving.loader\n"
+                    "from sgl_amd_mono.other import ops\n"
                 ),
                 "sgl_amd_mono/other/spec.py": spdx,
             }
@@ -322,7 +323,7 @@ class TestCheckRepoHygiene(unittest.TestCase):
                 "NEW MODEL_PART_IMPORT sgl_amd_mono/m/gfx950/ffn.py:2",
                 "NEW MODEL_PART_IMPORT sgl_amd_mono/m/ops/op.py:4,5,6",
                 "NEW MODEL_PART_IMPORT sgl_amd_mono/m/serving/loader.py:4,5",
-                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/spec.py:4",
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/spec.py:4,5",
             ],
         )
 

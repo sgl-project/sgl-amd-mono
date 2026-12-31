@@ -33,10 +33,11 @@ HEAVY_CONFIG_IMPORTS = frozenset({"torch", "flydsl", "aiter", "triton", "sglang"
 ISA_DIRS = frozenset({"gfx950", "gfx1250"})
 # What a file in each part of a model package may not import from that package
 WHOLE_LAYER = ISA_DIRS | {"spec", "check"}
+FORWARD_PARTS = frozenset({"ops", "serving"})
 BANNED_PARTS = {
     "ops": WHOLE_LAYER | {"serving"},
     "serving": WHOLE_LAYER,
-    **dict.fromkeys(WHOLE_LAYER, frozenset({"ops", "serving"})),
+    **dict.fromkeys(WHOLE_LAYER, FORWARD_PARTS),
 }
 
 
@@ -94,7 +95,7 @@ def _crosses_parts(name: list[str], parts: tuple[str, ...], models: Set[str]) ->
     if name[0] != package or len(name) < 2:
         return False
     if name[1] != model:
-        return part in ("ops", "serving") and name[1] in models
+        return name[1] in models and not {part, *name[2:3]}.isdisjoint(FORWARD_PARTS)
     return len(name) > 2 and name[2] in BANNED_PARTS.get(part, ())
 
 

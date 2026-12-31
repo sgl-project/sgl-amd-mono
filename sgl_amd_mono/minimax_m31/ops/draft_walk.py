@@ -138,6 +138,20 @@ class MarkovTP4Walker(OwnerExchange):
             and out.is_contiguous()
         )
         stream = torch.cuda.current_stream(self.device)
+        reduce = _reduce_exe()
+        fixed = (
+            self.wg_val.data_ptr(),
+            self.wg_idx.data_ptr(),
+            out.data_ptr(),
+            out.data_ptr(),  # verify IDs, unused by this variant
+            anchor.data_ptr(),
+            offset.data_ptr(),
+            *self.ptrs,
+            *self.flags,
+            self.counter,
+            bs,
+            gamma,
+        )
 
         for step in range(gamma):
             if step == 0:
@@ -162,18 +176,8 @@ class MarkovTP4Walker(OwnerExchange):
                 tok_stride=tok_stride,
             )
             run_compiled(
-                _reduce_exe(),
-                self.wg_val.data_ptr(),
-                self.wg_idx.data_ptr(),
-                out.data_ptr(),
-                out.data_ptr(),  # verify IDs, unused by this variant
-                anchor.data_ptr(),
-                offset.data_ptr(),
-                *self.ptrs,
-                *self.flags,
-                self.counter,
-                bs,
-                gamma,
+                reduce,
+                *fixed,
                 step,
                 self.rank,
                 int(step == gamma - 1),
