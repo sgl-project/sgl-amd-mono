@@ -33,7 +33,6 @@ Peer regions are double-buffered by the epoch's parity.
 """
 
 import math
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -89,6 +88,11 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.stamps import (
+    stamp,
+    stamp_begin,
+    stamp_flush,
+)
 from sgl_amd_mono.common.sync import (
     POLL_MAX,
     Mailbox,
@@ -106,13 +110,8 @@ from sgl_amd_mono.common.sync import (
 )
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import BETA, LBETA
+from sgl_amd_mono.kimi_k3.gfx950.stages.seam import mark
 from sgl_amd_mono.kimi_k3.gfx950.stages.situ import situ_1rcp
-from sgl_amd_mono.kimi_k3.gfx950.stamps import (
-    mark,
-    stamp,
-    stamp_begin,
-    stamp_flush,
-)
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
 SOURCES = kernel_sources(__name__)
@@ -218,7 +217,6 @@ assert UG_SCV0 <= (W13_STEPS // 4) * 64  # ... and start at or before its first
 LMSQ_OFF = 1024  # ``lmsq_w1``: red words of a lnorm CTA's sums of squares
 
 _STREAM = fx.Stream(None)
-NARROW_SITU_1RCP = os.environ.get("SGLANG_AMD_MONO_KIMI_NARROW_SITU_1RCP") == "1"
 
 
 class MoeBuild(msgspec.Struct, frozen=True):
@@ -235,7 +233,7 @@ class MoeBuild(msgspec.Struct, frozen=True):
     # SGLang's Mxfp4MoEMethod produces for Kimi-K3 under AITER_SITUV2_A8W4.
     # Only the 16-row block index differs, so it costs one remap in ug_loads.
     guint: bool = False
-    situ_1rcp: bool = NARROW_SITU_1RCP
+    situ_1rcp: bool = False
 
 
 def peer_pairs(s):

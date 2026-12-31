@@ -47,14 +47,20 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.stamps import (
+    stamp,
+    stamp_begin,
+    stamp_flush,
+)
 from sgl_amd_mono.common.sync import Mailbox, Space, preg, shift, sreg
-from sgl_amd_mono.kimi_k3 import MAX_ROWS
+from sgl_amd_mono.kimi_k3.config import MAX_ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages import moe as k2b
 from sgl_amd_mono.kimi_k3.gfx950.stages import oproj as k2a
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
+    mark,
     slice_loads,
     slice_loads_split,
     stage_gate,
@@ -62,12 +68,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_slice,
     stage_slice_blocks,
     stage_slice_prefix,
-)
-from sgl_amd_mono.kimi_k3.gfx950.stamps import (
-    mark,
-    stamp,
-    stamp_begin,
-    stamp_flush,
 )
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
@@ -208,7 +208,7 @@ class K2Build(msgspec.Struct, frozen=True):
     guint: bool = False  # w13's AITER layout; see stages.moe.MoeBuild
     opt: int = 0  # the OPT_* bits
     ofmt: int = k2a.O_BF16  # o_proj's weight format; see stages.oproj.O_BF16
-    situ_1rcp: bool = k2b.NARROW_SITU_1RCP  # routed experts only
+    situ_1rcp: bool = False  # routed experts only
 
 
 def peer_layout(s):
@@ -285,7 +285,7 @@ def tag_offset() -> int:
     """Where the tagged x rows (OPT_TAG_X) start in the scratch: past every
     launch's layout at its widest, so no other launch's plain word sits where
     these keep tags."""
-    from sgl_amd_mono.kimi_k3 import MAX_BLOCKS
+    from sgl_amd_mono.kimi_k3.config import MAX_BLOCKS
     from sgl_amd_mono.kimi_k3.gfx950 import k1
     from sgl_amd_mono.kimi_k3.gfx950.attention import mla_pre
 

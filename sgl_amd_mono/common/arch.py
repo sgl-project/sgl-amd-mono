@@ -21,7 +21,8 @@ def _device():
 
         if torch.cuda.is_available() and torch.version.hip:
             return torch.cuda.get_device_properties(torch.cuda.current_device())
-    except Exception:  # no torch, no device: the overrides decide
+    # no torch or GPU device: overrides decide; other errors propagate
+    except (ImportError, RuntimeError, AttributeError):
         pass
     return None
 
@@ -36,7 +37,7 @@ def _arch() -> str:
 
 
 ARCH = _arch()
-GFX1250 = ARCH.startswith("gfx125")
+GFX1250 = ARCH == "gfx1250"
 WAVE = 32 if GFX1250 else 64
 
 

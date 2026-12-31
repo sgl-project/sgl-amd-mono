@@ -53,7 +53,6 @@ from sgl_amd_mono.common.plan import (
     pair_layout,
 )
 from sgl_amd_mono.common.sync import Addr, Mailbox, Space, preg, sreg
-from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx950.config import LAYER_SLOTS, MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx950.device import (
     TRACE_LAYERS,
@@ -79,7 +78,6 @@ from sgl_amd_mono.muse_spark.gfx950.stages.post_attn import (
     sigmoid,
 )
 
-BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 

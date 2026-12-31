@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 
 import torch
 
@@ -54,8 +53,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.qwen4_35b_a3b import (
+from sgl_amd_mono.qwen4_35b_a3b.config import (
     HF_CONFIG,
     INDEXER_CONFIG,
     LAYER_PATTERN,
@@ -332,7 +332,7 @@ class _Built:
 
     def __init__(self, lm, runner):
         self.lm, self.runner = lm, runner
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,

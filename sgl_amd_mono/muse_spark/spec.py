@@ -50,17 +50,28 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.arch import GFX1250
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.muse_spark import DRAFT_TOKENS, HF_CONFIG, TP
+from sgl_amd_mono.muse_spark.config import DRAFT_TOKENS, HF_CONFIG, TP
 
 if GFX1250:
     # The server's expert-item form (``gfx1250.stages.ffn.K3_WAVE``): a wave streams a whole item through its own
     # LDS ring. It reads the expert input K2 stages, as every layer the runner builds does; a standalone K3 build
     # (the kernel tests) keeps the module's own default. Set here, before the kernels' modules are imported.
     os.environ.setdefault("SGLANG_AMD_MONO_K3_WAVE", "2")
-    from sgl_amd_mono.muse_spark.gfx1250.config import WIDTHS
+    from sgl_amd_mono.muse_spark.gfx1250.config import (
+        HEAD_DIM,
+        LOCAL_KV_HEADS,
+        Q_K,
+        WIDTHS,
+    )
 else:
-    from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
+    from sgl_amd_mono.muse_spark.gfx950.config import (
+        HEAD_DIM,
+        LOCAL_KV_HEADS,
+        Q_K,
+        WIDTHS,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -372,7 +383,7 @@ class _Built:
     def __init__(self, lm, runner, original):
         self.lm, self.model, self.runner = lm, lm.model.language_model, runner
         self.original = original  # the model class's own forward, for media batches
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,
@@ -510,8 +521,6 @@ class _Built:
         ):
             return
         self._attn_checks = getattr(self, "_attn_checks", 0) + 1
-        from sgl_amd_mono.muse_spark.gfx950.config import HEAD_DIM, LOCAL_KV_HEADS, Q_K
-
         attn = self.model.layers[i].self_attn.attn
         k, v = r.pool.get_kv_buffer(attn.layer_id)
         kv5d = bool(getattr(r, "kv5d", False))

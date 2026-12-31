@@ -34,7 +34,12 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
-from sgl_amd_mono.common.stamps import TL_POINTS, stamp, timeline_row
+from sgl_amd_mono.common.stamps import (
+    TL_POINTS,
+    mark,
+    stamp_begin,
+    stamp_flush,
+)
 from sgl_amd_mono.common.sync import Mailbox, preg, publish, sreg
 
 from .attention import back as mb_back
@@ -246,6 +251,10 @@ def build_mono_k1(key: MonoBuild):
         seam: SeamLds
         front: FrontLds  # type: ignore[valid-type]
 
+    @fx.struct
+    class TlLds:
+        v: fx.Array[fx.Int64, TL_POINTS, 16]
+
     # the index query here (``index_query``) only where it is reproduced
     assert not key.iq or (key.index and index_query.fused(s, key.tok_par)), key
     IW0 = (GATE0 + own_n) % BLOCKS  # the head weights' CTAs, past the gates'
@@ -332,7 +341,11 @@ def build_mono_k1(key: MonoBuild):
             )
         ):
             bid = fx.block_idx.x
-            lds = fx.SharedAllocator().allocate(K1Lds)
+            tid = fx.thread_idx.x
+            alloc = fx.SharedAllocator()
+            lds = alloc.allocate(K1Lds)
+            tls = alloc.allocate(TlLds).peek().v.ptr if key.timeline else None
+            stamp_begin(key.timeline, tls, tid, TL_POINTS, mark0=False)
             sl = lds.seam.peek()
             ep = _epoch(epoch)
             tag = (ep << 1) + 1
@@ -378,9 +391,8 @@ def build_mono_k1(key: MonoBuild):
             if const_expr(key.iq):
                 c["iq_chains"] = index_query.iq_chains(s)
             if const_expr(key.timeline):
-                c["tl"] = timeline_row(scratch, layout["timeline"][0], bid)
+                c["tls"] = tls
             amb = Mailbox(tag)
-            tid = fx.thread_idx.x
             ca = {
                 "S": s,
                 "tid": tid,
@@ -433,11 +445,11 @@ def build_mono_k1(key: MonoBuild):
                 mb_front.token_par_context(c, own_n, t0, rank, bases, sym + par, pl)
 
             def seam_slice():
-                stamp(c, 32)
+                mark(c, 32)
                 for task in range(first_task(bid, 0), SLICES, BLOCKS):
                     seam.stage_slice(ca, task)
                 gpu.barrier()
-                stamp(c, 33)
+                mark(c, 33)
 
             def store(t, col, ys, live):
                 store_x8(c, t, col, ys, live)
@@ -452,7 +464,7 @@ def build_mono_k1(key: MonoBuild):
                     seam.stage_norm(ca, t, store)
                     publish_x8(c, t)
                 gpu.barrier()
-                stamp(c, 34)
+                mark(c, 34)
 
             def seam_gate():
                 # only K2 reads the mixes, so they fill q's wait; the gate's LDS aliases the front's
@@ -493,7 +505,18 @@ def build_mono_k1(key: MonoBuild):
                             mb_front.qr_from(c, preg(own, pl["qrg"], "qrg"), t)
                         if const_expr(key.iq):
                             index_query.iw_from(c, preg(own, pl["iwg"], "iwg"), t)
-            stamp(c, 40)
+            mark(c, 40)
+            if const_expr(key.timeline):
+                stamp_flush(
+                    True,
+                    tls,
+                    scratch + fx.Int64(layout["timeline"][0]),
+                    tid,
+                    bid,
+                    16,
+                    start=32,
+                    stride=TL_POINTS,
+                )
 
     @flyc.jit
     def launch(
@@ -692,7 +715,20 @@ def _seam_lds(s):
 
 
 @flyc.jit
-def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
+def run_ffn(
+    key: MonoBuild,
+    lds,
+    a: dict,
+    amb,
+    bases,
+    own,
+    rank,
+    ep,
+    part=None,
+    tls=None,
+    tl_start: int = 16,
+    tl_count: int = 16,
+):
     """Run the FFN seam, the MoE, its all-reduce into ``a["out"]``, and the epoch update."""
     s, tp = key.tokens, key.tp
     layout = scratch_layout(s, tp, key.timeline, **route_of(key))
@@ -744,8 +780,8 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
         "sgl": True,
     }
     if const_expr(key.timeline):
-        ca["tl"] = timeline_row(scratch, layout["timeline"][0], bid)
-    stamp(ca, 16)
+        ca["tls"] = tls
+    mark(ca, 16)
     t0 = 0
     if const_expr(key.tok_par):
         t0 = rank * own_n
@@ -775,7 +811,7 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     )
     cb["tag"] = ep & 255
     if const_expr(key.timeline):
-        cb["tl"] = ca["tl"]
+        cb["tls"] = tls
     for i, region in enumerate(COUNTERS):
         cb[region] = sreg(a["epoch"], 4 * (EPOCH_COUNTERS + i * moe.TAGS), region)
     if const_expr(key.tok_par):
@@ -790,7 +826,7 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
             seam.stage_push(ca, task, part)
         seam.stage_reduce(ca, task)
         seam.stage_slice(ca, task, pre)
-    stamp(ca, 17)
+    mark(ca, 17)
 
     def store(t, col, ys, live):
         store_normed(normed, plus(t0, t), col, ys, live)
@@ -807,17 +843,28 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
                 gather_row(ca, preg(own, xg, "xg"), t, normed)
                 publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
     gpu.barrier()
-    stamp(ca, 18)
+    mark(ca, 18)
 
     def gates():
         # only the next launch reads the mixes; later MoE stages reload the LDS the gate clobbers
         gpu.barrier()
         for t in range(first_task(bid, GATE0), own_n, BLOCKS):
             seam.stage_gate(ca, t)
-        stamp(ca, 23)
+        mark(ca, 23)
 
     moe.run_moe(cb, mkey, bid, before_ug=gates)
-    stamp(ca, 27)
+    mark(ca, 27)
+    if const_expr(key.timeline):
+        stamp_flush(
+            True,
+            tls,
+            scratch + fx.Int64(layout["timeline"][0]),
+            tid,
+            bid,
+            tl_count,
+            start=tl_start,
+            stride=TL_POINTS,
+        )
 
     def reset():
         # the MoE counter slot 128 launch pairs ahead: its last use is long done
@@ -844,6 +891,10 @@ def build_mono_ffn(key: MonoBuild):
     class FfnLds:
         seam: SeamLds  # type: ignore[valid-type]
         moe: MoeLds  # type: ignore[valid-type]
+
+    @fx.struct
+    class TlLds:
+        v: fx.Array[fx.Int64, TL_POINTS, 16]
 
     name = kernel_symbol("dsv41_mono_ffn", s=s, tp=tp, **_variant(key))
     keyed = key_tuple(key, SOURCES)
@@ -894,7 +945,10 @@ def build_mono_ffn(key: MonoBuild):
                 fault_after=key.fault_after,
             )
         ):
-            lds = fx.SharedAllocator().allocate(FfnLds)
+            alloc = fx.SharedAllocator()
+            lds = alloc.allocate(FfnLds)
+            tls = alloc.allocate(TlLds).peek().v.ptr if key.timeline else None
+            stamp_begin(key.timeline, tls, fx.thread_idx.x, TL_POINTS, mark0=False)
             ep = _epoch(epoch)
             par = fx.Int64(ep & 1) * fx.Int64(half)
             bases = [b + par for b in peer_bases(peers, tp)]
@@ -927,7 +981,20 @@ def build_mono_ffn(key: MonoBuild):
                 epoch=epoch,
             )
             amb = Mailbox((ep << 1) + 2)
-            run_ffn(key, lds, a, amb, bases, sym + par, rank, ep, part=part)
+            run_ffn(
+                key,
+                lds,
+                a,
+                amb,
+                bases,
+                sym + par,
+                rank,
+                ep,
+                part=part,
+                tls=tls,
+                tl_start=16,
+                tl_count=16,
+            )
 
     @flyc.jit
     def launch(
@@ -1024,6 +1091,10 @@ def build_mono_k2(key: MonoBuild):
         seam: SeamLds  # type: ignore[valid-type]
         moe: MoeLds  # type: ignore[valid-type]
 
+    @fx.struct
+    class TlLds:
+        v: fx.Array[fx.Int64, TL_POINTS, 16]
+
     name = kernel_symbol(
         "dsv41_mono_k2", s=s, tp=tp, c=key.compressed, i=key.index, **_variant(key)
     )
@@ -1099,7 +1170,10 @@ def build_mono_k2(key: MonoBuild):
             )
         ):
             bid = fx.block_idx.x
-            lds = fx.SharedAllocator().allocate(K2Lds)
+            alloc = fx.SharedAllocator()
+            lds = alloc.allocate(K2Lds)
+            tls = alloc.allocate(TlLds).peek().v.ptr if key.timeline else None
+            stamp_begin(key.timeline, tls, fx.thread_idx.x, TL_POINTS, mark0=False)
             ep = _epoch(epoch)
             tag = (ep << 1) + 2
             par = fx.Int64(ep & 1) * fx.Int64(half)
@@ -1129,7 +1203,7 @@ def build_mono_k2(key: MonoBuild):
             views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
             c = mb_back.back_context(bkey, views, bargs, scratch, tag, blayout)
             if const_expr(key.timeline):
-                c["tl"] = timeline_row(scratch, layout["timeline"][0], bid)
+                c["tls"] = tls
             amb = Mailbox(tag)
 
             cp = {"put_bf": amb.put_bf, "rank": rank}
@@ -1187,7 +1261,19 @@ def build_mono_k2(key: MonoBuild):
                 scratch=scratch,
                 epoch=epoch,
             )
-            run_ffn(key, lds, a, amb, bases, own, rank, ep)
+            run_ffn(
+                key,
+                lds,
+                a,
+                amb,
+                bases,
+                own,
+                rank,
+                ep,
+                tls=tls,
+                tl_start=0,
+                tl_count=32,
+            )
 
     @flyc.jit
     def launch(

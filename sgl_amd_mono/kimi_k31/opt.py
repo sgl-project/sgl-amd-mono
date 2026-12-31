@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Option bits of the wide launches (``gfx950.layer.kda_layer(opt=)``, ``gfx950.dsa_post.dsa_post(opt=)``;
-wide.py: ``SGLANG_AMD_MONO_K31_WIDE_OPT``): bits 1, 2, 4 and 2048 for buckets of up to ``OPT_SMALL_ROWS`` rows, bits
+"""Option bits of the wide launches (``gfx950.layer.kda_layer(opt=)``, ``gfx950.dsa_post.dsa_post(opt=)``):
+bits 1, 2, 4 and 2048 for buckets of up to ``OPT_SMALL_ROWS`` rows, bits
 8, 16, 32, 256 and 512 for the buckets past them, bits 64, 1024 and 8192 for every bucket (4096: 33 .. ``OPT_SMALL_ROWS`` rows); the outputs are the same. A bit that does
 not apply to a bucket is dropped from its build: the kernel is the one built without it."""
 
@@ -48,8 +48,7 @@ OPT_FRONT_COLS_SMALL = 4096
 # K loop is shorter (a 60-row router GEMM alone: 9.9 us on 64 x 96 tiles, 6.2 on 64 x 32): the picks start earlier
 OPT_ROUTER_TILES = 8192
 
-# what a server runs: every bit (each leaves the launches' outputs bit for bit the same). SGLANG_AMD_MONO_K31_WIDE_OPT
-# replaces the word, for debugging: 0 is the launches before the bits
+# what a server runs: every bit (each leaves the launches' outputs bit for bit the same)
 WIDE_OPT = (
     OPT_SDOWN_PLACE
     | OPT_TOPK_SLIM

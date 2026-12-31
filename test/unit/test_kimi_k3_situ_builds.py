@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Selecting a SiTU variant must not return a launcher built for the other math."""
 
-import os
-
 import pytest
 
 
@@ -33,10 +31,9 @@ def test_situ_launcher_cache(site):
             )[0],
         )
 
-    enabled = os.environ.get(f"SGLANG_AMD_MONO_KIMI_{site.upper()}_SITU_1RCP") == "1"
     for build in builders:
         off, on = build(situ_1rcp=False), build(situ_1rcp=True)
         assert off is not on
-        assert build() is (on if enabled else off)
+        assert build() is off
         assert build(situ_1rcp=False) is off
         assert build(situ_1rcp=True) is on

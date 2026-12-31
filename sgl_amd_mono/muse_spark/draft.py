@@ -52,10 +52,15 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.arch import GFX1250
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.muse_spark import DRAFT_TOKENS, TP
 from sgl_amd_mono.muse_spark import spec as target
-from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
+from sgl_amd_mono.muse_spark.config import DRAFT_TOKENS, TP
+
+if GFX1250:
+    from sgl_amd_mono.muse_spark.gfx1250.config import WIDTHS
+else:
+    from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
 
 _PKG = "sgl_amd_mono.muse_spark." + ("gfx1250" if GFX1250 else "gfx950")
 
@@ -243,14 +248,14 @@ class DraftRunner:
 
     def __init__(self, layers, rank: int, npes: int, cpu_group, device, w_final=None):
         from sgl_amd_mono.common import guard
+        from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
         from sgl_amd_mono.common.peer import PeerBuffer
 
         D = _k("draft_mlp")
         MAX_TOKENS = _k("config").MAX_TOKENS
         scratch_bytes = _k("layout").scratch_bytes
-        _ensure_writable_flydsl_cache = _k("runner")._ensure_writable_flydsl_cache
 
-        _ensure_writable_flydsl_cache()
+        ensure_writable_flydsl_cache()
         self.views = [_mlp_views(layer) for layer in layers]
         self.w_final = w_final
         self.rank, self.npes, self.device = rank, npes, torch.device(device)
@@ -674,7 +679,7 @@ class _Draft:
 
     def __init__(self, model, original, runner=None):
         self.model, self.original, self.runner = model, original, runner
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,

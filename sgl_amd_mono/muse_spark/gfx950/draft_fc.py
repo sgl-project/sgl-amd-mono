@@ -55,13 +55,11 @@ from sgl_amd_mono.common.plan import (
     pair_layout,
 )
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
-from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx950.config import MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx950.device import lds_barrier
 from sgl_amd_mono.muse_spark.gfx950.layout import RED_FLOATS, TILE, scratch_bytes
 from sgl_amd_mono.muse_spark.gfx950.stages.post_attn import acc_row_sum, acc_store
 
-BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 

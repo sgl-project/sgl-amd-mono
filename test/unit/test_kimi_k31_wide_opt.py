@@ -4,8 +4,8 @@
 from sgl_amd_mono.kimi_k31 import opt, wide
 
 
-def test_default_option_word_is_every_bit(monkeypatch) -> None:
-    """A server runs every option bit unless ``SGLANG_AMD_MONO_K31_WIDE_OPT`` gives another word (0: none)."""
+def test_default_option_word_is_every_bit() -> None:
+    """A server runs every settled option bit (``opt.WIDE_OPT``)."""
     bits = [
         v
         for k, v in vars(opt).items()
@@ -13,10 +13,7 @@ def test_default_option_word_is_every_bit(monkeypatch) -> None:
     ]
     assert all(v > 0 and v & (v - 1) == 0 for v in bits) and len(set(bits)) == len(bits)
     assert sum(bits) == opt.WIDE_OPT
-    monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT", raising=False)
     assert wide._layer_opt() == opt.WIDE_OPT
-    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT", value="0")
-    assert wide._layer_opt() == 0
 
 
 def test_default_option_word_tiles_meet_the_tile_constraints() -> None:

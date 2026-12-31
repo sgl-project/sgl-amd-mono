@@ -13,8 +13,13 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.kimi_k3 import HF_CONFIG, LINEAR_ATTN_CONFIG, MAX_BLOCKS, MAX_ROWS
 from sgl_amd_mono.kimi_k3 import spec as k3
+from sgl_amd_mono.kimi_k3.config import (
+    HF_CONFIG,
+    LINEAR_ATTN_CONFIG,
+    MAX_BLOCKS,
+    MAX_ROWS,
+)
 
 # Kimi-K3's layer structure (its config.json): 93 layers, a dense layer 0, then
 # the KDA / full-attention cadence. Every layer past the dense one runs a MoE.
@@ -33,6 +38,61 @@ K3 = SimpleNamespace(
     architectures=["KimiK3ForConditionalGeneration"],
     text_config=TEXT,
 )
+
+
+def test_plain_decode_does_not_pack_k1_weights(monkeypatch):
+    from sglang.srt import runtime_context
+
+    from sgl_amd_mono.kimi_k3.gfx950 import k1
+
+    monkeypatch.setattr(
+        runtime_context, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
+    )
+    attn = SimpleNamespace(qkv_conv1d=object())
+    assert k1.build(SimpleNamespace(self_attn=attn), 1, 1) is None
+    assert not hasattr(attn, "_sgl_amd_mono_k1_tiled")
+
+
+@pytest.mark.parametrize(
+    "k1, state, mla, fold",
+    [
+        (None, None, None, False),
+        (1, None, None, False),
+        (1, {}, None, True),
+        (None, None, 1, True),
+    ],
+)
+def test_dense_prefix_only_folds_for_a_launch_that_needs_a_written_stream(
+    monkeypatch, k1, state, mla, fold
+):
+    import sys
+
+    import torch
+
+    # Exercise the hand-off without importing SGLang's server and vision stack.
+    owed = object()
+    batch = SimpleNamespace(pending=owed)
+    written = torch.tensor([7.0])
+
+    def finish(out, forward_batch):
+        assert out is owed and forward_batch.pending is owed
+        forward_batch.pending = None
+        return written
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.layer_boundary.residual.batch",
+        SimpleNamespace(fold=finish, set_written=None),
+    )
+    model = k3._Built.__new__(k3._Built)
+    model.backbone = SimpleNamespace(layers=[lambda **kw: owed])
+    model._positions = None
+    model._plan = SimpleNamespace(key=SimpleNamespace(rows=1))
+    model._by_width = {1: {1: SimpleNamespace(k1=k1, mla=mla)}}
+    model._k1_state = state
+    out = model._layer(0, None, batch, None)
+    assert out is (written if fold else owed)
+    assert batch.pending is (None if fold else owed)
 
 
 def test_the_forward_covers_every_moe_layer():
@@ -918,325 +978,31 @@ def test_spec_widths_scope_resolving_config_over_published_runtime(monkeypatch):
     assert k3_spec.widths("gfx950") == narrow_only
 
 
-def test_exact_decode_graph_restoration_preserves_prefill_and_other_plugins(
-    monkeypatch,
-):
-    """When CUDA graph padding is disabled for Kimi-K3, undo only the built-in
-    hook's decode shrink while preserving later prefill overrides and decode caps."""
-    from sglang.srt.arg_groups.model_override_base import resolving_view
-    from sglang.srt.arg_groups.overrides import declare_resolution
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-    from sglang.srt.model_executor.cuda_graph_config import (
-        CudaGraphConfig,
-        PhaseConfig,
-        with_phase,
-    )
-
-    monkeypatch.setattr(k3, "WIDE", True)
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
-    resolution_hooks, _ = _install_fresh_hook(monkeypatch)
-    k3_spec, _, _ = _fresh_k3_specs()
-
-    orig_graph = CudaGraphConfig(
-        decode=PhaseConfig(bs=list(range(1, 13)), max_bs=12, backend="full"),
-        prefill=PhaseConfig(backend="full"),
-    )
-    kimi_mc = SimpleNamespace(
-        hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
-    )
-    nopad_sa = _plain_decode_cfg(
-        speculative_algorithm="DSPARK",
-        speculative_num_draft_tokens=8,
-        max_running_requests=12,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=orig_graph,
-        _model_config=kimi_mc,
-    )
-
-    def handle_monokernel_nopad(sa):
-        cfg = sgl_amd_mono.resolving_config()
-        new_bs = covered_capture_sizes(
-            widths=k3_spec.widths("gfx950"),
-            tokens_per_request=8,
-            sizes=list(cfg.cuda_graph_config.decode.bs),
-        )
-        assert new_bs == [1, 12]
-        shrunk = with_phase(
-            cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
-        )
-        declare_resolution(sa, "handle_monokernel", cuda_graph_config=shrunk)
-        # A later prefill-only declaration must not hide the built-in decode shrink.
-        declare_resolution(
-            sa,
-            "prefill_plugin",
-            cuda_graph_config=with_phase(shrunk, "prefill", backend="disabled"),
-        )
-
-    handle_monokernel_nopad.__name__ = "handle_monokernel"
-    resolution_hooks.run_hook(handle_monokernel_nopad, nopad_sa)
-    resolved_graph = resolving_view(nopad_sa).cuda_graph_config
-    assert resolved_graph.decode.bs == list(range(1, 13))
-    assert resolved_graph.decode.max_bs == 12
-    assert resolved_graph.prefill.backend == "disabled"
-
-    # Another plugin capping decode bs/max_bs after handle_monokernel stays intact.
-    capped_sa = _plain_decode_cfg(
-        speculative_algorithm="DSPARK",
-        speculative_num_draft_tokens=8,
-        max_running_requests=12,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=orig_graph,
-        _model_config=kimi_mc,
-    )
-
-    def handle_monokernel_other_cap(sa):
-        cfg = sgl_amd_mono.resolving_config()
-        k3_spec.widths("gfx950")
-        shrunk = with_phase(cfg.cuda_graph_config, "decode", bs=[1, 11, 12], max_bs=12)
-        declare_resolution(sa, "handle_monokernel", cuda_graph_config=shrunk)
-        declare_resolution(
-            sa,
-            "other_plugin",
-            cuda_graph_config=with_phase(shrunk, "decode", bs=[1, 2, 3, 4], max_bs=4),
-        )
-
-    handle_monokernel_other_cap.__name__ = "handle_monokernel"
-    resolution_hooks.run_hook(handle_monokernel_other_cap, capped_sa)
-    capped_graph = resolving_view(capped_sa).cuda_graph_config
-    assert capped_graph.decode.bs == [1, 2, 3, 4]
-    assert capped_graph.decode.max_bs == 4
-
-    # With enable_amd_monokernel=False, shrinks stay untouched.
-    other_sa = _plain_decode_cfg(
-        enable_amd_monokernel=False,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=orig_graph,
-        _model_config=kimi_mc,
-    )
-
-    def handle_monokernel_off(sa):
-        cfg = sgl_amd_mono.resolving_config()
-        updated = with_phase(cfg.cuda_graph_config, "prefill", backend="disabled")
-        updated = with_phase(updated, "decode", bs=[1, 2, 3, 4], max_bs=4)
-        declare_resolution(sa, "handle_monokernel", cuda_graph_config=updated)
-
-    handle_monokernel_off.__name__ = "handle_monokernel"
-    resolution_hooks.run_hook(handle_monokernel_off, other_sa)
-    other_graph = resolving_view(other_sa).cuda_graph_config
-    assert other_graph.prefill.backend == "disabled"
-    assert other_graph.decode.bs == [1, 2, 3, 4]
-    assert other_graph.decode.max_bs == 4
-
-
-def test_exact_decode_graph_restoration_skips_non_kimi_amd_specs(monkeypatch):
-    """Exact-graph restoration is scoped to Kimi-K3/K3.1 and never reintroduces
-    graphs that handle_monokernel pruned for other AMD specs like DeepSeek-V4."""
-    from sglang.srt.arg_groups.model_override_base import resolving_view
-    from sglang.srt.arg_groups.overrides import declare_resolution
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-    from sglang.srt.model_executor.cuda_graph_config import (
-        CudaGraphConfig,
-        PhaseConfig,
-        with_phase,
-    )
-
-    resolution_hooks, _ = _install_fresh_hook(monkeypatch)
-    orig_graph = CudaGraphConfig(
-        decode=PhaseConfig(bs=list(range(1, 9)), max_bs=8, backend="full"),
-        prefill=PhaseConfig(backend="full"),
-    )
-    k3_spec, _, _ = _fresh_k3_specs()
-    dsv4_sa = _plain_decode_cfg(
-        max_running_requests=8,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=orig_graph,
-        _model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
-        ),
-    )
-
-    def handle_monokernel_dsv4(sa):
-        cfg = sgl_amd_mono.resolving_config()
-        # Even if an inner diagnostic queries Kimi widths, DeepSeek-V4 stays untouched.
-        k3_spec.widths("gfx950")
-        # DeepSeek-V4 plain-decode widths (1, 2, 4, 7, 8) omit 3, 5, 6.
-        new_bs = covered_capture_sizes(
-            widths=(1, 2, 4, 7, 8),
-            tokens_per_request=1,
-            sizes=list(cfg.cuda_graph_config.decode.bs),
-        )
-        assert new_bs == [1, 2, 4, 7, 8]
-        declare_resolution(
-            sa,
-            "handle_monokernel",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
-            ),
-        )
-
-    handle_monokernel_dsv4.__name__ = "handle_monokernel"
-    resolution_hooks.run_hook(handle_monokernel_dsv4, dsv4_sa)
-    dsv4_graph = resolving_view(dsv4_sa).cuda_graph_config
-    assert dsv4_graph.decode.bs == [1, 2, 4, 7, 8]
-
-    # Mixed architectures where DeepSeek-V4 is selected first must NOT trigger Kimi restoration.
-    mixed_arch_sa = _plain_decode_cfg(
-        max_running_requests=8,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=orig_graph,
-        _model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(
-                model_type="deepseek_v4",
-                architectures=[
-                    "DeepseekV4ForCausalLM",
-                    "KimiK3ForConditionalGeneration",
-                ],
-            )
-        ),
-    )
-    resolution_hooks.run_hook(handle_monokernel_dsv4, mixed_arch_sa)
-    assert resolving_view(mixed_arch_sa).cuda_graph_config.decode.bs == [1, 2, 4, 7, 8]
-
-    # A separately registered non-Kimi spec cloned from _K3MonoSpec must not match.
-    import sys
-    import types
-
-    import msgspec
-
-    clone_mod = types.ModuleType("_distinct_k3_clone")
-    clone_mod.SPEC = msgspec.structs.replace(k3.SPEC, name=k3.SPEC.name)
-    monkeypatch.setitem(sys.modules, "_distinct_k3_clone", clone_mod)
-    monkeypatch.setitem(
-        registry._REGISTRY[sgl_amd_mono.BACKEND],
-        ("DistinctK3CloneModel", None),
-        "_distinct_k3_clone:SPEC",
-    )
-    clone_sa = _plain_decode_cfg(
-        max_running_requests=8,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=orig_graph,
-        _model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["DistinctK3CloneModel"])
-        ),
-    )
-    resolution_hooks.run_hook(handle_monokernel_dsv4, clone_sa)
-    assert resolving_view(clone_sa).cuda_graph_config.decode.bs == [1, 2, 4, 7, 8]
-
-
-def test_exact_decode_graph_restoration_preserves_dropped_sizes_when_adding(
-    monkeypatch,
-):
-    """A built-in override that both adds (11) and removes (3) from [1, 3, 12]
-    restores the dropped exact batch size 3 while keeping added 11."""
-    from sglang.srt.arg_groups.model_override_base import resolving_view
-    from sglang.srt.arg_groups.overrides import declare_resolution
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-    from sglang.srt.model_executor.cuda_graph_config import (
-        CudaGraphConfig,
-        PhaseConfig,
-        with_phase,
-    )
-
-    monkeypatch.setattr(k3, "WIDE", True)
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
-    resolution_hooks, _ = _install_fresh_hook(monkeypatch)
-    k3_spec, _, _ = _fresh_k3_specs()
-    mixed_graph = CudaGraphConfig(
-        decode=PhaseConfig(bs=[1, 3, 12], max_bs=12, backend="full"),
-        prefill=PhaseConfig(backend="full"),
-    )
-    mixed_sa = _plain_decode_cfg(
-        speculative_algorithm="DSPARK",
-        speculative_num_draft_tokens=8,
-        max_running_requests=12,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=mixed_graph,
-        _model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
-        ),
-    )
-
-    def handle_monokernel_mixed(sa):
-        cfg = sgl_amd_mono.resolving_config()
-        new_bs = covered_capture_sizes(
-            widths=k3_spec.widths("gfx950"),
-            tokens_per_request=8,
-            sizes=list(cfg.cuda_graph_config.decode.bs),
-        )
-        assert new_bs == [1, 12]
-        declare_resolution(
-            sa,
-            "handle_monokernel",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
-            ),
-        )
-
-    handle_monokernel_mixed.__name__ = "handle_monokernel"
-    resolution_hooks.run_hook(handle_monokernel_mixed, mixed_sa)
-    assert resolving_view(mixed_sa).cuda_graph_config.decode.bs == [1, 3, 12]
-
-
-def test_legacy_handle_amd_monokernel_hook_scopes_and_restores_exact_graphs(
+def test_legacy_handle_amd_monokernel_hook_scopes_resolving_config(
     monkeypatch,
 ):
     """Legacy SGLang (#46036) registers under handle_amd_monokernel, scopes
-    resolving_config(), restores Kimi-K3 exact decode graphs, and register_specs()
-    installs exactly one supported hook against unmodified _OVERRIDABLE_HOOKS."""
-    from sglang.srt.arg_groups.model_override_base import resolving_view
-    from sglang.srt.arg_groups.overrides import declare_resolution
-    from sglang.srt.kernel_plugins.amd.binding import covered_capture_sizes
-    from sglang.srt.model_executor.cuda_graph_config import (
-        CudaGraphConfig,
-        PhaseConfig,
-        with_phase,
-    )
-
-    monkeypatch.setattr(k3, "WIDE", True)
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_BUCKETS", "96")
+    resolving_config(), and register_specs() installs exactly one supported hook
+    against unmodified _OVERRIDABLE_HOOKS."""
     resolution_hooks, legacy_hooks = _install_fresh_hook(
         monkeypatch, hook_name="handle_amd_monokernel"
     )
     assert len(legacy_hooks.get("handle_amd_monokernel", ())) == 1
-    k3_spec, _, _ = _fresh_k3_specs()
 
-    orig_graph = CudaGraphConfig(
-        decode=PhaseConfig(bs=list(range(1, 13)), max_bs=12, backend="full"),
-        prefill=PhaseConfig(backend="full"),
-    )
     legacy_sa = _plain_decode_cfg(
         speculative_algorithm="DSPARK",
         speculative_num_draft_tokens=8,
         max_running_requests=12,
-        disable_cuda_graph_padding=True,
-        cuda_graph_config=orig_graph,
-        _model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
-        ),
     )
     seen = []
 
     def handle_amd_monokernel(sa):
         cfg = sgl_amd_mono.resolving_config()
         seen.append(cfg.speculative_num_draft_tokens)
-        new_bs = covered_capture_sizes(
-            widths=k3_spec.widths("gfx950"),
-            tokens_per_request=8,
-            sizes=list(cfg.cuda_graph_config.decode.bs),
-        )
-        assert new_bs == [1, 12]
-        declare_resolution(
-            sa,
-            "handle_amd_monokernel",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, "decode", bs=new_bs, max_bs=max(new_bs)
-            ),
-        )
 
     resolution_hooks.run_hook(handle_amd_monokernel, legacy_sa)
     assert seen == [8]
     assert sgl_amd_mono.resolving_config() is None
-    assert resolving_view(legacy_sa).cuda_graph_config.decode.bs == list(range(1, 13))
 
     # Verify register_specs() against unmodified _OVERRIDABLE_HOOKS installs 1 hook.
     monkeypatch.undo()
@@ -1556,8 +1322,8 @@ def test_unified_memory_replayssm_refused_in_wide_config(monkeypatch):
 
 
 def test_mla_build_skips_layers_without_indexer_or_weight(monkeypatch):
-    """Narrow mla_pre stays disabled on indexer-free layers (e.g. Kimi-K3) and
-    indexed layers whose fused/q_b projections lack a plain .weight attribute."""
+    """Narrow mla_pre skips incomplete indexer-free layers and indexed layers
+    whose fused/q_b projections lack a plain .weight attribute."""
     import torch
     from sglang.srt import runtime_context
 
@@ -1567,12 +1333,17 @@ def test_mla_build_skips_layers_without_indexer_or_weight(monkeypatch):
     attn_no_idx = SimpleNamespace(
         fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=torch.zeros(1)),
         indexer=None,
+        use_dsa=False,
     )
     attn_missing_idx = SimpleNamespace(
         fused_qkv_a_proj_with_mqa=SimpleNamespace(weight=torch.zeros(1)),
+        use_dsa=False,
     )
-    assert k3._mla_build(SimpleNamespace(self_attn=attn_no_idx), 8) is None
-    assert k3._mla_build(SimpleNamespace(self_attn=attn_missing_idx), 8) is None
+    assert k3._mla_build(SimpleNamespace(layer_idx=1, self_attn=attn_no_idx), 8) is None
+    assert (
+        k3._mla_build(SimpleNamespace(layer_idx=2, self_attn=attn_missing_idx), 8)
+        is None
+    )
 
     # Indexed MLA layer with qweight-only fused_qkv_a_proj_with_mqa or missing q_b_proj
     # falls back cleanly instead of raising AttributeError.

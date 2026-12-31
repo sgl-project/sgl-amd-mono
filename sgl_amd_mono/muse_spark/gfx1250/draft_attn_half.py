@@ -49,7 +49,6 @@ from sgl_amd_mono.common.plan import (
     pair_layout,
 )
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
-from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import (
     TRACE_LAYERS,
@@ -92,7 +91,6 @@ from sgl_amd_mono.muse_spark.gfx1250.draft_mlp import (
 )
 from sgl_amd_mono.muse_spark.gfx1250.layout import scratch_bytes
 
-BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 

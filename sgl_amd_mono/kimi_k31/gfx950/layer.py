@@ -30,10 +30,10 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
+from sgl_amd_mono.common.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import sreg
 from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
 from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pre
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
@@ -232,7 +232,7 @@ def kda_layer(
     ring=True,
     opt=0,
     gram_cached=None,
-    situ_1rcp=mf.WIDE_SITU_1RCP,
+    situ_1rcp=False,
 ):
     """Build the layer launch; returns (launch, plan). Arguments: the pre half's
     (lat_p, sh_p, w_up (``pre.fold_up``), prefix, cw_a, w_in, w_ip, ip_buf (in_proj

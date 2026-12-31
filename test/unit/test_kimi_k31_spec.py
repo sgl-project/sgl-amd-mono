@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import sgl_amd_mono
-from sgl_amd_mono.kimi_k3 import MAX_ROWS
+from sgl_amd_mono.kimi_k3.config import MAX_ROWS
 from sgl_amd_mono.kimi_k31 import spec as k31
 from sgl_amd_mono.kimi_k31 import wide
 
@@ -153,7 +153,7 @@ def test_the_launches_name_their_server_args():
 
 
 def _reasons(monkeypatch, *, in_proj=torch.bfloat16):
-    from sgl_amd_mono.kimi_k3 import CORE, HF_CONFIG
+    from sgl_amd_mono.kimi_k3.config import CORE, HF_CONFIG
     from sgl_amd_mono.kimi_k3.gfx950.attention import kda
 
     monkeypatch.setattr(k31.k3, "_model_disable_reasons", lambda *a: [])
@@ -344,8 +344,6 @@ def test_every_bucket_is_a_served_width_so_its_launch_sort_is_read(
         monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", raising=False)
     else:
         monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_BUCKETS", value=override)
-    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT", value="1")
-    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK", value="1")
     monkeypatch.setattr(presort, "sort_kind", lambda: "aux16")
     for L in wide.SUPPORTED_L:
         for b in wide.buckets(L=L):

@@ -22,7 +22,7 @@ from sgl_amd_mono.common.ops import (
     xshfl,
 )
 from sgl_amd_mono.common.plan import first_task
-from sgl_amd_mono.common.stamps import stamp
+from sgl_amd_mono.common.stamps import mark
 from sgl_amd_mono.common.sync import preg
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_f32,
@@ -608,7 +608,7 @@ def run_front(
         kt_first = bid - kt_from
         for t in range((kt_first >= 0).select(kt_first, fx.Int32(s)), s, kt_step):
             stage_kt(c, t)
-    stamp(c, 35)
+    mark(c, 35)
     poss = [wqb_pos(c, t0, n) for t0, n in tiles]
 
     def x_loads(t0, n):
@@ -679,10 +679,10 @@ def run_front(
         # the wq_b weights in flight through the wait on q
         bops = wqb_weights()
 
-    stamp(c, 36)
+    mark(c, 36)
     for t in range(first_task(bid, QKV0), own, BLOCKS):
         stage_qkv(c, t)
-    stamp(c, 37)
+    mark(c, 37)
 
     # wq_b: every task's rows for one token tile at a time
     ropes = [wqb_rope(c, wqb_task, poss[ti], tiles[ti][1]) for ti in range(len(tiles))]
@@ -734,12 +734,12 @@ def run_front(
             )
             gpu.barrier()
             if const_expr(ti == 0):
-                stamp(c, 38)
+                mark(c, 38)
             stage_wqb(c, wqb_task, bops, t0, n, ropes[ti])
             index_tile(ti, t0, n)
     else:
         await_flags(c, c["qrdy"], s, lambda u: u)
-        stamp(c, 38)
+        mark(c, 38)
         qx = (c["qx8"], c["qx8s"], QX_WORDS, 0, QX_WORDS, Q_RANK // 32, 0, Q_RANK // 32)
         regs = rows_loads(c, *qx, *tiles[0])
         for ti in range_constexpr(len(tiles)):
@@ -751,4 +751,4 @@ def run_front(
             index_tile(ti, t0, n)
     if const_expr(chains is not None):
         index_query.run_iquant(c, a, s)
-    stamp(c, 39)
+    mark(c, 39)

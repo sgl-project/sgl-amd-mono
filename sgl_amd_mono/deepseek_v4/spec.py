@@ -21,6 +21,22 @@ computed as SGLang's decode computes them, on MXFP8 activations. The rest of eac
 layer (about 0.1 GB a rank) is packed from the checkpoint at build, before SGLang
 sizes the KV cache, and logged. A launch holds at most 8 rows: a decode step of up to
 8 requests, or with DSpark one request's verify; a wider step runs SGLang's path.
+
+One server runs another forward for its routed steps: DSpark at 7 tokens a request
+(block size 6) on SGLang's plain TP layers and aiter's MoE, with the shared expert
+fused into the experts (``layer_launch.serves``). One request's verify step there is
+SGLang's own forward with each decoder layer in two span launches that read
+SGLang's weights in place (``layer_launch.py``); nothing is packed for it. Every
+other server -- a plain decode, another verify width, PD disaggregation, ... --
+runs the one-launch layer described above.
+
+Which of the two it is, is decided in the spec's model check, on every rank of a
+load, before SGLang reads the spec's widths (``_decision_then_reasons``). A rank
+decided for the span launches also routes two requests' verify step, 14 rows
+(``_Dsv4MonoSpec.widths``): there every layer but the model's first runs its two
+launches, and the first runs SGLang's own layer forward. The launcher, which reads
+the widths in a process that checked no
+model, and every other server see the one-launch layer's widths.
 """
 
 from __future__ import annotations
@@ -51,6 +67,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.deepseek_v4 import layer_launch
 from sgl_amd_mono.deepseek_v4.gfx950.config import MAX_TOKENS
 
 # the step rows a launch is built for: a decode step pads to 1, 2, 4 or 8 requests,
@@ -67,6 +84,7 @@ SGLANG_READS = {
         "DeviceLimits",
         "Feature",
         "MonoSpec",
+        "MonoSpec.widths(isa)",
         "Numerics",
         "NumericsKind",
         "Requirements",
@@ -142,13 +160,34 @@ SGLANG_READS = {
     "srt/models/deepseek_v2.py": ("experts",),
 }
 
-# Per launch output against SGLang's layer on the same GPU and inputs
+# Per launch output against SGLang's layer on the same GPU and inputs. Of the span
+# launches (layer_launch.py): on a step whose rows the launch's router and every
+# rank's SGLang router route alike. On a row whose sixth and seventh scores are close
+# SGLang's ranks pick differently from each other and from the launch, and the two
+# outputs then differ by an expert: SGLang's router called again on the same rows
+# does not repeat its picks, the launch's route is the same bits on every rank
+# (the README's Numerics has what was measured on a served model)
+#
+# The compress state rows (the compressor's and the indexer compressor's kv | score
+# projection of a row): arithmetic changed on purpose. The launch adds a row's products
+# in fp32 and rounds the sum once to bf16. SGLang's product for a verify step's rows is
+# another value and does not repeat its bytes on the same rows (the README's Numerics
+# has what was measured), so the bound is against the exact product rounded once and
+# none is declared against SGLang's op. The bound is a tensor's relative error of one
+# bf16 step of a value, 2^-7: nearly every element is the exact product rounded once,
+# one whose fp32 sum lies on the other side of a rounding point is a step off, and one
+# whose product is near 0 can be several of its own steps off
+# (test/kernels/deepseek_v4/check_attn_comp.py holds the bound, prints how many
+# elements differ and by how many steps, and prints SGLang's op beside).
 NUMERICS = Numerics(
     NumericsKind.TOLERANCE,
     {
         # the layer's residual streams out (the kernel rounds as the original V4 path)
         "layer.x_out.cosine": 0.999,
         "layer.x_out.rel": 0.05,
+        # the compress state rows, as a tensor, against the exact product rounded once
+        # to bf16
+        "attn.kv_score.rel": 2.0**-7,
     },
 )
 
@@ -438,7 +477,7 @@ class _Built:
         return hidden, pre_hc_head
 
 
-def _build(model, hf_config, ctx) -> _Built:
+def _build(model, hf_config, ctx):
     import logging
 
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -450,6 +489,17 @@ def _build(model, hf_config, ctx) -> _Built:
     from sgl_amd_mono.deepseek_v4.gfx950.weights import Checkpoint
 
     log = logging.getLogger(__name__)
+    serves, why = layer_launch.decided(model, hf_config)
+    if serves:
+        # DSpark verify steps of 7 rows a request: each layer in two span launches
+        return layer_launch.build(model, hf_config, ctx)
+    if _tokens_per_request() > 1:
+        # a condition that could not be read is how a change in SGLang shows
+        log.log(
+            logging.WARNING if layer_launch.unread(why) else logging.INFO,
+            "DeepSeek-V4 monokernels: the verify steps run the one-launch layer (%s)",
+            "; ".join(why),
+        )
     p = get_parallel()
     t0 = time.perf_counter()
     layers = _layers(model, hf_config, Checkpoint(hf_config._name_or_path), ctx.copies)
@@ -484,7 +534,29 @@ def _build(model, hf_config, ctx) -> _Built:
     return _Built(model, runner)
 
 
-SPEC = MonoSpec(
+def _decision_then_reasons(model, hf_config, copies: dict) -> list[str]:
+    """The model check, as SGLang runs it on every rank of a load before it reads the
+    spec's widths: the ranks' decision which forward this server's verify steps run
+    (``layer_launch.serves``: it is no reason and adds none), then the load's
+    refusals as they were."""
+    layer_launch.serves(model, hf_config)
+    return _model_disable_reasons(model, hf_config, copies)
+
+
+class _Dsv4MonoSpec(MonoSpec, frozen=True):
+    """The spec's widths on the server at hand. ``devices`` declares the one-launch
+    layer's widths, which every server routes. A server whose verify steps were
+    decided for the span launches (in the model check, before SGLang reads the
+    widths) also routes the two-request verify step. Wherever no such decision
+    stands -- the launcher, which sizes the decode graphs' capture list from the
+    widths; a tool; any other server -- the widths are ``devices``' own."""
+
+    def widths(self, isa: str) -> tuple[int, ...]:
+        widths = super().widths(isa)
+        return widths + tuple(w for w in layer_launch.more_widths() if w not in widths)
+
+
+SPEC = _Dsv4MonoSpec(
     name="deepseek_v4_hip",
     devices={
         "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(8,), resident_blocks=BLOCKS)
@@ -523,7 +595,7 @@ SPEC = MonoSpec(
         },
     ),
     numerics=NUMERICS,
-    model_disable_reasons=_model_disable_reasons,
+    model_disable_reasons=_decision_then_reasons,
     build=_build,
     api_version=1,  # SGLang's MONOKERNEL_API_VERSION
     config_disable_reasons=_config_disable_reasons,

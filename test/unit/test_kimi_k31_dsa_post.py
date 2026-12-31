@@ -220,12 +220,7 @@ def _fake_dsa_layer(
 def test_dsa_fusable_negative_gates(monkeypatch) -> None:
     """Every safety gate in _dsa_fusable rejects incompatible layers instead of mis-launching."""
     monkeypatch.setattr(wide, "_tail_fusable", lambda layer: True)
-    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", raising=False)
     assert wide._dsa_fusable(_fake_dsa_layer()) is True
-
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "0")
-    assert wide._dsa_fusable(_fake_dsa_layer()) is False
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
 
     for bad_kwargs in (
         {"block_write": True},
@@ -324,7 +319,6 @@ def test_dsa_post_takes_a_quark_fp8_o_proj(monkeypatch) -> None:
         bias=None,
     )
     monkeypatch.setattr(wide, "_tail_fusable", lambda _l: True)
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
     assert wide._dsa_fusable(layer) is True
 
 
@@ -357,7 +351,7 @@ def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
     layer.attn_boundary = SimpleNamespace(
         prepare=lambda hidden, fb, capture_gathered=None: hidden
     )
-    pk = SimpleNamespace(i=3, layer=layer, moe=SimpleNamespace())
+    pk = SimpleNamespace(i=3, layer=layer, moe=SimpleNamespace(), pre_w=None)
 
     monkeypatch.setitem(
         sys.modules,
@@ -409,9 +403,11 @@ def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> N
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
     b = 32
-    pk0 = SimpleNamespace(i=3, nvb=1, front_rows=None, eps=1e-6, o_fmt=None)
-    pk1 = SimpleNamespace(i=7, nvb=1, front_rows=None, eps=1e-6, o_fmt=None)
-    pk2 = SimpleNamespace(i=11, nvb=2, front_rows=None, eps=1e-6, o_fmt=None)
+    pk0 = SimpleNamespace(i=3, nvb=1, front_rows=None, eps=1e-6, o_fmt=None, pre_w=None)
+    pk1 = SimpleNamespace(i=7, nvb=1, front_rows=None, eps=1e-6, o_fmt=None, pre_w=None)
+    pk2 = SimpleNamespace(
+        i=11, nvb=2, front_rows=None, eps=1e-6, o_fmt=None, pre_w=None
+    )
 
     w = object.__new__(wide.Wide)
     w.L = 8
@@ -430,6 +426,7 @@ def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> N
     w._dsa_launch_args = lambda *args: ()
     bufs = dict(
         cfg=None,
+        dsa_pre=None,
         core=torch.zeros(b, wide.KO, dtype=torch.bfloat16),
         pout=[
             torch.zeros(b, wide.H, dtype=torch.bfloat16),

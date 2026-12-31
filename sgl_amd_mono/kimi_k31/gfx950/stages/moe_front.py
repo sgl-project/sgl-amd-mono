@@ -17,8 +17,6 @@ weights sigmoid(logit) renormalized); ``situ_row`` applies SiTU to the shared
 gate / up (bf16, as the shared MLP rounds), and the shared down GEMM follows.
 """
 
-import os
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -79,13 +77,12 @@ FINE_MARKS = (
 
 def _fine(c, name):
     if c.get("tl_fine") is not None:
-        from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp
+        from sgl_amd_mono.common.stamps import stamp
 
         stamp(True, c["tl_fine"], c["tid"], FINE_MARKS.index(name))
 
 
 LOG2E = 1.4426950408889634
-WIDE_SITU_1RCP = os.environ.get("SGLANG_AMD_MONO_KIMI_WIDE_SITU_1RCP") == "1"
 
 
 def gathered_tiles(bn):
