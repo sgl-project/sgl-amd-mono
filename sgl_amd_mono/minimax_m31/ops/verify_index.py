@@ -77,7 +77,7 @@ class IndexExchange:
     def __init__(self, group, device: torch.device, max_width: int, query_len: int):
         if dist.get_world_size(group) != WORLD or query_len not in (4, 8):
             raise ValueError("index exchange requires four ranks and 4 or 8 query rows")
-        self.group, self.device = group, device
+        self.device = device
         self.rank = dist.get_rank(group)
         self.query_len = query_len
         self.max_width = max_width

@@ -329,7 +329,6 @@ class SdmaPush:
         self.pool = torch.as_tensor(
             peer.DeviceBytes(self.pool_ptrs[rank], pool_bytes), device=device
         )
-        self.group = cpu_group
         peer.write_guard(rank, self.flag_ptrs, device, nflags)
         self.guard = self.flag_ptrs[rank] + nflags
         agents = gpu_agents()

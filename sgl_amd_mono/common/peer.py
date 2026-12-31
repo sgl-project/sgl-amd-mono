@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+# ``hip_runtime`` and ``allocation_base`` are modified from Inferact/amd-kernels@3b70bbe:
+# amd_kernels/common/hip_runtime.py
 """Symmetric peer memory for in-kernel TP collectives, through this process's HIP runtime.
 
 ``create_shared_buffer`` supports only CUDA. Construction is collective, and all
