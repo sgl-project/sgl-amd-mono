@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 import torch.distributed as dist
@@ -100,8 +99,6 @@ def _dense(tensor, dtype, *shape):
 
 
 def _config_disable_reasons(cfg, hf_config):
-    if os.environ.get("SGLANG_AMD_MONO_ERGO_DRAFT", "1") == "0":
-        return ["disabled by SGLANG_AMD_MONO_ERGO_DRAFT=0"]
     if cfg.tp_size != DK.DRAFT_TP:
         return [
             f"Ergo DSpark draft mono requires tp_size={DK.DRAFT_TP}, got {cfg.tp_size}"

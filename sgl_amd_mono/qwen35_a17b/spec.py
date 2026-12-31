@@ -32,7 +32,6 @@ def _config_disable_reasons(cfg: ServerArgsView | None, hf_config: Any) -> list[
             "Qwen3.5 family serves dynamic 128x128 block-FP8; "
             f"quant_method {method!r} is not in this package (MXFP4 stays on its own path)"
         ]
-    fp8._install_block_fp8_linear()
     return fp8._config_disable_reasons(cfg, hf_config)
 
 
@@ -50,7 +49,6 @@ def _build(model: torch.nn.Module, hf_config: Any, ctx: BuildContext):
         raise ValueError(
             f"Qwen3.5 family has no monokernel for quant_method {method!r}"
         )
-    fp8._install_block_fp8_linear()
     return fp8.SPEC.build(model, hf_config, ctx)
 
 

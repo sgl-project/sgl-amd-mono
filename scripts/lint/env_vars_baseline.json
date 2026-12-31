@@ -30,13 +30,6 @@
     "sgl_amd_mono/deepseek_v41/glue/accept.py": [
       "SGLANG_SPEC_TP_SYNC"
     ],
-    "sgl_amd_mono/ergo/draft.py": [
-      "SGLANG_AMD_MONO_ERGO_DRAFT"
-    ],
-    "sgl_amd_mono/ergo/gfx950/runner.py": [
-      "SGLANG_AMD_MONO_ERGO_GLOBAL",
-      "SGLANG_AMD_MONO_ERGO_SWA"
-    ],
     "sgl_amd_mono/glm53/draft.py": [
       "SGLANG_AMD_MONO_DRAFT_FAULT"
     ],
@@ -185,9 +178,6 @@
       "SGLANG_AMD_MONO_MUSE_FP8_DENSE",
       "SGLANG_AMD_MONO_MUSE_QUANT_BF16"
     ],
-    "sgl_amd_mono/qwen35_a17b/fp8/gfx950/barrier.py": [
-      "SGLANG_AMD_MONO_BARRIER_GRID"
-    ],
     "sgl_amd_mono/qwen38_flash_next/draft.py": [
       "SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8"
     ]
@@ -195,9 +185,6 @@
   "writes": {
     "sgl_amd_mono/muse_spark/spec.py": [
       "SGLANG_AMD_MONO_K3_WAVE"
-    ],
-    "sgl_amd_mono/qwen35_a17b/fp8/gfx950/gemv.py": [
-      "SGLANG_ROCM_SMALLM_FP8_BS"
     ]
   }
 }

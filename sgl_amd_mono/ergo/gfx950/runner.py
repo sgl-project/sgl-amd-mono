@@ -5,7 +5,6 @@
 """Build the persistent layer launches and bind SGLang's live Ergo tensors."""
 
 import logging
-import os
 
 import torch
 import torch.distributed as dist
@@ -20,8 +19,6 @@ from . import layer as K
 from . import layout as L
 
 logger = logging.getLogger(__name__)
-_USE_SWA_ENV = os.environ.get("SGLANG_AMD_MONO_ERGO_SWA", "1") != "0"
-_USE_GLOBAL_ENV = os.environ.get("SGLANG_AMD_MONO_ERGO_GLOBAL", "1") != "0"
 
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel",),
@@ -250,8 +247,7 @@ class ErgoRunner:
                 use_global = False
                 swa_args = {}
                 if (
-                    _USE_SWA_ENV
-                    and qkv is not None
+                    qkv is not None
                     and kv == 1
                     and forward_batch.forward_mode.is_target_verify()
                     and a.attn.sliding_window_size == K.SWA.WINDOW
@@ -297,8 +293,7 @@ class ErgoRunner:
                             kv_indices=w_indices,
                         )
                 elif (
-                    _USE_GLOBAL_ENV
-                    and s in self.keys_global
+                    s in self.keys_global
                     and qkv is not None
                     and kv == 2
                     and forward_batch.forward_mode.is_target_verify()

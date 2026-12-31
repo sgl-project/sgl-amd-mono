@@ -127,7 +127,6 @@ def _speculative_reasons(cfg: ServerArgsView) -> list[str]:
 
 
 def _config_disable_reasons(cfg: ServerArgsView | None, hf_config: Any) -> list[str]:
-    _install_block_fp8_linear()
     reasons = _speculative_reasons(cfg) if cfg is not None else []
     text = _text(hf_config)
     reasons += [
@@ -486,7 +485,6 @@ def _build(model: Any, hf_config: Any, ctx: BuildContext):
         raise ValueError(
             f"Qwen3.5 block-FP8 monokernel supports TP{list(TP_SIZES)}, got TP{tp}"
         )
-    _install_block_fp8_linear()
     layout = for_tp(tp)
     device = model.model.embed_tokens.weight.device
     # Picks the GEMV loop now: its compile check cannot run under graph capture
@@ -518,11 +516,3 @@ SPEC = MonoSpec(
     api_version=1,
     config_disable_reasons=_config_disable_reasons,
 )
-
-
-def _install_block_fp8_linear() -> None:
-    # Prefill uses SGLang's block-FP8 linear, whose gfx950 small-M helper imports
-    # symbols that module no longer defines. Install the stand-in before that import.
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import _allow_block_fp8_linear
-
-    _allow_block_fp8_linear()

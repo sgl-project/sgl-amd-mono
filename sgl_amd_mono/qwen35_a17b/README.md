@@ -124,9 +124,6 @@ rank stalls inside the phase-0 poll after publishing its tag, and the others blo
   rows. Every other step (prefill, the draft's extend and decode, wider batches, embeddings, pipeline stages, image
   inputs) runs `type(model).forward`, SGLang's own.
 - The draft model (`Qwen3_5ForCausalLMMTP`) has no spec, so SGLang runs it on the normal forward.
-- On SGLang builds whose gfx950 small-M block-FP8 helper imports names `smallm_moe_gfx950` no longer defines, the
-  spec installs a stand-in before that import, so the linears take aiter's block-scale GEMM. A standard-path server
-  on such a build needs the same stand-in to start at all.
 
 ## 6. Correctness checks
 

@@ -68,9 +68,6 @@ def _activations(rows, gen, device):
 
 @pytest.fixture(scope="module")
 def device():
-    from sgl_amd_mono.qwen35_a17b.fp8.gfx950.gemv import _allow_block_fp8_linear
-
-    _allow_block_fp8_linear()
     return torch.device("cuda")
 
 

@@ -13,8 +13,6 @@ them and each rank stops with a store to address 0x0.
 
 from __future__ import annotations
 
-import os
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -32,7 +30,7 @@ from sgl_amd_mono.qwen35_a17b.fp8.gfx950.layout import PHASE_BYTES, PHASE_FLAGS,
 SOURCES = kernel_sources(__name__)
 # The barrier does no work past the handshake, so one CTA is enough. Every extra
 # CTA only adds threads that poll the same uncached peer tags and slow the wait.
-GRID = int(os.environ.get("SGLANG_AMD_MONO_BARRIER_GRID", 1))
+GRID = 1
 
 
 def build_barrier(kind: int, rank: int, fault, tp: int = TP):
