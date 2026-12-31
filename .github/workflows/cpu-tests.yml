@@ -119,16 +119,31 @@ jobs:
             uv pip install --python .venv-ci/bin/python -q --no-build-isolation --prerelease allow -e ./sglang/python
             cuda_pkgs="$(.venv-ci/bin/python -c '
           import importlib.metadata as m
-          prefixes = ("flashinfer-", "nvidia-", "cuda-toolkit", "cuda-nvcc", "nvshmem4py-", "sglang-kernel", "sgl-fa3", "sgl-flash-mla", "sgl-deep-ep", "sgl-deep-gemm", "humming-kernels")
+          prefixes = ("flashinfer-", "nvidia-", "cuda-toolkit", "cuda-nvcc", "nvshmem4py-", "sglang-kernel", "sgl-fa3", "sgl-flash-mla", "sgl-deep-ep", "sgl-deep-gemm", "humming-kernels", "torchcodec")
           names = sorted({d.metadata["Name"] for d in m.distributions() if d.metadata["Name"] and d.metadata["Name"].lower().startswith(prefixes)})
           print(" ".join(names))
+          ')"
+            cpu_torch_specs="$(.venv-ci/bin/python -c '
+          import importlib.metadata as m
+          specs = []
+          for pkg in ("torch", "torchvision", "torchaudio"):
+              try:
+                  ver = m.version(pkg).split("+")[0]
+                  specs.append(f"{pkg}=={ver}")
+              except m.PackageNotFoundError:
+                  specs.append(pkg)
+          print(" ".join(specs))
           ')"
             if [[ -n "$cuda_pkgs" ]]; then
               # shellcheck disable=SC2086
               uv pip uninstall --python .venv-ci/bin/python $cuda_pkgs || true
             fi
-            uv pip install --python .venv-ci/bin/python -q --no-deps --reinstall torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+            # shellcheck disable=SC2086
+            uv pip install --python .venv-ci/bin/python -q --no-deps --reinstall $cpu_torch_specs --index-url https://download.pytorch.org/whl/cpu
           fi
+          # Fail loudly if any wheel ABI / shared-library link is broken (rather than letting
+          # base-branch failure masking hide it during unit-tests).
+          .venv-ci/bin/python -c 'import torchvision, sglang.srt.managers.req'
           # Expose venv executables (e.g. `ty` for test_ty_contract.py) on PATH.
           echo "$PWD/.venv-ci/bin" >> "$GITHUB_PATH"
           du -sh .venv-ci || true
