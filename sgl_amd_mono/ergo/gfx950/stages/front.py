@@ -21,21 +21,20 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import WAVES, row_sum
-from sgl_amd_mono.ergo.gfx950.ops import (
+from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf16_pair,
     bf16_round,
     hw_rsq,
-    ld,
     mfma_bf16,
+    row_sum,
     rsrc,
-    st,
-    traced,
     wave_sum,
     xshfl,
 )
+from sgl_amd_mono.common.plan import WAVES
+from sgl_amd_mono.ergo.gfx950 import layout as L
+from sgl_amd_mono.ergo.gfx950.ops import ld, st, traced
 from sgl_amd_mono.ergo.gfx950.stages import gemv
 from sgl_amd_mono.ergo.gfx950.stages.boundary import fp8x2
 

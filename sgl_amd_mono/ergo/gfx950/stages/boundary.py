@@ -25,22 +25,22 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.stamps import mark
-from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import WAVES, row_sum
-from sgl_amd_mono.ergo.gfx950.ops import (
+from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf16_pair,
     bf16_round,
     hw_rsq,
-    ld,
     mfma_bf16,
+    row_sum,
     rsrc,
-    traced,
     wave_sum,
     xred,
     xshfl,
 )
+from sgl_amd_mono.common.plan import WAVES
+from sgl_amd_mono.common.stamps import mark
+from sgl_amd_mono.ergo.gfx950 import layout as L
+from sgl_amd_mono.ergo.gfx950.ops import ld, traced
 from sgl_amd_mono.ergo.gfx950.stages import allreduce as AR
 from sgl_amd_mono.ergo.gfx950.stages import gemv
 

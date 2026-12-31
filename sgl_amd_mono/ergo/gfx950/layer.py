@@ -29,7 +29,15 @@ from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.ops import ld_i32, load_ptr64, peer_bases, uniform
+from sgl_amd_mono.common.plan import (
+    BLOCKS,
+    THREADS,
+    WAVES,
+    kernel_sources,
+    key_tuple,
+    pair_layout,
+)
 from sgl_amd_mono.common.precompile import run_compiled
 from sgl_amd_mono.common.stamps import TL_POINTS, mark, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import (
@@ -40,14 +48,6 @@ from sgl_amd_mono.common.sync import (
     sreg,
 )
 from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import (
-    BLOCKS,
-    THREADS,
-    WAVES,
-    pair_layout,
-    peer_bases,
-)
-from sgl_amd_mono.ergo.gfx950.ops import ld_i32, ld_ptr64, uniform
 from sgl_amd_mono.ergo.gfx950.stages import boundary as B
 from sgl_amd_mono.ergo.gfx950.stages import experts as E
 from sgl_amd_mono.ergo.gfx950.stages import front as F
@@ -394,7 +394,7 @@ def build_layer(key: LayerBuild):
         tls = alloc.allocate(TlLds).peek().v.ptr if key.timeline else None
         stamp_begin(key.timeline, tls, tid, TL_POINTS, mark0=False)
         mb = Mailbox(step_tag(epoch, layer))
-        own = ld_ptr64(peers, rank)
+        own = load_ptr64(peers, rank)
         with guard.scope(
             guard.Guard(
                 epoch,

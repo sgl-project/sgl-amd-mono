@@ -24,25 +24,19 @@ Muse K-attn style wave-parallel architecture for Ergo's 16 global layers
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
-from sgl_amd_mono.common.ops import fp8_to_bf16x8
-from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import BLOCKS, WAVES
-from sgl_amd_mono.ergo.gfx950.ops import (
+from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf2_f32,
     bf16_pair,
-    gld,
+    fp8_to_bf16x8,
     hw_exp2,
-    ld,
     ld_i32,
-    lds_ld,
-    lds_st,
     mfma_bf16,
-    st,
-    traced,
     xshfl,
-    zeros,
 )
+from sgl_amd_mono.common.plan import BLOCKS, WAVES
+from sgl_amd_mono.ergo.gfx950 import layout as L
+from sgl_amd_mono.ergo.gfx950.ops import gld, ld, lds_ld, lds_st, st, traced, zeros
 
 D = L.HEAD_DIM  # 128
 GQA = 8

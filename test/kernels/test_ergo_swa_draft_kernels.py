@@ -12,11 +12,12 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr.typing import Int32, Int64
 
+from sgl_amd_mono.common.ops import CM_DEV
+from sgl_amd_mono.common.plan import BLOCKS, THREADS
 from sgl_amd_mono.common.precompile import run_compiled
 from sgl_amd_mono.common.sync import Mailbox, sreg
 from sgl_amd_mono.ergo.gfx950 import draft_layer as DK
 from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import BLOCKS, THREADS
 from sgl_amd_mono.ergo.gfx950.layer import (
     BUFFERS,
     MAILBOXES,
@@ -24,7 +25,7 @@ from sgl_amd_mono.ergo.gfx950.layer import (
     scratch_layout,
     step_tag,
 )
-from sgl_amd_mono.ergo.gfx950.ops import CM_DEV, ld, st
+from sgl_amd_mono.ergo.gfx950.ops import ld, st
 from sgl_amd_mono.ergo.gfx950.stages import swa_attn as SWA
 
 

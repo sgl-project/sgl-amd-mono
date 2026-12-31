@@ -15,9 +15,10 @@ bytes a link, one hop more. Every rank reads the same bits either way."""
 import flydsl.expr as fx
 from flydsl.expr import range_constexpr
 
+from sgl_amd_mono.common.ops import bf2_f32, bf16_pair
 from sgl_amd_mono.common.sync import Addr, poll_sent, put_sent, sent_word
 from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.ops import bf2_f32, bf16_pair, traced
+from sgl_amd_mono.ergo.gfx950.ops import traced
 
 H = L.HIDDEN
 
