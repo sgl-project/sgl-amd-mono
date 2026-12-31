@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 import torch
+from e2e_utils import SKIP_PR_FAST
 from kimi_k31_server import ARGS, ENV, MODEL
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import (
@@ -41,10 +42,6 @@ KL_BOUND = 0.03
 RUNS = re.compile(
     r"monokernel kimi_k31_hip on gfx950 runs target_verify steps of batch size "
     r"\[1\] x \d+ tokens"
-)
-_PR_FAST = os.environ.get("MONO_CI_PR_FAST") == "1"
-_SKIP_PR_FAST = unittest.skipIf(
-    _PR_FAST, "full suite runs on nightly/weekly or with run-ci-full"
 )
 
 
@@ -97,7 +94,7 @@ class TestMonokernelKimiK31(CustomTestCase):
             trust_remote_code=True,
         )
 
-    @_SKIP_PR_FAST
+    @SKIP_PR_FAST
     def test_gsm8k(self):
         # The client sends two at a time to keep the queue full; the server
         # serialises them, so every verify step is covered.

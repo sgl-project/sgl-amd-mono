@@ -8,21 +8,15 @@ import os
 import tempfile
 from pathlib import Path
 
-import numpy as np
 import requests
 from ergo_server import ARGS, ENV, MODEL
+from sglang.test.kl_test_utils import compare_kl_divergence
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST as URL
 from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
     terminate_and_kill_process_tree,
 )
-
-# Verify-vs-prefill KL across the 3 short prompts: healthy runs sit ~0.01-0.025,
-# with single-prompt bf16/DSpark noise occasionally reaching 0.032-0.045 (seen on
-# PRs #415, #429, #440) while broken kernels jump >0.5. Gate both per-prompt and mean.
-KL_MEAN_BOUND = 0.05
-KL_PROMPT_BOUND = 0.08
 
 QUESTIONS = (
     "Explain how a stable priority queue handles deletion. Implement it in Python with tests and complexity bounds.",
@@ -117,20 +111,6 @@ class TestErgoServer(CustomTestCase):
                 self.assertEqual([x[1] for x in q], r["output_ids"])
                 inputs.append([x[0] for x in z])
                 outputs.append([x[0] for x in q])
-            kls = []
-            for scored, gen in zip(inputs, outputs, strict=True):
-                r = np.subtract(scored, gen)
-                kls.append(float(np.mean(np.exp(r) - 1 - r)))
-            avg_kl = float(np.mean(kls))
-            print(f"batch {bs}: kl_divs={kls} avg_kl_div={avg_kl:.6f}")
-            for i, kl in enumerate(kls):
-                self.assertLess(
-                    kl,
-                    KL_PROMPT_BOUND,
-                    f"kl_div={kl} > {KL_PROMPT_BOUND} on prompt {i} of batch {bs}",
-                )
-            self.assertLess(
-                avg_kl,
-                KL_MEAN_BOUND,
-                f"avg_kl_div={avg_kl} > {KL_MEAN_BOUND} for {MODEL} batch {bs}",
+            compare_kl_divergence(
+                inputs, outputs, {MODEL: {"kl_div": 0.03}}, MODEL, f"batch {bs}"
             )

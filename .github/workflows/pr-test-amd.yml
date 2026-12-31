@@ -31,7 +31,7 @@ on:
         description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
         default: ""
       extra:
-        description: "Add GPQA, as the run-ci-extra label does"
+        description: "Enable server-accuracy and add GPQA (GSM8K + GPQA), as the run-ci-extra label does"
         type: boolean
         default: false
       speed:

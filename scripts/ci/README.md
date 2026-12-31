@@ -56,10 +56,11 @@ after, on that commit: `image-baked-mono-unit-tests` (in `common`) and
   (`MONO_CI_PR_FAST=1`): `server-startup` is folded into `server-tests` for models
   with `e2e_tests` (every active served model's PR server asserts its monokernel
   routing lines and KL-vs-prefill), while 200-Q e2e GSM8K, multi-server eager
-  `SGLANG_AMD_MONO_CHECK=1`, per-model `TestMonokernelFault`, and 1,319-Q
-  `server-accuracy` run on Nightly, Weekly, or PRs opted in with `run-ci-accuracy` /
-  `run-ci-extra` / `run-ci-full`. The nightly and weekly run every check,
-  without `-x` or `MONO_CI_PR_FAST`.
+  `SGLANG_AMD_MONO_CHECK=1`, and per-model `TestMonokernelFault` run on Nightly,
+  Weekly, or PRs with `run-ci-full`. Adding `run-ci-accuracy` (GSM8K) or
+  `run-ci-extra` (GSM8K + GPQA) adds 1,319-Q `server-accuracy` while keeping
+  `MONO_CI_PR_FAST=1` for e2e and kernel checks. The nightly and weekly run every
+  check, without `-x` or `MONO_CI_PR_FAST`.
 - Outside the weekly run, `kernel-tests` runs with `MONO_CI_QUICK_KERNELS=1` (and
   `MONO_CI_PR_FAST=1` on default PRs for boundary widths at the served TP size);
   the nightly checks the wider `QUICK_WIDTHS`/multi-TP matrix, and the weekly run
@@ -264,8 +265,8 @@ oldest first, so it is an estimate.
 The same scheduled pass cancels the scheduled nightly run when a GPU job of it has
 waited for a runner more than 12 hours (`NIGHTLY_MAX_QUEUE_HOURS` in
 `queue_status.py`) and none of its GPU jobs is running: the nightly's jobs take
-about 4.5 GPU hours, so it should end the day it starts, and the next one tests a
-newer image. GitHub cancels a whole run, so it waits for a running job to end
+about 8.5 GPU hours (~2.5–3.5 h wall-clock on four nodes), so it should end the
+day it starts, and the next one tests a newer image. GitHub cancels a whole run, so it waits for a running job to end
 rather than kill it. A nightly dispatched by hand and the weekly run are never
 cancelled this way.
 
@@ -320,8 +321,8 @@ stay in; their server checks warn. A dispatch with
   (`sgl_amd_mono/<pkg>/`), such as a repo-wide refactor, runs up to 2
   representative canaries from the touched models (preferring `CANARY_MODELS`)
   under the fast PR gate. Add `run-ci-all` to run every touched model,
-  `run-ci-accuracy` / `run-ci-full` for `server-accuracy`, or dispatch the
-  workflow by hand with `models` to run every check in full mode;
+  `run-ci-accuracy` / `run-ci-extra` / `run-ci-full` for `server-accuracy`, or
+  dispatch the workflow by hand with `models` to run every check in full mode;
 - a model whose GPU tests changed (`test/kernels/`, `test/e2e/`) but not its
   package code runs neither: the served kernels are the base branch's. Changes
   under `test/unit/` run only `common` (never model jobs), since `unit-tests`

@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import requests
+from e2e_utils import SKIP_PR_FAST
 from qwen38_flash_next_server import ARGS, ENV, FP8_MODEL, MODEL
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
@@ -50,10 +51,6 @@ PASSKEY_FILLER = (
     "The grass is green. The sky is blue. The sun is yellow. Here we go. There and "
     "back again. A quiet river runs through the old valley, and the farmers count "
     "their sheep at dusk. "
-)
-_PR_FAST = os.environ.get("MONO_CI_PR_FAST") == "1"
-_SKIP_PR_FAST = unittest.skipIf(
-    _PR_FAST, "full suite runs on nightly/weekly or with run-ci-full"
 )
 
 
@@ -132,7 +129,7 @@ class TestMonokernelVerify(CustomTestCase):
     # Runs last: after eager verify steps of more than 8 requests, SGLang's QSA prefill
     # (_compact_kv) faults on the next long multi-prompt prefill, with the monokernel
     # on or off, so the KL and passkey prefills run first.
-    @_SKIP_PR_FAST
+    @SKIP_PR_FAST
     def test_e_gsm8k_and_accept_length(self):
         for parallel in sorted({1, min(4, MONO_MAX_R), 16}):
             with self.subTest(parallel=parallel):
@@ -155,7 +152,7 @@ class TestMonokernelVerify(CustomTestCase):
             max_new_tokens=256,
         )
 
-    @_SKIP_PR_FAST
+    @SKIP_PR_FAST
     def test_d_passkey_deep_in_a_long_prompt(self):
         # ~126k tokens: the two-level top-512 selection and long-context addressing
         rng = random.Random(0)
@@ -186,7 +183,7 @@ class TestMonokernelVerify(CustomTestCase):
         self.assertIn(str(key), r["choices"][0]["message"]["content"].split("</think>")[-1])  # fmt: skip
 
 
-@_SKIP_PR_FAST
+@SKIP_PR_FAST
 class TestMonokernelCheck(CustomTestCase):
     def test_the_weights_and_every_step_are_within_the_bounds(self):
         # eager verify steps, each against SGLang's forward of the same step
@@ -213,7 +210,7 @@ class TestMonokernelCheck(CustomTestCase):
         self.assertGreater(len(steps), 100, "too few checked steps")
 
 
-@_SKIP_PR_FAST
+@SKIP_PR_FAST
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 

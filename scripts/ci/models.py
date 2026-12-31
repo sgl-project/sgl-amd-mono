@@ -120,9 +120,10 @@ ISL, OSL, RANGE_RATIO, PROMPTS_PER_SLOT = 8192, 1024, 0.8, 10
 # the same build and server recipe. GSM8K (all 1319 questions) gates: the two runs
 # are compared question by question (exact McNemar test), and a significant loss
 # with the monokernels on fails. The others have too few questions to gate on;
-# a score more than ``warn`` below the off run's is a warning. A PR and the nightly
-# run GSM8K (a PR GPQA too with the `run-ci-extra` label), and the weekly run
-# (Saturdays) runs all of them. AIME26 x4 is the costliest (~23K tokens an answer).
+# a score more than ``warn`` below the off run's is a warning. The nightly runs
+# GSM8K, a PR runs GSM8K when opted in (``run-ci-accuracy`` / ``run-ci-full``, and
+# GPQA too with ``run-ci-extra``), and the weekly run (Saturdays) runs all of them.
+# AIME26 x4 is the costliest (~23K tokens an answer).
 EVALS = {
     # max tokens: room for a thinking model's whole answer. Repeats are explicit:
     # sgl-eval's own defaults are 8 for GPQA and 16 for AIME.
@@ -152,9 +153,9 @@ TEXT_EVALS = ["gsm8k", "gpqa", "aime26"]
 
 
 def evals_for(model: dict, run: str, extra: bool = False):
-    """The benchmarks server-accuracy runs for ``model``: GSM8K in a PR (GPQA too
-    with ``extra``, the run-ci-extra label) and in the nightly, all of them in the
-    weekly run."""
+    """The benchmarks server-accuracy runs for ``model``: GSM8K in the nightly and
+    in a PR with server-accuracy enabled (GPQA too with ``extra``, the run-ci-extra
+    label), and all of them in the weekly run."""
     names = model.get("evals", [])
     if run == "weekly":
         return names
@@ -190,7 +191,6 @@ SPEED_TYPES = ("Perf",)
 MODELS = {
     "ergo": {
         "name": "Amazon Ergo",
-        # Every active served AgentX model runs full deep checks every night.
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -217,7 +217,6 @@ MODELS = {
     },
     "deepseek_v41": {
         "name": "DeepSeek-V4.1-Flash",
-        # Phase 1 of the nightly
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -307,7 +306,6 @@ MODELS = {
     },
     "glm53": {
         "name": "GLM-5.3",
-        # Phase 1 of the nightly
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -372,8 +370,9 @@ MODELS = {
     },
     "glm53_mxfp4_tp2": {
         "name": "GLM-5.3 (MXFP4), TP2",
-        # Weekly run only: its TP2 and MXFP4 kernel cases run under glm53 on every PR.
-        # A dispatch with models=glm53_mxfp4_tp2 still runs it on a PR.
+        # Weekly run only: its TP2 kernel cases run under glm53 on nightly, weekly,
+        # and run-ci-full (fast PR checks served TP8). A dispatch with
+        # models=glm53_mxfp4_tp2 still runs it on a PR.
         "pr": False,
         "weekly": True,
         "packages": ["glm53"],
@@ -381,7 +380,7 @@ MODELS = {
         "tp": 2,
         "paths": {"GLM_53_MODEL_PATH": "amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "TP2_ARGS"),
-        # test_glm53_kernels.py, its TP2 cases included, runs under glm53.
+        # test_glm53_kernels.py runs its TP2 cases under glm53 on nightly/weekly/run-ci-full.
         "kernel_tests": [],
         # The recipe serves without MTP; the serving test launches its own MTP4 and
         # MTP6 servers (glm53_tp2_mtp_server.py) for the verify steps of up to 12 rows
@@ -396,7 +395,6 @@ MODELS = {
     },
     "glm53_flash": {
         "name": "GLM-5.3-Flash",
-        # Every active served AgentX model runs full deep checks every night.
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -478,7 +476,6 @@ MODELS = {
     },
     "kimi_k31": {
         "name": "Kimi-K3.1",
-        # Every active served AgentX model runs full deep checks every night.
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -602,7 +599,6 @@ MODELS = {
     },
     "qwen38_flash_next": {
         "name": "Qwen3.8-Flash-Next (MXFP4)",
-        # Phase 1 of the nightly
         "nightly": True,
         # set from the first weekly report
         "baseline": {},

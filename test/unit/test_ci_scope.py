@@ -22,6 +22,7 @@ import sgl_amd_mono
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
+import models  # noqa: E402
 import scope  # noqa: E402
 
 BEFORE = '''"""Specs — by architecture."""
@@ -165,7 +166,7 @@ def test_shared_path_uses_canary_gate_and_keeps_touched_model(tmp_path):
         assert with_acc[k][1:] == (False, True)
 
     all_models = scope.models_for(
-        files, tmp_path, run_speed=True, run_all=True, run_full=True
+        files, tmp_path, run_speed=True, run_all=True, run_accuracy=True
     )
     assert set(all_models) == {*scope.PR_MODELS, "common"}
     assert all_models["kimi_k31"][1:] == (True, True)
@@ -280,9 +281,9 @@ def test_fast_pr_gate_folds_startup_and_defers_accuracy_until_opted_in(tmp_path)
             ],
             env=env,
         )
-        data = json.loads(out.read_text())
-        checks = data["models"]["glm53"]["checks"]
-        assert data["full"] is want_full
+        scoped = json.loads(out.read_text())
+        checks = scoped["models"]["glm53"]["checks"]
+        assert scoped["full"] is want_full
         assert ("server-startup" in checks) is want_startup
         assert ("server-accuracy" in checks) is want_acc
         assert ("server-speed" in checks) is want_speed
@@ -335,8 +336,13 @@ def test_pr_workflow_and_slurm_wire_accuracy_and_full_labels():
     ]
     assert "run-ci-accuracy" in scope_step
     assert "run-ci-full" in scope_step
-    # run-ci-extra must still enable server-accuracy so GPQA actually runs.
-    assert re.search(r"run-ci-extra.*?--accuracy", scope_step, re.DOTALL)
+    # run-ci-extra's own `if ... fi` block must pass --accuracy so GPQA actually runs.
+    assert re.search(r"run-ci-extra(?:(?!\bfi\b).)*?--accuracy", scope_step, re.DOTALL)
+
+    plan_outputs = wf["jobs"]["plan"]["outputs"]
+    assert "steps.scope.outputs.extra" in plan_outputs["extra"]
+    assert "steps.scope.outputs.full" in plan_outputs["full"]
+    assert "full" in wf["jobs"]["test"]["env"]["TIME_LIMIT"]
 
     for job_name in ("common", "test"):
         assert "CI_FULL" in wf["jobs"][job_name]["env"]
@@ -345,8 +351,9 @@ def test_pr_workflow_and_slurm_wire_accuracy_and_full_labels():
 
 
 def test_every_fast_pr_e2e_suite_asserts_routing_and_gates_heavy_tests():
-    # Every active served model whose server-startup is folded into server-tests
-    # must assert its monokernel routing line in an unskipped fast-PR test.
+    # Every active served PR model whose server-startup is folded into server-tests
+    # must run exactly 1 unskipped Test* class under MONO_CI_PR_FAST=1, with an
+    # unskipped routing assertion and no unskipped GSM8K tests.
     expected_routing = {
         "deepseek_v41": "monokernel deepseek_v41_hip on gfx950 runs target_verify steps",
         "ergo": "monokernel ergo_hip on gfx950 runs target_verify steps",
@@ -355,33 +362,140 @@ def test_every_fast_pr_e2e_suite_asserts_routing_and_gates_heavy_tests():
         "kimi_k31": "monokernel kimi_k31_hip on gfx950 runs target_verify steps",
         "qwen38_flash_next": "monokernel qwen4_exp_family on gfx950 runs target_verify steps",
     }
+    folded_served = {
+        k
+        for k, m in scope.PR_MODELS.items()
+        if "server-startup" not in scope.checks_for(k, "pr")
+        and m.get("paths")
+        and not m.get("blocked")
+        and models.GPU in m.get("gpus", [models.GPU])
+    }
+    assert set(expected_routing) == folded_served
+
+    def _is_skipped_fast(node: ast.ClassDef | ast.FunctionDef) -> bool:
+        return any("SKIP_PR_FAST" in ast.unparse(d) for d in node.decorator_list)
+
+    def _string_constants(node: ast.AST) -> str:
+        return " ".join(
+            n.value
+            for n in ast.walk(node)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        )
+
     for model, needle in expected_routing.items():
         e2e_path = ROOT / scope.MODELS[model]["e2e_tests"][0]
         src = e2e_path.read_text()
-        assert needle in src, f"{e2e_path} missing routing assertion {needle!r}"
         tree = ast.parse(src, filename=str(e2e_path))
-        # Every TestMonokernelFault class in active suites must be skipped in fast PR.
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef) and "Fault" in node.name:
-                decs = [ast.unparse(d) for d in node.decorator_list]
-                assert any("_SKIP_PR_FAST" in d for d in decs), (
-                    f"{e2e_path}:{node.name} must be skipped under MONO_CI_PR_FAST"
-                )
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        test_classes = [n for n in classes.values() if n.name.startswith("Test")]
+        active_classes = [c for c in test_classes if not _is_skipped_fast(c)]
+        assert len(active_classes) == 1, (
+            f"{e2e_path}: expected 1 unskipped fast-PR Test* class, got "
+            f"{[c.name for c in active_classes]}"
+        )
+        active_cls = active_classes[0]
+        # Gather methods on active_cls and any local base mixin (e.g. _Serving).
+        hierarchy = [active_cls]
+        for base in active_cls.bases:
+            if isinstance(base, ast.Name) and base.id in classes:
+                hierarchy.append(classes[base.id])
+        active_methods = [
+            stmt
+            for cls_node in hierarchy
+            for stmt in cls_node.body
+            if isinstance(stmt, ast.FunctionDef)
+            and stmt.name.startswith("test_")
+            and not _is_skipped_fast(stmt)
+        ]
+        assert active_methods, f"{e2e_path}:{active_cls.name} has no active tests"
+        assert not any("gsm8k" in m.name.lower() for m in active_methods), (
+            f"{e2e_path}: unskipped GSM8K in {[m.name for m in active_methods]}"
+        )
+        # Routing assertion must be referenced from an unskipped test method (via
+        # inline string, class attribute like RUNS, or module-level constant/helper).
+        module_consts = {
+            stmt.targets[0].id: _string_constants(stmt.value)
+            for stmt in tree.body
+            if isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        }
+        module_funcs = {
+            stmt.name: stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef)
+        }
+        cls_text = _string_constants(active_cls)
+        active_text_parts = []
+        for method in active_methods:
+            active_text_parts.append(_string_constants(method))
+            for sub in ast.walk(method):
+                if isinstance(sub, ast.Name):
+                    if sub.id in module_consts:
+                        active_text_parts.append(module_consts[sub.id])
+                    if sub.id in module_funcs:
+                        active_text_parts.append(
+                            _string_constants(module_funcs[sub.id])
+                        )
+                elif isinstance(sub, ast.Attribute) and sub.attr == "RUNS":
+                    active_text_parts.append(cls_text)
+        for fn in module_funcs.values():
+            if any(
+                isinstance(sub, ast.Name) and sub.id == fn.name
+                for m in active_methods
+                for sub in ast.walk(m)
+            ):
+                for sub in ast.walk(fn):
+                    if isinstance(sub, ast.Name) and sub.id in module_consts:
+                        active_text_parts.append(module_consts[sub.id])
+        assert needle in " ".join(active_text_parts), (
+            f"{e2e_path}:{active_cls.name} missing unskipped routing check {needle!r}"
+        )
+
+
+def test_glm53_flash_routing_parser_accepts_live_wide_sizes_and_rejects_partial():
+    # Live MI355X glm53_flash startup log includes wide MTP sizes (18..60) after 1..16.
+    src = (ROOT / "test/e2e/test_glm53_flash_server.py").read_text()
+    tree = ast.parse(src)
+    needed = [
+        n
+        for n in tree.body
+        if (
+            isinstance(n, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "DECODE_ROUTING_RE"
+                for t in n.targets
+            )
+        )
+        or (isinstance(n, ast.FunctionDef) and n.name == "_routed_decode_sizes")
+    ]
+    ns: dict[str, object] = {"re": re}
+    exec(compile(ast.Module(body=needed, type_ignores=[]), "glm53_flash", "exec"), ns)
+    parse = ns["_routed_decode_sizes"]
+    assert callable(parse)
+
+    live_log = (
+        "monokernel glm53_flash_hip on gfx950 runs decode steps of batch size "
+        "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 24, 30, "
+        "36, 42, 48, 54, 60] (24 of 25 captured decode graphs); every other "
+        "step runs the standard path"
+    )
+    assert set(range(1, 17)) <= parse(live_log)
+    assert parse("no routing line here") == set()
+    partial_log = (
+        "monokernel glm53_flash_hip on gfx950 runs decode steps of batch size "
+        "[1, 2] (2 of 25 captured decode graphs)"
+    )
+    assert not (set(range(1, 17)) <= parse(partial_log))
 
 
 def test_kernel_test_width_selectors_honor_pr_fast_and_quick_modes():
     pytest.importorskip("sglang")
 
-    stubs: dict[str, ModuleType] = {}
-    try:
-        import sglang.test.test_utils  # noqa: F401
-    except ImportError:
-        test_pkg = ModuleType("sglang.test")
-        test_utils = ModuleType("sglang.test.test_utils")
-        test_utils.CustomTestCase = unittest.TestCase  # type: ignore[attr-defined]
-        test_utils.terminate_and_kill_process_tree = lambda *a, **kw: None  # type: ignore[attr-defined]
-        test_pkg.test_utils = test_utils  # type: ignore[attr-defined]
-        stubs = {"sglang.test": test_pkg, "sglang.test.test_utils": test_utils}
+    test_pkg = ModuleType("sglang.test")
+    test_utils = ModuleType("sglang.test.test_utils")
+    test_utils.CustomTestCase = unittest.TestCase  # type: ignore[attr-defined]
+    test_utils.terminate_and_kill_process_tree = lambda *a, **kw: None  # type: ignore[attr-defined]
+    test_pkg.test_utils = test_utils  # type: ignore[attr-defined]
+    stubs = {"sglang.test": test_pkg, "sglang.test.test_utils": test_utils}
 
     def _load(rel: str, name: str):
         spec = importlib.util.spec_from_file_location(name, ROOT / rel)
@@ -396,10 +510,13 @@ def test_kernel_test_width_selectors_honor_pr_fast_and_quick_modes():
         dsv41 = _load("test/kernels/test_deepseek_v41_kernels.py", "_test_dsv41_k")
         glm = _load("test/kernels/test_glm53_kernels.py", "_test_glm53_k")
 
-        # Weekly (neither set): full widths and all TPs.
+        # Weekly (neither set): full widths and all TPs (not skipped for fast PR).
         assert dsv41._widths() == ()
         assert dsv41._tp_sizes() == (2, 4)
         assert glm._widths() == glm.WIDTHS
+        assert "run-ci-full" not in getattr(
+            glm.TestMonoGlm53Tp2WideKernels, "__unittest_skip_why__", ""
+        )
 
         # Nightly / run-ci-full (QUICK only): 11 widths at TP2+TP4; GLM first/last all TPs.
         os.environ["MONO_CI_QUICK_KERNELS"] = "1"
@@ -423,6 +540,13 @@ def test_kernel_test_width_selectors_honor_pr_fast_and_quick_modes():
         assert len(native_jobs) == 1
         assert native_jobs[0][0] == 8
         assert native_jobs[0][2][:2] == ["--rows", "12"]
+
+        # Reload with MONO_CI_PR_FAST=1 to verify import-time TP2 wide skip decorator.
+        glm_fast = _load("test/kernels/test_glm53_kernels.py", "_test_glm53_k_fast")
+        assert getattr(glm_fast.TestMonoGlm53Tp2WideKernels, "__unittest_skip__", False)
+        assert (
+            "run-ci-full" in glm_fast.TestMonoGlm53Tp2WideKernels.__unittest_skip_why__
+        )
 
 
 def test_nightly_includes_one_sided_server_speed():
