@@ -347,6 +347,7 @@ class Run:
         }
         self.installed = None  # the checkout install() last installed
         self.install_failed = {}  # checkout -> why its install failed
+        self._unit_workers_cached: int | None = None
         for k, v in self.m.get("paths", {}).items():
             os.environ[k] = f"/hf-models/ready/{v}"  # slurm_job.sh downloaded it
 
@@ -422,7 +423,7 @@ class Run:
         first_failure=False,
         src=None,
         select="",
-        workers="",
+        workers: int = 0,
     ):
         """Run ``files`` of the PR's checkout (or of ``src``), or the tests in them that
         ``select`` picks (pytest -k), stopping at the first failure if
@@ -437,7 +438,7 @@ class Run:
         xml = self.logs / f"{name}.xml"
         x = "-x " if first_failure else ""
         k = f"-k {shlex.quote(select)} " if select else ""
-        n = f"-n {shlex.quote(workers)} --dist worksteal " if workers else ""
+        n = f"-n {workers} --dist worksteal " if workers > 0 else ""
         rc = self.sh(
             f"python3 -m pytest -v -rA --continue-on-collection-errors --junitxml={xml} {n}{x}{k}"
             + " ".join(shlex.quote(f) for f in files),
@@ -918,14 +919,19 @@ class Run:
         )
         return src, image_baked_head(self.result.get("versions", {}))
 
-    def _unit_workers(self) -> str:
-        """xdist worker count for ``test/unit``, installing pytest-xdist once if absent."""
+    def _unit_workers(self) -> int:
+        """xdist worker count for ``test/unit``, installing pytest-xdist at most once."""
+        if self._unit_workers_cached is not None:
+            return self._unit_workers_cached
         if importlib.util.find_spec("xdist") is None:
-            self.sh("pip install -q pytest-xdist", "setup")
+            self.sh("python3 -m pip install -q pytest-xdist", "setup", timeout=120)
             importlib.invalidate_caches()
-        if importlib.util.find_spec("xdist") is None:
-            return ""
-        return str(min(8, os.cpu_count() or 1))
+        self._unit_workers_cached = (
+            min(8, os.cpu_count() or 1)
+            if importlib.util.find_spec("xdist") is not None
+            else 0
+        )
+        return self._unit_workers_cached
 
     def image_baked_mono_unit_tests(self, why):
         """The image's sgl-amd-mono: every test under its test/unit."""
@@ -966,8 +972,10 @@ class Run:
             targets = base_targets_for(
                 Path(a.pr), Path(a.base), sorted(mine["failed_msgs"])
             )
-            theirs = {}
             if targets:
+                base_workers = (
+                    workers if (len(targets) > 1 or targets == ["test/unit"]) else 0
+                )
                 try:
                     self.install(a.base)
                     self.pytest(
@@ -975,19 +983,16 @@ class Run:
                         targets,
                         1800,
                         src=a.base,
-                        workers=workers,
-                    )
-                    theirs = (
-                        self.result["tests"]
-                        .get("unit-tests-base", {})
-                        .get("failed_msgs")
-                        or {}
+                        workers=base_workers,
                     )
                 except (
                     RuntimeError,
                     ET.ParseError,
                 ) as e:  # no base: every failure counts
                     self.log(f"unit-tests on the base branch: {e}")
+            theirs = (
+                self.result["tests"].get("unit-tests-base", {}).get("failed_msgs") or {}
+            )
             mine["known_on_base"] = sorted(
                 i
                 for i, msg in mine["failed_msgs"].items()

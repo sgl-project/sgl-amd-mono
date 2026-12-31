@@ -362,8 +362,9 @@ A PR's two statuses fail when a check fails. `unit-tests (CPU)`, its own status:
 `AMD PR test`:
 
 - `unit-tests` in a PR's `common`: the same rule, in the image. Only when a test
-  fails, `run_model.py` runs `test/unit` of the base branch too
-  (`run_model.same_failure`, the function the CPU job uses): a failure the base
+  fails, `run_model.py` re-runs those failing test files on the base branch
+  (falling back to full `test/unit` if a failure cannot be mapped to a file) using
+  `run_model.same_failure`: a failure the base
   has the same way is named in the check's row, which is then a warning; a
   failure the PR adds fails the check. In the nightly and weekly any failure
   fails it;
@@ -387,8 +388,7 @@ A PR's two statuses fail when a check fails. `unit-tests (CPU)`, its own status:
   on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05; or
   a side has no per-question results to compare;
 - a check raised an error, a check did not run with no failed check before it,
-  the job ended before its checks finished, or a job
-  never started because `test (common)` failed;
+  or the job ended before its checks finished;
 - the PR adds or deletes `.github/CODEOWNERS`, or changes its existing lines (a
   new model's added owner line is a warning for the reviewer).
 
@@ -453,7 +453,7 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   the package and its tests come from the PR.
 - Image: the newest `rocm/sgl-dev:v*-rocm10-mi35x-YYYYMMDD`, unless the run pins one.
 - Checkpoints: Hugging Face repos (`paths` in `models.py`), on each node's local disk
-  (`$CI_NODE_SCRATCH/hf-models`). The weekly run downloads every model's to every
+  (`$CI_NODE_SCRATCH/hf-models`). The weekly run downloads every active CI model's to every
   node; after adding a model, or for a new or wiped node, run
   `gh workflow run nightly-amd.yml -f download=true`. A test job downloads what its
   model still lacks, and fails if it cannot.

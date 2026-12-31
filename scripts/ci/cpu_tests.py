@@ -24,14 +24,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_model import (  # noqa: E402
-    _test_id_to_relpath,
-    base_targets_for,
-    failure_signature,
-    same_failure,
-)
-
-__all__ = ["_test_id_to_relpath", "base_targets_for", "main", "run_unit"]
+from run_model import base_targets_for, failure_signature, same_failure  # noqa: E402
 
 TIMEOUT = 1800
 # a failure that only says this runner lacks AITER or a GPU: `common` runs such a
@@ -51,7 +44,8 @@ def run_unit(src: Path, xml: Path, targets: list[str] | None = None) -> dict:
     paths = targets if targets is not None else ["test/unit"]
     xdist = (
         ["-n", "auto", "--dist", "worksteal"]
-        if importlib.util.find_spec("xdist") is not None
+        if (len(paths) > 1 or paths == ["test/unit"])
+        and importlib.util.find_spec("xdist") is not None
         else []
     )
     try:

@@ -91,8 +91,9 @@ SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.t
 
 # Representative models gated on SHARED_PATHS or >MAX_PACKAGES_MEASURED refactors
 # (instead of fanning out to all PR models on four MI355X nodes): both checkpoints
-# are cached on every CI node, together covering TP4 + TP8, DSpark verify + SWA/MLA
-# decode, and every active module under common/ (including common/sglang_types.py).
+# are cached on every CI node, together covering TP4 + TP8, MLA + SWA/global GQA
+# + DSpark verify, and 14/15 modules under common/ (including common/sglang_types.py;
+# common/code_addr.py is muse_spark-only).
 CANARY_MODELS = ("deepseek_v41", "ergo")
 
 # A PR whose code changes in more model packages (sgl_amd_mono/<pkg>/) than this (a refactor or an
@@ -520,8 +521,6 @@ MODELS = {
         # Deprecated on AgentX (replaced by Qwen3.8-Flash-Next): not in the PR test,
         # nightly, or weekly run. A dispatch with models=qwen35_a17b_fp8 still runs it.
         "pr": False,
-        # set from the first weekly report
-        "baseline": {},
         "packages": ["qwen35_a17b"],
         "archs": ["Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForCausalLMMTP"],
         "tp": 4,

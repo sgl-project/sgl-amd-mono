@@ -395,7 +395,7 @@ def main():
     print(json.dumps(scope, indent=2))
     if out := os.environ.get("GITHUB_OUTPUT"):
         with open(out, "a") as f:
-            # the model jobs; `common` is a job of its own, before them
+            # the model jobs; `common` is a job of its own, in parallel with them
             matrix = [
                 {"model": k, "checks": ",".join(v["checks"])}
                 for k, v in sorted(models.items())

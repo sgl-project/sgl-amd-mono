@@ -467,6 +467,7 @@ def job_section(key, r, why="", env=None, run="test", log_url=""):
     if why and why not in (
         "requested",
         "every PR runs it",
+        # compat: in-flight pr-test-amd runs started before parallel common; remove once drained
         "every PR runs it before its models",
     ):
         lines += [f"Runs because {why}.", ""]
@@ -671,8 +672,7 @@ def best_gain(key, r):
     return max(gains, default=None)
 
 
-# Set by --not-run: why the jobs without a result never started (an earlier job of
-# the PR test failed)
+# compat: in-flight pr-test-amd runs started before parallel common pass --not-run; remove once drained
 NOT_RUN_WHY = ""
 
 

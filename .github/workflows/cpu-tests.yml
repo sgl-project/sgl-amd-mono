@@ -93,17 +93,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv-ci
-          key: cpu-venv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('sglang/python/pyproject.toml') }}-flydsl0.6.0-ty1.5
+          key: cpu-venv-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('pr/.github/workflows/cpu-tests.yml', 'sglang/python/pyproject.toml') }}
 
-      # CPU torch first, so SGLang's install does not pull a CUDA build. SGLang's own
-      # package metadata brings the rest of what its modules import; FlyDSL is AITER's
-      # pin in the SGLang ROCm image. The CUDA-only kernel libraries that metadata
-      # adds are not in the ROCm image, and SGLang imports them when present:
-      # FlashInfer loads the CUTLASS DSL, whose MLIR bindings abort next to FlyDSL's.
-      # SGLang pins torchvision and torchaudio to the CUDA index, and those builds do not
-      # load next to CPU torch (torchvision::nms does not exist), which fails every import
-      # of SGLang's arg groups (multimodal/internvl_utils.py imports torchvision): use the
-      # CPU builds.
+      # CPU torch first, so SGLang's install starts on CPU; SGLang's [tool.uv.sources]
+      # still pulls CUDA torch + nvidia-* .so wheels during `-e ./sglang/python`, so we
+      # uninstall the unused CUDA runtime wheels and reinstall CPU torch/torchvision/
+      # torchaudio afterward (keeps .venv-ci small for actions/cache and avoids FlashInfer
+      # / CUTLASS MLIR aborts next to FlyDSL).
       # SGLang is installed editable (-e ./sglang/python) so a cached venv immediately
       # picks up a newer SGLang checkout whenever sglang/python/pyproject.toml is unchanged.
       - name: Install SGLang and the test dependencies
@@ -121,9 +117,21 @@ jobs:
             uv pip install --python .venv-ci/bin/python -q torch --index-url https://download.pytorch.org/whl/cpu
             uv pip install --python .venv-ci/bin/python -q pytest pytest-xdist requests msgspec setuptools setuptools-rust setuptools-scm wheel "flydsl==0.6.0" "ty>=1.5.0,<2"
             uv pip install --python .venv-ci/bin/python -q --no-build-isolation --prerelease allow -e ./sglang/python
-            uv pip uninstall --python .venv-ci/bin/python flashinfer-python flashinfer-cubin flashinfer-jit-cache nvidia-cutlass-dsl || true
-            uv pip install --python .venv-ci/bin/python -q --no-deps --reinstall torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+            cuda_pkgs="$(.venv-ci/bin/python -c '
+          import importlib.metadata as m
+          prefixes = ("flashinfer-", "nvidia-", "cuda-toolkit", "cuda-nvcc", "nvshmem4py-", "sglang-kernel", "sgl-fa3", "sgl-flash-mla", "sgl-deep-ep", "sgl-deep-gemm", "humming-kernels")
+          names = sorted({d.metadata["Name"] for d in m.distributions() if d.metadata["Name"] and d.metadata["Name"].lower().startswith(prefixes)})
+          print(" ".join(names))
+          ')"
+            if [[ -n "$cuda_pkgs" ]]; then
+              # shellcheck disable=SC2086
+              uv pip uninstall --python .venv-ci/bin/python $cuda_pkgs || true
+            fi
+            uv pip install --python .venv-ci/bin/python -q --no-deps --reinstall torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
           fi
+          # Expose venv executables (e.g. `ty` for test_ty_contract.py) on PATH.
+          echo "$PWD/.venv-ci/bin" >> "$GITHUB_PATH"
+          du -sh .venv-ci || true
           .venv-ci/bin/python -c '
           import importlib.metadata as m
           for pkg in ("torch", "torchvision", "torchaudio", "flydsl", "sglang", "sgl-kernel", "triton", "transformers", "ty", "pytest-xdist"):

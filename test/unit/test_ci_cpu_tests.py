@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""scripts/ci/cpu_tests.py: targeted merge-base re-runs for unit-tests (CPU)."""
+"""scripts/ci/{cpu_tests,run_model}.py: targeted merge-base re-runs and xdist workers."""
 
+import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ def test_base_targets_maps_functions_classes_and_collection_errors(tmp_path):
     )
     _touch(base, "test/unit/test_a.py", "test/unit/test_b.py", "test/unit/test_c.py")
 
-    targets = cpu_tests.base_targets_for(
+    targets = run_model.base_targets_for(
         pr,
         base,
         [
@@ -55,7 +56,7 @@ def test_base_targets_empty_when_only_new_files_fail(tmp_path):
     base.mkdir()
 
     assert (
-        cpu_tests.base_targets_for(pr, base, ["test.unit.test_brand_new::test_one"])
+        run_model.base_targets_for(pr, base, ["test.unit.test_brand_new::test_one"])
         == []
     )
 
@@ -66,7 +67,7 @@ def test_base_targets_falls_back_to_full_suite_for_unmappable_id(tmp_path):
     _touch(pr, "test/unit/test_a.py")
     _touch(base, "test/unit/test_a.py")
 
-    assert cpu_tests.base_targets_for(
+    assert run_model.base_targets_for(
         pr, base, ["test.unit.test_a::test_ok", "unknown.plugin::error"]
     ) == ["test/unit"]
 
@@ -230,12 +231,12 @@ def test_run_model_unit_tests_skips_base_when_pr_passes(tmp_path):
     with (
         patch.object(run, "install", fake_install),
         patch.object(run, "pytest", fake_pytest),
-        patch.object(run, "_unit_workers", return_value="8"),
+        patch.object(run, "_unit_workers", return_value=8),
     ):
         state, _ = run.unit_tests(None)
     assert state == "pass"
     assert installed == [str(pr)]
-    assert pytest_calls == [("unit-tests", ["test/unit"], None, "8")]
+    assert pytest_calls == [("unit-tests", ["test/unit"], None, 8)]
 
 
 def test_run_model_unit_tests_reruns_only_failing_files_on_base(tmp_path):
@@ -247,7 +248,7 @@ def test_run_model_unit_tests_reruns_only_failing_files_on_base(tmp_path):
     def fake_install(src):
         installed.append(str(src))
 
-    def fake_pytest(name, files, timeout, src=None, workers="", **_):
+    def fake_pytest(name, files, timeout, src=None, workers=0, **_):
         pytest_calls.append((name, files, src, workers))
         if name == "unit-tests":
             run.result["tests"][name] = {
@@ -286,15 +287,102 @@ def test_run_model_unit_tests_reruns_only_failing_files_on_base(tmp_path):
     with (
         patch.object(run, "install", fake_install),
         patch.object(run, "pytest", fake_pytest),
-        patch.object(run, "_unit_workers", return_value="8"),
+        patch.object(run, "_unit_workers", return_value=8),
     ):
         state, _ = run.unit_tests(None)
     assert state == "fail"
     assert installed == [str(pr), str(base)]
     assert pytest_calls == [
-        ("unit-tests", ["test/unit"], None, "8"),
-        ("unit-tests-base", ["test/unit/test_known.py"], str(base), "8"),
+        ("unit-tests", ["test/unit"], None, 8),
+        ("unit-tests-base", ["test/unit/test_known.py"], str(base), 0),
     ]
     assert run.result["tests"]["unit-tests"]["known_on_base"] == [
         "test.unit.test_known::test_old"
     ]
+
+
+def test_run_model_unit_tests_skips_base_when_only_new_file_fails(tmp_path):
+    run, pr, _ = _make_run(tmp_path)
+    _touch(pr, "test/unit/test_new_only.py")
+    installed = []
+
+    def fake_install(src):
+        installed.append(str(src))
+
+    def fake_pytest(name, files, timeout, src=None, workers=0, **_):
+        run.result["tests"][name] = {
+            "passed": 10,
+            "failed": 1,
+            "skipped": 0,
+            "rc": 1,
+            "ran": ["test.unit.test_new_only::test_boom"],
+            "passed_ids": [],
+            "failed_ids": ["test.unit.test_new_only::test_boom"],
+            "failed_msgs": {"test.unit.test_new_only::test_boom": "AssertionError: x"},
+        }
+
+    with (
+        patch.object(run, "install", fake_install),
+        patch.object(run, "pytest", fake_pytest),
+        patch.object(run, "_unit_workers", return_value=0),
+    ):
+        state, _ = run.unit_tests(None)
+    assert state == "fail"
+    # Failing file does not exist on base -> no base install or rerun.
+    assert installed == [str(pr)]
+
+
+def test_run_model_unit_tests_warns_when_all_failures_known_on_base(tmp_path):
+    run, pr, base = _make_run(tmp_path)
+    _touch(pr, "test/unit/test_known.py")
+    _touch(base, "test/unit/test_known.py")
+    installed = []
+
+    def fake_install(src):
+        installed.append(str(src))
+
+    def fake_pytest(name, files, timeout, src=None, workers=0, **_):
+        run.result["tests"][name] = {
+            "passed": 10,
+            "failed": 1,
+            "skipped": 0,
+            "rc": 1,
+            "ran": ["test.unit.test_known::test_old"],
+            "passed_ids": [],
+            "failed_ids": ["test.unit.test_known::test_old"],
+            "failed_msgs": {"test.unit.test_known::test_old": "AssertionError: boom"},
+        }
+
+    with (
+        patch.object(run, "install", fake_install),
+        patch.object(run, "pytest", fake_pytest),
+        patch.object(run, "_unit_workers", return_value=8),
+    ):
+        state, _ = run.unit_tests(None)
+    assert state == "warn"
+    assert installed == [str(pr), str(base)]
+
+
+def test_run_model_unit_workers_memoizes_offline_fallback_and_pytest_cli(tmp_path):
+    run, pr, _ = _make_run(tmp_path)
+    _touch(pr, "test/unit/test_a.py")
+    cmds = []
+
+    def fake_sh(cmd, name, cwd=None, timeout=None, **_):
+        cmds.append((cmd, name, timeout))
+        return 1
+
+    with (
+        patch.object(importlib.util, "find_spec", return_value=None),
+        patch.object(run, "sh", fake_sh),
+    ):
+        assert run._unit_workers() == 0
+        assert run._unit_workers() == 0
+    # Failed install attempted only once with bounded timeout.
+    assert len(cmds) == 1
+    assert cmds[0][2] == 120
+
+    cmds.clear()
+    with patch.object(run, "sh", fake_sh):
+        run.pytest("unit-tests", ["test/unit/test_a.py"], 600, workers=4)
+    assert "-n 4 --dist worksteal " in cmds[0][0]

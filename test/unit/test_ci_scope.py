@@ -234,6 +234,6 @@ def test_non_agentx_models_excluded_from_automatic_gpu_ci(tmp_path, model):
         [sys.executable, str(ROOT / "scripts/ci/models.py"), "paths", model],
         text=True,
     ).split()
-    assert model_paths == list(entry["paths"].values())
+    assert model_paths == sorted(set(entry["paths"].values()))
     for repo in model_paths:
         assert repo not in all_paths

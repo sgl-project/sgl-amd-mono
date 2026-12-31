@@ -258,26 +258,9 @@ jobs:
           persist-credentials: false
 
       - name: Run on the CI node
-        id: launch
-        # slurm_launch.sh exits non-zero when the cluster job did not run, or with
-        # the job's exit code; the next step tells the two apart
-        continue-on-error: true
         env:
           CI_RESULTS: ${{ env.RESULTS }}/common
         run: bash harness/scripts/ci/slurm_launch.sh common "${{ needs.plan.outputs.common_checks }}"
-
-      - name: Tell a cluster failure from a test failure
-        id: infra
-        env:
-          LAUNCH: ${{ steps.launch.outcome }}
-        run: |
-          # run_model.py stamps result.json "finished" whatever its checks did: no
-          # stamp means the cluster job never got that far
-          finished="$(python3 -c 'import json,sys; print(bool(json.load(open(sys.argv[1])).get("finished")))'             "$RESULTS/common/result.json" 2>/dev/null || echo False)"
-          if [[ "$LAUNCH" != success && "$finished" != True ]]; then
-            echo "infra=true" >> "$GITHUB_OUTPUT"
-            echo "::error::common's cluster job did not run (Slurm, the node, the image), not the PR's tests"
-          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -292,7 +275,6 @@ jobs:
         # the job instead of passing through tee's exit status
         shell: bash
         run: |
-          [[ "${{ steps.infra.outputs.infra }}" == true ]] && exit 1
           python3 harness/scripts/ci/report.py --results "$RESULTS" --model common \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
