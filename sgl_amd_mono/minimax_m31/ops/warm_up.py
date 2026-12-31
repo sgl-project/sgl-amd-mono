@@ -112,7 +112,7 @@ def entry(name: str, *, mode: Callable, sizes: Callable, inputs: Callable):
 
 @contextlib.contextmanager
 def _no_launch():
-    """Every compile gives its caller a handle that has not launched, and calling a handle does nothing."""
+    """Calling a compiled kernel does nothing inside a warm-up."""
     from flydsl.compiler.jit_function import CompiledFunction
 
     # A handle from an earlier real call (``run_compiled`` keeps one) would launch on buffers whose producer was

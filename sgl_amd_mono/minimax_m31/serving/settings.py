@@ -142,6 +142,11 @@ def packed_disable_reasons(cfg):
         and cfg.max_prefill_tokens > 32768
     ):
         reasons.append("supports up to 32768 prefill rows")
+    prefill = cfg.cuda_graph_config.prefill
+    largest = max(prefill.bs or [prefill.max_bs or 0])
+    if prefill.backend != "disabled" and largest > 4096:
+        # Captured as one long prompt, these record an index query that short prompts can't score.
+        reasons.append("supports prefill graphs up to 4096 rows")
     if cfg.attention_backend != "triton" or cfg.moe_runner_backend not in (
         "auto",
         "aiter",

@@ -57,7 +57,8 @@ class GraphInputs:
             yield
         finally:
             self.capturing = False
-            self.register_graph_buffers()
+        # Only after success: the exchange waits for every rank, and would hide this rank's error.
+        self.register_graph_buffers()
 
     def _row(self, x: torch.Tensor) -> int:
         n = len(self._inputs)
