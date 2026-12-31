@@ -643,3 +643,74 @@ def test_glm53_pr_runs_single_job_while_mxfp4_variants_stay_weekly(tmp_path):
         assert variant in weekly_models
         for repo in scope.MODELS[variant]["paths"].values():
             assert repo in all_paths
+
+
+def test_job_gpus_matches_model_tp_and_explicit_overrides():
+    expected = {
+        "common": 4,
+        "all": 8,
+        "unknown_model": 8,
+        "qwen38_flash_next": 1,
+        "qwen4_35b_a3b": 1,
+        "glm53_mxfp4_tp2": 2,
+        "deepseek_v41": 4,
+        "minimax_m31": 4,
+        "glm53_flash": 8,
+        "qwen35_a17b_fp8": 8,
+        "ergo": 8,
+        "glm53": 8,
+        "kimi_k31": 8,
+        "muse_spark": 8,
+    }
+    for key, gpus in expected.items():
+        assert models.job_gpus(key) == gpus, key
+
+    for key, entry in models.MODELS.items():
+        gpus = models.job_gpus(key)
+        assert entry["tp"] <= gpus <= 8, key
+
+    for key in ("common", "deepseek_v41", "qwen38_flash_next", "glm53_flash", "all"):
+        out = subprocess.check_output(
+            [sys.executable, str(ROOT / "scripts/ci/models.py"), "gpus", key],
+            text=True,
+        ).strip()
+        assert int(out) == models.job_gpus(key)
+
+
+def test_slurm_scripts_preserve_per_gpu_isolation_and_safety_flags():
+    for rel in (
+        "scripts/ci/slurm_job.sh",
+        "scripts/ci/slurm_launch.sh",
+        "scripts/ci/runner.sh",
+    ):
+        subprocess.check_call(["bash", "-n", str(ROOT / rel)])
+
+    job_sh = (ROOT / "scripts/ci/slurm_job.sh").read_text()
+    launch_sh = (ROOT / "scripts/ci/slurm_launch.sh").read_text()
+
+    # Main test container runs on an isolated network and private IPC with per-job
+    # renderD devices, while keeping coredump guards (#452) and CI_FULL (#458).
+    main_run = job_sh.split('docker run -d --name "$NAME"', 1)[1].split(
+        "sleep infinity", 1
+    )[0]
+    assert '--network "$NAME"' in main_run
+    assert "--network host" not in main_run
+    assert "--ipc host" not in main_run
+    assert '"${DEVICES[@]/#/--device=}"' in main_run
+    assert "--ulimit core=0" in main_run
+    assert "HSA_DISABLE_COREDUMP_ON_EXCEPTION=1" in main_run
+    assert "SGLANG_CUDA_COREDUMP_BEFORE_CRASH=0" in main_run
+    assert "-e CI_FULL" in main_run
+
+    # Symlink staging avoids deprecated tempfile.mktemp and stays outside ready/.
+    assert "tempfile.mktemp" not in job_sh
+    assert "/hf-models/.tmp" in job_sh
+    assert "find . -type f -print0" in job_sh
+    assert '--speed "$CI_SPEED"' in job_sh
+
+    # Launcher splits 8-GPU exclusive vs per-GPU --gres and hands off exit 75.
+    assert "WHOLE_NODE_ONLY=" in launch_sh
+    assert '--exclusive --gres=gpu:8 --exclude="$SLURM_EXCLUDE"' in launch_sh
+    assert '--gres="gpu:$CI_GPUS" --exclude="$exclude"' in launch_sh
+    assert 'CI_SPEED_AFTER="$RUN_DIR/out.tgz"' in launch_sh
+    assert '"$rc" == 75' in launch_sh
