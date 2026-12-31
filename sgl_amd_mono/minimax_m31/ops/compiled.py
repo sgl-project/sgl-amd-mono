@@ -4,9 +4,8 @@
 # Modified from Inferact/amd-kernels@3b70bbe:
 #   amd_kernels/common/tensor_shim.py
 #   amd_kernels/indexer/indexer_nvfp4_d128_p128_top16/host_stream.py
-"""Compile a kernel once, then dispatch it: the device check, pointer arguments and the current stream."""
+"""What a kernel launch needs: the device check, pointer arguments, compile hints and the current stream."""
 
-import contextlib
 from importlib.util import find_spec
 
 import torch
@@ -39,31 +38,6 @@ def ptr_arg(t: torch.Tensor, dtype=None):
     if type(t).__name__ == "FakeTensor" or "fake_tensor" in type(t).__module__:
         return flyc.from_c_void_p(dtype, 0)
     return flyc.from_c_void_p(dtype, t.data_ptr())
-
-
-def run_compiled(exe, *args, waves_per_eu: int | None = None):
-    """Compile and run on the first call, dispatch the cached CompiledFunction afterwards.
-
-    ``waves_per_eu``: the occupancy the register allocator must leave room for.
-    """
-    cf = getattr(exe, "_cf", None)
-    if cf is not None:
-        cf(*args)
-        return
-    import flydsl.compiler as flyc
-    from flydsl._mlir import ir
-
-    build = (
-        flyc.compile[{"waves_per_eu": waves_per_eu}] if waves_per_eu else flyc.compile
-    )
-    try:
-        exe._cf = build(exe, *args)
-    except Exception:
-        # A failed compile leaves its ir.Context entered, and a retry would build into it.
-        with contextlib.suppress(Exception):
-            while ir.Context.current is not None:
-                ir.Context.current.__exit__(None, None, None)
-        raise
 
 
 def current_stream() -> int:

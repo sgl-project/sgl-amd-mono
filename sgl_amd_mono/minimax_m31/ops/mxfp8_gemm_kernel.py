@@ -2396,7 +2396,7 @@ def quantize(x, quant, scale, shuffled=False, rpw=None):
     """``x`` bf16 [M, K] contiguous -> ``quant`` fp8 [M, K] row-major (or [padded rows, K] in
     the (16, 16) layout when ``shuffled``), ``scale`` uint8 [padded M, K/32] (shuffled scale
     layout); flat views, one launch. The scale tensor's row count sets the tiles."""
-    from .compiled import run_compiled
+    from sgl_amd_mono.common.precompile import run_compiled
 
     m, k = x.shape
     if rpw is None:

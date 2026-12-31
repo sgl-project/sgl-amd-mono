@@ -18,8 +18,8 @@ from dataclasses import dataclass
 import torch
 
 from sgl_amd_mono.common.operators import Prepared, lookup
+from sgl_amd_mono.common.precompile import run_compiled
 
-from .compiled import run_compiled
 from .expert_common import _NUM_XCDS
 from .expert_sort_kernel import max_sorted_rows, moe_sort_a16w4
 from .router_kernel import get_router, get_sorted, router_config

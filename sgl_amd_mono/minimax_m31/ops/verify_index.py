@@ -8,9 +8,10 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from sgl_amd_mono.common.precompile import run_compiled
+
 from . import peer, verify_index_kernel
 from .compiled import current_stream as _current_stream
-from .compiled import run_compiled
 from .pages import index_pages, page_table
 from .sparse_attention import _cdiv, index_e4m3_lut
 from .verify_index_kernel import WORLD

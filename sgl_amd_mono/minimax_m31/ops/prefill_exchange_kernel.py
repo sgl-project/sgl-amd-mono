@@ -30,11 +30,12 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
 from . import device as dev
 from . import peer, peer_kernel
 from .add_rmsnorm_kernel import _block_sum8
-from .compiled import PRELOAD_HINTS, run_compiled
+from .compiled import PRELOAD_HINTS
 from .device import (
     TINY,
     _amax_bf16,

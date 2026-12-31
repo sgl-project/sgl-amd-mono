@@ -21,9 +21,9 @@ import torch
 import torch.distributed as dist
 
 from sgl_amd_mono.common.peer import hip_runtime
+from sgl_amd_mono.common.precompile import run_compiled
 
 from . import peer
-from .compiled import run_compiled
 from .peer import exchange
 from .peer_kernel import compile_fence_publish, compile_sum4
 from .prefill_exchange_kernel import (

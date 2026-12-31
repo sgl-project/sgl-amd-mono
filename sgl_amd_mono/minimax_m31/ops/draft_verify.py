@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import torch
 
-from .compiled import run_compiled
+from sgl_amd_mono.common.precompile import run_compiled
+
 from .draft_verify_kernel import compile_stage1, compile_stage2_combine
 
 VARIANTS = {"prefix16": {"s1_wpe": 2, "s2_wpe": 2}}

@@ -23,9 +23,10 @@ from flydsl.expr.typing import BFloat16, Float32, T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
 from .attention_common import _atomic_add, _lds_ptr, _pk_fp8
-from .compiled import PRELOAD_HINTS, run_compiled
+from .compiled import PRELOAD_HINTS
 from .device import _bits, _f32, _pack8, _raw, maxnum, minnum, pk_bf16, wait_local
 from .mxfp8_gemm_kernel import W_CACHE_MOD, _mfma, _pin_accumulators, _swap16, _swap32
 from .warm_up import launcher

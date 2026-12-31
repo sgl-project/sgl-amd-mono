@@ -8,7 +8,8 @@ import functools
 import torch
 import torch.distributed as dist
 
-from .compiled import run_compiled
+from sgl_amd_mono.common.precompile import run_compiled
+
 from .draft_walk_kernel import (
     GRID_WGS,
     MAX_BS,

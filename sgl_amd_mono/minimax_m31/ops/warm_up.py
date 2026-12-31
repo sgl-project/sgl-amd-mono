@@ -33,6 +33,8 @@ from dataclasses import dataclass
 
 import torch
 
+from sgl_amd_mono.common import precompile
+
 log = logging.getLogger(__name__)
 
 
@@ -111,26 +113,22 @@ def entry(name: str, *, mode: Callable, sizes: Callable, inputs: Callable):
 @contextlib.contextmanager
 def _no_launch():
     """Every compile gives its caller a handle that has not launched, and calling a handle does nothing."""
-    import flydsl.compiler as flyc
     from flydsl.compiler.jit_function import CompiledFunction
-    from flydsl.utils import env
 
-    # A handle from an earlier real call (``run_compiled``'s ``exe._cf``) would launch on buffers whose producer was
+    # A handle from an earlier real call (``run_compiled`` keeps one) would launch on buffers whose producer was
     # only compiled (M3.1-Flash TP4 SP prefill: the compact MoE mode's warm-up at 17 rows runs the GEMM2 that the BF16
     # mode loaded at 97-128 rows on a sort it has not, and faults with HSA_STATUS_ERROR_MEMORY_FAULT on every rank).
     # Only the warm-up's own calls skip: another thread's held handles keep launching.
-    real, launch = flyc.compile, CompiledFunction.__call__
+    launch = CompiledFunction.__call__
 
     def call(self, *args):
         return None if _in_warm_up.get() else launch(self, *args)
 
     CompiledFunction.__call__ = call
-    if not env.compile.compile_only:  # a COMPILE_ONLY process keeps no handles
-        flyc.compile = _HandleMaker(real)
     try:
         yield
     finally:
-        flyc.compile, CompiledFunction.__call__ = real, launch
+        CompiledFunction.__call__ = launch
 
 
 def _warm(spec: Entry, key, args, kwargs) -> None:
@@ -195,44 +193,31 @@ def _build(s):
 
 class _Recorder:
     """``flyc.compile`` during the recording pass: notes each (launcher, argument types) compile and compiles
-    nothing (returns None, so a caller keeps no handle)."""
+    nothing."""
 
-    def __init__(self, real, calls, hints=None):
-        self.real, self.calls, self.hints = real, calls, hints
+    def __init__(self):
+        self.calls, self.launchers = [], []
 
-    def __getitem__(self, hints):
-        return _Recorder(self.real, self.calls, hints)
-
-    def __call__(self, func, *args):
-        if not args:  # flyc.compile[hints](launch): the hinted function itself
-            return (self.real[self.hints] if self.hints else self.real)(func)
+    def __call__(self, func, *args, compile_only=True):
         rebuild = getattr(func, "_mono_rebuild", None) or _module_level(func)
         fn = getattr(func, "func", func)  # a JitFunction's Python function
         name = f"{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(func).__name__)}"
         try:  # a name in place of an item: a compile no worker can replay
             item = (
-                (rebuild, self.hints, tuple(_spec(a) for a in args))
+                (rebuild, tuple(_spec(a) for a in args))
                 if rebuild is not None
                 else name
             )
         except _Unreplayable as e:
             item = f"{name} ({e} argument)"
         self.calls.append(item)
+        self.launchers.append(func)
+        return lambda *args: None
 
-
-class _HandleMaker:
-    """``flyc.compile`` with ``compile_only=True``: traces, takes the binary from the disk cache or compiles it, and
-    returns the handle without launching, whatever the arguments."""
-
-    def __init__(self, real, hints=None):
-        self.real, self.hints = real, hints
-
-    def __getitem__(self, hints):
-        return _HandleMaker(self.real, hints)
-
-    def __call__(self, func, *args):
-        real = self.real[self.hints] if self.hints else self.real
-        return real(func, *args, compile_only=True) if args else real(func)
+    def forget(self):
+        """Drop what ``run_compiled`` kept from this pass, so the next call compiles."""
+        for func in self.launchers:
+            setattr(func, precompile._COMPILED_ATTR, None)
 
 
 def _module_level(func):
@@ -260,9 +245,9 @@ def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers) -> dict
     import flydsl.compiler as flyc
 
     t0 = time.perf_counter()
-    calls, per_size = [], []
-    real = flyc.compile
-    flyc.compile = _Recorder(real, calls)
+    recorder, per_size = _Recorder(), []
+    calls = recorder.calls
+    real, flyc.compile = flyc.compile, recorder
     try:
         for n in sizes:
             start = len(calls)
@@ -276,6 +261,7 @@ def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers) -> dict
         return {"record_error": type(e).__name__}
     finally:
         flyc.compile = real
+        recorder.forget()
     items, index, call_item, missed = [], {}, [], set()
     for item in calls:
         if isinstance(item, str):
@@ -469,7 +455,7 @@ def _replay(blob) -> list:
 
     import flydsl.compiler as flyc
 
-    rebuild, hints, specs = pickle.loads(blob)
+    rebuild, specs = pickle.loads(blob)
     qualname = rebuild[2] if isinstance(rebuild[0], str) else rebuild[0][1]
     try:
         if isinstance(
@@ -479,9 +465,7 @@ def _replay(blob) -> list:
         else:  # ((module, factory), args, kwargs): rebuilt by its @launcher factory
             (module, factory), fargs, fkwargs = rebuild
             exe = getattr(importlib.import_module(module), factory)(*fargs, **fkwargs)
-        (flyc.compile[hints] if hints else flyc.compile)(
-            exe, *[_build(s) for s in specs]
-        )
+        flyc.compile(exe, *[_build(s) for s in specs])
     except Exception as e:  # noqa: BLE001
         return [f"{qualname}: {type(e).__name__}: {str(e)[:200]}"]
     return []

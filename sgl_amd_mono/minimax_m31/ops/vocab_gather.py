@@ -19,8 +19,9 @@ from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.peer import allocation_base, export_handle
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
-from .compiled import PRELOAD_HINTS, run_compiled
+from .compiled import PRELOAD_HINTS
 from .device import (
     _block_sum,
     _code_off,

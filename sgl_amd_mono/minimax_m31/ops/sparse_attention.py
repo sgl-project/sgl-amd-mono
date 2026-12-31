@@ -15,10 +15,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sgl_amd_mono.common.precompile import run_compiled
+
 from . import attention_common, index_topk_kernel, sparse_attention_kernel
 from .attention_common import _LOG2E, PART_F, is_contiguous_slab
 from .compiled import current_stream as _current_stream
-from .compiled import run_compiled
 from .index_topk_kernel import IDX_BITS, PREFILL_STRIPS, compile_topk_prefill
 from .mxfp8_linear import prequant_buffers
 from .pages import (

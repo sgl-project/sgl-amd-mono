@@ -20,9 +20,10 @@ from contextvars import ContextVar
 import torch
 
 from sgl_amd_mono.common.operators import Prepared
+from sgl_amd_mono.common.precompile import run_compiled
 
 from . import add_rmsnorm_kernel
-from .compiled import PRELOAD_HINTS, run_compiled
+from .compiled import PRELOAD_HINTS
 from .device import H
 from .tables import (
     _PROJECTION,

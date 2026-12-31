@@ -12,10 +12,10 @@ import torch
 import torch.distributed as dist
 
 from sgl_amd_mono.common.operators import lookup
+from sgl_amd_mono.common.precompile import run_compiled
 
 from . import device as dev
 from . import draft_block_kernel, peer
-from .compiled import run_compiled
 from .draft_block_kernel import (
     I,
     compile_allreduce_gemma_bf16_mxfp8,

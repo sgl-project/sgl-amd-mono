@@ -13,9 +13,9 @@ import torch
 
 from sgl_amd_mono.common.operators import lookup
 from sgl_amd_mono.common.peer import hip_runtime
+from sgl_amd_mono.common.precompile import run_compiled
 
 from . import mxfp8_linear, pages, qkv_insert_kernel
-from .compiled import run_compiled
 from .qkv_insert_kernel import K, N
 from .tables import QKV_FUSED_LARGE
 

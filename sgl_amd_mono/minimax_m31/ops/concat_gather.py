@@ -13,10 +13,10 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
 from . import device as dev
 from . import peer
-from .compiled import run_compiled
 from .device import _gptr
 
 SOURCES = kernel_sources(__name__)

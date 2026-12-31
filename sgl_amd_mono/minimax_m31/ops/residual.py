@@ -14,9 +14,9 @@ import torch.distributed as dist
 
 from sgl_amd_mono.common.operators import lookup
 from sgl_amd_mono.common.peer import allocation_base, export_handle, open_handle
+from sgl_amd_mono.common.precompile import run_compiled
 
 from . import peer, residual_kernel
-from .compiled import run_compiled
 from .device import H
 from .mxfp8_linear import _f32_bits, _out_or_empty, code_tile_rows_for
 from .peer import exchange

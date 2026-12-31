@@ -16,8 +16,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
-from .compiled import run_compiled
 from .device import (
     _acc_read,
     _amax_bf16,

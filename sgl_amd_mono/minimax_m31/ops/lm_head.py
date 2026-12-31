@@ -6,7 +6,8 @@ import functools
 
 import torch
 
-from .compiled import run_compiled
+from sgl_amd_mono.common.precompile import run_compiled
+
 from .lm_head_kernel import (
     K4_BLOCKS,
     MT_MAX,

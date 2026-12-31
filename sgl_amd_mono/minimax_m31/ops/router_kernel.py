@@ -23,8 +23,9 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
-from .compiled import PRELOAD_HINTS, run_compiled
+from .compiled import PRELOAD_HINTS
 from .device import _amax_bf16, _as_f32, _i32_max, _maxf_nn, _scale_off, pk_bf16
 from .expert_common import _lds_load_vec, _lds_store_vec, _raw_value
 from .mxfp8_gemm_kernel import _swap16, _swap32

@@ -16,8 +16,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
-from .compiled import run_compiled
 from .device import _acc_read, _as_f32, _scale_off
 from .expert_common import _cvt_pk_fp4, _e8m0_even_e2m1, _fmax3_abs, _swiglu
 from .mxfp8_gemm_kernel import _min, compile_mxfp8_gemm_4w, four_wave_tile
