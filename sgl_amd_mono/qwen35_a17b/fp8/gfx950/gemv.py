@@ -54,24 +54,10 @@ def _shuffled(weight: torch.Tensor) -> bool:
     return bool(getattr(weight, "aiter_bpreshuffled", False))
 
 
-def block_fp8_gemv(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    """``x @ W.T`` for a block-FP8 weight ``W`` of shape ``[N, K]``.
-
-    ``x`` is bf16 ``[M, K]``. ``scale`` is fp32 ``[N/128, K/128]``.
-    """
-    if x.numel() == 0:
-        return x.new_empty(x.shape[0], weight.shape[0])
-    if _shuffled(weight):
-        return _aiter_gemv(x, weight, scale)
-    return _plain_gemv(x, weight, scale)
-
-
 def block_fp8_gemv_q(
     x: torch.Tensor, xq, weight: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:
-    """``block_fp8_gemv`` from ``x``'s FP8 pair ``xq``: e4m3 rows and their
+    """``x @ W.T`` from ``x``'s FP8 pair ``xq``: e4m3 rows and their
     column-major 1x128 scale (``norm.quant_buffers``). A plain weight reads ``x``."""
     if x.numel() == 0:
         return x.new_empty(x.shape[0], weight.shape[0])
@@ -262,14 +248,6 @@ def wg_stages() -> int:
             )
             _wg_stages = 1
     return _wg_stages
-
-
-def _aiter_gemv(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    from sglang.srt.layers.quantization.fp8_utils import aiter_w8a8_block_fp8_linear
-
-    return aiter_w8a8_block_fp8_linear(x, weight, [BLOCK, BLOCK], scale)
 
 
 def _quantize_rows(x: torch.Tensor) -> torch.Tensor:
