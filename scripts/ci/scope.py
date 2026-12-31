@@ -142,6 +142,42 @@ def _canary_subset(candidates) -> list[str]:
     return chosen
 
 
+def _shared_e2e_models(
+    shared_e2e: set[str], pr_dir: Path, *, run_all: bool
+) -> list[str]:
+    """PR models whose ``e2e_tests`` import a changed shared helper under ``test/e2e/``
+    (falling back to served e2e models when the checkout lacks the files). Capped to
+    ``len(CANARY_MODELS)`` representative models unless ``run_all``."""
+    stems = {Path(f).stem for f in shared_e2e}
+    e2e_pr = {
+        k: m
+        for k, m in PR_MODELS.items()
+        if m.get("e2e_tests") and m.get("paths") and not m.get("blocked")
+    }
+    matched: list[str] = []
+    for k, m in e2e_pr.items():
+        for rel in m["e2e_tests"]:
+            path = pr_dir / rel
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+            except (OSError, SyntaxError):
+                continue
+            if any(
+                (isinstance(node, ast.ImportFrom) and node.module in stems)
+                or (
+                    isinstance(node, ast.Import)
+                    and any(a.name in stems for a in node.names)
+                )
+                for node in ast.walk(tree)
+            ):
+                matched.append(k)
+                break
+    candidates = matched or list(e2e_pr)
+    return candidates if run_all else _canary_subset(candidates)
+
+
 def _checks_note(*, speed: bool, accuracy: bool) -> str:
     parts = []
     if not accuracy:
@@ -194,6 +230,15 @@ def models_for(
         for key, m in PR_MODELS.items()
         if set(m["packages"]) & tests
     }
+    shared_e2e = {
+        f
+        for f in changed
+        if f.startswith("test/e2e/") and f.endswith(".py") and package_of(f) is None
+    }
+    if shared_e2e:
+        why = f"shared e2e helper changed ({', '.join(sorted(shared_e2e)[:3])}); {TESTS_ONLY}"
+        for key in _shared_e2e_models(shared_e2e, pr_dir, run_all=run_all):
+            models.setdefault(key, (why, False, False))
     shared = {f for f in changed if f.startswith(SHARED_PATHS)}
     specs = registered(files, pr_dir) if REGISTRY in shared else set()
     if specs is not None:

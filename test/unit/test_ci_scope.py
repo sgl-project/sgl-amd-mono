@@ -141,9 +141,36 @@ def test_unit_test_only_pr_runs_common_only(tmp_path):
 
 def test_gpu_test_only_pr_still_runs_its_model(tmp_path):
     files = [{"filename": "test/kernels/test_ergo_kernels.py"}]
-    models = scope.models_for(files, tmp_path)
-    assert set(models) == {"ergo"}
-    assert models["ergo"][1:] == (False, False)
+    models_out = scope.models_for(files, tmp_path)
+    assert set(models_out) == {"ergo"}
+    assert models_out["ergo"][1:] == (False, False)
+
+
+def test_shared_e2e_helper_runs_consuming_suites():
+    files = [{"filename": "test/e2e/e2e_utils.py"}]
+    default_out = scope.models_for(files, ROOT)
+    assert set(default_out) == {"deepseek_v41", "glm53"}
+    for why, speed, acc in default_out.values():
+        assert (speed, acc) == (False, False)
+        assert "e2e_utils.py" in why
+
+    all_out = scope.models_for(files, ROOT, run_all=True)
+    assert set(all_out) == {
+        "deepseek_v41",
+        "glm53",
+        "glm53_flash",
+        "kimi_k31",
+        "qwen38_flash_next",
+    }
+
+    prefill_out = scope.models_for([{"filename": "test/e2e/prefill_match.py"}], ROOT)
+    assert set(prefill_out) == {"glm53", "glm53_flash"}
+
+    # A retired model's own e2e test must not be misclassified as a shared helper.
+    retired_out = scope.models_for(
+        [{"filename": "test/e2e/test_qwen35_a17b_fp8_server.py"}], ROOT
+    )
+    assert set(retired_out) == {"common"}
 
 
 def test_shared_path_uses_canary_gate_and_keeps_touched_model(tmp_path):

@@ -324,9 +324,12 @@ stay in; their server checks warn. A dispatch with
   `run-ci-accuracy` / `run-ci-extra` / `run-ci-full` for `server-accuracy`, or
   dispatch the workflow by hand with `models` to run every check in full mode;
 - a model whose GPU tests changed (`test/kernels/`, `test/e2e/`) but not its
-  package code runs neither: the served kernels are the base branch's. Changes
-  under `test/unit/` run only `common` (never model jobs), since `unit-tests`
-  only runs in `common` and `unit-tests (CPU)`;
+  package code runs neither `server-accuracy` nor `server-speed`: the served
+  kernels are the base branch's. Changes to shared helpers under `test/e2e/`
+  (such as `e2e_utils.py` or `prefill_match.py`) run up to 2 consuming model
+  suites (or every consuming suite with `run-ci-all`). Changes under
+  `test/unit/` run only `common` (never model jobs), since `unit-tests` only
+  runs in `common` and `unit-tests (CPU)`;
 - every PR runs `common` alongside its models.
 
 ### Sides
