@@ -64,7 +64,7 @@ RI = MOE_INTER // TP  # an expert's intermediate rows a rank: 256
 assert SHARED_INTER == MOE_INTER  # the shared expert runs as routed expert 512
 
 # the execution model: one CTA per CU of an MI355X, all co-resident; a wide
-# kernel's CTA (``mono``'s run ``mono.common.THREADS``)
+# kernel's CTA (``mono``'s run ``common.plan.THREADS``)
 BLOCKS = 256
 THREADS = 256
 WAVES = THREADS // 64

@@ -29,11 +29,10 @@ from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Int64
 from inputs import BF, CORE, HIDDEN, MAXT, gen
 
+from sgl_amd_mono.common.ops import bf_hi, bf_lo
 from sgl_amd_mono.common.plan import THREADS, kernel_sources
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layer
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
-    bf_hi,
-    bf_lo,
     hadamard32,
     hadamard32_quad,
     ld,

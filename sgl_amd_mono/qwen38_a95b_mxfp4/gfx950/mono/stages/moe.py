@@ -26,33 +26,31 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
-from sgl_amd_mono.common.sync import POLL_MAX
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import mx_layout as L
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import (
-    BLOCKS,
-    THREADS,
-    WAVES,
-    block_excl_scan,
-    row_sum,
-)
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
+from sgl_amd_mono.common.ops import (
     CM_NT,
     bf16_pair,
     bf16_round,
     bf_hi,
     bf_lo,
+    block_excl_scan,
     div_rn,
-    hadamard32_lds,
-    hadamard32_quad,
     hw_exp2,
     ld_i32,
     mfma_bf16,
-    pack_bf16x8,
+    row_sum,
     rsrc,
-    traced,
     uniform,
-    wave_max,
     xred,
+)
+from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
+from sgl_amd_mono.common.sync import POLL_MAX
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import mx_layout as L
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
+    hadamard32_lds,
+    hadamard32_quad,
+    pack_bf16x8,
+    traced,
+    wave_max,
 )
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages import gemv
 

@@ -74,15 +74,19 @@ from sgl_amd_mono.common.ops import (
     bf16_round,
     bf_hi,
     bf_lo,
+    block_excl_scan,
     div_rn,
     hw_exp2,
     hw_rsq,
     ld_i32,
     load_ptr64,
     mfma_bf16,
+    peer_bases,
     row_sum,
     rsrc,
+    sum_partials,
     uniform,
+    wave_sum,
     xred,
 )
 from sgl_amd_mono.common.plan import (
@@ -93,23 +97,16 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
-from sgl_amd_mono.common.sync import Mailbox, preg, sreg
+from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import _k3 as gemv
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import (
-    KernelAbi,
-    block_excl_scan,
-    peer_bases,
-    shift,
-    sum_partials,
-    wave_max,
-    wave_sum,
-)
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import KernelAbi
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.layout import need
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
     hadamard32_lds,
     hadamard32_quad,
     pack_bf16x8,
+    wave_max,
 )
 
 SOURCES = kernel_sources(__name__)

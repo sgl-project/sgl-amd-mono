@@ -23,14 +23,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.sync import publish
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as L
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import (
-    THREADS,
-    WAVES,
-    sum_partials,
-)
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
+from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf16_pair,
     bf16_round,
@@ -39,10 +32,14 @@ from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
     hw_rsq,
     ld_i32,
     rsrc,
-    traced,
+    sum_partials,
     wave_sum,
     xred,
 )
+from sgl_amd_mono.common.plan import THREADS, WAVES
+from sgl_amd_mono.common.sync import publish
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as L
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import traced
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages import gemv
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages.moe import (
     f32_of,
