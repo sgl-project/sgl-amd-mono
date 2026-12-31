@@ -15,7 +15,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -23,6 +22,7 @@ from flydsl.expr.typing import Vector as Vec
 from sgl_amd_mono.common.operators import Rows, lookup
 from sgl_amd_mono.common.ops import mfma_bf16, rsrc, written_order
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 
 SOURCES = kernel_sources(__name__)
 HIDDEN, TAPS, OUT = 6144, 5, 1536
@@ -398,7 +398,7 @@ class ConcatLinear:
             raise ValueError("cannot execute ConcatLinear prepared on a meta device")
         rows = taps[0].size(0)
         parts = self._packed.new_empty((tile.splits, rows, OUT), dtype=torch.float32)
-        _run_compiled(
+        run_compiled(
             build_gemm(tile),
             self._packed.data_ptr(),
             parts.data_ptr(),
@@ -410,7 +410,7 @@ class ConcatLinear:
 
     def _run(self, tile: Tile, taps: Sequence[torch.Tensor], out: torch.Tensor) -> None:
         parts = self._partials(tile, taps)
-        _run_compiled(
+        run_compiled(
             build_sum(tile.splits),
             parts.data_ptr(),
             out.data_ptr(),
