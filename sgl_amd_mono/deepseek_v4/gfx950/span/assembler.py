@@ -67,7 +67,7 @@ def _gen_module(params):
     Its file is named by its text's digest under the package's cache directory
     (``common/hip_ext.cache_dir``); a file there that does not hold that text is written
     again before it is imported."""
-    from sgl_amd_mono.common.hip_ext import cache_dir
+    from sgl_amd_mono.common.hip_ext import cache_dir, write_cached_text
 
     sig = ", ".join(f"{n}: {'Int64' if ty == 'ptr' else 'Int32'}" for n, ty in params)
     names = ", ".join(n for n, _ in params)
@@ -75,11 +75,7 @@ def _gen_module(params):
     src = GEN.format(sig=sig, names=names, pdict=pdict)
     h = hashlib.sha256(src.encode()).hexdigest()[:16]
     path = cache_dir() / "py" / f"dsv4_layer_launcher_{h}.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not (path.is_file() and path.read_text() == src):
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(src)
-        tmp.replace(path)
+    write_cached_text(path, src)
     spec = importlib.util.spec_from_file_location(
         f"sgl_amd_mono_dsv4_layer_launcher_{h}", path
     )

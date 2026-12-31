@@ -9,7 +9,6 @@ import hashlib
 import importlib
 import importlib.util
 import logging
-import os
 import time
 
 import torch
@@ -86,7 +85,7 @@ _EDITS = (
 
 
 def _strided_module():
-    from sgl_amd_mono.common.hip_ext import cache_dir
+    from sgl_amd_mono.common.hip_ext import cache_dir, write_cached_text
 
     spec = importlib.util.find_spec(AITER_MODULE)
     if spec is None or spec.origin is None:
@@ -98,11 +97,7 @@ def _strided_module():
         src = src.replace(old, new)
     digest = hashlib.sha256(src.encode()).hexdigest()[:16]
     path = cache_dir() / "py" / f"pa_mqa_logits_fp4_prefill_strided_{digest}.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(src)
-        tmp.replace(path)
+    write_cached_text(path, src)
     mspec = importlib.util.spec_from_file_location(
         f"mono_pa_mqa_logits_fp4_prefill_{digest}", path
     )

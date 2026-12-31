@@ -3,6 +3,7 @@
 
 import difflib
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -247,6 +248,7 @@ def test_glm53_pr_runs_single_job_while_mxfp4_variants_stay_weekly(tmp_path):
         [sys.executable, str(ROOT / "scripts/ci/models.py"), "weekly"],
         text=True,
     )
+    weekly_models = {row["model"] for row in json.loads(weekly_raw)}
     all_paths = subprocess.check_output(
         [sys.executable, str(ROOT / "scripts/ci/models.py"), "paths", "all"],
         text=True,
@@ -254,6 +256,6 @@ def test_glm53_pr_runs_single_job_while_mxfp4_variants_stay_weekly(tmp_path):
     for variant in ("glm52_mxfp4", "glm53_mxfp4_tp2"):
         assert scope.MODELS[variant].get("pr") is False
         assert scope.MODELS[variant].get("weekly") is True
-        assert f'"model": "{variant}"' in weekly_raw
+        assert variant in weekly_models
         for repo in scope.MODELS[variant]["paths"].values():
             assert repo in all_paths

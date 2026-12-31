@@ -464,10 +464,11 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   (`SGLANG_AMD_MONO_CACHE_DIR`) compilations on each node's local disk under
   `$CI_NODE_SCRATCH/cache/kernels/<image>-<sha8>/` (scoped by image tag and
   compiler/runtime versions; `image-baked-mono` keeps an isolated `/tmp` HIP
-  cache). Each job updates `.last_used` and prunes inactive caches under a
-  non-blocking lock (keeping the 3 most recent images, evicting inactive dirs
-  older than 14 days, and capping total size at 30 GiB while never removing
-  entries touched within the last 24 hours).
+  cache). Each job holds a shared `.in_use.lock` lease on its active image dir
+  and prunes stale caches under `.prune.lock` (keeping the 3 most recent images,
+  evicting inactive dirs older than 14 days, and capping total size at 30 GiB
+  while never evicting leased image dirs or entries touched within the last 24
+  hours).
 - GPQA is a gated dataset: the job fills its cache with the token in
   `~/.sgl_amd_mono_ci/hf_token` on the runner account, before any PR code runs.
 
