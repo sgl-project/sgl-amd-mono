@@ -63,7 +63,7 @@ pip install -e .
 DeepSeek-V4.1-Flash on 4 x MI355X:
 
 ```bash
-SGLANG_USE_AITER=1 AITER_BF16_FP8_MOE_BOUND=0 \
+SGLANG_USE_AITER=1 \
 python -m sglang.launch_server \
   --model-path deepseek-ai/DeepSeek-V4.1-Flash \
   --tp 4 \
@@ -81,13 +81,11 @@ on the decode server only.
 
 ### MiniMax M3.1 Flash on ROCm
 
-With a compatible SGLang, `--model-forward-backend mono` selects the
-[MiniMax text forward](sgl_amd_mono/minimax_m31/serving/forward.py) on four gfx950
-GPUs. Omit it for the built-in SGLang forward. Leave both
-`--enable-megakernel` and `--enable-amd-monokernel` off. It serves
-`MiniMaxAI/MiniMax-M3.1-Flash` and `amd/MiniMax-M3.1-Flash-Quark-MXFP4`.
+`--model-forward-backend mono` runs the whole text model on this package's kernels,
+on 4 x MI350X. It serves `MiniMaxAI/MiniMax-M3.1-Flash` and
+`amd/MiniMax-M3.1-Flash-Quark-MXFP4`. Don't combine it with `--enable-amd-monokernel`.
 
-```sh
+```bash
 SGLANG_USE_AITER=1 ROCM_QUICK_REDUCE_QUANTIZATION=NONE sglang serve \
   --model-path MiniMaxAI/MiniMax-M3.1-Flash \
   --trust-remote-code --language-model-only --tp-size 4 --fp8-gemm-backend aiter \
@@ -96,30 +94,9 @@ SGLANG_USE_AITER=1 ROCM_QUICK_REDUCE_QUANTIZATION=NONE sglang serve \
   --speculative-use-block-verification --model-forward-backend mono
 ```
 
-SGLang's ROCm image exports `ROCM_QUICK_REDUCE_QUANTIZATION=INT8`, which this
-forward refuses.
-
-With DSpark-7 and block verification, Mono prepares the MXFP8 projections and
-MXFP4 experts before serving, converting NVFP4 experts to MXFP4. The target uses
-packed NVFP4 KV and index pages of 128 tokens. The draft has its own FP8 E4M3
-cache. SGLang allocates the slots, captures the transformer body, then samples
-and accepts the tokens. Mono samples the drafts itself for up to 12 requests in
-a step. Prefills of 4096 rows or more run sequence-parallel outside the captured
-graphs, so `--cuda-graph-max-bs-prefill` defaults to 2048 here.
-
-Use `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8` to keep the ordinary SGLang weight and
-cache layouts. Omit the speculative flags for ordinary decoding.
-
-The entry point registers one `MegakernelSpec` for each supported model
-architecture on ROCm. Its hooks prepare the target and draft classes, select
-SGLang's packed NVFP4 pool for the target and install the packed attention
-backends. SGLang calls the same builder on both workers and captures the
-provider's transformer body for breakable prefill graphs.
-
-The [serving code](sgl_amd_mono/minimax_m31/serving) calls the
-[model-local operators](sgl_amd_mono/minimax_m31/ops) directly. An optional
-fusion can decline a shape before it writes output. Once the loader packs
-weights, a missing required operator or layout mismatch stops startup.
+- `ROCM_QUICK_REDUCE_QUANTIZATION=NONE` is required; SGLang's ROCm image sets `INT8`.
+- `--cuda-graph-max-bs-prefill` defaults to 2048 and can't exceed 4096.
+- Without DSpark, or with `SGLANG_MINIMAX_M3_AMD_KV_FORMAT=fp8`, SGLang's own layers run.
 
 ## Repository structure
 
