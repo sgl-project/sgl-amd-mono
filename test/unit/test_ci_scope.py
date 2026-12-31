@@ -716,10 +716,10 @@ print("1001" if stage != "only" else "1002")
 """,
     )
 
-    def _run(model: str, checks: str, extra_env: dict[str, str]):
+    def _run(case: str, model: str, checks: str, extra_env: dict[str, str]):
         records.unlink(missing_ok=True)
-        results = tmp_path / f"results_{model}_{len(extra_env)}"
-        shared = tmp_path / f"shared_{model}_{len(extra_env)}"
+        results = tmp_path / f"results_{case}"
+        shared = tmp_path / f"shared_{case}"
         env = {
             **os.environ,
             "PATH": f"{stub_bin}:{os.environ['PATH']}",
@@ -747,7 +747,7 @@ print("1001" if stage != "only" else "1002")
         return calls, results
 
     # 8-GPU model -> exclusive whole node on any of the 4 CI nodes.
-    calls, _ = _run("ergo", "kernel-tests", {})
+    calls, _ = _run("ergo_8gpu", "ergo", "kernel-tests", {})
     assert len(calls) == 1
     assert "--exclusive" in calls[0]["args"]
     assert "--gres=gpu:8" in calls[0]["args"]
@@ -755,7 +755,9 @@ print("1001" if stage != "only" else "1002")
     assert (calls[0]["CI_GPUS"], calls[0]["CI_SPEED"]) == ("8", "with")
 
     # <8-GPU model without server-speed (exit 0) -> 1 shared job excluding WHOLE_NODE_ONLY.
-    calls, _ = _run("deepseek_v41", "kernel-tests", {"STUB_RC_LATER": "0"})
+    calls, _ = _run(
+        "dsv41_stage1_only", "deepseek_v41", "kernel-tests", {"STUB_RC_LATER": "0"}
+    )
     assert len(calls) == 1
     assert "--exclusive" not in calls[0]["args"]
     assert "--gres=gpu:4" in calls[0]["args"]
@@ -765,6 +767,7 @@ print("1001" if stage != "only" else "1002")
 
     # <8-GPU model pinned to a WHOLE_NODE_ONLY node via CI_NODE -> not excluded.
     calls, _ = _run(
+        "dsv41_pinned_node",
         "deepseek_v41",
         "kernel-tests",
         {"CI_NODE": "crsuse2-m2m-v3-010", "STUB_RC_LATER": "0"},
@@ -776,9 +779,10 @@ print("1001" if stage != "only" else "1002")
 
     # <8-GPU model deferring server-speed (exit 75) -> Stage 2 exclusive 8-GPU handoff.
     calls, results = _run(
+        "dsv41_two_stage",
         "deepseek_v41",
         "kernel-tests,server-speed",
-        {"STUB_RC_LATER": "75", "EXTRA": "1"},
+        {"STUB_RC_LATER": "75"},
     )
     assert len(calls) == 2
     s1, s2 = calls
@@ -792,8 +796,10 @@ print("1001" if stage != "only" else "1002")
         return c["args"][c["args"].index("-J") + 1]
 
     assert _job_name(s1) == _job_name(s2)
-    job_log = (results / "job.log").read_text()
-    assert "stage=later gpus=4" in job_log and "stage=only gpus=8" in job_log
+    assert (results / "job.log").read_text().splitlines() == [
+        "[stub-job] stage=later gpus=4",
+        "[stub-job] stage=only gpus=8",
+    ]
     assert json.loads((results / "result.json").read_text()) == {"stage": "only"}
 
 
