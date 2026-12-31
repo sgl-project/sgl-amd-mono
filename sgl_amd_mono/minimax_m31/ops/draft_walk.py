@@ -24,12 +24,12 @@ from .tables import V_SHARD, V_TOTAL, R
 
 @functools.cache
 def _step_exe():
-    return compile_markov_w2_gumbel_argmax(store_logits=True, sample=True)
+    return compile_markov_w2_gumbel_argmax()
 
 
 @functools.cache
 def _reduce_exe():
-    return compile_markov_tp4_ipc_reduce(has_verify_ids=False)
+    return compile_markov_tp4_ipc_reduce()
 
 
 def _i32(x: int) -> int:
@@ -143,8 +143,6 @@ class MarkovTP4Walker(OwnerExchange):
             self.wg_val.data_ptr(),
             self.wg_idx.data_ptr(),
             out.data_ptr(),
-            out.data_ptr(),  # verify IDs, unused by this variant
-            anchor.data_ptr(),
             offset.data_ptr(),
             *self.ptrs,
             *self.flags,
@@ -181,7 +179,6 @@ class MarkovTP4Walker(OwnerExchange):
                 step,
                 self.rank,
                 int(step == gamma - 1),
-                anc_stride,
                 stream,
             )
         return out

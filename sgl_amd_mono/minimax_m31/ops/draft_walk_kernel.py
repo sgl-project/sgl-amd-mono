@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -72,7 +72,7 @@ class OwnerExchange:
 #
 # Kernel 2 (``markov_tp4_ipc_reduce_bs16``): one workgroup reduces the 256 partials to one (value, id) per row,
 # exchanges at most 96 bytes with each peer through a two-slot ping-pong, reduces the four ranks, and writes the token
-# to ``out[b, step]`` and ``verify_ids[b, step + 1]`` (the anchor too on step 0). The last step advances the offset.
+# to ``out[b, step]``. The last step advances the offset.
 
 F, I = fx.Float32, fx.Int32
 NEG_INF = float("-inf")
@@ -154,11 +154,11 @@ def _comb(v1, i1, v2, i2):
     return win1.select(v1, v2), win1.select(i1, i2)
 
 
-def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
+def compile_markov_w2_gumbel_argmax():
     keyed = key_tuple(locals(), SOURCES)
     from aiter.ops.flydsl.kernels import buffer_ops as bo
 
-    name = f"markov_w2_gumbel_argmax_v50016_r256_st{int(store_logits)}_sm{int(sample)}"
+    name = "markov_w2_gumbel_argmax_v50016_r256"
 
     @fx.struct
     class Shared:
@@ -171,9 +171,9 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
         arg_w1: fx.Int64,  # bf16[200064, 256]
         arg_w2: fx.Int64,  # bf16[50016, 256]
         arg_base: fx.Int64,  # bf16[B, >=50016] strided by i32_base_stride
-        arg_corr: fx.Int64,  # bf16[B, >=50016] strided by i32_corr_stride (unused if not store_logits)
-        arg_temp: fx.Int64,  # fp32[B] (unused if not sample)
-        arg_offset: fx.Int64,  # int64[1] (unused if not sample)
+        arg_corr: fx.Int64,  # bf16[B, >=50016] strided by i32_corr_stride
+        arg_temp: fx.Int64,  # fp32[B]
+        arg_offset: fx.Int64,  # int64[1]
         arg_wg_val: fx.Int64,  # fp32[256, 16]
         arg_wg_idx: fx.Int64,  # int32[256, 16]
         i32_bs: fx.Int32,
@@ -223,36 +223,25 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
             arg_base, num_records_bytes=MAX_BS * i32_base_stride * 2
         )
         cr = bo.create_buffer_resource_from_addr(
-            arg_corr if const_expr(store_logits) else arg_base,
-            num_records_bytes=MAX_BS
-            * (i32_corr_stride if const_expr(store_logits) else i32_base_stride)
-            * 2,
+            arg_corr, num_records_bytes=MAX_BS * i32_corr_stride * 2
         )
 
-        use_noise = fx.Boolean(False)
-        safe_t = F(1.0)
-        off32 = I(0)
-        if const_expr(sample):
-            tr = bo.create_buffer_resource_from_addr(
-                arg_temp, num_records_bytes=MAX_BS * 4
-            )
-            temp = F(bo.buffer_load(tr, safe_r, vec_width=1, dtype=F))
-            use_noise = valid_r & (temp != F(0.0))
-            safe_t = use_noise.select(temp, F(1.0))
-            off_ptr = fx.inttoptr(
-                fx.PointerType.get(
-                    T.i32, address_space=fx.AddressSpace.Global, alignment=4
-                ),
-                arg_offset,
-            )
-            off32 = I(off_ptr[0])
+        tr = bo.create_buffer_resource_from_addr(arg_temp, num_records_bytes=MAX_BS * 4)
+        temp = F(bo.buffer_load(tr, safe_r, vec_width=1, dtype=F))
+        use_noise = valid_r & (temp != F(0.0))
+        safe_t = use_noise.select(temp, F(1.0))
+        off_ptr = fx.inttoptr(
+            fx.PointerType.get(
+                T.i32, address_space=fx.AddressSpace.Global, alignment=4
+            ),
+            arg_offset,
+        )
+        off32 = I(off_ptr[0])
 
         best_val = F(NEG_INF)
         best_idx = I(NO_INDEX)
         base_row_dw = safe_r * (i32_base_stride // 2)
-        corr_row_dw = (
-            safe_r * (i32_corr_stride // 2) if const_expr(store_logits) else I(0)
-        )
+        corr_row_dw = safe_r * (i32_corr_stride // 2)
 
         for it in range_constexpr(ITERS):
             tile = bid + I(it * GRID_WGS)
@@ -300,25 +289,21 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
                     for j in range_constexpr(4)
                 ]
                 corr_bf = Vec.from_elements(corr_f32, F).to(fx.BFloat16)
-                if const_expr(store_logits):
-                    bo.buffer_store(
-                        corr_bf.bitcast(I), cr, corr_row_dw + (col0 // 2), mask=valid_r
-                    )
+                bo.buffer_store(
+                    corr_bf.bitcast(I), cr, corr_row_dw + (col0 // 2), mask=valid_r
+                )
                 vals = [fx.BFloat16(corr_bf[j]).to(F) for j in range_constexpr(4)]
                 gid0 = i32_vocab_start + col0
-                if const_expr(sample):
-                    p0, p1, p2, p3 = _philox10(
-                        i32_k0, i32_k1, _lshr(gid0, 2), safe_r, i32_step, off32
+                p0, p1, p2, p3 = _philox10(
+                    i32_k0, i32_k1, _lshr(gid0, 2), safe_r, i32_step, off32
+                )
+                pws = (p0, p1, p2, p3)
+                keys = [
+                    use_noise.select(
+                        vals[j] / safe_t + _gumbel_from_u32(pws[j]), vals[j]
                     )
-                    pws = (p0, p1, p2, p3)
-                    keys = [
-                        use_noise.select(
-                            vals[j] / safe_t + _gumbel_from_u32(pws[j]), vals[j]
-                        )
-                        for j in range_constexpr(4)
-                    ]
-                else:
-                    keys = vals
+                    for j in range_constexpr(4)
+                ]
                 for j in range_constexpr(4):
                     best_val, best_idx = _comb(best_val, best_idx, keys[j], gid0 + I(j))
 
@@ -399,11 +384,11 @@ def compile_markov_w2_gumbel_argmax(store_logits: bool, sample: bool):
     return launch
 
 
-def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
+def compile_markov_tp4_ipc_reduce():
     keyed = key_tuple(locals(), SOURCES)
     from aiter.ops.flydsl.kernels import buffer_ops as bo
 
-    name = f"markov_tp4_ipc_reduce_bs16_vid{int(has_verify_ids)}"
+    name = "markov_tp4_ipc_reduce_bs16"
 
     @fx.struct
     class Shared:
@@ -415,8 +400,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         arg_wg_val: fx.Int64,  # fp32[256, 16]
         arg_wg_idx: fx.Int64,  # int32[256, 16]
         arg_out: fx.Int64,  # int64[B, gamma]
-        arg_verify: fx.Int64,  # int64[B, gamma+1] (unused if not has_verify_ids)
-        arg_anchor: fx.Int64,  # int64[B] (used on step == 0 if has_verify_ids)
         arg_offset: fx.Int64,  # int64[1] (incremented if inc_offset != 0)
         p0: fx.Int64,
         p1: fx.Int64,
@@ -432,7 +415,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         i32_step: fx.Int32,
         i32_rank: fx.Int32,
         i32_inc_offset: fx.Int32,
-        i32_anc_stride: fx.Int32,
     ):
         tx = fx.thread_idx.x
         lane = tx % 64
@@ -540,23 +522,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
                 arg_out,
             )
             out_ptr[tx * i32_gamma + i32_step] = tok64
-            if const_expr(has_verify_ids):
-                vid_ptr = fx.inttoptr(
-                    fx.PointerType.get(
-                        T.i64, address_space=fx.AddressSpace.Global, alignment=8
-                    ),
-                    arg_verify,
-                )
-                stride_v = i32_gamma + I(1)
-                vid_ptr[tx * stride_v + i32_step + I(1)] = tok64
-                if i32_step == I(0):
-                    anc_ptr = fx.inttoptr(
-                        fx.PointerType.get(
-                            T.i64, address_space=fx.AddressSpace.Global, alignment=8
-                        ),
-                        arg_anchor,
-                    )
-                    vid_ptr[tx * stride_v] = anc_ptr[tx * i32_anc_stride]
 
         fx.rocdl.s_waitcnt(vmcnt=0)
         fx.gpu.barrier()
@@ -576,8 +541,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         arg_wg_val: fx.Int64,
         arg_wg_idx: fx.Int64,
         arg_out: fx.Int64,
-        arg_verify: fx.Int64,
-        arg_anchor: fx.Int64,
         arg_offset: fx.Int64,
         p0: fx.Int64,
         p1: fx.Int64,
@@ -593,7 +556,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
         i32_step: fx.Int32,
         i32_rank: fx.Int32,
         i32_inc_offset: fx.Int32,
-        i32_anc_stride: fx.Int32,
         stream: fx.Stream,
     ):
         _ = keyed
@@ -601,8 +563,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
             arg_wg_val,
             arg_wg_idx,
             arg_out,
-            arg_verify,
-            arg_anchor,
             arg_offset,
             p0,
             p1,
@@ -618,7 +578,6 @@ def compile_markov_tp4_ipc_reduce(has_verify_ids: bool):
             i32_step,
             i32_rank,
             i32_inc_offset,
-            i32_anc_stride,
         ).launch(grid=(1, 1, 1), block=(NT, 1, 1), stream=stream)
 
     launch.kernel_name = name

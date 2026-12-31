@@ -45,6 +45,7 @@ def _check():
             ids.copy_(ids.flip(0))
             graph.replay()
             assert torch.equal(result, reference(weight, ids))
+    dist.barrier()  # the peers read local until here
 
 
 def test_matches_indexing(tmp_path):

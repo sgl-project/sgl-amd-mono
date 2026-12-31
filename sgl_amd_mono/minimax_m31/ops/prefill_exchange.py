@@ -317,14 +317,12 @@ class SdmaPush:
         self.region_bytes = list(region_bytes)
         pool_bytes = max(off, REGION_ALIGN)
         nflags = _round_up(len(self.offsets) * WORLD * FLAG_STRIDE, 4096)
-        # the sequence words the flag copies read (uncached: a stream write must reach HBM before an engine reads it)
+        # After the guard, the sequence words the flag copies read (uncached: a stream write
+        # must reach HBM before an engine reads it).
+        ring = nflags + peer.PREFIX
         with torch.cuda.device(device):
-            self.pool_ptrs, self.flag_ptrs, self.seq_ptrs = peer.share(
-                rank,
-                cpu_group,
-                nflags + peer.GUARD_BYTES,
-                RING * 8,
-                pools=[pool_bytes],
+            self.pool_ptrs, self.flag_ptrs = peer.share(
+                rank, cpu_group, ring + RING * 8, pools=[pool_bytes]
             )
         self.pool = torch.as_tensor(
             peer.DeviceBytes(self.pool_ptrs[rank], pool_bytes), device=device
@@ -341,7 +339,7 @@ class SdmaPush:
             else PREFERRED_ENGINES
         )
         self.engines = self._pick_engines()
-        self.ring = [_Slot(self.seq_ptrs[rank] + i * 8) for i in range(RING)]
+        self.ring = [_Slot(self.flag_ptrs[rank] + ring + i * 8) for i in range(RING)]
         self.pushes = 0
         self.seq = [0] * len(self.offsets)
         self._held: list[tuple] = []
