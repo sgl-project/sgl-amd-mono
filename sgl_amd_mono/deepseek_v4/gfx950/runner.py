@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
@@ -396,7 +397,8 @@ class Dsv4MonoRunner:
             return p(t[k]) if k in t else 0
 
         x_out = torch.empty_like(h)
-        v.launch(
+        _run_compiled(
+            v.launch,
             p(h), p(x_out), p(inp.pos), c["kv"], c["kv_rope"],
             p(inp.dest[L.ratio]), p(inp.indices[L.ratio]), p(L.cos), p(L.sin),
             p(t["g_in"]), p(t["g_q"]), p(t["g_kv"]), p(t["g_post"]), p(t["attn_sink"]),
@@ -415,7 +417,7 @@ class Dsv4MonoRunner:
             p(inp.block_tables), c["i_cache_s"],
             self.rank, L.i, c["st_kv"], c["st_i"], int(L.use_hash),
             inp.block_tables.stride(0), c["env_rows"], p(inp.run),
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )  # fmt: skip
         return x_out
 
@@ -423,5 +425,7 @@ class Dsv4MonoRunner:
         """After the step's last launch: scrub stale pairs, then move the step on."""
         stream = torch.cuda.current_stream()
         for v in self.widths[rows].values():
-            v.scrub(_ptr(self.epoch), _ptr(v.scratch), v.peer.local, stream=stream)
+            _run_compiled(
+                v.scrub, _ptr(self.epoch), _ptr(v.scratch), v.peer.local, stream
+            )
         self.epoch[:1].add_(1)
