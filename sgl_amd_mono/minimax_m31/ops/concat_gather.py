@@ -226,7 +226,7 @@ class ConcatLinearComm:
     def __init__(self, linear, rank, group):
         from .concat_linear import MAX_ROWS, OUT
 
-        self.linear, self.rank, self.group = linear, rank, group
+        self.linear, self.rank = linear, rank
         self.device = linear._packed.device
         self.slot_bytes = MAX_ROWS * OUT * 2
         (self.bufs,) = peer.share(rank, group, DATA_OFF + 2 * self.slot_bytes)

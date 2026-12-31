@@ -106,9 +106,7 @@ class Pools:
         sets: int = 2,
     ):
         assert world == WORLD, world
-        self.rank, self.world, self.device = rank, world, device
-        self.group = group
-        self.sets, self.slot_bytes = sets, slot_bytes
+        self.rank, self.device, self.slot_bytes = rank, device, slot_bytes
         nbytes = sets * SLOTS * slot_bytes
         with torch.cuda.device(device):
             self.pool_ptrs, self.flag_ptrs = peer.share(
@@ -1179,7 +1177,6 @@ class NormAllGatherComm:
             peer.DeviceBytes(self.pointers[rank], 2 * self.stride), device=device
         )
         self.counter = torch.zeros(1, dtype=torch.int32, device=device)
-        self.group = group
         peer.write_guard(rank, self.flags, device, GATHER_FLAG_BYTES)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
