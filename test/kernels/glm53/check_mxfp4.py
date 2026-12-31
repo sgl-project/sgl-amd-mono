@@ -151,7 +151,18 @@ def quant_exact(rt, x: torch.Tensor, S: int, dense: bool) -> bool:
     )
 
 
-def check(args, S: int, rowset: str, rank: int, tp: int, group, device) -> bool:
+def check(
+    args,
+    S: int,
+    rowset: str,
+    rank: int,
+    tp: int,
+    group,
+    device,
+    *,
+    weights=None,
+    runtimes=None,
+):
     """One launch at width S against the op and the f32 MLP; rank 0 prints them."""
     positions, requests = cl.rows_of(S, rowset)
     model = cl.Model(
@@ -165,6 +176,8 @@ def check(args, S: int, rowset: str, rank: int, tp: int, group, device) -> bool:
         args,
         stop=True,
         similar=args.similar,
+        weights=weights,
+        runtimes=runtimes,
     )
     out = model.step()
     torch.cuda.synchronize()
@@ -172,15 +185,15 @@ def check(args, S: int, rowset: str, rank: int, tp: int, group, device) -> bool:
     a = ffn_input(rt, S).float()
     x = _pairs_raw_f32(rt, "xqd", S * HIDDEN).view(S, HIDDEN).clone()
     ids = _pairs_f32(rt, "sel", S * MOE_SLOTS).view(torch.int32).view(S, -1).clone()
-    weights = _pairs_f32(rt, "prob", S * MOE_SLOTS).view(S, MOE_SLOTS).clone()
+    weights_prob = _pairs_f32(rt, "prob", S * MOE_SLOTS).view(S, MOE_SLOTS).clone()
     raw = model.weights[0].keep[-4:]
     dense = args.kind == "dense"
     exact = quant_exact(rt, x, S, dense)
     if args.kind == "dense":
         ref, f32 = aiter_dense(x, raw), f32_dense(x, raw)
     else:
-        ref = aiter_moe(x, ids, weights, model.weights[0])
-        f32 = f32_moe(x, ids, weights, raw)
+        ref = aiter_moe(x, ids, weights_prob, model.weights[0])
+        f32 = f32_moe(x, ids, weights_prob, raw)
     parts = torch.stack([ref, f32]).cpu()
     dist.all_reduce(parts, group=group)
     ref, f32 = parts[0], parts[1]
@@ -200,33 +213,58 @@ def check(args, S: int, rowset: str, rank: int, tp: int, group, device) -> bool:
             flush=True,
         )
         ok = ok and rel <= args.rel
-    model.close()
-    return ok
+    return ok, model.weights, model.runtimes
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    valid_kinds = ("shared", "index", "dense")
     ap.add_argument("--rows", default="2,4,8", help="comma-separated widths")
     ap.add_argument("--rowsets", default="p0,v4", help="comma-separated: p0, p1, v4")
-    ap.add_argument("--kind", choices=("shared", "index", "dense"), default="shared")
+    ap.add_argument(
+        "--kind", default="shared", help="comma-separated: " + ",".join(valid_kinds)
+    )
     ap.add_argument("--kv", choices=("bf16", "fp8"), default="fp8")
     ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--rel", type=float, default=0.01, help="largest rel to the op")
     ap.add_argument("--similar", type=float, default=0.0, help="per-request row noise")
     args = ap.parse_args()
+    kind_list = args.kind.split(",")
+    if bad := [k for k in kind_list if k not in valid_kinds]:
+        ap.error(f"invalid --kind {bad}; choices: {valid_kinds}")
     args.mxfp4 = True
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())
     dist.init_process_group("gloo")
     group = dist.new_group(backend="gloo")
-    ok = all(
-        [
-            check(args, S, rowset, rank, tp, group, device)
-            for S in map(int, args.rows.split(","))
-            for rowset in args.rowsets.split(",")
-        ]
-    )
+    widths = list(map(int, args.rows.split(",")))
+    rowsets = args.rowsets.split(",")
+    ok = True
+    for kind in kind_list:
+        args.kind = kind
+        for S in widths:
+            shared_w = shared_rt = None
+            try:
+                for rowset in rowsets:
+                    passed, shared_w, shared_rt = check(
+                        args,
+                        S,
+                        rowset,
+                        rank,
+                        tp,
+                        group,
+                        device,
+                        weights=shared_w,
+                        runtimes=shared_rt,
+                    )
+                    ok &= passed
+            finally:
+                if shared_rt is not None:
+                    for rt in shared_rt.values():
+                        rt.close()
+                del shared_w, shared_rt
+                torch.cuda.empty_cache()
     verdict = [ok]
     dist.broadcast_object_list(verdict, src=0, group=group)
     dist.destroy_process_group()

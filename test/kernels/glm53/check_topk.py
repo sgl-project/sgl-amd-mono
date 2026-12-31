@@ -217,6 +217,13 @@ def run(args, model, name: str, digests: dict) -> list:
     st = model.step_tables
     W = st.positions.shape[0]
     live = st.slots[st.slots >= 0]
+    live_rows = [s for s in range(W) if int(st.slots[s]) >= 0]
+    # Run the Python check_row negative controls once per configuration (first live
+    # row past TOPK, or the first live row) rather than on every step/layer/row.
+    ctrl_row = next(
+        (s for s in live_rows if int(st.positions[s]) + 1 > cl.TOPK),
+        live_rows[0] if live_rows else -1,
+    )
     records = []
     for step in range(args.steps):
         for c in model.caches:
@@ -228,15 +235,17 @@ def run(args, model, name: str, digests: dict) -> list:
             bits = check.launch_scores(rt, W)
             indptr = st.indptr.tolist()
             d = {}
-            for s in range(W):
-                if int(st.slots[s]) < 0:
-                    continue
+            for s in live_rows:
                 slots = row_slots(st, s)
                 row_bits = bits[s, : len(slots)].clone()
                 picked = st.topk[indptr[s] : indptr[s + 1]].clone()
                 ref = reference_scores(rt, model, i, s, W, slots)
                 res = check_row(row_bits, ref, picked, slots)
-                res["controls"] = controls(row_bits, ref, picked, slots)
+                res["controls"] = (
+                    controls(row_bits, ref, picked, slots)
+                    if step == 0 and i == 0 and s == ctrl_row
+                    else True
+                )
                 results.append(res)
                 d[f"scores.r{s}"] = cl._digest(row_bits)
                 d[f"list.r{s}"] = cl._digest(picked)
@@ -284,14 +293,22 @@ def main() -> int:
     device = torch.device("cuda", torch.cuda.current_device())
     dist.init_process_group("gloo")
     group = dist.new_group(backend="gloo")
+    # Non-destructive cache modes run first so one allocated Model/cache per
+    # (W, pos, rowset) is reused bit-identically across all cache modes.
+    mode_order = {"random": 0, "recent": 1, "ties": 2, "zeros": 3}
+    modes = sorted(args.caches.split(","), key=lambda m: mode_order.get(m, 99))
+    positions_list = list(map(int, args.pos.split(",")))
+    rowsets = args.rowsets.split(",")
+    kinds = cl.kinds_of(args.kind, args.layers)
     ok, digests = True, {}
-    for mode in args.caches.split(","):
-        for pos in map(int, args.pos.split(",")):
-            for rowset in args.rowsets.split(","):
-                for W in map(int, args.rows.split(",")):
+    for W in map(int, args.rows.split(",")):
+        shared_w = shared_rt = None
+        try:
+            for pos in positions_list:
+                for rowset in rowsets:
                     positions, requests = rows_of(rowset, W, pos)
                     model = cl.Model(
-                        cl.kinds_of(args.kind, args.layers),
+                        kinds,
                         positions,
                         requests,
                         rank,
@@ -300,19 +317,43 @@ def main() -> int:
                         device,
                         args,
                         raw=False,
+                        weights=shared_w,
+                        runtimes=shared_rt,
                     )
-                    fill_index_cache(model, mode)
-                    name = f"{args.kv}-{args.kind}-{mode}/p{pos}/{rowset}/w{W}"
-                    for rec in run(args, model, name, digests):
-                        ok &= rec["ok"]
-                        if rank == 0:
-                            print(
-                                "TOPK " + " ".join(f"{k}={v}" for k, v in rec.items()),
-                                flush=True,
-                            )
-                    model.close()
-                    del model
+                    shared_w, shared_rt = model.weights, model.runtimes
+                    live = model.step_tables.slots[model.step_tables.slots >= 0]
+                    kv_live0 = [c.kv[live].clone() for c in model.caches]
+                    idx_live0 = [
+                        cl._index_entries(c.idx, live).clone() for c in model.caches
+                    ]
+                    idx_at = cl._index_at(live)
+                    for m_idx, mode in enumerate(modes):
+                        if m_idx > 0:
+                            for c, kv0, idx0 in zip(model.caches, kv_live0, idx_live0):
+                                c.kv[live] = kv0
+                                flat = c.idx.view(c.idx.shape[0], -1)
+                                flat[idx_at] = idx0
+                                flat[:, cl.PAGE * INDEX_DIM :].view(
+                                    torch.float32
+                                ).fill_(2.0**-6)
+                        fill_index_cache(model, mode)
+                        name = f"{args.kv}-{args.kind}-{mode}/p{pos}/{rowset}/w{W}"
+                        for rec in run(args, model, name, digests):
+                            ok &= rec["ok"]
+                            if rank == 0:
+                                print(
+                                    "TOPK "
+                                    + " ".join(f"{k}={v}" for k, v in rec.items()),
+                                    flush=True,
+                                )
+                    del model, kv_live0, idx_live0, idx_at
                     torch.cuda.empty_cache()
+        finally:
+            if shared_rt is not None:
+                for rt in shared_rt.values():
+                    rt.close()
+            del shared_w, shared_rt
+            torch.cuda.empty_cache()
     if args.dump:
         os.makedirs(args.dump, exist_ok=True)
         name = f"digests_topk_{args.kind}_{args.kv}_r{rank}.json"

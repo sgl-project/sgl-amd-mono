@@ -85,7 +85,9 @@ class Draft:
     of its kind on the same layer weights and caches, and the tail. ``rows``:
     (positions, requests) in place of ``rowset``'s."""
 
-    def __init__(self, kind, W, rowset, rank, tp, group, device, args, rows=None):
+    def __init__(
+        self, kind, W, rowset, rank, tp, group, device, args, rows=None, *, shared=None
+    ):
         from sgl_amd_mono.glm53.gfx950.runner import (
             Glm53Build,
             Glm53HeadOp,
@@ -101,35 +103,61 @@ class Draft:
         self.caches = C.layer_caches(78, pages, index, device, args.kv == "fp8")
         self.cos, self.sin = C.rope(max(live) + W + 1, device)
         self.st, self.topk0 = C.make_step(positions, requests, pages, device)
-        self.eh, (self.w_eh, self.emb) = eh_weights(rank, tp, device)
         mxfp4 = getattr(args, "mxfp4", False)
-        w = C.layer_weights(78, rank, tp, device, kind, mxfp4)
+        self._owns_runtimes = shared is None
+        if shared is None:
+            self.eh, (self.w_eh, self.emb) = eh_weights(rank, tp, device)
+            w = C.layer_weights(78, rank, tp, device, kind, mxfp4)
 
-        def build(**kw):
-            key = Glm53Build(
-                rows=W,
-                tp=tp,
-                launches_per_step=1,
-                with_indexer=index,
-                index_max_seq=C.MAX_SEQ if index else 0,
-                fp8_shuffled=True,
-                kv_fp8=args.kv == "fp8",
-                mxfp4=mxfp4 and not kw.get("head", False),
-                native_fp4=mxfp4
-                and not kw.get("head", False)
-                and getattr(args, "native_fp4", False),
-                **kw,
+            def build(**kw):
+                key = Glm53Build(
+                    rows=W,
+                    tp=tp,
+                    launches_per_step=1,
+                    with_indexer=index,
+                    index_max_seq=C.MAX_SEQ if index else 0,
+                    fp8_shuffled=True,
+                    kv_fp8=args.kv == "fp8",
+                    mxfp4=mxfp4 and not kw.get("head", False),
+                    native_fp4=mxfp4
+                    and not kw.get("head", False)
+                    and getattr(args, "native_fp4", False),
+                    **kw,
+                )
+                rt = Glm53Runtime(key, rank, group, device)
+                rt.set_deadline(args.deadline)
+                return rt
+
+            head_w = C.head_weights(rank, tp, device)
+            nextn_rt = build(eh=True, tokens=True, vocab_rows=VOCAB // tp)
+            plain_rt = build()
+            head_rt = build(head=True, vocab_rows=head_w.w_head.shape[0])
+            self._shared = (
+                self.eh,
+                self.w_eh,
+                self.emb,
+                w,
+                head_w,
+                nextn_rt,
+                plain_rt,
+                head_rt,
             )
-            rt = Glm53Runtime(key, rank, group, device)
-            rt.set_deadline(args.deadline)
-            return rt
+        else:
+            (
+                self.eh,
+                self.w_eh,
+                self.emb,
+                w,
+                head_w,
+                nextn_rt,
+                plain_rt,
+                head_rt,
+            ) = shared
+            self._shared = shared
 
-        self.nextn = Glm53LayerOp(
-            build(eh=True, tokens=True, vocab_rows=VOCAB // tp), w, 0, self.eh
-        )
-        self.plain = Glm53LayerOp(build(), w, 0)
-        head = C.head_weights(rank, tp, device)
-        self.head = Glm53HeadOp(build(head=True, vocab_rows=head.w_head.shape[0]), head)
+        self.nextn = Glm53LayerOp(nextn_rt, w, 0, self.eh)
+        self.plain = Glm53LayerOp(plain_rt, w, 0)
+        self.head = Glm53HeadOp(head_rt, head_w)
         g = C._gen(19, device)
         ids = torch.randint(0, VOCAB, (W,), generator=g, device=device)
         self.ids = torch.where(
@@ -189,8 +217,9 @@ class Draft:
         )
 
     def close(self):
-        for rt in self.runtimes:
-            rt.close()
+        if self._owns_runtimes:
+            for rt in self.runtimes:
+                rt.close()
 
 
 def entry_refs(d: Draft, rank: int, tp: int):
@@ -378,8 +407,9 @@ def check_tables(widths, device, report):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    valid_kvs = ("bf16", "fp8")
     ap.add_argument("--rows", default="2,4,8", help="comma-separated widths")
-    ap.add_argument("--kv", choices=("bf16", "fp8"), default="fp8")
+    ap.add_argument("--kv", default="fp8", help="comma-separated: bf16,fp8")
     ap.add_argument("--only", default="tables,entry,replay")
     ap.add_argument("--replays", type=int, default=20)
     ap.add_argument("--deadline", type=float, default=60.0)
@@ -391,6 +421,9 @@ def main() -> int:
         "--native-fp4", action="store_true", help="MXFP8 x MXFP4 MFMA (with --mxfp4)"
     )
     args = ap.parse_args()
+    kvs = args.kv.split(",")
+    if bad := [k for k in kvs if k not in valid_kvs]:
+        ap.error(f"invalid --kv {bad}; choices: {valid_kvs}")
     if args.positions:
         C.POSITIONS = [int(p) for p in args.positions.split(",")]
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
@@ -413,26 +446,47 @@ def main() -> int:
 
     if "tables" in only:
         check_tables(widths, device, report)
-    for kind in ("index", "shared"):
-        for W in [w for w in widths if w in ROWS[kind]]:
-            for rowset in ROWS[kind][W]:
-                d = Draft(kind, W, rowset, rank, tp, group, device, args)
-                name = f"nextn_{kind} w{W} {rowset}"
-                if "entry" in only:
-                    check_entry(d, name, rank, tp, report)
-                if "replay" in only:
-                    check_replay(d, name, args.replays, report)
-                torch.cuda.synchronize()
-                if d.errors():
-                    report(f"errors {name}", {"error_words": d.errors()}, False)
-                d.close()
-                del d
-                torch.cuda.empty_cache()
+    for kv in kvs:
+        args.kv = kv
+        for kind in ("index", "shared"):
+            for W in [w for w in widths if w in ROWS[kind]]:
+                shared = None
+                try:
+                    for rowset in ROWS[kind][W]:
+                        d = Draft(
+                            kind,
+                            W,
+                            rowset,
+                            rank,
+                            tp,
+                            group,
+                            device,
+                            args,
+                            shared=shared,
+                        )
+                        shared = d._shared
+                        name = f"nextn_{kind} w{W} {rowset}"
+                        if "entry" in only:
+                            check_entry(d, name, rank, tp, report)
+                        if "replay" in only:
+                            check_replay(d, name, args.replays, report)
+                        torch.cuda.synchronize()
+                        if d.errors():
+                            report(f"errors {name}", {"error_words": d.errors()}, False)
+                        del d
+                finally:
+                    if shared is not None:
+                        for rt in shared[-3:]:
+                            rt.close()
+                    del shared
+                    torch.cuda.empty_cache()
     every = [None] * tp
     dist.all_gather_object(every, all(results), group=group)
     passed = all(every)
     if rank == 0:
-        print(f"CHECK_RESULT kv={args.kv} tp={tp} pass={passed} checks={len(results)}")
+        print(
+            f"CHECK_RESULT kv={','.join(kvs)} tp={tp} pass={passed} checks={len(results)}"
+        )
     dist.barrier(group=group)
     dist.destroy_process_group()
     return 0 if passed else 1

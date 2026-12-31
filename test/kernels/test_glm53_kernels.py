@@ -27,8 +27,11 @@ experts, routed slots repeated across rows included, within the AITER ops; and e
 row's exact top-k at about 8K and 100K keys on random and tied caches."""
 
 import os
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -44,6 +47,121 @@ def _gfx950_gpus() -> int:
     if "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName:
         return 0
     return torch.cuda.device_count()
+
+
+def _visible_gpus(count: int) -> list[str]:
+    """Device tokens to slice for child processes' ``HIP_VISIBLE_DEVICES``."""
+    env = os.environ.get("HIP_VISIBLE_DEVICES")
+    if env:
+        devs = [d.strip() for d in env.split(",") if d.strip()]
+        if len(devs) >= count:
+            return devs[:count]
+    return [str(i) for i in range(count)]
+
+
+def _kill_proc_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_torchrun_batch(
+    jobs: list[tuple[int, Path, list[str], str]],
+    *,
+    base_port: int = 29630,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 3600.0,
+) -> list[tuple[str, int]]:
+    """Run ``(tp, script, args, label)`` torchrun jobs, packing concurrent jobs onto
+    disjoint ``HIP_VISIBLE_DEVICES`` slices and distinct ``--master-port``s.
+    Returns ``[(label, returncode)]`` in submission order."""
+    if not jobs:
+        return []
+    total_gpus = max(_gfx950_gpus(), max(tp for tp, *_ in jobs))
+    free_gpus = _visible_gpus(total_gpus)
+    pending = [
+        (i, tp, script, args, label) for i, (tp, script, args, label) in enumerate(jobs)
+    ]
+    active: list[tuple[int, str, list[str], subprocess.Popen, object, float]] = []
+    results: dict[int, tuple[str, int]] = {}
+    base_env = {**os.environ, **(extra_env or {})}
+
+    def _start(idx, tp, script, args, label, slice_gpus):
+        cmd = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            f"--nproc-per-node={tp}",
+            f"--master-port={base_port + idx}",
+            str(script),
+            *args,
+        ]
+        env = {**base_env, "HIP_VISIBLE_DEVICES": ",".join(slice_gpus)}
+        spool = (
+            None
+            if (len(jobs) == 1 or tp >= total_gpus)
+            else tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+        )
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=spool,
+            stderr=subprocess.STDOUT if spool is not None else None,
+            start_new_session=True,
+        )
+        active.append((idx, label, slice_gpus, proc, spool, time.monotonic() + timeout))
+
+    try:
+        while pending or active:
+            launched = True
+            while launched:
+                launched = False
+                for pos, (idx, tp, script, args, label) in enumerate(pending):
+                    if tp <= len(free_gpus):
+                        slice_gpus = free_gpus[:tp]
+                        del free_gpus[:tp]
+                        pending.pop(pos)
+                        _start(idx, tp, script, args, label, slice_gpus)
+                        launched = True
+                        break
+            if not active:
+                break
+            still_active = []
+            finished_any = False
+            now = time.monotonic()
+            for idx, label, slice_gpus, proc, spool, deadline in active:
+                rc = proc.poll()
+                if rc is None and now >= deadline:
+                    _kill_proc_group(proc)
+                    proc.wait()
+                    rc = 124
+                if rc is None:
+                    still_active.append((idx, label, slice_gpus, proc, spool, deadline))
+                    continue
+                finished_any = True
+                _kill_proc_group(proc)
+                free_gpus.extend(slice_gpus)
+                if spool is not None:
+                    spool.seek(0)
+                    text = spool.read()
+                    spool.close()
+                    if text:
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+                results[idx] = (label, rc)
+            active = still_active
+            if not finished_any and active:
+                time.sleep(0.2)
+    finally:
+        for _, _, _, proc, spool, _ in active:
+            if proc.poll() is None:
+                _kill_proc_group(proc)
+                proc.wait()
+            if spool is not None:
+                spool.close()
+
+    return [results[i] for i in range(len(jobs))]
 
 
 CHECK = Path(__file__).with_name("glm53") / "check_layer.py"
@@ -69,30 +187,53 @@ def _widths() -> dict:
 
 @unittest.skipIf(_gfx950_gpus() < 8, "needs 8 gfx950 GPUs")
 class TestMonoGlm53Kernels(CustomTestCase):
-    def _check(self, *args: str, script: Path = CHECK, max_rows=None) -> None:
-        """``max_rows``: the rows a TP size's launches take at most (default 16)."""
+    def _jobs(
+        self,
+        *args: str,
+        script: Path = CHECK,
+        min_rows: int = 1,
+        max_rows=None,
+    ) -> list[tuple[int, Path, list[str], str]]:
+        """Build ``(tp, script, args, label)`` jobs for every TP size with at least
+        one width in ``[min_rows, cap]``."""
+        out = []
         for tp, widths in _widths().items():
             cap = (max_rows or {}).get(tp, 16)
-            rows = ",".join(w for w in widths.split(",") if int(w) <= cap)
-            cmd = [
-                sys.executable,
-                "-m",
-                "torch.distributed.run",
-                f"--nproc-per-node={tp}",
-                f"--master-port={29630 + tp}",
-                str(script),
-                "--rows",
-                rows,
-                *args,
-            ]
-            result = subprocess.run(cmd, timeout=3600)
-            self.assertEqual(result.returncode, 0, f"{' '.join(args)} at TP{tp}")
+            rows = ",".join(w for w in widths.split(",") if min_rows <= int(w) <= cap)
+            if not rows:
+                continue
+            out.append(
+                (tp, script, ["--rows", rows, *args], f"{' '.join(args)} at TP{tp}")
+            )
+        return out
+
+    def _run(self, jobs: list[tuple[int, Path, list[str], str]]) -> None:
+        for label, rc in _run_torchrun_batch(jobs):
+            self.assertEqual(rc, 0, label)
+
+    def _check(
+        self,
+        *args: str,
+        script: Path = CHECK,
+        min_rows: int = 1,
+        max_rows=None,
+    ) -> None:
+        """``max_rows``: the rows a TP size's launches take at most (default 16)."""
+        self._run(
+            self._jobs(*args, script=script, min_rows=min_rows, max_rows=max_rows)
+        )
 
     def test_each_launch_kind_writes_its_rows(self):
         # the last row a pad row
-        for kind in ("shared", "index", "dense", "embed"):
-            for kv in ("bf16", "fp8"):
-                self._check("--kind", kind, "--kv", kv, "--rowsets", "p1", "--writes")
+        self._check(
+            "--kind",
+            "shared,index,dense,embed",
+            "--kv",
+            "bf16,fp8",
+            "--rowsets",
+            "p1",
+            "--writes",
+        )
 
     def test_graph_replays_equal_the_eager_step(self):
         # 3 shared launches, an indexer launch, 3 shared, an indexer launch
@@ -119,33 +260,37 @@ class TestMonoGlm53Kernels(CustomTestCase):
         # one request a row (decode, the CI recipe's step) and 4 verify rows a
         # request, on the bf16 and the E4M3 MLA cache, and on FP8 and MXFP4 MLPs; and
         # GLM-5.2's MXFP4 experts on MXFP8 rows, whose wide steps' down (DEDUP)
-        # against the 4-row launch's per-row one, up to the rows they are served at
+        # against the 4-row launch's per-row one, up to the rows they are served at.
+        # Widths <= 4 do not enter check_split, so filter them out (min_rows=5).
+        jobs = []
         for kv, mlp, cap in (
-            ("bf16", (), None),
-            ("fp8", (), None),
+            ("bf16,fp8", (), None),
             ("fp8", ("--mxfp4",), None),
             ("fp8", ("--mxfp4", "--native-fp4"), glm53.NATIVE_FP4_ROWS),
         ):
-            self._check(
-                "--kind",
-                "model",
-                "--launches",
-                "4",
-                "--rowsets",
-                "p0,v4",
-                "--kv",
-                kv,
-                "--split-check",
-                "4",
-                *mlp,
-                max_rows=cap,
+            jobs.extend(
+                self._jobs(
+                    "--kind",
+                    "model",
+                    "--launches",
+                    "4",
+                    "--rowsets",
+                    "p0,v4",
+                    "--kv",
+                    kv,
+                    "--split-check",
+                    "4",
+                    *mlp,
+                    min_rows=5,
+                    max_rows=cap,
+                )
             )
+        self._run(jobs)
 
     def test_dense_mlp_within_its_bounds(self):
-        for kv in ("bf16", "fp8"):
-            self._check(
-                "--kind", "dense", "--kv", kv, "--rowsets", "p0,p1", "--check-dense"
-            )
+        self._check(
+            "--kind", "dense", "--kv", "bf16,fp8", "--rowsets", "p0,p1", "--check-dense"
+        )
 
     def test_layer_0_from_the_tokens_equals_the_dense_launch(self):
         self._check(
@@ -159,48 +304,71 @@ class TestMonoGlm53Kernels(CustomTestCase):
         self._check("--kind", "index", "--check-tags", "--rowsets", "p0,v4")
 
     def test_the_nextn_launches_equal_the_plain_ones_on_their_entry(self):
-        for kv in ("bf16", "fp8"):
-            self._check("--kv", kv, script=NEXTN)
+        self._check("--kv", "bf16,fp8", script=NEXTN)
 
     def test_indexer_selects_the_exact_top_k(self):
-        self._check("--pos", "8447,300000", script=TOPK)
-        # layer 0 from the tokens and a dense layer: the same indexer stages
-        self._check("--kind", "embed", "--pos", "8447,131071", script=TOPK)
+        jobs = [
+            *self._jobs("--pos", "8447,300000", script=TOPK),
+            # layer 0 from the tokens and a dense layer: the same indexer stages
+            *self._jobs("--kind", "embed", "--pos", "8447,131071", script=TOPK),
+        ]
+        self._run(jobs)
 
     def test_mxfp4_mlps_within_the_aiter_ops(self):
-        for kind in ("shared", "index", "dense"):
-            self._check("--kind", kind, script=MXFP4)
+        self._check("--kind", "shared,index,dense", script=MXFP4)
 
     def test_mxfp4_launches_write_their_rows_and_replay(self):
-        for kind in ("shared", "index", "dense", "embed"):
-            self._check("--kind", kind, "--rowsets", "p1", "--writes", "--mxfp4")
+        self._check(
+            "--kind",
+            "shared,index,dense,embed",
+            "--rowsets",
+            "p1",
+            "--writes",
+            "--mxfp4",
+        )
 
     def test_mxfp8_rows_launches_write_their_rows_and_replay(self):
         # GLM-5.2's Quark checkpoint: MXFP4 experts on MXFP8 rows (the FP4 MFMA), as
         # served (up to spec.NATIVE_FP4_ROWS); the dense layers and the NextN layer
         # keep FP8 experts
-        def check(*args):
-            self._check(
+        def jobs_for(*args):
+            return self._jobs(
                 *args, "--mxfp4", "--native-fp4", max_rows=glm53.NATIVE_FP4_ROWS
             )
 
-        for kind in ("shared", "index"):
-            for kv in ("bf16", "fp8"):
-                check("--kind", kind, "--kv", kv, "--rowsets", "p1", "--writes")
-        check(
-            "--kind",
-            "model",
-            "--launches",
-            "8",
-            "--replays",
-            "20",
-            "--rowsets",
-            "p0,v4",
-        )
-        check(
-            "--kind", "full", "--launches", "7", "--replays", "20", "--rowsets", "p1,v4"
-        )
-        check("--kind", "index", "--check-tags", "--rowsets", "p0,v4")
+        jobs = [
+            *jobs_for(
+                "--kind",
+                "shared,index",
+                "--kv",
+                "bf16,fp8",
+                "--rowsets",
+                "p1",
+                "--writes",
+            ),
+            *jobs_for(
+                "--kind",
+                "model",
+                "--launches",
+                "8",
+                "--replays",
+                "20",
+                "--rowsets",
+                "p0,v4",
+            ),
+            *jobs_for(
+                "--kind",
+                "full",
+                "--launches",
+                "7",
+                "--replays",
+                "20",
+                "--rowsets",
+                "p1,v4",
+            ),
+            *jobs_for("--kind", "index", "--check-tags", "--rowsets", "p0,v4"),
+        ]
+        self._run(jobs)
 
     def test_mxfp4_nextn_launches_equal_the_plain_ones_on_their_entry(self):
         self._check("--mxfp4", script=NEXTN)
@@ -208,74 +376,63 @@ class TestMonoGlm53Kernels(CustomTestCase):
 
 @unittest.skipIf(_gfx950_gpus() < 2, "needs 2 gfx950 GPUs")
 class TestMonoGlm53Tp2WideKernels(CustomTestCase):
-    def _check(self, script, width, rowset, *args):
-        cmd = [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--nproc-per-node=2",
-            "--master-port=29632",
-            str(script),
-            "--rows",
-            str(width),
-            "--rowsets",
-            rowset,
-            "--kv",
-            "fp8",
-            *args,
+    def _run_widths(self, script, cases, *args):
+        jobs = [
+            (
+                2,
+                script,
+                ["--rows", str(width), "--rowsets", rowset, "--kv", "fp8", *args],
+                f"{script.name} w{width} {rowset} {' '.join(args)}",
+            )
+            for width, rowset in cases
         ]
-        result = subprocess.run(
-            cmd,
-            env={**os.environ, "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"},
-            timeout=3600,
+        results = _run_torchrun_batch(
+            jobs,
+            base_port=29632,
+            extra_env={"HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1"},
         )
-        self.assertEqual(
-            result.returncode, 0, f"{script.name} w{width} {rowset} {' '.join(args)}"
-        )
+        for (width, rowset), (label, rc) in zip(cases, results):
+            with self.subTest(width=width, rowset=rowset):
+                self.assertEqual(rc, 0, label)
 
     def test_wide_verify_chains_write_only_live_rows_and_replay(self):
-        for width, rowset in ((8, "v4,v6p2"), (12, "v4,v6,v6p6")):
-            with self.subTest(width=width, rowset=rowset):
-                self._check(
-                    CHECK,
-                    width,
-                    rowset,
-                    "--kind",
-                    "full",
-                    "--launches",
-                    "7",
-                    "--mxfp4",
-                    "--writes",
-                    "--check-tags",
-                    "--replays",
-                    "5",
-                )
+        self._run_widths(
+            CHECK,
+            ((8, "v4,v6p2"), (12, "v4,v6,v6p6")),
+            "--kind",
+            "full",
+            "--launches",
+            "7",
+            "--mxfp4",
+            "--writes",
+            "--check-tags",
+            "--replays",
+            "5",
+        )
 
     def test_the_wide_moe_matches_aiter(self):
-        for width, rowset in ((8, "v6p2"), (12, "v6")):
-            with self.subTest(width=width):
-                self._check(MXFP4, width, rowset, "--kind", "index")
+        self._run_widths(MXFP4, ((8, "v6p2"), (12, "v6")), "--kind", "index")
 
     def test_packed_slots_with_repeated_experts_match_aiter(self):
-        for width, rowset in ((8, "v4,v6p2"), (12, "v6")):
-            with self.subTest(width=width, rowset=rowset):
-                self._check(
-                    MXFP4, width, rowset, "--kind", "shared", "--similar", "0.05"
-                )
+        self._run_widths(
+            MXFP4,
+            ((8, "v4,v6p2"), (12, "v6")),
+            "--kind",
+            "shared",
+            "--similar",
+            "0.05",
+        )
 
     def test_exact_topk_for_wide_verify_chains(self):
-        for width, rowset in ((8, "v4,v6p2"), (12, "v4,v6")):
-            with self.subTest(width=width, rowset=rowset):
-                self._check(
-                    TOPK,
-                    width,
-                    rowset,
-                    "--pos",
-                    "8447,100351",
-                    "--caches",
-                    "random,ties",
-                    "--mxfp4",
-                )
+        self._run_widths(
+            TOPK,
+            ((8, "v4,v6p2"), (12, "v4,v6")),
+            "--pos",
+            "8447,100351",
+            "--caches",
+            "random,ties",
+            "--mxfp4",
+        )
 
 
 if __name__ == "__main__":

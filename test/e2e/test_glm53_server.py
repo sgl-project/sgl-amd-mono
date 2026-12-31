@@ -93,7 +93,9 @@ def _gsm8k():
 class TestMonokernelDecode(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.process = _launch(extra_args=["--watchdog-timeout", "1200"])
+        cls.process = _launch(
+            extra_args=["--enable-return-hidden-states", "--watchdog-timeout", "1200"]
+        )
 
     @classmethod
     def tearDownClass(cls):
@@ -122,6 +124,38 @@ class TestMonokernelDecode(CustomTestCase):
                 max_new_tokens=512,
                 trust_remote_code=True,
             )
+
+    def test_returned_hidden_states_give_the_sampled_tokens(self):
+        # each covered decode step's returned row is the final norm's: times the LM
+        # head, its argmax is the token the server sampled (greedy)
+        requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
+        r = requests.post(
+            DEFAULT_URL_FOR_TEST + "/generate",
+            json={
+                "text": [
+                    "The capital of France is",
+                    "Count from one to ten: one, two,",
+                    "Write a haiku about the sea.",
+                ],
+                "sampling_params": {"max_new_tokens": 8, "temperature": 0},
+                "return_hidden_states": True,
+            },
+            timeout=600,
+        )
+        r.raise_for_status()
+        head = _lm_head().float()
+        hits = rows = 0
+        for out in r.json():
+            # hidden_states[0] is the prefill's block; row i the step sampling token i
+            decode = out["meta_info"]["hidden_states"][1:]
+            got = (torch.tensor(decode) @ head.T).argmax(-1)
+            want = torch.tensor(out["output_ids"][1 : 1 + len(decode)])
+            hits += int((got == want).sum())
+            rows += len(decode)
+        print(f"decode rows giving the sampled token: {hits} / {rows}")
+        self.assertGreaterEqual(rows, 15)
+        # bf16 near ties may part one row's argmax
+        self.assertGreaterEqual(hits, rows - 1)
 
 
 class TestMonokernelMtp(CustomTestCase):
@@ -170,22 +204,78 @@ class TestMonokernelMtp(CustomTestCase):
         )
 
 
-class TestMonokernelCheck(CustomTestCase):
-    # the server recipe the checks launch
+class TestMonokernelCheckDecode(CustomTestCase):
+    """Plain-decode ``SGLANG_AMD_MONO_CHECK`` tests sharing one eager server."""
+
     recipe = ARGS
+    process = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = tempfile.NamedTemporaryFile("w+", suffix=".out")
+        cls.err = tempfile.NamedTemporaryFile("w+", suffix=".err")
+        try:
+            cls.process = _launch(
+                extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
+                extra_args=[
+                    "--disable-decode-cuda-graph",
+                    "--disable-prefill-cuda-graph",
+                    "--watchdog-timeout",
+                    "1200",
+                ],
+                log=(cls.out, cls.err),
+                args=cls.recipe,
+            )
+        except Exception:
+            cls.out.close()
+            cls.err.close()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.process is not None:
+            terminate_and_kill_process_tree(cls.process)
+        cls.out.close()
+        cls.err.close()
 
     def test_each_covered_layer_within_its_numerics(self):
         # 1, 3, 8, 12 and 16 rows run at widths 2, 4, 8, 12 and 16 (pad rows on the
         # first two), and the long prompts' positions pass 2048, where the indexer
         # selects keys: one request and decode steps of 12 and 16 (the CI recipe's
         # rows past 8)
-        self._check_layers(
+        TestMonokernelCheck._check_on_server(
+            self,
+            self.out,
+            self.err,
             [],
             ((1, 2), (3, 2), (8, 2), (16, 2), (1, 200), (12, 200), (16, 200)),
             new_tokens=4,
             rows=(1, 3, 8, 12, 16),
             past_rows=(1, 12, 16),
         )
+
+    def test_each_covered_layer_past_the_parallel_top_k(self):
+        # rows of about 108k keys at widths 2 and 4 and of about 36k keys at width 8:
+        # past 98304 keys a row's top-k runs on every slice
+        past = 98304
+        self.assertGreaterEqual(
+            past, layout.INDEX_SEL_SLICES * layout.INDEX_SEL_SLICE_KEYS
+        )
+        TestMonokernelCheck._check_on_server(
+            self,
+            self.out,
+            self.err,
+            [],
+            ((1, 9000), (3, 9000), (8, 3000)),
+            new_tokens=4,
+            rows=(1, 3, 8),
+            past=past,
+        )
+
+
+class TestMonokernelCheck(CustomTestCase):
+    # the server recipe the checks launch
+    recipe = ARGS
 
     def test_each_covered_verify_layer_within_its_numerics(self):
         # MTP verify steps of 1 to 4 requests (4 to 16 rows) past 2048 keys. The
@@ -208,21 +298,6 @@ class TestMonokernelCheck(CustomTestCase):
             rows=(4, 8, 12, 16),
         )
 
-    def test_each_covered_layer_past_the_parallel_top_k(self):
-        # rows of about 108k keys at widths 2 and 4 and of about 36k keys at width 8:
-        # past 98304 keys a row's top-k runs on every slice
-        past = 98304
-        self.assertGreaterEqual(
-            past, layout.INDEX_SEL_SLICES * layout.INDEX_SEL_SLICE_KEYS
-        )
-        self._check_layers(
-            [],
-            ((1, 9000), (3, 9000), (8, 3000)),
-            new_tokens=4,
-            rows=(1, 3, 8),
-            past=past,
-        )
-
     def test_each_covered_verify_layer_between_kernel_widths(self):
         # 5 draft tokens: a verify step and its draft extend have 6 rows a request,
         # which run at width 8 with 2 pad rows
@@ -230,6 +305,70 @@ class TestMonokernelCheck(CustomTestCase):
         mtp[mtp.index("--speculative-num-steps") + 1] = "5"
         mtp[mtp.index("--speculative-num-draft-tokens") + 1] = "6"
         self._check_layers(mtp, ((1, 200),), new_tokens=16, rows=(6,))
+
+    def _check_on_server(
+        self,
+        out,
+        err,
+        extra_args,
+        batches,
+        new_tokens,
+        rows,
+        past=2048,
+        past_rows=(),
+        kv=None,
+        draft_extend=True,
+        every_draft_extend=True,
+    ):
+        from transformers import AutoTokenizer
+
+        rows = tuple(r for r in rows if r <= MAX_ROWS)
+        past_rows = tuple(r for r in past_rows if r <= MAX_ROWS)
+        para = "The river valley archive lists the flood height of every year. "
+        tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
+        requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
+        out_pos = os.fstat(out.fileno()).st_size
+        err_pos = os.fstat(err.fileno()).st_size
+        for n, repeats in batches:
+            # The batch's rows must decode together, but the server tokenizes
+            # long texts one at a time, seconds apart, and prefills long
+            # prompts a few at a time: a request in first would decode its
+            # few tokens alone. So the prompts go as token ids, and one token
+            # each first puts every prompt in the radix cache.
+            ids = [
+                tokenizer(f"Record {i}. " + para * repeats)["input_ids"]
+                for i in range(n)
+            ]
+            for tokens in (1, new_tokens):
+                r = requests.post(
+                    DEFAULT_URL_FOR_TEST + "/generate",
+                    json={
+                        "input_ids": ids,
+                        "sampling_params": {
+                            "max_new_tokens": tokens,
+                            "temperature": 0,
+                        },
+                    },
+                    timeout=600,
+                )
+                r.raise_for_status()
+        err.seek(err_pos)
+        out.seek(out_pos)
+        log = err.read() + out.read()
+        if kv is not None:
+            err.seek(0)
+            out.seek(0)
+            self.assertIn(f"'kv_cache_dtype': '{kv}'", err.read() + out.read())
+        TestMonokernelCheck._assert_check_log(
+            self,
+            log,
+            extra_args,
+            rows,
+            past=past,
+            past_rows=past_rows,
+            draft_extend=draft_extend,
+            every_draft_extend=every_draft_extend,
+        )
 
     def _check_layers(
         self,
@@ -252,12 +391,6 @@ class TestMonokernelCheck(CustomTestCase):
         (draft step 1); ``every_draft_extend``: every batch's does. The check
         numbers the draft decode steps from the last extend a launch ran, so after
         one that ran SGLang's forward they count on past the draft's steps."""
-        from transformers import AutoTokenizer
-
-        rows = tuple(r for r in rows if r <= MAX_ROWS)
-        past_rows = tuple(r for r in past_rows if r <= MAX_ROWS)
-        para = "The river valley archive lists the flood height of every year. "
-        tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
         with (
             tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
             tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
@@ -275,36 +408,34 @@ class TestMonokernelCheck(CustomTestCase):
                 args=self.recipe,
             )
             try:
-                for n, repeats in batches:
-                    # The batch's rows must decode together, but the server tokenizes
-                    # long texts one at a time, seconds apart, and prefills long
-                    # prompts a few at a time: a request in first would decode its
-                    # few tokens alone. So the prompts go as token ids, and one token
-                    # each first puts every prompt in the radix cache.
-                    ids = [
-                        tokenizer(f"Record {i}. " + para * repeats)["input_ids"]
-                        for i in range(n)
-                    ]
-                    for tokens in (1, new_tokens):
-                        r = requests.post(
-                            DEFAULT_URL_FOR_TEST + "/generate",
-                            json={
-                                "input_ids": ids,
-                                "sampling_params": {
-                                    "max_new_tokens": tokens,
-                                    "temperature": 0,
-                                },
-                            },
-                            timeout=600,
-                        )
-                        r.raise_for_status()
+                TestMonokernelCheck._check_on_server(
+                    self,
+                    out,
+                    err,
+                    extra_args,
+                    batches,
+                    new_tokens,
+                    rows,
+                    past=past,
+                    past_rows=past_rows,
+                    kv=kv,
+                    draft_extend=draft_extend,
+                    every_draft_extend=every_draft_extend,
+                )
             finally:
                 terminate_and_kill_process_tree(process)
-            err.seek(0)
-            out.seek(0)
-            log = err.read() + out.read()
-        if kv is not None:
-            self.assertIn(f"'kv_cache_dtype': '{kv}'", log)
+
+    def _assert_check_log(
+        self,
+        log,
+        extra_args,
+        rows,
+        *,
+        past=2048,
+        past_rows=(),
+        draft_extend=True,
+        every_draft_extend=True,
+    ):
         checks = re.findall(
             r"monokernel check layer \d+ \((indexer|shared|dense), (\d+) rows, "
             r"positions \d+\.\.(\d+)\): (.*)",
@@ -359,25 +490,54 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 @unittest.skipUnless(MXFP4, "TP2 serves the MXFP4 checkpoint only")
-class TestMonokernelCheckTp2(CustomTestCase):
-    """TestMonokernelCheck at TP2 (``TP2_ARGS``: FP8 KV, Triton DSA) at width 4:
-    decode steps of 1 to 4 live rows, and one MTP4 request (4 verify rows); wider
-    decode steps run SGLang's forward and are not checked. On GLM-5.3's A4W4
-    checkpoint the verify steps of 8 and 12 rows (MTP4) and 6 and 12 (MTP6) run
-    wider launches, checked in test_glm53_tp2_mtp_server.py."""
+class TestMonokernelCheckDecodeTp2(TestMonokernelCheckDecode):
+    """Plain-decode ``SGLANG_AMD_MONO_CHECK`` at TP2 sharing one eager server."""
 
     recipe = TP2_ARGS
-    _check_layers = TestMonokernelCheck._check_layers
 
     def test_each_covered_layer_within_its_numerics(self):
         # 1 to 3 live rows on the width-4 launch (pad rows), and 4; the long prompt's
         # positions pass 2048, where the indexer selects keys
-        self._check_layers(
+        TestMonokernelCheck._check_on_server(
+            self,
+            self.out,
+            self.err,
             [],
             ((1, 2), (2, 2), (3, 2), (4, 2), (1, 200)),
             new_tokens=4,
             rows=(1, 2, 3, 4),
         )
+
+    def test_each_covered_layer_past_the_parallel_top_k(self):
+        # rows of about 102k keys at 1 to 4 live rows on the width-4 launch (pad rows
+        # at 1 to 3): past 98304 keys a row's top-k runs on every slice. Under 116,508
+        # tokens a prompt, so its one prefill chunk (131072) stays below the int32
+        # offsets ROCm/aiter#7952 widens
+        past = 98304
+        self.assertGreaterEqual(
+            past, layout.INDEX_SEL_SLICES * layout.INDEX_SEL_SLICE_KEYS
+        )
+        TestMonokernelCheck._check_on_server(
+            self,
+            self.out,
+            self.err,
+            [],
+            ((1, 8500), (2, 8500), (3, 8500), (4, 8500)),
+            new_tokens=4,
+            rows=(1, 2, 3, 4),
+            past=past,
+        )
+
+
+@unittest.skipUnless(MXFP4, "TP2 serves the MXFP4 checkpoint only")
+class TestMonokernelCheckTp2(CustomTestCase):
+    """TestMonokernelCheck at TP2 (``TP2_ARGS``: FP8 KV, Triton DSA) at width 4:
+    one MTP4 request (4 verify rows); wider decode steps run SGLang's forward and are
+    not checked. On GLM-5.3's A4W4 checkpoint the verify steps of 8 and 12 rows (MTP4)
+    and 6 and 12 (MTP6) run wider launches, checked in test_glm53_tp2_mtp_server.py."""
+
+    recipe = TP2_ARGS
+    _check_layers = TestMonokernelCheck._check_layers
 
     def test_each_covered_verify_layer_within_its_numerics(self):
         # an MTP verify step of 1 request (4 rows) past 2048 keys, on the recipe's
@@ -396,23 +556,6 @@ class TestMonokernelCheckTp2(CustomTestCase):
             kv="bfloat16",
         )
 
-    def test_each_covered_layer_past_the_parallel_top_k(self):
-        # rows of about 102k keys at 1 to 4 live rows on the width-4 launch (pad rows
-        # at 1 to 3): past 98304 keys a row's top-k runs on every slice. Under 116,508
-        # tokens a prompt, so its one prefill chunk (131072) stays below the int32
-        # offsets ROCm/aiter#7952 widens
-        past = 98304
-        self.assertGreaterEqual(
-            past, layout.INDEX_SEL_SLICES * layout.INDEX_SEL_SLICE_KEYS
-        )
-        self._check_layers(
-            [],
-            ((1, 8500), (2, 8500), (3, 8500), (4, 8500)),
-            new_tokens=4,
-            rows=(1, 2, 3, 4),
-            past=past,
-        )
-
 
 def _lm_head() -> torch.Tensor:
     """The checkpoint's LM head [vocab, hidden]."""
@@ -429,45 +572,6 @@ def _lm_head() -> torch.Tensor:
     index = json.load(open(path("model.safetensors.index.json")))
     with safe_open(path(index["weight_map"]["lm_head.weight"]), "pt") as f:
         return f.get_tensor("lm_head.weight")
-
-
-class TestMonokernelHiddenStates(CustomTestCase):
-    def test_returned_hidden_states_give_the_sampled_tokens(self):
-        # each covered decode step's returned row is the final norm's: times the LM
-        # head, its argmax is the token the server sampled (greedy)
-        process = _launch(
-            extra_args=["--enable-return-hidden-states", "--watchdog-timeout", "1200"]
-        )
-        try:
-            r = requests.post(
-                DEFAULT_URL_FOR_TEST + "/generate",
-                json={
-                    "text": [
-                        "The capital of France is",
-                        "Count from one to ten: one, two,",
-                        "Write a haiku about the sea.",
-                    ],
-                    "sampling_params": {"max_new_tokens": 8, "temperature": 0},
-                    "return_hidden_states": True,
-                },
-                timeout=600,
-            )
-            r.raise_for_status()
-        finally:
-            terminate_and_kill_process_tree(process)
-        head = _lm_head().float()
-        hits = rows = 0
-        for out in r.json():
-            # hidden_states[0] is the prefill's block; row i the step sampling token i
-            decode = out["meta_info"]["hidden_states"][1:]
-            got = (torch.tensor(decode) @ head.T).argmax(-1)
-            want = torch.tensor(out["output_ids"][1 : 1 + len(decode)])
-            hits += int((got == want).sum())
-            rows += len(decode)
-        print(f"decode rows giving the sampled token: {hits} / {rows}")
-        self.assertGreaterEqual(rows, 15)
-        # bf16 near ties may part one row's argmax
-        self.assertGreaterEqual(hits, rows - 1)
 
 
 class TestMonokernelFault(CustomTestCase):
