@@ -25,6 +25,7 @@ any failure."""
 import argparse
 import os
 import sys
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -80,6 +81,20 @@ def _rel(a, b) -> float:
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
 
 
+class _DraftShared(NamedTuple):
+    eh: Any
+    w_eh: Any
+    emb: Any
+    weights: Any
+    head_w: Any
+    nextn_rt: Any
+    plain_rt: Any
+    head_rt: Any
+
+    def close(self) -> None:
+        C.close_runtimes((self.nextn_rt, self.plain_rt, self.head_rt))
+
+
 class Draft:
     """A NextN layer of one kind at one width: its NextN runtime, the plain runtime
     of its kind on the same layer weights and caches, and the tail. ``rows``:
@@ -104,7 +119,6 @@ class Draft:
         self.cos, self.sin = C.rope(max(live) + W + 1, device)
         self.st, self.topk0 = C.make_step(positions, requests, pages, device)
         mxfp4 = getattr(args, "mxfp4", False)
-        self._owns_runtimes = shared is None
         if shared is None:
             self.eh, (self.w_eh, self.emb) = eh_weights(rank, tp, device)
             w = C.layer_weights(78, rank, tp, device, kind, mxfp4)
@@ -132,28 +146,26 @@ class Draft:
             nextn_rt = build(eh=True, tokens=True, vocab_rows=VOCAB // tp)
             plain_rt = build()
             head_rt = build(head=True, vocab_rows=head_w.w_head.shape[0])
-            self._shared = (
-                self.eh,
-                self.w_eh,
-                self.emb,
-                w,
-                head_w,
-                nextn_rt,
-                plain_rt,
-                head_rt,
+            self.shared = _DraftShared(
+                eh=self.eh,
+                w_eh=self.w_eh,
+                emb=self.emb,
+                weights=w,
+                head_w=head_w,
+                nextn_rt=nextn_rt,
+                plain_rt=plain_rt,
+                head_rt=head_rt,
             )
         else:
-            (
-                self.eh,
-                self.w_eh,
-                self.emb,
-                w,
-                head_w,
-                nextn_rt,
-                plain_rt,
-                head_rt,
-            ) = shared
-            self._shared = shared
+            self.eh = shared.eh
+            self.w_eh = shared.w_eh
+            self.emb = shared.emb
+            w = shared.weights
+            head_w = shared.head_w
+            nextn_rt = shared.nextn_rt
+            plain_rt = shared.plain_rt
+            head_rt = shared.head_rt
+            self.shared = shared
 
         self.nextn = Glm53LayerOp(nextn_rt, w, 0, self.eh)
         self.plain = Glm53LayerOp(plain_rt, w, 0)
@@ -217,9 +229,7 @@ class Draft:
         )
 
     def close(self):
-        if self._owns_runtimes:
-            for rt in self.runtimes:
-                rt.close()
+        self.shared.close()
 
 
 def entry_refs(d: Draft, rank: int, tp: int):
@@ -435,22 +445,26 @@ def main() -> int:
     only = args.only.split(",")
     results = []
 
-    def report(name, values, ok):
+    def report(name, values, ok, kv_label="tables"):
         if rank == 0:
             fields = " ".join(
                 f"{k}={v:.6g}" if isinstance(v, float) else f"{k}={v}"
                 for k, v in values.items()
             )
-            print(f"CHECK {args.kv} {name} {fields} ok={ok}", flush=True)
+            print(f"CHECK {kv_label} {name} {fields} ok={ok}", flush=True)
         results.append(bool(ok))
 
     if "tables" in only:
         check_tables(widths, device, report)
     for kv in kvs:
         args.kv = kv
+
+        def kv_report(name, values, ok, kv=kv):
+            report(name, values, ok, kv_label=kv)
+
         for kind in ("index", "shared"):
             for W in [w for w in widths if w in ROWS[kind]]:
-                shared = None
+                shared: _DraftShared | None = None
                 try:
                     for rowset in ROWS[kind][W]:
                         d = Draft(
@@ -464,20 +478,21 @@ def main() -> int:
                             args,
                             shared=shared,
                         )
-                        shared = d._shared
+                        shared = d.shared
                         name = f"nextn_{kind} w{W} {rowset}"
                         if "entry" in only:
-                            check_entry(d, name, rank, tp, report)
+                            check_entry(d, name, rank, tp, kv_report)
                         if "replay" in only:
-                            check_replay(d, name, args.replays, report)
+                            check_replay(d, name, args.replays, kv_report)
                         torch.cuda.synchronize()
                         if d.errors():
-                            report(f"errors {name}", {"error_words": d.errors()}, False)
+                            kv_report(
+                                f"errors {name}", {"error_words": d.errors()}, False
+                            )
                         del d
                 finally:
                     if shared is not None:
-                        for rt in shared[-3:]:
-                            rt.close()
+                        shared.close()
                     del shared
                     torch.cuda.empty_cache()
     every = [None] * tp

@@ -36,7 +36,7 @@ import unittest
 from pathlib import Path
 
 import torch
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
 from sgl_amd_mono.glm53 import spec as glm53
 
@@ -51,19 +51,38 @@ def _gfx950_gpus() -> int:
 
 def _visible_gpus(count: int) -> list[str]:
     """Device tokens to slice for child processes' ``HIP_VISIBLE_DEVICES``."""
-    env = os.environ.get("HIP_VISIBLE_DEVICES")
+    env = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
+        "CUDA_VISIBLE_DEVICES"
+    )
     if env:
         devs = [d.strip() for d in env.split(",") if d.strip()]
-        if len(devs) >= count:
-            return devs[:count]
+        if len(devs) < count:
+            raise RuntimeError(
+                f"need {count} GPUs, but visible device mask has only {len(devs)}: {env!r}"
+            )
+        return devs[:count]
     return [str(i) for i in range(count)]
 
 
-def _kill_proc_group(proc: subprocess.Popen) -> None:
+def _kill_proc_group_and_wait(proc: subprocess.Popen, wait_s: float = 5.0) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
+        return
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+
+
+def _stop_torchrun(proc: subprocess.Popen, *, terminate_timeout: float = 10.0) -> None:
+    """Terminate a live torchrun agent and its elastic worker tree before releasing GPUs."""
+    if proc.poll() is None:
+        terminate_and_kill_process_tree(proc, terminate_timeout=terminate_timeout)
+    _kill_proc_group_and_wait(proc)
 
 
 def _run_torchrun_batch(
@@ -72,20 +91,27 @@ def _run_torchrun_batch(
     base_port: int = 29630,
     extra_env: dict[str, str] | None = None,
     timeout: float = 3600.0,
+    total_gpus: int | None = None,
 ) -> list[tuple[str, int]]:
     """Run ``(tp, script, args, label)`` torchrun jobs, packing concurrent jobs onto
     disjoint ``HIP_VISIBLE_DEVICES`` slices and distinct ``--master-port``s.
     Returns ``[(label, returncode)]`` in submission order."""
     if not jobs:
         return []
-    total_gpus = max(_gfx950_gpus(), max(tp for tp, *_ in jobs))
-    free_gpus = _visible_gpus(total_gpus)
+    avail_gpus = _gfx950_gpus() if total_gpus is None else total_gpus
+    max_tp = max(tp for tp, *_ in jobs)
+    if avail_gpus < max_tp:
+        raise RuntimeError(f"need at least {max_tp} gfx950 GPUs, found {avail_gpus}")
+    free_gpus = _visible_gpus(avail_gpus)
     pending = [
         (i, tp, script, args, label) for i, (tp, script, args, label) in enumerate(jobs)
     ]
     active: list[tuple[int, str, list[str], subprocess.Popen, object, float]] = []
     results: dict[int, tuple[str, int]] = {}
     base_env = {**os.environ, **(extra_env or {})}
+    # Child processes receive explicit HIP_VISIBLE_DEVICES slices; drop inherited
+    # CUDA_VISIBLE_DEVICES so ROCm/PyTorch never sees conflicting masks.
+    base_env.pop("CUDA_VISIBLE_DEVICES", None)
 
     def _start(idx, tp, script, args, label, slice_gpus):
         cmd = [
@@ -100,16 +126,21 @@ def _run_torchrun_batch(
         env = {**base_env, "HIP_VISIBLE_DEVICES": ",".join(slice_gpus)}
         spool = (
             None
-            if (len(jobs) == 1 or tp >= total_gpus)
+            if (len(jobs) == 1 or tp >= avail_gpus)
             else tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
         )
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=spool,
-            stderr=subprocess.STDOUT if spool is not None else None,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=spool,
+                stderr=subprocess.STDOUT if spool is not None else None,
+                start_new_session=True,
+            )
+        except BaseException:
+            if spool is not None:
+                spool.close()
+            raise
         active.append((idx, label, slice_gpus, proc, spool, time.monotonic() + timeout))
 
     try:
@@ -125,22 +156,23 @@ def _run_torchrun_batch(
                         _start(idx, tp, script, args, label, slice_gpus)
                         launched = True
                         break
-            if not active:
-                break
+            assert active, f"no GPU slice fits remaining jobs: {pending}"
             still_active = []
             finished_any = False
             now = time.monotonic()
             for idx, label, slice_gpus, proc, spool, deadline in active:
                 rc = proc.poll()
+                timed_out = False
                 if rc is None and now >= deadline:
-                    _kill_proc_group(proc)
-                    proc.wait()
+                    _stop_torchrun(proc, terminate_timeout=10.0)
                     rc = 124
+                    timed_out = True
                 if rc is None:
                     still_active.append((idx, label, slice_gpus, proc, spool, deadline))
                     continue
                 finished_any = True
-                _kill_proc_group(proc)
+                if rc != 0 and not timed_out:
+                    _kill_proc_group_and_wait(proc)
                 free_gpus.extend(slice_gpus)
                 if spool is not None:
                     spool.seek(0)
@@ -149,15 +181,13 @@ def _run_torchrun_batch(
                     if text:
                         sys.stdout.write(text)
                         sys.stdout.flush()
-                results[idx] = (label, rc)
+                results[idx] = (f"{label} (timed out)" if timed_out else label, rc)
             active = still_active
             if not finished_any and active:
                 time.sleep(0.2)
     finally:
         for _, _, _, proc, spool, _ in active:
-            if proc.poll() is None:
-                _kill_proc_group(proc)
-                proc.wait()
+            _stop_torchrun(proc, terminate_timeout=5.0)
             if spool is not None:
                 spool.close()
 
@@ -211,17 +241,8 @@ class TestMonoGlm53Kernels(CustomTestCase):
         for label, rc in _run_torchrun_batch(jobs):
             self.assertEqual(rc, 0, label)
 
-    def _check(
-        self,
-        *args: str,
-        script: Path = CHECK,
-        min_rows: int = 1,
-        max_rows=None,
-    ) -> None:
-        """``max_rows``: the rows a TP size's launches take at most (default 16)."""
-        self._run(
-            self._jobs(*args, script=script, min_rows=min_rows, max_rows=max_rows)
-        )
+    def _check(self, *args: str, script: Path = CHECK) -> None:
+        self._run(self._jobs(*args, script=script))
 
     def test_each_launch_kind_writes_its_rows(self):
         # the last row a pad row

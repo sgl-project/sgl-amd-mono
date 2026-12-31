@@ -162,7 +162,7 @@ def check(
     *,
     weights=None,
     runtimes=None,
-):
+) -> tuple[bool, list, dict]:
     """One launch at width S against the op and the f32 MLP; rank 0 prints them."""
     positions, requests = cl.rows_of(S, rowset)
     model = cl.Model(
@@ -179,40 +179,45 @@ def check(
         weights=weights,
         runtimes=runtimes,
     )
-    out = model.step()
-    torch.cuda.synchronize()
-    rt = model.runtimes[args.kind]
-    a = ffn_input(rt, S).float()
-    x = _pairs_raw_f32(rt, "xqd", S * HIDDEN).view(S, HIDDEN).clone()
-    ids = _pairs_f32(rt, "sel", S * MOE_SLOTS).view(torch.int32).view(S, -1).clone()
-    weights_prob = _pairs_f32(rt, "prob", S * MOE_SLOTS).view(S, MOE_SLOTS).clone()
-    raw = model.weights[0].keep[-4:]
-    dense = args.kind == "dense"
-    exact = quant_exact(rt, x, S, dense)
-    if args.kind == "dense":
-        ref, f32 = aiter_dense(x, raw), f32_dense(x, raw)
-    else:
-        ref = aiter_moe(x, ids, weights_prob, model.weights[0])
-        f32 = f32_moe(x, ids, weights_prob, raw)
-    parts = torch.stack([ref, f32]).cpu()
-    dist.all_reduce(parts, group=group)
-    ref, f32 = parts[0], parts[1]
-    ok = model.errors() == 0 and exact
-    if rank == 0:
-        mine = out.float().cpu() - a.cpu()
-        floor = (a.cpu() + ref).bfloat16().float() - a.cpu()
-        rel = _rel(mine, ref)
-        used = "-" if args.kind == "dense" else ids.unique().numel()
-        print(
-            f"MXFP4 kind={args.kind} rows={S}{rowset}: launch vs op rel {rel:.3e}, vs f32 "
-            f"{_rel(mine, f32):.3e}; op vs f32 {_rel(ref, f32):.3e}; bf16 floor "
-            f"{_rel(floor, ref):.3e}; max |launch - op| "
-            f"{(mine - ref).abs().max().item():.3e} (|op| max "
-            f"{ref.abs().max().item():.3e}); experts used {used}; quant exact "
-            f"{exact}; clean={model.errors() == 0}",
-            flush=True,
-        )
-        ok = ok and rel <= args.rel
+    try:
+        out = model.step()
+        torch.cuda.synchronize()
+        rt = model.runtimes[args.kind]
+        a = ffn_input(rt, S).float()
+        x = _pairs_raw_f32(rt, "xqd", S * HIDDEN).view(S, HIDDEN).clone()
+        ids = _pairs_f32(rt, "sel", S * MOE_SLOTS).view(torch.int32).view(S, -1).clone()
+        probs = _pairs_f32(rt, "prob", S * MOE_SLOTS).view(S, MOE_SLOTS).clone()
+        raw = model.weights[0].keep[-4:]
+        dense = args.kind == "dense"
+        exact = quant_exact(rt, x, S, dense)
+        if args.kind == "dense":
+            ref, f32 = aiter_dense(x, raw), f32_dense(x, raw)
+        else:
+            ref = aiter_moe(x, ids, probs, model.weights[0])
+            f32 = f32_moe(x, ids, probs, raw)
+        parts = torch.stack([ref, f32]).cpu()
+        dist.all_reduce(parts, group=group)
+        ref, f32 = parts[0], parts[1]
+        ok = model.errors() == 0 and exact
+        if rank == 0:
+            mine = out.float().cpu() - a.cpu()
+            floor = (a.cpu() + ref).bfloat16().float() - a.cpu()
+            rel = _rel(mine, ref)
+            used = "-" if args.kind == "dense" else ids.unique().numel()
+            print(
+                f"MXFP4 kind={args.kind} rows={S}{rowset}: launch vs op rel {rel:.3e}, vs f32 "
+                f"{_rel(mine, f32):.3e}; op vs f32 {_rel(ref, f32):.3e}; bf16 floor "
+                f"{_rel(floor, ref):.3e}; max |launch - op| "
+                f"{(mine - ref).abs().max().item():.3e} (|op| max "
+                f"{ref.abs().max().item():.3e}); experts used {used}; quant exact "
+                f"{exact}; clean={model.errors() == 0}",
+                flush=True,
+            )
+            ok = ok and rel <= args.rel
+    except BaseException:
+        if runtimes is None:
+            cl.close_runtimes(model.runtimes)
+        raise
     return ok, model.weights, model.runtimes
 
 
@@ -229,8 +234,8 @@ def main() -> int:
     ap.add_argument("--rel", type=float, default=0.01, help="largest rel to the op")
     ap.add_argument("--similar", type=float, default=0.0, help="per-request row noise")
     args = ap.parse_args()
-    kind_list = args.kind.split(",")
-    if bad := [k for k in kind_list if k not in valid_kinds]:
+    kinds = args.kind.split(",")
+    if bad := [k for k in kinds if k not in valid_kinds]:
         ap.error(f"invalid --kind {bad}; choices: {valid_kinds}")
     args.mxfp4 = True
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
@@ -241,7 +246,7 @@ def main() -> int:
     widths = list(map(int, args.rows.split(",")))
     rowsets = args.rowsets.split(",")
     ok = True
-    for kind in kind_list:
+    for kind in kinds:
         args.kind = kind
         for S in widths:
             shared_w = shared_rt = None
@@ -260,9 +265,7 @@ def main() -> int:
                     )
                     ok &= passed
             finally:
-                if shared_rt is not None:
-                    for rt in shared_rt.values():
-                        rt.close()
+                cl.close_runtimes(shared_rt)
                 del shared_w, shared_rt
                 torch.cuda.empty_cache()
     verdict = [ok]

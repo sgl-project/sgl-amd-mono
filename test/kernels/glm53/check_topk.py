@@ -23,7 +23,7 @@ from those rows, not from the cache. After each launch, for every live row:
   ties in position order (the prefix is the first whose keys fit the build's
   candidate room).
 
-Negative controls on copies of each row's result: a selected slot replaced by the
+Negative controls on copies of one live row per configuration: a selected slot replaced by the
 best unselected key (``missed``), two entries swapped (``order``) and one score's bits
 flipped (``score_err``) must each fail. Index caches: ``random`` (check_layer's),
 ``ties`` (four keys repeated over every position, so the k-th score falls in a tie),
@@ -218,8 +218,7 @@ def run(args, model, name: str, digests: dict) -> list:
     W = st.positions.shape[0]
     live = st.slots[st.slots >= 0]
     live_rows = [s for s in range(W) if int(st.slots[s]) >= 0]
-    # Run the Python check_row negative controls once per configuration (first live
-    # row past TOPK, or the first live row) rather than on every step/layer/row.
+    # one negative-control row per config; prefer > TOPK so missed-slot control runs
     ctrl_row = next(
         (s for s in live_rows if int(st.positions[s]) + 1 > cl.TOPK),
         live_rows[0] if live_rows else -1,
@@ -288,23 +287,25 @@ def main() -> int:
     ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--dump", default="", help="write the digests into DIR")
     args = ap.parse_args()
+    modes = args.caches.split(",")
+    if bad := [m for m in modes if m not in CACHES]:
+        ap.error(f"invalid --caches {bad}; choices: {CACHES}")
+    # key-preserving modes first; ties and zeros overwrite key values
+    mode_order = {"random": 0, "recent": 1, "ties": 2, "zeros": 3}
+    modes = sorted(modes, key=mode_order.__getitem__)
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())
     dist.init_process_group("gloo")
     group = dist.new_group(backend="gloo")
-    # Non-destructive cache modes run first so one allocated Model/cache per
-    # (W, pos, rowset) is reused bit-identically across all cache modes.
-    mode_order = {"random": 0, "recent": 1, "ties": 2, "zeros": 3}
-    modes = sorted(args.caches.split(","), key=lambda m: mode_order.get(m, 99))
-    positions_list = list(map(int, args.pos.split(",")))
+    pos_values = list(map(int, args.pos.split(",")))
     rowsets = args.rowsets.split(",")
     kinds = cl.kinds_of(args.kind, args.layers)
     ok, digests = True, {}
     for W in map(int, args.rows.split(",")):
         shared_w = shared_rt = None
         try:
-            for pos in positions_list:
+            for pos in pos_values:
                 for rowset in rowsets:
                     positions, requests = rows_of(rowset, W, pos)
                     model = cl.Model(
@@ -335,7 +336,7 @@ def main() -> int:
                                 flat[idx_at] = idx0
                                 flat[:, cl.PAGE * INDEX_DIM :].view(
                                     torch.float32
-                                ).fill_(2.0**-6)
+                                ).fill_(cl.INDEX_SCALE)
                         fill_index_cache(model, mode)
                         name = f"{args.kv}-{args.kind}-{mode}/p{pos}/{rowset}/w{W}"
                         for rec in run(args, model, name, digests):
@@ -349,9 +350,7 @@ def main() -> int:
                     del model, kv_live0, idx_live0, idx_at
                     torch.cuda.empty_cache()
         finally:
-            if shared_rt is not None:
-                for rt in shared_rt.values():
-                    rt.close()
+            cl.close_runtimes(shared_rt)
             del shared_w, shared_rt
             torch.cuda.empty_cache()
     if args.dump:

@@ -270,6 +270,17 @@ class Pages:
         return int(self.table[req, pos // PAGE]) * PAGE + pos % PAGE
 
 
+INDEX_SCALE = 2.0**-6
+
+
+def close_runtimes(runtimes) -> None:
+    """Close every runtime in a mapping or iterable (ignoring ``None``)."""
+    if runtimes is None:
+        return
+    for rt in runtimes.values() if isinstance(runtimes, dict) else runtimes:
+        rt.close()
+
+
 def layer_caches(layer: int, pages: Pages, index: bool, device, kv_fp8: bool):
     """SGLang's caches, random: the MLA cache [slots, 576] (bf16, or E4M3 without
     scales) and, on an indexer layer, the uint8 index cache [pages, 64, 132]
@@ -290,7 +301,7 @@ def layer_caches(layer: int, pages: Pages, index: bool, device, kv_fp8: bool):
             .to(torch.float8_e4m3fn)
             .view(torch.uint8)
         )
-        idx[:, keys:].view(torch.float32).fill_(2.0**-6)
+        idx[:, keys:].view(torch.float32).fill_(INDEX_SCALE)
         idx = idx.view(n, PAGE, INDEX_DIM + 4)
     return Glm53Caches(kv=kv, idx=idx)
 
@@ -385,8 +396,8 @@ class Model:
         self.kinds, self.requests, W = kinds, requests, len(positions)
         if first is None:
             first = 0 if kinds[:1] == ["embed"] else 3
-        live = [p for p in positions if p is not None]
         if build_caches:
+            live = [p for p in positions if p is not None]
             self.pages = pages = Pages(max(requests) + 1, max(live) + W + 1, device)
             self.caches = [
                 layer_caches(first + i, pages, has_index(k), device, args.kv == "fp8")
@@ -407,7 +418,6 @@ class Model:
             else weights
         )
         vocab_rows = VOCAB // tp
-        self._owns_runtimes = runtimes is None
         if runtimes is None:
             self.runtimes = {}
             for kind in sorted(set(kinds)):
@@ -497,9 +507,7 @@ class Model:
         )
 
     def close(self) -> None:
-        if self._owns_runtimes:
-            for rt in self.runtimes.values():
-                rt.close()
+        close_runtimes(self.runtimes)
 
 
 def rows_of(width: int, rowset: str):
@@ -692,8 +700,7 @@ def check_split(model: Model, rows: int, rank, tp, group, device, args) -> bool:
             del sub
     finally:
         for rts in sub_runtimes.values():
-            for rt in rts.values():
-                rt.close()
+            close_runtimes(rts)
     return ok
 
 
@@ -1016,9 +1023,9 @@ def main() -> int:
         "--native-fp4", action="store_true", help="MXFP8 x MXFP4 MFMA (with --mxfp4)"
     )
     args = ap.parse_args()
-    kind_list = args.kind.split(",")
+    kinds = args.kind.split(",")
     kvs = args.kv.split(",")
-    if bad := [k for k in kind_list if k not in valid_kinds]:
+    if bad := [k for k in kinds if k not in valid_kinds]:
         ap.error(f"invalid --kind {bad}; choices: {valid_kinds}")
     if bad := [k for k in kvs if k not in valid_kvs]:
         ap.error(f"invalid --kv {bad}; choices: {valid_kvs}")
@@ -1039,9 +1046,9 @@ def main() -> int:
     ok, digests, outs = True, {}, {}
     for kv in kvs:
         args.kv = kv
-        for kind in kind_list:
+        for kind in kinds:
             args.kind = kind
-            kinds = kinds_of(kind, args.launches)
+            layer_kinds = kinds_of(kind, args.launches)
             head = kind in ("full", "head")
             for W in widths:
                 shared_w = shared_hw = shared_rt = None
@@ -1050,7 +1057,7 @@ def main() -> int:
                     for rowset in rowsets:
                         positions, requests = rows_of(W, rowset)
                         model = Model(
-                            kinds,
+                            layer_kinds,
                             positions,
                             requests,
                             rank,
@@ -1113,15 +1120,13 @@ def main() -> int:
                             ok = False
                         del model
                 finally:
-                    for rts in (shared_rt, dense_rt):
-                        if rts is not None:
-                            for rt in rts.values():
-                                rt.close()
+                    close_runtimes(shared_rt)
+                    close_runtimes(dense_rt)
                     del shared_w, shared_hw, shared_rt, dense_w, dense_rt
                     torch.cuda.empty_cache()
     if args.dump:
         os.makedirs(args.dump, exist_ok=True)
-        run = f"{'_'.join(kvs)}_{'_'.join(kind_list)}_{args.rowsets.replace(',', '')}"
+        run = f"{'_'.join(kvs)}_{'_'.join(kinds)}_{args.rowsets.replace(',', '')}"
         with open(os.path.join(args.dump, f"digests_{run}_r{rank}.json"), "w") as f:
             json.dump(digests, f, indent=0, sort_keys=True)
     every = [None] * tp
@@ -1130,7 +1135,7 @@ def main() -> int:
         same = all(o == every[0][1] for _, o in every)
         passed = same and all(k for k, _ in every)
         print(
-            f"CHECK kind={','.join(kind_list)} tp={tp} ranks_equal={same} passed={passed}"
+            f"CHECK kind={','.join(kinds)} tp={tp} ranks_equal={same} passed={passed}"
         )
     else:
         passed = True
