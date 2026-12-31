@@ -237,3 +237,23 @@ def test_non_agentx_models_excluded_from_automatic_gpu_ci(tmp_path, model):
     assert model_paths == sorted(set(entry["paths"].values()))
     for repo in model_paths:
         assert repo not in all_paths
+
+
+def test_glm53_pr_runs_single_job_while_mxfp4_variants_stay_weekly(tmp_path):
+    models = scope.models_for([{"filename": "sgl_amd_mono/glm53/spec.py"}], tmp_path)
+    assert set(models) == {"glm53"}
+
+    weekly_raw = subprocess.check_output(
+        [sys.executable, str(ROOT / "scripts/ci/models.py"), "weekly"],
+        text=True,
+    )
+    all_paths = subprocess.check_output(
+        [sys.executable, str(ROOT / "scripts/ci/models.py"), "paths", "all"],
+        text=True,
+    ).split()
+    for variant in ("glm52_mxfp4", "glm53_mxfp4_tp2"):
+        assert scope.MODELS[variant].get("pr") is False
+        assert scope.MODELS[variant].get("weekly") is True
+        assert f'"model": "{variant}"' in weekly_raw
+        for repo in scope.MODELS[variant]["paths"].values():
+            assert repo in all_paths

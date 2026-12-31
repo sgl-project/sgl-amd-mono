@@ -137,7 +137,8 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   `weekly` is ticked, has its own concurrency group: it waits for the runners, never cancels a scheduled
   nightly waiting to start, nor is cancelled by one.
 - **Weekly**: Saturdays, the nightly's models and those marked `weekly`
-  (GLM-5.3-Flash, Kimi-K3.1, Muse-Spark, MiniMax-M3.1-Flash),
+  (GLM-5.2 MXFP4, GLM-5.3 MXFP4 TP2, GLM-5.3-Flash, Kimi-K3.1, Muse-Spark,
+  MiniMax-M3.1-Flash),
   with every check and every benchmark, monokernels on and off. Its off results are
   the reference the nightly and the PR test read until the next one. A run of the
   nightly workflow with `weekly` ticked writes that reference too, from whichever
@@ -280,7 +281,8 @@ The GPU jobs start in parallel once `plan` completes (since `unit-tests (CPU)` a
 checks (the table above). The PR test runs every entry but those with
 `"pr": False`: models AgentX no longer tests (DeepSeek-V4-Pro, Kimi-K3,
 Qwen3.5-397B-A17B, Qwen3.8-2.4T-A95B, Qwen4-35B-A3B), or ones whose kernel
-cases run under another entry (GLM-5.3 MXFP4 TP8, Kimi-K3 Quark). Entries with
+cases run under another entry (GLM-5.2 MXFP4, GLM-5.3 MXFP4 TP8/TP2, Kimi-K3
+Quark). Entries with
 kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash)
 stay in; their server checks warn. A dispatch with
 `models` still runs any entry, and the weekly run runs those it lists. Of the others:
@@ -457,6 +459,15 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   node; after adding a model, or for a new or wiped node, run
   `gh workflow run nightly-amd.yml -f download=true`. A test job downloads what its
   model still lacks, and fails if it cannot.
+- Kernel caches: `run_model.py` persists FlyDSL (`FLYDSL_RUNTIME_CACHE_DIR`),
+  Triton (`TRITON_CACHE_DIR`), and `common/hip_ext.py`
+  (`SGLANG_AMD_MONO_CACHE_DIR`) compilations on each node's local disk under
+  `$CI_NODE_SCRATCH/cache/kernels/<image>-<sha8>/` (scoped by image tag and
+  compiler/runtime versions; `image-baked-mono` keeps an isolated `/tmp` HIP
+  cache). Each job updates `.last_used` and prunes inactive caches under a
+  non-blocking lock (keeping the 3 most recent images, evicting inactive dirs
+  older than 14 days, and capping total size at 30 GiB while never removing
+  entries touched within the last 24 hours).
 - GPQA is a gated dataset: the job fills its cache with the token in
   `~/.sgl_amd_mono_ci/hf_token` on the runner account, before any PR code runs.
 

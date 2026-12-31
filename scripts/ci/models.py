@@ -315,6 +315,10 @@ MODELS = {
     },
     "glm52_mxfp4": {
         "name": "GLM-5.2 (MXFP4)",
+        # Weekly run only: its MXFP4 kernel cases run under glm53 on every PR.
+        # A dispatch with models=glm52_mxfp4 still runs it on a PR.
+        "pr": False,
+        "weekly": True,
         "packages": ["glm53"],
         "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
         "tp": 8,
@@ -355,6 +359,10 @@ MODELS = {
     },
     "glm53_mxfp4_tp2": {
         "name": "GLM-5.3 (MXFP4), TP2",
+        # Weekly run only: its TP2 and MXFP4 kernel cases run under glm53 on every PR.
+        # A dispatch with models=glm53_mxfp4_tp2 still runs it on a PR.
+        "pr": False,
+        "weekly": True,
         "packages": ["glm53"],
         "archs": ["GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"],
         "tp": 2,

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """scripts/ci/{cpu_tests,run_model}.py: targeted merge-base re-runs and xdist workers."""
 
+import fcntl
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -386,3 +388,215 @@ def test_run_model_unit_workers_memoizes_offline_fallback_and_pytest_cli(tmp_pat
     with patch.object(run, "sh", fake_sh):
         run.pytest("unit-tests", ["test/unit/test_a.py"], 600, workers=4)
     assert "-n 4 --dist worksteal " in cmds[0][0]
+
+
+def _set_tree_mtime(path: Path, mtime: float) -> None:
+    for root, dirs, files in os.walk(path, topdown=False, followlinks=False):
+        for name in (*files, *dirs):
+            os.utime(Path(root) / name, (mtime, mtime), follow_symlinks=False)
+    os.utime(path, (mtime, mtime), follow_symlinks=False)
+
+
+def _seed_image_dir(
+    kernels_root: Path, name: str, mtime: float, payloads: dict[str, int] | None = None
+) -> Path:
+    d = kernels_root / name
+    for sub in ("flydsl", "triton", "mono"):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+    for rel, nbytes in (payloads or {}).items():
+        p = d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * nbytes)
+    (d / ".last_used").touch()
+    _set_tree_mtime(d, mtime)
+    return d
+
+
+def test_setup_kernel_cache_isolates_by_image_and_toolchain(tmp_path):
+    img_a = "rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261230"
+    img_b = "rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261231"
+    tc_1 = {"ROCm": "10.0.0", "FlyDSL": "0.6.0", "triton": "3.9.0", "torch": "2.15.0"}
+    tc_2 = {**tc_1, "FlyDSL": "0.6.1"}
+
+    a1 = run_model.setup_kernel_cache(tmp_path, img_a, toolchain=tc_1)
+    a1_again = run_model.setup_kernel_cache(tmp_path, img_a, toolchain=tc_1)
+    a2 = run_model.setup_kernel_cache(tmp_path, img_a, toolchain=tc_2)
+    b1 = run_model.setup_kernel_cache(tmp_path, img_b, toolchain=tc_1)
+
+    assert a1 == a1_again
+    assert a1["flydsl"].parent != a2["flydsl"].parent
+    assert a1["flydsl"].parent != b1["flydsl"].parent
+    assert (a1["flydsl"].parent / ".last_used").is_file()
+    for sub in ("flydsl", "triton", "mono"):
+        assert a1[sub].is_dir()
+
+
+def test_setup_kernel_cache_prunes_excess_and_aged_dirs_while_protecting_recent(
+    tmp_path,
+):
+    now = 1_800_000_000.0
+    day = 86400.0
+    kernels = tmp_path / "kernels"
+
+    recent_inactive = _seed_image_dir(kernels, "recent-0001", now - 2 * 3600)
+    kept_old = _seed_image_dir(kernels, "kept-0002", now - 3 * day)
+    over_count = _seed_image_dir(kernels, "excess-0003", now - 5 * day)
+    over_age = _seed_image_dir(kernels, "expired-0004", now - 20 * day)
+    orphan = kernels / ".evict-999-stale"
+    orphan.mkdir(parents=True)
+    (orphan / "junk").write_bytes(b"123")
+
+    caches = run_model.setup_kernel_cache(
+        tmp_path,
+        "rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261231",
+        max_image_dirs=3,
+        max_age_days=14,
+        now=now,
+    )
+    active = caches["flydsl"].parent
+    assert active.is_dir()
+    assert recent_inactive.is_dir()
+    assert kept_old.is_dir()
+    assert not over_count.exists()
+    assert not over_age.exists()
+    assert not orphan.exists()
+
+
+def test_setup_kernel_cache_enforces_size_cap_atomically_and_skips_locks(tmp_path):
+    now = 1_800_000_000.0
+    day = 86400.0
+    kernels = tmp_path / "kernels"
+
+    inactive = _seed_image_dir(
+        kernels,
+        "older-0001",
+        now - 4 * day,
+        payloads={
+            "flydsl/entry_old/kernel.hsaco": 600,
+            "flydsl/entry_old/meta.json": 100,
+            "flydsl/entry_old.lock": 0,
+            "mono/hip/ext_a/ext_a.so": 600,
+            "mono/hip/ext_a/built": 1,
+            "mono/hip/ext_a.lock": 0,
+            "mono/py/gen_old.py": 400,
+        },
+    )
+    # Seed the active image with an older entry and a fresh (<24h) entry.
+    active_key = run_model._kernel_cache_key("rocm/sgl-dev:active")
+    active = _seed_image_dir(
+        kernels,
+        active_key,
+        now - 2 * day,
+        payloads={
+            "triton/old_k/k.hsaco": 500,
+        },
+    )
+    fresh = active / "triton" / "fresh_k"
+    fresh.mkdir(parents=True)
+    (fresh / "k.hsaco").write_bytes(b"y" * 500)
+    _set_tree_mtime(fresh, now - 60)
+
+    # Cap at 1100 bytes: inactive units drain first, active's old unit stays or drains
+    # only as needed, fresh (<24h) unit and *.lock files are never deleted.
+    run_model.setup_kernel_cache(
+        tmp_path,
+        "rocm/sgl-dev:active",
+        max_image_dirs=5,
+        max_age_days=30,
+        max_bytes=1100,
+        now=now,
+    )
+    assert not (inactive / "flydsl" / "entry_old").exists()
+    assert not (inactive / "mono" / "hip" / "ext_a").exists()
+    assert (inactive / "flydsl" / "entry_old.lock").is_file()
+    assert (inactive / "mono" / "hip" / "ext_a.lock").is_file()
+    assert (active / "triton" / "old_k" / "k.hsaco").is_file()
+    assert (fresh / "k.hsaco").is_file()
+
+
+def test_setup_kernel_cache_skips_prune_when_lock_is_held(tmp_path):
+    now = 1_800_000_000.0
+    kernels = tmp_path / "kernels"
+    expired = _seed_image_dir(kernels, "expired-0001", now - 30 * 86400)
+
+    with open(kernels / ".prune.lock", "a+") as lock_fd:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            caches = run_model.setup_kernel_cache(
+                tmp_path, "rocm/sgl-dev:active", max_age_days=14, now=now
+            )
+        finally:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+
+    assert caches["flydsl"].is_dir()
+    assert expired.is_dir()
+
+
+def test_run_install_uses_persistent_mono_cache_while_image_baked_stays_isolated(
+    tmp_path, monkeypatch
+):
+    run, pr, base = _make_run(tmp_path)
+    caches = run_model.setup_kernel_cache(tmp_path / "cache", "rocm/sgl-dev:test")
+    run.mono_cache_dir = caches["mono"]
+    monkeypatch.delenv("SGLANG_AMD_MONO_CACHE_DIR", raising=False)
+
+    with patch.object(run, "sh", return_value=0):
+        run.install(pr)
+        assert os.environ["SGLANG_AMD_MONO_CACHE_DIR"] == str(caches["mono"])
+        run.install(base)
+        assert os.environ["SGLANG_AMD_MONO_CACHE_DIR"] == str(caches["mono"])
+
+    baked_src = tmp_path / "baked"
+    (baked_src / "sgl_amd_mono").mkdir(parents=True)
+    with patch.object(run_model, "IMAGE_BAKED_MONO_SRC", str(baked_src)):
+        src, _ = run.image_baked_mono()
+    assert src == baked_src
+    assert (
+        os.environ["SGLANG_AMD_MONO_CACHE_DIR"]
+        == "/tmp/sgl-amd-mono-cache-image-baked-mono"
+    )
+
+
+def test_run_wires_persistent_kernel_cache_and_falls_back_on_oserror(
+    tmp_path, monkeypatch
+):
+    run, pr, _ = _make_run(tmp_path)
+    monkeypatch.setenv("CI_IMAGE", "rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261231")
+    monkeypatch.delenv("FLYDSL_RUNTIME_CACHE_DIR", raising=False)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    monkeypatch.delenv("SGLANG_AMD_MONO_CACHE_DIR", raising=False)
+    monkeypatch.delenv("MONO_CI_QUICK_KERNELS", raising=False)
+
+    with (
+        patch.object(run, "trust_checkouts"),
+        patch.object(run, "sh", return_value=0),
+        patch.object(run_model, "versions", return_value={"ROCm": "10.0.0"}),
+        patch.object(run, "unit_tests", return_value=("pass", "ok")),
+    ):
+        run.run()
+    assert run.mono_cache_dir is not None
+    assert os.environ["FLYDSL_RUNTIME_CACHE_DIR"] == str(
+        run.mono_cache_dir.parent / "flydsl"
+    )
+    assert os.environ["TRITON_CACHE_DIR"] == str(run.mono_cache_dir.parent / "triton")
+
+    # OSError during cache setup degrades cleanly to /tmp fallback without failing run().
+    ro_dir = tmp_path / "ro"
+    ro_dir.mkdir()
+    run2, pr2, _ = _make_run(ro_dir)
+    with (
+        patch.object(run2, "trust_checkouts"),
+        patch.object(run2, "sh", return_value=0),
+        patch.object(run_model, "versions", return_value={}),
+        patch.object(
+            run_model, "setup_kernel_cache", side_effect=PermissionError("read-only")
+        ),
+        patch.object(run2, "unit_tests", return_value=("pass", "ok")),
+    ):
+        run2.run()
+    assert run2.mono_cache_dir is None
+    with patch.object(run2, "sh", return_value=0):
+        run2.install(pr2)
+    assert (
+        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] == f"/tmp/sgl-amd-mono-cache-{pr2.name}"
+    )
