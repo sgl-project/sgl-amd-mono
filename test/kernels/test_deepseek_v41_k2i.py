@@ -394,3 +394,37 @@ def test_graph_replay_selects_as_eager():
         eager = results()
         for i, (a, b) in enumerate(zip(replayed, eager)):
             assert torch.equal(_sorted_sets(a), _sorted_sets(b)), (ctxs, i)
+
+
+def test_precompiled_score_skips_jit_reentry(monkeypatch):
+    """After compile_only, a fresh 6-row K2iRunner.score() reuses the cached callable
+    without re-entering FlyDSL's JIT."""
+    import flydsl.compiler as flyc
+
+    from sgl_amd_mono.common.precompile import compile_only
+    from sgl_amd_mono.deepseek_v41.gfx950.indexer.runner import K2iRunner
+
+    monkeypatch.delenv("COMPILE_ONLY", raising=False)
+    k2i = K2iRunner(device=torch.device("cuda"), bound_max=8192)
+    launcher = k2i.kernel(PER_REQ)
+    compile_only(launcher)
+
+    case = fp4_case(ctxs=[8192], seed=41)
+    k2i.walk_plan(ratio=1, bounds=case["bounds"], rows=PER_REQ, per_req=PER_REQ)
+
+    def no_jit(*args, **kwargs):
+        raise AssertionError("precompiled K2iRunner.score() re-entered FlyDSL JIT")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(flyc, "compile", no_jit)
+        mp.setattr(type(launcher), "__call__", no_jit)
+        got = k2i.score(ratio=1, **_inputs(case))
+    torch.cuda.synchronize()
+
+    want = sglang_logits(case)
+    bound = dsv41.NUMERICS.bound("k2i.logits.rel")
+    for t, b in enumerate(case["bounds"].tolist()):
+        a, s = got[t, :b], want[t, :b]
+        assert torch.isfinite(a).all(), t
+        err = float((a - s).abs().max() / s.abs().max().clamp_min(1e-30))
+        assert err <= bound, (t, err)
