@@ -126,7 +126,7 @@ docker run -d --name "$NAME" \
     -e HF_HOME=/cache/hf -e PIP_CACHE_DIR=/cache/pip \
     -e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e SGLANG_CUDA_COREDUMP_BEFORE_CRASH=0 \
     -e CI_IMAGE="$CI_IMAGE" -e CI_PR_SHA="$CI_PR_SHA" -e CI_BASE_SHA="$CI_BASE_SHA" \
-    -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA \
+    -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA -e CI_FULL \
     -w /ci "$CI_IMAGE" sleep infinity
 
 if [[ -s "$HF_TOKEN_FILE" ]]; then

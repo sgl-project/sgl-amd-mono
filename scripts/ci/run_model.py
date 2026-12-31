@@ -1235,6 +1235,13 @@ class Run:
             if a.mode != "weekly":
                 # the weekly run sweeps every width
                 os.environ["MONO_CI_QUICK_KERNELS"] = "1"
+            if a.mode == "pr" and not os.environ.get("CI_FULL"):
+                # Default fast PR gate: single-server e2e smoke (routing + KL) and
+                # boundary-width kernel checks. Nightly, weekly, and run-ci-full
+                # run the full multi-server e2e/GSM8K/CHECK=1/fault suites.
+                os.environ["MONO_CI_PR_FAST"] = "1"
+            else:
+                os.environ.pop("MONO_CI_PR_FAST", None)
             res = self.result["checks"]
             failed = None
             for name in self.checks:

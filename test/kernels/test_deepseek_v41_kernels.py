@@ -23,21 +23,31 @@ def _gfx950_gpus() -> int:
 
 
 CHECKS = Path(__file__).with_name("deepseek_v41")
-# The PR test (MONO_CI_QUICK_KERNELS=1) runs K1, K2 and the target FFN launch at
-# these widths, not all 48: both edges, each side of the pad row (from 6) and of
-# token parallel (from 12), and a two-request verify step. The draft route keeps
-# its own 8 widths (DRAFT_WIDTHS). The nightly runs every width.
+# Fast PR gate (MONO_CI_PR_FAST=1) checks the 4 boundary widths at served TP4:
+# min (1), pad-row boundary (6), token-parallel boundary (12), and max (48).
+PR_FAST_WIDTHS = "1,6,12,48"
+# Nightly and run-ci-full (MONO_CI_QUICK_KERNELS=1 without MONO_CI_PR_FAST=1)
+# run K1, K2 and the target FFN launch at these 11 widths at TP2 and TP4; the
+# weekly run sweeps every width (all 48).
 QUICK_WIDTHS = "1,2,5,6,7,11,12,13,24,47,48"
 
 
-def _widths() -> tuple:
-    return ("--widths", QUICK_WIDTHS) if os.environ.get("MONO_CI_QUICK_KERNELS") else ()
+def _widths() -> tuple[str, ...]:
+    if os.environ.get("MONO_CI_PR_FAST") == "1":
+        return ("--widths", PR_FAST_WIDTHS)
+    if os.environ.get("MONO_CI_QUICK_KERNELS"):
+        return ("--widths", QUICK_WIDTHS)
+    return ()
+
+
+def _tp_sizes() -> tuple[int, ...]:
+    return (4,) if os.environ.get("MONO_CI_PR_FAST") == "1" else (2, 4)
 
 
 @unittest.skipIf(_gfx950_gpus() < 4, "needs 4 gfx950 GPUs")
 class TestMonoDeepseekV41Kernels(CustomTestCase):
     def _check(self, module: str, *args: str) -> None:
-        for tp in (2, 4):
+        for tp in _tp_sizes():
             cmd = [
                 sys.executable,
                 "-m",

@@ -253,12 +253,16 @@ MXFP4 = Path(__file__).with_name("glm53") / "check_mxfp4.py"
 # the widths the spec builds at each TP size for decode and MTP4 (TP2's MTP widths 8
 # and 12 on A4W4 weights: TestMonoGlm53Tp2WideKernels)
 WIDTHS = {2: "4", 4: "2,4,8,12", 8: "2,4,8,12,16"}
-# The PR test (MONO_CI_QUICK_KERNELS=1) checks every TP size at its first and last
-# width (2 and 12 at TP4, 2 and 16 at TP8: each side of the paired launch, S >= 4);
-# the nightly checks every width.
+# Fast PR gate (MONO_CI_PR_FAST=1) checks served TP8 at widths 2 (S < 4), 12
+# (NATIVE_FP4_ROWS[8]), and 16 (max). Nightly and run-ci-full
+# (MONO_CI_QUICK_KERNELS=1) check every TP size at its first and last width;
+# weekly sweeps every width.
+_PR_FAST = os.environ.get("MONO_CI_PR_FAST") == "1"
 
 
-def _widths() -> dict:
+def _widths() -> dict[int, str]:
+    if os.environ.get("MONO_CI_PR_FAST") == "1":
+        return {8: "2,12,16"}
     if os.environ.get("MONO_CI_QUICK_KERNELS"):
         return {
             tp: ",".join(dict.fromkeys((rows.split(",")[0], rows.split(",")[-1])))
@@ -447,6 +451,7 @@ class TestMonoGlm53Kernels(CustomTestCase):
         self._check("--mxfp4", script=NEXTN)
 
 
+@unittest.skipIf(_PR_FAST, "TP2 wide kernels run on nightly/weekly or with run-ci-full")
 @unittest.skipIf(_gfx950_gpus() < 2, "needs 2 gfx950 GPUs")
 class TestMonoGlm53Tp2WideKernels(CustomTestCase):
     def _run_widths(self, script, cases, *args):

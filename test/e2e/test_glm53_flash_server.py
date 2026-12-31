@@ -13,11 +13,13 @@ steps); the hidden states a covered step returns; and a
 fault on one rank, in a narrow launch and in a wide one, that stops the server
 before any token of the failed step is sent."""
 
+import contextlib
 import os
 import re
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import requests
@@ -59,6 +61,14 @@ MTP_ACCEPT_BOUND = 2.5
 # MTP5 (6 draft tokens) accepts about 3.7 tokens a step on GSM8K at TP4; the bound
 # is for gross failures
 WIDE_ACCEPT_BOUND = 3.0
+_PR_FAST = os.environ.get("MONO_CI_PR_FAST") == "1"
+_SKIP_PR_FAST = unittest.skipIf(
+    _PR_FAST, "full suite runs on nightly/weekly or with run-ci-full"
+)
+
+
+def _read_log(path: str) -> str:
+    return Path(path).read_bytes().decode("utf-8", errors="replace")
 
 
 def _launch(extra_env=None, extra_args=(), log=None):
@@ -92,15 +102,48 @@ def _gsm8k(threads=12):
 
 
 class TestMonokernelDecode(CustomTestCase):
+    process = None
+
     @classmethod
     def setUpClass(cls):
-        cls.process = _launch(extra_args=["--watchdog-timeout", "600"])
+        stack = contextlib.ExitStack()
+        try:
+            cls.out = stack.enter_context(
+                tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".out")
+            )
+            cls.err = stack.enter_context(
+                tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".err")
+            )
+            cls.process = _launch(
+                extra_args=["--watchdog-timeout", "600"], log=(cls.out, cls.err)
+            )
+        except BaseException:
+            stack.close()
+            raise
+        cls._log_stack = stack
 
     @classmethod
     def tearDownClass(cls):
-        if getattr(cls, "process", None) is not None:
-            terminate_and_kill_process_tree(cls.process)
+        try:
+            if cls.process is not None:
+                terminate_and_kill_process_tree(cls.process)
+                cls.process = None
+        finally:
+            if getattr(cls, "_log_stack", None) is not None:
+                cls._log_stack.close()
+                cls._log_stack = None
 
+    def test_a_the_tested_batches_run_the_monokernels(self):
+        # Routing is fixed at startup; checking it here lets fast PR CI fold
+        # server-startup into this single server without risking silent fallback.
+        log = _read_log(self.err.name) + _read_log(self.out.name)
+        self.assertIn(
+            f"monokernel glm53_flash_hip on gfx950 runs decode steps of batch size "
+            f"{list(range(1, 17))}",
+            log,
+        )
+
+    @_SKIP_PR_FAST
     def test_gsm8k_past_the_largest_width(self):
         # 24 requests at a time: the batch steps past 16 rows as it fills, and back
         # as it drains
@@ -113,19 +156,26 @@ class TestMonokernelDecode(CustomTestCase):
         # (widths 2, 4, 8, 12 and 16, pad rows at 3, 7 and 11). Each graph reads its
         # own metadata buffers; with the cache flushed, a graph replayed first on
         # another's reads none of this batch's pages
-        for rows in (2, 3, 7, 8, 11, 16):
-            requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
+        rows_list = (2, 7, 16) if _PR_FAST else (2, 3, 7, 8, 11, 16)
+        max_new_tokens = 256 if _PR_FAST else 512
+        for rows in rows_list:
+            requests.post(
+                DEFAULT_URL_FOR_TEST + "/flush_cache",
+                params={"timeout": 30},
+                timeout=40,
+            ).raise_for_status()
             assert_matches_prefill(
                 MODEL,
                 KL_BOUND,
                 rows,
                 limits=KL_LIMITS,
                 low_bound=KL_LOW_BOUND,
-                max_new_tokens=512,
+                max_new_tokens=max_new_tokens,
                 trust_remote_code=True,
             )
 
 
+@_SKIP_PR_FAST
 class TestMonokernelMtp(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -148,6 +198,7 @@ class TestMonokernelMtp(CustomTestCase):
         self.assertGreater(accept, MTP_ACCEPT_BOUND)
 
 
+@_SKIP_PR_FAST
 class TestMonokernelMtpEager(CustomTestCase):
     def test_verify_steps_find_their_request_s_page_table_row_repeated(self):
         # the sparse-attention launch reads a verify request's keys from its first
@@ -237,11 +288,13 @@ def _check_numerics(test, extra_args=()):
     test.assertEqual(violations, [], "\n".join(violations[:20]))
 
 
+@_SKIP_PR_FAST
 class TestMonokernelCheck(CustomTestCase):
     def test_each_covered_layer_within_its_numerics(self):
         _check_numerics(self)
 
 
+@_SKIP_PR_FAST
 class TestMonokernelBf16State(CustomTestCase):
     # --mamba-ssm-dtype bfloat16: the KDA launches load and store a bf16 state
     def test_gsm8k_and_accept_length_on_the_kernels(self):
@@ -262,6 +315,7 @@ class TestMonokernelBf16State(CustomTestCase):
         _check_numerics(self, BF16_STATE)
 
 
+@_SKIP_PR_FAST
 class TestMonokernelWide(CustomTestCase):
     # --enable-linear-replayssm-spec: the wide launch replaces the narrow ones
     def test_gsm8k_and_accept_length_on_the_wide_launch(self):
@@ -322,6 +376,7 @@ def _lm_head() -> torch.Tensor:
         return f.get_tensor("lm_head.weight")
 
 
+@_SKIP_PR_FAST
 class TestMonokernelHiddenStates(CustomTestCase):
     def test_returned_hidden_states_give_the_sampled_tokens(self):
         # each covered decode step's returned row is the final norm's: times the LM
@@ -420,6 +475,7 @@ def _check_stall_stops(test, fault, extra_args, n_requests):
             terminate_and_kill_process_tree(process)
 
 
+@_SKIP_PR_FAST
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 
@@ -428,6 +484,7 @@ class TestMonokernelFault(CustomTestCase):
         _check_stall_stops(self, "1:1:20", [], 2)
 
 
+@_SKIP_PR_FAST
 class TestMonokernelWideFault(CustomTestCase):
     def test_a_rank_stalled_in_the_wide_launch_stops_the_server(self):
         # 4 requests: verify steps of 24 rows on the wide launch. The stall is in a

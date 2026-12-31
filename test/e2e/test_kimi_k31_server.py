@@ -42,6 +42,10 @@ RUNS = re.compile(
     r"monokernel kimi_k31_hip on gfx950 runs target_verify steps of batch size "
     r"\[1\] x \d+ tokens"
 )
+_PR_FAST = os.environ.get("MONO_CI_PR_FAST") == "1"
+_SKIP_PR_FAST = unittest.skipIf(
+    _PR_FAST, "full suite runs on nightly/weekly or with run-ci-full"
+)
 
 
 def _gfx950_gpus() -> int:
@@ -93,6 +97,7 @@ class TestMonokernelKimiK31(CustomTestCase):
             trust_remote_code=True,
         )
 
+    @_SKIP_PR_FAST
     def test_gsm8k(self):
         # The client sends two at a time to keep the queue full; the server
         # serialises them, so every verify step is covered.

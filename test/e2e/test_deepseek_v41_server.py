@@ -47,6 +47,10 @@ LONG_PROMPT_TOKENS = (18000, 21000, 24000, 27000)
 LONG_KL_BOUND = 0.06
 # long enough that most of the answer's tokens come from decode or verify steps, not the prefill
 PASSKEY = "4861372950"
+_PR_FAST = os.environ.get("MONO_CI_PR_FAST") == "1"
+_SKIP_PR_FAST = unittest.skipIf(
+    _PR_FAST, "full suite runs on nightly/weekly or with run-ci-full"
+)
 
 
 def _logprobs(*, input_ids, max_new_tokens, logprob_start_len):
@@ -129,6 +133,7 @@ class _Serving:
         for line in self.RUNS:
             self.assertIn(line, log)
 
+    @_SKIP_PR_FAST
     def test_gsm8k_past_the_largest_width(self):
         args = SimpleNamespace(
             num_shots=8,
@@ -175,6 +180,7 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
         "DSV4.1 glue post_combine: one launch",
     )
 
+    @_SKIP_PR_FAST
     def test_long_prompts_match_prefill(self):
         # past the candidate span every verify step is two-level: all three K2i launch kinds
         prompts = _long_prompts()
@@ -224,6 +230,7 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
         self.assertIn(PASSKEY, text)
 
 
+@_SKIP_PR_FAST
 class TestMonokernelDecode(_Serving, CustomTestCase):
     """Decode steps without DSpark: above 48 rows the normal path."""
 
@@ -234,6 +241,7 @@ class TestMonokernelDecode(_Serving, CustomTestCase):
     )
 
 
+@_SKIP_PR_FAST
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 

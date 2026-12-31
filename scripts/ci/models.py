@@ -60,21 +60,30 @@ CHECKS = {
 
 
 def checks_for(
-    model: str, run: str = "pr", speed: bool = False, accuracy: bool = False
+    model: str,
+    run: str = "pr",
+    speed: bool = False,
+    accuracy: bool = False,
+    full: bool = False,
 ):
     """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``
-    and ``accuracy`` add server-speed and server-accuracy in a PR; the nightly has
-    server-accuracy (GSM8K) and one-sided server-speed (main against the cached
-    monokernel-off reference), and the weekly run runs every benchmark on and off.
-    The nightly and weekly start with the sgl-amd-mono baked into the SGLang image."""
+    and ``accuracy`` add server-speed and server-accuracy in a PR; ``full`` keeps
+    ``server-startup`` as its own check even when ``e2e_tests`` already verify
+    startup routing (the default fast PR gate folds ``server-startup`` into
+    ``server-tests``). The nightly has server-accuracy (GSM8K) and one-sided
+    server-speed (main against the cached monokernel-off reference), and the
+    weekly run runs every benchmark on and off. The nightly and weekly start with
+    the sgl-amd-mono baked into the SGLang image."""
     main = run != "pr"
     if model == "common":
         # the same in every run; the CPU job (cpu-tests.yml) is a PR's first look
         baked = ["image-baked-mono-unit-tests"] if main else []
         return [*baked, "unit-tests", "kernel-tests"]
+    has_e2e = bool(MODELS.get(model, {}).get("e2e_tests"))
+    startup = ["server-startup"] if (main or full or not has_e2e) else []
     checks = [
         *(["image-baked-mono-server-startup"] if main else []),
-        "server-startup",
+        *startup,
         "server-tests",
         "kernel-tests",
         "kernel-speed",
@@ -181,6 +190,10 @@ SPEED_TYPES = ("Perf",)
 MODELS = {
     "ergo": {
         "name": "Amazon Ergo",
+        # Every active served AgentX model runs full deep checks every night.
+        "nightly": True,
+        # set from the first weekly report
+        "baseline": {},
         "packages": ["ergo"],
         "archs": ["ErgoForCausalLM", "DSparkDraftModel"],
         "tp": 8,
@@ -383,8 +396,8 @@ MODELS = {
     },
     "glm53_flash": {
         "name": "GLM-5.3-Flash",
-        # the weekly run (Saturdays) only: the PR test covers every change to it
-        "weekly": True,
+        # Every active served AgentX model runs full deep checks every night.
+        "nightly": True,
         # set from the first weekly report
         "baseline": {},
         "packages": ["glm53_flash"],
@@ -465,8 +478,10 @@ MODELS = {
     },
     "kimi_k31": {
         "name": "Kimi-K3.1",
-        # the weekly run (Saturdays)
-        "weekly": True,
+        # Every active served AgentX model runs full deep checks every night.
+        "nightly": True,
+        # set from the first weekly report
+        "baseline": {},
         "packages": ["kimi_k31", "kimi_k3"],
         "archs": ["KimiK31ForConditionalGeneration", "DFlash2DraftModel"],
         "tp": 8,
