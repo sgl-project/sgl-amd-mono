@@ -3,11 +3,13 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 import cpu_tests
+import run_model
 
 
 def _touch(root: Path, *rels: str) -> None:
@@ -185,3 +187,114 @@ def test_main_skips_base_when_pr_aborted(tmp_path):
     with patch.object(sys, "argv", argv), patch.object(cpu_tests, "run_unit", fake_run):
         assert cpu_tests.main() == 1
     assert calls == [(pr, None)]
+
+
+def _make_run(tmp_path):
+    pr = tmp_path / "pr"
+    base = tmp_path / "base"
+    out = tmp_path / "out"
+    pr.mkdir(exist_ok=True)
+    base.mkdir(exist_ok=True)
+    args = SimpleNamespace(
+        model="common",
+        pr=str(pr),
+        base=str(base),
+        out=str(out),
+        cache=str(tmp_path / "cache"),
+        checks="unit-tests",
+        mode="pr",
+    )
+    return run_model.Run(args), pr, base
+
+
+def test_run_model_unit_tests_skips_base_when_pr_passes(tmp_path):
+    run, pr, _ = _make_run(tmp_path)
+    installed, pytest_calls = [], []
+
+    def fake_install(src):
+        installed.append(str(src))
+
+    def fake_pytest(name, files, timeout, src=None, workers="", **_):
+        pytest_calls.append((name, files, src, workers))
+        run.result["tests"][name] = {
+            "passed": 100,
+            "failed": 0,
+            "skipped": 0,
+            "rc": 0,
+            "ran": ["test.unit.test_a::test_ok"],
+            "passed_ids": ["test.unit.test_a::test_ok"],
+            "failed_ids": [],
+            "failed_msgs": {},
+        }
+
+    with (
+        patch.object(run, "install", fake_install),
+        patch.object(run, "pytest", fake_pytest),
+        patch.object(run, "_unit_workers", return_value="8"),
+    ):
+        state, _ = run.unit_tests(None)
+    assert state == "pass"
+    assert installed == [str(pr)]
+    assert pytest_calls == [("unit-tests", ["test/unit"], None, "8")]
+
+
+def test_run_model_unit_tests_reruns_only_failing_files_on_base(tmp_path):
+    run, pr, base = _make_run(tmp_path)
+    _touch(pr, "test/unit/test_known.py", "test/unit/test_new.py")
+    _touch(base, "test/unit/test_known.py")
+    installed, pytest_calls = [], []
+
+    def fake_install(src):
+        installed.append(str(src))
+
+    def fake_pytest(name, files, timeout, src=None, workers="", **_):
+        pytest_calls.append((name, files, src, workers))
+        if name == "unit-tests":
+            run.result["tests"][name] = {
+                "passed": 98,
+                "failed": 2,
+                "skipped": 0,
+                "rc": 1,
+                "ran": [
+                    "test.unit.test_known::test_old",
+                    "test.unit.test_new::test_added",
+                ],
+                "passed_ids": [],
+                "failed_ids": [
+                    "test.unit.test_known::test_old",
+                    "test.unit.test_new::test_added",
+                ],
+                "failed_msgs": {
+                    "test.unit.test_known::test_old": "AssertionError: boom",
+                    "test.unit.test_new::test_added": "AssertionError: new",
+                },
+            }
+        else:
+            run.result["tests"][name] = {
+                "passed": 5,
+                "failed": 1,
+                "skipped": 0,
+                "rc": 1,
+                "ran": ["test.unit.test_known::test_old"],
+                "passed_ids": [],
+                "failed_ids": ["test.unit.test_known::test_old"],
+                "failed_msgs": {
+                    "test.unit.test_known::test_old": "AssertionError: boom",
+                },
+            }
+
+    with (
+        patch.object(run, "install", fake_install),
+        patch.object(run, "pytest", fake_pytest),
+        patch.object(run, "_unit_workers", return_value="8"),
+    ):
+        state, _ = run.unit_tests(None)
+    assert state == "fail"
+    assert installed == [str(pr), str(base)]
+    assert pytest_calls == [
+        ("unit-tests", ["test/unit"], None, "8"),
+        ("unit-tests-base", ["test/unit/test_known.py"], str(base), "8"),
+    ]
+    assert run.result["tests"]["unit-tests"]["known_on_base"] == [
+        "test.unit.test_known::test_old"
+    ]

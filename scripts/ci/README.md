@@ -122,7 +122,7 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   `[Perf]` PRs run `server-speed` automatically.
 - `run-ci-all` (additive modifier alongside `run-ci` or `run-ci-extra`, or tick
   `all_models` when dispatching) expands a `SHARED_PATHS` or `>3`-package PR from
-  the 2-canary gate (`deepseek_v41`, `glm53`) to all PR/touched models.
+  the 2-canary gate (`deepseek_v41`, `ergo`) to all PR/touched models.
 - Or run the workflow (Actions, "PR Test (AMD)", "Run workflow") with the PR number.
   `models` runs the named models instead of the PR's scope, each with every check;
   `image` pins the SGLang image.
@@ -137,13 +137,13 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   `weekly` is ticked, has its own concurrency group: it waits for the runners, never cancels a scheduled
   nightly waiting to start, nor is cancelled by one.
 - **Weekly**: Saturdays, the nightly's models and those marked `weekly`
-  (GLM-5.3-Flash, Qwen3.5-397B-A17B, Qwen3.8-2.4T-A95B, Kimi-K3.1, Muse-Spark,
-  MiniMax-M3.1-Flash),
+  (GLM-5.3-Flash, Kimi-K3.1, Muse-Spark, MiniMax-M3.1-Flash),
   with every check and every benchmark, monokernels on and off. Its off results are
   the reference the nightly and the PR test read until the next one. A run of the
   nightly workflow with `weekly` ticked writes that reference too, from whichever
-  branch it runs, so tick it on `main` only. The deprecated DeepSeek-V4-Pro and
-  Kimi-K3 run only when dispatched with `models`.
+  branch it runs, so tick it on `main` only. Non-AgentX / deprecated models
+  (DeepSeek-V4-Pro, Kimi-K3, Qwen3.5-397B-A17B, Qwen3.8-2.4T-A95B, Qwen4-35B-A3B)
+  run only when dispatched with `models`.
 
 The PR test sets the `AMD PR test` status on the PR's head commit and keeps one PR
 comment up to date with the report; the nightly writes its report to the run's
@@ -263,37 +263,33 @@ without AITER.
 
 The PR test does not look at it: a PR's status is both checks, `unit-tests (CPU)`
 and `AMD PR test`. `unit-tests` in `test (common)` gives the verdict on the unit
-tests a few minutes after the label, and a failed `common` keeps the model jobs
-from starting.
+tests in the SGLang image.
 
-The GPU jobs start one after another, so a PR that breaks something fails without
-holding both GPU runners for hours:
+The GPU jobs start in parallel once `plan` completes (since `unit-tests (CPU)` and
+`Lint` already run on every push before `run-ci` is added):
 
-1. `test (common)` runs `unit-tests` and the common `kernel-tests`, as the
-   nightly does (about 15 minutes). A unit test that fails the same way on the
-   base branch (its `test/unit`, run first, before any of the PR's code) is a
-   warning: `kernel-tests` and the model jobs still run. A
-   cluster job of `common` that never ran (Slurm, the node) does not stop the
-   models either: the job fails, and the model jobs still run.
-2. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
-   a busy day they wait behind jobs queued in the meantime.
+1. `test (common)` runs `unit-tests` (parallelized with `pytest-xdist`, re-running
+   only failing test files on the base branch when the PR has failures) and the
+   common `kernel-tests` (~3–5 minutes). A unit test that fails the same way on the
+   base branch is a warning.
+2. `test (<model>)`, one job per scoped model, queued alongside `common`.
 
 ### Which models
 
 `scope.py` maps a PR's changed files to models (`models.py`) and gives each its
 checks (the table above). The PR test runs every entry but those with
-`"pr": False`: a model InferenceX lists as deprecated (DeepSeek-V4-Pro, Kimi-K3),
-one InferenceX does not benchmark (Qwen3.8-2.4T-A95B), or one whose kernel
+`"pr": False`: models AgentX no longer tests (DeepSeek-V4-Pro, Kimi-K3,
+Qwen3.5-397B-A17B, Qwen3.8-2.4T-A95B, Qwen4-35B-A3B), or ones whose kernel
 cases run under another entry (GLM-5.3 MXFP4 TP8, Kimi-K3 Quark). Entries with
 kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash)
 stay in; their server checks warn. A dispatch with
-`models` still runs it, and the weekly run runs those it lists. Of the others:
+`models` still runs any entry, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs
   `server-accuracy`, plus `server-speed` on `[Perf]` PRs (or with `run-ci-perf`);
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or
   `pyproject.toml` runs the 2-model canary gate (`CANARY_MODELS`: `deepseek_v41`
-  and `glm53`, plus any explicitly touched model), with no `server-accuracy` and
+  and `ergo`, plus any explicitly touched model), with no `server-accuracy` and
   with `server-speed` only on `[Perf]` / `run-ci-perf` PRs (add `run-ci-all` to
   run every PR model). When all it changes in `sgl_amd_mono/__init__.py` is entries
   of `SPECS` and `IMPLEMENTATIONS`, such as a new model's, that file runs only the
@@ -308,7 +304,7 @@ stay in; their server checks warn. A dispatch with
   package code runs neither: the served kernels are the base branch's. Changes
   under `test/unit/` run only `common` (never model jobs), since `unit-tests`
   only runs in `common` and `unit-tests (CPU)`;
-- every PR runs `common`, before any model.
+- every PR runs `common` alongside its models.
 
 ### Sides
 

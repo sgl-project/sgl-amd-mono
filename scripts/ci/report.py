@@ -464,7 +464,11 @@ def job_section(key, r, why="", env=None, run="test", log_url=""):
     if r.get("not_run"):
         # `common` failed: this one never started
         return "\n".join([*lines, f"⏭️ Not run: {r['not_run']}."])
-    if why and why not in ("requested", "every PR runs it before its models"):
+    if why and why not in (
+        "requested",
+        "every PR runs it",
+        "every PR runs it before its models",
+    ):
         lines += [f"Runs because {why}.", ""]
     if str(r.get("baseline", "")).startswith("monokernels off"):
         lines += [f"Speed baseline: {r['baseline']}.", ""]

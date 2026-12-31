@@ -3,6 +3,7 @@
 
 import difflib
 import hashlib
+import subprocess
 import sys
 from pathlib import Path
 
@@ -138,18 +139,18 @@ def test_gpu_test_only_pr_still_runs_its_model(tmp_path):
 def test_shared_path_uses_canary_gate_and_keeps_touched_model(tmp_path):
     files = [
         {"filename": "sgl_amd_mono/common/cache.py"},
-        {"filename": "sgl_amd_mono/ergo/spec.py"},
+        {"filename": "sgl_amd_mono/kimi_k31/spec.py"},
     ]
     models = scope.models_for(files, tmp_path, run_speed=False, run_all=False)
-    assert set(models) == {*scope.CANARY_MODELS, "ergo", "common"}
+    assert set(models) == {*scope.CANARY_MODELS, "kimi_k31", "common"}
     # Explicitly touched model keeps server-accuracy; canaries skip it.
-    assert models["ergo"][1:] == (False, True)
+    assert models["kimi_k31"][1:] == (False, True)
     for k in scope.CANARY_MODELS:
         assert models[k][1:] == (False, False)
 
     all_models = scope.models_for(files, tmp_path, run_speed=True, run_all=True)
     assert set(all_models) == {*scope.PR_MODELS, "common"}
-    assert all_models["ergo"][1:] == (True, True)
+    assert all_models["kimi_k31"][1:] == (True, True)
     assert all_models["deepseek_v41"][1:] == (True, False)
 
 
@@ -165,20 +166,20 @@ def test_shared_path_plus_unit_test_runs_only_canaries(tmp_path):
 def test_broad_refactor_over_max_packages_uses_canary_subset(tmp_path):
     # Four non-canary packages -> deterministic 2-model subset by default.
     files = [
-        {"filename": "sgl_amd_mono/ergo/spec.py"},
+        {"filename": "sgl_amd_mono/glm53_flash/spec.py"},
         {"filename": "sgl_amd_mono/kimi_k31/spec.py"},
         {"filename": "sgl_amd_mono/minimax_m31/spec.py"},
         {"filename": "sgl_amd_mono/muse_spark/spec.py"},
     ]
     models = scope.models_for(files, tmp_path, run_speed=False, run_all=False)
-    assert set(models) == {"common", "ergo", "kimi_k31"}
-    assert models["ergo"][1:] == (False, False)
+    assert set(models) == {"common", "glm53_flash", "kimi_k31"}
+    assert models["glm53_flash"][1:] == (False, False)
 
     # When canaries are among the touched packages, prefer them.
     files_with_canaries = [
         *files,
         {"filename": "sgl_amd_mono/deepseek_v41/spec.py"},
-        {"filename": "sgl_amd_mono/glm53/spec.py"},
+        {"filename": "sgl_amd_mono/ergo/spec.py"},
     ]
     models_c = scope.models_for(files_with_canaries, tmp_path)
     assert set(models_c) == {"common", *scope.CANARY_MODELS}
@@ -187,7 +188,7 @@ def test_broad_refactor_over_max_packages_uses_canary_subset(tmp_path):
     all_touched = scope.models_for(files, tmp_path, run_all=True)
     assert set(all_touched) == {
         "common",
-        "ergo",
+        "glm53_flash",
         "kimi_k31",
         "minimax_m31",
         "muse_spark",
@@ -208,3 +209,31 @@ def test_server_speed_gated_on_perf_title_or_flag(tmp_path):
 def test_nightly_includes_one_sided_server_speed():
     assert "server-speed" in scope.checks_for("deepseek_v41", "nightly")
     assert "server-speed" not in scope.checks_for("common", "nightly")
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["qwen35_a17b_fp8", "qwen4_35b_a3b", "qwen38_a95b_mxfp4"],
+)
+def test_non_agentx_models_excluded_from_automatic_gpu_ci(tmp_path, model):
+    entry = scope.MODELS[model]
+    assert entry.get("pr") is False
+    assert not entry.get("nightly") and not entry.get("weekly")
+    assert model not in scope.PR_MODELS
+
+    pkg = entry["packages"][0]
+    models = scope.models_for([{"filename": f"sgl_amd_mono/{pkg}/spec.py"}], tmp_path)
+    assert model not in models
+
+    # `paths all` skips retired models, while explicit `paths <model>` still resolves.
+    all_paths = subprocess.check_output(
+        [sys.executable, str(ROOT / "scripts/ci/models.py"), "paths", "all"],
+        text=True,
+    ).split()
+    model_paths = subprocess.check_output(
+        [sys.executable, str(ROOT / "scripts/ci/models.py"), "paths", model],
+        text=True,
+    ).split()
+    assert model_paths == list(entry["paths"].values())
+    for repo in model_paths:
+        assert repo not in all_paths

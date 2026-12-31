@@ -82,9 +82,18 @@ jobs:
           sparse-checkout: python
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Cache CPU test virtualenv
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv-ci
+          key: cpu-venv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('sglang/python/pyproject.toml') }}-flydsl0.6.0-ty1.5
 
       # CPU torch first, so SGLang's install does not pull a CUDA build. SGLang's own
       # package metadata brings the rest of what its modules import; FlyDSL is AITER's
@@ -95,23 +104,40 @@ jobs:
       # load next to CPU torch (torchvision::nms does not exist), which fails every import
       # of SGLang's arg groups (multimodal/internvl_utils.py imports torchvision): use the
       # CPU builds.
+      # SGLang is installed editable (-e ./sglang/python) so a cached venv immediately
+      # picks up a newer SGLang checkout whenever sglang/python/pyproject.toml is unchanged.
       - name: Install SGLang and the test dependencies
         env:
           SGLANG_BUILD_RUST_EXTS: none
         run: |
-          python -m pip install -q uv
-          uv pip install --system -q torch --index-url https://download.pytorch.org/whl/cpu
-          uv pip install --system -q pytest requests msgspec setuptools setuptools-rust setuptools-scm wheel "flydsl==0.6.0" "ty>=1.5.0,<2"
-          uv pip install --system -q --no-build-isolation --prerelease allow ./sglang/python
-          uv pip uninstall --system flashinfer-python flashinfer-cubin flashinfer-jit-cache nvidia-cutlass-dsl || true
-          uv pip install --system -q --no-deps --reinstall torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
-          uv pip list --system 2>/dev/null | grep -iE "^(torch|torchvision|torchaudio|flydsl|sglang|sgl-kernel|triton|transformers|ty) " || true
+          if [[ "${{ steps.venv-cache.outputs.cache-hit }}" == "true" ]] \
+            && [[ -x .venv-ci/bin/ty ]] \
+            && .venv-ci/bin/python -c 'import pathlib, sglang, torch, flydsl, pytest, xdist; assert pathlib.Path(sglang.__file__).resolve().is_relative_to(pathlib.Path("sglang/python").resolve())' 2>/dev/null; then
+            echo "Reusing cached .venv-ci"
+          else
+            rm -rf .venv-ci
+            python -m pip install -q uv
+            uv venv --python "$(which python3)" .venv-ci
+            uv pip install --python .venv-ci/bin/python -q torch --index-url https://download.pytorch.org/whl/cpu
+            uv pip install --python .venv-ci/bin/python -q pytest pytest-xdist requests msgspec setuptools setuptools-rust setuptools-scm wheel "flydsl==0.6.0" "ty>=1.5.0,<2"
+            uv pip install --python .venv-ci/bin/python -q --no-build-isolation --prerelease allow -e ./sglang/python
+            uv pip uninstall --python .venv-ci/bin/python flashinfer-python flashinfer-cubin flashinfer-jit-cache nvidia-cutlass-dsl || true
+            uv pip install --python .venv-ci/bin/python -q --no-deps --reinstall torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          fi
+          .venv-ci/bin/python -c '
+          import importlib.metadata as m
+          for pkg in ("torch", "torchvision", "torchaudio", "flydsl", "sglang", "sgl-kernel", "triton", "transformers", "ty", "pytest-xdist"):
+              try:
+                  print(f"{pkg} {m.version(pkg)}")
+              except m.PackageNotFoundError:
+                  pass
+          '
           echo "SGLANG_SHA=$(git -C sglang rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
 
       - name: Type-check typed SGLang contracts (ty)
         run: |
           if grep -q '^\[tool\.ty' pr/pyproject.toml; then
-            ty check --project pr --python "$(which python3)" --extra-search-path sglang/python
+            .venv-ci/bin/ty check --project pr --python "$PWD/.venv-ci/bin/python" --extra-search-path sglang/python
           else
             echo "::notice::pr/pyproject.toml predates [tool.ty]; skipping ty check until rebased"
           fi
@@ -120,7 +146,7 @@ jobs:
         shell: bash
         run: |
           [[ -d base ]] || BASE=""
-          python3 harness/scripts/ci/cpu_tests.py --pr pr ${BASE:+--base base} --out results \
+          .venv-ci/bin/python harness/scripts/ci/cpu_tests.py --pr pr ${BASE:+--base base} --out results \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4

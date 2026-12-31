@@ -123,7 +123,7 @@ jobs:
       statuses: write
       actions: read
     outputs:
-      # the model jobs: [{model, checks}]; `common` is a job of its own, before them
+      # the model jobs: [{model, checks}]; `common` runs in parallel with them
       matrix: ${{ steps.scope.outputs.matrix }}
       common_checks: ${{ steps.scope.outputs.common_checks }}
       has_models: ${{ steps.scope.outputs.has_models }}
@@ -229,21 +229,18 @@ jobs:
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             -f description="$(cut -c1-140 <<< "Running: $models")" > /dev/null
 
-  # Two steps, the second starting only once the first passed, so a PR that breaks
-  # something fails without holding both GPU runners for hours.
-  # 1. `common`: unit-tests and the common kernel-tests, on a GPU node. A cluster job that never
-  #    ran (Slurm, the node) is no verdict on the PR: the job fails, and the model
-  #    jobs still run.
+  # `common` and the model jobs start in parallel once `plan` succeeds (CPU Tests
+  # and Lint already run on every push before `run-ci` is added), avoiding a serial
+  # queue barrier before model testing begins.
+  # 1. `common`: unit-tests and the common kernel-tests, on a GPU node.
   common:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     # The name a model's job has: `test (<model>)`.
     name: test (common)
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
-    # Covers Slurm queue wait + 2h Slurm TIME_LIMIT (healthy common runs take 7-15 min).
+    # Covers Slurm queue wait + 2h Slurm TIME_LIMIT (healthy common runs take ~3-5 min).
     timeout-minutes: 180
-    outputs:
-      infra: ${{ steps.infra.outputs.infra }}
     env:
       CI_IMAGE: ${{ needs.plan.outputs.image }}
       CI_PR: ${{ needs.plan.outputs.pr }}
@@ -279,7 +276,7 @@ jobs:
           finished="$(python3 -c 'import json,sys; print(bool(json.load(open(sys.argv[1])).get("finished")))'             "$RESULTS/common/result.json" 2>/dev/null || echo False)"
           if [[ "$LAUNCH" != success && "$finished" != True ]]; then
             echo "infra=true" >> "$GITHUB_OUTPUT"
-            echo "::error::common's cluster job did not run (Slurm, the node, the image), not the PR's tests; the model jobs still run"
+            echo "::error::common's cluster job did not run (Slurm, the node, the image), not the PR's tests"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -308,14 +305,11 @@ jobs:
         run: rm -rf "$RESULTS/common"
 
   # 2. Each model's job: its checks in order (run_model.py); the first that fails
-  #    stops it.
+  #    stops it. Runs in parallel with `common`.
   test:
-    needs: [plan, common]
-    # Only once common passed (or never ran: a cluster failure), and only when the
-    # PR runs a model (an empty matrix is an error).
+    needs: plan
     if: >-
       !cancelled() && needs.plan.result == 'success'
-      && (needs.common.result == 'success' || needs.common.outputs.infra == 'true')
       && needs.plan.outputs.has_models == 'true'
     name: test (${{ matrix.model }})
     # Two runners on a cluster host that submits Slurm jobs (scripts/ci/runner.sh);
@@ -402,19 +396,12 @@ jobs:
           PR: ${{ needs.plan.outputs.pr }}
           SHA: ${{ needs.plan.outputs.pr_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          COMMON: ${{ needs.common.result }}
-          COMMON_INFRA: ${{ needs.common.outputs.infra }}
         run: |
           mkdir -p results
           for d in artifacts/mono-ci-*; do [[ -d "$d" ]] && mv "$d" "results/${d#artifacts/mono-ci-}"; done
           rc=0
-          # the jobs an earlier job's failure kept from starting
-          not_run=""
-          if [[ "$COMMON" != success && "$COMMON_INFRA" != true ]]; then
-            not_run="test (common) did not pass"
-          fi
           python3 harness/scripts/ci/report.py --scope artifacts/scope/scope.json --results results \
-            --run-url "$RUN_URL" --out report.md --not-run "$not_run" \
+            --run-url "$RUN_URL" --out report.md \
             > report.log 2>&1 || rc=$?
           # A crash of report.py itself must still end the pending status.
           if [[ ! -s report.md ]]; then

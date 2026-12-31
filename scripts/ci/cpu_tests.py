@@ -15,6 +15,7 @@ output goes to stderr.
 """
 
 import argparse
+import importlib.util
 import os
 import re
 import subprocess
@@ -23,7 +24,14 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_model import failure_signature, same_failure
+from run_model import (  # noqa: E402
+    _test_id_to_relpath,
+    base_targets_for,
+    failure_signature,
+    same_failure,
+)
+
+__all__ = ["_test_id_to_relpath", "base_targets_for", "main", "run_unit"]
 
 TIMEOUT = 1800
 # a failure that only says this runner lacks AITER or a GPU: `common` runs such a
@@ -34,37 +42,6 @@ NEEDS_GPU = re.compile(
 )
 
 
-def _test_id_to_relpath(root: Path, tid: str) -> str | None:
-    """Map a JUnit testcase id (``test.unit.foo.Cls::bar`` or a file path on
-    collection error) back to its relative ``.py`` path under ``root``."""
-    head = tid.split("::", 1)[0]
-    if head.endswith(".py") and (root / head).is_file():
-        return Path(head).as_posix()
-    parts = head.split(".")
-    for n in range(len(parts), 0, -1):
-        rel = Path(*parts[:n]).with_suffix(".py")
-        if (root / rel).is_file():
-            return rel.as_posix()
-    return None
-
-
-def base_targets_for(pr_root: Path, base_root: Path, failed: list[str]) -> list[str]:
-    """The pytest paths to run on ``base_root`` for ``failed`` test ids.
-
-    Maps each failing test id to its ``.py`` file under ``pr_root`` and returns
-    the subset that exists on ``base_root`` (empty if every failing file is new
-    in the PR). Falls back to ``["test/unit"]`` if any id cannot be mapped, so
-    base failures are never misclassified as new.
-    """
-    mapped: set[str] = set()
-    for tid in failed:
-        rel = _test_id_to_relpath(pr_root, tid)
-        if rel is None:
-            return ["test/unit"]
-        mapped.add(rel)
-    return sorted(rel for rel in mapped if (base_root / rel).is_file())
-
-
 def run_unit(src: Path, xml: Path, targets: list[str] | None = None) -> dict:
     """pytest ``targets`` (default ``["test/unit"]``) of the checkout ``src``:
     counts, and how each failure failed ({test id: signature}); None for the
@@ -72,6 +49,11 @@ def run_unit(src: Path, xml: Path, targets: list[str] | None = None) -> dict:
     before writing it)."""
     xml.unlink(missing_ok=True)
     paths = targets if targets is not None else ["test/unit"]
+    xdist = (
+        ["-n", "auto", "--dist", "worksteal"]
+        if importlib.util.find_spec("xdist") is not None
+        else []
+    )
     try:
         rc = subprocess.run(
             # a file that does not import is one failure; the other files still run
@@ -82,6 +64,7 @@ def run_unit(src: Path, xml: Path, targets: list[str] | None = None) -> dict:
                 "-q",
                 "-rA",
                 "--continue-on-collection-errors",
+                *xdist,
                 f"--junitxml={xml}",
                 *paths,
             ],

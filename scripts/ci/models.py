@@ -90,10 +90,10 @@ def checks_for(
 SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.toml")
 
 # Representative models gated on SHARED_PATHS or >MAX_PACKAGES_MEASURED refactors
-# (instead of fanning out to all 12 PR models on four MI355X nodes): both are
-# nightly models whose checkpoints are cached on every CI node, together covering
-# TP4 + TP8, DSpark verify + MTP/DSA decode, and 11/12 modules under common/.
-CANARY_MODELS = ("deepseek_v41", "glm53")
+# (instead of fanning out to all PR models on four MI355X nodes): both checkpoints
+# are cached on every CI node, together covering TP4 + TP8, DSpark verify + SWA/MLA
+# decode, and every active module under common/ (including common/sglang_types.py).
+CANARY_MODELS = ("deepseek_v41", "ergo")
 
 # A PR whose code changes in more model packages (sgl_amd_mono/<pkg>/) than this (a refactor or an
 # API move across packages) runs them as a shared-code change does: server-speed,
@@ -517,8 +517,9 @@ MODELS = {
     },
     "qwen35_a17b_fp8": {
         "name": "Qwen3.5-397B-A17B (FP8)",
-        # the weekly run only (Saturdays), to keep the nightly's two nodes free
-        "weekly": True,
+        # Deprecated on AgentX (replaced by Qwen3.8-Flash-Next): not in the PR test,
+        # nightly, or weekly run. A dispatch with models=qwen35_a17b_fp8 still runs it.
+        "pr": False,
         # set from the first weekly report
         "baseline": {},
         "packages": ["qwen35_a17b"],
@@ -544,11 +545,9 @@ MODELS = {
     },
     "qwen38_a95b_mxfp4": {
         "name": "Qwen3.8-2.4T-A95B (MXFP4)",
-        # the weekly run only (Saturdays): InferenceX does not benchmark it, so it
-        # is not in the PR test or the nightly. A dispatch with
-        # models=qwen38_a95b_mxfp4 still runs it.
+        # Not benchmarked on AgentX: not in the PR test, nightly, or weekly run. A
+        # dispatch with models=qwen38_a95b_mxfp4 still runs it.
         "pr": False,
-        "weekly": True,
         "packages": ["qwen38_a95b_mxfp4"],
         "archs": ["Qwen3_5MoeForCausalLM", "Qwen3_5ForCausalLMMTP"],
         "tp": 8,
@@ -593,6 +592,9 @@ MODELS = {
     },
     "qwen4_35b_a3b": {
         "name": "Qwen4-35B-A3B (BF16)",
+        # Not benchmarked on AgentX: not in the PR test, nightly, or weekly run. A
+        # dispatch with models=qwen4_35b_a3b still runs it.
+        "pr": False,
         "packages": ["qwen4_35b_a3b", "qwen4_exp"],
         "archs": ["Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"],
         "tp": 1,
@@ -647,9 +649,16 @@ if __name__ == "__main__":
     import sys
 
     # `python3 models.py paths MODEL|all`: the checkpoints (Hugging Face repo IDs) of a
-    # model, or of every model, that the CI nodes can serve
+    # model, or of every active CI model (`all`), that the CI nodes can serve
     if len(sys.argv) == 3 and sys.argv[1] == "paths":
-        served = [m for k, m in MODELS.items() if sys.argv[2] in (k, "all")]
+        if sys.argv[2] == "all":
+            served = [
+                m
+                for m in MODELS.values()
+                if m.get("pr", True) or m.get("nightly") or m.get("weekly")
+            ]
+        else:
+            served = [m for k, m in MODELS.items() if k == sys.argv[2]]
         served = [m["paths"] for m in served if not m.get("blocked")]
         print(*sorted({repo for paths in served for repo in paths.values()}))
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
