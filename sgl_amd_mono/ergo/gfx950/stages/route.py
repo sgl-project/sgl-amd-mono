@@ -15,7 +15,7 @@ from flydsl.expr import gpu, range_constexpr
 from sgl_amd_mono.common.ops import block_excl_scan, butterfly, row_sum, uniform
 from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.ops import ld, sigmoid, traced, wave_max
+from sgl_amd_mono.ergo.gfx950.ops import ld, sigmoid, traced
 from sgl_amd_mono.ergo.gfx950.stages import gemv
 
 E, TOPK = L.EXPERTS, L.TOPK
@@ -96,7 +96,7 @@ def local_route(c):
                 m = ch[0]
                 for i in range_constexpr(1, per):
                     m = fx.max(m, ch[i])
-                m = wave_max(m)
+                m = butterfly(m, (32, 16, 8, 4, 2, 1), fx.max)
                 # the lowest expert holding the max
                 cand = fx.Int32(E)
                 for i in range_constexpr(per - 1, -1, -1):

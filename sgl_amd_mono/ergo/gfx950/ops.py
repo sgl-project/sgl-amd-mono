@@ -4,13 +4,11 @@
 # vllm/models/ergo/amd/mono/ops.py
 """Ergo-specific FlyDSL device helpers (shared primitives live in ``common.ops``)."""
 
-from __future__ import annotations
-
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.compiler.ast_rewriter import ASTRewriter
 
-from sgl_amd_mono.common.ops import butterfly, hw_exp2, hw_rcp, rsrc
+from sgl_amd_mono.common.ops import hw_exp2, hw_rcp, rsrc
 
 LOG2E = 1.4426950408889634
 
@@ -43,18 +41,15 @@ def st(addr, i, value, cm=0, nbytes=None):
     )
 
 
-def _gptr(addr, dtype, n):
-    return fx.inttoptr(
+def gld(addr, dtype=fx.Int32, n=1):
+    """Load ``n`` elements from a per-lane 64-bit byte address (no buffer descriptor)."""
+    ptr = fx.inttoptr(
         fx.PointerType.get(
             dtype.ir_type, fx.AddressSpace.Global, 4 * max(1, n * dtype.width // 32)
         ),
         fx.Int64(addr),
     )
-
-
-def gld(addr, dtype=fx.Int32, n=1):
-    """Load ``n`` elements from a per-lane 64-bit byte address (no buffer descriptor)."""
-    v = fx.generic_load(_gptr(addr, dtype, n), dtype=dtype, count=n)
+    v = fx.generic_load(ptr, dtype=dtype, count=n)
     return fx.Vector(v) if n > 1 else v
 
 
@@ -69,13 +64,8 @@ def lds_st(ptr, value):
     fx.ptr_store(value, ptr)
 
 
-def wave_max(v):
-    """Butterfly wave-64 maximum (preserves exact reduction order for routing)."""
-    return butterfly(v, (32, 16, 8, 4, 2, 1), fx.max)
-
-
 def sigmoid(x):
-    """1 / (1 + exp(-x)) via ``v_exp_f32`` and ``v_rcp_f32``."""
+    """1 / (1 + exp(-x)); underflowing exp maps to 1, overflowing exp to 0."""
     return hw_rcp(fx.Float32(1.0) + hw_exp2(x * fx.Float32(-LOG2E)))
 
 
