@@ -266,8 +266,9 @@ jobs:
     # The name a model's job has: `test (<model>)`.
     name: test (common)
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
-    # Covers Slurm queue wait + 2h Slurm TIME_LIMIT (healthy common runs take ~3-5 min).
-    timeout-minutes: 180
+    # Covers Slurm queue wait on the shared nodes (v3-022/v3-123) + 2h Slurm
+    # TIME_LIMIT (healthy common runs take ~3-5 min; TIME_LIMIT still caps GPU hold).
+    timeout-minutes: 480
     env:
       CI_IMAGE: ${{ needs.plan.outputs.image }}
       CI_PR: ${{ needs.plan.outputs.pr }}
@@ -322,11 +323,12 @@ jobs:
       !cancelled() && needs.plan.result == 'success'
       && needs.plan.outputs.has_models == 'true'
     name: test (${{ matrix.model }})
-    # Two runners on a cluster host that submits Slurm jobs (scripts/ci/runner.sh);
-    # each job takes one of the two CI nodes.
+    # Runners on a cluster host that submits Slurm jobs (scripts/ci/runner.sh);
+    # 8-GPU jobs take a whole node, smaller ones share v3-022/v3-123.
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
-    # Covers Slurm queue wait on the shared nodes + 6h Slurm TIME_LIMIT (8h with run-ci-extra or run-ci-full).
-    timeout-minutes: 600
+    # Covers Slurm queue wait + up to two stages (shared checks + whole-node
+    # server-speed); Slurm TIME_LIMIT still caps each stage's GPU hold at 6h/8h.
+    timeout-minutes: 1200
     strategy:
       fail-fast: false
       matrix:

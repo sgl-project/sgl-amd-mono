@@ -20,6 +20,7 @@ from sgl_amd_mono.common.hip_ext import write_cached_text
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 import cpu_tests
+import report
 import run_model
 
 
@@ -200,20 +201,28 @@ def test_main_skips_base_when_pr_aborted(tmp_path):
     assert calls == [(pr, None)]
 
 
-def _make_run(tmp_path):
+def _make_run(
+    tmp_path,
+    *,
+    model="common",
+    checks="unit-tests",
+    mode="pr",
+    speed="with",
+):
     pr = tmp_path / "pr"
     base = tmp_path / "base"
     out = tmp_path / "out"
     pr.mkdir(exist_ok=True)
     base.mkdir(exist_ok=True)
     args = SimpleNamespace(
-        model="common",
+        model=model,
         pr=str(pr),
         base=str(base),
         out=str(out),
         cache=str(tmp_path / "cache"),
-        checks="unit-tests",
-        mode="pr",
+        checks=checks,
+        mode=mode,
+        speed=speed,
     )
     return run_model.Run(args), pr, base
 
@@ -824,33 +833,7 @@ def test_run_sets_pr_fast_only_for_non_full_pr_mode(tmp_path, mode, ci_full, wan
         assert seen["MONO_CI_PR_FAST"] == want_fast
 
 
-def _make_model_run(
-    tmp_path,
-    *,
-    model="deepseek_v41",
-    checks="kernel-tests,server-speed",
-    mode="pr",
-    speed="with",
-):
-    pr = tmp_path / "pr"
-    base = tmp_path / "base"
-    out = tmp_path / "out"
-    pr.mkdir(exist_ok=True)
-    base.mkdir(exist_ok=True)
-    args = SimpleNamespace(
-        model=model,
-        pr=str(pr),
-        base=str(base),
-        out=str(out),
-        cache=str(tmp_path / "cache"),
-        checks=checks,
-        mode=mode,
-        speed=speed,
-    )
-    return run_model.Run(args), pr, base, out
-
-
-def test_run_speed_later_defers_server_speed_with_exit_75(tmp_path):
+def test_run_speed_later_defers_server_speed_with_exit_75_without_finished(tmp_path):
     pr = tmp_path / "pr"
     base = tmp_path / "base"
     out = tmp_path / "out"
@@ -890,7 +873,7 @@ def test_run_speed_later_defers_server_speed_with_exit_75(tmp_path):
         patch.object(sys, "argv", argv),
         patch.object(run_model.Run, "trust_checkouts"),
         patch.object(run_model.Run, "sh", return_value=0),
-        patch.object(run_model, "versions", return_value={}),
+        patch.object(run_model, "versions", return_value={"ROCm": "10.0"}),
         patch.object(run_model.Run, "model_ready", return_value=None),
         patch.object(run_model.Run, "kernel_tests", fake_kernel_tests),
         patch.object(run_model.Run, "server_speed", fake_server_speed),
@@ -902,13 +885,54 @@ def test_run_speed_later_defers_server_speed_with_exit_75(tmp_path):
     saved = json.loads((out / "result.json").read_text())
     assert saved["checks"]["kernel-tests"]["state"] == "pass"
     assert saved["checks"]["server-speed"]["state"] == run_model.NOT_RUN
+    # Leaving "finished" unset ensures report.py flags a Stage-2 pre-start crash.
+    assert "finished" not in saved
+
+
+def test_run_speed_later_error_skips_stage2_and_stamps_finished(tmp_path):
+    pr = tmp_path / "pr"
+    base = tmp_path / "base"
+    out = tmp_path / "out"
+    pr.mkdir()
+    base.mkdir()
+
+    def crash_after_defer(self):
+        self.speed_later = True
+        raise RuntimeError("boom after defer")
+
+    argv = [
+        "run_model.py",
+        "--model",
+        "deepseek_v41",
+        "--checks",
+        "server-speed",
+        "--mode",
+        "pr",
+        "--speed",
+        "later",
+        "--pr",
+        str(pr),
+        "--base",
+        str(base),
+        "--out",
+        str(out),
+        "--cache",
+        str(tmp_path / "cache"),
+    ]
+    with (
+        patch.dict(os.environ),
+        patch.object(sys, "argv", argv),
+        patch.object(run_model.Run, "run", crash_after_defer),
+    ):
+        run_model.main()  # exits 0 instead of SPEED_LATER
+    saved = json.loads((out / "result.json").read_text())
+    assert "RuntimeError: boom after defer" in saved["error"]
     assert "finished" in saved
 
 
 @pytest.mark.parametrize(
     "model, checks, mode, kernel_state, why, expect_ran, expect_later, expect_speed_state",
     [
-        # Non-[Perf] PR: server-speed is absent -> no Stage-2 job.
         (
             "deepseek_v41",
             "kernel-tests",
@@ -919,7 +943,6 @@ def test_run_speed_later_defers_server_speed_with_exit_75(tmp_path):
             False,
             None,
         ),
-        # PR mode with prior failure: server-speed marked NOT_RUN -> no Stage-2 job.
         (
             "deepseek_v41",
             "kernel-tests,server-speed",
@@ -930,7 +953,6 @@ def test_run_speed_later_defers_server_speed_with_exit_75(tmp_path):
             False,
             run_model.NOT_RUN,
         ),
-        # Nightly runs all checks despite earlier failure -> still defers server-speed.
         (
             "deepseek_v41",
             "kernel-tests,server-speed",
@@ -941,7 +963,6 @@ def test_run_speed_later_defers_server_speed_with_exit_75(tmp_path):
             True,
             run_model.NOT_RUN,
         ),
-        # Model unready (why set): runs server_speed inline (WARN) -> no Stage-2 job.
         (
             "deepseek_v41",
             "server-speed",
@@ -952,7 +973,6 @@ def test_run_speed_later_defers_server_speed_with_exit_75(tmp_path):
             False,
             "warn",
         ),
-        # Model with no concurrency config: runs server_speed inline -> no Stage-2 job.
         (
             "muse_spark",
             "server-speed",
@@ -984,7 +1004,7 @@ def test_run_speed_later_edge_cases(
     expect_speed_state,
 ):
     with patch.dict(os.environ):
-        run, _, _, _ = _make_model_run(
+        run, _, _ = _make_run(
             tmp_path, model=model, checks=checks, mode=mode, speed="later"
         )
         ran: list[str] = []
@@ -1012,62 +1032,88 @@ def test_run_speed_later_edge_cases(
             assert run.result["checks"]["server-speed"]["state"] == expect_speed_state
 
 
-def test_run_speed_only_reloads_stage1_result_and_runs_only_server_speed(tmp_path):
+def test_run_speed_only_main_preserves_stage1_provenance_and_stamps_finished(tmp_path):
+    pr = tmp_path / "pr"
+    base = tmp_path / "base"
     out = tmp_path / "out"
+    pr.mkdir()
+    base.mkdir()
     out.mkdir()
     stage1 = {
         "model": "deepseek_v41",
-        "mode": "pr",
+        "mode": "nightly",
         "checks": {
-            "kernel-tests": {"state": "pass", "detail": "ok", "seconds": 42},
+            "kernel-tests": {"state": "fail", "detail": "boom", "seconds": 42},
             "server-speed": {"state": run_model.NOT_RUN, "detail": "deferred"},
         },
         "name": "DeepSeek-V4.1",
         "image": "rocm/sgl-dev:test",
-        "node": "stage1-node",
+        "node": "crsuse2-m2m-v3-123",
+        "versions": {"ROCm": "10.0-stage1"},
         "pr_sha": "aaa",
         "base_sha": "bbb",
-        "tests": {"kernel-tests": {"passed": 10}},
+        "tests": {"kernel-tests": {"passed": 9, "failed": 1}},
         "kernel_speed": {},
         "perf": {},
         "accuracy": {},
         "routing": {},
-        "finished": "2026-01-01T00:00:00Z",
     }
     (out / "result.json").write_text(json.dumps(stage1))
 
-    with patch.dict(os.environ):
-        run, _, _, _ = _make_model_run(
-            tmp_path,
-            model="deepseek_v41",
-            checks="kernel-tests,server-speed",
-            mode="pr",
-            speed="only",
-        )
-        assert "finished" not in run.result
-        assert run.result["node"] == os.uname().nodename
-        ran: list[str] = []
+    ran: list[str] = []
 
-        def fail_if_called(_why):
-            raise AssertionError("Stage-1 check must not re-run under --speed only")
+    def fail_if_called(self, _why):
+        raise AssertionError("Stage-1 check must not re-run under --speed only")
 
-        def fake_speed(_why):
-            ran.append("server-speed")
-            run.result["perf"]["pr"] = {"1": {"tok_s": 100.0}}
-            return ("pass", "+2%")
+    def fake_speed(self, _why):
+        ran.append("server-speed")
+        self.result["perf"]["pr"] = {"1": {"tok_s": 100.0}}
+        return ("pass", "+2%")
 
-        with (
-            patch.object(run, "trust_checkouts"),
-            patch.object(run, "sh", return_value=0),
-            patch.object(run_model, "versions", return_value={"ROCm": "10.0"}),
-            patch.object(run, "model_ready", return_value=None),
-            patch.object(run, "kernel_tests", fail_if_called),
-            patch.object(run, "server_speed", fake_speed),
-        ):
-            run.run()
-        assert ran == ["server-speed"]
-        assert run.speed_later is False
-        assert run.result["checks"]["kernel-tests"] == stage1["checks"]["kernel-tests"]
-        assert run.result["checks"]["server-speed"]["state"] == "pass"
-        assert run.result["tests"] == stage1["tests"]
-        assert run.result["perf"]["pr"] == {"1": {"tok_s": 100.0}}
+    argv = [
+        "run_model.py",
+        "--model",
+        "deepseek_v41",
+        "--checks",
+        "kernel-tests,server-speed",
+        "--mode",
+        "nightly",
+        "--speed",
+        "only",
+        "--pr",
+        str(pr),
+        "--base",
+        str(base),
+        "--out",
+        str(out),
+        "--cache",
+        str(tmp_path / "cache"),
+    ]
+    with (
+        patch.dict(os.environ),
+        patch.object(sys, "argv", argv),
+        patch.object(run_model.Run, "trust_checkouts"),
+        patch.object(run_model.Run, "sh", return_value=0),
+        patch.object(run_model, "versions", return_value={"ROCm": "10.0-stage2"}),
+        patch.object(run_model.Run, "model_ready", return_value=None),
+        patch.object(run_model.Run, "kernel_tests", fail_if_called),
+        patch.object(run_model.Run, "server_speed", fake_speed),
+    ):
+        run_model.main()
+
+    saved = json.loads((out / "result.json").read_text())
+    assert ran == ["server-speed"]
+    assert saved["checks"]["kernel-tests"] == stage1["checks"]["kernel-tests"]
+    assert saved["checks"]["server-speed"]["state"] == "pass"
+    assert saved["tests"] == stage1["tests"]
+    assert saved["perf"]["pr"] == {"1": {"tok_s": 100.0}}
+    assert saved["node"] == "crsuse2-m2m-v3-123"
+    assert saved["speed_node"] == os.uname().nodename
+    assert saved["versions"] == {"ROCm": "10.0-stage1"}
+    assert saved["speed_versions"] == {"ROCm": "10.0-stage2"}
+    assert "finished" in saved
+
+    # report.job_section displays both nodes when Stage 2 ran on a different host.
+    saved["speed_node"] = "crsuse2-m2m-v3-060"
+    section = report.job_section("deepseek_v41", saved)
+    assert "node v3-123 (speed v3-060)" in section

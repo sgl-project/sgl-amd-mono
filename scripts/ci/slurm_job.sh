@@ -96,7 +96,11 @@ remove_ended() {
             || [[ "$(sacct -n -j "$id" -o State 2>/dev/null </dev/null)" =~ ^\ *(COMPLETED|FAILED|CANCELLED|TIMEOUT|NODE_FAIL|OUT_OF_ME|PREEMPTED|BOOT_FAIL|DEADLINE) ]] \
             || continue
         echo "[mono-ci-job] removing $kind $name"
-        if [[ "$kind" == network ]]; then docker network rm "$name"; else docker rm -f "$name"; fi >/dev/null 2>&1 || true
+        if [[ "$kind" == network ]]; then
+            timeout 20 docker network rm "$name"
+        else
+            timeout 20 docker rm -f "$name"
+        fi >/dev/null 2>&1 || true
     done < <({ docker ps -a --format 'container {{.Names}}'
                docker network ls --format 'network {{.Name}}'; } | grep -E ' sgl-amd-mono-ci-[0-9]+(-dl)?$')
 }
@@ -135,7 +139,7 @@ if [[ -n "$repos" && "$CI_CHECKS" =~ server|download ]]; then
     docker run --rm --name "$NAME-dl" --network host -v "$MODEL_CACHE:/hf-models" \
         --env-file <(printf 'HF_TOKEN=%s\n' "$(tr -d '[:space:]' < "$HF_TOKEN_FILE" 2>/dev/null)") \
         "$CI_IMAGE" python3 -c '
-import os, sys, time, uuid
+import os, sys, uuid
 from huggingface_hub import HfApi, snapshot_download
 missing = False
 for repo in sys.argv[1:]:
@@ -153,7 +157,7 @@ for repo in sys.argv[1:]:
     os.makedirs("/hf-models/.tmp", exist_ok=True)
     # stage outside ready/ so a concurrent `cp -a ready` never sees a vanishing
     # temp entry; os.replace is still atomic on the same filesystem
-    link = f"/hf-models/.tmp/{os.getpid()}.{time.time_ns()}.{uuid.uuid4().hex[:8]}.lnk"
+    link = f"/hf-models/.tmp/{uuid.uuid4().hex}.lnk"
     try:
         os.symlink(os.path.relpath(snap, os.path.dirname(ready)), link)
         os.replace(link, ready)
@@ -168,6 +172,7 @@ fi
 [[ "$CI_CHECKS" == download ]] && exit 0
 # The job's own copy of the links: another job on the node can move them to a newer snapshot.
 mkdir -p "$MODEL_CACHE/ready"
+rm -rf "$WS/ready"
 cp -a "$MODEL_CACHE/ready" "$WS/ready"
 
 # (a network of its own: on the default bridge other jobs' containers could reach it)

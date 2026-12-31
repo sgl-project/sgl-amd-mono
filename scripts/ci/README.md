@@ -453,7 +453,7 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   `SLURM_EXCLUDE` and `WHOLE_NODE_ONLY` lists are the only places that decide which
   nodes the CI uses (they are in this repo, so every change to them is reviewed here);
   nothing else names a node. A node added to the partition later is not excluded until it is
-  added to that list; a node feature or reservation for the CI's nodes would
+  added to `SLURM_EXCLUDE`; a node feature or reservation for the CI's nodes would
   remove that step.
 - GPUs: a job asks for the GPUs its model needs (`job_gpus` in `models.py`). An 8-GPU
   job takes a whole node, whichever of the four is free; a smaller one shares v3-022 or

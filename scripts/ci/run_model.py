@@ -701,10 +701,9 @@ class Run:
             "accuracy": {},
             "routing": {},
         }
-        self.speed_mode = getattr(args, "speed", "with")
-        if self.speed_mode == "only":
+        if args.speed == "only":
             self.result = json.loads((self.out / "result.json").read_text())
-            self.result["node"] = os.uname().nodename  # as the versions
+            self.result["speed_node"] = os.uname().nodename
             self.result.pop("finished", None)
         self.speed_later = False
         self.installed = None  # the checkout install() last installed
@@ -1216,19 +1215,23 @@ class Run:
         # (its dependencies may move a package the versions below name)
         self.sh(f"pip install -q {SGL_EVAL}", "setup")
         try:
-            self.result["versions"] = versions(a.pr, a.base, a.mode)
+            run_versions = versions(a.pr, a.base, a.mode)
         except Exception as e:  # never the job's failure
-            self.result["versions"] = {}
+            run_versions = {}
             self.log(f"Env not read: {type(e).__name__}: {e}")
+        # Preserve Stage-1 provenance in result["versions"]; record Stage-2 separately.
+        self.result["speed_versions" if a.speed == "only" else "versions"] = (
+            run_versions
+        )
         self.log("Env:")
-        for name, value in self.result["versions"].items():
+        for name, value in run_versions.items():
             self.log(f"  {name}: {value}")
         kernel_cache: KernelCache | None = None
         try:
             kernel_cache = setup_kernel_cache(
                 Path(a.cache),
                 self.result["image"],
-                toolchain=self.result["versions"],
+                toolchain=run_versions,
                 log=self.log,
             )
         except OSError as e:
@@ -1253,13 +1256,13 @@ class Run:
             res = self.result["checks"]
             failed = None
             for name in self.checks:
-                if self.speed_mode == "only" and name != "server-speed":
+                if a.speed == "only" and name != "server-speed":
                     continue
                 if failed:
                     res[name] = {"state": NOT_RUN, "detail": f"`{failed}` failed"}
                     continue
                 if (
-                    (self.speed_mode, name) == ("later", "server-speed")
+                    (a.speed, name) == ("later", "server-speed")
                     and self.m.get("concurrency")
                     and not why
                 ):
@@ -1629,9 +1632,10 @@ def main():
         run.result["error"] = f"{type(e).__name__}: {e}"
         run.log(run.result["error"])
     finally:
-        run.result["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if not run.speed_later or "error" in run.result:
+            run.result["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         run.save()
-    if run.speed_later:
+    if run.speed_later and "error" not in run.result:
         sys.exit(SPEED_LATER)
 
 
