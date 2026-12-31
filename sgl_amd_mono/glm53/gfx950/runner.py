@@ -184,10 +184,9 @@ class Glm53Runtime:
         device: torch.device,
         epochs: Optional[Glm53Epochs] = None,
     ):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.common.precompile import run_compiled
 
         from .kernel import build_glm5_monokernel
 
@@ -242,7 +241,7 @@ class Glm53Runtime:
             native_fp4_mfma=key.mxfp4 and key.native_fp4,
             act_fp4=key.mxfp4 and not key.native_fp4,
         )
-        self.dispatch = partial(_run_compiled, self.launch)
+        self.dispatch = partial(run_compiled, self.launch)
         self.peer = PeerBuffer(self.sy["_bytes"], group, rank, key.tp, device)
         self.peer.bytes.zero_()
         # the hand-off mailboxes, uncached as the peer buffer is: a line is read at its

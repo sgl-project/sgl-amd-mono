@@ -326,9 +326,9 @@ _STREAM = object()
 
 
 def _dispatch_directly(monkeypatch) -> list:
-    """Stand AITER's compiled dispatch in for the fake launchers; return the launchers it ran.
+    """Stand compiled dispatch in for the fake launchers; return the launchers it ran.
     Each launch must pass the current stream as its last positional argument."""
-    from aiter.ops.flydsl.kernels import tensor_shim
+    from sgl_amd_mono.common import precompile
 
     dispatched = []
 
@@ -337,13 +337,13 @@ def _dispatch_directly(monkeypatch) -> list:
         dispatched.append(exe)
         exe(*args)
 
-    monkeypatch.setattr(tensor_shim, "_run_compiled", run)
+    monkeypatch.setattr(precompile, "run_compiled", run)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: _STREAM)
     return dispatched
 
 
 def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
-    """_dsa_step runs _pre_o_proj, dispatches dsa_post through _run_compiled, and gates sortv on rows == b."""
+    """_dsa_step runs _pre_o_proj, dispatches dsa_post through run_compiled, and gates sortv on rows == b."""
     layer = _fake_dsa_layer()
     b = 16
     h = torch.randn(b, wide.H, dtype=torch.bfloat16)

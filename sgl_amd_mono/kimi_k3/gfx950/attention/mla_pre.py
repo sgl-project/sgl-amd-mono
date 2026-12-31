@@ -57,7 +57,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -79,6 +78,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.precompile import run_compiled
 from sgl_amd_mono.common.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import Mailbox, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv, wfmt
@@ -805,7 +805,7 @@ def mla_pre_launch(
         assert (
             tuple(t.shape) == shp and t.is_contiguous() and t.dtype == torch.bfloat16
         ), (n, t.shape, t.dtype)
-    _run_compiled(
+    run_compiled(
         build(key),
         prefix.data_ptr(), blocks.data_ptr(), blocks.stride(0), blocks.stride(1),
         w["ares_nw"].data_ptr(), w["ares_qk"].data_ptr(), w["in_nw"].data_ptr(),

@@ -9,13 +9,12 @@ import struct
 
 import msgspec
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.hooks import timeline_enabled
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.common.precompile import compile_only
+from sgl_amd_mono.common.precompile import compile_only, run_compiled
 
 from .attention.index_query import DIM as IQ_DIM
 from .attention.index_query import HEADS as IQ_HEADS
@@ -549,7 +548,7 @@ class DSV41MonoRunner:
                 "pre_out": (pre_out, HC, f32),
             },
         )
-        _run_compiled(
+        run_compiled(
             self.ffn_kernel(M),
             part.data_ptr(),
             residual.data_ptr(),
@@ -668,7 +667,7 @@ class DSV41MonoRunner:
             else (0, 0, 0)
         )
         iw_bits = struct.unpack("<i", struct.pack("<f", w.iw_scale))[0]
-        _run_compiled(
+        run_compiled(
             self.k1_kernel(M, fold, index, iq, tok_par),
             residual.data_ptr(),
             x.data_ptr(),
@@ -784,7 +783,7 @@ class DSV41MonoRunner:
         else:  # unread
             table = (self.klen, self.klen, self.klen, self.no_topk, self.no_topk_lens)
         slot_ptr, *key_ptrs = (t.data_ptr() for t in table)
-        _run_compiled(
+        run_compiled(
             self.k2_kernel(M, compressed, index, tok_par),
             self.q.data_ptr(),
             swa.data_ptr(),

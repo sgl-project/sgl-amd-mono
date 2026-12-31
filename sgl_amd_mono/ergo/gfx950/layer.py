@@ -25,12 +25,12 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
+from sgl_amd_mono.common.precompile import run_compiled
 from sgl_amd_mono.common.stamps import TL_POINTS, mark, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import (
     Mailbox,
@@ -750,8 +750,5 @@ def run_layer(
         )
     missing = set(ABI) - set(vals)
     L.need(not missing, f"missing launch arguments {sorted(missing)}")
-    # A plain JitFunction invocation retraces before looking up the binary
-    # on FlyDSL 0.5.0+. Keep a compiled callable per LayerBuild across layers.
-    _run_compiled(
-        build_layer(key), *[vals[n] for n in ABI], torch.cuda.current_stream()
-    )
+    # Keep a compiled callable per LayerBuild across layers.
+    run_compiled(build_layer(key), *[vals[n] for n in ABI], torch.cuda.current_stream())
