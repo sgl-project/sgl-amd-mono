@@ -174,7 +174,6 @@ class SlotsArNormComm:
     no registration: eager or captured alike. One communicator per stream; the call order must match on all ranks."""
 
     def __init__(self, rank: int, group, device: torch.device):
-        self.rank, self.group, self.device = rank, group, device
         size = (
             residual_kernel.SLOTS4_ONESHOT_BUF_BYTES
             + peer.PREFIX
