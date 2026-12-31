@@ -120,10 +120,11 @@ docker run -d --name "$NAME" \
     --network host --ipc host \
     --device /dev/kfd --device /dev/dri --group-add video \
     --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
-    --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --shm-size 64g --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
     -v "$WS:/ci" -v "$CACHE:/cache" -v "$MONOKERNEL_OFF_REF_SHARED:/cache/monokernel_off_ref:$MONOKERNEL_OFF_REF_MOUNT" \
     -v "$MODEL_CACHE:/hf-models:ro" \
     -e HF_HOME=/cache/hf -e PIP_CACHE_DIR=/cache/pip \
+    -e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e SGLANG_CUDA_COREDUMP_BEFORE_CRASH=0 \
     -e CI_IMAGE="$CI_IMAGE" -e CI_PR_SHA="$CI_PR_SHA" -e CI_BASE_SHA="$CI_BASE_SHA" \
     -e MONO_CI_NUM_EXAMPLES -e MONO_CI_CONCURRENCY -e CI_EXTRA \
     -w /ci "$CI_IMAGE" sleep infinity
