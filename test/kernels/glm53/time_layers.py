@@ -9,7 +9,8 @@ stream from HBM as in a served step). ``--kind full`` is the served step: layer 
 from the step's tokens, the dense layers 1 and 2, layers 3 to 77 in model order and
 the tail (79 launches); ``model`` its MoE layers 3 to 77 (18 indexer and 57 shared
 launches); ``embed`` layer 0 alone and ``head`` the tail alone; ``shared``, ``index``
-and ``dense`` run ``--layers`` launches of one kind; ``nextn_index`` and ``nextn_shared``
+and ``dense`` run ``--layers`` launches of one kind; ``looped`` GLM-5.4's
+(``check_layer.as_glm54``): half of them its first cycle's, half its second's; ``nextn_index`` and ``nextn_shared``
 one NextN launch a step (``check_nextn.py``'s draft layer; the spec serves the first at
 4 to 16 rows, the second at 2 and 4). The rows are those of the served decode
 points at ``--pos``: one request and a pad row at 2 rows (one request without MTP),
@@ -57,6 +58,8 @@ def _model(args, rows: int, rank: int, tp: int, group, device):
         kind, at = args.kind.removeprefix("nextn_"), (positions, requests)
         return cn.Draft(kind, rows, None, rank, tp, group, device, args, rows=at), 1
     kinds = cl.kinds_of(args.kind, LAUNCHES.get(args.kind, args.layers))
+    if args.kind == "looped":
+        cl.as_glm54(args, rows, tp)
     # the spec's builds: a failed wait stops the launch
     head = args.kind in ("full", "head")
     model = cl.Model(
@@ -103,10 +106,11 @@ def _time(args, rows: int, rank: int, tp: int, group, device) -> None:
     median = statistics.median(per_launch)
     medians = [None] * tp
     dist.all_gather_object(medians, (median, clean), group=group)
+    mxfp8 = "mxfp8" if getattr(args, "mxfp8", False) else "fp8"
     if rank == 0:
         print(
             f"TIME kind={args.kind} rows={rows} tp={tp} launches={launches} "
-            f"pos={args.pos} kv={args.kv} experts={'mxfp4' if args.mxfp4 else 'fp8'} "
+            f"pos={args.pos} kv={args.kv} experts={'mxfp4' if args.mxfp4 else mxfp8} "
             f"us_per_launch median={median:.2f} "
             f"min={min(per_launch):.2f} max={max(per_launch):.2f} "
             f"slowest_rank_median={max(m for m, _ in medians):.2f} "
@@ -128,7 +132,7 @@ def main() -> int:
     ap.add_argument(
         "--kind",
         choices=(
-            *("model", "full", "shared", "index", "dense", "embed", "head"),
+            *("model", "full", "shared", "index", "dense", "embed", "head", "looped"),
             *("nextn_index", "nextn_shared"),
         ),
         default="model",

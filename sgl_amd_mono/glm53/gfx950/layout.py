@@ -178,8 +178,11 @@ def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
     return 32 if heads > 2 * WAVES and samples <= 4 else 64
 
 
-def sparse_heads_per_task(samples: int, heads: int) -> int:
-    """At wide TP2, share the cached keys across both halves of the MFMA tile."""
+def sparse_heads_per_task(samples: int, heads: int, all_heads: bool = False) -> int:
+    """At wide TP2, share the cached keys across both halves of the MFMA tile; with
+    ``all_heads``, at TP4 too, whose 16 heads a rank fill the tile."""
+    if all_heads and heads == 2 * WAVES:
+        return heads
     return 2 * WAVES if samples > 4 and heads == 4 * WAVES else WAVES
 
 
@@ -190,6 +193,12 @@ def uv_tiles_per_task(samples: int, heads: int) -> int:
 
 def sample_wave_batches(samples: int) -> int:
     return (samples + WAVES - 1) // WAVES
+
+
+def router_tile(samples: int, merge: bool = False) -> int:
+    """Experts a router task scores for one row; with ``merge``, 16 where tasks of 8
+    would take the grid more than once."""
+    return 16 if merge and samples * N_ROUTER > BLOCKS else ROUTER_TILE
 
 
 def ug_task_rounds(inter: int) -> int:
@@ -263,6 +272,7 @@ def layout(
     head_vocab: int = 0,
     eh_tiles: int = 0,
     act_fp4: bool = False,
+    predict: int = 0,
 ):
     """Return byte offsets for per-rank scratch and symmetric peer buffers.
 
@@ -275,7 +285,8 @@ def layout(
     the partial sums of every K part but a tile's first (``ehp``); with ``tokens``
     the embedding rows go to ``ein`` (as ``xin``). ``head_vocab``: the tail launch's
     buffers instead, the gathered bf16 logits of a ``head_vocab`` vocabulary (two
-    slots)."""
+    slots).  ``predict``: the
+    kernel's option of that name."""
     from sgl_amd_mono.common.guard import FLAG_BYTES
 
     if head_vocab:
@@ -330,6 +341,15 @@ def layout(
         ("ugp", BLOCKS * samples * 2 * UG_TILE * pair_bytes),
         ("xqd", samples * HIDDEN * 4),
     ]
+    if predict:
+        items += [
+            # the router's scores of the pass's input, the experts they name
+            ("pscores", samples * N_EXPERTS * pair_bytes),
+            ("named", 64 * pair_bytes),
+            # the real routing as one CTA found it: a pick's expert and job group, a
+            # pick's weight, the number of groups
+            ("table", (2 * samples * TOP_K + 1) * pair_bytes),
+        ]
     if with_indexer:
         items += [
             ("index_k", samples * INDEX_DIM * pair_bytes),
@@ -392,6 +412,26 @@ def layout(
     return scratch, symmetric
 
 
+def l2_layout(
+    samples: int, output_heads: int, inter: int, splits: int = 0
+) -> dict[str, int]:
+    """Byte offsets in a pass's part of the cached hand-off memory (``l2_handoff``):
+    ``o``, the rows' attention values (bf16); ``xq``, their FFN inputs (FP8); ``mid``, the
+    experts' intermediates (FP8) of each (row, slot); ``sp``, the latent
+    sums (bf16) of each (row, split of ``splits``, head) (``lean``)."""
+    offset, out = 0, {}
+    for name, size in (
+        ("o", samples * output_heads * V_DIM * 2),
+        ("xq", samples * HIDDEN),
+        ("mid", samples * MOE_SLOTS * inter),
+        ("sp", samples * splits * output_heads * KV_LORA * 2),
+    ):
+        out[name] = offset
+        offset += _align(size)
+    out["_bytes"] = offset
+    return out
+
+
 def stage_tasks(
     samples: int,
     heads: int,
@@ -403,11 +443,17 @@ def stage_tasks(
     tokens: bool = False,
     head_rows: int = 0,
     eh_tiles: int = 0,
+    by_expert: bool = False,
+    router_tile: int = ROUTER_TILE,
+    all_heads: bool = False,
+    predict: int = 0,
 ):
     """Return ``(stage name, task count)`` pairs in execution order; with ``tokens``
     led by the embedding rows' push, with ``eh_tiles`` by the NextN entry (each tile's
     K parts, ``eh_parts``). With ``head_rows`` (this rank's LM-head rows) the tail's
-    instead."""
+    instead. ``by_expert``: up to 4 rows, up/gate's tasks an expert, as above 4.
+    ``predict``: up/gate's first rounds take predicted experts (``predicted_experts``),
+    which two further stages name."""
 
     if head_rows:
         return [("lmhead", head_rows // HEAD_TILE), ("gather", BLOCKS)]
@@ -442,7 +488,7 @@ def stage_tasks(
         (
             "split",
             samples
-            * (heads // sparse_heads_per_task(samples, heads))
+            * (heads // sparse_heads_per_task(samples, heads, all_heads))
             * (sparse_attention_topk // sparse_keys_per_task(samples, heads)),
         ),
         (
@@ -450,7 +496,7 @@ def stage_tasks(
             samples * heads * (V_DIM // UV_TILE) // uv_tiles_per_task(samples, heads),
         ),
         ("o", N_ROW_TILES),
-        ("router", samples * N_ROUTER),
+        ("router", samples * N_EXPERTS // router_tile),
         (
             "ug",
             (
@@ -461,17 +507,33 @@ def stage_tasks(
                     BLOCKS,
                     ((MOE_SLOTS * inter // UG_TILE + BLOCKS - 1) // BLOCKS) * BLOCKS,
                 )
-                if samples <= 4
+                if samples <= 4 and not by_expert
                 # above 4 rows: rounds of 8-intermediate tiles of the shared expert
                 # and of up to every row's routed experts
-                else ((samples * TOP_K + 1) * (inter // 8) + BLOCKS - 1)
+                else (
+                    (samples * TOP_K + 1 + predicted_experts(predict, inter))
+                    * (inter // 8)
+                    + BLOCKS
+                    - 1
+                )
                 // BLOCKS
                 * BLOCKS
             ),
         ),
         ("down", HIDDEN // dn_tile(samples, expert_mxfp4)),
     ]
+    if predict:
+        tasks += [
+            ("predict", (samples + 7) // 8 * (N_EXPERTS // ROUTER_TILE)),
+            ("pick", 1),
+        ]
     return tasks
+
+
+def predicted_experts(predict: int, inter: int) -> int:
+    """The experts that ``predict`` rounds of up/gate take beside the shared one: a round
+    has a CTA for each eight intermediates of ``BLOCKS * 8 / inter`` experts."""
+    return predict * (BLOCKS * 8 // inter) - 1 if predict else 0
 
 
 def stage_bases(
@@ -482,6 +544,9 @@ def stage_bases(
     index_max_seq: int = 4096,
     expert_mxfp4: bool = False,
     inter: int = INTER,
+    router_tile: int = ROUTER_TILE,
+    all_heads: bool = False,
+    predict: int = 0,
 ):
     """Return ``{stage name: base CTA}``: task ``t`` of a stage runs on CTA
     ``(base + t) % BLOCKS``."""
@@ -495,6 +560,9 @@ def stage_bases(
             index_max_seq,
             expert_mxfp4,
             inter=inter,
+            router_tile=router_tile,
+            all_heads=all_heads,
+            predict=predict,
         )
     )
     base, acc = {}, 0
@@ -509,6 +577,16 @@ def stage_bases(
     # o from split's first CTA: its tasks fill the split CTAs, free once the
     # attention ends
     base["o"] = base["split"]
+    if predict:
+        # on CTAs that split's last round leaves idle; at 8 rows, where split's tasks
+        # fill the grid, on those o leaves idle, as the choice of the experts
+        past_o = base["o"] + tasks["o"]
+        if samples == 8:
+            base["predict"], base["pick"] = past_o, past_o + tasks["predict"]
+        else:
+            base["predict"], base["pick"] = base["split"] + tasks["split"], past_o
+        base["predict"] %= BLOCKS
+        base["pick"] %= BLOCKS
     # the MoE stages keep the CTAs of a front of whole tiles
     acc = N_QKV_A + ((INDEX_DIM + INDEX_HEADS) // QKV_A_TILE if with_indexer else 0)
     for name in ("q_norm", "q_b", "split", "uk", "uv", "o", "router", "ug", "down"):

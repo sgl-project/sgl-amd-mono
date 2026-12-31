@@ -22,7 +22,14 @@ from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
 from sgl_amd_mono.common.precompile import compile_only
 
 from .config import GLM5_GLOBAL_HEADS, GLM5_GLOBAL_INTER, HIDDEN, KV_LORA, PE_DIM
-from .layout import EH_ARGS, HEAD_TILE, INDEX_DIM, layout
+from .layout import (
+    EH_ARGS,
+    HEAD_TILE,
+    INDEX_DIM,
+    l2_layout,
+    layout,
+    sparse_keys_per_task,
+)
 
 TOPK = 2048
 # SGLang's DSA index cache: 64-token pages of FP8 keys (16 x 16 tiles), then one
@@ -43,7 +50,16 @@ class Glm53Build(msgspec.Struct, frozen=True):
     hnorm(h)); ``head``: the tail, on ``vocab_rows`` LM-head rows a rank;
     ``mxfp4``: the MoE and dense MLPs are MXFP4, not block FP8; ``native_fp4``:
     their rows as MXFP8 on the FP4 MFMA in ATOM's layout (GLM-5.2's checkpoint),
-    else the rows are MXFP4 too (``act_fp4``)."""
+    else the rows are MXFP4 too (``act_fp4``); ``mxfp8``: the experts are MXFP8 in AITER's
+    layout and their rows MXFP8; ``window``: a second pass's layer, which
+    also attends up to that many keys of its own bank (``Glm53Caches.prefix``);
+    ``rope_rows``: ``launch`` gets the rows' own rotary factors, not the tables;
+    ``shared_terms``: the MXFP4 tensors whose sum the shared expert's weights are,
+    experts 256 on;
+    ``share_reads``: at 4 rows, an expert's weights are read once for every row that
+    picked it, as above 4. The kernel's options that leave every value as it is and make
+    a launch faster at some widths (its docstring says how): ``lean``, ``l2_handoff``,
+    ``l2_values``, ``predict``, ``down_ahead``, ``early_down``, ``two_shot``."""
 
     rows: int
     tp: int
@@ -62,6 +78,23 @@ class Glm53Build(msgspec.Struct, frozen=True):
     eh: bool = False
     mxfp4: bool = False
     native_fp4: bool = False
+    mxfp8: bool = False
+    window: int = 0
+    rope_rows: bool = False
+    shared_terms: int = 1
+    share_reads: bool = False
+    l2_handoff: bool = False
+    l2_values: bool = False
+    early_down: int = 0
+    down_ahead: int = 0
+    lean: bool = False
+    two_shot: bool = False
+    predict: int = 0
+
+    @property
+    def native_mx(self) -> bool:
+        """The experts' rows are MXFP8 (the kernel's ``native_fp4_mfma`` form)."""
+        return self.mxfp8 or (self.mxfp4 and self.native_fp4)
 
     @property
     def heads(self) -> int:
@@ -86,7 +119,9 @@ class Glm53Weights(msgspec.Struct, frozen=True):
     ``dense``: a dense layer's MLP as that many expert-shaped slices (copies) in the
     expert tensors, its router tensors unread; a tokens layer's ``w_r`` is this
     rank's embedding rows. ``mxfp4``: the experts (or the dense slices) are MXFP4
-    E2M1 bytes in AITER's (16, 16) layout with ``e8m0_shuffle`` E8M0 codes."""
+    E2M1 bytes in AITER's (16, 16) layout with ``e8m0_shuffle`` E8M0 codes. ``mxfp8``: the
+    experts are MXFP8, E4M3 with an E8M0 a 32 values, gate and up in turn by 16 rows as
+    AITER takes them (its ``shuffle_weight_a16w4``)."""
 
     g_in: torch.Tensor
     g_q: torch.Tensor
@@ -113,15 +148,19 @@ class Glm53Weights(msgspec.Struct, frozen=True):
     keep: tuple = ()
     dense: int = 0
     mxfp4: bool = False
+    mxfp8: bool = False
 
 
 class Glm53Caches(msgspec.Struct, frozen=True):
     """One layer's SGLang caches: the MLA cache [slots, 576] (latent, then rope),
     bf16 or, as SGLang's HIP DSA backends keep it, E4M3 without scales, and, on a
-    layer that runs the indexer, the uint8 index cache [pages, 64, 132]."""
+    layer that runs the indexer, the uint8 index cache [pages, 64, 132]. ``prefix``, on a
+    second pass's layer: the first pass's MLA cache, which the top-k's slots are of; ``kv``
+    is then the second pass's own."""
 
     kv: torch.Tensor
     idx: Optional[torch.Tensor] = None
+    prefix: Optional[torch.Tensor] = None
 
 
 class Glm53EhWeights(msgspec.Struct, frozen=True):
@@ -140,7 +179,9 @@ class Glm53Step(msgspec.Struct, frozen=True):
     int64 positions and MLA slots (-1: a pad row), int32 ``indptr`` [W + 1] (row
     s attends keys indptr[s] ..< indptr[s + 1]), int32 request rows of
     ``page_table`` (SGLang's int32 64-token page table), and the int32 top-k
-    buffer the indexer layers write and the others read."""
+    buffer the indexer layers write and the others read. ``window``, on a second pass's
+    step (whose ``slots`` are its own bank's): int32 [W, window + 1], a row's slots of that
+    bank, its own row's included, then their count."""
 
     positions: torch.Tensor
     slots: torch.Tensor
@@ -148,6 +189,7 @@ class Glm53Step(msgspec.Struct, frozen=True):
     req_ids: torch.Tensor
     page_table: torch.Tensor
     topk: torch.Tensor
+    window: Optional[torch.Tensor] = None
 
 
 class Glm53Epochs:
@@ -197,7 +239,7 @@ class Glm53Runtime:
             key.rows,
             key.heads,
             key.tp,
-            TOPK,
+            TOPK + key.window,
             key.with_indexer,
             key.index_max_seq,
             inter=key.inter,
@@ -205,8 +247,9 @@ class Glm53Runtime:
             tokens=key.tokens,
             head_vocab=key.vocab_rows * key.tp if key.head else 0,
             eh_tiles=key.eh_tiles,
-            native_fp4_mfma=key.mxfp4 and key.native_fp4,
+            native_fp4_mfma=key.native_mx,
             act_fp4=key.mxfp4 and not key.native_fp4,
+            predict=key.predict,
         )
         self.launch = build_glm5_monokernel(
             key.rows,
@@ -236,10 +279,22 @@ class Glm53Runtime:
             vocab_rows=key.vocab_rows,
             tail=key.head,
             eh_entry=key.eh,
-            expert_mxfp4=key.mxfp4,
-            atom_experts=key.mxfp4 and key.native_fp4,
-            native_fp4_mfma=key.mxfp4 and key.native_fp4,
+            expert_mxfp4=key.mxfp4 or key.mxfp8,
+            atom_experts=key.native_mx,
+            native_fp4_mfma=key.native_mx,
+            native_fp8=key.mxfp8,
             act_fp4=key.mxfp4 and not key.native_fp4,
+            window=key.window,
+            rope_rows=key.rope_rows,
+            shared_terms=key.shared_terms,
+            share_reads=key.share_reads,
+            l2_handoff=key.l2_handoff,
+            l2_values=key.l2_values,
+            early_down=key.early_down,
+            down_ahead=key.down_ahead,
+            lean=key.lean,
+            two_shot=key.two_shot,
+            predict=key.predict,
         )
         self.dispatch = partial(run_compiled, self.launch)
         self.peer = PeerBuffer(self.sy["_bytes"], group, rank, key.tp, device)
@@ -249,6 +304,16 @@ class Glm53Runtime:
         # buffer still needs an address (an uncached allocation of 0 bytes has none)
         self._scratch = PeerBuffer(max(self.sc["_bytes"], 256), group, rank, 1, device)
         self.scratch = self._scratch.bytes
+        # every rank's peer buffer, then the cached hand-off memory
+        self.peers = self.peer.addresses
+        if key.l2_handoff or key.lean or key.l2_values:
+            keys = sparse_keys_per_task(key.rows, key.heads)
+            splits = (TOPK + key.window) // keys if key.lean else 0
+            part = l2_layout(key.rows, key.heads, key.inter, splits)["_bytes"]
+            self.l2 = torch.zeros(part, dtype=torch.uint8, device=device)
+            self.peers = torch.cat(
+                (self.peers, self.peers.new_tensor([self.l2.data_ptr()]))
+            )
         self.epoch = (
             torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=device)
             if epochs is None
@@ -324,9 +389,9 @@ class Glm53LayerOp:
                 f"weights with shuffled={weights.shuffled} on a runtime with "
                 f"fp8_shuffled={key.fp8_shuffled}"
             )
-        if weights.mxfp4 != key.mxfp4:
+        if weights.mxfp8 != key.mxfp8:
             raise ValueError(
-                f"weights with mxfp4={weights.mxfp4} on a runtime with mxfp4={key.mxfp4}"
+                f"weights with mxfp8={weights.mxfp8} on a runtime with mxfp8={key.mxfp8}"
             )
         if (eh is not None) != key.eh:
             raise ValueError(
@@ -365,6 +430,15 @@ class Glm53LayerOp:
         or the token ids, and the h rows ``h_prev``, bf16 [rows <= W, HIDDEN], whose
         pad rows are not read); this layer's out (its input plus its attention and
         MLP)."""
+        x_out = self.rt.outs[self.layer % 2]
+        self.rt.dispatch(
+            *self.arguments(h, caches, cos, sin, step, h_prev, x_out),
+            torch.cuda.current_stream(),
+        )
+        return x_out
+
+    def arguments(self, h, caches, cos, sin, step, h_prev, x_out) -> tuple:
+        """The launch's arguments but its stream, checked."""
         rt, w, W = self.rt, self.w, self.rt.width
         if rt.key.tokens:
             _check("token ids", h, (W,), torch.int32)
@@ -399,9 +473,24 @@ class Glm53LayerOp:
                 f"needs the index cache as uint8 [pages, {INDEX_PAGE_TOKENS}, "
                 f"{INDEX_DIM + 4}]"
             )
-        x_out = rt.outs[self.layer % 2]
+        prefix, keys = kv, step.topk
+        if rt.key.window:
+            prefix, keys = caches.prefix, step.window
+            if (
+                prefix is None
+                or prefix.dtype != rt.kv_dtype
+                or prefix.dim() != 2
+                or prefix.stride() != (KV_ROW, 1)
+            ):
+                raise ValueError(
+                    f"needs the first pass's MLA cache as {rt.kv_dtype} [slots, {KV_ROW}]"
+                )
+            _check("window", keys, (W, rt.key.window + 1), torch.int32)
+        if rt.key.rope_rows:
+            _check("cos rows", cos, (W, PE_DIM // 2), torch.bfloat16)
+            _check("sin rows", sin, (W, PE_DIM // 2), torch.bfloat16)
         p = lambda t: t.data_ptr()  # noqa: E731
-        rt.dispatch(
+        return (
             p(h),
             p(x_out),
             # a NextN layer reads its h rows where the others read nothing
@@ -410,7 +499,7 @@ class Glm53LayerOp:
             p(step.slots),
             p(step.indptr),
             p(kv),
-            p(kv),
+            p(prefix),
             p(idx) if rt.key.with_indexer else p(step.topk),
             p(cos),
             p(sin),
@@ -436,18 +525,16 @@ class Glm53LayerOp:
             p(w.s_dn),
             p(rt.scratch),
             rt.peer.local,
-            p(rt.peer.addresses),
+            p(rt.peers),
             p(self.index) if self.index is not None else 0,
             p(rt.epoch),
             p(pt),
             p(step.req_ids),
-            p(step.topk),
+            p(keys),
             rt.rank,
             self.layer,
             pt.stride(0),
-            torch.cuda.current_stream(),
         )
-        return x_out
 
 
 class Glm53HeadWeights(msgspec.Struct, frozen=True):
@@ -511,7 +598,7 @@ class Glm53HeadOp:
             z,
             p(rt.scratch),
             rt.peer.local,
-            p(rt.peer.addresses),
+            p(rt.peers),
             0,
             p(rt.epoch),
             z,

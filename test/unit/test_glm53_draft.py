@@ -242,6 +242,21 @@ def test_a_sampled_draft_decode_runs_the_standard_path(facts):
     assert launched == [("DRAFT_EXTEND_V2", 2), ("DECODE", 2)]
 
 
+def test_glm54_s_draft_takes_sampled_decode_steps():
+    # SGLang captures its greedy draft graph on a batch not marked greedy: both of the
+    # graphs under rejection sampling reach the launches
+    from sgl_amd_mono.glm54.draft import _Draft
+
+    assert _Draft.sampled_decode
+    with mock.patch.object(mtp._Draft, "sampled_decode", True):
+        lm, _, launched = _wrapped(rejection_sampling=True)
+        for greedy in (False, True):
+            fb = _step("DECODE", 2, 2, greedy=greedy)
+            lm.forward(fb.input_ids, "p", fb)
+    assert lm.ran == []
+    assert launched == [("DECODE", 2), ("DECODE", 2)]
+
+
 @pytest.mark.parametrize("fb", REFUSED.values(), ids=REFUSED.keys())
 def test_a_draft_step_the_launches_cannot_read_is_refused_in_capture(fb, caplog):
     lm, _, launched = _wrapped()
@@ -451,6 +466,7 @@ class _Weights(msgspec.Struct, frozen=True):
     shuffled: bool
     index: object = None
     mxfp4: bool = False
+    mxfp8: bool = False
 
 
 class _Runtime:

@@ -874,7 +874,7 @@ def test_model_reasons(tp8):
     bad[9] = _layer(n_experts=256)
     bad[0] = _dense_layer(indexer=False)
     reasons = " | ".join(glm53._model_disable_reasons(_model(bad), GLM53, {}))
-    assert "layer 5: needs block-FP8, MXFP4 or bf16 experts" in reasons
+    assert "layer 5: needs block-FP8, MXFP8, MXFP4 or bf16 experts" in reasons
     assert "layer 9: needs the shared expert fused" in reasons
     # layer 0 runs the indexer: the MoE layers before the first indexer one read its
     # top-k (and layers 1 and 2 recompute it)

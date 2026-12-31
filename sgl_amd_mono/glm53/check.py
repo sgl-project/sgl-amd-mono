@@ -160,7 +160,9 @@ def _regions(L, forward_batch, S: int) -> dict:
     loc = forward_batch.out_cache_loc[:S]
     slots = loc[loc != 0].long()
     kv = pool.get_key_buffer(L.i)
-    regions = {"kv": (kv.view(kv.shape[0], -1), slots)}
+    # GLM-5.4's second pass writes a pool with slots of its own
+    own = getattr(L, "own_slots", None)
+    regions = {"kv": (kv.view(kv.shape[0], -1), slots if own is None else own[:S])}
     if L.w.index is not None:
         regions["index"] = (
             pool.get_index_k_with_scale_buffer(L.i),
@@ -243,7 +245,7 @@ def reference(
         hooks = _f32_routing(L.module.mlp) if f32_routing else ()
     try:
         out, topk = L.module(
-            positions[:S],
+            positions[..., :S],
             hidden,
             forward_batch,
             zero,
@@ -542,7 +544,7 @@ def dense(L, op, ref: dict, out: torch.Tensor, positions: torch.Tensor) -> None:
     f32 gate | up on its own FP8 activations (``dense.mid.rel``), its output (output
     minus FFN input) against the f32 down projection of its own quantized mid
     (``dense.x.rel``), and both its output and SGLang's MLP on the same FFN input
-    (a bf16 MLP: SGLang's FP8 MLP on the launch's copy) against an f32 MLP
+    (a bf16 MLP: SGLang's FP8 MLP on the launch's copy, added in bf16) against an f32 MLP
     (``dense.x_vs_fp32.rel``, ``dense.stock_vs_fp32.rel``; their
     ratio less one is ``dense.excess.rel``). Every rank its shard, summed over the TP
     group. An MXFP4 MLP has no ``dense.mid`` or ``dense.x``: its MXFP4 input and mid
@@ -586,7 +588,9 @@ def dense(L, op, ref: dict, out: torch.Tensor, positions: torch.Tensor) -> None:
     at = len(own) * S
     f32 = both[at : at + S]
     if copied:
-        stock = both[at + S :]
+        # added to the FFN input in bf16, as the launch and SGLang's layer do: where the
+        # MLP's output is small beside its input, that rounding is much of the distance
+        stock = (a.float() + both[at + S :]).to(torch.bfloat16).float() - a.float()
     else:
         stock = mlp(x.to(torch.bfloat16))
         # SGLang fuses the dense MLP's TP reduce into the next residual add and norm

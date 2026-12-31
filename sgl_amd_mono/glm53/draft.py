@@ -58,6 +58,7 @@ from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53 import spec as target
 from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+from sgl_amd_mono.glm53.gfx950.weights import PHYSICAL_EXPERTS
 
 logger = logging.getLogger(__name__)
 
@@ -158,8 +159,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return []
 
 
-def _standard_reasons(model, hf_config) -> list[str]:
-    """Why the draft stays on SGLang's path."""
+def _standard_reasons(model, hf_config, experts: int = PHYSICAL_EXPERTS) -> list[str]:
+    """Why the draft stays on SGLang's path; ``experts``: those in its expert tensors."""
     from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
     from sglang.srt.runtime_context import get_parallel, get_spec
 
@@ -187,10 +188,16 @@ def _standard_reasons(model, hf_config) -> list[str]:
         reasons.append(f"eh_proj is a {type(eh).__name__} ({method})")
     from sgl_amd_mono.glm53.gfx950.weights import experts_reason
 
-    why = experts_reason(model.model.decoder.mlp)
+    why = experts_reason(model.model.decoder.mlp, experts)
     if why is not None:
         reasons.append(f"the NextN experts: {why}")
     return reasons
+
+
+def _layer_weights(decoder, layer_id: int, tp: int, copies: dict):
+    from sgl_amd_mono.glm53.gfx950.weights import layer_weights
+
+    return layer_weights(decoder, layer_id, tp, copies)
 
 
 def _is_capturing() -> bool:
@@ -218,6 +225,19 @@ class _Draft:
     """The NextN launches (per (kind, width)), the tails (per width), their step
     tables, and the draft's forward."""
 
+    # GLM-5.4's draft (``glm54/draft.py``) overrides what precedes ``__init__``
+    name = "glm53_nextn_hip"
+    WIDTHS = target.WIDTHS
+    tp_widths = staticmethod(target.tp_widths)
+    rope_rows = False  # ``Glm53Build.rope_rows``: ``rows`` returns a step's own factors
+    sampled_decode = False  # draft decode steps that sample run the launches too
+    experts = PHYSICAL_EXPERTS  # those in SGLang's expert tensors, the shared one too
+    layer_weights = staticmethod(_layer_weights)
+
+    def rows(self, positions, fb, S: int, W: int):
+        """The step's places in the sequence and the rotary factors its launches read."""
+        return positions, self.cos, self.sin
+
     def __init__(self, lm, layer, ops, heads, epochs, cos, sin, max_position):
         from sglang.srt.runtime_context import get_spec
 
@@ -238,7 +258,7 @@ class _Draft:
         self.check = check_enabled()
         self.fault = os.environ.get(FAULT_ENV, "")
         if self.fault:
-            logger.warning("monokernel %s: test fault %r is on", SPEC.name, self.fault)
+            logger.warning("monokernel %s: test fault %r is on", self.name, self.fault)
         self.seen, self.refused, self.backend_checked = set(), set(), set()
         self.decode_step = 0  # the draft decode steps since the last draft extend
         device = cos.device
@@ -289,7 +309,7 @@ class _Draft:
             # at the next kernel width, if it is built: at TP2 (width 4 only) a
             # 1-request extend of 2 draft tokens is 2 rows, and runs SGLang's path
             if n == R * self.extend_rows and n <= self.max_extend:
-                W = target._width(n)
+                W = target._width(n, self.WIDTHS)
                 if W in self.extend_widths:
                     return "index", W
             return None
@@ -297,7 +317,12 @@ class _Draft:
             # a draft decode that samples its proposal (under rejection sampling, a
             # batch not all greedy) runs SGLang's path
             info = fb.sampling_info
-            if self.rejection_sampling and info is not None and not _all_greedy(info):
+            if (
+                not self.sampled_decode
+                and self.rejection_sampling
+                and info is not None
+                and not _all_greedy(info)
+            ):
                 return None
             return "shared", target._width(n, self.decode_widths)
         return None
@@ -333,7 +358,7 @@ class _Draft:
         if why is None:
             return True
         key = (fb.forward_mode.name, int(fb.batch_size), int(fb.input_ids.shape[0]))
-        msg = f"GLM-5.3 MTP draft step {key}: {why}"
+        msg = f"monokernel {self.name}: MTP draft step {key}: {why}"
         if _is_capturing():
             raise ValueError(msg + ": refusing to capture the standard path")
         if key not in self.refused:
@@ -352,7 +377,7 @@ class _Draft:
         backend = get_attn_backend().decode_attention_backend_str
         if backend not in DRAFT_ATTENTION_BACKENDS:
             raise ValueError(
-                f"monokernel {SPEC.name} needs a draft attention backend "
+                f"monokernel {self.name} needs a draft attention backend "
                 f"in {sorted(DRAFT_ATTENTION_BACKENDS)}, this {mode} step's is "
                 f"{backend!r}"
             )
@@ -405,12 +430,13 @@ class _Draft:
         key = (fb.forward_mode.name, int(fb.batch_size), S)
         if key not in self.seen:
             self.seen.add(key)
-            logger.info("monokernel %s runs the MTP draft step %s", SPEC.name, key)
+            logger.info("monokernel %s runs the MTP draft step %s", self.name, key)
         op = self.ops[kind, W]
         target._Built._bind(L, kv_dtype=op.rt.kv_dtype)
         self._bind_embedding()
         spec_info = fb.spec_info
         st, ids = self.steps[kind, W], self.ids[kind, W]
+        positions, cos, sin = self.rows(positions, fb, S, W)
         tables.step_rows(
             st,
             fb.out_cache_loc,
@@ -434,7 +460,7 @@ class _Draft:
         # the previous draft step's h rows are the tail's output, which this step's
         # tail overwrites
         h_in = h.clone() if checking else None
-        x = op.launch(ids, L.caches, self.cos, self.sin, st, h_prev=h)
+        x = op.launch(ids, L.caches, cos, sin, st, h_prev=h)
         seed_buf = spec_info.dsa_seed_topk_capture
         if kind == "index" and seed_buf is not None:
             tables.write_seed(st, seed_buf, S, self.rows_of[W])
@@ -506,7 +532,7 @@ def _route_draft_steps(model, draft: _Draft) -> None:
     model.forward = forward
 
 
-def _build(model, hf_config, ctx):
+def _build(model, hf_config, ctx, draft_cls=_Draft):
     from sglang.srt.runtime_context import get_model, get_parallel, process_model_config
 
     from sgl_amd_mono.common import guard
@@ -522,15 +548,14 @@ def _build(model, hf_config, ctx):
     from sgl_amd_mono.glm53.gfx950.weights import (
         embedding,
         head_weights,
-        layer_weights,
         rope_tables,
     )
 
-    reasons = _standard_reasons(model, hf_config)
+    reasons = _standard_reasons(model, hf_config, draft_cls.experts)
     if reasons:
         logger.warning(
             "monokernel %s: the MTP draft runs SGLang's path: %s",
-            SPEC.name,
+            draft_cls.name,
             "; ".join(reasons),
         )
         return _Standard(model)
@@ -539,7 +564,7 @@ def _build(model, hf_config, ctx):
     m = model.model
     decoder = m.decoder
     layer_id = decoder.self_attn.attn_mqa.layer_id
-    weights = layer_weights(decoder, layer_id, tp, ctx.copies)
+    weights = draft_cls.layer_weights(decoder, layer_id, tp, ctx.copies)
     rows = HIDDEN // tp
     eh_w = m.eh_proj.weight
     if eh_w.dtype != torch.bfloat16 or tuple(eh_w.shape) != (HIDDEN, 2 * HIDDEN):
@@ -567,19 +592,19 @@ def _build(model, hf_config, ctx):
         )
     max_seq = -(-context_len // INDEX_KEYS_PER_TASK) * INDEX_KEYS_PER_TASK
     kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
-    allowed = target.tp_widths(p.tp_size)
+    allowed = draft_cls.tp_widths(p.tp_size)
     cap = max(allowed)
     # SGLang routes every multiple of the draft tokens. A TP size whose widths are
     # the leading ones extends at any rows up to its cap; one whose widths are not
     # (TP2 builds width 4 alone) extends at its widths only. The target's
     # native_fp4 cap does not apply: the NextN layer's experts are not native_fp4
     # (nextn below)
-    if allowed == tuple(w for w in target.WIDTHS if w <= cap):
+    if allowed == tuple(w for w in draft_cls.WIDTHS if w <= cap):
         extend_rows = [r for r in sorted(ctx.widths) if r <= cap]
     else:
         extend_rows = [w for w in sorted(ctx.widths) if w in allowed]
     # as the target's verify steps: rows that are not a kernel width run at the next one
-    extend_widths = sorted({target._width(r) for r in extend_rows})
+    extend_widths = sorted({target._width(r, draft_cls.WIDTHS) for r in extend_rows})
     # a draft decode step of 5 to 8 rows runs SGLang's path: the NextN shared launch
     # at 8 rows faulted in a kernel check (a process of several launches, not alone)
     decode_widths = [w for w in allowed if w <= 4]
@@ -620,6 +645,8 @@ def _build(model, hf_config, ctx):
             # target is; GLM-5.2 keeps this layer bf16, so mxfp4 is False there.
             mxfp4=weights.mxfp4,
             native_fp4=False,
+            mxfp8=weights.mxfp8,
+            rope_rows=draft_cls.rope_rows,
         )
 
     head = head_weights(model, tp, rank, m.shared_head.norm)
@@ -646,7 +673,7 @@ def _build(model, hf_config, ctx):
     start = len(runtimes) * rank // tp
     for rt in runtimes[start:] + runtimes[:start]:
         rt.precompile()
-    draft = _Draft(
+    draft = draft_cls(
         model, layer, ops, heads, epochs, cos, sin, max_position=context_len - 1
     )
     _route_draft_steps(model, draft)
@@ -654,7 +681,7 @@ def _build(model, hf_config, ctx):
         "monokernel %s: draft extend steps of %s rows and draft decode steps of up "
         "to %d rows run the NextN launches, routed by the spec's wrapper of the "
         "draft's forward; each key logs 'runs the MTP draft step' at its first launch",
-        SPEC.name,
+        draft_cls.name,
         extend_rows or "no",
         max(decode_widths),
     )
@@ -662,7 +689,7 @@ def _build(model, hf_config, ctx):
 
 
 SPEC = MonoSpec(
-    name="glm53_nextn_hip",
+    name=_Draft.name,
     devices={
         "gfx950": DeviceLimits(
             widths=target.ROWS, tp_sizes=target.TP_SIZES, resident_blocks=BLOCKS

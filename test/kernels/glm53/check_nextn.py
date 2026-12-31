@@ -43,6 +43,8 @@ VOCAB = C.VOCAB
 ROWS = {"index": {w: ("v4", "v4p") for w in (4, 8, 12, 16)}, "shared": {}}
 for _w in (2, 4):
     ROWS["shared"][_w] = ("p0", "p1")
+# GLM-5.4's further widths (``--rope-rows``): chains of 2, 6 and 5 rows
+GLM54_ROWS = {2: ("v2", "v2p1"), 6: ("v6", "v6p1"), 10: ("v5", "v5p1")}
 
 
 def rows_of(width: int, rowset: str):
@@ -121,7 +123,8 @@ class Draft:
         mxfp4 = getattr(args, "mxfp4", False)
         if shared is None:
             self.eh, (self.w_eh, self.emb) = eh_weights(rank, tp, device)
-            w = C.layer_weights(78, rank, tp, device, kind, mxfp4)
+            mxfp8 = getattr(args, "mxfp8", False)
+            w = C.layer_weights(78, rank, tp, device, kind, mxfp4, mxfp8=mxfp8)
 
             def build(**kw):
                 key = Glm53Build(
@@ -133,6 +136,7 @@ class Draft:
                     fp8_shuffled=True,
                     kv_fp8=args.kv == "fp8",
                     mxfp4=mxfp4 and not kw.get("head", False),
+                    mxfp8=mxfp8 and not kw.get("head", False),
                     native_fp4=mxfp4
                     and not kw.get("head", False)
                     and getattr(args, "native_fp4", False),
@@ -143,7 +147,10 @@ class Draft:
                 return rt
 
             head_w = C.head_weights(rank, tp, device)
-            nextn_rt = build(eh=True, tokens=True, vocab_rows=VOCAB // tp)
+            own = getattr(args, "rope_rows", False)
+            nextn_rt = build(
+                eh=True, tokens=True, vocab_rows=VOCAB // tp, rope_rows=own
+            )
             plain_rt = build()
             head_rt = build(head=True, vocab_rows=head_w.w_head.shape[0])
             self.shared = _DraftShared(
@@ -168,6 +175,7 @@ class Draft:
             self.shared = shared
 
         self.nextn = Glm53LayerOp(nextn_rt, w, 0, self.eh)
+        self.rotary = C.rotary(nextn_rt.key, positions, self.cos, self.sin)
         self.plain = Glm53LayerOp(plain_rt, w, 0)
         self.head = Glm53HeadOp(head_rt, head_w)
         g = C._gen(19, device)
@@ -190,7 +198,7 @@ class Draft:
     def run_nextn(self):
         self.st.topk.copy_(self.topk0)
         x = self.nextn.launch(
-            self.ids, self.caches, self.cos, self.sin, self.st, h_prev=self.h
+            self.ids, self.caches, *self.rotary, self.st, h_prev=self.h
         )
         return x
 
@@ -427,10 +435,18 @@ def main() -> int:
         "--positions", default="", help="comma-separated live-row positions"
     )
     ap.add_argument("--mxfp4", action="store_true", help="MXFP4 MLPs")
+    ap.add_argument("--mxfp8", action="store_true", help="MXFP8 experts")
     ap.add_argument(
         "--native-fp4", action="store_true", help="MXFP8 x MXFP4 MFMA (with --mxfp4)"
     )
+    ap.add_argument(
+        "--rope-rows",
+        action="store_true",
+        help="the NextN launch on the rows' own rotary factors (GLM-5.4's)",
+    )
     args = ap.parse_args()
+    if args.rope_rows:
+        ROWS["index"].update(GLM54_ROWS)
     kvs = args.kv.split(",")
     if bad := [k for k in kvs if k not in valid_kvs]:
         ap.error(f"invalid --kv {bad}; choices: {valid_kvs}")
