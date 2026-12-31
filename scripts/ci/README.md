@@ -387,8 +387,11 @@ A PR's two statuses fail when a check fails. `unit-tests (CPU)`, its own status:
   it is, often outside the gate list;
 - `server-accuracy`: GSM8K (and GPQA, with `run-ci-extra`) loses significantly with
   the monokernels on: of the questions the on and off runs answer differently, the
-  on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05; or
-  a side has no per-question results to compare;
+  on run gets more wrong, and an exact one-sided McNemar test gives p < 0.05. The
+  job then measures the benchmark once more with the monokernels on, on a new server
+  (`server-accuracy-on-again`), and fails only if that run loses significantly too,
+  or gives no result. A loss the second run does not show is a warning. It also fails
+  when a side has no per-question results to compare;
 - a check raised an error, a check did not run with no failed check before it,
   or the job ended before its checks finished;
 - the PR adds or deletes `.github/CODEOWNERS`, or changes its existing lines (a
