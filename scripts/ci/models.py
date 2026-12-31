@@ -614,6 +614,23 @@ MODELS = {
         "gate_concurrency": [1, 8],
         "tpot_loss": {1: 0.2},
     },
+    "qwen3_8_dense": {
+        "name": "Qwen3.8-27B (MXFP4)",
+        # set from the first weekly report
+        "baseline": {},
+        "packages": ["qwen3_8_dense"],
+        "archs": ["Qwen3_5ForConditionalGeneration"],
+        "tp": 2,
+        "paths": {"QWEN3_8_27B_MODEL_PATH": "amd/Qwen3.8-27B-Quark-AWQ-MXFP4"},
+        "recipe": ("qwen3_8_dense_server", "ARGS"),
+        "kernel_tests": ["test/kernels/test_qwen3_8_dense_kernels.py"],
+        "e2e_tests": ["test/e2e/test_qwen3_8_dense_server.py"],
+        "microbench": [],
+        "evals": TEXT_EVALS,
+        # decode steps of up to 8 rows at TP2
+        "concurrency": [1, 2, 4, 8, 16],
+        "gate_concurrency": [1, 8],
+    },
     "qwen4_35b_a3b": {
         "name": "Qwen4-35B-A3B (BF16)",
         # Not benchmarked on AgentX: not in the PR test, nightly, or weekly run. A
