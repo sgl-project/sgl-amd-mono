@@ -3044,7 +3044,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 ns = n_slots()
                 TPS = LY.GU_PAIRS  # tasks per slot
                 ntask = ns * TPS
-                gw = cta * WAVES + wave
+                gw = LY.wave_major(cta, wave, NCTA)
                 NWV = NCTA * WAVES
                 nloop = _uniform((ntask - gw + NWV - 1) // NWV)
                 for it, _c in range(fx.Int32(0), nloop, 1, init=[fx.Int32(0)]):
@@ -3258,8 +3258,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 gpu.barrier()
                 if const_expr(block_fp8):
                     quantize_moe_rows(MID, S_MID, SG * KT)
-                # wave-level row-group tasks: wave w of CTA jj takes rg = jj * 8 + w + k * cpg * 8 (all of the group's K)
-                jw = jj * WAVES + wave
+                # wave-major row-group tasks: wave w of CTA jj takes rg = w * cpg + jj + k * cpg * WAVES (all K)
+                jw = LY.wave_major(jj, wave, cpg)
                 nrg = live_g.select(
                     (LY.DN_RG - jw + cpg * WAVES - 1) // (cpg * WAVES), fx.Int32(0)
                 )
