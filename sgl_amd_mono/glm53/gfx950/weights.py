@@ -102,11 +102,6 @@ SGLANG_READS = {
     "srt/layers/moe/fused_moe_triton/layer.py|srt/layers/quantization/unquant.py": (
         "_skip_aiter_moe_shuffle",
     ),
-    "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
-        "is_shuffled",
-        "w13_weight_scale",
-        "w2_weight_scale",
-    ),
 }
 
 N_EXPERTS = 256
@@ -312,7 +307,7 @@ def experts_reason(moe) -> Optional[str]:
     """Why the kernel cannot read this MoE's experts in place, or None."""
     experts = getattr(moe, "experts", None)
     w13 = getattr(experts, "w13_weight", None)
-    if w13 is None:
+    if experts is None or w13 is None:
         return "no fused experts (w13_weight)"
     if w13.dtype == torch.uint8:
         # MXFP4: AITER's (16, 16) bytes, e8m0_shuffle'd codes, gate | up apart

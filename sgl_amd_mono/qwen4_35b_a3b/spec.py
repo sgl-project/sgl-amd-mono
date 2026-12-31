@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+from typing import TYPE_CHECKING, cast
 
 import torch
 from sglang.kernels.plugin_kernels.amd.spec import (
@@ -50,6 +51,9 @@ from sgl_amd_mono.qwen4_35b_a3b.config import (
     LAYER_PATTERN,
     MAX_CTX,
 )
+
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +233,7 @@ def _context_reason(context_len) -> list[str]:
     return []
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
+def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
     """What ``SPEC.requires`` cannot state: the nested text config (its shapes and
     layer pattern), the checkpoint's dtype, the GDN state dtypes, the context length,
     and FlyDSL."""
@@ -243,7 +247,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         if getattr(t, k, None) != v
     ]
     layer_types = list(getattr(t, "layer_types", None) or ())
-    pattern = list(LAYER_PATTERN) * (HF_CONFIG["num_hidden_layers"] // 4)
+    pattern = list(LAYER_PATTERN) * (cast(int, HF_CONFIG["num_hidden_layers"]) // 4)
     if layer_types != pattern:
         reasons.append(
             "layer_types: the kernel runs 3 linear-attention layers, then a "

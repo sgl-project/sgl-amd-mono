@@ -552,8 +552,9 @@ def test_an_fp8_launch_binds_only_the_raw_e4m3_mla_cache(dtype, row, bound):
         ({}, False),
         ({"speculative_eagle_topk": 2}, True),
         ({"speculative_num_draft_tokens": 3}, True),
+        ({"speculative_num_steps": None}, True),
     ],
-    ids=["default chain", "tree draft", "draft tokens"],
+    ids=["default chain", "tree draft", "draft tokens", "missing steps"],
 )
 def test_mtp_runs_one_draft_chain(changes, refused):
     cfg = SimpleNamespace(**{**vars(MTP), **changes})

@@ -331,7 +331,13 @@ def test_the_state_dtype_is_the_pool_s_not_the_checkpoint_s(monkeypatch):
 
 @pytest.mark.parametrize(
     "topk, steps, draft, ok",
-    [(1, 3, 4, True), (1, 5, 6, True), (4, 3, 8, False), (1, 3, 3, False)],
+    [
+        (1, 3, 4, True),
+        (1, 5, 6, True),
+        (4, 3, 8, False),
+        (1, 3, 3, False),
+        (1, None, 4, False),
+    ],
 )
 def test_mtp_verifies_one_draft_chain(monkeypatch, topk, steps, draft, ok):
     # a verify request's rows are one chain of draft tokens, each the next position

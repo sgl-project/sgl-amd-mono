@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import msgspec
 import torch
@@ -48,6 +48,12 @@ from sglang.kernels.plugin_kernels.amd.spec import (
 from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53.config import HF_CONFIG
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa_backend import DSAMetadata
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 logger = logging.getLogger(__name__)
 
@@ -104,19 +110,10 @@ def _width(rows: int, widths: tuple = WIDTHS) -> int:
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
-        "page_size",
         "enable_hisparse",
-        "enable_lmcache",
-        "enable_flexkv",
-        "disaggregation_decode_enable_offload_kvcache",
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "speculative_algorithm",
-        "speculative_eagle_topk",
-        "speculative_num_steps",
-        "speculative_num_draft_tokens",
-        "tp_size",
-        "watchdog_timeout",
     ),
     "srt/distributed/parallel_state.py": ("cpu_group",),
     "srt/environ.py": (
@@ -309,7 +306,7 @@ def _quant_reason(quant: dict) -> Optional[str]:
     )
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
+def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
     reasons = [
         f"needs GLM-5.3's {key} = {want!r}, got {getattr(hf_config, key, None)!r}"
         for key, want in HF_CONFIG.items()
@@ -331,6 +328,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     # a verify row sees the keys up to its own position: one draft chain per request
     if cfg.speculative_algorithm is not None and (
         cfg.speculative_eagle_topk != 1
+        or cfg.speculative_num_steps is None
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
@@ -542,6 +540,7 @@ class _Built:
             from sgl_amd_mono.glm53 import check
 
             check.tail(self.lm, h[:S], logits[:S], normed[:S])
+        assert self.epochs is not None
         self.epochs[W].advance()
         clear(forward_batch)
         return normed[:S], logits
@@ -582,7 +581,7 @@ class _Built:
             Glm53Caches,
         )
 
-        pool = get_token_to_kv_pool()
+        pool = cast("DSATokenToKVPool", get_token_to_kv_pool())
         # every launch: the getter waits for HiCache's H2D load of the layer
         kv = pool.get_key_buffer(L.i)
         # a layer that reuses the previous top-k keeps no index cache
@@ -632,7 +631,7 @@ class _Built:
                 ids=self.ids[W],
             )
             # the DSA backend repeats a verify request's page-table row for each row
-            md = get_attn_backend().forward_metadata
+            md = cast("DSAMetadata", get_attn_backend().forward_metadata)
             plan.state["step"] = msgspec.structs.replace(
                 st, page_table=md.real_page_table[:S]
             )

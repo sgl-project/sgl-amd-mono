@@ -210,7 +210,7 @@ class Guard:
             )
 
 
-_CURRENT: list[Guard] = []
+_CURRENT: list[Optional[Guard]] = []
 
 
 @contextlib.contextmanager
