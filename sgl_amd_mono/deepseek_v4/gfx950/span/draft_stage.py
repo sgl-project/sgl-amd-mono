@@ -1,37 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4-Pro's DSpark draft forward at one request a step (6 rows): five launches a stage
-instead of about 32, from the stage launches built for 6 rows and the draft's own
-attention core:
+"""DeepSeek-V4-Pro's DSpark draft forward for the draft blocks of a step's requests (6 rows a request; the
+step's rows are a build parameter, ``DraftStages(..., rows)``): five launches a stage at one request and four
+at two, instead of about 32, from the stage launches built for the step's rows and the draft's own attention
+core:
 
     pending = (0, x4 = repeat(embed(input_ids), 4), post 0, comb I)        # stage 0: no sublayer before
     for each stage:
-      A  = boundary A (stages/mhc_boundary_kernel, 6 rows):   hc_post(pending) + hc_pre(attn) + norm
-      o  = draft_attn (t1/draft_attn.py):                      wq_a / wkv / q_norm / wq_b / RoPE / ring /
+      A  = boundary A (stages/mhc_boundary_kernel):            hc_post(pending) + hc_pre(attn) + norm
+      o  = draft_attn (draft_attn.py):                         wq_a / wkv / q_norm / wq_b / RoPE / ring /
                                                                SWA attention / inverse RoPE / wo_a
-      B  = tail (stages/attn_back_mhc.build_wob_mhc, 6 rows):  wo_b + TP8 sum + hc_post + hc_pre(ffn) + norm
-      f  = FFN (the t1 experts at 6 rows):                     router + experts (+ ug) ; down + TP8 sum
+      B  = tail (stages/attn_back_mhc.build_wob_mhc):          wo_b + TP8 sum + hc_post + hc_pre(ffn) + norm
+      f  = FFN, by the rows (``widths.wide``):
+           one request (the experts built for 6 rows):         router + experts (+ ug) ; down + TP8 sum
+           two requests (draft_ffn.py, one launch):            router + experts + TP8 sum
       pending = (f, B.residual, B.post, B.comb)
     x4 = SGLang's mhc.post(pending)                                         # the sampler reads x4
 
-The embedding is a launch of its own (t1/draft_embed.py).
+The embedding is a launch of its own (draft_embed.py).
 
 stage 0's boundary takes post = 0, comb = I as "no sublayer before": R' = 0 * x + sum_j comb[j][i] R[j]
 is R exactly in fp32. The boundaries round where the stage launch's fused boundary does, not where the
 draft's unfused four steps do (a numerics change, gated on acceptance).
 
 Each piece keeps its own device state, as in the stage launches: the boundary its epoch (no peers), the
-attention core an assembler family state (no peers), the tail an MhcArB (peer buffer + epoch), the FFN
-the device's t1 _ArState (its two launches alternate strictly, every rank issues the same
-sequence).
+attention core an assembler family state (no peers), the tail an MhcArB (peer buffer + epoch), the FFN at one
+request the device's _ArState (its two launches alternate strictly, every rank issues the same sequence) and
+at two its own runtime (peer buffer + epoch: ``draft_ffn.DraftFfn``).
 """
 
 import torch
 
 from sgl_amd_mono.deepseek_v4 import compiled
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import wide
 
-ROWS = 6
 HC = 4
 H = 7168
+# the first number of the stages' MoE (``layer_state.moe_state``: the key of a copy it keeps), by ``wide(rows)``:
+# the stages of one request a step and those of two number theirs apart, so that each keeps its own copies
+MOE_LAYER0 = {False: 1000, True: 2000}
 
 SGLANG_READS = {
     "srt/models/deepseek_v4_dspark.py": ("stages", "stage_id"),
@@ -134,15 +140,21 @@ def _stage_weights(st):
     return bstate, w, wob
 
 
-def ffn_launch(tp: int):
-    """A stage's FFN launches: the t1 layer built for the draft's rows with the router,
-    the experts and the TP sum (the kernel check builds its launch here too)."""
+def ffn_launch(tp: int, rows: int):
+    """The stages' FFN for ``rows`` rows a step, as the stages build it (the kernel check builds its launch here
+    too). One request: the layer built for the draft's rows with the router, the experts and the TP sum, two
+    launches (``ffn_handle``). Two requests: the one launch of the router, the experts and the TP sum
+    (``draft_ffn.py``), compiled once: every stage of a step calls it."""
+    if wide(rows):
+        from sgl_amd_mono.deepseek_v4.gfx950.span import draft_ffn as DF
+
+        return compiled.Launch(DF.build_dffn(rows, False, True, tp))
     from sgl_amd_mono.deepseek_v4.gfx950 import entry
 
     return entry.build_layer(
         entry.LayerKey(
             batch=1,
-            tokens=ROWS,
+            tokens=rows,
             tp=tp,
             hash_route=False,
             stages=("ffn_route", "ffn_experts", "ffn_reduce"),
@@ -151,7 +163,7 @@ def ffn_launch(tp: int):
 
 
 def ffn_handle(ffn, state: dict, meta: dict):
-    """A stage's FFN handle (``ffn.prepare``) with its two launches compiled once each:
+    """A stage's FFN handle at one request a step (``ffn.prepare``) with its two launches compiled once each:
     ``run_ffn`` calls what the handle carries, the layer's own launchers."""
     hf = ffn.prepare(state, meta)
     launch, layout = hf.rug
@@ -161,8 +173,8 @@ def ffn_handle(ffn, state: dict, meta: dict):
 
 
 def ffn_errors(ffn):
-    """The guard's error words of the FFN's sum state (words 3..5, as the other
-    launches'): 0 where none is set; None before ``attach`` made the state."""
+    """The guard's error words of the FFN's sum state at one request a step (words 3..5, as the
+    other launches'): 0 where none is set; None before ``attach`` made the state."""
     ar = getattr(ffn, "_ar", None)
     if ar is None:
         return None
@@ -206,7 +218,7 @@ class DraftTail:
             o.data_ptr(), wob.data_ptr(), wob_s.data_ptr(), mb.peer.local, mb.peer.addresses.data_ptr(), mb.rank,
             residual.data_ptr(), post.data_ptr(), comb.data_ptr(), fn.data_ptr(), sc.data_ptr(), ba.data_ptr(),
             nw.data_ptr(), ro.data_ptr(), xo.data_ptr(), po.data_ptr(), co.data_ptr(), ao.data_ptr(),
-            mb.mbox.data_ptr(), mb.epoch.data_ptr(), mb.stamps.data_ptr(), mb.xrow.data_ptr(),
+            mb.mbox.data_ptr(), mb.epoch.data_ptr(), mb.stamps.data_ptr(),
             stream=torch.cuda.current_stream(),
         )  # fmt: skip
 
@@ -247,12 +259,13 @@ def _everywhere(ok: bool, group) -> bool:
 
 
 class DraftStages:
-    """The three stages' launches on one rank (built collectively: every rank, one order)."""
+    """The three stages' launches for ``rows`` rows a step on one rank (built collectively: every rank, one
+    order)."""
 
-    def __init__(self, model, hf_config, deadline_s, copies, rank, tp, group):
+    def __init__(self, model, hf_config, deadline_s, copies, rank, tp, group, rows):
         from sgl_amd_mono.deepseek_v4.peer_setup import exchanging
 
-        self.model = model
+        self.model, self.rows = model, rows
         # First what a rank can refuse or fail at by itself, all of it: the kernel modules' import, the local
         # checks -- what SGLang's stage would run and the layout of every tensor a launch reads
         # (layer_state.draft_blockers), then the tensors themselves --, every launch that is built without the
@@ -261,10 +274,13 @@ class DraftStages:
         # inside a set-up below
         failed, mine = None, {}
         try:
+            from sgl_amd_mono.deepseek_v4.gfx950.span import draft_attn as DA
             from sgl_amd_mono.deepseek_v4.gfx950.stages import mhc_boundary as MB
-            from sgl_amd_mono.deepseek_v4.gfx950.t1 import draft_attn as DA
-            from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
-            from sgl_amd_mono.deepseek_v4.gfx950.t1.draft_embed import EmbedLaunch
+
+            if wide(rows):
+                from sgl_amd_mono.deepseek_v4.gfx950.span import draft_ffn as DF
+            from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
+            from sgl_amd_mono.deepseek_v4.gfx950.span.draft_embed import EmbedLaunch
             from sgl_amd_mono.deepseek_v4.layer_state import draft_blockers
 
             if len(model.stages) != 3:
@@ -279,19 +295,24 @@ class DraftStages:
                 checked.append(_stage_weights(st))
             dev = model.stages[0].self_attn.wq_a.weight.device
             self.dev = dev
-            self.bnd = MB.MhcBoundary(ROWS, dev, deadline_s=deadline_s)
-            self.da = DA.build_dattn(DA.DattnCfg(rows=ROWS))
+            self.bnd = MB.MhcBoundary(rows, dev, deadline_s=deadline_s)
+            self.da = DA.build_dattn(DA.DattnCfg(rows=rows))
             self.fs = LR.FamilyState(
                 dev, [self.da.plan], rank=0, tp=1, peers=False, deadline_s=deadline_s
             )
-            self.ffn = ffn_launch(tp)
+            if wide(rows):
+                # the FFN's launch, built without the peers (its runtime, with the peer buffer, is a set-up below)
+                self.ffn, self.ffn_k = None, ffn_launch(tp, rows)
+            else:
+                self.ffn = ffn_launch(tp, rows)
             # the two launches that sum over the ranks, as far as a rank makes them alone
-            self.embed = EmbedLaunch(model, dev, ROWS)
-            self.tail = DraftTail(ROWS, tp)
+            self.embed = EmbedLaunch(model, dev, rows)
+            self.tail = DraftTail(rows, tp)
             self.precompile()
-            # the FFN's launches too, on the geometry its peer buffer will have (the row class and the TP size
-            # give it): its attach below makes that buffer and compiles nothing
-            self.ffn.precompile(tp)
+            if not wide(rows):
+                # the FFN's launches too, on the geometry its peer buffer will have (the row class and the TP
+                # size give it): its attach below makes that buffer and compiles nothing
+                self.ffn.precompile(tp)
             self._buffers(dev)
             local = [
                 self._stage(i, st, checked[i], mine, rank)
@@ -306,33 +327,54 @@ class DraftStages:
         # ... then the three set-ups that exchange with the other ranks (a peer buffer each), one after the
         # other in one order. No vote can be taken inside one -- the other ranks are in its next collective
         # --, so a rank's failure there is raised as it is and the server stops (peer_setup.exchanging); a
-        # handshake the peer buffer itself refuses is refused on every rank together. The FFN's attach
-        # compiles nothing (its launches were compiled above, before the vote): it makes the peer buffer and
-        # holds its geometry to the one the down launch was built on
+        # handshake the peer buffer itself refuses is refused on every rank together. The FFN's set-up, at one
+        # request: its attach compiles nothing (its launches were compiled above, before the vote): it makes the
+        # peer buffer and holds its geometry to the one the down launch was built on. At two: its runtime
+        # allocates its scratch and its outputs inside its set-up, after the peers' exchange
         with exchanging("the draft embedding's peer set-up"):
             self.embed.exchange(rank, tp, group, deadline_s)
         with exchanging("the draft tail's peer set-up"):
             self.tail.exchange(dev, rank, tp, group, deadline_s)
         with exchanging("the draft FFN's peer set-up"):
-            self.ffn.attach(
-                tp_rank=rank, tp_size=tp, group=group, device=dev, deadline_s=deadline_s
-            )
-        # ... and, the last exchange done, a stage's FFN handle (its down launch is the attached one's). A
-        # rank that fails here has left no exchange unfinished: every rank's next collective is the
-        # agreement of the build (draft_host.build)
-        self.st = [
-            {**stage, "hf": ffn_handle(self.ffn, state, meta)}
-            for stage, state, meta in local
-        ]
+            if wide(rows):
+                self.ffn = DF.DraftFfn(
+                    [tensors for _, tensors in local],
+                    dev,
+                    rank,
+                    tp,
+                    group,
+                    deadline_s,
+                    rows,
+                    launch=self.ffn_k,
+                )
+            else:
+                self.ffn.attach(
+                    tp_rank=rank,
+                    tp_size=tp,
+                    group=group,
+                    device=dev,
+                    deadline_s=deadline_s,
+                )
+        if wide(rows):
+            self.st = [stage for stage, _ in local]
+        else:
+            # ... and, the last exchange done, a stage's FFN handle (its down launch is the attached one's). A
+            # rank that fails here has left no exchange unfinished: every rank's next collective is the
+            # agreement of the build (draft_host.build)
+            self.st = [
+                {**stage, "hf": ffn_handle(self.ffn, state, meta)}
+                for stage, state, meta in local
+            ]
         # the caller hears of the stages' copies once the stages are built, and the host's build registers
         # them once the ranks agreed on the stages (draft_host.build): stages that are refused keep none
         copies.update(mine)
         self.launches = 0
 
     def _stage(self, i, st, checked, copies, rank):
-        """Stage ``i`` as a step reads it, but for the FFN's handle: (the boundaries' handle and the stage's
-        tensors, the MoE's state, its facts). A rank's own work; ``copies`` takes what is no tensor of
-        SGLang's stage."""
+        """Stage ``i`` as a step reads it, and its MoE for the FFN. One request: (the boundaries' handle and the
+        stage's tensors, the MoE's state, its facts), for the FFN's handle. Two: (the boundaries' handle and the
+        stage's tensors, the MoE's tensors as the FFN launch reads them). A rank's own work; ``copies`` takes
+        what is no tensor of SGLang's stage."""
         from sgl_amd_mono.deepseek_v4.layer_state import moe_state
 
         bstate, w, wob = checked
@@ -357,7 +399,12 @@ class DraftStages:
             _own(st),
             {**w, **{f"boundary B {n}": t for n, t in zip(names, wB)}},
         )
-        state, meta = moe_state(st.mlp, layer=1000 + i, rank=rank, copies=copies)
+        state, meta = moe_state(
+            st.mlp,
+            layer=MOE_LAYER0[wide(self.rows)] + i,
+            rank=rank,
+            copies=copies,
+        )
         stage = {
             "hb": self.bnd.prepare(bstate),
             "w": w,
@@ -365,11 +412,17 @@ class DraftStages:
             "wB": wB,
             "layer_id": int(st.self_attn.layer_id),
         }
+        if wide(self.rows):
+            from sgl_amd_mono.deepseek_v4.gfx950.span import draft_ffn as DF
+
+            # the stage's MoE as the FFN launch reads it, checked
+            return stage, DF.stage_tensors(state)
         return stage, state, meta
 
     def _buffers(self, dev):
-        """What a step's launches write, allocated once (a rank's own work)."""
-        S = ROWS
+        """What a step's launches write, allocated once (a rank's own work; the one FFN launch's outputs are
+        its runtime's)."""
+        S = self.rows
         z = lambda *s, dt=torch.bfloat16: torch.zeros(*s, dtype=dt, device=dev)  # noqa: E731
         # boundary A's "nothing before" inputs (stage 0)
         self.zero_x = z(S, H)
@@ -382,7 +435,7 @@ class DraftStages:
         # the attention core's buffers
         self.qlora, self.kv = z(S, 1536), z(S, 512)
         self.q, self.o, self.woa = z(S, 8192), z(S, 8192), z(S, 2048)
-        # the tail's and the FFN's outputs, per stage (a later stage's boundary reads the earlier's)
+        # the tail's outputs, per stage (a later stage's boundary reads the earlier's)
         self.B = [
             (
                 z(S, HC, H),
@@ -393,7 +446,9 @@ class DraftStages:
             )
             for _ in range(3)
         ]
-        self.f = [z(S, H) for _ in range(3)]
+        if not wide(S):
+            # ... and the FFN's, where its two launches write them
+            self.f = [z(S, H) for _ in range(3)]
 
     def precompile(self):
         """Every launch this runner builds without the peers compiled now, on every rank (FlyDSL's compile-only
@@ -405,8 +460,10 @@ class DraftStages:
         for k in self.bnd.kernels().values():
             compile_only(k)
         compile_only(self.tail.k)
-        # the embedding launch compiled itself where it was built; the FFN compiles its own (its precompile,
-        # the build's next call: it takes the TP size)
+        if wide(self.rows):
+            compile_only(self.ffn_k)
+        # the embedding launch compiled itself where it was built; at one request the FFN compiles its own (its
+        # precompile, the build's next call: it takes the TP size)
 
     def resolve(self) -> None:
         """What the stages can decide at their first routed step alone, agreed by the ranks before any launch of
@@ -466,8 +523,8 @@ class DraftStages:
         }
 
     def forward(self, input_ids, positions, forward_batch):
-        """The draft model's forward for a 6-row block: returns x4 [6, 4, 7168] bf16 (the hidden
-        states the sampler reads)."""
+        """The draft model's forward for the step's blocks of 6 rows: returns x4 [rows, 4, 7168] bf16 (the
+        hidden states the sampler reads)."""
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.models.deepseek_v4_mhc import (
             post,  # SGLang's hc_post (its TileLang kernel on the recipe's server)
@@ -479,9 +536,9 @@ class DraftStages:
         )  # rebuilt every step: read at call time
         idx, ptr = u.swa_indices, u.swa_indptr
         loc = (
-            u.swa_loc[:ROWS].to(torch.int32)
+            u.swa_loc[: self.rows].to(torch.int32)
             if u.swa_loc.dtype != torch.int32
-            else u.swa_loc[:ROWS]
+            else u.swa_loc[: self.rows]
         )
         pool = be.token_to_kv_pool
         x4 = self.embed(input_ids)
@@ -495,8 +552,12 @@ class DraftStages:
             self.tail.run(
                 self.woa, s["wob"][0], s["wob"][1], ra, pa, ca, s["wB"], self.B[i]
             )
-            self.ffn.run_ffn(s["hf"], xb.contiguous(), None, self.f[i])
-            pend = (self.f[i], rb, pb, cb)
+            if wide(self.rows):
+                f = self.ffn.run(i, xb, input_ids)
+            else:
+                f = self.f[i]
+                self.ffn.run_ffn(s["hf"], xb.contiguous(), None, f)
+            pend = (f, rb, pb, cb)
         self.launches += 1
         return post(self.model.stages[-1].hc_cfg, pend[0], pend[1], pend[2], pend[3])
 
@@ -507,7 +568,11 @@ class DraftStages:
             "boundary": self.bnd.errors(),
             "tail": self.tail.errors(),
         }
-        ffn = ffn_errors(self.ffn)
-        if ffn is not None:
-            out["ffn"] = ffn
+        if wide(self.rows):
+            w = self.ffn.errors()
+            out["ffn"] = int(w[0] or w[1] or w[2])
+        else:
+            ffn = ffn_errors(self.ffn)
+            if ffn is not None:
+                out["ffn"] = ffn
         return out

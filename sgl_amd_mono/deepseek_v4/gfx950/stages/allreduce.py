@@ -143,7 +143,7 @@ def sum_octs(octs):
 
 
 # ---------------------------------------------------------------- the stage API (two-shot, sentinel)
-# For the FFN templates: ``c`` carries ``S``, ``tid``, ``rank``, ``tp`` (8), ``peer(p)`` and
+# For the FFN launches: ``c`` carries ``S``, ``tid``, ``rank``, ``tp`` (8), ``peer(p)`` and
 # ``own`` (this parity's peer buffer bases, Int64) and ``sent_off`` (the sentinel
 # regions' byte offset in a parity half, filled with SENT when the buffer was made;
 # ``sent_bytes(S_max, 8)`` bytes). A down task that owns 32-column tile ``tile``

@@ -119,6 +119,7 @@
 [2026-12-19 13:40:21 TP5 PID27006] monokernel deepseek_v4_hip on gfx950 runs target_verify steps of batch size [1] x 7 tokens (1 of 8 captured decode graphs); every other step runs the standard path
 [2026-12-19 13:40:21 TP4 PID27005] monokernel deepseek_v4_hip on gfx950 runs target_verify steps of batch size [1] x 7 tokens (1 of 8 captured decode graphs); every other step runs the standard path
 [2026-12-19 13:40:24 TP0 PID27001] DSpark draft: the sampled Markov block in one launch at batch sizes [1]
+[2026-12-19 13:40:24 TP0 PID27001] DSpark draft proposal (sampling) folded into the draft cuda graph; the NVIDIA megakernel may run it.
 [2026-12-19 13:40:31 TP0 PID27001] DSV4 verify metadata: the draft graph of 8 requests is SGLang's build by design (batch 8 > 1)
 [2026-12-19 13:40:31 TP2 PID27003] DSV4 verify metadata: the draft graph of 8 requests is SGLang's build by design (batch 8 > 1)
 [2026-12-19 13:40:31 TP5 PID27006] DSV4 verify metadata: the draft graph of 8 requests is SGLang's build by design (batch 8 > 1)

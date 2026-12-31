@@ -2,8 +2,8 @@
 glue's own build: every span key the glue asks for at one request a step is built, prepared on a layer state
 by SGLang's names (the served shapes and dtypes, values zero) and run on the step's inputs as ``LayerForward``
 hands them, with the launch replaced by a recorder: every kernel parameter bound, the outputs the glue reads
-after the span present. No GPU, nothing compiled. Skipped without FlyDSL; the template's package needs AITER to
-import."""
+after the span present. No GPU, nothing compiled. Skipped without FlyDSL; the template's kernel modules need
+AITER to import."""
 
 from types import SimpleNamespace as NS
 
@@ -14,7 +14,7 @@ pytest.importorskip("flydsl")
 
 from sgl_amd_mono.deepseek_v4 import layer_launch as ll  # noqa: E402
 from sgl_amd_mono.deepseek_v4 import span_host as SH  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA  # noqa: E402
 
 H, HC = 7168, 4
 # the family runtime's own arguments of a launch
@@ -112,7 +112,7 @@ def keys():
 
 def test_the_template_refuses_a_span_over_sglangs_segments():
     # SGLang's indexer and sparse attention run between a layer's two launches: no launch covers them
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import layer_host
+    from sgl_amd_mono.deepseek_v4.gfx950.span import layer_host
 
     for span in ((10, 79), (10, 109)):
         key = NS(batch=1, preset="whole", ratio=4, tokens=7, tp=8, hash_route=False, first=False,
@@ -317,8 +317,8 @@ def test_the_drafts_table_holds_the_tensors_its_launches_are_handed():
     the tail of a stage is the draft's table less the MoE, tensor for tensor; the FFN
     launch's ``prepare`` takes the MoE's by the names the table holds."""
     from sgl_amd_mono.deepseek_v4 import layer_state as ls
-    from sgl_amd_mono.deepseek_v4.gfx950 import t1
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import draft_stage
+    from sgl_amd_mono.deepseek_v4.gfx950 import span
+    from sgl_amd_mono.deepseek_v4.gfx950.span import draft_stage
 
     stage, held = _draft_stage()
     assert ls._layout_differs(stage, {n: ls.DRAFT_TENSORS[n] for n in held}) == []
@@ -330,8 +330,8 @@ def test_the_drafts_table_holds_the_tensors_its_launches_are_handed():
         f"{len(handed - set(table))} tensors not in the table"
     ]
     moe = {n[len("mlp.") :] for n in ls.DRAFT_TENSORS if n.startswith("mlp.")}
-    names = (t1.W13, t1.W13_S, t1.W2, t1.W2_S)
-    assert moe == {f"experts.{n}" for n in names} | {t1.GATE_W, t1.GATE_BIAS}
+    names = (span.W13, span.W13_S, span.W2, span.W2_S)
+    assert moe == {f"experts.{n}" for n in names} | {span.GATE_W, span.GATE_BIAS}
     # a tensor of another layout than the table's is not handed on: the stage keeps
     # SGLang's forward (``draft_blockers`` says so before any kernel is built)
     stage.self_attn.wkv.weight.is_shuffled = False

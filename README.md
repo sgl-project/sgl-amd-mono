@@ -46,7 +46,7 @@ on request.
 ## Installation
 
 Use SGLang's ROCm image (`rocm/sgl-dev:v1.0.1-rocm10-mi35x-20261230` or newer),
-which provides SGLang, FlyDSL and AITER. The package needs an SGLang with the
+which provides SGLang, FlyDSL (>= 0.6.0) and AITER. The package needs an SGLang with the
 monokernel plugin interface (`sglang.kernels.plugin_kernels.amd`) and
 `sgl-project/sglang#63026` (preserves exact `cuda_graph_bs` sizes under
 `--disable-cuda-graph-padding`, e.g. for Kimi-K3.1); the DeepSeek-V4.1-Flash

@@ -228,10 +228,10 @@ class Placement:
     base: object = "chain"
 
 
-# ---------------------------------------------------------------- the build key (batch 1)
+# ---------------------------------------------------------------- the build key
 @dataclass(frozen=True)
 class BuildKey:
-    """A batch-1 layer build's compile-time constants (what the group factories read)."""
+    """A layer build's compile-time constants (what the group factories read); ``rows``: its row count."""
 
     batch: int = 1
     tokens: int = 7  # rows a request (6 drafts + 1)
@@ -255,8 +255,8 @@ _FACTORIES: list = []
 
 
 def register(lo: int, hi: int, factory: Callable) -> None:
-    """A module's groups for orders lo .. hi: ``factory(key) -> list[Group]`` (key: the build's
-    LayerKey). The assembler keeps the groups whose order is in the span."""
+    """A module's groups for orders lo .. hi: ``factory(key) -> list[Group]`` (key: the build's ``BuildKey``;
+    the groups of its row count). The assembler keeps the groups whose order is in the span."""
     _FACTORIES.append((int(lo), int(hi), factory))
 
 
@@ -465,7 +465,7 @@ def peer_table(groups) -> dict:
 
 
 def family_keys(key) -> list:
-    """The batch-1 builds that share one FamilyState with ``key``'s (the 61 layers' variants)."""
+    """The builds that share one FamilyState with ``key``'s, at its row count (the 61 layers' variants)."""
     ks = []
     for ratio in (128, 4):
         for hr in (False, True):

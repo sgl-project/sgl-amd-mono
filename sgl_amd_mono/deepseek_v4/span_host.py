@@ -31,7 +31,8 @@ from dataclasses import dataclass, field
 
 import torch
 
-# group name -> binder (the group modules register theirs at import)
+# group name -> binder (the group modules register theirs, once: a binder is handed the
+# key at every call, and serves every row count its group is built for)
 BINDERS: dict = {}
 # (span, batch, timeline) -> the hosts of that family built in this process, in build order
 FAMILIES: dict = {}
@@ -53,19 +54,21 @@ def register_binder(group_name: str, binder) -> None:
     BINDERS[group_name] = binder
 
 
-# the layer assembler's modules (each template holds its own copy of them)
+# the layer assembler's modules, in the template's package
 ASSEMBLER = ("assembler", "span_plan", "span_runtime")
 
 
 def register_groups(package: str, modules, registered: list) -> None:
     """Import the group modules of a template (``<package>.<module>``) and call their
-    ``register()`` (groups into the assembler's registry, binders here), once;
-    ``registered`` keeps their names."""
+    ``register()`` (groups into the assembler's registry, binders here), each once a
+    process: ``registered`` keeps the names of those done, in the order they were, and
+    a later call registers what it names beyond them (a row count's arrangement may
+    use a part of the modules: whichever is built first, each registers once)."""
     import importlib
 
-    if registered:
-        return
     for name in modules:
+        if name in registered:
+            continue
         module = importlib.import_module(f"{package}.{name}")
         register = getattr(module, "register", None)
         if register is not None:
@@ -191,8 +194,8 @@ class SpanHost:
         self.pmap = {(grp, local): pname for pname, _, grp, local in plan.params}
         self.pnames = {p[0] for p in plan.params}
         self.reduces = any(getattr(g, "peer_bytes", 0) for g in self.groups)
-        # one family a span and batch (and timeline build): a template lays the family's
-        # regions out for its own variants, and no two families share a state
+        # one family a span and batch (and timeline build): the family's regions are laid
+        # out for its own variants at its own row count, and no two families share a state
         self.family = (self.span, int(key.batch), bool(key.timeline))
         FAMILIES.setdefault(self.family, []).append(self)
         self.state = None

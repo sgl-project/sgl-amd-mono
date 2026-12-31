@@ -38,18 +38,15 @@ ALLOWED_SHARED_READS = frozenset(
         "SGLANG_AMD_MONO_CHECK",
         "SGLANG_AMD_MONO_FAULT_INJECT",
         "SGLANG_AMD_MONO_TIMELINE",
-        "SGLANG_AMD_MONO_ROCM_LLVM",
         "FLYDSL_RUNTIME_CACHE_DIR",
     }
 )
 
-# Approved common/ runtime env mutations (toolchain/cache/compile-only wrappers).
+# Approved common/ runtime env mutations (toolchain/cache wrappers).
 ALLOWED_COMMON_WRITES: dict[str, frozenset[str]] = {
     "sgl_amd_mono/common/arch.py": frozenset({"LLVM_GFX1250_ANY_XNACK_CODEGEN"}),
     "sgl_amd_mono/common/cache.py": frozenset({"FLYDSL_RUNTIME_CACHE_DIR"}),
     "sgl_amd_mono/common/hip_ext.py": frozenset({"PYTORCH_ROCM_ARCH"}),
-    "sgl_amd_mono/common/precompile.py": frozenset({"COMPILE_ONLY"}),
-    "sgl_amd_mono/common/rocm_codegen.py": frozenset({"FLYDSL_COMPILE_LLVM_DIR"}),
 }
 
 _ENVIRON_MUTATORS = frozenset({"setdefault", "pop", "update", "clear", "popitem"})

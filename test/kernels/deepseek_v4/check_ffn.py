@@ -1,6 +1,6 @@
 """Check the DeepSeek-V4-Pro ``ffn_experts`` launches against SGLang's experts on gfx950.
 
-The launch is the t1 template's experts alone (``gfx950/t1``: the routed experts and the fused shared
+The launch is the span template's experts alone (``gfx950/span``: the routed experts and the fused shared
 expert on a given top-k, a rank's partial sum), whose bodies the post span and the draft's FFN launch run.
 The reference is ``aiter.fused_moe`` as a DeepSeek-V4-Pro server calls it, on the same GPU. Each rank
 checks, on its own GPU, at one request a step (7 rows):

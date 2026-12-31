@@ -4,8 +4,8 @@
 Device side, the pieces of the stage launches put together once:
 - the launch epoch read once a workgroup: thread 0 of each CTA reads it once, device
   coherent, as the CTA's first global load, hands it over in LDS after a barrier
-  (``t1/experts.py: launch_epoch``); it moves on by an arrival counter, the last CTA
-  to arrive writes epoch + 1 (``t1/experts.py: epoch_arrive``);
+  (``experts.py: launch_epoch``); it moves on by an arrival counter, the last CTA
+  to arrive writes epoch + 1 (``experts.py: epoch_arrive``);
 - the one hand-off between segments: a task's done mark (its stores drained, a CTA
   barrier, thread 0 stores the launch tag, CM_DEV; ``common/sync.publish``), polled by
   one wave of the consumer with CM_DEV loads under the launch's guard (``_spin``);

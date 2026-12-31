@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The post span's groups for the span assembler (``span_plan.py``): the back half of a batch-1 layer.
+"""The post span's groups for the span assembler (``span_plan.py``): the back half of a layer, one request a step.
 
     order 60  woa     256 tasks       wo_a -> o (buffer "o", CM_DEV)
     order 70  wob     224 + S, resident  wo_b of o, the attention's TP8 sum (peer region, the sentinel protocol),
@@ -565,7 +565,7 @@ def groups(key=None, upstream=(), next_bnda=False):
     ``next_bnda``: the down group also runs the NEXT layer's boundary A (224 + S tasks, resident; the next
     layer's launch then starts at frontA: ``LA.span("layer@1", skip=("bndA",))``)."""
     S = _rows(key)
-    assert S == EX.ROWS, f"the t1 groups are built for {EX.ROWS} rows, got {S}"
+    assert S == EX.ROWS, f"the post groups are built for {EX.ROWS} rows, got {S}"
     topts = PB.tail_opts(S)
     rows = (PB.TAIL_SLICES, PB.TAIL_SLICES + S)
     bx = LA.Arg("bx", shared=True)  # B.x: the FFN's input

@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4-Pro's DSpark draft stage on gfx950, batch 1 (t1): the attention core from the
-normed stage input to wo_a's output, one launch.
+"""DeepSeek-V4-Pro's DSpark draft stage on gfx950: the attention core from the normed stage input to
+wo_a's output for the draft blocks of a step's requests (6 rows a request), one launch.
 
-What stock runs between ``input_layernorm`` and ``wo_b`` (``DSparkAttention.forward``,
-``sglang/srt/models/deepseek_v4_dspark.py``: about 14 launches), for one request's ``S`` rows
-(6) on one TP8 rank:
+What SGLang runs between ``input_layernorm`` and ``wo_b`` (``DSparkAttention.forward`` in
+``srt/models/deepseek_v4_dspark.py``: about 14 launches), for the step's ``S`` rows on one TP8 rank:
 
     q_lora = wq_a(x)            FP8 128x128-block weights, x per-128 quantized (fp32 scale)
     kv     = wkv(x)             same
@@ -21,13 +20,22 @@ The groups (span_plan; one family, resident rotation; ``d{stage}_`` names):
                     one 16x16x128 FP8 MFMA a block (unit E8M0 scales), times x scale * w scale.
   qb   (256 tasks)  two 16-row tiles of wq_b (K 1536 = 12 blocks, a wave 3); first q_norm of the
                     whole q_lora (waits on qkv's 96 wq_a tiles); RoPE in the output threads.
-  kv   (1 task)     kv norm + RoPE, the 6 ring rows (waits on qkv's 32 wkv tiles).
-  swa  (16 tasks)   a head: scores by bf16 MFMA over the union of the rows' streams (batch 1:
-                    consecutive positions, <= 133 ring rows), exp2 softmax with the sink folded in
-                    like the Triton kernel, P.V by FMA in fp32, inverse RoPE (waits on its head's
-                    16 qb tasks and on kv).
+  kv   (1 task)     kv norm + RoPE, the step's ring rows (waits on qkv's 32 wkv tiles).
+  swa  (16 tasks a request)  a head of a request: scores by bf16 MFMA over the union of the
+                    request's rows' streams (consecutive positions, <= 133 ring rows), exp2 softmax
+                    with the sink folded in like the Triton kernel, P.V by FMA in fp32, inverse RoPE
+                    (waits on its head's 16 qb tasks and on kv).
   woa  (128 tasks)  16 rows of wo_a (bf16), K 4096 = its group's 8 heads, a wave a head (waits on
-                    the group's 8 swa tasks).
+                    the group's swa tasks).
+
+The row count is a build parameter (``DattnCfg.rows``: the requests x 6). The GEMV groups are row-generic
+(S <= 16: one MFMA column tile). What the row count arranges (``widths.wide``):
+
+- one request (6 rows): the attention task is a head; q_norm and the kv norm take a row a wave;
+- two requests (12 rows): the attention task is a (head, request) pair (tasks 2 h, 2 h + 1 for head h: a wo_a
+  group's heads stay contiguous); each request's union of SWA streams, positions and ring slot come from its
+  own rows of the metadata; q_norm and the kv norm walk the rows in two rounds of the 8 waves; the LDS of the
+  qb and the head tasks is laid out for it (``QbLdsWide``, ``SwaLdsWide``).
 
 Every hand-off is the runtime's done mark (span_runtime.wait); everything written for a later group
 of the launch is a CM_DEV store and read with CM_DEV loads. No wait in this file
@@ -61,14 +69,15 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     xshfl,
 )
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import wide
 from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_back import (
     b_quant,
     f32x16,
     fma,
     operand,
 )
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
 
 # ---------------------------------------------------------------- shapes (one TP8 rank)
 H = 7168  # hidden
@@ -105,12 +114,13 @@ QB_KB_WAVE = QB_KB // 4  # 3 (four waves a tile)
 WOA_TILES = G * OL // 16  # 128
 KMAX = 144  # key slots of a head task (>= WIN + S - 1, a multiple of 16)
 RED_WORDS = WAVES * 64 * 4
+R6 = 6  # draft rows a request
 assert QKV_KB % WAVES == 0 and QB_KB % 4 == 0
 
 
 @dataclass(frozen=True)
 class DattnCfg:
-    rows: int = 6  # S: one request's draft rows
+    rows: int  # S: the step's draft rows, 6 a request (S <= 16)
     stage: int = 0
     order: int = 0  # 0: the draft segment table's (1100 + 100 stage)
 
@@ -134,6 +144,14 @@ class QbLds:
 
 
 @fx.struct
+class QbLdsWide:
+    red: fx.Array[fx.Float32, RED_WORDS, 16]
+    qn: fx.Array[
+        fx.Int32, 16 * QL // 2, 16
+    ]  # q_norm(q_lora) as bf16 pairs, [token][QL / 2], for up to 16 rows
+
+
+@fx.struct
 class KvLds:
     spare: fx.Array[fx.Int32, 16, 16]
 
@@ -149,6 +167,21 @@ class SwaLds:
     fac: fx.Array[fx.Float32, 8 * 16, 16]
     # the full-window P.V: the upper key half's (tiles 4-7) per-tile sums, [row][tile][dim][pair]
     part: fx.Array[fx.Float32, 8 * 4 * 2 * 256, 16]
+
+
+@fx.struct
+class SwaLdsWide:
+    sc: fx.Array[fx.Float32, 8 * KMAX, 16]  # [token][key]: scores (log2 domain), then P
+    rows: fx.Array[fx.Int32, KMAX, 16]  # ring row of each key slot
+    # no code reads or writes ``lsum`` and ``part``: they stay so that the launch's shared memory is laid out as
+    # in the build that was measured
+    lsum: fx.Array[fx.Float32, 16, 16]
+    part: fx.Array[fx.Float32, 256 * 16, 16]
+    # as ``SwaLds``: [row][16], the 8 key tiles' split factors exp2(m_k - m_max), then exp2(m_max - m_final)
+    # and the final denominator l_final; and the full-window P.V's upper-half per-tile sums
+    # [row][tile][dim][pair]
+    fac: fx.Array[fx.Float32, 8 * 16, 16]
+    part2: fx.Array[fx.Float32, R6 * 4 * 2 * 256, 16]
 
 
 @fx.struct
@@ -220,6 +253,18 @@ def _pos(c, t):
     return fx.Int32(_ld1(rsrc(c["a"]["pos"]), 2 * t))
 
 
+def _row(rb, t):
+    """The step's row of row ``t`` of the request whose rows start at ``rb``. With one request a step ``rb`` is the
+    constant 0 and the row is ``t`` itself: nothing is added in the kernel."""
+    return t if isinstance(rb, int) and rb == 0 else rb + t
+
+
+def _tile_sums(L, S):
+    """The full-window P.V's per-tile sums in a head task's LDS at ``S`` rows a step (``SwaLds.part``,
+    ``SwaLdsWide.part2``)."""
+    return L.part2.ptr if wide(S) else L.part.ptr
+
+
 # ---------------------------------------------------------------- q: the per-head RMS norm + RoPE (in the swa group)
 _OCML_RSQRT = ffi("__ocml_rsqrt_f32", ["float32"], "float32", is_pure=True)
 
@@ -283,11 +328,6 @@ def _q_head_norm_rope(qb, pos, freqs, lane):
 # ---------------------------------------------------------------- qkv: [wq_a; wkv] x
 @flyc.jit
 def qkv_body(c, u):
-    _qkv(c, u)
-
-
-@flyc.jit
-def _qkv(c, u):
     a = c["a"]
     S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     isq = u < QA_TILES
@@ -314,7 +354,7 @@ def _qkv(c, u):
     for i in range_constexpr(QKV_KB_WAVE):
         kb = QKV_KB_WAVE * wave + i
         xb = tt * (H // 2) + 64 * kb + 8 * (lane // 16)
-        xs = [_ld4(r_x, xb + off, valid, 0) for off in (0, 4, 32, 36)]
+        xs = [_ld4(r_x, xb + off, valid) for off in (0, 4, 32, 36)]
         bv, xsc = b_quant(f32x16(xs[0], xs[1]) + f32x16(xs[2], xs[3]))
         lo, hi, wsc = wl[i]
         acc = mfma_scaled(
@@ -347,6 +387,33 @@ def _qkv(c, u):
 
 
 # ---------------------------------------------------------------- qb: q_norm, wq_b, RoPE
+def _q_norm_row(c, qn, row):
+    """q_norm of row ``row`` into LDS ``qn``: 24 values a lane (cols 24 lane ..), RMS in fp32, times the weight."""
+    a, lane = c["a"], c["lane"]
+    r_q = rsrc(_sh(c, "qlora"))
+    r_n = rsrc(a["qnw"])
+    xs = [
+        _ld4(r_q, row * (QL // 2) + 12 * lane + 4 * k, None, CM_DEV) for k in range(3)
+    ]
+    ws = [_ld4(r_n, 12 * lane + 4 * k) for k in range(3)]
+    xv = f32x16(xs[0], xs[1]) + f32x16(xs[2], fx.Vector.filled(4, 0, fx.Int32))[:8]
+    wv = f32x16(ws[0], ws[1]) + f32x16(ws[2], fx.Vector.filled(4, 0, fx.Int32))[:8]
+    ss = xv[0] * xv[0]
+    for e in range(1, 24):
+        ss = fma(xv[e], xv[e], ss)
+    ss = butterfly(ss, (32, 16, 8, 4, 2, 1))
+    r = fx.Float32(1.0) / fx.Float32(
+        fmath.sqrt(ss * fx.Float32(1.0 / QL) + fx.Float32(EPS))
+    )
+    for k in range(12):
+        fx.ptr_store(
+            bf16_pair(
+                (xv[2 * k] * r) * wv[2 * k], (xv[2 * k + 1] * r) * wv[2 * k + 1]
+            ).bitcast(fx.Int32),
+            qn + (row * (QL // 2) + 12 * lane + k),
+        )
+
+
 @flyc.jit
 def qb_body(c, u):
     a = c["a"]
@@ -367,31 +434,16 @@ def qb_body(c, u):
         )
     LR.wait(c, _pre(c) + "qkv", u, "q_lora")
     qn = c["lds"].qn.ptr
-    if wave < S:
-        # q_norm of row ``wave``: 24 values a lane (cols 24 lane ..), RMS in fp32, times the weight
-        r_q = rsrc(_sh(c, "qlora"))
-        r_n = rsrc(a["qnw"])
-        xs = [
-            _ld4(r_q, wave * (QL // 2) + 12 * lane + 4 * k, None, CM_DEV)
-            for k in range(3)
-        ]
-        ws = [_ld4(r_n, 12 * lane + 4 * k) for k in range(3)]
-        xv = f32x16(xs[0], xs[1]) + f32x16(xs[2], fx.Vector.filled(4, 0, fx.Int32))[:8]
-        wv = f32x16(ws[0], ws[1]) + f32x16(ws[2], fx.Vector.filled(4, 0, fx.Int32))[:8]
-        ss = xv[0] * xv[0]
-        for e in range_constexpr(1, 24):
-            ss = fma(xv[e], xv[e], ss)
-        ss = butterfly(ss, (32, 16, 8, 4, 2, 1))
-        r = fx.Float32(1.0) / fx.Float32(
-            fmath.sqrt(ss * fx.Float32(1.0 / QL) + fx.Float32(EPS))
-        )
-        for k in range_constexpr(12):
-            fx.ptr_store(
-                bf16_pair(
-                    (xv[2 * k] * r) * wv[2 * k], (xv[2 * k + 1] * r) * wv[2 * k + 1]
-                ).bitcast(fx.Int32),
-                qn + (wave * (QL // 2) + 12 * lane + k),
-            )
+    # q_norm of the whole q_lora, a row a wave: wave w takes row w, and in the arrangement of two requests the
+    # waves go round again for the rows from 8 on (row w + 8)
+    if const_expr(wide(S)):
+        for rnd in range_constexpr(-(-S // WAVES)):
+            row = wave + WAVES * rnd
+            if row < S:
+                _q_norm_row(c, qn, row)
+    else:
+        if wave < S:
+            _q_norm_row(c, qn, wave)
     gpu.barrier()
     # the B operands from LDS: token lane % 16, K 16 j .. and 64 + 16 j .. of each block
     t = lane % 16
@@ -448,78 +500,103 @@ def qb_body(c, u):
 
 # ---------------------------------------------------------------- kv: norm + RoPE -> the ring
 @flyc.jit
-def kv_body(c, u):
-    a = c["a"]
-    S, lane, wave = c["S"], c["lane"], c["wave"]
-    LR.wait(c, _pre(c) + "qkv", u, "kv")
-    if wave < S:
-        x = f32x16(
-            _ld4(rsrc(_sh(c, "kvlat")), wave * (KVD // 2) + 4 * lane, None, CM_DEV),
-            fx.Vector.filled(4, 0, fx.Int32),
-        )[:8]
-        wv = f32x16(_ld4(rsrc(a["kvw"]), 4 * lane), fx.Vector.filled(4, 0, fx.Int32))[
-            :8
-        ]
-        ss = x[0] * x[0]
-        for e in range_constexpr(1, 8):
-            ss = fma(x[e], x[e], ss)
-        ss = butterfly(ss, (32, 16, 8, 4, 2, 1))
-        r = fx.Float32(1.0) / fx.Float32(
-            fmath.sqrt(ss * fx.Float32(1.0 / KVD) + fx.Float32(EPS))
+def _kv_row(c, row):
+    """The kv norm and RoPE of row ``row`` -> its ring row (``loc``: the row's slot, negative: none)."""
+    a, lane = c["a"], c["lane"]
+    x = f32x16(
+        _ld4(rsrc(_sh(c, "kvlat")), row * (KVD // 2) + 4 * lane, None, CM_DEV),
+        fx.Vector.filled(4, 0, fx.Int32),
+    )[:8]
+    wv = f32x16(_ld4(rsrc(a["kvw"]), 4 * lane), fx.Vector.filled(4, 0, fx.Int32))[:8]
+    ss = x[0] * x[0]
+    for e in range_constexpr(1, 8):
+        ss = fma(x[e], x[e], ss)
+    ss = butterfly(ss, (32, 16, 8, 4, 2, 1))
+    r = fx.Float32(1.0) / fx.Float32(
+        fmath.sqrt(ss * fx.Float32(1.0 / KVD) + fx.Float32(EPS))
+    )
+    # stock (fused_norm_rope.cuh:99-102): bf16(x * r * w) first, the RoPE reads the bf16 values
+    n = [_bf((x[e] * r) * wv[e]) for e in range(8)]
+    rope = lane >= ROPE0 // 8
+    p = _pos(c, row)
+    outs = []
+    for m in range_constexpr(4):
+        cs, sn = _cos_sin(
+            a["freqs"],
+            p,
+            fx.Int32(rope.select(4 * lane - ROPE0 // 2 + m, fx.Int32(0))),
         )
-        # stock (fused_norm_rope.cuh:99-102): bf16(x * r * w) first, the RoPE reads the bf16 values
-        n = [_bf((x[e] * r) * wv[e]) for e in range(8)]
-        rope = lane >= ROPE0 // 8
-        p = _pos(c, wave)
-        outs = []
-        for m in range_constexpr(4):
-            cs, sn = _cos_sin(
-                a["freqs"],
-                p,
-                fx.Int32(rope.select(4 * lane - ROPE0 // 2 + m, fx.Int32(0))),
-            )
-            y0, y1 = _rope_pair(n[2 * m], n[2 * m + 1], cs, sn, False)
-            outs.append(
-                bf16_pair(
-                    fx.Float32(rope.select(y0, n[2 * m])),
-                    fx.Float32(rope.select(y1, n[2 * m + 1])),
-                ).bitcast(fx.Int32)
-            )
-        loc = fx.Int32(_ld1(rsrc(a["loc"]), wave))
-        if loc >= 0:
-            bo.buffer_store(
-                fx.Vector.from_elements(outs, fx.Int32),
-                rsrc(_sh(c, "ring")),
-                loc * (KVD // 2) + 4 * lane,
-                cache_modifier=CM_DEV,
-            )
+        y0, y1 = _rope_pair(n[2 * m], n[2 * m + 1], cs, sn, False)
+        outs.append(
+            bf16_pair(
+                fx.Float32(rope.select(y0, n[2 * m])),
+                fx.Float32(rope.select(y1, n[2 * m + 1])),
+            ).bitcast(fx.Int32)
+        )
+    loc = fx.Int32(_ld1(rsrc(a["loc"]), row))
+    if loc >= 0:
+        bo.buffer_store(
+            fx.Vector.from_elements(outs, fx.Int32),
+            rsrc(_sh(c, "ring")),
+            loc * (KVD // 2) + 4 * lane,
+            cache_modifier=CM_DEV,
+        )
 
 
-# ---------------------------------------------------------------- swa: one head
+@flyc.jit
+def kv_body(c, u):
+    S, wave = c["S"], c["wave"]
+    LR.wait(c, _pre(c) + "qkv", u, "kv")
+    # a row a wave, as q_norm in ``qb_body``
+    if const_expr(wide(S)):
+        for rnd in range_constexpr(-(-S // WAVES)):
+            row = wave + WAVES * rnd
+            if row < S:
+                _kv_row(c, row)
+    else:
+        if wave < S:
+            _kv_row(c, wave)
+
+
+# ---------------------------------------------------------------- swa: one head of a request
 @flyc.jit
 def swa_body(c, u):
     a = c["a"]
     S, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     L = c["lds"]
+    # the task: a head, over the step's one request; in the arrangement of two requests a (head, request) pair,
+    # a head's pairs contiguous. SR: the request's rows; rb: its first row among the step's (one request: the
+    # constant 0, see ``_row``)
+    if const_expr(wide(S)):
+        NREQ = S // R6
+        head = u // NREQ
+        rb = (u % NREQ) * R6
+        SR = R6
+    else:
+        head, rb, SR = u, 0, S
     r_ptr = rsrc(a["ptr"])
     r_idx = rsrc(a["idx"])
-    ip0 = fx.Int32(_ld1(r_ptr, 0))
-    n0 = fx.Int32(_ld1(r_ptr, 1)) - ip0  # row 0's stream length
-    ipS = fx.Int32(_ld1(r_ptr, S))
+    ip0 = fx.Int32(_ld1(r_ptr, rb))
+    n0 = (
+        fx.Int32(_ld1(r_ptr, _row(rb, 1))) - ip0
+    )  # the request's first row's stream length
+    ipS = fx.Int32(_ld1(r_ptr, _row(rb, SR)))
     nkeys = n0 + (
-        S - 1
-    )  # the streams' union (the metadata's positions are consecutive: L + j)
+        SR - 1
+    )  # the request's streams' union (the metadata's positions are consecutive: L + j)
     # each row's window is its stream's length in the metadata (not min(pos + 1, 128) from the
     # positions argument: the graph runner's warmup steps hold zeros there while the metadata's
     # positions come from seq_lens; stock reads its keys off the metadata either way)
     tl = lane % 16
-    tvl = tl < S
+    tvl = tl < SR
     tcl = fx.Int32(tvl.select(tl, fx.Int32(0)))
-    nrow = fx.Int32(_ld1(r_ptr, tcl + 1)) - fx.Int32(_ld1(r_ptr, tcl))
-    # the union's ring rows: row 0's stream, then the last S - 1 entries of row S - 1's
+    nrow = fx.Int32(_ld1(r_ptr, _row(rb, tcl) + 1)) - fx.Int32(
+        _ld1(r_ptr, _row(rb, tcl))
+    )
+    # the union's ring rows: the request's first row's stream, then the last SR - 1 entries of its last row's
     if tid < KMAX:
         first = tid < n0
-        at = fx.Int32(first.select(ip0 + tid, ipS - (S - 1) + (tid - n0)))
+        at = fx.Int32(first.select(ip0 + tid, ipS - (SR - 1) + (tid - n0)))
         live = tid < nkeys
         row = fx.Int32(_ld1(r_idx, fx.Int32(live.select(at, ip0))))
         fx.ptr_store(fx.Int32(live.select(row, fx.Int32(0))), L.rows.ptr + tid)
@@ -530,14 +607,14 @@ def swa_body(c, u):
     r_ring = rsrc(_sh(c, "ring"), BIG)
     r_q = rsrc(_sh(c, "q"), BIG)
     t = lane % 16
-    tv = t < S
-    tt = fx.Int32(tv.select(t, fx.Int32(0)))
+    tv = t < SR
+    tt = _row(rb, fx.Int32(tv.select(t, fx.Int32(0))))
     qb = []
     for s in range_constexpr(HD // 32):
         qb.append(
             _ld4(
                 r_q,
-                tt * (NH * HD // 2) + u * (HD // 2) + 16 * s + 4 * (lane // 16),
+                tt * (NH * HD // 2) + head * (HD // 2) + 16 * s + 4 * (lane // 16),
                 tv,
                 CM_DEV,
             )
@@ -556,26 +633,30 @@ def swa_body(c, u):
             acc = mfma_bf16(kv.bitcast(fx.BFloat16), qb[s].bitcast(fx.BFloat16), acc)
         for e in range_constexpr(4):
             kk = 16 * kt + 4 * (lane // 16) + e  # key slot (MFMA row)
-            tok = lane % 16  # row of the draft block (MFMA column)
+            tok = lane % 16  # the request's row (MFMA column)
             ntok = nrow  # this lane's row = tok (lane % 16)
             hi_k = n0 - 1 + tok
-            ok = (tok < S) & (kk < nkeys) & (kk <= hi_k) & (kk > hi_k - ntok)
+            ok = (tok < SR) & (kk < nkeys) & (kk <= hi_k) & (kk > hi_k - ntok)
             sv = fx.Float32(
                 ok.select(acc[e] * fx.Float32(SCALE * LOG2E), fx.Float32(float("-inf")))
             )
-            if (tok < S) & (kk < KMAX):
+            if (tok < SR) & (kk < KMAX):
                 fx.ptr_store(sv, L.sc.ptr + (tok * KMAX + kk))
     gpu.barrier()
     # ---- softmax in stock's order (SGLang's Triton _paged_decode_split_kernel + _paged_decode_reduce_kernel
     # for 6 bf16 rows: KV_SPLITS 16, BLOCK_K 16 -> each row's stream in tiles of 16 keys, one tile a split): per tile
     # its own max m_k, p = exp2(s - m_k), l_k = sum(p) in fp32, the tile's P.V with bf16(p); the reduce: a_k =
     # exp2(m_k - m_max), l = sum l_k a_k, acc = sum acc_k a_k, the sink folded last, out = (acc * a_kv) / l_final.
-    # Wave w < S takes row w: lane l the row's keys j = l and l + 64 (tile = 16-lane group).
-    if wave < S:
+    # In an emulation this order reproduces the recorded stock o 99.96-99.99 % bitwise (one max over the row and
+    # P in fp32: 80 %). Wave w < SR takes the request's row w: lane l the row's keys j = l and l + 64 (tile =
+    # 16-lane group).
+    if wave < SR:
         tokw = wave
-        ntw = fx.Int32(_ld1(r_ptr, tokw + 1)) - fx.Int32(_ld1(r_ptr, tokw))
+        ntw = fx.Int32(_ld1(r_ptr, _row(rb, tokw) + 1)) - fx.Int32(
+            _ld1(r_ptr, _row(rb, tokw))
+        )
         basew = n0 + tokw - ntw  # the union slot of the row's key 0
-        sink2 = fx.Float32(_ld1(rsrc(a["sink"]), u, T.f32)) * fx.Float32(LOG2E)
+        sink2 = fx.Float32(_ld1(rsrc(a["sink"]), head, T.f32)) * fx.Float32(LOG2E)
         neg = fx.Float32(NEG_LARGE)
         mts, lts, ps, js, ss = [], [], [], [], []
         for h in range_constexpr(
@@ -626,19 +707,25 @@ def swa_body(c, u):
     rope = dim >= ROPE0
     # the full window (every row's stream is WIN keys: n0 = WIN and the rows' streams are union slots
     # [t, t + WIN), so row t's tile k is slots [t + 16k, t + 16k + 16) at trace time -- every served step past the
-    # first 127 positions): thread (pair pi, key half kh) takes tiles 4kh .. 4kh + 3 of all S rows and loads each
-    # union slot's ring word once for the S rows (the general loop loads it once a row: 6x the ring reads), with its
+    # first 127 positions): thread (pair pi, key half kh) takes tiles 4kh .. 4kh + 3 of all SR rows and loads each
+    # union slot's ring word once for the SR rows (the general loop loads it once a row: 6x the ring reads), with its
     # arithmetic per row and dim: each tile's FMA chain in key order, then tot = tot + acc_k a_k in tile order (kh = 1
     # hands its four tiles' acc_k to kh = 0 through LDS; kh = 0 folds them after its own, in order). Run on every
     # step (its results are used only when the window is full: then the general loop below runs no tile).
     full = n0 == WIN
-    for t in range_constexpr(1, S):
-        full = full & ((fx.Int32(_ld1(r_ptr, t + 1)) - fx.Int32(_ld1(r_ptr, t))) == WIN)
+    for t in range_constexpr(1, SR):
+        full = full & (
+            (
+                fx.Int32(_ld1(r_ptr, _row(rb, t) + 1))
+                - fx.Int32(_ld1(r_ptr, _row(rb, t)))
+            )
+            == WIN
+        )
     kh = tid // 256
     s0 = kh * (WIN // 2)
-    facc = [[fx.Float32(0.0), fx.Float32(0.0)] for _ in range(S)]
-    ftot = [[fx.Float32(0.0), fx.Float32(0.0)] for _ in range(S)]
-    for sr in range_constexpr(WIN // 2 + S - 1):
+    facc = [[fx.Float32(0.0), fx.Float32(0.0)] for _ in range(SR)]
+    ftot = [[fx.Float32(0.0), fx.Float32(0.0)] for _ in range(SR)]
+    for sr in range_constexpr(WIN // 2 + SR - 1):
         sl = s0 + sr  # the union slot (kh = 0: 0 .. 68, kh = 1: 64 .. 132)
         rr = fx.Int32(fx.ptr_load(L.rows.ptr + sl))
         w = fx.Int32(
@@ -652,7 +739,7 @@ def swa_body(c, u):
         )
         v0 = fx.Float32(bf_lo(w))
         v1 = fx.Float32(bf_hi(w))
-        for t in range_constexpr(S):
+        for t in range_constexpr(SR):
             jr = sr - t  # row t's key 64 kh + jr
             if const_expr(0 <= jr < WIN // 2):
                 pk = fx.Float32(fx.ptr_load(L.sc.ptr + (t * KMAX + sl)))
@@ -665,25 +752,27 @@ def swa_body(c, u):
                     ftot[t][1] = ftot[t][1] + facc[t][1] * ak
                     if kh == 1:
                         fx.ptr_store(
-                            facc[t][0], L.part.ptr + (((t * 4 + kt) * 2 + 0) * 256 + pi)
+                            facc[t][0],
+                            _tile_sums(L, S) + (((t * 4 + kt) * 2 + 0) * 256 + pi),
                         )
                         fx.ptr_store(
-                            facc[t][1], L.part.ptr + (((t * 4 + kt) * 2 + 1) * 256 + pi)
+                            facc[t][1],
+                            _tile_sums(L, S) + (((t * 4 + kt) * 2 + 1) * 256 + pi),
                         )
                     facc[t][0] = fx.Float32(0.0)
                     facc[t][1] = fx.Float32(0.0)
     gpu.barrier()
     if full & (kh == 0):
-        for t in range_constexpr(S):
+        for t in range_constexpr(SR):
             t0 = ftot[t][0]
             t1 = ftot[t][1]
             for kt in range_constexpr(4):
                 ak = fx.Float32(fx.ptr_load(L.fac.ptr + (t * 16 + 4 + kt)))
                 b0 = fx.Float32(
-                    fx.ptr_load(L.part.ptr + (((t * 4 + kt) * 2 + 0) * 256 + pi))
+                    fx.ptr_load(_tile_sums(L, S) + (((t * 4 + kt) * 2 + 0) * 256 + pi))
                 )
                 b1 = fx.Float32(
-                    fx.ptr_load(L.part.ptr + (((t * 4 + kt) * 2 + 1) * 256 + pi))
+                    fx.ptr_load(_tile_sums(L, S) + (((t * 4 + kt) * 2 + 1) * 256 + pi))
                 )
                 t0 = t0 + b0 * ak
                 t1 = t1 + b1 * ak
@@ -693,7 +782,7 @@ def swa_body(c, u):
             o1 = _bf((t1 * akv) / lf)
             cs, sn = _cos_sin(
                 a["freqs"],
-                _pos(c, t),
+                _pos(c, _row(rb, t)),
                 fx.Int32(rope.select((dim - ROPE0) // 2, fx.Int32(0))),
             )
             y0, y1 = _rope_pair(o0, o1, cs, sn, True)
@@ -702,18 +791,20 @@ def swa_body(c, u):
                     fx.Float32(rope.select(y0, o0)), fx.Float32(rope.select(y1, o1))
                 ),
                 rsrc(_sh(c, "o")),
-                t * (NH * HD // 2) + u * (HD // 2) + pi,
+                _row(rb, t) * (NH * HD // 2) + head * (HD // 2) + pi,
                 cache_modifier=CM_DEV,
             )
     # the general loop: every window (not full: the first 127 positions, the graph runner's warmup steps); no tile when
     # the window is full
     nf = full.select(fx.Int32(0), fx.Int32(1)) == 1
     kend = fx.Int32(full.select(fx.Int32(0), fx.Int32(WIN // 16)))
-    for ir in range_constexpr((S + 1) // 2):
+    for ir in range_constexpr((SR + 1) // 2):
         tok = rh + 2 * ir
-        rv = tok < S
+        rv = tok < SR
         tokc = fx.Int32(rv.select(tok, fx.Int32(0)))
-        nt = fx.Int32(_ld1(r_ptr, tokc + 1)) - fx.Int32(_ld1(r_ptr, tokc))
+        nt = fx.Int32(_ld1(r_ptr, _row(rb, tokc) + 1)) - fx.Int32(
+            _ld1(r_ptr, _row(rb, tokc))
+        )
         base = n0 + tokc - nt
         tot0 = fx.Float32(0.0)
         tot1 = fx.Float32(0.0)
@@ -756,7 +847,7 @@ def swa_body(c, u):
         if rv & nf:
             cs, sn = _cos_sin(
                 a["freqs"],
-                _pos(c, tokc),
+                _pos(c, _row(rb, tokc)),
                 fx.Int32(rope.select((dim - ROPE0) // 2, fx.Int32(0))),
             )
             y0, y1 = _rope_pair(o0, o1, cs, sn, True)
@@ -765,7 +856,7 @@ def swa_body(c, u):
                     fx.Float32(rope.select(y0, o0)), fx.Float32(rope.select(y1, o1))
                 ),
                 rsrc(_sh(c, "o")),
-                tokc * (NH * HD // 2) + u * (HD // 2) + pi,
+                _row(rb, tokc) * (NH * HD // 2) + head * (HD // 2) + pi,
                 cache_modifier=CM_DEV,
             )
 
@@ -823,10 +914,40 @@ def woa_body(c, u):
 
 
 # ---------------------------------------------------------------- the groups and the launch
-def groups(cfg: DattnCfg = DattnCfg()):
-    """The stage's attention-core groups (span_plan); orders base + 10 .. + 30."""
+def groups(cfg: DattnCfg):
+    """The stage's attention-core groups for ``cfg.rows`` rows a step (span_plan); orders base + 10 .. + 30."""
     o, p = cfg.base, f"d{cfg.stage}_"
     A = LA.Arg
+    if wide(cfg.rows):
+        # a (head, request) pair a ``swa`` task, a head's pairs contiguous: a pair waits on its head's 16 ``qb``
+        # tasks, a wo_a task on the pairs of its group's 8 heads
+        assert cfg.rows % R6 == 0 and cfg.rows <= 16, cfg.rows
+        nreq = cfg.rows // R6
+        qb_lds, swa_lds, swa_tasks = QbLdsWide, SwaLdsWide, NH * nreq
+        q_need = LA.Need(
+            p + "qb",
+            lambda u: (16 * (u // nreq), 16 * (u // nreq) + 16),
+            label="q",
+            span=16,
+        )
+        o_need = LA.Need(
+            p + "swa",
+            lambda u: (
+                8 * nreq * (u // (OL // 16)),
+                8 * nreq * (u // (OL // 16)) + 8 * nreq,
+            ),
+            label="o",
+            span=8 * nreq,
+        )
+    else:
+        qb_lds, swa_lds, swa_tasks = QbLds, SwaLds, NH
+        q_need = LA.Need(p + "qb", lambda u: (16 * u, 16 * u + 16), label="q", span=16)
+        o_need = LA.Need(
+            p + "swa",
+            lambda u: (8 * (u // (OL // 16)), 8 * (u // (OL // 16)) + 8),
+            label="o",
+            span=8,
+        )
     return [
         LA.Group(
             p + "qkv",
@@ -853,7 +974,7 @@ def groups(cfg: DattnCfg = DattnCfg()):
             p + "qb",
             o + 15,
             QB_TASKS,
-            QbLds,
+            qb_lds,
             (
                 A(p + "qlora", shared=True),
                 A("qnw"),
@@ -901,8 +1022,8 @@ def groups(cfg: DattnCfg = DattnCfg()):
         LA.Group(
             p + "swa",
             o + 20,
-            NH,
-            SwaLds,
+            swa_tasks,
+            swa_lds,
             (
                 A(p + "q", shared=True),
                 A(p + "ring", shared=True),
@@ -915,7 +1036,7 @@ def groups(cfg: DattnCfg = DattnCfg()):
             ),
             swa_body,
             needs=(
-                LA.Need(p + "qb", lambda u: (16 * u, 16 * u + 16), label="q", span=16),
+                q_need,
                 LA.Need(p + "kv", "all", label="ring rows"),
             ),
             gives=(LA.Give(p + "o", "buffer", arg=p + "o", readers=(p + "woa",)),),
@@ -927,23 +1048,16 @@ def groups(cfg: DattnCfg = DattnCfg()):
             WoaLds,
             (A(p + "o", shared=True), A("woa"), A("out")),
             woa_body,
-            needs=(
-                LA.Need(
-                    p + "swa",
-                    lambda u: (8 * (u // (OL // 16)), 8 * (u // (OL // 16)) + 8),
-                    label="o",
-                    span=8,
-                ),
-            ),
+            needs=(o_need,),
             # wo_a's output goes to the next launch (the tail launch)
             gives=(LA.Give(p + "woa_out", "buffer", arg="out", readers=()),),
         ),
     ]
 
 
-def build_dattn(cfg: DattnCfg = DattnCfg(), placement=None, timeline=False):
+def build_dattn(cfg: DattnCfg, placement=None, timeline=False):
     """A draft stage's attention core in one launch (family ``draft_attn_s<rows>``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import assembler as L
+    from sgl_amd_mono.deepseek_v4.gfx950.span import assembler as L
 
     return L.assemble(
         groups(cfg),

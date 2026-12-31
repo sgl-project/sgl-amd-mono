@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The CI's entry of DeepSeek-V4-Pro (``scripts/ci/models.py``) and its serving tests: a
 run dispatched with the model runs ``test/e2e/test_deepseek_v4_server.py`` -- three
-classes, each on a server of its own -- and no automatic run does (the entry stays out
+classes on four servers of their own -- and no automatic run does (the entry stays out
 of the PR test, the nightly and the weekly run). No server, no GPU, and nothing of
 SGLang: these tests read the CI's own tables (``models.py``, ``scope.py``), the
 serving recipe's arguments (``deepseek_v4_server.py``, which imports ``os`` alone) and
@@ -82,7 +82,7 @@ def _server_tests(checks) -> list:
 def test_the_entry_registers_the_serving_tests():
     entry = _entry()
     assert entry["e2e_tests"] == [SERVER_TESTS]
-    assert entry["server_tests_timeout"] == 3 * 3600  # three servers, each a load
+    assert entry["server_tests_timeout"] == 4 * 3600  # four servers, each a load
     # ... and every test file it lists is in the tree
     assert all((ROOT / f).is_file() for f in entry["e2e_tests"] + entry["kernel_tests"])
 

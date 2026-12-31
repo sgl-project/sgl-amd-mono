@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The t1 template (see entry): build(key) returns the layer's launches.
+"""The span template: the launches of DeepSeek-V4-Pro's layers, the row count a build parameter (``widths.py``).
 
-t1 serves batch 1: one request's ``tokens`` (7) rows. The stages built so far:
+``layer_host.py`` has the span hosts of a verify step's layers for the glue (``layer_launch.host_build``) and
+``draft_host.py`` the DSpark draft's host and its launches. ``build(key)`` here (``entry.build_layer``) returns a
+layer's stage launches at one request a step: its ``tokens`` (7) rows, or a draft stage's 6. The stages built
+so far:
 
 - ``ffn_experts``: given the 7 rows and the top-k ids / weights SGLang hands
   ``aiter.fused_moe``, this rank's partial sum of the routed experts and the
@@ -18,21 +21,25 @@ from __future__ import annotations
 
 import torch
 
-from . import experts as ex
-
-_EX = {ex.ROWS: ex}
+# rows -> the experts module built for them, imported where a layer is built (importing this package, as the
+# glue does to ask ``layer_host`` what a row count builds, imports no kernel)
+_EX: dict = {}
 
 
 def experts_for(rows: int):
     """The experts module built for ``rows`` (7: ``experts``; 6, the draft's: ``experts_6rows``)."""
     m = _EX.get(rows)
+    if m is None and rows == 7:
+        from . import experts as m
+
+        _EX[7] = m
     if m is None and rows == 6:
         from . import experts_6rows as m
 
         _EX[6] = m
     if m is None:
         raise NotImplementedError(
-            f"t1 builds the experts for 7 and for 6 rows, got {rows}"
+            f"the stage launches build the experts for 7 and for 6 rows, got {rows}"
         )
     return m
 
@@ -50,12 +57,12 @@ TID2EID = "tid2eid"
 def _find(state: dict, suffix: str) -> torch.Tensor:
     hits = [k for k in state if k == suffix or k.endswith("." + suffix)]
     if len(hits) != 1:
-        raise KeyError(f"t1: want one state tensor named *{suffix}, found {hits}")
+        raise KeyError(f"span: want one state tensor named *{suffix}, found {hits}")
     return state[hits[0]]
 
 
 class Handle:
-    """One layer's tensors as the t1 launches read them (SGLang's own, no copies)."""
+    """One layer's tensors as the stage launches read them (SGLang's own, no copies)."""
 
     extra_bytes = 0
 
@@ -66,7 +73,7 @@ class Handle:
         self.gate_w, self.bias, self.tid2eid, self.rug = gate_w, bias, tid2eid, rug
 
 
-# the 8-rank sum's state a device, shared by every t1 layer object of the process: one
+# the 8-rank sum's state a device, shared by every stage layer object of the process: one
 # peer buffer (``SentinelPeers``) and one launch epoch, so the parity halves of the
 # buffer alternate strictly over all the down + sum launches (the sentinel protocol's rule)
 _AR_STATE: dict = {}
@@ -108,18 +115,18 @@ class _ArState:
         self.geometry = (self.sp.half, self.sp.sent_off, self.sp.flags_offset, smax)
 
 
-class T1Layer:
-    """The t1 build of a layer: ``prepare`` once a layer, ``run`` once a step (graph safe)."""
+class StageLayer:
+    """The stage launches of a layer: ``prepare`` once a layer, ``run`` once a step (graph safe)."""
 
     def __init__(self, key):
         self.ex = experts_for(key.rows)
         unknown = set(key.stages) - {"ffn_experts", "ffn_route", "ffn_reduce"}
         if unknown or "ffn_experts" not in key.stages:
             raise NotImplementedError(
-                f"t1: stages {sorted(key.stages)} are not built yet"
+                f"span: stages {sorted(key.stages)} are not built yet"
             )
         if "ffn_reduce" in key.stages and "ffn_route" not in key.stages:
-            raise NotImplementedError("t1: ffn_reduce is built with ffn_route only")
+            raise NotImplementedError("span: ffn_reduce is built with ffn_route only")
         self.key = key
         self.route = "ffn_route" in key.stages
         self.reduce = "ffn_reduce" in key.stages
@@ -196,7 +203,7 @@ class T1Layer:
             nbytes = t.numel() * t.element_size()
             if not t.is_contiguous() or nbytes != e * per_expert or not t.is_cuda:
                 raise RuntimeError(
-                    f"t1 {name}: {tuple(t.shape)} {t.dtype} {nbytes} B, want {e} x {per_expert} B contiguous"
+                    f"span {name}: {tuple(t.shape)} {t.dtype} {nbytes} B, want {e} x {per_expert} B contiguous"
                 )
         self._scratch_for(w13.device)
         if not self.route:
@@ -206,12 +213,12 @@ class T1Layer:
         bias = state[hits[0]].contiguous() if hits else None  # hash layers have none
         if bias is None and not self.key.hash_route:
             raise KeyError(
-                "t1: a top-k layer needs gate.e_score_correction_bias in the state"
+                "span: a top-k layer needs gate.e_score_correction_bias in the state"
             )
         hits = [k for k in state if k.endswith(TID2EID)]
         tid2eid = state[hits[0]] if hits else None
         if self.key.hash_route and tid2eid is None:
-            raise KeyError("t1: a hash layer needs topk.tid2eid in the state")
+            raise KeyError("span: a hash layer needs topk.tid2eid in the state")
         copied = 0
         if tid2eid is not None and (
             tid2eid.dtype != torch.int32 or not tid2eid.is_contiguous()
@@ -244,7 +251,7 @@ class T1Layer:
     def _down_for(self, post_scale):
         if self.reduce and self._ar is None:
             raise RuntimeError(
-                "t1: a build with ffn_reduce needs attach(...) before prepare"
+                "span: a build with ffn_reduce needs attach(...) before prepare"
             )
         geo = self._ar.geometry if self.reduce else None
         k = (post_scale, geo)
@@ -278,7 +285,9 @@ class T1Layer:
         if not self.reduce:
             return
         if tp_size != 8:
-            raise NotImplementedError(f"t1: ffn_reduce is built for TP8, got {tp_size}")
+            raise NotImplementedError(
+                f"span: ffn_reduce is built for TP8, got {tp_size}"
+            )
         from sgl_amd_mono.common.precompile import compile_only
 
         from ..stages import allreduce as A
@@ -304,7 +313,9 @@ class T1Layer:
         import torch.distributed as dist
 
         if tp_size != 8:
-            raise NotImplementedError(f"t1: ffn_reduce is built for TP8, got {tp_size}")
+            raise NotImplementedError(
+                f"span: ffn_reduce is built for TP8, got {tp_size}"
+            )
         device = torch.device(device)
         # one peer buffer + epoch a device and row class
         smax = self._smax()
@@ -323,7 +334,7 @@ class T1Layer:
             self._compile_routers()
         elif st.geometry != self._built_on:
             raise RuntimeError(
-                f"t1: the peer buffer's geometry {st.geometry} is not the one the "
+                f"span: the peer buffer's geometry {st.geometry} is not the one the "
                 f"launches were compiled on, {self._built_on}"
             )
         torch.cuda.synchronize(device)
@@ -333,14 +344,14 @@ class T1Layer:
         """The router and the experts from the layer's rows (``ffn_route``): two launches,
         router + ug, then down (which reads the route the first wrote)."""
         if not self.route:
-            raise RuntimeError("t1: run_ffn needs a build with the ffn_route stage")
+            raise RuntimeError("span: run_ffn needs a build with the ffn_route stage")
         if (
             tuple(x.shape) != (self.ex.ROWS, self.ex.HIDDEN)
             or x.dtype != torch.bfloat16
         ):
-            raise ValueError(f"t1: x {tuple(x.shape)} {x.dtype}")
+            raise ValueError(f"span: x {tuple(x.shape)} {x.dtype}")
         if not out.is_contiguous():
-            raise ValueError("t1: run_ffn needs a contiguous out")
+            raise ValueError("span: run_ffn needs a contiguous out")
         x = x.contiguous()
         if input_ids is not None and input_ids.dtype != torch.int64:
             input_ids = input_ids.to(torch.int64)
@@ -388,7 +399,7 @@ class T1Layer:
 
     def run(self, h: Handle, x, topk_ids, topk_weights, out) -> None:
         if self.reduce:
-            raise RuntimeError("t1: a build with ffn_reduce runs run_ffn only")
+            raise RuntimeError("span: a build with ffn_reduce runs run_ffn only")
         if topk_ids.dtype != torch.int32:
             topk_ids = topk_ids.to(torch.int32)
         if topk_weights.dtype != torch.float32:
@@ -398,9 +409,9 @@ class T1Layer:
             self.ex.ROWS,
             self.ex.TOPK,
         ):
-            raise ValueError(f"t1: x {tuple(x.shape)}, topk {tuple(ids.shape)}")
+            raise ValueError(f"span: x {tuple(x.shape)}, topk {tuple(ids.shape)}")
         if x.dtype != torch.bfloat16:
-            raise TypeError(f"t1: x must be bf16, got {x.dtype}")
+            raise TypeError(f"span: x must be bf16, got {x.dtype}")
         x = x.contiguous()
         if not out.is_contiguous():
             # strided out (not SGLang's case): run into a dense buffer, then copy
@@ -432,4 +443,4 @@ class T1Layer:
 
 
 def build(key):
-    return T1Layer(key)
+    return StageLayer(key)

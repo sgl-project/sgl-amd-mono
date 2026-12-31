@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1) phase groups: front A (x quant + wqkv_a) and front B (q_norm + quant + wq_b, CSA also the
+"""Phase groups of the span template: front A (x quant + wqkv_a) and front B (q_norm + quant + wq_b, CSA also the
 indexer's wq_b = 5b, then step 4 by each head's last CTA), the stage launch's ``attn_front`` plan k3 + LASTC.
 
 The bodies are the stage launch's ``stages/attn_front.build_front`` closures ``body_a`` / ``body_b`` moved to module level;
@@ -64,6 +64,8 @@ from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_front import (
     stamp,
     stamps_out_k3,
 )
+
+from .widths import wide
 
 _STREAM = fx.Stream(None)
 SOURCES = kernel_sources(__name__)
@@ -398,7 +400,7 @@ def build_single(cfg, qnw_f32, kvw_f32, tag, stem="dsv4_ka_front"):
 
 # ---------------------------------------------------------------- the groups of a layer launch
 try:  # the assembler's runtime (the layer launch's groups below need it)
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR  # noqa: F401
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR  # noqa: F401
 except ImportError:  # the single-launch builds above do not need it
     LR = None
 
@@ -406,14 +408,14 @@ from aiter.ops.flydsl.kernels import buffer_ops as _bo  # noqa: E402
 from flydsl.expr import gpu as _gpu  # noqa: E402,F401
 
 from sgl_amd_mono.common.ops import rsrc as _rsrc  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
+    pre_boundary as PM,
+)
 from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_front import (  # noqa: E402
     CTR_HEAD,
     HEADS,
     ctiles,
     traced,
-)
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import (  # noqa: E402  (the shared-argument tables)
-    pre_boundary as PM,
 )
 
 # the norm weights the service hands the layer are bf16 (the stage launch's glue builds with qnw_f32 = kvw_f32 = False)
@@ -533,16 +535,34 @@ def run_a_tg32(c, w1, xl):
     AF.a_store_wave7_tg(c)
 
 
+def _early_loads(c):
+    """Trace time: front A and front B issue their weight loads ahead of their waits. Up to ``NARROW_MAX`` rows on
+    every layer. Above it on HCA layers only: at 14 rows, with cold weights, the early loads win 1.0 us on HCA
+    layers and lose 0.7-1.0 us on CSA layers, so CSA keeps the stage launch's bodies."""
+    return not wide(c["S"]) or c["key"].ratio == 128
+
+
+def _drop_stashes():
+    """Trace time, at the start of a launch's front A: nothing the trace of another kernel left (``_STASH``,
+    ``pre_compressor._STASH_C``) reaches this one's front B or compP."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_compressor as PC
+
+    _STASH.clear()
+    PC._STASH_C.clear()
+
+
 @traced
 def fronta_body(c, u):
     """Group ``fronta`` (order frontA): wait for A.x (bnda's row tasks), then the stage's launch A on task u, x read
     and qkv_a written at device scope (both are this launch's)."""
-    cfg = front_cfg(c["S"], c["key"].ratio)
+    S = c["S"]
+    cfg = front_cfg(S, c["key"].ratio)
+    _drop_stashes()
     cc = front_ctx_k1(c, u, cfg, "fronta")
     cc["cm_x"] = CM_DEV
     cc["cm_out"] = CM_DEV
-    if const_expr(cfg.tg2 and not cfg.prof):
-        # the wqkv_a tile's loads go out before the wait for A.x. A.x comes from boundary A's 7 row tasks,
+    if const_expr(cfg.tg2 and not cfg.prof and _early_loads(c)):
+        # the wqkv_a tile's loads go out before the wait for A.x. A.x comes from boundary A's row tasks,
         # later than a CTA reaches front A (after its boundary slice); with the weights (114 KB tile, 57 KB a
         # CTA) requested only after the wait, the HBM stream sat behind the hand-off. Same loads, same arithmetic
         # and summation order (the stage launch's run_a_tg on them), only issued earlier: the bits are the stage launch's.
@@ -567,7 +587,7 @@ def fronta_body(c, u):
         if const_expr(PM.in_launch(c, "bnda")):
             LR.wait(c, "bnda", u)
         # layer 0 quantizes the fp32 x boundary A's row tasks left in the scratch (SGLang's layer-0 operand)
-        x32 = bool(getattr(c["key"], "first", False)) and PM.in_launch(c, "bnda")
+        x32 = PM.first_layer(c["key"], S) and PM.in_launch(c, "bnda")
         if const_expr(x32):
             xl = a_x_issue_tg32(cc, PM.local_args("fronta", c["a"], ("x32",))["x32"])
         else:
@@ -591,6 +611,11 @@ def fronta_body(c, u):
         else:
             run_a_tg(cc, w1, xl)
     else:
+        if const_expr(wide(S)):
+            # CSA above ``NARROW_MAX`` rows -- compP's task u runs on this CTA right after this one (fronta -> compp,
+            # chained bases, resident rotation); the first CPF_N of its weight loads go out here, before the wait
+            # for A.x (the HBM idles while boundary A's row tasks finish), and compP uses these registers
+            _stash_compp_a(c, u)
         # no boundary A in this span (the need is optional and was dropped): skip the wait (LR.wait
         # raises when every source of a wait was dropped)
         if const_expr(PM.in_launch(c, "bnda")):
@@ -630,6 +655,7 @@ def frontb_body(c, u):
         and not cfg.early
         and not cfg.prof
         and b_dense_ct(cc, 0)
+        and _early_loads(c)
     ):
         # the stage launch's body_b with the wq_b (CSA: + the indexer's wq_b) loads issued before the wait for
         # front A (they do not depend on it); q_lora and q_norm's weight after it. The same loads and arithmetic
@@ -670,9 +696,14 @@ def frontb_body(c, u):
 
 
 def _fa_comp_stash_on(c):
-    """Trace time: front A reads compP's weights for compP's task on this CTA: HCA, resident rotation,
-    boundary A and compP in this launch, no attention (the pre spans: the layer / attn_half spans have no VGPRs to
-    spare)."""
+    """Trace time: front A reads compP's weights for compP's task on this CTA (resident rotation: compP is the
+    next group there and runs the same task index). Up to ``NARROW_MAX`` rows on HCA layers: boundary A and compP
+    in this launch, no attention (the pre spans: the layer / attn_half spans have no VGPRs to spare); the CSA
+    counterpart is front B's (``_comp_stash_on``). Above it on CSA layers: compP and boundary A in this launch."""
+    if wide(c["S"]):
+        return bool(
+            c["key"].ratio == 4 and PM.in_launch(c, "compp") and PM.in_launch(c, "bnda")
+        )
     rt = c.get("rt") or {}
     n = rt.get("n", {})
     return bool(
@@ -685,38 +716,56 @@ def _fa_comp_stash_on(c):
 
 
 def _stash_compp_a(c, u):
-    """HCA: compP's 57 KB of weights a task (14.7 MB a launch, HBM-bound) are read here -- after front A's
-    own weights came in (its wait for A.x returns behind them) and after its x loads -- while front A
-    quantizes x and runs its MFMAs with the HBM idle. compP is
-    the next group on this CTA (order compP, task u: chained bases, every group 256 tasks) and uses these registers:
-    the same loads (``compp_weight_loads``: instructions, addresses, sizes, cache policy) and arithmetic, so the
-    bits are the stage launch's. The CSA counterpart is front B's."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_compressor as PC
+    """compP's weight loads of task u, issued by front A's task u. compP is the next group on this CTA (order
+    compP, task u: chained bases, every group 256 tasks) and uses these registers: the same loads
+    (``compp_weight_loads``: instructions, addresses, sizes, cache policy, in compP's order) and arithmetic, so the
+    bits are the stage launch's.
+
+    Up to ``NARROW_MAX`` rows, HCA: compP's 57 KB of weights a task (14.7 MB a launch, HBM-bound) are read after
+    front A's own weights came in (its wait for A.x returns behind them) and after its x loads -- while front A
+    quantizes x and runs its MFMAs with the HBM idle. Above it, CSA: the first ``CPF_N`` of compP's loads go out
+    before front A waits for A.x."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_compressor as PC
 
     PC._STASH_C.clear()  # nothing from another kernel's trace
-    key = c["key"]
-    K = PC.comp_consts(PC.comp_cfg(c["S"], key.ratio, key.tokens))
-    pa = PM.local_args("fronta", c["a"], FRONT_ARGS_APC)
+    if const_expr(not _fa_comp_stash_on(c)):
+        return
+    S, key = c["S"], c["key"]
+    K = PC.comp_consts(PC.comp_cfg(S, key.ratio, key.tokens))
+    names = front_args_apc(S, key.ratio)
+    pa = PM.local_args("fronta", c["a"], names)
     rocdl.sched_barrier(
         0
-    )  # after front A's x loads (a wave's loads complete in issue order)
-    PC._STASH_C["wc"] = PC.compp_weight_loads(u, c["wave"], c["lane"], [pa["pcw0"]], K)
-    rocdl.sched_barrier(0)
+    )  # after the loads front A issued so far (a wave's loads complete in issue order)
+    PC._STASH_C["wc"] = PC.compp_weight_loads(
+        u,
+        c["wave"],
+        c["lane"],
+        [pa[n] for n in names],
+        K,
+        n_first=CPF_N if wide(S) else None,
+    )
+    rocdl.sched_barrier(0)  # and ahead of what this task issues next
 
 
 def _comp_stash_on(c):
-    """Trace time: front B reads compP's weights for compP's task on this CTA: CSA, resident rotation,
-    compP in this launch right after front B (order frontB + 2: the same task index on the same CTA)."""
+    """Trace time: front B reads compP's weights for compP's task on this CTA: CSA up to ``NARROW_MAX`` rows,
+    resident rotation, compP in this launch right after front B (order frontB + 2: the same task index on the
+    same CTA). (Above ``NARROW_MAX`` rows compP runs before front B: ``_fa_comp_stash_on``.)"""
     return bool(
-        c["key"].ratio == 4 and PM.in_launch(c, "compp") and PM.in_launch(c, "frontb")
+        not wide(c["S"])
+        and c["key"].ratio == 4
+        and PM.in_launch(c, "compp")
+        and PM.in_launch(c, "frontb")
     )
 
 
 def _stash_compp(c, u):
-    """CSA: compP's 147 KB of weights a task (HBM-bound) are read here,
-    after front B's own loads, while front B computes; compP then uses these registers (the same loads, addresses
-    and arithmetic: the bits are the stage launch's)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_compressor as PC
+    """CSA up to ``NARROW_MAX`` rows (``_comp_stash_on``): compP's 147 KB of weights a task (HBM-bound) are read
+    here, after front B's own loads, while front B computes; compP then uses these registers (the same loads,
+    addresses and arithmetic: the bits are the stage launch's). Anywhere else it only empties the stash, so that
+    nothing of an earlier trace reaches compP."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_compressor as PC
 
     PC._STASH_C.clear()  # nothing from another kernel's trace
     if const_expr(not _comp_stash_on(c)):
@@ -737,6 +786,12 @@ def _stash_compp(c, u):
 
 
 # ---------------------------------------------------------------- front B's step 4 after compT (CSA, pre spans)
+def frontc_on(rows: int, ratio: int) -> bool:
+    """Whether a layer has the group ``frontc``: CSA up to ``NARROW_MAX`` rows, where compP follows front B on every
+    CTA (above it compP runs before front B, and front B keeps its step 4)."""
+    return ratio == 4 and not wide(rows)
+
+
 def _fc_here(c):
     """Trace time: front B hands step 4 to ``frontc`` -- CSA, the resident stash path, ``frontc`` in the launch, and
     no attention in it (attention reads q_out in the same launch: there front B keeps its LASTC)."""
@@ -809,10 +864,11 @@ CTAS_PER_HEAD_B = BLOCKS // HEADS  # 16 front B tasks a head
 
 
 def frontc_groups(key):
-    """``frontc`` for CSA keys with the resident stash path (else nothing: front B keeps its LASTC)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    """``frontc`` for the keys that have it (``frontc_on``: CSA with the resident stash path; else nothing: front B
+    keeps its LASTC)."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
-    if key.ratio != 4:
+    if not frontc_on(key.batch * key.tokens, key.ratio):
         return []
     return [
         LA.Group(
@@ -859,19 +915,34 @@ FRONT_ARGS_A = ("x", "w1", "ws1", "qkv")
 # fronta binder wrapper registered below; pre_binders / SHARED untouched)
 FRONT_ARGS_APF = FRONT_ARGS_A + ("pw2", "pw2i")
 # values one group's trace hands a later group's trace on the same CTA (the resident placement, the one the hosts
-# build: task u of every group runs on the same CTA)
+# build: task u of every group runs on the same CTA; the groups' bodies are straight-line code of that CTA).
+# Emptied at the start of a launch's front A (``_drop_stashes``).
 _STASH: dict = {}
 FRONT_ARGS_B = tuple(n for n in ARGS if n not in ("scratch", "x", "w1", "ws1"))
-# front B's own pointers to compP's pre-shuffled weight copies (CSA; bound by the frontb binder wrapper)
-FRONT_ARGS_BPC = ("pcw0", "pcw1")
-# front A's own pointer to compP's pre-shuffled weight copy (HCA; bound by the fronta binder wrapper)
-FRONT_ARGS_APC = ("pcw0",)
+# how many of compP's 18 weight loads a wave front A issues for it on CSA layers above ``NARROW_MAX`` rows: all of
+# them
+CPF_N = 18
+
+
+def front_args_apc(rows: int, ratio: int) -> tuple:
+    """Front A's own pointers to compP's pre-shuffled weight copies (bound by the fronta binder wrapper), on the
+    layers where front A issues compP's weight loads (``_stash_compp_a``): HCA up to ``NARROW_MAX`` rows (its one
+    copy), CSA above it (its two)."""
+    if wide(rows):
+        return ("pcw0", "pcw1") if ratio == 4 else ()
+    return ("pcw0",) if ratio == 128 else ()
+
+
+def front_args_bpc(rows: int, ratio: int) -> tuple:
+    """Front B's own pointers to compP's pre-shuffled weight copies (bound by the frontb binder wrapper), on the
+    layers where front B issues compP's weight loads (``_stash_compp``): CSA up to ``NARROW_MAX`` rows."""
+    return ("pcw0", "pcw1") if ratio == 4 and not wide(rows) else ()
 
 
 def front_groups(key):
     """``fronta`` (256 tasks: token group u // 128, wqkv_a tile u % 128) and ``frontb`` (256 tasks: wq_b rows
     32 u .. 32 u + 31, head u // 16; step 4 by each head's last task). Neither is resident (no wait inside)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     S = key.batch * key.tokens
     cfg = front_cfg(S, key.ratio)
@@ -879,18 +950,14 @@ def front_groups(key):
     # front A's path reads x, w1, ws1, qkv (tg2: a_x_issue_tg, a_weight_loads_tg, a_mfma_tg, phase_a_store_tg);
     # front B's reads the rest (bdense + lastc: q_lora prep, wq_b (+ 5b), q / idx.q, step 4, the ring rows)
     # layer 0's front A reads the fp32 x boundary A's row tasks wrote (pre_boundary.L0_X32)
-    l0 = bool(getattr(key, "first", False)) and not bool(
-        getattr(key, "skip_bnd_a", False)
-    )
+    l0 = PM.first_layer(key, S) and not bool(getattr(key, "skip_bnd_a", False))
     args_a = PM.decl_args(
         "fronta",
-        FRONT_ARGS_APF
-        + (("x32",) if l0 else ())
-        + (FRONT_ARGS_APC if key.ratio == 128 else ()),
+        FRONT_ARGS_APF + (("x32",) if l0 else ()) + front_args_apc(S, key.ratio),
     )
     args_b = PM.decl_args(
         "frontb",
-        FRONT_ARGS_B + (FRONT_ARGS_BPC if key.ratio == 4 else ()),
+        FRONT_ARGS_B + front_args_bpc(S, key.ratio),
         i32=("swa_rows",),
     )
     gives_b = [
@@ -946,16 +1013,24 @@ def front_groups(key):
                         task_map=lambda u: u,
                     ),
                 )
-                if key.ratio == 4
+                if frontc_on(S, key.ratio)
                 else ()
             ),
         ),
     ]
 
 
+def _rows(key) -> int:
+    """The rows of a span key as the binders get it (requests a step x tokens a request)."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
+
+    return pre_binders.S_OF(key)
+
+
 class _FrontaPrefetchBinder:
     """Pre's fronta binder plus the wq_b pointers front A reads front B's rows from (``pw2`` / ``pw2i``:
-    the same tensors front B's binder binds as w2 / w2i)."""
+    the same tensors front B's binder binds as w2 / w2i) and, where front A issues compP's weight loads
+    (``front_args_apc``), compP's weight copies (``pcw0`` / ``pcw1``: the tensors compP's binder binds as w0 / w1)."""
 
     def __init__(self, inner):
         self.inner = inner
@@ -973,10 +1048,13 @@ class _FrontaPrefetchBinder:
             else state["self_attn.wq_b.weight"]
         )
         made = 0
-        if key.ratio == 128:
-            # compP's weight copy (HCA) -- the tensor compP's binder binds as w0
+        names = front_args_apc(_rows(key), key.ratio)
+        if names:
             sh, made = _comp_shuf(key, state)
-            d["pcw0"] = sh[0]
+            for i, name in enumerate(names):
+                d[name] = sh[i]
+        # span_host adds a binder's extra_bytes after its static(): the copy is counted by whichever binder made it
+        # (compP's CompStage.prepare then finds it and reports 0)
         self.extra_bytes = int(getattr(self.inner, "extra_bytes", 0) or 0) + made
         return d
 
@@ -986,11 +1064,11 @@ class _FrontaPrefetchBinder:
 
 def _comp_shuf(key, state):
     """compP's pre-shuffled weight copies of this layer (``stages/attn_comp_stage.CompStage.prepare``'s, looked up in
-    the same per-tensor slot under the same layout key, made there if front B's binder runs first: one copy a layer).
+    the same per-tensor slot under the same layout key, made here if a front binder runs first: one copy a layer).
     Returns (copies, bytes made here: 0 when the copy already existed)."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
     from sgl_amd_mono.deepseek_v4.gfx950.stages import attn_comp as AC
     from sgl_amd_mono.deepseek_v4.gfx950.stages import attn_comp_stage as ACS
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
 
     st = pre_binders._comp_stage(key)
     ws = {"w0": state[ACS.W0].contiguous()}
@@ -1009,8 +1087,8 @@ def _comp_shuf(key, state):
 
 
 class _FrontbPrefetchBinder:
-    """Pre's frontb binder plus compP's weight copies (``pcw0`` / ``pcw1``, CSA: the tensors compP's
-    binder binds as w0 / w1)."""
+    """Pre's frontb binder plus, where front B issues compP's weight loads (``front_args_bpc``), compP's weight
+    copies (``pcw0`` / ``pcw1``: the tensors compP's binder binds as w0 / w1)."""
 
     def __init__(self, inner):
         self.inner = inner
@@ -1022,7 +1100,7 @@ class _FrontbPrefetchBinder:
     def static(self, key, state, meta):
         d = dict(self.inner.static(key, state, meta) or {})
         made = 0
-        if key.ratio == 4:
+        if front_args_bpc(_rows(key), key.ratio):
             sh, made = _comp_shuf(key, state)
             d["pcw0"], d["pcw1"] = sh[0], sh[1]
         # span_host adds a binder's extra_bytes after its static(): the copy is counted by whichever binder made it
@@ -1036,7 +1114,7 @@ class _FrontbPrefetchBinder:
 
 def register():
     """Register front A / front B with the assembler (``span_plan.register``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     pre_binders.register_binders()
     try:
@@ -1050,7 +1128,7 @@ def register():
             span_host.register_binder("frontb", _FrontbPrefetchBinder(b))
     except ImportError:
         pass
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     LA.register(LA.SEG["frontA"], LA.SEG["frontB"], front_groups)
     LA.register(LA.SEG["compT"] + 1, LA.SEG["compT"] + 1, frontc_groups)

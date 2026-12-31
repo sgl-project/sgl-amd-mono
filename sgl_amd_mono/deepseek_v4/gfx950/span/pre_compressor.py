@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1) phase group: the compressor / indexer projections of x (the stage launch's ``attn_comp``), as a group a
-layer launch places on its resident CTAs.
+"""Phase group of the span template: the compressor / indexer projections of x (the stage launch's ``attn_comp``), as
+a group a layer launch places on its resident CTAs.
 
 The body is the stage launch's ``stages/attn_comp.build_comp`` closure ``run(c)`` moved to module level: what it closed
 over (the build constants) is the explicit ``CompK`` argument, the helpers it called (``g0row``, ``g1row``,
@@ -62,6 +62,8 @@ from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_comp import (
     q4_tasks,
     scratch_layout,
 )
+
+from .widths import wide
 
 try:
     from sgl_amd_mono.common.ops import traced as _dev
@@ -551,13 +553,14 @@ def comp_run(c, K):
 
 
 # ---------------------------------------------------------------- projection (compP) | tail (compT)
-# compP (order compP, between front A and front B): the GEMM of every group's task -- its weight / x loads, the MFMA
+# compP: the GEMM of every group's task -- its weight / x loads, the MFMA
 # chains, the CTA's 8 waves summed in LDS -- then the non-reducer parts publish their partials (the mailbox, tag
 # from the layer's epoch) and every thread's own sums go to the carry (LDS kept from compP to compT on the same
-# CTA). compT (order compT, after front B): the write / compress plans, 5c (CSA: idx.q is front B's), the
+# CTA). compT: the write / compress plans, 5c (CSA: idx.q is front B's), the
 # block ends' prefetches, then the stage launch's reducers (poll the other parts, sum in part order, store, state rows),
 # the in-place compress of the block-end dims and the finishers. The per-element arithmetic and every sum's order
 # are unchanged; what moves is when the loads go out (the block ends' state / ape loads after the GEMM, not under it).
+# Where the two groups sit among pre's: ``comp_orders``.
 def comp_tasks(c, K):
     """Every group's task of task ``c["bid"]``: (group, live, tile, part, weight address, first row, bytes)."""
     S, groups, ng = K.S, K.groups, K.ng
@@ -587,9 +590,12 @@ def comp_tasks(c, K):
     return tasks
 
 
-# values front B's trace hands compP's trace on the same CTA. CSA: compP (order frontB + 2) follows front B
-# on every CTA and runs the same task index (chained bases, every group 256 tasks); in resident rotation each group's
-# body is straight-line code, so a value made in front B's body dominates compP's. Cleared by front B's trace.
+# values the trace of the group ahead of compP hands compP's trace on the same CTA: compP's weight loads, issued
+# there for compP's task of the same index (chained bases, every group 256 tasks). That group is front A (HCA up
+# to ``NARROW_MAX`` rows, CSA above it: compP at order compP follows front A on every CTA) or front B (CSA up to
+# ``NARROW_MAX`` rows: compP at order frontB + 2 follows front B). In resident rotation each group's body is
+# straight-line code, so a value made in that group's body dominates compP's. Cleared by front A's trace and by
+# the trace that fills it, popped by compP's.
 _STASH_C: dict = {}
 
 
@@ -626,14 +632,17 @@ def compp_weight_loads(bid, wave, lane, waddrs, K, n_first=None):
 @_dev
 def compp_run(c, K):
     """compP on task ``c["bid"]``: loads, MFMA chains, LDS sums, the non-reducer partials out, own sums -> carry
-    (``c["carry"]``: f32 [ng][512], thread tid's at gi * 512 + tid)."""
+    (``c["carry"]``: f32 [ng][512], thread tid's at gi * 512 + tid). Without a carry (``c["carry"]`` None, see
+    ``_carry_ptr``) the reducer part publishes its own sums through the mailbox too (its slot of the group's
+    region, unused in the stage launches), and compT's reducer polls all the parts."""
     cfg, S, NC, groups, NRED, ng, NI = K.cfg, K.S, K.NC, K.groups, K.NRED, K.ng, K.NI
     tid, lane, wave = c["tid"], c["lane"], c["wave"]
     a = c["args"]
     cm_x = c.get("cm_x", 0)
+    nc = c.get("carry") is None
     pre_av = c.get(
         "pre_av"
-    )  # the weights front B read for this task (compp_weight_loads), or None
+    )  # the weights the group ahead read for this task (compp_weight_loads), or None
     j = lane // 16
     tasks = comp_tasks(c, K)
     rx = rsrc(a["x"], S * HIDDEN * 2)
@@ -705,10 +714,14 @@ def compp_run(c, K):
         for w in range_constexpr(1, WAVES):
             v = v + fx.ptr_load(c["red"] + (src + w * 256))
         own.append(v)
-        fx.ptr_store(v, c["carry"] + (gi * THREADS + tid))
+        if const_expr(not nc):
+            fx.ptr_store(v, c["carry"] + (gi * THREADS + tid))
     for gi in range_constexpr(ng):
         g, live, tile, part, w_addr, w_row0, nb = tasks[gi]
-        pub = live & (part != g.parts - 1) & active
+        if const_expr(nc):
+            pub = live & active
+        else:
+            pub = live & (part != g.parts - 1) & active
         if pub:
             c["mb"].put(
                 c[f"g{gi}"], ((tile * g.parts + part) * S + t) * TILE + r, own[gi]
@@ -722,6 +735,8 @@ def compp_run(c, K):
 # its wave 7 delays it; on a task that reduces nothing 5c delays nothing. This runs
 # 5c task k on the k-th task (in task order) that reduces nothing and finishes nothing: even (the compressor's 2 parts),
 # not 7 t + 6 (the indexer's 7 parts), not a finisher. Same 5c tasks, same arithmetic; only the CTA that runs each.
+# (Up to ``NARROW_MAX`` rows, where compT's tail runs the 5c. Above it the 5c runs behind the tail, on tasks
+# 0 .. NQ - 1: ``compt_q4``.)
 def q4_host(K, bid, NQ):
     """(task ``bid`` hosts a 5c task, which one) -- traced; the formula is checked against the plain list at trace time."""
     g0, g1 = K.groups[0], K.groups[1]
@@ -752,8 +767,12 @@ def q4_host(K, bid, NQ):
 
 
 @_dev
-def compt_run(c, K):
-    """compT on task ``c["bid"]`` (the same CTA ran compP's task ``c["bid"]``; its own sums are in the carry)."""
+def compt_run(c, K, q4=True):
+    """compT on task ``c["bid"]`` (the same CTA ran compP's task ``c["bid"]``; its own sums are in the carry).
+    Without a carry (``c["carry"]`` None) the reducer polls its own part's sums from the mailbox with the others
+    (same values, same summation order: parts 0 .. parts - 1). ``q4`` False: the 5c part (idx.q -> FP4) is left
+    out -- ``compt_q4`` runs it after the caller's wait on front B; the state rows and block ends do not read
+    anything front B writes, so they need not wait for it."""
     cfg, S, NC, groups, NFIN, ng = K.cfg, K.S, K.NC, K.groups, K.NFIN, K.ng
     KQ, KD, NI, KD1, IFIN, NPF, CW0, IW0 = (
         K.KQ,
@@ -767,6 +786,10 @@ def compt_run(c, K):
     )
     bid, tid, lane, wave = c["bid"], c["tid"], c["lane"], c["wave"]
     a = c["args"]
+    nc = c.get("carry") is None
+    # CSA up to ``NARROW_MAX`` rows: the compressor's in-place dims of a task run after the indexer's (at the end,
+    # see there); otherwise between the two reducers
+    dims_last = cfg.icomp and not wide(S)
     pwv = fx.Vector.filled(2, 0, fx.Int32)
     if const_expr(cfg.state):
         pwv = fx.Vector(
@@ -791,7 +814,7 @@ def compt_run(c, K):
     anyv = fx.Int32(0)
     pws = []
     tasks = comp_tasks(c, K)
-    if const_expr(cfg.q4):
+    if const_expr(cfg.q4 and q4):
         NQ = q4_tasks(S)
         assert NQ <= BLOCKS
         qok, qtask = q4_host(
@@ -841,7 +864,7 @@ def compt_run(c, K):
                         c, picks[k][1], cfg, d1, red1 & ok_k, 128, "st1", "iape"
                     )
                 )
-    if const_expr(cfg.q4):
+    if const_expr(cfg.q4 and q4):
         if qlive:
             q4_compute_store(c, qtask, S, ql, qlive)
     r = tid % TILE
@@ -849,7 +872,11 @@ def compt_run(c, K):
     active = tid < S * TILE
     own = []
     for gi in range_constexpr(ng):
-        own.append(fx.ptr_load(c["carry"] + (gi * THREADS + tid)))
+        if const_expr(nc):
+            own.append(fx.Float32(0.0))
+        else:
+            own.append(fx.ptr_load(c["carry"] + (gi * THREADS + tid)))
+    npoll = 1 - int(nc)  # the parts the poll leaves out (the carried own part)
     for gi in range_constexpr(ng):
         g, live, tile, part, w_addr, w_row0, nb = tasks[gi]
         if live & (part == g.parts - 1):
@@ -857,15 +884,16 @@ def compt_run(c, K):
             if active:
                 specs = [
                     (c[f"g{gi}"], ((tile * g.parts + p) * S + t) * TILE + r, 1)
-                    for p in range(
-                        g.parts - 1
-                    )  # the poll leaves the carried own part out
+                    for p in range(g.parts - npoll)
                 ]
                 got = c["mb"].poll(specs)
                 tot = got[0][0].bitcast(fx.Float32)
                 for p in range_constexpr(1, g.parts - 1):
                     tot = tot + got[p][0].bitcast(fx.Float32)
-                tot = tot + own[gi]
+                if const_expr(nc):
+                    tot = tot + got[g.parts - 1][0].bitcast(fx.Float32)
+                else:
+                    tot = tot + own[gi]
                 tot = bf16_round(tot)
                 comp_store_out(c, K, g, tile, t, r, tot)
                 if const_expr(cfg.state):
@@ -875,7 +903,7 @@ def compt_run(c, K):
                 gpu.barrier()
                 if active:
                     comp_store_state(c, K, g, tile, t, r, gi * NFIN)
-        if const_expr(gi == 0 and cfg.comp and not cfg.icomp):
+        if const_expr(gi == 0 and cfg.comp and not dims_last):
             if anyv != 0:
                 for k in range_constexpr(NPF):
                     if picks[k][0] != 0:
@@ -913,26 +941,28 @@ def compt_run(c, K):
                                 "cz",
                                 128,
                             )
-                # CSA: the compressor's in-place dims of this task after the indexer's, not between the
-                # two reducers. The indexer finisher (tasks 128 + k) ends the CSA launch and waits for the indexer
-                # dims; on a task that reduces both a compressor tile and an indexer tile (odd 7 t + 6) the compressor's
-                # dim math (waves 4-7) held the indexer reducer's state barrier and then the indexer dims (the same
-                # waves). The compressor finisher (255 - k) has slack. Same math, same values.
-                for k in range_constexpr(NPF):
-                    if picks[k][0] != 0:
-                        if live & (part == g.parts - 1) & cwok:
-                            e0 = wave - CW0
-                            comp_dim_math(
-                                c,
-                                k,
-                                picks[k][1],
-                                cfg,
-                                S,
-                                KD * tile + e0,
-                                [q * KD + e0 for q in range(KQ)],
-                                0,
-                                pre[k],
-                            )
+                if const_expr(dims_last):
+                    # CSA up to ``NARROW_MAX`` rows: the compressor's in-place dims of this task after the indexer's,
+                    # not between the two reducers. The indexer finisher (tasks 128 + k) ends the CSA launch and waits
+                    # for the indexer dims; on a task that reduces both a compressor tile and an indexer tile (odd
+                    # 7 t + 6) the compressor's dim math (waves 4-7) held the indexer reducer's state barrier and then
+                    # the indexer dims (the same waves). The compressor finisher (255 - k) has slack. Same math, same
+                    # values.
+                    for k in range_constexpr(NPF):
+                        if picks[k][0] != 0:
+                            if live & (part == g.parts - 1) & cwok:
+                                e0 = wave - CW0
+                                comp_dim_math(
+                                    c,
+                                    k,
+                                    picks[k][1],
+                                    cfg,
+                                    S,
+                                    KD * tile + e0,
+                                    [q * KD + e0 for q in range(KQ)],
+                                    0,
+                                    pre[k],
+                                )
             if const_expr(NPF < S):
                 if cnt > NPF:
                     guard.stop_launch()
@@ -1321,16 +1351,16 @@ def build_single(cfg, stem="dsv4_ka_comp"):
 
 # ---------------------------------------------------------------- the group of a layer launch
 try:  # the assembler's runtime (the layer launch's groups below need it)
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR  # noqa: F401
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR  # noqa: F401
 except ImportError:  # the single-launch builds above do not need it
     LR = None
 
+from sgl_amd_mono.deepseek_v4.gfx950.span import (  # noqa: E402  (the shared-argument tables)
+    pre_boundary as PM,
+)
 from sgl_amd_mono.deepseek_v4.gfx950.stages.attn_comp import (  # noqa: E402
     CompConfig,
     comp_npf,
-)
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import (  # noqa: E402  (the shared-argument tables)
-    pre_boundary as PM,
 )
 
 COMP_ARGS = tuple(n for n in ARGS if n not in ("scratch", "epoch", "stamps"))
@@ -1430,7 +1460,12 @@ def _comp_ctx2(c, u, K, ep, group):
 
 
 def _carry_ptr(c):
-    """The carry ``comp_own``'s LDS address."""
+    """The carry ``comp_own``'s LDS address. Above ``NARROW_MAX`` rows: None where the group runs without the carry
+    (built alone, or compT in a launch without compP); the own sums then go through the mailbox (``compp_run``,
+    ``compt_run``)."""
+    if wide(c["S"]):
+        cr = c.get("carry", {}).get("comp_own")
+        return cr.own.ptr if cr is not None else None
     return c["carry"]["comp_own"].own.ptr
 
 
@@ -1451,17 +1486,20 @@ def compp_body(c, u):
     if const_expr("shuf" in K.cfg.opts):
         cc["pre_av"] = _STASH_C.pop(
             "wc", None
-        )  # CSA: front B on this CTA read compP's weights
+        )  # the group ahead on this CTA read compP's weights (see _STASH_C)
     compp_run(cc, K)
 
 
 @_dev
 def compt_body(c, u):
-    """Group ``compt`` (order compT): CSA waits for all of front B (5c reads idx.q); then the tail of task u
-    (``compt_run``; the partials of the other parts come through compP's mailbox: polling it is the wait)."""
+    """Group ``compt`` (order compT): the tail of task u (``compt_run``; the partials of the other parts come through
+    compP's mailbox: polling it is the wait). CSA also waits for front B, whose idx.q the 5c reads: up to
+    ``NARROW_MAX`` rows ahead of the tail, on the tasks that host a 5c task; above it behind the tail, on every
+    task, and the 5c follows (``compt_q4``)."""
+    S = c["S"]
     key = c["key"]
-    K = comp_consts(comp_cfg(c["S"], key.ratio, key.tokens))
-    if const_expr(K.cfg.q4):
+    K = comp_consts(comp_cfg(S, key.ratio, key.tokens))
+    if const_expr(K.cfg.q4 and not wide(S)):
         # idx.q (front B's) is read only by 5c, and 5c runs on the tasks ``q4_host`` picks: the other
         # tasks -- every reducer and finisher among them -- spend no device-scope poll round trip before their
         # reducer work. The barrier a wait ends with stays on every task.
@@ -1478,26 +1516,83 @@ def compt_body(c, u):
     # every store of compT at device scope: idx.weights / q_fp4 / q_scale, this step's compressed KV row and index-K
     # page are read by index / attn in the same launch
     swap_bo(True)
-    compt_run(cc, K)
+    if const_expr(wide(S)):
+        # the state rows and block ends first (they read compP's partials and the state pools, nothing of
+        # front B's), then -- CSA -- the wait on front B and the 5c that reads its idx.q (a wait at the top would
+        # hold every compT task until the last front B task was done)
+        compt_run(cc, K, q4=False)
+        if const_expr(K.cfg.q4):
+            LR.wait(c, "frontb", u)
+            compt_q4(cc, K)
+    else:
+        compt_run(cc, K)
     swap_bo(False)
+
+
+@_dev
+def compt_q4(c, K):
+    """compT's 5c on task ``c["bid"]``, behind the caller's wait on front B: idx.q -> RoPE + Hadamard + FP4 ->
+    idx.q_fp4 / q_scale, on the last wave of the tasks below ``q4_tasks(S)`` (5c task k on task k, as the stage
+    launches ran it). idx.q is front B's, written in this launch: read at device scope (``c["cm_iq"]``)."""
+    S = K.S
+    bid, wave = c["bid"], c["wave"]
+    NQ = q4_tasks(S)
+    assert NQ <= BLOCKS
+    qlive = (bid < NQ) & (wave == WAVES - 1)
+    qtask = fx.min(bid, NQ - 1)
+    qw0 = fx.Vector.filled(4, 0, fx.Int32)
+    qw1 = fx.Vector.filled(4, 0, fx.Int32)
+    qcw = fx.Vector.filled(4, 0, fx.Int32)
+    qsw = fx.Vector.filled(4, 0, fx.Int32)
+    if wave == WAVES - 1:
+        qw0, qw1, qcw, qsw = q4_rope_loads(
+            c, qtask, S, qlive, q4_loads_cm(c, qtask, S, qlive)
+        )
+    ql = (qw0, qw1, qcw, qsw)
+    if qlive:
+        q4_compute_store(c, qtask, S, ql, qlive)
 
 
 COMPP_ARGS = ("x", "w0", "w1", "w2")
 COMPT_ARGS = tuple(n for n in COMP_ARGS if n not in ("x", "w0", "w1", "w2"))
 
 
+def comp_orders(rows: int, ratio: int) -> tuple:
+    """(compP's order, compT's): where the compressor's two groups sit among pre's.
+
+    Up to ``NARROW_MAX`` rows that depends on the layer kind. Front B waits for all 256 front A tasks, and an HCA
+    compP task is short enough to fill that hand-off: compP at order compP (25), between front A and front B.
+    HCA's compT needs nothing of front B (CSA's waits for idx.q), so it runs right after compP (26), and front B
+    -- whose LASTC CTAs and boundary A's row CTAs end the HCA launch -- is the last group of the span. A CSA compP
+    task is longer (143 KB of weights, HBM-bound): in that slot it delays front B, and CSA's compT then waits on
+    every CTA for idx.q (5c), so compP runs after front B (order 32) and compT at order compT (35).
+
+    Above ``NARROW_MAX`` rows compP runs at order compP and compT at order compT on every layer.
+
+    compT follows compP on the same CTA either way (the carry's task u -> task u holds: chained bases, the
+    groups from front A on have 256 tasks each)."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
+
+    if wide(rows):
+        return LA.SEG["compP"], LA.SEG["compT"]
+    if ratio == 128:
+        return LA.SEG["compP"], LA.SEG["compP"] + 1
+    return LA.SEG["frontB"] + 2, LA.SEG["compT"]
+
+
 def comp_groups_l2(key):
-    """``compp`` (order compP, 256 tasks, no wait inside: its loads, MFMAs, the partials out) and ``compt``
-    (order compT, 256 tasks, resident: the reducers poll compP's partials of lower tasks, the finishers
-    255 - k / 128 + k poll the reducers of any task). The carry ``comp_own`` (f32 [ng][512]) goes from compP's
-    task u to compT's task u (the two groups have the same base: the same CTA, in the resident placement)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_boundary as PM
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    """``compp`` (256 tasks, no wait inside: its loads, MFMAs, the partials out) and ``compt`` (256 tasks, resident:
+    the reducers poll compP's partials of lower tasks, the finishers 255 - k / 128 + k poll the reducers of any
+    task), at the orders of ``comp_orders``. The carry ``comp_own`` (f32 [ng][512]) goes from compP's task u to
+    compT's task u (the two groups have the same base: the same CTA, in the resident placement)."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_boundary as PM
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     S = key.batch * key.tokens
     cfg = comp_cfg(S, key.ratio, key.tokens)
     K = comp_consts(cfg)
     nb_p, nb_t = comp_mb_bytes(K)
+    order_p, order_t = comp_orders(S, key.ratio)
     needs_t = [LA.Need("frontb", "all", label="idx.q")] if cfg.q4 else []
     carries = (
         LA.Carry(
@@ -1511,13 +1606,7 @@ def comp_groups_l2(key):
     return [
         LA.Group(
             name="compp",
-            # Where compP sits depends on the layer kind. Front B waits for all 256 front A tasks, and an HCA
-            # compP task is short enough to fill that hand-off: order 25, between front A and front B. A CSA
-            # compP task is longer (143 KB of weights, HBM-bound): in that slot it delays front B, and CSA's
-            # compT then waits on every CTA for idx.q (5c), so it runs after front B (order 32). compT (35)
-            # follows compP on the same CTA either way (the carry's task u -> task u holds: chained bases,
-            # every group 256 tasks).
-            order=LA.SEG["compP"] if key.ratio == 128 else LA.SEG["frontB"] + 2,
+            order=order_p,
             n_cta=BLOCKS,
             lds=compp_lds(K),
             args=PM.decl_args("compp", COMPP_ARGS),
@@ -1540,10 +1629,7 @@ def comp_groups_l2(key):
         ),
         LA.Group(
             name="compt",
-            # HCA's compT needs nothing of front B (CSA's waits for idx.q), so it runs right after compP
-            # (order 26; the carry's task u -> task u still holds: 256-task groups chained), and front B -- whose
-            # LASTC CTAs and boundary A's row CTAs end the HCA launch -- is the last group of the span.
-            order=(LA.SEG["compP"] + 1) if key.ratio == 128 else LA.SEG["compT"],
+            order=order_t,
             n_cta=BLOCKS,
             lds=compt_lds(K),
             args=PM.decl_args("compt", COMPT_ARGS),
@@ -1567,9 +1653,9 @@ def comp_groups_l2(key):
 
 def register():
     """Register the compressor's groups (compP | compT) with the assembler (``span_plan.register``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     pre_binders.register_binders()
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     LA.register(LA.SEG["compP"], LA.SEG["compT"], comp_groups_l2)

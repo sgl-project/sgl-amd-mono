@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1): the FFN half layer as groups of a layer launch.
+"""One request a step: the FFN half layer as groups of a layer launch.
 
-The bodies of the stage launch's two FFN launches (``t1/experts.py``'s ``build_rug`` and
+The bodies of the stage launch's two FFN launches (``experts.py``'s ``build_rug`` and
 ``build_down2(..., ar)``), taken out of their launches so that a layer launch can run them as stages:
 
 ``route``   (168 + S tasks)
@@ -468,7 +468,7 @@ def down3_lds_fields(S=ROWS):
     ]
 
 
-DOWN3_OPTS = {"v2": 1, "lt": 1}
+DOWN3_OPTS = {"lt": 1}
 
 
 def down3_kc(
@@ -505,15 +505,11 @@ def down3_kc(
         "es": 1,
         "rd": False,
         "ps": 0,
-        "v2": 1,
-        "agd": True,
-        "xrow": 0,
         "own_o": own_o,
         "sep": 0,
         "pb": 0,
         "sb": 0,
         "lr": 0,
-        "arw": 1,
         "tag": (ep << 1) | 1,
         "ep": ep,
         "cta": bid,
@@ -522,7 +518,6 @@ def down3_kc(
         "stamps": 0,
         "mbox": mbox,
         "epoch": kmerr,
-        "part": 0,
         "rank": rank,
         "tp": 8,
         "peer": [],

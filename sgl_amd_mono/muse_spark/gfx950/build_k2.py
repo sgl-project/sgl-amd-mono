@@ -14,7 +14,6 @@ from sgl_amd_mono.common.epoch import kernel_symbol
 from sgl_amd_mono.common.ops import peer_bases
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
-from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx950.config import MAX_TOKENS, MOE_HIDDEN
 from sgl_amd_mono.muse_spark.gfx950.device import step_tag
 from sgl_amd_mono.muse_spark.gfx950.stages import post_attn
@@ -24,7 +23,6 @@ from sgl_amd_mono.muse_spark.gfx950.stages.post_attn import (
     sym_layout,
 )
 
-BRIDGE = compat.install()  # FlyDSL 0.3.2: the upstream helpers the image lacks
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 

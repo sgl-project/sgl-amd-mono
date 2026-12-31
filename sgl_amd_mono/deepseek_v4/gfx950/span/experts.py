@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1, 7 rows): one TP8 rank's MoE experts of a DeepSeek-V4-Pro layer.
+"""One request a step (7 rows): one TP8 rank's MoE experts of a DeepSeek-V4-Pro layer.
 
 A8W4 as SGLang's stock path runs it (aiter ``fused_moe``, per_1x32, gate / up
 interleaved): MXFP8 rows, MXFP4 weights, SwiGLU with limit 10, the intermediate
@@ -84,7 +84,7 @@ CM_W = CM_NT
 # ---------------------------------------------------------------- shapes
 HIDDEN = 7168
 INTER = 384  # a routed (and the fused shared) expert's intermediate on a TP8 rank
-# t1: one request's DSpark verify rows (7); a second instance of this module (``t1.experts_for``)
+# one request's DSpark verify rows (7); a second instance of this module (``experts_6rows.py``)
 # builds another row count (the draft's 6) with ``_ROWS`` set before it runs. Every kernel
 # key carries SOURCES, which carries the row count.
 ROWS = int(globals().get("_ROWS", 7))
@@ -1453,7 +1453,7 @@ def build(variant: int = 2, prof: bool = False):
     variant 1: plain loops; 2: loads of the next task / slots in flight.
     ``prof`` (v9): each CTA stamps 4 times past MIDS (ug, then down)."""
     keyed = (
-        "dsv4_t1_experts",
+        "dsv4_span_experts",
         SOURCES,
         ROWS,
         variant,
@@ -1478,8 +1478,8 @@ def build(variant: int = 2, prof: bool = False):
         bl: fx.Array[fx.Int32, PICKS * BROW, 16]
         bsl: fx.Array[fx.Int32, PICKS * GROUPS, 16]
 
-    ug_name = kernel_symbol("dsv4_t1_ug", s=ROWS, v=variant, cm=CM_W, p=int(prof))
-    down_name = kernel_symbol("dsv4_t1_down", s=ROWS, v=variant, cm=CM_W, p=int(prof))
+    ug_name = kernel_symbol("dsv4_span_ug", s=ROWS, v=variant, cm=CM_W, p=int(prof))
+    down_name = kernel_symbol("dsv4_span_down", s=ROWS, v=variant, cm=CM_W, p=int(prof))
 
     @flyc.kernel(name=ug_name, known_block_size=[THREADS, 1, 1])
     def k_ug(x: Int64, ids: Int64, w13: Int64, w13s: Int64, mid: Int64, mids: Int64):
@@ -1663,7 +1663,7 @@ def build_rug(
     # 168 + 256 CTAs, every wait on a lower CTA (``rug_split_body``)
     grid = topk0 + BLOCKS
     keyed = (
-        "dsv4_t1_route_up",
+        "dsv4_span_route_up",
         SOURCES,
         ROWS,
         hash_route,
@@ -1689,7 +1689,7 @@ def build_rug(
         rw: fx.Array[fx.Float32, max(52, 64 * NH), 16]
         epl: fx.Array[fx.Int32, 4, 16]
 
-    name = _launch_symbol("dsv4_t1_route_up", keyed)
+    name = _launch_symbol("dsv4_span_route_up", keyed)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k_rug(
@@ -1935,7 +1935,7 @@ def build_down2(post_scale=None, ar=None, prof: bool = False, v15: bool = False)
     half, sent_off, flags_offset = ar[:3] if ar is not None else (0, 0, 0)
     smax = ar[3] if ar is not None and len(ar) > 3 else AG_SMAX
     keyed = (
-        "dsv4_t1_down_sum",
+        "dsv4_span_down_sum",
         SOURCES,
         ROWS,
         CM_W,
@@ -1957,7 +1957,7 @@ def build_down2(post_scale=None, ar=None, prof: bool = False, v15: bool = False)
         ow: fx.Array[fx.Int32, ROWS * 16, 16]
         epl: fx.Array[fx.Int32, 4, 16]
 
-    name = _launch_symbol("dsv4_t1_down", keyed)
+    name = _launch_symbol("dsv4_span_down", keyed)
 
     def body(ids, wts, w2, w2s, mid, mids, out, lds, tid, bid):
         lane = tid % 64
@@ -2094,7 +2094,7 @@ UGD = 64  # ug-done marks: word UGD + bid of the object's flags buffer; words 0 
 # start (that region's last reader was the previous launch on this rank; the next writer into it is
 # the launch after this one), and the down + sum launch (``build_down2``) does the same, so the two
 # kinds of launch (and any row count) can share the peer buffer and the device epoch.
-AG_SMAX = 9  # the peer buffer is laid out for up to this many rows (t1's bound)
+AG_SMAX = 9  # the peer buffer is laid out for up to this many rows (one request a step)
 
 
 @traced

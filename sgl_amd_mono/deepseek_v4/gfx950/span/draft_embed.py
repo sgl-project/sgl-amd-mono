@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4-Pro's DSpark draft: its input embedding in one launch (the assembler's segment ``d.embed``,
-order 1010).
+order 1010), for the ``S`` draft rows of a step's requests (6 a request; a build parameter, ``EmbedCfg.rows``).
 
 What stock runs (``DeepseekV4ForCausalLMDSpark.forward_embed``, ``sglang/srt/models/deepseek_v4_dspark.py``;
 ``VocabParallelEmbedding.forward``, ``sglang/srt/layers/vocab_parallel_embedding.py``): mask the ids outside
@@ -29,8 +29,8 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.ops import rsrc
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 from sgl_amd_mono.deepseek_v4.gfx950.stages import allreduce as AR
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
 
 H = 7168
 WORDS = H // 2  # bf16 pairs a row
@@ -57,7 +57,7 @@ SGLANG_READS = {
 
 @dataclass(frozen=True)
 class EmbedCfg:
-    rows: int = 6  # S: the draft block's rows (batch x 6)
+    rows: int  # S: the step's draft rows (requests x 6)
     order: int = 1010  # the assembler's d.embed
 
 
@@ -92,7 +92,7 @@ def embed_body(c, u):
     AR.tile_allreduce(arc, u, load, store)
 
 
-def group(cfg: EmbedCfg = EmbedCfg()):
+def group(cfg: EmbedCfg):
     A = LA.Arg
     return LA.Group(
         "d_embed",
@@ -107,9 +107,9 @@ def group(cfg: EmbedCfg = EmbedCfg()):
     )
 
 
-def build_embed(cfg: EmbedCfg = EmbedCfg(), placement=None, timeline=False):
+def build_embed(cfg: EmbedCfg, placement=None, timeline=False):
     """The embedding alone (family ``draft_embed_s<rows>``): 224 tasks, resident rotation."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import assembler as L
+    from sgl_amd_mono.deepseek_v4.gfx950.span import assembler as L
 
     return L.assemble(
         [group(cfg)],
@@ -192,7 +192,7 @@ class EmbedLaunch:
 
     def exchange(self, rank, tp, group_, deadline_s):
         """The family's device state with its peer buffer: collective over ``group_``, every rank in one order."""
-        from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR
+        from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR
 
         self.group = group_
         self.fs = LR.FamilyState(

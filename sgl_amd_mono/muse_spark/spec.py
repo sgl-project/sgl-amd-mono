@@ -58,9 +58,19 @@ if GFX1250:
     # LDS ring. It reads the expert input K2 stages, as every layer the runner builds does; a standalone K3 build
     # (the kernel tests) keeps the module's own default. Set here, before the kernels' modules are imported.
     os.environ.setdefault("SGLANG_AMD_MONO_K3_WAVE", "2")
-    from sgl_amd_mono.muse_spark.gfx1250.config import WIDTHS
+    from sgl_amd_mono.muse_spark.gfx1250.config import (
+        HEAD_DIM,
+        LOCAL_KV_HEADS,
+        Q_K,
+        WIDTHS,
+    )
 else:
-    from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
+    from sgl_amd_mono.muse_spark.gfx950.config import (
+        HEAD_DIM,
+        LOCAL_KV_HEADS,
+        Q_K,
+        WIDTHS,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -510,8 +520,6 @@ class _Built:
         ):
             return
         self._attn_checks = getattr(self, "_attn_checks", 0) + 1
-        from sgl_amd_mono.muse_spark.gfx950.config import HEAD_DIM, LOCAL_KV_HEADS, Q_K
-
         attn = self.model.layers[i].self_attn.attn
         k, v = r.pool.get_kv_buffer(attn.layer_id)
         kv5d = bool(getattr(r, "kv5d", False))

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4-Pro's DSpark draft at batch 1 (one request, a block of 6 rows): the draft host
-``deepseek_v4/draft.py`` builds::
+"""DeepSeek-V4-Pro's DSpark draft for the requests of a step (a block of 6 rows a request): the draft host
+``deepseek_v4/draft.py`` builds, one for each number of requests a step it routes (``BATCHES``)::
 
     host = build(model, hf_config, ctx, batch)     # NotImplementedError: the draft's own forward
     out = host.forward(plan, input_ids, positions, forward_batch, input_embeds)
@@ -8,13 +8,14 @@
 
 Two parts:
 
-- the draft's three stages in five launches each (``draft_stage.py``; SGLang's stage makes about 32). They
+- the draft's three stages in five launches each at one request and four at two (``draft_stage.py``; SGLang's
+  stage makes about 32). They
   run in captured graphs alone: a step that is neither a graph capture nor a capture's warm-up -- an eager
   step of real tokens -- is the draft's own forward (``EAGER``), and a server that captures no decode graph
   builds no host (``deepseek_v4/draft.py``). The first routed step is the graph runner's warm-up: the ranks
   first agree on the embedding's shards, which SGLang attached after the build (``DraftStages.resolve``); then
-  it runs SGLang's forward and the launches on the same rows; every rank agrees, or batch 1 runs the draft's
-  own forward for the server's life. The warm-up's batch says that no row is a real token and SGLang's sums
+  it runs SGLang's forward and the launches on the same rows; every rank agrees, or the host's batch runs the
+  draft's own forward for the server's life. The warm-up's batch says that no row is a real token and SGLang's sums
   over the ranks return zeros there, so there is nothing to hold values against: the check holds that every
   value the launches wrote is finite and that no launch set a guard word, and its log line says that the
   values were not compared.
@@ -24,13 +25,16 @@ Two parts:
   SGLang's block on every rank before the graphs are captured.
 
 The stages round where SGLang's draft forward does not, and no step compares their values with it: each
-launch is held to the SGLang operator it stands in for by the kernel tests, and the gate of the chain is the
-acceptance rate.
+launch is held to the SGLang operator it stands in for by the kernel tests
+(``test/kernels/deepseek_v4/check_draft_chain.py``, ``check_draft_ffn.py`` and ``check_draft_markov.py``, at
+one request a step and, with ``--batch 2``, at two), and the gate of the chain is the acceptance rate.
 """
 
 import logging
 
 import torch
+
+from .widths import BATCHES  # the requests a step the stages' launches are built for
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -160,10 +164,13 @@ def _ring_rows(model, rows: int) -> list:
 
 
 class DraftHost:
-    """One rank's batch-1 draft forward: the stages' launches once the first step agreed."""
+    """One rank's draft forward of ``requests`` requests a step: the stages' launches once the first step
+    agreed."""
 
-    def __init__(self, model, stages):
+    def __init__(self, model, stages, requests: int):
         self.model, self.stages = model, stages
+        # the step this host takes: its requests, and their blocks' rows
+        self.requests, self.rows = requests, requests * ROWS
         # SGLang's own forward: the binding installs the routed forward on the instance after build
         self.stock = model.forward
         self.checked = False
@@ -176,19 +183,17 @@ class DraftHost:
         k = plan.key
         if self.stages is None:
             return f"the stages are off ({self.why})"
-        if k.batch_size != 1 or k.tokens_per_request != ROWS:
-            return (
-                f"{k.batch_size} x {k.tokens_per_request} rows (built for 1 x {ROWS})"
-            )
+        if k.batch_size != self.requests or k.tokens_per_request != ROWS:
+            return f"{k.batch_size} x {k.tokens_per_request} rows (built for {self.requests} x {ROWS})"
         if input_embeds is not None:
             return "input_embeds given"
         if (
-            tuple(input_ids.shape) != (ROWS,)
-            or tuple(positions.shape) != (ROWS,)
+            tuple(input_ids.shape) != (self.rows,)
+            or tuple(positions.shape) != (self.rows,)
             or positions.dtype != torch.int64
         ):
             return f"input_ids {tuple(input_ids.shape)}, positions {tuple(positions.shape)} {positions.dtype}"
-        if not _in_a_capture(forward_batch, ROWS):
+        if not _in_a_capture(forward_batch, self.rows):
             return EAGER
         return None
 
@@ -206,8 +211,9 @@ class DraftHost:
             if why is not None:
                 self.checked, self.why, self.stages = True, why, None
                 _LOGGER.warning(
-                    "monokernel %s: the draft's stages stay SGLang's at batch 1 (%s)",
+                    "monokernel %s: the draft's stages stay SGLang's at batch %d (%s)",
                     NAME,
+                    self.requests,
                     why,
                 )
                 return None
@@ -249,7 +255,7 @@ class DraftHost:
                 got = self.stages.forward(input_ids, positions, forward_batch)
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
-                rings_got = _ring_rows(self.model, ROWS)
+                rings_got = _ring_rows(self.model, self.rows)
                 errs = self.stages.errors()
                 bad = {
                     n: e
@@ -277,14 +283,16 @@ class DraftHost:
                 ok, why = False, f"{type(e).__name__}: {e}"
         if _agree(ok):
             _LOGGER.info(
-                "monokernel %s: the draft's stages run their launches at batch 1 (first step: %s)",
+                "monokernel %s: the draft's stages run their launches at batch %d (first step: %s)",
                 NAME,
+                self.requests,
                 why,
             )
             return got
         _LOGGER.warning(
-            "monokernel %s: the draft's stages stay SGLang's at batch 1 (first step on this or another rank: %s)",
+            "monokernel %s: the draft's stages stay SGLang's at batch %d (first step on this or another rank: %s)",
             NAME,
+            self.requests,
             why,
         )
         self.why, self.stages = f"first step: {why}", None
@@ -295,13 +303,15 @@ class DraftHost:
 
 
 def build(model, hf_config, ctx, batch: int) -> DraftHost:
-    """Install the Markov block's entry (every batch); build the batch-1 stages (a collective:
-    every rank, the spec's order)."""
+    """Install the Markov block's entry (every batch); build the stages for ``batch`` requests a step (a
+    collective: every rank, the spec's order)."""
     from sgl_amd_mono.deepseek_v4 import draft_sampler
 
     draft_sampler.install(model, ctx.deadline_s)
-    if batch != 1:
-        raise NotImplementedError(f"the t1 draft host serves batch 1, not {batch}")
+    if batch not in BATCHES:
+        raise NotImplementedError(
+            f"the draft host serves batches {BATCHES}, not {batch}"
+        )
     if getattr(model, "hc_pre_from_prev_sublayer", False):
         raise NotImplementedError("a V4.1 draft (hc_pre_from_prev_sublayer)")
     if not getattr(model, "sample_from_anchor", True):
@@ -320,7 +330,7 @@ def build(model, hf_config, ctx, batch: int) -> DraftHost:
 
     stages, why, copies = None, "", {}
     try:
-        from sgl_amd_mono.deepseek_v4.gfx950.t1.draft_stage import DraftStages
+        from sgl_amd_mono.deepseek_v4.gfx950.span.draft_stage import DraftStages
 
         stages = DraftStages(
             model,
@@ -330,6 +340,7 @@ def build(model, hf_config, ctx, batch: int) -> DraftHost:
             p.tp_rank,
             p.tp_size,
             p.tp_group.cpu_group,
+            batch * ROWS,
         )
     except ExchangeFailed:
         # a rank that failed inside a peer set-up: the other ranks are in that set-up's exchange, not at
@@ -344,4 +355,4 @@ def build(model, hf_config, ctx, batch: int) -> DraftHost:
     # the build is told of the stages' weight copies once every rank has built them: stages that this
     # or another rank refused keep none
     ctx.copies.update(copies)
-    return DraftHost(model, stages)
+    return DraftHost(model, stages, batch)

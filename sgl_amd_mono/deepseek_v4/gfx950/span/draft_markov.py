@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4-Pro's DSpark draft Markov block on gfx950, batch 1 (t1): every step of a sampled
-draft block in one launch -- SGLang's ``draft_markov_block`` with the TP-sharded ``markov_w2``,
+"""DeepSeek-V4-Pro's DSpark draft Markov block on gfx950: every step of a sampled draft block of
+``B`` requests in one launch -- SGLang's ``draft_markov_block`` with the TP-sharded ``markov_w2``,
 ``sharded_accept`` on, fp32 step logits (``dspark_draft.py:332-401``, ``markov_sample.py``).
 
 The launch's control words are read the way the stage launch's kernels read them:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the DeepSeek-V4-Pro cross-layer launch (a layer's back half and the next layer's front
-half in ONE launch: a ``post`` launch that runs the next layer's ``pre``, ``gfx950/t1/cross_layer_groups.py``) on gfx950 at
+half in ONE launch: a ``post`` launch that runs the next layer's ``pre``, ``gfx950/span/cross_layer_groups.py``) on gfx950 at
 TP8, against the two launches it replaces.
 
 The launch runs layer N's ``post`` span (wo_a, wo_b with the attention's TP8 sum and boundary

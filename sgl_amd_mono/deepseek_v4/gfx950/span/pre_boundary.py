@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""t1 (batch 1) phase groups: the mHC boundary A at the start of a layer -- alone (the stage launch's ``mhc_boundary``,
-``stages/mhc_boundary_kernel.build_mhc``) or with the previous layer's FFN sum over the 8 ranks in front of it
-(the down + boundary A group of ``post_ffn.py``: the two-shot sentinel sum of ``stages/allreduce.py``, then the
-boundary's stages).
+"""Phase groups of the span template: the mHC boundary A at the start of a layer -- alone (the stage launch's
+``mhc_boundary``, ``stages/mhc_boundary_kernel.build_mhc``) or with the previous layer's FFN sum over the 8 ranks in
+front of it (the down + boundary A group of ``post_ffn.py``: the two-shot sentinel sum of ``stages/allreduce.py``,
+then the boundary's stages).
 
 The stage launch's build already keeps its stages at module level (``stage_slice_v2`` / ``stage_row``); the
 closure part was only the launch shell (``_kmhc_body``: the context, the form-C epoch read) and the role
@@ -11,9 +11,12 @@ layer launch has one epoch and one arrival of its own), and ``build_single`` reb
 (dispatch + ``arrive``) so that the machine code can be checked against the stage launch's byte for byte.
 
 Group contract (layer launch):
-  - ``n_cta`` = NB + S = 224 + 7; ``resident``: with 7 rows the slices run the two-level reduction (``red2``:
-    every slice's waves poll the other slices' partials, any index) and the row tasks poll the slices: the 231
-    tasks must run at the same time, one a CTA.
+  - NB + S tasks: 224 slices and the step's S rows (231 at 7 rows, 238 at 14); ``resident``: below 14 rows the
+    slices run the two-level reduction (``red2``: every slice's waves poll the other slices' partials, any index)
+    and the row tasks poll the slices; from 14 rows the boundary is built with ``rd`` (``mhc_opts``): each row task
+    sums its row's records of the 224 slices itself, polling the slices' pairs in the mailbox. Either way the
+    tasks must run at the same time, one a CTA. Up to ``widths.NARROW_MAX`` rows the group is padded to 256 tasks
+    (``bnda_pad``).
   - task u < 224 = slice u (columns 32 u .. 32 u + 31), u >= 224 = row u - 224.
   - ``c["tag"]`` = (ep << 1) | 1 from the layer's epoch, ``c["mbox"]`` the group's mailbox.
   - the ``_ar`` variant also waits on the 7 other ranks (system scope; the guard carries the peers' flags).
@@ -30,6 +33,8 @@ from flydsl.expr.typing import Int64
 from sgl_amd_mono.common.ops import CM_DEV
 from sgl_amd_mono.common.plan import kernel_sources
 from sgl_amd_mono.deepseek_v4.gfx950.stages import mhc_boundary_kernel as KM
+
+from .widths import wide
 
 traced = KM.traced
 SOURCES = kernel_sources(__name__)
@@ -142,7 +147,7 @@ class MhcGroup:
     peers: bool
 
 
-def groups(S=7, opts=None):
+def groups(S, opts=None):
     opts = mhc_opts(S, opts)
     NB = KM.slices_of(opts)
     return (
@@ -340,7 +345,7 @@ def build_single(S: int, opts=None, stem="dsv4_ka_mhc"):
 
 # ---------------------------------------------------------------- the group of a layer launch
 try:  # the assembler's runtime (the layer launch's groups below need it)
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_runtime as LR  # noqa: F401
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_runtime as LR  # noqa: F401
 except ImportError:  # the single-launch builds above do not need it
     LR = None
 
@@ -373,6 +378,13 @@ def swap_st(fn):
 # build quantizes the Triton way. (An output, not a scratch region: the family's scratch layout -- and so every other
 # kernel of the family -- stays byte for byte as it was.)
 L0_X32 = "ax32"
+
+
+def first_layer(key, rows) -> bool:
+    """Whether ``key`` builds the model's first layer's entry (above). Only a launch of up to ``NARROW_MAX`` rows
+    has that build: above it the host builds no launch of the first layer, and a key that says ``first`` (a
+    variant of the family's layout) gets the groups of any other layer."""
+    return bool(getattr(key, "first", False)) and not wide(rows)
 
 
 def _prod(a, b):
@@ -551,7 +563,7 @@ def bnda_body(c, u):
     S = c["S"]
     opts = mhc_opts(S)
     a = c["a"]
-    first = bool(getattr(c["key"], "first", False))
+    first = first_layer(c["key"], S)
     ctx = mhc_ctx(
         S,
         opts,
@@ -569,7 +581,7 @@ def bnda_body(c, u):
         assert ctx["es"], "layer 0's row task is written for the early-Sinkhorn path"
         ctx["row_fn"] = stage_row_first
     prev = swap_st(_st_dev)
-    if const_expr(BNDA_PAD):
+    if const_expr(bnda_pad(S)):
         _bnda_live(
             ctx, u, ctx["NB"] + S
         )  # tasks NB + S .. 255 are pads (nothing to do)
@@ -584,14 +596,17 @@ def _bnda_live(ctx, u, n):
         mhc_body(ctx, u)
 
 
-# boundary A padded to 256 tasks. With 231 tasks every later group (256 tasks, chained bases) would start at
-# CTA 231, and compT's compressor finishers (task 255 - k) would run on boundary A's row CTAs 229 / 230 -- the CTAs
-# that reach front A last. Padded, every group's base is 0 and the finishers run on CTAs 254 / 255, which have no
-# boundary work. The arithmetic and every task's work are the same.
-BNDA_PAD = True
+def bnda_pad(rows: int) -> bool:
+    """Whether boundary A is padded to 256 tasks: up to ``NARROW_MAX`` rows. With its NB + S tasks (231 at 7 rows)
+    every later group (256 tasks, chained bases) would start at CTA 231, and compT's compressor finishers (task
+    255 - k) would run on boundary A's row CTAs 229 / 230 -- the CTAs that reach front A last. Padded, every
+    group's base is 0 and the finishers run on CTAs 254 / 255, which have no boundary work. The arithmetic and
+    every task's work are the same. Above ``NARROW_MAX`` rows the group keeps its NB + S tasks, and the later
+    groups start at the CTA after them."""
+    return not wide(rows)
 
 
-def bnda_lds(S=7, opts=None):
+def bnda_lds(S, opts=None):
     """The group's LDS struct (the stage launch's boundary ``Lds``)."""
     opts = mhc_opts(S, opts)
     NT = (S + 15) // 16
@@ -614,24 +629,24 @@ def bnda_lds(S=7, opts=None):
 
 
 def bnda_group(key):
-    """``bnda``: the boundary A alone. 231 tasks (224 slices + 7 rows), resident (slices and rows poll each other
-    through the group's mailbox); no needs (its inputs come from the previous launch)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    """``bnda``: the boundary A alone. NB + S tasks (224 slices + S rows: 231 at 7 rows, 238 at 14), padded to 256
+    where ``bnda_pad`` says so; resident (the rows poll the slices' records in the group's mailbox; below 14 rows
+    the slices poll each other's partials too); no needs (its inputs come from the previous launch)."""
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     S = key.batch * key.tokens
     opts = mhc_opts(S)
     NB = KM.slices_of(opts)
+    first = first_layer(key, S)
     readers_x = ("fronta", "comp", "compp")
     return LA.Group(
         name="bnda",
         order=LA.SEG["bndA"],
         n_cta=LA.BLOCKS
-        if BNDA_PAD
-        else NB + S,  # boundary A's tasks padded to 256 (see BNDA_PAD)
+        if bnda_pad(S)
+        else NB + S,  # boundary A's tasks padded to 256 (see bnda_pad)
         lds=bnda_lds(S),
-        args=decl_args(
-            "bnda", BNDA_ARGS_FIRST if getattr(key, "first", False) else BNDA_ARGS
-        ),
+        args=decl_args("bnda", BNDA_ARGS_FIRST if first else BNDA_ARGS),
         body=bnda_body,
         needs=(),
         gives=(
@@ -643,7 +658,7 @@ def bnda_group(key):
         )
         + (
             (LA.Give("A.x32", "buffer", nbytes=0, arg="x32", readers=("fronta",)),)
-            if getattr(key, "first", False)
+            if first
             else ()
         ),
         resident=True,
@@ -659,10 +674,10 @@ def bnda_rows(key):
 
 def register():
     """Register the boundary A with the assembler (``span_plan.register``)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import pre_binders
+    from sgl_amd_mono.deepseek_v4.gfx950.span import pre_binders
 
     pre_binders.register_binders()
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     LA.register(LA.SEG["bndA"], LA.SEG["bndA"], lambda key: [bnda_group(key)])
 
@@ -733,7 +748,7 @@ def fit(gs):
 
 def decl_args(group, names, i32=()):
     """K1 ``Arg``s of ``group`` for its local ``names`` (shared ones under their shared name)."""
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+    from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
     sh = SHARED.get(group, {})
     out = []
