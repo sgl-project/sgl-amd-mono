@@ -10,11 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
+from sglang.kernels.plugin_kernels.amd import spec as registry
 
 import sgl_amd_mono
 from sgl_amd_mono.glm53_flash import spec as flash
@@ -335,7 +331,13 @@ def test_the_state_dtype_is_the_pool_s_not_the_checkpoint_s(monkeypatch):
 
 @pytest.mark.parametrize(
     "topk, steps, draft, ok",
-    [(1, 3, 4, True), (1, 5, 6, True), (4, 3, 8, False), (1, 3, 3, False)],
+    [
+        (1, 3, 4, True),
+        (1, 5, 6, True),
+        (4, 3, 8, False),
+        (1, 3, 3, False),
+        (1, None, 4, False),
+    ],
 )
 def test_mtp_verifies_one_draft_chain(monkeypatch, topk, steps, draft, ok):
     # a verify request's rows are one chain of draft tokens, each the next position
@@ -673,11 +675,7 @@ def test_the_check_rejects_an_output_it_does_not_list():
 
 def test_a_step_s_first_launch_waits_up_to_half_the_watchdog(monkeypatch):
     import sglang.srt.runtime_context as runtime_context
-
-    try:
-        from sglang.srt.kernel_plugins.amd.binding import deadline_s
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.guards import deadline_s
+    from sglang.srt.kernel_plugins.amd.binding import deadline_s
 
     first, other = SimpleNamespace(tokens=True), SimpleNamespace(tokens=False)
     longest = 5497  # the guard's longest deadline, in whole seconds
@@ -775,7 +773,7 @@ def _routed_step(monkeypatch, capture=None):
     monkeypatch.setattr(check, "contract", lambda streams: streams)
     built = flash._Built(lm, layers, runtimes, {2: _Head(calls)}, tp=4, device="cpu")
     monkeypatch.setattr(
-        flash._Built, "_bind_kda", staticmethod(lambda L, kda, verify: None)
+        flash._Built, "_bind_kda", staticmethod(lambda L, kda, verify: L.state)
     )
     monkeypatch.setattr(
         flash._Built, "_bind_dsa", staticmethod(lambda L, verify, kv_fp8: None)
@@ -1034,5 +1032,10 @@ def test_a_kda_layer_binds_an_f32_or_bf16_state_and_scratch_of_its_dtype():
         bind(torch.bfloat16, torch.float32, 4)
     with pytest.raises(RuntimeError, match="verify scratch"):
         bind(torch.float32, torch.bfloat16, 4)
+    with pytest.raises(RuntimeError, match="verify scratch"):
+        L = flash._Layer(5, None, "kda", attn)
+        cache = _kda_cache(torch.float32, torch.float32)
+        cache.intermediate_conv_window = [None]
+        flash._Built._bind_kda(L, SimpleNamespace(state_layer_cache=lambda i: cache), 4)
     with pytest.raises(RuntimeError, match="KDA state"):
         bind(torch.float16, torch.float16, 1)

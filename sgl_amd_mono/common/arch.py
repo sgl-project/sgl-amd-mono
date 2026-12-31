@@ -37,7 +37,7 @@ def _arch() -> str:
 
 
 ARCH = _arch()
-GFX1250 = ARCH.startswith("gfx125")
+GFX1250 = ARCH == "gfx1250"
 WAVE = 32 if GFX1250 else 64
 
 

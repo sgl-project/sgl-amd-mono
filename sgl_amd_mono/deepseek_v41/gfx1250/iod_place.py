@@ -16,7 +16,7 @@ import weakref
 
 import torch
 
-from sgl_amd_mono.common.peer import _DeviceBytes, hip_runtime
+from sgl_amd_mono.common.peer import DeviceBytes, hip_runtime
 
 from .kernels import iod_layout as L
 
@@ -74,7 +74,7 @@ def alloc(nbytes: int, device) -> torch.Tensor:
                 ctypes.byref(ptr), max(PERIOD, nbytes), _CONTIGUOUS
             )
         if not err and ptr.value:
-            holder = _DeviceBytes(ptr.value, nbytes)
+            holder = DeviceBytes(ptr.value, nbytes)
             weakref.finalize(holder, _free, hip, ptr.value).atexit = False
             return torch.as_tensor(holder, device=torch.device("cuda", index)).zero_()
         hip.hipGetLastError()

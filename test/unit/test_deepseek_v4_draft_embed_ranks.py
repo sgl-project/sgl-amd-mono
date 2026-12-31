@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The draft's embedding launch (``gfx950/t1/draft_embed.py``) on a TP group's eight
-ranks in lock step: which embedding a step runs is the ranks' agreement, made once,
-before any rank launches.
+"""The draft's embedding launch (``draft_embed.py``, built for the rows of one request
+a step and of two) on a TP group's eight ranks in lock step: which embedding a step
+runs is the ranks' agreement, made once, before any rank launches.
 
 A rank reads the layout of its own shard, and SGLang pads a vocabulary by the shard.
 The shards here are SGLang's own (``VocabParallelEmbedding._get_indices``): of 129,280
@@ -28,7 +28,8 @@ from test_deepseek_v4_check_collectives import GROUP, TwoRanks
 
 import sgl_amd_mono
 
-TP, ROWS, H = 8, 6, 7168
+TP, H = 8, 7168
+ROWS = (6, 12)  # the draft's rows a step: one request's block, two requests' blocks
 BASE = "sgl_amd_mono.deepseek_v4.gfx950"
 VOTE = ["all_reduce[1 x int32]"]
 LAUNCH, SGLANG = "the launch", "SGLang's embedding"
@@ -37,8 +38,8 @@ ROWS_OF_A_SHARD = torch.empty(16160, H, dtype=torch.bfloat16)
 
 
 def _module(monkeypatch):
-    """``draft_embed.py`` by its file, beside stand-ins of the kernel modules it
-    imports (the launch's body is not traced here)."""
+    """The template's ``draft_embed.py`` by its file, beside stand-ins of the kernel
+    modules it imports (the launch's body is not traced here)."""
     fakes = {
         "flydsl": {},
         "flydsl.compiler": dict(jit=lambda f: f),
@@ -50,8 +51,8 @@ def _module(monkeypatch):
         "aiter.ops.flydsl.kernels": dict(buffer_ops=NS()),
         "sgl_amd_mono.common.ops": dict(rsrc=lambda x: x),
         f"{BASE}.stages": dict(allreduce=NS()),
-        f"{BASE}.t1": dict(span_plan=NS()),
-        f"{BASE}.t1.span_runtime": dict(
+        f"{BASE}.span": dict(span_plan=NS()),
+        f"{BASE}.span.span_runtime": dict(
             FamilyState=lambda *a, **kw: NS(runtime_args=dict, errors=lambda: [0] * 3)
         ),
     }
@@ -60,8 +61,10 @@ def _module(monkeypatch):
         module.__path__ = []
         vars(module).update(members)
         monkeypatch.setitem(sys.modules, name, module)
-    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/t1/draft_embed.py"
-    spec = importlib.util.spec_from_file_location("deepseek_v4_draft_embed_ranks", path)
+    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/span"
+    spec = importlib.util.spec_from_file_location(
+        "deepseek_v4_draft_embed_ranks", path / "draft_embed.py"
+    )
     de = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(de)
     return de
@@ -87,9 +90,10 @@ class Ranks:
     """The eight ranks' embedding launches, built and exchanged as the stages do, and
     what each rank's step ran."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, rows):
         from sglang.srt.layers import layer_boundary
 
+        self.rows = rows
         self.group = TwoRanks(ranks=TP)
         monkeypatch.setattr(dist, "all_reduce", self.group.all_reduce)
         monkeypatch.setattr(
@@ -105,10 +109,12 @@ class Ranks:
             )
         monkeypatch.setattr(self.de, "build_embed", self._built)
         for r in range(TP):
-            self.launch[r] = self.de.EmbedLaunch(self.models[r], "cpu", ROWS)
+            self.launch[r] = self.de.EmbedLaunch(self.models[r], "cpu", self.rows)
             self.launch[r].exchange(r, TP, GROUP, 1.0)
 
     def _built(self, cfg):
+        assert cfg.rows == self.rows  # the launch is built for the step's rows
+
         def launch(values):
             rank = self.group.rank()
             shard = (values["d_embed_vstart"], values["d_embed_vrows"])
@@ -141,13 +147,13 @@ class Ranks:
     def step(self):
         """Every rank's embedding of a draft block."""
         before = {r: len(self.ran[r]) for r in range(TP)}
-        self.each(lambda launch: launch(torch.arange(ROWS)))
+        self.each(lambda launch: launch(torch.arange(self.rows)))
         return {r: self.ran[r][before[r] :] for r in range(TP)}
 
 
-@pytest.fixture
-def ranks(monkeypatch):
-    return Ranks(monkeypatch)
+@pytest.fixture(params=ROWS)
+def ranks(monkeypatch, request):
+    return Ranks(monkeypatch, request.param)
 
 
 def test_a_vocabulary_of_whole_shards_is_every_ranks_launch(ranks):
@@ -237,7 +243,7 @@ def test_a_first_call_that_was_not_resolved_asks_the_ranks_itself(ranks, vocab, 
 def test_a_launch_without_its_peers_makes_no_agreement(ranks):
     """Before its exchange a launch has no group: asked to resolve, it raises and makes
     no collective (the default group's would be another one than the ranks')."""
-    alone = ranks.de.EmbedLaunch(NS(embed_tokens=None), "cpu", ROWS)
+    alone = ranks.de.EmbedLaunch(NS(embed_tokens=None), "cpu", ranks.rows)
     with pytest.raises(RuntimeError, match="peers are not set up"):
         alone.resolve()
     assert not alone.resolved

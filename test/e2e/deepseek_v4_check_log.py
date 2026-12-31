@@ -4,7 +4,9 @@
 Under ``SGLANG_AMD_MONO_CHECK=1`` every eager verify step is checked: each layer's
 launches, then the layer's own forward on the same inputs, and every rank logs a line
 with what it measured (``layer_launch.LayerForward._checked``). A *call* here is one
-layer of one verify step: the k-th such line of a layer on each rank.
+layer of one verify step: the k-th such line of a layer on each rank. A line says how
+many requests its step held (``1 x 7 rows``, ``2 x 7 rows``): the lines of each count
+are judged apart (``by_requests``), with the layers that serve steps of that count.
 
 What can be held, and what cannot. SGLang's own router's picks are not a function of
 the layer's input: on a row whose sixth and seventh scores are close its ranks pick
@@ -48,6 +50,12 @@ first tier.
 token_routed)`` holds them and returns ``(failures, facts)``: the failures as sentences
 that begin with the condition's name (none: the log is what the test wants), the facts
 for the record. ``log_failures(log, ...)`` holds what is not a check line (N, W).
+Tier 3's rates and levels are of runs of one request a step. For the lines of another
+count ``judge(..., guards=False)`` holds tiers 1 and 2 as they are and returns what the
+guards would say in the facts (``guards_not_held``): a rate is set from whole runs, and
+of steps of two requests there is none yet. ``not_checked`` says why the lines of a
+count are not there to be judged: the harness made no such step, or such steps ran and
+were not routed to the launches.
 
 Tier 1, hard, no number to tune
   A   every layer has lines, of every rank, as many of each; a call's lines say one
@@ -213,9 +221,12 @@ TIER_LEVELS = {
 
 NUM = r"([0-9.eE+-]+|nan|inf)"
 LINE = re.compile(
-    r"TP(\d+) PID\d+\] monokernel deepseek_v4_hip: layer (\d+), 1 x 7 rows: "
+    r"TP(\d+) PID\d+\] monokernel deepseek_v4_hip: layer (\d+), (\d+) x 7 rows: "
     r"first-step check (agrees on every rank|DISAGREES)(.*)"
 )
+# SGLang's own line of a decode batch (its metrics reporter, at --decode-log-interval
+# 1: one a decode step): how many requests the step held, whatever forward ran it
+DECODED = re.compile(r"Decode batch(?: \[\d+\])?, #running-req: (\d+)")
 # (a name with a suffix -- ffn_out_same_route -- is another figure)
 CLOSE = {
     name: re.compile(rf"(?:: |; ){name} cos {NUM} rel {NUM}(?: rows off (\d+)/(\d+))?")
@@ -262,7 +273,8 @@ FALLBACKS = (
 
 
 def parse(log: str) -> list[dict]:
-    """The log's check lines, in the log's order. Of each: ``rank``, ``layer``, ``ok``
+    """The log's check lines, in the log's order. Of each: ``rank``, ``layer``,
+    ``requests`` (the requests its step held), ``ok``
     (the verdict), ``why`` (what a rank that disagrees says of itself), ``unseen``
     (the line says the route was not seen) and what the rank measured -- ``ffn``,
     ``residual``, ``x`` as (cosine, relative error, rows outside the first-step
@@ -276,8 +288,13 @@ def parse(log: str) -> list[dict]:
     layer is routed by the token id and has no scores) and ``gap_unseen`` (it says a
     side's rows were not seen). A figure the line does not carry is None."""
     lines = []
-    for rank, layer, verdict, rest in LINE.findall(log):
-        line = {"rank": int(rank), "layer": int(layer), "ok": verdict != "DISAGREES"}
+    for rank, layer, requests, verdict, rest in LINE.findall(log):
+        line = {
+            "rank": int(rank),
+            "layer": int(layer),
+            "requests": int(requests),
+            "ok": verdict != "DISAGREES",
+        }
         local = LOCAL.match(rest)
         line["why"] = local.group(1) if local else None
         for key, name in (("ffn", "ffn_out"), ("residual", "residual"), ("x", "x_out")):
@@ -339,6 +356,65 @@ def tiered(log: bytes, saved: dict) -> list[dict]:
             line["segment"], line["tier"] = segment["name"], segment["tier"]
             lines.append(line)
     return lines
+
+
+def by_requests(lines: list[dict]) -> dict:
+    """The check lines by the requests their step held ({requests: lines}), each in
+    the log's order."""
+    out: dict = {}
+    for line in lines:
+        out.setdefault(line["requests"], []).append(line)
+    return out
+
+
+def decoded(log: str) -> dict | None:
+    """SGLang's decode batches by the requests they held ({requests: steps}), from its
+    own lines; None where the log has none of them (a server without
+    ``--decode-log-interval 1``)."""
+    steps: dict = {}
+    for n in DECODED.findall(log):
+        steps[int(n)] = steps.get(int(n), 0) + 1
+    return steps or None
+
+
+def not_checked(
+    requests: int, lines: list[dict], layers, ranks: int, log: str, fallbacks=()
+) -> list[str]:
+    """Why the check lines of steps of ``requests`` requests are not there to be judged:
+    [] where every layer of ``layers`` has a line of every rank. A test of such steps
+    can fail for three things, and they are said apart: the harness made no such step
+    (SGLang's own lines of its decode batches name none); such steps ran and were not
+    routed to the launches; a routed step's numbers are out of bounds, which is
+    ``judge``'s to say. ``fallbacks``: the texts a server that fell back logs."""
+    have = {(line["layer"], line["rank"]) for line in lines}
+    lack = sorted(
+        {la for la in layers for rank in range(ranks) if (la, rank) not in have}
+    )
+    if not lack:
+        return []
+    steps = decoded(log)
+    found = f"{len(lines)} check line(s) of {requests} x 7 rows, none of layer(s) {lack[:8]}"
+    if steps is None:
+        return [
+            f"{found}, and SGLang's log has no 'Decode batch' line "
+            f"(--decode-log-interval 1): whether it ran a step of {requests} request(s) "
+            f"is not known"
+        ]
+    if not steps.get(requests):
+        return [
+            f"THE HARNESS MADE NO STEP OF {requests} REQUEST(S): SGLang's decode batches "
+            f"by running requests {steps} (its 'Decode batch' lines); {found}. Nothing "
+            f"here says the launches are wrong"
+        ]
+    said = [text for text in fallbacks if text in log]
+    unbuilt = f"a routed step of {requests} requests has no launches built" in log
+    return [
+        f"A STEP OF {requests} REQUEST(S) WAS NOT ROUTED TO THE LAUNCHES: SGLang ran "
+        f"{steps[requests]} decode batches of {requests} running requests (by request "
+        f"count: {steps}); {found}"
+        + ("; the build has no launches for that step" if unbuilt else "")
+        + (f"; the log also says: {said}" if said else "")
+    ]
 
 
 def cap(mean: float, dispersion: float = 1.0, p: float = FALSE_ALARM) -> int:
@@ -429,13 +505,16 @@ def judge(
     token_routed,
     legacy: bool = False,
     tiers=(),
+    guards: bool = True,
 ) -> tuple[list[str], dict]:
-    """``lines``: ``tiered`` or ``parse`` of the check server's log. ``bounds``: the
-    spec's ``layer.x_out`` (cos, rel). ``layers``: the layers that have to be there.
-    ``ranks``: the ranks that have to write. ``token_routed``: the layers the model
-    routes by the token id. ``legacy``: lines written before they named their rows
-    (the module's docstring). ``tiers``: the tiers that have to have calls (the
-    serving test: both)."""
+    """``lines``: ``tiered`` or ``parse`` of the check server's log, of steps of one
+    request count. ``bounds``: the spec's ``layer.x_out`` (cos, rel). ``layers``: the
+    layers that have to be there. ``ranks``: the ranks that have to write.
+    ``token_routed``: the layers the model routes by the token id. ``legacy``: lines
+    written before they named their rows (the module's docstring). ``tiers``: the
+    tiers that have to have calls (the serving test: both, of its steps of one
+    request). ``guards``: whether tier 3 is held; where it is not, what it would say
+    is in the facts (``guards_not_held``)."""
     layers, token_routed = sorted(layers), set(token_routed)
     bad: list[str] = []
     facts: dict = {"lines": len(lines)}
@@ -674,6 +753,7 @@ def judge(
         )
 
     # ---- tier 3: the guards
+    hard = len(bad)
     n = len(calls)
     # S1, S8: the rows routed alike; S2: the calls routed alike
     rows = ffn_off = x_tail = 0
@@ -858,6 +938,12 @@ def judge(
                     f"residual's relative error over the calls is {f[name]} (more "
                     f"than {TIER_LEVELS[t][name]})"
                 )
+    if not guards:
+        # computed for the record and not held: the rates and levels are those of
+        # another population (steps of one request), and a rate is set from whole
+        # runs alone
+        facts["guards_not_held"] = bad[hard:]
+        del bad[hard:]
     return bad, facts
 
 

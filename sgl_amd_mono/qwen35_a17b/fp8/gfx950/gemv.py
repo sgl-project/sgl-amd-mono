@@ -18,7 +18,6 @@ scales as the GEMM does, and adds the slices in fp32 at the end.
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 import triton
@@ -55,24 +54,10 @@ def _shuffled(weight: torch.Tensor) -> bool:
     return bool(getattr(weight, "aiter_bpreshuffled", False))
 
 
-def block_fp8_gemv(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    """``x @ W.T`` for a block-FP8 weight ``W`` of shape ``[N, K]``.
-
-    ``x`` is bf16 ``[M, K]``. ``scale`` is fp32 ``[N/128, K/128]``.
-    """
-    if x.numel() == 0:
-        return x.new_empty(x.shape[0], weight.shape[0])
-    if _shuffled(weight):
-        return _aiter_gemv(x, weight, scale)
-    return _plain_gemv(x, weight, scale)
-
-
 def block_fp8_gemv_q(
     x: torch.Tensor, xq, weight: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:
-    """``block_fp8_gemv`` from ``x``'s FP8 pair ``xq``: e4m3 rows and their
+    """``x @ W.T`` from ``x``'s FP8 pair ``xq``: e4m3 rows and their
     column-major 1x128 scale (``norm.quant_buffers``). A plain weight reads ``x``."""
     if x.numel() == 0:
         return x.new_empty(x.shape[0], weight.shape[0])
@@ -80,7 +65,6 @@ def block_fp8_gemv_q(
         return _plain_gemv(x, weight, scale)
     from sglang.srt.layers.quantization.fp8_utils import aiter_w8a8_block_fp8_linear
 
-    _allow_block_fp8_linear()
     q, q_scale = xq
     return aiter_w8a8_block_fp8_linear(
         q, weight, [BLOCK, BLOCK], scale, input_scale=q_scale
@@ -264,40 +248,6 @@ def wg_stages() -> int:
             )
             _wg_stages = 1
     return _wg_stages
-
-
-def _allow_block_fp8_linear() -> None:
-    """The gfx950 small-M helper imports symbols its MoE module no longer defines.
-
-    That import runs before the helper can decline the shape, so every block-FP8
-    linear dies with it. Publishing the names lets the import finish; disabling
-    the helper then takes the same block-scale GEMM the larger shapes use. A
-    module that still defines them is left alone, helper included.
-    """
-    import importlib
-
-    moe = importlib.import_module("sglang.kernels.ops.moe.smallm_moe_gfx950")
-    if hasattr(moe, "_check"):
-        return
-    os.environ.setdefault("SGLANG_ROCM_SMALLM_FP8_BS", "0")
-
-    class _Kernel:
-        def __init__(self, *_args, **_kwargs):
-            raise RuntimeError("small-M block-FP8 helper is unavailable")
-
-    moe._Kernel = _Kernel
-    moe._check = lambda *_args, **_kwargs: None
-    moe._hip_lib = lambda: None
-    moe._hipcc = lambda: "hipcc"
-
-
-def _aiter_gemv(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    from sglang.srt.layers.quantization.fp8_utils import aiter_w8a8_block_fp8_linear
-
-    _allow_block_fp8_linear()
-    return aiter_w8a8_block_fp8_linear(x, weight, [BLOCK, BLOCK], scale)
 
 
 def _quantize_rows(x: torch.Tensor) -> torch.Tensor:

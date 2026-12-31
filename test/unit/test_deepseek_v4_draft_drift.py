@@ -1,7 +1,7 @@
 """The SGLang methods DeepSeek-V4-Pro's DSpark draft kernels stand in for, pinned by
-source digest on SGLang 17c0bb6bf2.
+source digest on SGLang 2b9bb09cff.
 
-``gfx950/t1/draft_host.py`` runs the draft's forward
+``gfx950/span/draft_host.py`` runs the draft's forward
 (``draft_stage.py``: the embedding launch, the stages' launches, SGLang's final
 hc_post) and ``deepseek_v4/draft_sampler.py`` the sampled Markov block, in place of
 the methods below. ``SGLANG_READS`` catches a rename; a changed branch in one of these
@@ -27,6 +27,9 @@ import pytest
 
 ROOT = Path(find_spec("sglang").origin).resolve().parent
 
+# (file under the sglang package, definition) -> (sha256 prefix of its source, "new|old"
+# where the stand-in holds for the definition as each of those SGLang versions has it;
+# what in sgl_amd_mono/deepseek_v4 stands in for it)
 PINNED = {
     ("srt/models/deepseek_v4_dspark.py", "DeepseekV4ForCausalLMDSpark.forward"): (
         "04db474daad8da7e",
@@ -46,31 +49,34 @@ PINNED = {
         "f947da4040878ac8",
         "draft_embed.EmbedLaunch's four stream stores (the repeat to [S, 4, H])",
     ),
-    # SGLang #55025: refuses an --lm-head-vp-size group wider than one attention replica
-    # before it attaches the two modules; what it attaches and when are unchanged
+    # SGLang #55187: no longer refuses an --lm-head-vp-size group wider than one
+    # attention replica (SGLang #55025's refusal); what it attaches and when are
+    # unchanged
     (
         "srt/models/deepseek_v4_dspark.py",
         "DeepseekV4ForCausalLMDSpark.attach_shared_modules",
     ): (
-        "da7280dda82f1915",
+        "08aea203858aa1f9|da7280dda82f1915",
         "draft_embed.EmbedLaunch.resolve (the embedding read at the first call, after this)",
     ),
     # the shard and the group of ranks the Markov launch runs over. SGLang #55025: the
     # group is the LM head's own, an --lm-head-vp-size one included; the sampler reads
-    # both from the head and keeps SGLang's block unless that group is 8 ranks wide
+    # both from the head and keeps SGLang's block unless that group is 8 ranks wide.
+    # SGLang #55187: V4.1's NVLink gather comes from vocab_exchange where the shard
+    # group is the LM head's VP group; any other draft asks make_vocab_gather as it did
     ("srt/models/deepseek_v4_dspark.py", "DSparkV4MarkovHead.configure_tp_shard"): (
-        "2c4f6b2bec16dbcd",
+        "9fce7305e2d5fccc|2c4f6b2bec16dbcd",
         "draft_sampler.why_not and _Sampler (the shard's range and width, the group "
         "the launch's ranks hand off over)",
     ),
     ("srt/models/deepseek_v4_dspark.py", "DSparkAttention.forward"): (
         "7d6d0dd1563170d0",
-        "draft_attn (t1): q_norm, wq_b, RoPE, the kv write, the SWA attention with "
-        "the sink, the inverse RoPE, wo_a; wo_b and its sum in draft_stage's tail",
+        "draft_attn: q_norm, wq_b, RoPE, the kv write, the SWA attention with the "
+        "sink, the inverse RoPE, wo_a; wo_b and its sum in draft_stage's tail",
     ),
     ("srt/models/deepseek_v4_dspark.py", "DSparkAttention._compute_q"): (
         "9374d2e03fd8b544",
-        "draft_attn (t1): the query after q_norm and wq_b -- each head's RMS norm and "
+        "draft_attn: the query after q_norm and wq_b -- each head's RMS norm and "
         "RoPE in one step (fused_q_norm_rope with the norm: the draft's q_head_norm), "
         "which the launch's swa group computes (_q_head_norm_rope)",
     ),
@@ -97,7 +103,8 @@ PINNED = {
     ),
     ("srt/models/deepseek_v4_platform_stage.py", "NonCudaDSparkMixin._run_ffn"): (
         "266a2f6017fc2199",
-        "draft_stage's FFN (the t1 experts' launches at 6 rows)",
+        "draft_stage's FFN (the experts' launches at 6 rows; at 12 the one launch "
+        "of draft_ffn)",
     ),
     # SGLang #53221: the NPU's returns moved behind `_model_ops`, which is None off
     # NPU; what a HIP server runs is unchanged
@@ -113,26 +120,30 @@ PINNED = {
         "abddbed538834365",
         "draft_sampler._factory (the keywords it is called with, megakernel_agree)",
     ),
+    # SGLang #55187: a first branch for an LM head whose VP group spans the attention
+    # replicas (--lm-head-vp-size); without one, the statements it ran. The same
+    # change has DsparkDraftSampler.__init__ bind with specialize=False where the
+    # sampling accept runs on the vocab shards, the one case the launch is built for:
+    # such an SGLang does not ask for the sampler and runs this block
     (
         "srt/speculative/dspark_components/dspark_draft_sampler.py",
         "DsparkDraftSampler._markov_block",
     ): (
-        "7be2b71c8b22a5b0",
+        "38131c659cd23eaa|7be2b71c8b22a5b0",
         "draft_sampler._Sampler.step (the base logits as here, then the launch in place "
         "of draft_markov_block: the tokens into the sampler's out, the step logits)",
     ),
     ("srt/models/deepseek_v4.py", "MqaAttentionBase._normalize_q_lora"): (
         "2ac0c682b160fdf7",
-        "draft_attn (t1): the q norm between wq_a and wq_b",
+        "draft_attn: the q norm between wq_a and wq_b",
     ),
     ("srt/models/deepseek_common/amd/deepseek_v4_hip.py", "q_norm_for_wq_b"): (
         "be33687bdbf49277",
-        "draft_attn (t1): that q norm on HIP (the plain q_norm, or the fake-quant "
-        "route)",
+        "draft_attn: that q norm on HIP (the plain q_norm, or the fake-quant route)",
     ),
     ("srt/models/deepseek_v4.py", "_apply_wo_a_bf16_matmul"): (
         "4b6b43bbdd8f0cfe",
-        "draft_attn (t1): the grouped wo_a in BF16",
+        "draft_attn: the grouped wo_a in BF16",
     ),
     ("srt/speculative/dspark_components/dspark_draft.py", "_draft_step"): (
         "ef7317a92b8d0392",
@@ -176,7 +187,7 @@ def test_what_the_draft_kernels_stand_in_for_has_not_drifted(file, name):
     assert name in _definitions(file), f"{file} has no {name} any more"
     want, mirror = PINNED[file, name]
     got = _digest(file, name)
-    assert got == want, (
+    assert got in want.split("|"), (
         f"{name} ({file}) changed ({want} -> {got}). sgl_amd_mono/deepseek_v4's {mirror} "
         f"stands in for it: read the diff, update the stand-in if a routed draft step is "
         f"affected, then put {got} here."

@@ -43,7 +43,6 @@ state is in ``--mamba-ssm-dtype``, fp32 or bf16.
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Optional
 
 import msgspec
@@ -51,6 +50,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.kimi_k3.config import MAX_BLOCKS, MAX_ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import HIDDEN
 
@@ -101,7 +101,7 @@ def _hand_back(
 
 
 def _conv_triton() -> bool:
-    return os.environ.get("SGLANG_AMD_MONO_CHECK") != "1"
+    return not check_enabled()
 
 
 # Said once a process. This catches a launch that is built but never reached.

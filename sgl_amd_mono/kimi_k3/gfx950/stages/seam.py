@@ -26,6 +26,7 @@ from sgl_amd_mono.common.ops import (
     wave_max,
 )
 from sgl_amd_mono.common.plan import THREADS
+from sgl_amd_mono.common.stamps import stamp
 from sgl_amd_mono.common.sync import publish
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     COLS,
@@ -34,7 +35,11 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.dims import (
     LOG2E,
     QC,
 )
-from sgl_amd_mono.kimi_k3.gfx950.stamps import mark
+
+
+def mark(c, k):
+    if c.get("tl_k2", False):
+        stamp(True, c["tls"], c["tid"], k)
 
 
 def ld_bf4(ptr, i):

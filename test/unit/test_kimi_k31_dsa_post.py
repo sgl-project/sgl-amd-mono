@@ -220,12 +220,7 @@ def _fake_dsa_layer(
 def test_dsa_fusable_negative_gates(monkeypatch) -> None:
     """Every safety gate in _dsa_fusable rejects incompatible layers instead of mis-launching."""
     monkeypatch.setattr(wide, "_tail_fusable", lambda layer: True)
-    monkeypatch.delenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", raising=False)
     assert wide._dsa_fusable(_fake_dsa_layer()) is True
-
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "0")
-    assert wide._dsa_fusable(_fake_dsa_layer()) is False
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
 
     for bad_kwargs in (
         {"block_write": True},
@@ -324,7 +319,6 @@ def test_dsa_post_takes_a_quark_fp8_o_proj(monkeypatch) -> None:
         bias=None,
     )
     monkeypatch.setattr(wide, "_tail_fusable", lambda _l: True)
-    monkeypatch.setenv("SGLANG_AMD_MONO_K31_WIDE_DSA_POST", "1")
     assert wide._dsa_fusable(layer) is True
 
 
@@ -332,9 +326,9 @@ _STREAM = object()
 
 
 def _dispatch_directly(monkeypatch) -> list:
-    """Stand AITER's compiled dispatch in for the fake launchers; return the launchers it ran.
+    """Stand compiled dispatch in for the fake launchers; return the launchers it ran.
     Each launch must pass the current stream as its last positional argument."""
-    from aiter.ops.flydsl.kernels import tensor_shim
+    from sgl_amd_mono.common import precompile
 
     dispatched = []
 
@@ -343,13 +337,13 @@ def _dispatch_directly(monkeypatch) -> list:
         dispatched.append(exe)
         exe(*args)
 
-    monkeypatch.setattr(tensor_shim, "_run_compiled", run)
+    monkeypatch.setattr(precompile, "run_compiled", run)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: _STREAM)
     return dispatched
 
 
 def test_dsa_step_dispatches_dsa_post_and_routes(monkeypatch) -> None:
-    """_dsa_step runs _pre_o_proj, dispatches dsa_post through _run_compiled, and gates sortv on rows == b."""
+    """_dsa_step runs _pre_o_proj, dispatches dsa_post through run_compiled, and gates sortv on rows == b."""
     layer = _fake_dsa_layer()
     b = 16
     h = torch.randn(b, wide.H, dtype=torch.bfloat16)

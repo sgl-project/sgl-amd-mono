@@ -18,40 +18,38 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.plan import kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import Mailbox, preg, publish, shift, sreg
-from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import (
-    BLOCKS,
-    THREADS,
-    WAVES,
-    pair_layout,
-    peer_bases,
-    row_sum,
-)
-from sgl_amd_mono.ergo.gfx950.ops import (
+from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf2_f32,
     bf16_pair,
     bf16_round,
     hw_rsq,
-    ld,
     ld_i32,
-    ld_ptr64,
+    load_ptr64,
     mfma_bf16,
+    peer_bases,
+    row_sum,
     rsrc,
-    silu,
-    st,
-    traced,
     uniform,
     wave_sum,
     xshfl,
 )
+from sgl_amd_mono.common.plan import (
+    BLOCKS,
+    THREADS,
+    WAVES,
+    kernel_sources,
+    key_tuple,
+    pair_layout,
+)
+from sgl_amd_mono.common.precompile import run_compiled
+from sgl_amd_mono.common.sync import Mailbox, preg, publish, shift, sreg
+from sgl_amd_mono.ergo.gfx950 import layout as L
+from sgl_amd_mono.ergo.gfx950.ops import ld, silu, st, traced
 from sgl_amd_mono.ergo.gfx950.stages import allreduce as AR
 from sgl_amd_mono.ergo.gfx950.stages import boundary as B
 from sgl_amd_mono.ergo.gfx950.stages import front as F
@@ -655,7 +653,7 @@ def build_draft_layer(key: DraftBuild):
         alloc = fx.SharedAllocator()
         lds = alloc.allocate(Smem).peek()
         mb = Mailbox(step_tag(epoch, layer))
-        own = ld_ptr64(peers, rank)
+        own = load_ptr64(peers, rank)
         with guard.scope(
             guard.Guard(
                 epoch,
@@ -816,7 +814,7 @@ def build_draft_layer(key: DraftBuild):
 def run_draft_front(key: DraftBuild, tensors: dict, *, scratch, epoch, layer=0):
     vals = {n: t.data_ptr() for n, t in tensors.items()}
     vals |= {"scratch": scratch.data_ptr(), "epoch": epoch.data_ptr(), "layer": layer}
-    _run_compiled(
+    run_compiled(
         build_draft_front(key),
         *[vals[n] for n in FRONT_ABI],
         torch.cuda.current_stream(),
@@ -837,7 +835,7 @@ def run_draft_layer(
     }
     if not front:
         vals.update(dict.fromkeys(("w_qkv", "q_norm_w", "k_norm_w", "cos_sin"), 0))
-    _run_compiled(
+    run_compiled(
         build_draft_layer(key),
         *[vals[n] for n in LAYER_ABI],
         torch.cuda.current_stream(),

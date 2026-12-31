@@ -19,35 +19,23 @@ differences on the live rows; the bounds in ``NUMERICS`` come from these runs.
 from __future__ import annotations
 
 import logging
-import os
 import re
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    BuildContext,
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        BuildContext,
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        BuildContext,
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
-from sgl_amd_mono.minimax_m31 import ffn
+from sgl_amd_mono.common.hooks import check_enabled
+from sgl_amd_mono.minimax_m31.gfx950 import ffn
 
 if TYPE_CHECKING:
     from sgl_amd_mono.common.sglang_types import ServerArgsView
@@ -276,7 +264,7 @@ def _o_proj_input(o_proj):
 def _shared_mxfp8(copies: dict, i: int):
     """Layer i's shared expert in the launch's MXFP8 layout (``a16w8.layout``), from the
     checkpoint values the load hook kept: (w13, s13, w2, s2), gate / up separated."""
-    from sgl_amd_mono.minimax_m31 import a16w8
+    from sgl_amd_mono.minimax_m31.gfx950 import a16w8
 
     def take(proj):
         return (
@@ -298,7 +286,7 @@ class _Built:
         self.lm, self.model = lm, lm.model
         self.runner, self.peer, self.weights = runner, peer, weights
         self.first, self.sparse = sparse[0], sparse
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(self, plan, input_ids, positions, forward_batch, *args, **kwargs):
         lm = self.lm
@@ -403,7 +391,7 @@ def build(model: Any, hf_config: Any, ctx: BuildContext):
     from sglang.srt.distributed import get_tp_group
 
     from sgl_amd_mono.common.peer import PeerBuffer
-    from sgl_amd_mono.minimax_m31.runner import FfnRunner
+    from sgl_amd_mono.minimax_m31.gfx950.runner import FfnRunner
 
     group = get_tp_group()
     rank, device = (

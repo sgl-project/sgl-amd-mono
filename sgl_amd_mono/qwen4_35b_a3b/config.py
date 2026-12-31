@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4-35B-A3B model configuration constants."""
 
+NUM_HIDDEN_LAYERS = 40
+
 # Qwen4-35B-A3B's text config, which the forward is built for
 # (Qwen/Qwen4-35B-A3B-1118 config.json, text_config)
 HF_CONFIG = {
     "hidden_size": 2048,
-    "num_hidden_layers": 40,
+    "num_hidden_layers": NUM_HIDDEN_LAYERS,
     "full_attention_interval": 4,
     "num_attention_heads": 16,
     "num_key_value_heads": 2,

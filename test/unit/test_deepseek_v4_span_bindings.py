@@ -7,7 +7,7 @@ run with the launch replaced by a recorder.
   binder's tensor (on an HCA layer the compressor's binder has no RoPE table of its own, and front B's must
   stand);
 - front B's RoPE tables are the layer's cos / sin cache.
-No GPU, nothing compiled; skipped without FlyDSL (and, as the span stack test, not collected without AITER)."""
+No GPU, nothing compiled; skipped without FlyDSL (the template's kernel modules need AITER as well)."""
 
 from types import SimpleNamespace as NS
 

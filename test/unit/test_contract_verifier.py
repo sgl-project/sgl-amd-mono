@@ -91,6 +91,38 @@ def test_handles_version_fallback_try_except_nested_fallbacks_and_lazy_exports(
     assert "all import branches failed" in errors[0]
 
 
+def test_module_not_found_fallback_does_not_mask_missing_export_on_existing_module(
+    tmp_path,
+):
+    """Misspelling a symbol on an existing module raises ImportError, not ModuleNotFoundError."""
+    sglang_root = tmp_path / "sglang"
+    _write(sglang_root, "new/spec.py", "DeviceLimits = object\n")
+    _write(sglang_root, "old/spec.py", "DeviceLimits = object\n")
+
+    plugin_typo = _write(
+        tmp_path,
+        "typo.py",
+        "try:\n"
+        "    from sglang.new.spec import DeviceLimitsss\n"
+        "except ModuleNotFoundError:\n"
+        "    from sglang.old.spec import DeviceLimits\n",
+    )
+    errors = test_contract.check_sglang_imports(plugin_typo, root=sglang_root)
+    assert len(errors) == 1, errors
+    assert "sglang.new.spec does not export 'DeviceLimitsss'" in errors[0]
+
+    # except ImportError does catch a missing symbol at runtime, so fallback resolves.
+    plugin_import_err = _write(
+        tmp_path,
+        "import_err.py",
+        "try:\n"
+        "    from sglang.new.spec import RenamedSymbol\n"
+        "except ImportError:\n"
+        "    from sglang.old.spec import DeviceLimits\n",
+    )
+    assert test_contract.check_sglang_imports(plugin_import_err, root=sglang_root) == []
+
+
 def test_try_blocks_without_fallback_imports_and_sibling_clauses_are_still_checked(
     tmp_path,
 ):

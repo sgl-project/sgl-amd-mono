@@ -178,17 +178,16 @@ class FlashRuntime:
     is the step epoch (``advance_step``)."""
 
     def __init__(self, key, rank: int, group, device: torch.device):
-        from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-
         from sgl_amd_mono.common import guard
         from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.common.precompile import run_compiled
 
         from .kernel import build_flash_kernel
 
         ensure_writable_flydsl_cache()
         self.key, self.width, self.rank = key, key.rows, rank
         self.launch, self.sc, self.sy = build_flash_kernel(key)
-        self.dispatch = partial(_run_compiled, self.launch)
+        self.dispatch = partial(run_compiled, self.launch)
         self.peer = PeerBuffer(self.sy["_bytes"], group, rank, key.tp, device)
         self.peer.bytes.zero_()
         # the hand-off mailboxes, uncached as the peer buffer is: a line is read at its

@@ -38,7 +38,6 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -61,6 +60,12 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
     pair_layout,
+)
+from sgl_amd_mono.common.precompile import run_compiled
+from sgl_amd_mono.common.stamps import (
+    stamp,
+    stamp_begin,
+    stamp_flush,
 )
 from sgl_amd_mono.common.sync import Mailbox, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
@@ -85,11 +90,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_gate,
     stage_mix,
     stage_slice,
-)
-from sgl_amd_mono.kimi_k3.gfx950.stamps import (
-    stamp,
-    stamp_begin,
-    stamp_flush,
 )
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
@@ -1295,7 +1295,7 @@ def kda_pre(
             assert t.shape[1:] == (NH, ring_len, HD) and t[0].is_contiguous()
         assert rb.shape[1:] == (NH, ring_len) and rb[0].is_contiguous()
         seqs = (rk.stride(0), rv.stride(0), rg.stride(0), rb.stride(0))
-    _run_compiled(
+    run_compiled(
         build(key),
         prefix.data_ptr(),
         ptr(delta),

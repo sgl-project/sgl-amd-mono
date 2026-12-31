@@ -49,26 +49,16 @@ from typing import Any
 
 import msgspec
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.kimi_k3.config import (
     CORE,
@@ -118,7 +108,7 @@ DCP_SIZES = (1, 8)
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``:
 # a parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "MONOKERNEL_API_VERSION",
         "DeviceLimits",
         "Feature",
@@ -1254,7 +1244,7 @@ SPEC = _K3MonoSpec(
     numerics=NUMERICS,
     model_disable_reasons=_model_disable_reasons,
     build=_build,
-    api_version=1,  # sglang.srt.monokernels.spec.MONOKERNEL_API_VERSION
+    api_version=1,  # sglang.kernels.plugin_kernels.amd.spec.MONOKERNEL_API_VERSION
     config_disable_reasons=_config_disable_reasons,
 )
 
@@ -1762,7 +1752,7 @@ class _Built:
         self._k1_state, self._k1_engaged = None, []
         # Read once: _core asks this for every layer of every step, and a
         # served step must not pay for a check that is off.
-        self._check = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self._check = check_enabled()
         # The conv windows waiting for finish(), under that flag only.
         self._check_handoff = []
         self._shim = _LanguageModelShim(self)

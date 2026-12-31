@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""V4-Pro's sampled DSpark draft Markov block in one launch a block (``gfx950/<t>/draft_markov.py``,
+"""V4-Pro's sampled DSpark draft Markov block in one launch a block (``gfx950/span/draft_markov.py``,
 the launch's control words read once a workgroup),
 offered through SGLang's draft sampler entry (the ``draft_sampler`` factory SGLang's
 ``bind_dspark_draft_strategy`` asks the draft's built object for).
 
-Batch templates (a template is a directory of its own with its own runner: peer buffer, scratch, epoch): batch 1
-runs ``t1/draft_markov.py``'s launch; a block of two or more requests keeps SGLang's block.
+Batches (``BATCHES``): a block of one request and a block of two run the launch built for their rows, each
+on a runner of its own (peer buffer, scratch, epoch); a block of three or more requests keeps SGLang's block.
 
 The factory runs on every rank while SGLang builds the draft graph's tail. It keeps
 SGLang's block (``lambda bs: None``) unless every rank agrees on all of: the draft is
@@ -16,10 +16,10 @@ bitwise the same step logits, the noise counter advanced once.
 
 The factory's checks are collective: every rank runs the same launches (a check never stops early on
 one rank: the launch's cross-rank hand-offs would wait for a rank that left), then the ranks agree,
-a template at a time.
+a batch at a time.
 
 What a rank can refuse or fail at by itself -- the head, the shards, the weights' layout (``why_not``),
-then everything the launches read of the model and the templates' modules (``_Sampler``) -- is voted
+then everything the launches read of the model and the launch's module (``_Sampler``) -- is voted
 before a runner is made: a runner's peer set-up is an exchange with the other ranks, and a rank that
 fails inside one cannot be voted on (``peer_setup.py``): that failure is raised and the server stops.
 """
@@ -30,14 +30,14 @@ import logging
 import torch
 
 from sgl_amd_mono.deepseek_v4 import compiled
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
 from sgl_amd_mono.deepseek_v4.peer_setup import ExchangeFailed, exchanging
 
 _LOGGER = logging.getLogger(__name__)
 
 GAMMA, DIM, TP = 6, 512, 8
-# batch -> the template whose launch serves it; any other batch: SGLang's block
-TEMPLATE_OF = {1: "t1"}
-BMAX = max(TEMPLATE_OF)
+# ``BATCHES`` (the template's, ``gfx950/span/widths.py``): the batches (requests a block)
+# whose launch serves them; any other batch: SGLang's block
 COLS = 64  # draft_markov.COLS
 
 
@@ -54,12 +54,14 @@ SGLANG_READS = {
         "speculative_runtime_hooks",
         "summary",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/lifecycle.py|srt/kernel_plugins/nvidia/binding.py": (
         "built_megakernel",
         '"_megakernel"',
+        "prepare",
+    ),
+    "srt/kernel_plugins/megakernel/binding.py|srt/kernel_plugins/nvidia/binding.py": (
         # _InstalledMegakernel's fields, which _Entries stands in for
         "built",
-        "prepare",
         "tensor_entry",
         "binding",
     ),
@@ -191,10 +193,11 @@ class _NoSync:
         return value
 
 
-def _markov(t: str):
+def _markov():
+    """The Markov launch's module (its ``MarkovRunner`` builds the launch of a batch's rows)."""
     import importlib
 
-    return importlib.import_module(f"sgl_amd_mono.deepseek_v4.gfx950.{t}.draft_markov")
+    return importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.span.draft_markov")
 
 
 def _compiled(runner):
@@ -206,16 +209,14 @@ def _compiled(runner):
 
 
 class _Sampler:
-    """The launches of ``templates``, a runner each.
+    """The launches of ``batches``, a runner each.
 
     Made in two steps, as the draft's other launches that sum over the ranks (``peer_setup.py``): ``__init__``
-    reads what the launches take of the model and imports the templates' modules -- a rank's own work, which
+    reads what the launches take of the model and imports the launch's module -- a rank's own work, which
     the factory votes on --, and ``exchange`` makes the runners, whose constructors are peer set-ups, in
-    template order on every rank."""
+    batch order on every rank."""
 
-    def __init__(
-        self, model, gamma, noise, draft_tokens, step_logits, temps, templates
-    ):
+    def __init__(self, model, gamma, noise, draft_tokens, step_logits, temps, batches):
         head = model.markov_head
         shard, self.group = head._tp_shard, head._shard_group
         self.model, self.head, self.gamma, self.noise = model, head, gamma, noise
@@ -227,15 +228,16 @@ class _Sampler:
         self.w2 = head.markov_w2.weight[shard.org_vocab_start : shard.org_vocab_end]
         self.key = int(noise.key)
         self.device = self.w2.device
-        self.made = {t: _markov(t).MarkovRunner for t in sorted(templates)}
-        self.runners = {}
+        runner = _markov().MarkovRunner
+        self.made = {b: runner for b in sorted(batches)}
+        self.runners = {}  # batch -> its runner
 
     def exchange(self, deadline_s) -> None:
         """The runners, a peer set-up each: no vote can be taken inside one."""
         group = self.group
-        for t, runner in self.made.items():
-            with exchanging(f"the sampled Markov block's peer set-up ({t})"):
-                self.runners[t] = _compiled(
+        for b, runner in self.made.items():
+            with exchanging(f"the sampled Markov block's peer set-up (batch {b})"):
+                self.runners[b] = _compiled(
                     runner(
                         self.device,
                         group.rank_in_group,
@@ -246,16 +248,12 @@ class _Sampler:
                     )
                 )
 
-    def batches(self, t: str, top: int) -> list:
-        return [b for b in range(1, top + 1) if TEMPLATE_OF[b] == t]
-
-    def precompile(self, t: str, top: int) -> None:
-        for b in self.batches(t, top):
-            self.runners[t].precompile(b)
+    def precompile(self, b: int) -> None:
+        self.runners[b].precompile(b)
 
     def _launch(self, base, anchor, temps, offset, out, logits):
         assert anchor.dtype == torch.int64 and anchor.dim() == 1
-        self.runners[TEMPLATE_OF[base.shape[0] // self.gamma]].run(
+        self.runners[base.shape[0] // self.gamma].run(
             base=base, anchor=anchor, astride=anchor.stride(0), temps=temps,
             offset=offset, w1=self.w1, w2=self.w2, out=out, logits=logits,
             vstart=self.vstart, key=self.key,
@@ -295,8 +293,8 @@ class _Sampler:
         )  # fmt: skip
         return toks
 
-    def disagrees(self, t: str, top: int, blocks: int = 4):
-        """Why template ``t``'s launches are not SGLang's block on random blocks, or None. Every rank
+    def disagrees(self, bs: int, blocks: int = 4):
+        """Why batch ``bs``'s launch is not SGLang's block on random blocks, or None. Every rank
         runs the same blocks to the end (the launches are collective: a rank that stopped at its first
         mismatch would leave the others waiting in the launch's rank exchange); the first
         disagreement is returned."""
@@ -307,53 +305,46 @@ class _Sampler:
         rng = torch.Generator(device=device).manual_seed(1234 + self.vstart)
         vocab = int(self.head.vocab_size)
         first = None
-        for bs in self.batches(t, top):
-            for it in range(blocks):
-                base = (
-                    torch.randn(
-                        bs * self.gamma, self.width, generator=rng, device=device
-                    )
-                    * 3
-                ).bfloat16()
-                if it % 2:
-                    base = (base.float() * 2).round().div(2).bfloat16()  # ties
-                anchor = torch.randint(0, vocab, (bs,), generator=g, device=device)
-                temps = torch.tensor(
-                    [1.0, 0.0, 0.7, 1.3, 0.0, 0.6, 1.0, 0.0][:bs], device=device
-                )
-                if it == 0:
-                    temps.zero_()
-                offset = torch.randint(0, 1 << 40, (1,), generator=g, device=device)
-                want_logits = torch.empty(bs, self.gamma, self.width, device=device)
-                want = self._stock(
-                    base,
-                    anchor,
-                    temps,
-                    DraftNoise(key=self.key, offset=offset.clone()),
-                    want_logits,
-                )
-                got_logits = torch.empty_like(want_logits)
-                got = torch.empty(bs * self.gamma, dtype=torch.int64, device=device)
-                off = offset.clone()
-                self.block(base, anchor, temps, off, got, got_logits)
-                torch.cuda.synchronize(device)
-                why = None
-                bad = int(
-                    (
-                        got_logits.view(torch.int32) != want_logits.view(torch.int32)
-                    ).sum()
-                )
-                if not torch.equal(got.view(bs, self.gamma), want.long()):
-                    why = (
-                        f"{bs} rows: tokens {got.tolist()} vs SGLang's {want.tolist()}"
-                    )
-                elif bad:
-                    why = f"{bs} rows: {bad} step logits differ from SGLang's"
-                elif int(off.item()) != int(offset.item()) + 1:
-                    why = f"{bs} rows: the noise counter did not advance once"
-                elif any(self.runners[t].errors()):
-                    why = f"{bs} rows: guard error words {self.runners[t].errors()}"
-                first = first or why
+        for it in range(blocks):
+            base = (
+                torch.randn(bs * self.gamma, self.width, generator=rng, device=device)
+                * 3
+            ).bfloat16()
+            if it % 2:
+                base = (base.float() * 2).round().div(2).bfloat16()  # ties
+            anchor = torch.randint(0, vocab, (bs,), generator=g, device=device)
+            temps = torch.tensor(
+                [1.0, 0.0, 0.7, 1.3, 0.0, 0.6, 1.0, 0.0][:bs], device=device
+            )
+            if it == 0:
+                temps.zero_()
+            offset = torch.randint(0, 1 << 40, (1,), generator=g, device=device)
+            want_logits = torch.empty(bs, self.gamma, self.width, device=device)
+            want = self._stock(
+                base,
+                anchor,
+                temps,
+                DraftNoise(key=self.key, offset=offset.clone()),
+                want_logits,
+            )
+            got_logits = torch.empty_like(want_logits)
+            got = torch.empty(bs * self.gamma, dtype=torch.int64, device=device)
+            off = offset.clone()
+            self.block(base, anchor, temps, off, got, got_logits)
+            torch.cuda.synchronize(device)
+            why = None
+            bad = int(
+                (got_logits.view(torch.int32) != want_logits.view(torch.int32)).sum()
+            )
+            if not torch.equal(got.view(bs, self.gamma), want.long()):
+                why = f"{bs} rows: tokens {got.tolist()} vs SGLang's {want.tolist()}"
+            elif bad:
+                why = f"{bs} rows: {bad} step logits differ from SGLang's"
+            elif int(off.item()) != int(offset.item()) + 1:
+                why = f"{bs} rows: the noise counter did not advance once"
+            elif any(self.runners[bs].errors()):
+                why = f"{bs} rows: guard error words {self.runners[bs].errors()}"
+            first = first or why
         return first
 
 
@@ -381,15 +372,14 @@ def _factory(
     if group is None:
         return keep("markov_w2 not TP-sharded")
     # What a rank does by itself, all of it, before the first vote: the head's conditions, the served batch
-    # sizes' templates and their modules, what the launches read of the model. A read that raises is the
+    # sizes and the launch's module, what the launches read of the model. A read that raises is the
     # rank's vote against, like a reason
-    sampler, top, templates = None, 0, []
+    sampler, batches = None, []
     try:
         why = why_not(model, step_logits, gamma)
         if why is None:
-            top = min(int(max_bs), BMAX)
-            templates = sorted({TEMPLATE_OF[b] for b in range(1, top + 1)})
-            if templates:
+            batches = [b for b in BATCHES if b <= int(max_bs)]
+            if batches:
                 sampler = _Sampler(
                     model,
                     gamma,
@@ -397,7 +387,7 @@ def _factory(
                     draft_tokens,
                     step_logits,
                     step_temperatures,
-                    templates,
+                    batches,
                 )
     except Exception as e:  # noqa: BLE001 (every rank must still reach the agreement)
         why = f"the launch cannot be prepared: {type(e).__name__}: {e}"
@@ -409,8 +399,8 @@ def _factory(
     # vote follows on every rank
     try:
         sampler.exchange(deadline_s)
-        for t in templates:
-            sampler.precompile(t, top)
+        for b in batches:
+            sampler.precompile(b)
     except ExchangeFailed:
         # a rank that failed inside a runner's peer set-up: the other ranks are in that exchange, not at
         # the agreement below. The server stops
@@ -421,14 +411,14 @@ def _factory(
     if not _agree(group, sampler is not None):
         return keep(why or "the launch did not build on another rank")
     served = []
-    for t in templates:
-        why = sampler.disagrees(t, top)
+    for b in batches:
+        why = sampler.disagrees(b)
         if _agree(group, why is None):
-            served += sampler.batches(t, top)
+            served.append(b)
         elif group.rank_in_group == 0 or why:
             _LOGGER.info(
                 "DSpark draft: SGLang's Markov block runs at batches %s (%s)",
-                sampler.batches(t, top),
+                [b],
                 why or "the launch disagrees with SGLang on another rank",
             )
     if not served:

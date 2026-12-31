@@ -65,6 +65,7 @@ from sgl_amd_mono.common.ops import (
     row_sum,
     rsrc,
     uniform,
+    wave_sum,
 )
 from sgl_amd_mono.common.plan import (
     BLOCKS,
@@ -76,7 +77,7 @@ from sgl_amd_mono.common.plan import (
 from sgl_amd_mono.common.sync import Mailbox, sreg
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import _k3 as gemv
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import KernelAbi, wave_sum
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import KernelAbi
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.layer import (
     fp4_gemv,
     fp4_gemv_loads,

@@ -112,6 +112,14 @@ def test_blockers_name_what_the_launches_do_not_stand_in_for():
     asked = _calls(decode_quants=lambda n: heads.append(n) or False)
     assert one(lambda L: None, asked) == [no_output] and heads == [16]
     assert one(lambda L: None, _calls(decode_quants=lambda n: True)) == []
+    # ... and reads wo_a's weight in place, in its rows' order: SGLang's own wo_a
+    # GEMM for gfx950 shuffles it in place at load and marks the attention
+    shuffled = (
+        "wo_a's weight is shuffled in place (SGLANG_HIP_DSV4_O_PROJ_GEMM): the "
+        "post launch reads it by rows"
+    )
+    assert one(lambda L: setattr(L.self_attn, "wo_a_preshuffled", True)) == [shuffled]
+    assert one(lambda L: setattr(L.self_attn, "wo_a_preshuffled", False)) == []
     # the front hands wq_b its q LoRA with float32 scales
     assert one(
         lambda L: setattr(L.self_attn, "_q_lora_quant_e8m0", lambda with_indexer: True)

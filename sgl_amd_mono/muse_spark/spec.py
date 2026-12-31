@@ -27,29 +27,18 @@ import os
 import torch
 import triton
 import triton.language as tl
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        StepMetadata,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-        StepMetadata,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+    StepMetadata,
+)
 
 from sgl_amd_mono.common.arch import GFX1250
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.muse_spark.config import DRAFT_TOKENS, HF_CONFIG, TP
 
@@ -58,9 +47,19 @@ if GFX1250:
     # LDS ring. It reads the expert input K2 stages, as every layer the runner builds does; a standalone K3 build
     # (the kernel tests) keeps the module's own default. Set here, before the kernels' modules are imported.
     os.environ.setdefault("SGLANG_AMD_MONO_K3_WAVE", "2")
-    from sgl_amd_mono.muse_spark.gfx1250.config import WIDTHS
+    from sgl_amd_mono.muse_spark.gfx1250.config import (
+        HEAD_DIM,
+        LOCAL_KV_HEADS,
+        Q_K,
+        WIDTHS,
+    )
 else:
-    from sgl_amd_mono.muse_spark.gfx950.config import WIDTHS
+    from sgl_amd_mono.muse_spark.gfx950.config import (
+        HEAD_DIM,
+        LOCAL_KV_HEADS,
+        Q_K,
+        WIDTHS,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +70,7 @@ _VERIFY_SIDE_TABLES = getattr(StepMetadata, "VERIFY_SIDE_TABLES", None)
 # The SGLang names this glue reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "MONOKERNEL_API_VERSION",
         "DeviceLimits",
         "Feature",
@@ -84,7 +83,7 @@ SGLANG_READS = {
         "tokens_per_request",
         "unread_metadata",
     ),
-    "srt/kernel_plugins/amd/binding.py|srt/monokernels/runtime.py": (
+    "srt/kernel_plugins/amd/binding.py": (
         '"target_verify"',
         '"decode"',
     ),
@@ -372,7 +371,7 @@ class _Built:
     def __init__(self, lm, runner, original):
         self.lm, self.model, self.runner = lm, lm.model.language_model, runner
         self.original = original  # the model class's own forward, for media batches
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,
@@ -510,8 +509,6 @@ class _Built:
         ):
             return
         self._attn_checks = getattr(self, "_attn_checks", 0) + 1
-        from sgl_amd_mono.muse_spark.gfx950.config import HEAD_DIM, LOCAL_KV_HEADS, Q_K
-
         attn = self.model.layers[i].self_attn.attn
         k, v = r.pool.get_kv_buffer(attn.layer_id)
         kv5d = bool(getattr(r, "kv5d", False))

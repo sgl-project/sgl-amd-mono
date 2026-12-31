@@ -102,11 +102,6 @@ SGLANG_READS = {
     "srt/layers/moe/fused_moe_triton/layer.py|srt/layers/quantization/unquant.py": (
         "_skip_aiter_moe_shuffle",
     ),
-    "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
-        "is_shuffled",
-        "w13_weight_scale",
-        "w2_weight_scale",
-    ),
 }
 
 N_EXPERTS = 256

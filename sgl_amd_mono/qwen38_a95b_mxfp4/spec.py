@@ -33,35 +33,35 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 import time
 from contextlib import contextmanager
+from typing import TYPE_CHECKING, cast
 
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.qwen38_a95b_mxfp4.config import HF_CONFIG
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as ML
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+        ForwardMetadata as MambaForwardMetadata,
+    )
+
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 logger = logging.getLogger(__name__)
 
@@ -74,13 +74,6 @@ MAX_LAYERS = TAG_SLOTS // 2
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/arg_groups/fields/*.py": (
-        "enable_linear_replayssm",
-        "speculative_algorithm",
-        "speculative_eagle_topk",
-        "speculative_num_steps",
-        "speculative_num_draft_tokens",
-    ),
     "srt/configs/mamba_utils.py": ("mamba2_state_dtype",),
     "srt/layers/attention/hybrid_linear_attn_backend.py": (
         "linear_attn_backend",
@@ -152,7 +145,7 @@ SGLANG_READS = {
         "logits_processor",
         "is_mrope_enabled",
     ),
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "DeviceLimits",
         "Feature",
         "MonoSpec",
@@ -225,14 +218,18 @@ def _rotated(linear) -> bool | None:
 
 def _format(linear) -> tuple[bool, bool]:
     """(MXFP4, rotated) of a projection that the spec accepts."""
-    return (True, _rotated(linear)) if _mxfp4(linear) else (False, False)
+    if not _mxfp4(linear):
+        return False, False
+    rot = _rotated(linear)
+    assert rot is not None, f"unsupported MXFP4 quant state on {linear!r}"
+    return True, rot
 
 
 def _fse(mlp) -> bool:
     return bool(getattr(mlp, "num_fused_shared_experts", 0))
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
+def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
     from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 
     text = _text(hf_config)
@@ -412,7 +409,7 @@ class _Built:
         self.widths = {w for w, *_ in k2_keys}
         self.k1_scratch, self.k2_scratch = k1_scratch, k2_scratch
         self.epoch, self.peer = epoch, peer
-        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check_layers = check_enabled()
 
     def forward(
         self,
@@ -484,7 +481,8 @@ class _Built:
     def _state_indices(s):
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
-        md = get_attn_backend().linear_attn_backend.forward_metadata
+        backend = cast("HybridLinearAttnBackend", get_attn_backend())
+        md = cast("MambaForwardMetadata", backend.linear_attn_backend.forward_metadata)
         idx = md.mamba_cache_indices
         if idx.dtype != torch.int32 or not idx.is_contiguous() or idx.numel() < s:
             raise RuntimeError(
@@ -496,7 +494,8 @@ class _Built:
     def _state(self, a):
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
-        st = get_attn_backend().linear_attn_backend.state_layer_cache(a.layer_id)
+        backend = cast("HybridLinearAttnBackend", get_attn_backend())
+        st = backend.linear_attn_backend.state_layer_cache(a.layer_id)
         conv, temporal = st.conv[0], st.temporal
         want = self.state_dtype
         if (
@@ -700,6 +699,7 @@ def _build(model, hf_config, ctx) -> _Built:
     group = p.tp_group.cpu_group
     nbytes = blocks.peer_buffer_bytes() if wide_keys else k2.peer_buffer_bytes()
     peer = PeerBuffer(nbytes, group, rank, tp, device)
+    assert peer.bytes is not None, "PeerBuffer.bytes is None before close()"
     peer.bytes.zero_()
     torch.cuda.synchronize()
     torch.distributed.barrier(group=group)  # no peer writes before its owner zeroed

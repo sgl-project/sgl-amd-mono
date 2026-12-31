@@ -38,14 +38,12 @@ from sgl_amd_mono.common.plan import (
     pair_layout,
 )
 from sgl_amd_mono.common.sync import Mailbox, preg, sreg
-from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx1250 import draft_attn as DA
 from sgl_amd_mono.muse_spark.gfx1250 import draft_attn_half as DH
 from sgl_amd_mono.muse_spark.gfx1250 import draft_mlp as D
 from sgl_amd_mono.muse_spark.gfx1250.config import MAX_TOKENS
 from sgl_amd_mono.muse_spark.gfx1250.device import step_tag
 
-BRIDGE = compat.install()
 SOURCES = kernel_sources(__name__)
 _STREAM = fx.Stream(None)
 

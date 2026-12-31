@@ -24,7 +24,6 @@ import flydsl.expr as fx
 import msgspec
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
@@ -47,6 +46,12 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.precompile import run_compiled
+from sgl_amd_mono.common.stamps import (
+    stamp,
+    stamp_begin,
+    stamp_flush,
+)
 from sgl_amd_mono.common.sync import Mailbox, Space, preg, shift, sreg
 from sgl_amd_mono.kimi_k3.config import MAX_ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
@@ -55,6 +60,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import oproj as k2a
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
+    mark,
     slice_loads,
     slice_loads_split,
     stage_gate,
@@ -62,12 +68,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_slice,
     stage_slice_blocks,
     stage_slice_prefix,
-)
-from sgl_amd_mono.kimi_k3.gfx950.stamps import (
-    mark,
-    stamp,
-    stamp_begin,
-    stamp_flush,
 )
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
@@ -959,7 +959,7 @@ def k2_launch(
     assert not key.opt & OPT_TAG_X or scratch.numel() >= scratch_alloc_bytes(), (
         "OPT_TAG_X without scratch_alloc_bytes of scratch"
     )
-    _run_compiled(
+    run_compiled(
         build(key),
         core.data_ptr(),
         w_o.data_ptr(),

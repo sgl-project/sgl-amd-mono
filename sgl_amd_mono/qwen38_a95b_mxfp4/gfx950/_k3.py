@@ -2,23 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at a526f0d, MIT License,
 # Copyright (C) 2026, Advanced Micro Devices, Inc.:
-# atom/mono/device/ops.py, atom/mono/device/sync.py, atom/mono/device/ranks.py,
 # atom/mono/runtime/abi.py
-"""The Kimi-K3 mono framework names the Qwen3.8 kernels use, copied unchanged
-from sgl-project/sglang#43481 (``kernels/ops/moe/k3_mono_flydsl`` at 1ebfeb251c):
-``common/ops.py`` (wave reductions, the CTA scan), ``common/plan.py``
-(``KernelAbi``), ``common/sync.py`` (``shift``), ``common/ranks.py`` and
-``stages/gemv.py`` (the bf16 GEMV stage, imported as ``gemv``).
-
-``sgl_amd_mono.common`` has ``peer_bases`` and ``sum_partials`` with the same
-bodies, and a ``wave_max`` with another body. sgl-project/sgl-amd-mono#13 adds
-``wave_sum``, the scan, ``shift`` and ``KernelAbi`` to ``common``, and keeps the
-GEMV stage in ``kimi_k3``.
-
-Every other name the kernels use comes from ``sgl_amd_mono.common``: #43481's,
-except that every wait runs under ``common/guard.py`` and ``Mailbox`` stores the
-tag as given (#43481 stores tag + 1).
-"""
+"""``KernelAbi`` and bf16 GEMV stage helpers shared by the Qwen3.8 gfx950 kernels."""
 
 import inspect
 from dataclasses import dataclass
@@ -29,69 +14,8 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.ops import (
-    CM_DEV,
-    CM_NT,
-    bf2_f32,
-    butterfly,
-    load_ptr64,
-    mfma_bf16,
-    permlane_swap,
-    rsrc,
-    xshfl,
-)
+from sgl_amd_mono.common.ops import CM_DEV, CM_NT, mfma_bf16, rsrc
 from sgl_amd_mono.common.plan import THREADS, WAVES
-from sgl_amd_mono.common.sync import Addr
-
-# ---- common/ops.py ----------------------------------------------------------
-
-
-def wave_sum(v):
-    return butterfly(v, (32, 16, 8, 4, 2, 1))
-
-
-def wave_max(v):
-    return butterfly(v, (32, 16, 8, 4, 2, 1), fx.max)
-
-
-def _xpartner(v, off, lane):
-    """Lane ``lane ^ off``'s v: DPP within a row, v_permlane*_swap across rows
-    (``xshfl`` takes ``shuffle_xor`` there)."""
-    if off < 16:
-        return xshfl(v, off)
-    a, b = permlane_swap(off, v, v)
-    return ((lane & off) != 0).select(a, b)
-
-
-def wave_incl_scan(v, lane):
-    """Inclusive prefix sum of an Int32 over the wave, in lane order."""
-    blk = v
-    for off in (1, 2, 4, 8, 16, 32):
-        o = _xpartner(blk, off, lane)
-        v = v + ((lane & off) != 0).select(o, 0)
-        blk = blk + o
-    return v
-
-
-@flyc.jit
-def block_excl_scan(v, lane, wave, buf):
-    """(exclusive prefix of v over the CTA in thread order, CTA total); ``buf``
-    needs WAVES words."""
-    incl = wave_incl_scan(v, lane)
-    gpu.barrier()
-    if lane == 63:
-        fx.ptr_store(incl, buf + wave)
-    gpu.barrier()
-    off = fx.Int32(0)
-    tot = fx.Int32(0)
-    for w in range_constexpr(WAVES):
-        cnt = fx.ptr_load(buf + w)
-        off = off + (w < wave).select(cnt, 0)
-        tot = tot + cnt
-    return incl - v + off, tot
-
-
-# ---- common/plan.py ---------------------------------------------------------
 
 
 def _python_params(fn) -> tuple[str, ...]:
@@ -130,36 +54,6 @@ class KernelAbi:
     def zeros(self) -> list:
         """Every argument 0: what a compile-only call passes."""
         return [0] * len(self.names)
-
-
-# ---- common/sync.py ---------------------------------------------------------
-
-
-def shift(a, delta):
-    """``a`` moved by ``delta`` bytes (a traced or Python integer), same region."""
-    return Addr(a.region, a.space, a.value + delta)
-
-
-# ---- common/ranks.py --------------------------------------------------------
-
-
-def peer_bases(peers, tp):
-    """Every rank's peer buffer base from the ``peers`` table (an i64 a rank),
-    loaded once: a put's address must not wait on a load of its own."""
-    return [load_ptr64(peers, p) for p in range(tp)]
-
-
-def sum_partials(poll, own, pair_of, tp):
-    """The ``tp`` ranks' bf16 pair partials at ``pair_of(src)`` of the mailbox
-    region ``own``, summed in fp32 in rank order 0 .. tp - 1: one poll batch ->
-    (lo sum, hi sum). Every rank sums in the same order, so they agree."""
-    ws = poll([(own, pair_of(src), 1) for src in range(tp)])
-    acc0, acc1 = bf2_f32(ws[0][0])
-    for src in range_constexpr(1, tp):
-        lo, hi = bf2_f32(ws[src][0])
-        acc0 = acc0 + lo
-        acc1 = acc1 + hi
-    return acc0, acc1
 
 
 # ---- stages/gemv.py ---------------------------------------------------------

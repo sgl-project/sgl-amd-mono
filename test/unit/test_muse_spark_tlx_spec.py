@@ -9,14 +9,8 @@ from unittest import mock
 
 import pytest
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-    from sglang.kernels.plugin_kernels.amd.spec import Plan, ShapeKey
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-    from sglang.srt.monokernels.spec import Plan, ShapeKey
-
+from sglang.kernels.plugin_kernels.amd import spec as registry
+from sglang.kernels.plugin_kernels.amd.spec import Plan, ShapeKey
 from test_muse_spark_spec import CFG, OMNI  # noqa: E402
 
 import sgl_amd_mono

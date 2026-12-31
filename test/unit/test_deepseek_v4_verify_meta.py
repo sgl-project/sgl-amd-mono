@@ -256,7 +256,7 @@ def test_a_graph_that_keeps_sglangs_build_says_whether_by_design(monkeypatch, ca
         glue._in_graph(lambda be, fb: None, be, types.SimpleNamespace())
 
     with caplog.at_level(logging.INFO):
-        graph(2)  # past the batch the launch serves
+        graph(3)  # past the batches the launch serves
         graph(1, draft=True)  # the draft's steps: not routed by this build
         reason[0] = "pool layout"
         graph(1)
@@ -266,12 +266,44 @@ def test_a_graph_that_keeps_sglangs_build_says_whether_by_design(monkeypatch, ca
     assert [
         r.getMessage() for r in caplog.records if "SGLang's build" in r.getMessage()
     ] == [
-        head % ("target verify", 2) + "is SGLang's build by design (batch 2 > 1)",
+        head % ("target verify", 3) + "is SGLang's build by design (batch 3 > 2)",
         head % ("draft", 1)
         + "is SGLang's build by design (this model's steps are not routed)",
         head % ("target verify", 1) + "keeps SGLang's build (pool layout)",
         head % ("target verify", 1) + "keeps SGLang's build (no verdict yet)",
     ]
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_steps_of_one_and_two_requests_take_the_fused_build(monkeypatch, draft):
+    """The fused build is taken at the batches the span launches and the draft's
+    kernels serve -- one request a step and two, each agreed on its own -- and a step
+    of more requests keeps SGLang's method, with the reason counted."""
+    fused, stock, pieces = [], [], []
+    monkeypatch.setattr(glue.mdfused, "why_not", lambda be, fb, raw: None)
+    monkeypatch.setattr(
+        glue.mdfused,
+        "in_graph",
+        lambda be, fb: fused.append(be.forward_metadata.seq_lens.shape[0]),
+    )
+    monkeypatch.setattr(glue, "_served", lambda be, fb: True)
+    monkeypatch.setattr(glue, "_is_raw", lambda raw: True)  # raw verify metadata
+    monkeypatch.setattr(glue, "agreed", lambda piece, why: pieces.append(piece) or True)
+    monkeypatch.setattr(glue.torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(glue, "STATS", {"fused": 0, "sglang": 0, "why": {}})
+    monkeypatch.setattr(glue, "_ROUTED", {"target verify", "draft"})
+
+    def orig(be, fb):
+        stock.append(be.forward_metadata.seq_lens.shape[0])
+
+    for requests in (1, 2, 3, 4):
+        raw = types.SimpleNamespace(seq_lens=torch.ones(requests, dtype=torch.int64))
+        be = types.SimpleNamespace(forward_metadata=raw, is_draft_worker=draft)
+        glue._in_graph(orig, be, types.SimpleNamespace())
+    assert glue.MAX_BATCH == 2 and fused == [1, 2] and stock == [3, 4]
+    name = "draft_meta" if draft else "verify_meta"
+    assert pieces == [(name, 1), (name, 2)]
+    assert glue.STATS["why"] == {"batch 3 > 2": 1, "batch 4 > 2": 1}
 
 
 def test_refuses_what_it_does_not_cover():

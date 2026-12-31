@@ -306,14 +306,14 @@ def test_the_group_picks_its_transport_from_its_hosts(monkeypatch, collectives):
     monkeypatch.setattr(peer.dist, "all_gather_object", all_gather_object)
     monkeypatch.setattr(
         peer,
-        "_alloc_uncached",
-        lambda *a: pytest.fail("IPC path on a cross-host group"),
+        "allocate",
+        lambda *a, **k: pytest.fail("IPC path on a cross-host group"),
     )
     buf = peer.PeerBuffer(1 << 20, None, 0, 8, "cpu", fabric=_FakeFabric(0))
     assert buf.transport == "fabric" and len(buf.addresses.tolist()) == 8
-    monkeypatch.setattr(peer, "_alloc_uncached", lambda *a: 0x5000)
-    monkeypatch.setattr(peer, "_handle", lambda ptr: b"h")
-    monkeypatch.setattr(peer, "_open", lambda handle: 0x6000)
+    monkeypatch.setattr(peer, "allocate", lambda *a, **k: 0x5000)
+    monkeypatch.setattr(peer, "export_handle", lambda ptr: b"h")
+    monkeypatch.setattr(peer, "open_handle", lambda handle: 0x6000)
     hosts = ["a"] * 8
     same = peer.PeerBuffer(1 << 20, None, 0, 8, "cpu", fabric=_FakeFabric(0))
     assert (

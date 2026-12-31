@@ -11,8 +11,10 @@ Rules (AGENTS.md & SGLang code-cleanup standards):
 2. Do not mutate ``os.environ`` (``os.environ[k] = ...``, ``setdefault``,
    ``pop``, ``update``, ``clear``) or call ``envs.<NAME>.set(...)`` at runtime
    or import time outside approved helpers in ``common/``.
-3. Only the shared hooks in ``ALLOWED_SHARED_READS`` may be read freely across
-   ``sgl_amd_mono/``. Existing legacy debt is pinned in
+3. Approved shared hooks (``SGLANG_AMD_MONO_CHECK``, ``SGLANG_AMD_MONO_FAULT_INJECT``,
+   ``SGLANG_AMD_MONO_TIMELINE``, ``FLYDSL_RUNTIME_CACHE_DIR``) may only be read
+   inside their owning helpers in ``ALLOWED_COMMON_READS`` (``common/hooks.py``,
+   ``common/cache.py``). Existing legacy debt is pinned in
    ``scripts/lint/env_vars_baseline.json`` as a shrink-only ratchet: new sites
    fail lint, and stale entries must be removed when cleaned up.
 """
@@ -32,24 +34,23 @@ BASELINE_PATH = Path(__file__).resolve().with_name("env_vars_baseline.json")
 # Vendored TLX kernels follow upstream layout (same exclude as .pre-commit-config.yaml).
 EXCLUDED_PREFIXES = ("sgl_amd_mono/muse_spark/muse_tlx/kernels/",)
 
-# Approved shared hooks (AGENTS.md): readable across the package without a baseline entry.
-ALLOWED_SHARED_READS = frozenset(
-    {
-        "SGLANG_AMD_MONO_CHECK",
-        "SGLANG_AMD_MONO_FAULT_INJECT",
-        "SGLANG_AMD_MONO_TIMELINE",
-        "SGLANG_AMD_MONO_ROCM_LLVM",
-        "FLYDSL_RUNTIME_CACHE_DIR",
-    }
-)
+# Approved shared hooks (AGENTS.md): only readable inside their owning helpers.
+ALLOWED_COMMON_READS: dict[str, frozenset[str]] = {
+    "sgl_amd_mono/common/cache.py": frozenset({"FLYDSL_RUNTIME_CACHE_DIR"}),
+    "sgl_amd_mono/common/hooks.py": frozenset(
+        {
+            "SGLANG_AMD_MONO_CHECK",
+            "SGLANG_AMD_MONO_FAULT_INJECT",
+            "SGLANG_AMD_MONO_TIMELINE",
+        }
+    ),
+}
 
-# Approved common/ runtime env mutations (toolchain/cache/compile-only wrappers).
+# Approved common/ runtime env mutations (toolchain/cache wrappers).
 ALLOWED_COMMON_WRITES: dict[str, frozenset[str]] = {
     "sgl_amd_mono/common/arch.py": frozenset({"LLVM_GFX1250_ANY_XNACK_CODEGEN"}),
     "sgl_amd_mono/common/cache.py": frozenset({"FLYDSL_RUNTIME_CACHE_DIR"}),
     "sgl_amd_mono/common/hip_ext.py": frozenset({"PYTORCH_ROCM_ARCH"}),
-    "sgl_amd_mono/common/precompile.py": frozenset({"COMPILE_ONLY"}),
-    "sgl_amd_mono/common/rocm_codegen.py": frozenset({"FLYDSL_COMPILE_LLVM_DIR"}),
 }
 
 _ENVIRON_MUTATORS = frozenset({"setdefault", "pop", "update", "clear", "popitem"})
@@ -218,8 +219,9 @@ def scan_repo(
 
     for rel, path in _iter_python_files(pkg_dir, repo_root):
         file_reads, file_writes = scan_source(path.read_text(encoding="utf-8"), rel)
+        allowed_r = ALLOWED_COMMON_READS.get(rel, frozenset())
         for lineno, var in file_reads:
-            if var in ALLOWED_SHARED_READS:
+            if var in allowed_r:
                 continue
             reads[rel][var].append(lineno)
         allowed_w = ALLOWED_COMMON_WRITES.get(rel, frozenset())

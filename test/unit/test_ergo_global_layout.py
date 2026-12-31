@@ -3,7 +3,7 @@
 
 import pytest
 
-from sgl_amd_mono.ergo.gfx950.base import BLOCKS
+from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.ergo.gfx950.stages import global_attn as GA
 
 

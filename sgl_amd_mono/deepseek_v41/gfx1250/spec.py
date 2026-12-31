@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 
 import torch
 
@@ -45,6 +44,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         NumericsKind,
         Requirements,
     )
+
+from sgl_amd_mono.common.hooks import check_enabled
 
 from . import ckpt, config
 
@@ -208,7 +209,7 @@ def check_mode() -> bool:
     """``SGLANG_AMD_MONO_CHECK=1``: SGLang's path serves every step, and the step kernel's
     target launch runs beside each one-request verify step on the same inputs and caches
     (``check.py``); otherwise the kernel serves decode rounds (``dspark_runtime.py``)."""
-    return os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+    return check_enabled()
 
 
 def forced_acceptance_from_env() -> tuple[int, float] | None:

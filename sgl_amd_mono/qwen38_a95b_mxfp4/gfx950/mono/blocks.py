@@ -33,27 +33,22 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.plan import kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import Mailbox, preg, sreg
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layer as k2
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import KernelAbi, shift
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.layout import need
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as L
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import mx_layout as QL
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import (
+from sgl_amd_mono.common.ops import CM_DEV, ld_i32, load_ptr64, peer_bases, uniform
+from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
     WAVES,
+    kernel_sources,
+    key_tuple,
     pair_layout,
-    peer_bases,
 )
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
-    CM_DEV,
-    ld_i32,
-    ld_ptr64,
-    traced,
-    uniform,
-)
+from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layer as k2
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import KernelAbi
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.layout import need
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as L
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import mx_layout as QL
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import traced
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages import gemv, moe
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages import norm as N
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages.moe import (
@@ -369,7 +364,7 @@ def build_layer(key: LayerBuild):
         st_lds = alloc.allocate(StageLds)
         xl, dl = st_lds.x.peek(), st_lds.down.peek()
         mb = Mailbox(step_tag(epoch, layer))
-        own = ld_ptr64(peers, rank)
+        own = load_ptr64(peers, rank)
         # every wait of this launch runs under the guard (deadline, error words);
         # a failure flags every rank through the peer buffers' flags region
         with guard.scope(

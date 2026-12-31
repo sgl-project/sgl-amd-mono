@@ -139,18 +139,16 @@ def _module_exports(path: Path) -> tuple[frozenset[str], bool]:
     return frozenset(names), is_dynamic
 
 
-def _is_import_error_handler(handler: ast.ExceptHandler) -> bool:
+def _handler_catches(handler: ast.ExceptHandler) -> frozenset[str]:
     if handler.type is None:
-        return True
-    if isinstance(handler.type, ast.Name):
-        return handler.type.id in ("ImportError", "ModuleNotFoundError")
-    if isinstance(handler.type, ast.Tuple):
-        return any(
-            isinstance(element, ast.Name)
-            and element.id in ("ImportError", "ModuleNotFoundError")
-            for element in handler.type.elts
-        )
-    return False
+        return frozenset({"missing_module", "missing_export"})
+    elts = handler.type.elts if isinstance(handler.type, ast.Tuple) else (handler.type,)
+    names = {e.id for e in elts if isinstance(e, ast.Name)}
+    if "ImportError" in names:
+        return frozenset({"missing_module", "missing_export"})
+    return (
+        frozenset({"missing_module"}) if "ModuleNotFoundError" in names else frozenset()
+    )
 
 
 def _sglang_import_nodes(stmts: list[ast.stmt]) -> list[ast.Import | ast.ImportFrom]:
@@ -173,13 +171,15 @@ def _sglang_import_nodes(stmts: list[ast.stmt]) -> list[ast.Import | ast.ImportF
     return found
 
 
-def _check_import_node(node: ast.Import | ast.ImportFrom, root: Path) -> list[str]:
-    errors: list[str] = []
+def _check_import_node(
+    node: ast.Import | ast.ImportFrom, root: Path
+) -> list[tuple[str, str]]:
+    errors: list[tuple[str, str]] = []
     if isinstance(node, ast.Import):
         for alias in node.names:
             if alias.name == "sglang" or alias.name.startswith("sglang."):
                 if _resolve_module_file(alias.name, root) is None:
-                    errors.append(f"missing module {alias.name!r}")
+                    errors.append(("missing_module", f"missing module {alias.name!r}"))
     elif (
         isinstance(node, ast.ImportFrom)
         and node.level == 0
@@ -189,7 +189,7 @@ def _check_import_node(node: ast.Import | ast.ImportFrom, root: Path) -> list[st
         module_name = node.module
         module_file = _resolve_module_file(module_name, root)
         if module_file is None:
-            return [f"missing module {module_name!r}"]
+            return [("missing_module", f"missing module {module_name!r}")]
         exports, is_dynamic = _module_exports(module_file)
         for alias in node.names:
             if alias.name == "*":
@@ -197,7 +197,9 @@ def _check_import_node(node: ast.Import | ast.ImportFrom, root: Path) -> list[st
             if _resolve_module_file(f"{module_name}.{alias.name}", root) is not None:
                 continue
             if alias.name not in exports and not is_dynamic:
-                errors.append(f"{module_name} does not export {alias.name!r}")
+                errors.append(
+                    ("missing_export", f"{module_name} does not export {alias.name!r}")
+                )
     return errors
 
 
@@ -205,36 +207,37 @@ def check_sglang_imports(path: Path, root: Path = ROOT) -> list[str]:
     """Verify every ``sglang`` import in ``path`` resolves under ``root``."""
     tree = _tree(path)
 
-    def walk_stmts(stmts: list[ast.stmt]) -> list[str]:
-        errors: list[str] = []
+    def walk_stmts(stmts: list[ast.stmt]) -> list[tuple[str, str]]:
+        errors: list[tuple[str, str]] = []
         for node in stmts:
             if isinstance(node, ast.Try):
-                import_handlers = [
-                    handler
-                    for handler in node.handlers
-                    if _is_import_error_handler(handler)
-                ]
-                other_handlers = [
-                    handler
-                    for handler in node.handlers
-                    if not _is_import_error_handler(handler)
-                ]
+                import_handlers = [h for h in node.handlers if _handler_catches(h)]
+                other_handlers = [h for h in node.handlers if not _handler_catches(h)]
                 fallback_handlers = [
-                    handler
-                    for handler in import_handlers
-                    if _sglang_import_nodes(handler.body)
+                    h for h in import_handlers if _sglang_import_nodes(h.body)
                 ]
                 if fallback_handlers and _sglang_import_nodes(node.body):
                     try_errors = walk_stmts(node.body)
                     if try_errors:
-                        fallback_errors = [
-                            walk_stmts(handler.body) for handler in fallback_handlers
+                        # except ModuleNotFoundError never catches missing-symbol ImportError.
+                        matching = [
+                            h
+                            for h in fallback_handlers
+                            if all(k in _handler_catches(h) for k, _ in try_errors)
                         ]
-                        if all(fallback_errors):
-                            errors.append(
-                                f"line {node.lineno}: all import branches failed "
-                                f"(try: {try_errors}; fallback: {fallback_errors})"
-                            )
+                        if not matching:
+                            errors.extend(try_errors)
+                        else:
+                            fb_errors = [walk_stmts(h.body) for h in matching]
+                            if all(fb_errors):
+                                errors.append(
+                                    (
+                                        "missing_export",
+                                        f"line {node.lineno}: all import branches failed "
+                                        f"(try: {[m for _, m in try_errors]}; "
+                                        f"fallback: {[[m for _, m in e] for e in fb_errors]})",
+                                    )
+                                )
                     for handler in import_handlers:
                         if handler not in fallback_handlers:
                             errors.extend(walk_stmts(handler.body))
@@ -247,8 +250,8 @@ def check_sglang_imports(path: Path, root: Path = ROOT) -> list[str]:
                 errors.extend(walk_stmts(node.orelse))
                 errors.extend(walk_stmts(node.finalbody))
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                for err in _check_import_node(node, root):
-                    errors.append(f"line {node.lineno}: {err}")
+                for kind, err in _check_import_node(node, root):
+                    errors.append((kind, f"line {node.lineno}: {err}"))
             else:
                 for attr in ("body", "orelse", "finalbody"):
                     branch_stmts = getattr(node, attr, None)
@@ -256,7 +259,7 @@ def check_sglang_imports(path: Path, root: Path = ROOT) -> list[str]:
                         errors.extend(walk_stmts(branch_stmts))
         return errors
 
-    return walk_stmts(tree.body)
+    return [msg for _, msg in walk_stmts(tree.body)]
 
 
 @lru_cache(maxsize=None)

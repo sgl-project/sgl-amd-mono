@@ -2,8 +2,7 @@
 
 This document explains the monokernel in `sgl_amd_mono/qwen35_a17b/`: what a decode step and an MTP target-verify
 step launch, stage by stage, and how they plug into SGLang. File and symbol names refer to this repository; the
-SGLang interface is the one of RFC sgl-project/sglang#43949 (`sglang/kernels/plugin_kernels/amd/`,
-`sglang/srt/monokernels/` before sgl-project/sglang#45389).
+SGLang interface is the one of RFC sgl-project/sglang#43949 (`sglang/kernels/plugin_kernels/amd/`).
 
 ## 1. Scope
 
@@ -125,9 +124,6 @@ rank stalls inside the phase-0 poll after publishing its tag, and the others blo
   rows. Every other step (prefill, the draft's extend and decode, wider batches, embeddings, pipeline stages, image
   inputs) runs `type(model).forward`, SGLang's own.
 - The draft model (`Qwen3_5ForCausalLMMTP`) has no spec, so SGLang runs it on the normal forward.
-- On SGLang builds whose gfx950 small-M block-FP8 helper imports names `smallm_moe_gfx950` no longer defines, the
-  spec installs a stand-in before that import, so the linears take aiter's block-scale GEMM. A standard-path server
-  on such a build needs the same stand-in to start at all.
 
 ## 6. Correctness checks
 

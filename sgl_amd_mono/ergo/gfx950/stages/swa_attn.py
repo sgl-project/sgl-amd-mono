@@ -18,23 +18,17 @@ re-entry per SWA layer.
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 
-from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import BLOCKS
-from sgl_amd_mono.ergo.gfx950.ops import (
+from sgl_amd_mono.common.ops import (
     CM_DEV,
     bf16_pair,
-    gld,
     hw_exp2,
-    ld,
     ld_i32,
-    lds_ld,
-    lds_st,
     mfma_bf16,
-    st,
-    traced,
     xshfl,
-    zeros,
 )
+from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.ergo.gfx950 import layout as L
+from sgl_amd_mono.ergo.gfx950.ops import gld, ld, lds_ld, lds_st, st, traced, zeros
 
 D = L.HEAD_DIM  # 128
 GQA = 8

@@ -35,12 +35,10 @@ from sgl_amd_mono.common.ops import (
 )
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
 from sgl_amd_mono.common.sync import _spin
-from sgl_amd_mono.muse_spark.gfx950 import compat
 from sgl_amd_mono.muse_spark.gfx950.device import step_tag
 
 SOURCES = kernel_sources(__name__)
 
-BRIDGE = compat.install()
 _STREAM = fx.Stream(None)
 V8B = None  # set at first build (fx.Vector.make_type needs the context)
 GROUP = 128  # the columns a scale covers (tpx_bf16.FP8_GROUP)

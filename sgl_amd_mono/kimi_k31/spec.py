@@ -20,11 +20,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import msgspec
-
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import BuildContext, Feature, Numerics
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import BuildContext, Feature, Numerics
+from sglang.kernels.plugin_kernels.amd.spec import BuildContext, Feature, Numerics
 
 from sgl_amd_mono.kimi_k3 import spec as k3
 from sgl_amd_mono.kimi_k31 import wide

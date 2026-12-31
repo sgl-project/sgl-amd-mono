@@ -1,5 +1,6 @@
 """The MiniMax-M3.1-Flash servers the serving tests launch: MI35x, TP4, NVFP4 experts,
-with DSpark (verify steps of 8 rows a request) or without it (decode steps)."""
+with DSpark (verify steps of 8 rows a request) or without it (decode steps), and with
+the model forward."""
 
 import os
 
@@ -34,4 +35,22 @@ DECODE_ARGS = COMMON + [
     "24",
     "--max-running-requests",
     "20",
+]
+# --model-forward-backend mono. The ROCm image exports INT8, which the forward refuses.
+FORWARD_ENV = {"ROCM_QUICK_REDUCE_QUANTIZATION": "NONE"}
+FORWARD_ARGS = COMMON + [
+    "--model-forward-backend",
+    "mono",
+    "--language-model-only",
+    "--speculative-algorithm",
+    "DSPARK",
+    "--speculative-dspark-block-size",
+    "7",
+    "--speculative-use-block-verification",
+    "--cuda-graph-backend-prefill",
+    "breakable",
+    "--cuda-graph-max-bs-decode",
+    "64",
+    "--max-running-requests",
+    "64",
 ]

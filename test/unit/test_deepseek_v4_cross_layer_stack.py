@@ -1,4 +1,4 @@
-"""The cross-layer launch (``gfx950/t1/cross_layer_groups.py``: a layer's ``post`` and the next layer's ``pre`` in one
+"""The cross-layer launch (``gfx950/span/cross_layer_groups.py``: a layer's ``post`` and the next layer's ``pre`` in one
 launch) through its host (``cross_layer_host.build``), as ``test_deepseek_v4_span_stack.py`` holds the other spans: every variant
 built, prepared on layer states by SGLang's names (the served shapes and dtypes, values zero) and run on a step's
 inputs with the launch replaced by a recorder. What is held: the launch's groups and their places, the family's one
@@ -18,11 +18,11 @@ pytest.importorskip("flydsl")
 
 from sgl_amd_mono.deepseek_v4 import layer_launch as ll  # noqa: E402
 from sgl_amd_mono.deepseek_v4 import span_host as SH  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import cross_layer_groups as XL  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import cross_layer_host  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import layer_host  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import post_ffn as PF  # noqa: E402
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import cross_layer_groups as XL  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import cross_layer_host  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import layer_host  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import post_ffn as PF  # noqa: E402
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA  # noqa: E402
 
 H, HC, S = 7168, 4, 7
 # the family runtime's own arguments of a launch
@@ -196,7 +196,9 @@ def hosts():
 
 
 def test_the_template_says_it_builds_the_launch():
-    assert layer_host.NEXT_PRE is True
+    # at the rows of one request a step, and not at those of two
+    assert layer_host.builds_next_pre(S) is True
+    assert layer_host.builds_next_pre(2 * S) is False
 
 
 def test_the_template_says_every_launch_carries_the_variant_check(hosts):

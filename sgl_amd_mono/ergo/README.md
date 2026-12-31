@@ -2,7 +2,7 @@
 
 This plugin serves the native [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo)
 checkpoint with [Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark).
-It requires upstream SGLang's gfx950 Ergo path, AITER, and FlyDSL 0.5.0+.
+It requires upstream SGLang's gfx950 Ergo path, AITER, and FlyDSL 0.6.0+.
 Use [the recipe](../../test/e2e/ergo_server.py) with
 `--enable-amd-monokernel`. The flag is optional: with it off the normal
 SGLang model uses the same loaded weights.
@@ -37,14 +37,13 @@ runs one persistent launch from the attention-core output through the two TP
 reductions, residuals, shared and routed experts, and the next layer's QKV
 projection when present. On BF16 sliding-window (`window=511`) verification
 layers (`i >= 2`), `ergo_mono_layer` fuses the sliding-window attention into
-the same persistent launch (`SGLANG_AMD_MONO_ERGO_SWA`, default `1`, zero
-weight copies). On FP8-KV global verification layers (`i >= 2`, `l_ext <= 8`,
-e.g. with `--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window`),
+the same persistent launch (zero weight copies). On FP8-KV global verification
+layers (`i >= 2`, `l_ext <= 8`, e.g. with
+`--kv-cache-dtype fp8_e4m3 --kv-cache-dtype-skip-layers sliding_window`),
 `ergo_mono_layer` fuses the wave-parallel global FP8 attention into the same
-launch (`SGLANG_AMD_MONO_ERGO_GLOBAL`, default `1`, zero weight copies). The
-5-layer Qwen3 DSpark draft model runs its own persistent TP8 monokernel
-(`ergo_dspark_draft_hip`, widths `[6, 8, 12, 16]`, `SGLANG_AMD_MONO_ERGO_DRAFT`,
-default `1`, zero weight copies). The next layer's sliding or global write
+launch (zero weight copies). The 5-layer Qwen3 DSpark draft model runs its own
+persistent TP8 monokernel (`ergo_dspark_draft_hip`, widths `[6, 8, 12, 16]`,
+zero weight copies). The next layer's sliding or global write
 locations come from the attention backend, including padded rows. For views
 with direct stores the launch scatters K and V separately using 64-bit byte
 addresses. Otherwise the attention backend owns the store.

@@ -31,36 +31,30 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
+from typing import TYPE_CHECKING
 
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.qwen4_35b_a3b.config import (
     HF_CONFIG,
     INDEXER_CONFIG,
     LAYER_PATTERN,
     MAX_CTX,
+    NUM_HIDDEN_LAYERS,
 )
+
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +72,7 @@ SSM_DTYPES = (torch.float32, torch.bfloat16)
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "MONOKERNEL_API_VERSION",
         "DeviceLimits",
         "Feature",
@@ -93,9 +87,7 @@ SGLANG_READS = {
         "deadline_s",
         "copies",
     ),
-    "srt/kernel_plugins/amd/binding.py|srt/monokernels/runtime.py": (
-        '"target_verify"',
-    ),
+    "srt/kernel_plugins/amd/binding.py": ('"target_verify"',),
     "srt/arg_groups/fields/*.py": (
         "speculative_algorithm",
         "speculative_eagle_topk",
@@ -111,7 +103,6 @@ SGLANG_READS = {
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "enable_hisparse",
-        "context_length",
     ),
     # NEXTN resolves to EAGLE
     "srt/arg_groups/speculative_hook.py": ('"EAGLE"', '"NEXTN"'),
@@ -242,7 +233,7 @@ def _context_reason(context_len) -> list[str]:
     return []
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
+def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
     """What ``SPEC.requires`` cannot state: the nested text config (its shapes and
     layer pattern), the checkpoint's dtype, the GDN state dtypes, the context length,
     and FlyDSL."""
@@ -256,7 +247,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         if getattr(t, k, None) != v
     ]
     layer_types = list(getattr(t, "layer_types", None) or ())
-    pattern = list(LAYER_PATTERN) * (HF_CONFIG["num_hidden_layers"] // 4)
+    pattern = list(LAYER_PATTERN) * (NUM_HIDDEN_LAYERS // 4)
     if layer_types != pattern:
         reasons.append(
             "layer_types: the kernel runs 3 linear-attention layers, then a "
@@ -274,8 +265,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "reads a bf16 conv state and an f32 or bf16 SSM state"
         )
     reasons += _context_reason(
-        getattr(cfg, "context_length", None)
-        or getattr(t, "max_position_embeddings", None)  # fmt: skip
+        cfg.context_length or getattr(t, "max_position_embeddings", None)
     )
     if not _has_flydsl():
         reasons.append("needs FlyDSL")
@@ -332,7 +322,7 @@ class _Built:
 
     def __init__(self, lm, runner):
         self.lm, self.runner = lm, runner
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+        self.check = check_enabled()
 
     def forward(
         self,

@@ -11,12 +11,12 @@ next layer's groups see it; the family is the control's own, never the served la
 import dataclasses
 
 from sgl_amd_mono.deepseek_v4 import span_host
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import assembler
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import cross_layer_binders as XB
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import cross_layer_groups as XL
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import cross_layer_host as XH
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import layer_host as LH
-from sgl_amd_mono.deepseek_v4.gfx950.t1 import span_plan as LA
+from sgl_amd_mono.deepseek_v4.gfx950.span import assembler
+from sgl_amd_mono.deepseek_v4.gfx950.span import cross_layer_binders as XB
+from sgl_amd_mono.deepseek_v4.gfx950.span import cross_layer_groups as XL
+from sgl_amd_mono.deepseek_v4.gfx950.span import cross_layer_host as XH
+from sgl_amd_mono.deepseek_v4.gfx950.span import layer_host as LH
+from sgl_amd_mono.deepseek_v4.gfx950.span import span_plan as LA
 
 NAME = "nowait"
 # a family of its own, by the span its hosts name it by: one short of the served launches'

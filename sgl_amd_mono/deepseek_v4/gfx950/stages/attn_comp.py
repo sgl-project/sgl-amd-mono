@@ -96,6 +96,7 @@ from sgl_amd_mono.common.ops import (
     CM_NT,
     bf16_round,
     butterfly,
+    clock,
     hw_exp2,
     hw_rsq,
     mfma_bf16,
@@ -105,17 +106,6 @@ from sgl_amd_mono.common.ops import (
 )
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, kernel_sources, pair_layout
 from sgl_amd_mono.common.sync import Mailbox, sreg
-
-# the device helpers' decorator and the 100 MHz clock: FlyDSL 0.3.4 (``ops.traced``,
-# ``guard.clock``) or 0.5 (``flyc.jit`` traces a helper inline; ``ops.clock``)
-try:
-    from sgl_amd_mono.common.ops import traced as _dev
-except ImportError:  # the latest common runtime
-    _dev = flyc.jit
-try:
-    from sgl_amd_mono.common.ops import clock as _clock
-except ImportError:
-    _clock = guard.clock
 
 HIDDEN = 7168
 KSTEP = 32  # mfma_f32_16x16x32_bf16's K
@@ -332,7 +322,7 @@ def build_comp(cfg: CompConfig):
         SOURCES,
     )
 
-    @_dev
+    @flyc.jit
     def run(c):
         bid, tid, lane, wave = c["bid"], c["tid"], c["lane"], c["wave"]
         a = c["args"]
@@ -620,7 +610,7 @@ def build_comp(cfg: CompConfig):
                             if picks[k][0] != 0:
                                 icomp_finish(c, k, picks[k][2], cfg)
 
-    @_dev
+    @flyc.jit
     def _store_out(c, g, tile, t, r, tot):
         a = c["args"]
         seg_lo = 0
@@ -645,7 +635,7 @@ def build_comp(cfg: CompConfig):
                     bo.buffer_store(tot, rsrc(a[sg.out]), t * sg.rows + col)
             seg_lo += nt
 
-    @_dev
+    @flyc.jit
     def _store_state(c, g, tile, i, r, fin0):
         """Entry i of plan_w: state[write_loc][cols of the tile] = row ragged_id (from LDS)."""
         a = c["args"]
@@ -711,7 +701,7 @@ def build_comp(cfg: CompConfig):
             bid = fx.Int32(fx.block_idx.x)
             tid = fx.Int32(fx.thread_idx.x)
             lds = fx.SharedAllocator().allocate(Smem).peek()
-            t0 = _clock()
+            t0 = clock()
             c = {
                 "bid": bid,
                 "tid": tid,
@@ -809,14 +799,14 @@ def build_comp(cfg: CompConfig):
                 c["epoch_mark"] = take_epoch
 
             def mark(slot):
-                clk = _clock()
+                clk = clock()
                 if tid == 0:
                     _stamp(stamps, c["ep"], bid, slot, clk)
 
             c["mark"] = mark
             run(c)
             if const_expr(cfg.prof):
-                t1 = _clock()
+                t1 = clock()
                 if tid == 0:
                     _stamp(stamps, c["ep"], bid, 0, t0)
                     _stamp(stamps, c["ep"], bid, 3, t1)
@@ -967,7 +957,7 @@ def q4_rope_loads(c, task, S, live, ql):
     return (ql[0], ql[1], cw, sw)
 
 
-@_dev
+@flyc.jit
 def q4_compute_store(c, task, S, loads, live):
     a = c["args"]
     lane = c["lane"]
@@ -1227,7 +1217,7 @@ def comp_dim_loads(c, pw, cfg, d, mask=None, hd=512, st="st0", ape="ape"):
     return out
 
 
-@_dev
+@flyc.jit
 def comp_dim_math(c, slot, pw, cfg, S, d, qrows, fin0, ld, region="cy", stride=512):
     """v3: plan ``pw``'s softmax(score + ape)-weighted kv of dim d (0 .. 511) on this wave -> mailbox slot
     ``slot`` ("cy"). This step's rows come from LDS ``fin`` (row t at fin0 + 16 t; quarter q of dim d at A row
@@ -1315,7 +1305,7 @@ def comp_finish_loads(c, pw, cfg, mask=None):
     ]
 
 
-@_dev
+@flyc.jit
 def comp_finish_math(c, slot, pw, cfg, ld):
     """v3: plan ``pw``'s row on its finisher CTA, thread k = dim k, from mailbox slot ``slot``: RMS norm, then FP8
     (waves 0..6) / RoPE + bf16 (wave 7) into unified_kv / unified_kv_rope at out_loc[ragged_id]."""
@@ -1364,7 +1354,7 @@ def comp_finish_math(c, slot, pw, cfg, ld):
     gpu.barrier()
 
 
-@_dev
+@flyc.jit
 def comp_finish(c, p, pw, cfg):
     """v3: ``comp_finish_math`` with its loads issued here, on the finisher CTA."""
     comp_finish_math(c, p, pw, cfg, comp_finish_loads(c, pw, cfg))
@@ -1437,7 +1427,7 @@ def icomp_finish_loads(c, pidx, cfg, mask):
     return [w0, w1, slot, cw, sw]
 
 
-@_dev
+@flyc.jit
 def icomp_finish_math(c, slot, cfg, ld):
     """v4: mailbox slot ``slot``'s 128 compressed dims -> the FP4 K row (see above)."""
     a = c["args"]
@@ -1486,7 +1476,7 @@ def icomp_finish_math(c, slot, cfg, ld):
     gpu.barrier()
 
 
-@_dev
+@flyc.jit
 def icomp_finish(c, slot, pidx, cfg):
     """v4: ``icomp_finish_math`` with its loads issued here, on the finisher CTA."""
     icomp_finish_math(c, slot, cfg, icomp_finish_loads(c, pidx, cfg, None))

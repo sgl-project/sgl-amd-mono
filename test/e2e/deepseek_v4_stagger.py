@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Two requests whose arrivals are staggered, for the check server's test.
 
-The span launches serve steps of one request. A step of two runs SGLang's own layers,
-which write that step's cache rows and compress state. So a request that arrives while
-another one decodes spends its first steps on SGLang's two-request path, and once the
-other request ends its next step is the launches' -- on another request slot than the
-first request's, with cache rows and half-filled compress blocks the launches did not
-write. The check server compares that step, like every other, with the layer's own
-forward.
+The span launches serve steps of one request and of two, each with kernels of its own.
+A step of two requests writes that step's cache rows and compress state with the
+two-request launches (the model's first layer with SGLang's own layer forward). So a
+request that arrives while another one decodes spends its first steps on the
+two-request launches, and once the other request ends its next step is the one-request
+launches' -- on another request slot than the first request's, with cache rows and
+half-filled compress blocks they did not write. The check server compares that step,
+like every other, with the layer's own forward.
 
 ``staggered`` sends the two requests that way and returns when each token arrived;
 ``shape`` says what of that timeline is not the shape meant, and ``checked_alone``

@@ -218,7 +218,8 @@ def test_each_kernel_compiles_once_without_a_launch_and_batches_do_not_share_a_f
     for h in (a, b, a):
         h.compile()
     assert a.built.compiled == 1 and b.built.compiled == 1 and not a.built.calls
-    # a batch-2 template lays its regions out for its own variants: its own state
+    # two requests' regions are laid out for their own variants, at their own row count:
+    # a state of their own
     assert a.family != b.family and a.state is not b.state and len(Family.made) == 2
 
 
@@ -269,14 +270,13 @@ def test_the_timeline_families_rings_are_dumped_by_family():
 
 
 def test_the_modules_fit_the_launchs_group_list_before_it_is_placed(monkeypatch):
-    """t1/layer_host: each registered group module's ``fit`` runs over the span's whole group
-    list, in GROUP_MODULES order, for the key and for each variant of its family (the assembler
-    takes the same factories for both)."""
+    """``layer_host.fitted``: each registered group module's ``fit`` runs over the span's whole
+    group list, in GROUP_MODULES order, for the key and for each variant of its family (the
+    assembler takes the same factories for both); for an arrangement that names its modules,
+    the ``fit`` of those alone. (The host module imports no kernel: no FlyDSL is needed.)"""
     import importlib
 
-    pytest.importorskip("flydsl")
-    pytest.importorskip("aiter")  # the template's package imports its kernels
-    from sgl_amd_mono.deepseek_v4.gfx950.t1 import layer_host
+    from sgl_amd_mono.deepseek_v4.gfx950.span import layer_host
 
     order, seen = [], []
     modules = {
@@ -308,6 +308,44 @@ def test_the_modules_fit_the_launchs_group_list_before_it_is_placed(monkeypatch)
     assert build("k", (10, 109)) == "built"
     assert seen == [(10, 109, ["k:10+pre+post"], ["variant:10+pre+post"])]
     assert order == ["pre", "post", "pre", "post"]
+    # above 7 rows ``pre`` is assembled from the pre modules' groups: their ``fit`` alone
+    assert layer_host.PRE_MODULES == layer_host.GROUP_MODULES[:3]
+    assert layer_host.GROUP_MODULES[3:] == layer_host.POST_MODULES
+    seen.clear()
+    order.clear()
+    build = layer_host.fitted(
+        NS(build_span=build_span), LA, ("pre_boundary", "pre_front")
+    )
+    assert build("k", (10, 39)) == "built"
+    assert seen == [(10, 39, ["k:10+pre"], ["variant:10+pre"])]
+    assert order == ["pre", "pre"]
+
+
+def test_a_group_module_registers_once_whichever_row_count_is_built_first(monkeypatch):
+    """``register_groups``: one registry of groups and of binders serves every row count, and
+    a row count's arrangement may use a part of the group modules (above 7 rows ``pre``
+    alone is assembled). Each module's ``register()`` runs once a process, and the modules
+    end in one order, whichever arrangement is built first."""
+    import importlib
+
+    calls = []
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name: NS(register=lambda: calls.append(name.rsplit(".", 1)[1])),
+    )
+    pre, every = ["bnd", "front", "comp"], ["bnd", "front", "comp", "post", "binders"]
+    for first, then in ((pre, every), (every, pre)):
+        calls.clear()
+        registered = []
+        for modules in (first, then, pre, every):
+            SH.register_groups("the.template", modules, registered)
+        assert calls == every and registered == every
+    # a module without ``register`` (binders alone, or groups alone) is done once too
+    monkeypatch.setattr(importlib, "import_module", lambda name: NS())
+    registered = []
+    SH.register_groups("the.template", pre, registered)
+    assert registered == pre
 
 
 def test_a_variant_built_after_the_familys_first_attach_must_fit_its_state():

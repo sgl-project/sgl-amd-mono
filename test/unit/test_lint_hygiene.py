@@ -45,12 +45,15 @@ class TestCheckEnvVars(unittest.TestCase):
                 baseline_path=base_path,
             )
 
-    def test_allows_shared_hooks_and_rejects_new_env_reads(self):
+    def test_allows_shared_hooks_only_in_common_and_rejects_raw_model_reads(self):
         errors = self._run(
             {
+                "sgl_amd_mono/common/hooks.py": (
+                    'import os\nok = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"\n'
+                ),
                 "sgl_amd_mono/foo/spec.py": (
                     "import os\n"
-                    'ok = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"\n'
+                    'bad0 = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"\n'
                     'bad1 = os.environ.get("SGLANG_DISABLE_FOO")\n'
                     'bad2 = os.getenv("SGLANG_AMD_MONO_NEW_KNOB")\n'
                     'bad3 = "SGL_LEGACY" in os.environ\n'
@@ -58,9 +61,10 @@ class TestCheckEnvVars(unittest.TestCase):
             },
             {"reads": {}, "writes": {}},
         )
-        self.assertEqual(len(errors), 3)
+        self.assertEqual(len(errors), 4)
         joined = "\n".join(errors)
-        self.assertNotIn("SGLANG_AMD_MONO_CHECK", joined)
+        self.assertNotIn("sgl_amd_mono/common/hooks.py", joined)
+        self.assertIn("sgl_amd_mono/foo/spec.py:2 -> 'SGLANG_AMD_MONO_CHECK'", joined)
         self.assertIn("SGLANG_DISABLE_FOO", joined)
         self.assertIn("SGLANG_AMD_MONO_NEW_KNOB", joined)
         self.assertIn("SGL_LEGACY", joined)
@@ -269,6 +273,13 @@ class TestCheckRepoHygiene(unittest.TestCase):
                     "def ok_kernel():\n"
                     "    pass\n"
                 ),
+                "sgl_amd_mono/m/ops/k.py": (
+                    "# SPDX-License-Identifier: Apache-2.0\n"
+                    "import flydsl.compiler as flyc\n"
+                    "@flyc.kernel(name='ok')\n"
+                    "def ok_kernel():\n"
+                    "    pass\n"
+                ),
             }
         )
         self.assertEqual(len(errors), 2)
@@ -276,6 +287,45 @@ class TestCheckRepoHygiene(unittest.TestCase):
         self.assertIn("NEW HEAVY_CONFIG_IMPORT sgl_amd_mono/m/config.py", joined)
         self.assertIn("NEW FLYDSL_KERNEL_OUTSIDE_ISA sgl_amd_mono/m/k.py", joined)
         self.assertNotIn("sgl_amd_mono/m/gfx950/", joined)
+        self.assertNotIn("sgl_amd_mono/m/ops/", joined)
+
+    def test_rejects_imports_between_the_parts_of_a_model(self):
+        spdx = "# SPDX-License-Identifier: Apache-2.0\n"
+        errors = self._run(
+            {
+                "sgl_amd_mono/m/ops/op.py": (
+                    f"{spdx}from . import op_kernel\n"
+                    "from sgl_amd_mono.common import peer\n"
+                    "from ..serving import loader\n"
+                    "from ..gfx950.ffn import launch\n"
+                    "import sglang.srt\n"
+                ),
+                "sgl_amd_mono/m/serving/loader.py": (
+                    f"{spdx}from sglang.srt import environ\n"
+                    "from ..ops import op\n"
+                    "from .. import spec\n"
+                    "from sgl_amd_mono import other\n"
+                ),
+                "sgl_amd_mono/m/gfx950/ffn.py": f"{spdx}from ..ops import op\n",
+                "sgl_amd_mono/m/spec.py": (
+                    f"{spdx}from .gfx950 import ffn\n"
+                    "from sgl_amd_mono.other import spec\n"
+                    "import sgl_amd_mono.m.serving.loader\n"
+                    "from sgl_amd_mono.other import ops\n"
+                ),
+                "sgl_amd_mono/other/spec.py": spdx,
+            }
+        )
+        found = [e.split(" (")[0] for e in errors]
+        self.assertEqual(
+            found,
+            [
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/gfx950/ffn.py:2",
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/ops/op.py:4,5,6",
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/serving/loader.py:4,5",
+                "NEW MODEL_PART_IMPORT sgl_amd_mono/m/spec.py:4,5",
+            ],
+        )
 
     def test_repo_passes_hygiene_check(self):
         self.assertEqual(check_repo_hygiene.check_against_baseline(), [])

@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepSeek-V4-Pro: a DSpark verify step of one request, each decoder layer in two
-span launches.
+"""DeepSeek-V4-Pro: a DSpark verify step of one request or of two, each decoder layer
+in two span launches.
 
 SGLang's binding switches the model's forward at attach: a routed verify step (one
-request's 7 rows at TP8) runs ``Built.forward`` here, which takes and returns what
-``DeepseekV4ForCausalLM.forward`` does. It runs SGLang's own forward and, for the
-length of that call, switches each served layer's ``forward`` to this module's
-``LayerForward`` (an instance attribute, which shadows the class's; put back on
-exit, an exception included). Everything else in the step -- the embedding, the
+request's 7 rows or two requests' 14, at TP8) runs ``Built.forward`` here, which takes
+and returns what ``DeepseekV4ForCausalLM.forward`` does. It runs SGLang's own forward
+and, for the length of that call, switches each served layer's ``forward`` to this
+module's ``LayerForward`` (an instance attribute, which shadows the class's; put back
+on exit, an exception included). Everything else in the step -- the embedding, the
 indexer's scoring and top-k, the sparse attention, the head, the logits processor,
-DSpark's captures -- is SGLang's code on SGLang's state. A step SGLang does not
-route here (a prefill, a step of two or more requests, the draft model's steps)
-never enters this forward, so it runs SGLang's modules as they are. A CUDA graph
-records the launches the switched layers make: a replay runs no Python at all.
+DSpark's captures -- is SGLang's code on SGLang's state. A step SGLang does not route
+here (a prefill, a step of three or more requests, the draft model's steps) never
+enters this forward, so it runs SGLang's modules as they are. A CUDA graph records the
+launches the switched layers make: a replay runs no Python at all.
 
-A served layer runs as two spans of the template's segment table
-(``gfx950/t1/span_plan.py``: boundary A 10, front 20-35, indexer 40, sparse attention
+A served layer runs as two spans of the span template's segment table
+(``gfx950/span/span_plan.py``: boundary A 10, front 20-35, indexer 40, sparse attention
 50, wo_a 60, wo_b + sum + boundary B 70, router 80, up / gate 90, down + sum 100),
 each span one launch, with SGLang's indexer and sparse attention between them::
 
@@ -29,6 +29,14 @@ takes this step (decided before the launch, from what every rank shares:
 what it was handed (``Step.next_pre``). Where it does not, the post launch is the
 plain one and the next layer runs its own pre. The model's last layer makes the
 plain post launch.
+
+That is a step of one request. A step of two requests (``BATCHES``) runs the same
+template, ``gfx950/span/``, built for its 14 rows: the same two spans a layer, with
+no launch of the model's first layer, which runs SGLang's own layer forward inside
+the routed step, and no post launch that runs the next layer's pre (the template's
+host says what a row count builds: ``builds_first_layer``, ``builds_next_pre``). The
+checks and the fall-backs described below are the same code, a (layer, request
+count) at a time.
 
 The forward's signature and return are ``NonCudaDecoderMixin.forward``'s
 (``deepseek_v4_platform_stage.py``): the layer's FFN output before its hc_post, with
@@ -64,18 +72,19 @@ A post launch that runs the next layer's pre carries its own check that every ra
 launched the same kernel of the family (the template's ``variant`` group, built into
 every such launch: test_deepseek_v4_cross_layer_stack.py holds the template to it).
 
-The span kernels come from the template (``gfx950/t1/layer_host.py``: one request a
-step): ``build(SpanKey) -> host``. The host protocol::
+The span kernels come from the template's host module (``HOST_MODULE``,
+``gfx950/span/layer_host.py``), at the step's row count: ``build(SpanKey) -> host``.
+The host protocol::
 
     handle = host.prepare(state, meta)           # once a layer: layer_state(layer)
     host.attach(tp_rank=, tp_size=, group=, device=, deadline_s=)   # optional
     outs = host.run(name, handle, ins, pools)    # a step; capturable; allocates nothing
 
-with ``ins`` / ``outs`` named as ``SPAN_IO`` below. A template that does not build a
-span raises NotImplementedError and the layers keep SGLang's forward (logged). The
-kernels read SGLang's weights in place: a launch's ``prepare`` gets the layer's
-parameters and buffers by their names in SGLang's module (``layer_state.py``), and
-the copies it keeps are logged at startup.
+with ``ins`` / ``outs`` named as ``SPAN_IO`` below. For a span the template does not
+build, ``build`` raises NotImplementedError and the layers keep SGLang's forward
+(logged). The kernels read SGLang's weights in place: a launch's ``prepare`` gets the
+layer's parameters and buffers by their names in SGLang's module (``layer_state.py``),
+and the copies it keeps are logged at startup.
 """
 
 from __future__ import annotations
@@ -89,22 +98,23 @@ from typing import Callable
 
 import torch
 
+from sgl_amd_mono.common.hooks import CHECK_ENV
+from sgl_amd_mono.common.hooks import FAULT_INJECT_ENV as FAULT_ENV
+from sgl_amd_mono.common.hooks import TIMELINE_ENV, check_enabled, timeline_enabled
 from sgl_amd_mono.deepseek_v4 import layer_state
 from sgl_amd_mono.deepseek_v4.gfx950.entry import TOKENS
+from sgl_amd_mono.deepseek_v4.gfx950.span.widths import BATCHES
 
 logger = logging.getLogger(__name__)
 
 NAME = "deepseek_v4_hip"
-# The repository's check hook (set to 1): every eager call of a served layer is held
-# against the layer's own forward, not its first alone
-CHECK_ENV = "SGLANG_AMD_MONO_CHECK"
 # A cross-layer launch (a post launch that runs the next layer's pre) carries its own
 # check that every rank launched the same kernel of the family: the one check that
 # sees, on the device, a rank that replays another graph than the rest (the glue's
-# host-side checks see what a capture and an eager step launch). The t1 template
+# host-side checks see what a capture and an eager step launch). The template
 # builds it into every such launch (its ``cross_layer_groups.VARIANT`` group)
 # The spans a served layer runs in, in the layer's order: closed intervals on the
-# template's segment table (gfx950/t1/span_plan.py SEG)
+# template's segment table (gfx950/span/span_plan.py SEG)
 PRESETS = {
     "pre": (10, 39),
     "post": (60, 109),
@@ -190,15 +200,15 @@ CHECK_BOUNDS = {"cos": 0.999, "rel": 0.05, "abs_post_comb": 2e-2}
 # the rows within the bounds above.
 ROUTED_ROW_COS = 0.9
 ROUTED_ROWS_STRICT = 0.5
-TEMPLATE_OF = {1: "t1"}  # batch -> the span template
-HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.{template}.layer_host"
-# The repository's timeline hook (set to 1): the spans are built with their timeline (the
-# assembler's: stamps into a ring of the last 64 launches of each family), which
-# ``span_host.dump_timelines`` writes out
-TIMELINE_ENV = "SGLANG_AMD_MONO_TIMELINE"
-# The repository's fault-injection hook (the template reads it where it builds a
-# launch that waits on the ranks: gfx950/t1/span_runtime.py)
-FAULT_ENV = "SGLANG_AMD_MONO_FAULT_INJECT"
+# ``BATCHES`` (the template's, ``gfx950/span/widths.py``; importing its package imports
+# no kernel): the requests a step the span launches are built for, at ``TOKENS`` rows a
+# request.
+# The span template's host module: ``build(SpanKey) -> host`` at the key's row count.
+# What a row count does not build by design it says ahead of any build
+# (``builds_first_layer(rows)``: a launch of the model's first layer, whose boundary A
+# is hc_pre alone; ``builds_next_pre(rows)``: a post launch that runs the next layer's
+# pre): the build does not ask for it, and says so
+HOST_MODULE = "sgl_amd_mono.deepseek_v4.gfx950.span.layer_host"
 # the repository's hooks this model reads: what a rank's line of what it serves
 # lists (any other variable of the package -- its cache directory, its compiler --
 # is a server's own setting and changes no launch)
@@ -345,7 +355,7 @@ class SpanKey:
 def check_mode() -> str:
     """``every`` under the repository's check hook (every eager call of a served layer
     against its own forward), else ``first`` (each layer's first eager call)."""
-    return "every" if os.environ.get(CHECK_ENV) == "1" else "first"
+    return "every" if check_enabled() else "first"
 
 
 def decode_graphs() -> bool:
@@ -489,14 +499,26 @@ def model_blockers(model, hf_config) -> list[str]:
 
 
 # The target's decision in this process, as its ranks agreed on it (``serves``): None
-# before a target was asked. The draft's kernels are built beside the span launches
-# alone (``draft.serves`` reads it; SGLang builds a target before its draft)
+# before a target was asked, and this rank's reasons where it is no. The spec's widths
+# follow it (``more_widths``), and the draft's kernels are built beside the span
+# launches alone (``draft.serves`` reads it; SGLang loads a target before its draft)
 _DECIDED: bool | None = None
+_WHY: list = []
+# The rows of the verify steps the span launches take: one request's and two
+# requests'. The spec declares the one-launch layer's widths, which hold the first;
+# the second is added where a server was decided for the span launches
+STEP_WIDTHS = tuple(batch * TOKENS for batch in BATCHES)
 
 
 def serving() -> bool:
     """Whether this process's target model was decided for the span launches."""
     return _DECIDED is True
+
+
+def more_widths() -> tuple:
+    """The widths a server decided for the span launches routes: () on any other
+    server, and wherever no decision stands (the launcher, a tool)."""
+    return STEP_WIDTHS if serving() else ()
 
 
 def verify_tokens() -> int:
@@ -529,35 +551,56 @@ def _why_not(model, hf_config) -> list[str]:
         return [text[:300]]
 
 
+def unread(why) -> bool:
+    """Whether a rank's reasons hold a condition that could not be read: SGLang did
+    not answer what was asked of it -- an accessor that raised (``_why_not``,
+    ``draft.serves``) or that is not there (``server_blockers``,
+    ``layer_state.blockers``). A change in SGLang shows as such a reason, so a
+    build that declines for one says so at WARNING, and for any other at INFO."""
+    return any("cannot be read" in reason for reason in why)
+
+
 def serves(model, hf_config) -> tuple[bool, list[str]]:
-    """(whether this server's verify steps run the span launches, this rank's reasons
-    why not). A plain decode server is not, and no rank of one makes a collective for
-    it: nothing of such a server differs from one without the span launches. On a
-    server of verify steps (``verify_tokens``, one value on every rank) what a rank
+    """Decide whether this server's verify steps run the span launches: (the ranks'
+    answer, this rank's reasons why not), kept for this process (``serving``,
+    ``decided``). A plain decode server is not, and no rank of one makes a collective
+    for it: nothing of such a server differs from one without the span launches. On
+    a server of verify steps (``verify_tokens``, one value on every rank) what a rank
     finds of the server and of its model is agreed over the TP group in one CPU
     collective, which every rank makes whatever it found -- a condition that could
     not be read included: it does not pass -- so that the ranks make the same
-    collectives and build alike. A condition that raises is a reason, never a
-    failed start: the server builds the one-launch layer. The TP group itself is
-    read unguarded, as the server's step is: a rank that answered without the vote
-    would leave the others waiting in it, and no rank of a server gets there
-    (SGLang gathers over the same group just before). The answer is kept for the
-    draft's spec (``serving``), which builds its kernels beside the span launches
-    alone."""
+    collectives and build alike. A condition that raises is a reason, never a failed
+    start or a refusal: the server builds the one-launch layer. The TP group itself
+    is read unguarded, as the server's step is: a rank that answered without the
+    vote would leave the others waiting in it, and no rank of a server gets there
+    (SGLang gathers over the same group just before)."""
     from sglang.srt.runtime_context import get_parallel
 
-    global _DECIDED
+    global _DECIDED, _WHY
     speculative = verify_tokens() > 1
     why = _why_not(model, hf_config)
     if not speculative:
-        _DECIDED = False
-        return False, why or ["a plain decode server"]
+        _DECIDED, _WHY = False, why or ["a plain decode server"]
+        return False, list(_WHY)
     p = get_parallel()
     group = p.tp_group.cpu_group if p.tp_size > 1 else None
-    _DECIDED = _agree(not why, group)
-    if _DECIDED:
-        return True, []
-    return False, why or ["another rank does not take the span launches"]
+    ok = _agree(not why, group)
+    if ok:
+        why = []
+    elif not why:
+        why = ["another rank does not take the span launches"]
+    _DECIDED, _WHY = ok, why
+    return ok, list(why)
+
+
+def decided(model, hf_config) -> tuple[bool, list[str]]:
+    """This process's decision (``serves``), for the build: the one the spec's model
+    check made -- SGLang validates a load on every rank, reads the spec's widths and
+    then builds -- or made here where none stands (a build that was not validated
+    first: the widths it was handed are the one-launch layer's)."""
+    if _DECIDED is None:
+        return serves(model, hf_config)
+    return _DECIDED, list(_WHY)
 
 
 # -- what a launch reads -------------------------------------------------------------
@@ -767,13 +810,17 @@ def _same_on_every_rank(words: list, group) -> bool:
 
 def check_same_launches(step: Step, batch: int, group) -> None:
     """Every rank's step made the same span launches, layer by layer: a CPU
-    collective of the launches' digest at the end of a step of a batch that has pairs
-    -- a captured step (nothing has run yet: a graph whose launches differ between the
-    ranks is not captured) and an eager one. The launches pair across the ranks by
-    their count alone: ranks on different kernels of one family, or one on the launch
-    with the next layer's pre and one on the plain post, would sum each other's rows.
-    The glue's decisions read what every rank shares; this holds them to it. A step
-    whose launches differ fails on every rank (the collective's answer is one)."""
+    collective of the launches' digest at the end of a step -- of every captured step
+    (nothing has run yet: a graph whose launches differ between the ranks is not
+    captured), and at a batch that has pairs of an eager one too. The launches pair
+    across the ranks by their count alone: ranks on different kernels of one family,
+    or one on the launch with the next layer's pre and one on the plain post, would
+    sum each other's rows, and a rank that alone runs a layer's own forward leaves
+    the others' launches waiting for it. The glue's decisions read what every rank
+    shares; this holds them to it. A step whose launches differ fails on every rank
+    (the collective's answer is one). An eager step of a batch without pairs makes no
+    such collective: the launches that wait on a rank stop their ranks at the sums'
+    deadline."""
     if _same_on_every_rank(launches_digest(step.trail), group):
         return
     how = "captured in a graph" if _capturing() else "eager"
@@ -1020,7 +1067,7 @@ def route_gaps(x, gate, picks):
              worst among those they take. At most 0 where the picks are the best; a
              router that ranks by scores each within eps of these picks a set whose
              gap is at most 2 eps, and one that drops a row's best expert does not.
-      bound  what the launch's arithmetic can move the two scores at that cut by:
+      bound  a model of the launch's rounding of the two scores at that cut:
              eps(l_p) + eps(l_q) + ROUTE_SLACK, with l the exact logits of the worst
              pick and of the best expert left out, and eps(l) half a bf16 step of l
              times the slope of sqrt(softplus) at l (the launch rounds a logit to bf16
@@ -1407,6 +1454,7 @@ class LayerForward:
         # that failed -- makes it all the same, with "not here": every rank makes the
         # step's collectives in one order, and the step's end then finds that the
         # ranks' launches differ and fails the capture on every rank
+        # (``check_same_launches``, which a capture of a batch without pairs makes too)
         owed = capturing and bool(self.verdict) and self.pair is not None
         self._pair_asked = False
         try:
@@ -2354,8 +2402,11 @@ class LayerForward:
                     rows = named.get("hidden_states", given[0] if given else None)
                     if isinstance(rows, torch.Tensor):
                         self._ref_x = rows.detach().clone()
-                except Exception:  # noqa: BLE001 (a log's read: never the forward's)
-                    pass
+                except Exception as exc:  # noqa: BLE001 (diagnostic capture must not break forward)
+                    logger.warning(
+                        "monokernel check: failed to capture reference MoE inputs: %s",
+                        exc,
+                    )
                 return sglang(*given, **named)
 
             return forward
@@ -2528,18 +2579,33 @@ def keep_copies(copies: dict, layer_id: int, state: dict, handles, seen: set) ->
 # -- the build ----------------------------------------------------------------------
 
 
-def host_build(key: SpanKey):
-    """The span host of ``key`` from its batch's template; NotImplementedError where
-    the template does not build it."""
+def _host_module():
+    """The span template's host module (``HOST_MODULE``). Importing it imports no
+    kernel: its builds do."""
     import importlib
 
-    name = HOST_MODULE.format(template=TEMPLATE_OF[key.batch])
-    module = importlib.import_module(name)
-    if getattr(key, "next_pre", False) and not getattr(module, "NEXT_PRE", False):
-        # a template says so where its build takes such a key (a build that does not
-        # know the field would hand back its plain post)
+    return importlib.import_module(HOST_MODULE)
+
+
+def _builds(module, what: str, rows: int, default: bool) -> bool:
+    """Whether the host ``module`` builds ``what`` at ``rows`` (its ``builds_<what>``);
+    ``default`` for a module that does not say."""
+    says = getattr(module, f"builds_{what}", None)
+    return default if says is None else bool(says(rows))
+
+
+def host_build(key: SpanKey):
+    """The span host of ``key`` from the template's host module; NotImplementedError
+    where it does not build it."""
+    module = _host_module()
+    name = module.__name__
+    if getattr(key, "next_pre", False) and not _builds(
+        module, "next_pre", key.rows, False
+    ):
+        # the host says so where its build takes such a key at that row count (a build
+        # that does not know the field would hand back its plain post)
         raise NotImplementedError(
-            f"no post launch with the next layer's pre in the template ({name})"
+            f"no post launch with the next layer's pre at {key.rows} rows ({name})"
         )
     return module.build(key)
 
@@ -2702,8 +2768,9 @@ class Built:
                 out = self._sglang_forward(
                     input_ids, positions, forward_batch, input_embeds, *args, **kwargs
                 )
-            if self._paired.get(batch):
-                # the ranks made the same launches, or the step fails
+            if self._paired.get(batch) or (_capturing() and self._served.get(batch)):
+                # the ranks made the same launches, or the step fails: every graph
+                # capture of a served batch, and every step of a batch with pairs
                 check_same_launches(self._step, batch, self._group)
             return out
         finally:
@@ -2779,7 +2846,7 @@ def build(model, hf_config, ctx) -> Built:
     decoder = model.model.layers
     layers = range(hf_config.num_hidden_layers)
     batches = sorted(
-        {w // TOKENS for w in ctx.widths if w % TOKENS == 0} & set(TEMPLATE_OF)
+        {w // TOKENS for w in ctx.widths if w % TOKENS == 0} & set(BATCHES)
     )
     calls = layer_state.sglang_calls()
     mode = check_mode()
@@ -2797,7 +2864,7 @@ def build(model, hf_config, ctx) -> Built:
     step = Step()
     stats = {b: LayerStats() for b in batches}
     hosts, missing = {}, {}
-    timeline = os.environ.get(TIMELINE_ENV) == "1"
+    timeline = timeline_enabled()
 
     def key_of(i, b, preset):
         return SpanKey(
@@ -2810,10 +2877,20 @@ def build(model, hf_config, ctx) -> Built:
             timeline=timeline,
         )
 
+    # what the template does not build by design at a batch's rows is not asked for:
+    # the model's first layer keeps SGLang's own forward at that batch, and each layer
+    # makes its plain post launch (the build says so, at INFO: nothing failed)
+    module = _host_module()
+    no_first = [
+        b for b in batches if not _builds(module, "first_layer", b * TOKENS, True)
+    ]
+    with_pairs = [b for b in batches if _builds(module, "next_pre", b * TOKENS, False)]
     # the keys every rank builds, in one order (a host's attach may be collective)
     keys = []
     for i in layers:
         for b in batches:
+            if i == 0 and b in no_first:
+                continue
             for preset in FORM:
                 key = key_of(i, b, preset)
                 if key not in keys:
@@ -2823,7 +2900,7 @@ def build(model, hf_config, ctx) -> Built:
     # the pairs
     pair_keys = {}
     for i in layers[:-1]:
-        for b in batches:
+        for b in with_pairs:
             key = SpanKey(
                 batch=b,
                 preset="post",
@@ -2889,6 +2966,8 @@ def build(model, hf_config, ctx) -> Built:
     for i in layers:
         layer = decoder[i]
         for b in batches:
+            if i == 0 and b in no_first:
+                continue
             main = {preset: key_of(i, b, preset) for preset in FORM}
             lacking = [k for k in main.values() if k not in hosts]
             if lacking:
@@ -2977,6 +3056,29 @@ def build(model, hf_config, ctx) -> Built:
         paired[b].append(i)
     for b in batches:
         logger.info("%s", served_line(b, served[b], paired[b], len(layers), mode))
+        if b in no_first or b not in with_pairs:
+            logger.info(
+                "monokernel %s: verify steps of %d x %d rows by design: %s",
+                NAME,
+                b,
+                TOKENS,
+                "; ".join(
+                    said
+                    for said, holds in (
+                        (
+                            "the model's first layer runs SGLang's own layer forward "
+                            "(the template builds no launch of it)",
+                            b in no_first,
+                        ),
+                        (
+                            "no post launch runs the next layer's pre (the template "
+                            "builds none)",
+                            b not in with_pairs,
+                        ),
+                    )
+                    if holds
+                ),
+            )
         if paired[b]:
             # what the launches with the next layer's pre are, as built on this rank
             logger.info(

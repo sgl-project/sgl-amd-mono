@@ -13,13 +13,6 @@
       "PYTORCH_ROCM_ARCH",
       "SGLANG_AMD_MONO_CACHE_DIR"
     ],
-    "sgl_amd_mono/common/precompile.py": [
-      "COMPILE_ONLY"
-    ],
-    "sgl_amd_mono/common/rocm_codegen.py": [
-      "SGLANG_AMD_MONO_ROCM_LLVM_OPT",
-      "SGLANG_AMD_MONO_ROCM_LLVM_SCOPE"
-    ],
     "sgl_amd_mono/deepseek_v4/layer_launch.py": [
       "<dynamic>"
     ],
@@ -37,13 +30,6 @@
     "sgl_amd_mono/deepseek_v41/glue/accept.py": [
       "SGLANG_SPEC_TP_SYNC"
     ],
-    "sgl_amd_mono/ergo/draft.py": [
-      "SGLANG_AMD_MONO_ERGO_DRAFT"
-    ],
-    "sgl_amd_mono/ergo/gfx950/runner.py": [
-      "SGLANG_AMD_MONO_ERGO_GLOBAL",
-      "SGLANG_AMD_MONO_ERGO_SWA"
-    ],
     "sgl_amd_mono/glm53/draft.py": [
       "SGLANG_AMD_MONO_DRAFT_FAULT"
     ],
@@ -55,14 +41,11 @@
       "SGLANG_AMD_MONO_K3_WIDE"
     ],
     "sgl_amd_mono/kimi_k31/wide.py": [
-      "<dynamic>",
       "SGLANG_AMD_MONO_K31_WIDE_BUCKETS",
-      "SGLANG_AMD_MONO_K31_WIDE_DEADLINE_S",
-      "SGLANG_AMD_MONO_K31_WIDE_DSA_POST",
-      "SGLANG_AMD_MONO_K31_WIDE_LAUNCH_SORT",
-      "SGLANG_AMD_MONO_K31_WIDE_LAUNCH_TOPK",
-      "SGLANG_AMD_MONO_K31_WIDE_OPT",
       "SGLANG_AMD_MONO_K31_WIDE_TL_DUMP"
+    ],
+    "sgl_amd_mono/minimax_m31/serving/settings.py": [
+      "ROCM_QUICK_REDUCE_QUANTIZATION"
     ],
     "sgl_amd_mono/muse_spark/draft.py": [
       "SGLANG_AMD_MONO_DRAFT_FC_SHARD",
@@ -198,19 +181,17 @@
       "SGLANG_AMD_MONO_MUSE_FP8_DENSE",
       "SGLANG_AMD_MONO_MUSE_QUANT_BF16"
     ],
-    "sgl_amd_mono/qwen35_a17b/fp8/gfx950/barrier.py": [
-      "SGLANG_AMD_MONO_BARRIER_GRID"
-    ],
     "sgl_amd_mono/qwen38_flash_next/draft.py": [
       "SGLANG_AMD_MONO_QWEN38_DRAFT_HEAD_FP8"
     ]
   },
   "writes": {
+    "sgl_amd_mono/minimax_m31/serving/settings.py": [
+      "envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
+      "envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE"
+    ],
     "sgl_amd_mono/muse_spark/spec.py": [
       "SGLANG_AMD_MONO_K3_WAVE"
-    ],
-    "sgl_amd_mono/qwen35_a17b/fp8/gfx950/gemv.py": [
-      "SGLANG_ROCM_SMALLM_FP8_BS"
     ]
   }
 }

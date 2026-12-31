@@ -44,20 +44,12 @@ import logging
 import os
 from typing import Optional
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-    )
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Requirements,
+)
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.qwen38_flash_next import spec as target
@@ -68,7 +60,7 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "DeviceLimits",
         "Feature",
         "MonoSpec",
@@ -120,8 +112,9 @@ SGLANG_READS = {
     ),
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
-    # when it sets up the draft's attention backends, after the draft's build
-    "srt/speculative/eagle_worker_v2.py": (
+    # when it sets up the draft's attention backends, after the draft's build. The
+    # read is in eagle_worker_v2.py, and in eagle_worker_common.py since SGLang #62448
+    "srt/speculative/eagle_worker*.py": (
         '"index_share_for_mtp_iteration"',
         "_configure_qsa_mtp_index_share",
     ),

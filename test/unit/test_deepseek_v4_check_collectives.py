@@ -462,6 +462,70 @@ def test_a_rank_that_leaves_a_paired_layer_in_a_capture_makes_its_collective(
     assert (layer, "post") not in built[1][2][-2 * LAYERS :]
 
 
+def _two_widths(monkeypatch, batch):
+    """Two ranks of the stand-in server with launches at one request and at two (at
+    two the template builds no launch that runs the next layer's pre), a step of
+    ``batch`` requests on each; rank 1 cannot read a call of layer 2: an accessor of
+    SGLang's raises there, and the layer keeps its own forward on that rank."""
+    group = TwoRanks()
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_reduce", group.all_reduce)
+    monkeypatch.setattr(T, "ROWS", batch * ll.TOKENS)
+    built = {}
+    for r in (0, 1):
+        lm, b, *_ = X._build(monkeypatch, LAYERS, check="off", widths=(7, 14))
+        b._group = GROUP
+        for switches in b._switches.values():
+            for _, _, f in switches:
+                f.group = GROUP
+        built[r] = (lm, b)
+
+    def e8m0(with_indexer):
+        raise AttributeError("an accessor SGLang changed")
+
+    built[1][0].model.layers[2].self_attn._q_lora_quant_e8m0 = e8m0
+    steps = {r: (lambda r=r: T._step(*built[r], batch=batch)) for r in (0, 1)}
+    return group, built, steps
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_a_capture_whose_launches_differ_between_the_ranks_is_refused(
+    world, monkeypatch, batch
+):  # noqa: F811
+    """A graph capture of a served width compares the ranks' launches at the step's
+    end: at a width with pairs (one request) and at one without (two requests). A rank
+    that alone left a layer records that layer's own forward where the others record
+    its launches; the captured step fails on every rank with the one error, so the
+    graph is not captured (the server does not come up), and no rank is left in a
+    collective another did not make."""
+    group, built, steps = _two_widths(monkeypatch, batch)
+    assert bool(built[0][1]._paired.get(batch)) is (batch == 1)
+    X._capturing(monkeypatch)
+    out, failed = group.run(steps)
+    assert not out and sorted(failed) == [0, 1]
+    said = (
+        "the ranks did not make the same span launches in a step of "
+        f"{batch} x 7 rows (captured in a graph"
+    )
+    assert all(
+        isinstance(e, RuntimeError) and said in str(e) for e in failed.values()
+    ), failed
+    # both ranks made the same collectives, the last one the launches' digest
+    assert group.made[0] == group.made[1]
+    assert group.made[0][-1] == "all_reduce[8 x int64]"
+
+
+def test_an_eager_step_without_pairs_compares_no_launches(world, monkeypatch):  # noqa: F811
+    """Outside a capture a step of a width without pairs gets no collective for its
+    launches: a served step pays none. (There the launches that wait on the rank that
+    made others stop their ranks at the sums' deadline; the stand-in's do not wait.)"""
+    group, built, steps = _two_widths(monkeypatch, 2)
+    out, failed = group.run(steps)
+    assert sorted(out) == [0, 1] and not failed
+    assert group.made == {0: [], 1: []}
+
+
 # ---------------------------------------------------------------------------------
 # the decision which forward a server's steps run (``layer_launch.serves`` for the
 # target's verify steps, ``draft.serves`` for the draft's). On a server of verify
@@ -483,7 +547,11 @@ def load(world, monkeypatch):  # noqa: F811
     monkeypatch.setattr(dist, "all_reduce", group.all_reduce)
     parallel = NS(tp_rank=0, tp_size=2, tp_group=NS(cpu_group=GROUP))
     monkeypatch.setattr(rc, "get_parallel", lambda: parallel)
-    monkeypatch.setattr(ll, "_DECIDED", None)
+    from sgl_amd_mono.deepseek_v4 import draft
+
+    for module in (ll, draft):  # no model was decided in this process yet
+        monkeypatch.setattr(module, "_DECIDED", None)
+        monkeypatch.setattr(module, "_WHY", [])
 
     def server(spec=DSPARK):
         monkeypatch.setattr(rc, "get_spec", lambda: spec)
@@ -552,7 +620,7 @@ def test_every_rank_votes_once_on_the_span_launches_whatever_a_rank_found(
     for r in (0, 1):
         own = said if r in bad else "another rank does not take the span launches"
         assert out[r] == (False, [own])
-    assert ll.serving() is False
+    assert ll.serving() is False and ll.more_widths() == ()
 
 
 def test_two_healthy_ranks_vote_once_and_take_the_span_launches(load, monkeypatch):
@@ -562,6 +630,9 @@ def test_two_healthy_ranks_vote_once_and_take_the_span_launches(load, monkeypatc
     out, failed = group.run({r: (lambda: ll.serves(NS(), NS())) for r in (0, 1)})
     assert not failed and group.made == {0: VOTE, 1: VOTE}
     assert out == {0: (True, []), 1: (True, [])} and ll.serving()
+    assert ll.more_widths() == (7, 14)
+    # the build reads that decision: no second vote
+    assert ll.decided(NS(), NS()) == (True, []) and group.made == {0: VOTE, 1: VOTE}
 
 
 @pytest.mark.parametrize(
@@ -595,7 +666,9 @@ def test_no_rank_of_a_plain_decode_server_makes_a_collective(
             assert why[0].startswith("the server's configuration cannot be read: ")
         elif spec is PLAIN:
             assert why == ["a plain decode server"]
-    assert ll.serving() is False
+    assert ll.serving() is False and ll.more_widths() == ()
+    # the build reads that decision, and makes no collective either
+    assert ll.decided(NS(), NS())[0] is False and group.made == {0: [], 1: []}
 
 
 @pytest.mark.parametrize("who", ["one rank", "every rank"])
@@ -620,6 +693,7 @@ def test_every_rank_votes_once_on_the_drafts_kernels_whatever_a_rank_found(
     other = "another rank's draft does not take the draft's kernels"
     for r in (0, 1):
         assert out[r] == (False, [said if r in bad else other])
+    assert draft.serving() is False and draft.more_widths() == ()
 
 
 @pytest.mark.parametrize("which", ["the target's", "the draft's"])
@@ -685,14 +759,21 @@ def _exchange():
 
 
 def _draft_stage_module(
-    monkeypatch, events, fails, refused=None, everywhere=False, differs=None
+    monkeypatch,
+    events,
+    fails,
+    refused=None,
+    everywhere=False,
+    differs=None,
 ):
-    """``gfx950/t1/draft_stage.py`` by its file, with the kernels' modules it imports
-    at its build stood in for: each records what a rank did (``events[rank]``), and
-    the step named by ``fails`` raises on rank 1 (``everywhere``: on both ranks).
-    ``refused``: a peer set-up whose handshake the peer buffer refuses, on both ranks
-    (its own agreement). ``differs``: a peer set-up that finds its buffer laid out
-    otherwise than its launches were compiled for, on both ranks."""
+    """The template's ``draft_stage.py`` by its file, with the kernels' modules it
+    imports at its build stood in for: each records what a rank did
+    (``events[rank]``), and the step named by ``fails`` raises on rank 1
+    (``everywhere``: on both ranks). ``refused``: a peer set-up whose handshake the
+    peer buffer refuses, on both ranks (its own agreement). ``differs``: a peer set-up
+    that finds its buffer laid out otherwise than its launches were compiled for, on
+    both ranks. The rows of a step are the build's (``DraftStages(..., rows)``): the
+    one module serves both request counts."""
     import importlib.util
     import sys
     import types
@@ -719,9 +800,9 @@ def _draft_stage_module(
         _exchange()
         if refused == name:  # after the handshake's vote: every rank raises it
             raise PeerMemoryError("peer memory handshake failed on another rank")
-        if differs == name:  # what the t1 layer's attach raises, alike on every rank
+        if differs == name:  # what the FFN layer's attach raises, alike on every rank
             raise RuntimeError(
-                "t1: the peer buffer's geometry (512, 0, 1024, 9) is not the one the "
+                "span: the peer buffer's geometry (512, 0, 1024, 9) is not the one the "
                 "launches were compiled on, (256, 0, 512, 9)"
             )
         events[rank].append(name)
@@ -745,8 +826,18 @@ def _draft_stage_module(
 
         return make
 
-    def attach(**kw):
-        exchanged("the FFN's attach")
+    def attach(**kw):  # one request: the FFN layer's attach is its peer set-up
+        exchanged("the FFN's set-up")
+
+    def ffn_runtime(tensors, *args, launch=None):
+        """Two requests: the FFN launch's runtime (``draft_ffn.DraftFfn``), whose
+        constructor is its peer set-up."""
+        exchanged("the FFN's set-up")
+        return NS(tensors=tensors, k=launch)
+
+    def stage_tensors(state):  # two requests: a stage's MoE as the launch reads it
+        did("the FFN's tensors")
+        return {"of": state}
 
     def two_steps(name):
         """A launch that sums over the ranks: made by the rank alone (built, compiled,
@@ -771,16 +862,21 @@ def _draft_stage_module(
     base = "sgl_amd_mono.deepseek_v4.gfx950"
     fakes = {
         f"{base}.stages.mhc_boundary": dict(MhcBoundary=step("the boundary")),
-        f"{base}.t1.draft_attn": dict(
+        f"{base}.span.draft_attn": dict(
             build_dattn=step("the attention core"), DattnCfg=lambda rows: rows
         ),
-        f"{base}.t1.span_runtime": dict(FamilyState=step("the core's state")),
-        f"{base}.t1.draft_embed": dict(EmbedLaunch=two_steps("the embedding")),
+        f"{base}.span.span_runtime": dict(FamilyState=step("the core's state")),
+        f"{base}.span.draft_embed": dict(EmbedLaunch=two_steps("the embedding")),
+        # (the FFN launch of two requests a step; the stages of one import none)
+        f"{base}.span.draft_ffn": dict(
+            DraftFfn=ffn_runtime, stage_tensors=stage_tensors
+        ),
     }
-    # the two packages the modules live in, stood in for as well (their own
-    # ``__init__`` imports AITER's kernels, which a CPU job does not have)
+    # the two packages the modules live in, stood in for as well: nothing of theirs
+    # is imported but what is listed here (their kernel modules import AITER, which a
+    # CPU job does not have)
     packages = {}
-    for name in (f"{base}.stages", f"{base}.t1"):
+    for name in (f"{base}.stages", f"{base}.span"):
         packages[name] = types.ModuleType(name)
         packages[name].__path__ = []
         monkeypatch.setitem(sys.modules, name, packages[name])
@@ -790,13 +886,24 @@ def _draft_stage_module(
         monkeypatch.setitem(sys.modules, name, module)
         parent, _, child = name.rpartition(".")
         setattr(packages[parent], child, module)
-    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/t1/draft_stage.py"
-    spec = importlib.util.spec_from_file_location(f"{base}.t1.draft_stage", path)
-    ds = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ds)
-    # (the draft host's build imports it by this name)
-    monkeypatch.setitem(sys.modules, f"{base}.t1.draft_stage", ds)
-    packages[f"{base}.t1"].draft_stage = ds
+    path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/span"
+
+    def by_file(name):
+        """The template's module ``name`` itself, under its own name beside the
+        stand-ins."""
+        spec = importlib.util.spec_from_file_location(
+            f"{base}.span.{name}", path / f"{name}.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, f"{base}.span.{name}", module)
+        setattr(packages[f"{base}.span"], name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    # what a row count selects (plain Python), which the stages import as they load;
+    # then the stages (the draft host's build imports them by this name)
+    by_file("widths")
+    ds = by_file("draft_stage")
     monkeypatch.setattr(ds, "DraftTail", two_steps("the tail"))
     monkeypatch.setattr(ds, "ffn_launch", step("the FFN"))
     monkeypatch.setattr(
@@ -825,7 +932,8 @@ def _draft_stage_module(
 
 GROUPS = []  # the group of the test in flight (the stand-ins above ask it the rank)
 LAUNCHER = NS(func=None)  # a FlyDSL launcher's place in a stand-in's handle
-# what a rank does by itself, in the build's order; then the three peer set-ups
+# what a rank does by itself at either request count, in the build's order (one
+# request a step: then ``FFN_COMPILE``); then the three peer set-ups
 LOCAL = [
     "the boundary",
     "the attention core",
@@ -834,16 +942,53 @@ LOCAL = [
     "the embedding",
     "the tail",
     "the launches' compile",
-    "the FFN's compile",
 ]
-EXCHANGES = ["the embedding's exchange", "the tail's exchange", "the FFN's attach"]
+# one request a step alone: the FFN layer's launches, compiled after the others
+FFN_COMPILE = "the FFN's compile"
+EVERY_LOCAL = LOCAL + [FFN_COMPILE]  # a step of some build's, for the tests' lists
+EXCHANGES = ["the embedding's exchange", "the tail's exchange", "the FFN's set-up"]
+# The builds of the two request counts a step, where they differ -- the FFN (the
+# stages take the arrangement of their rows: ``widths.wide``). One request a step: the
+# layer's launches, compiled by the rank alone after its other launches and attached
+# as the third set-up, and a handle a stage made after it. Two requests: one launch,
+# each stage's MoE read as it takes it with the rank's own work, and nothing left to
+# do after the launch's runtime, the third set-up.
+# requests a step -> (the step's rows, 6 a request; the layer ids the MoE's copies
+# are kept under; what a rank does alone after ``LOCAL``; what it does for a stage
+# before the vote; what it does after the last set-up)
+DRAFT_BUILDS = {
+    1: NS(
+        rows=6,
+        moe=1000,
+        own=[FFN_COMPILE],
+        stage=["the boundary.prepare"],
+        after=["the FFN.prepare"] * 3,
+    ),
+    2: NS(
+        rows=12,
+        moe=2000,
+        own=[],
+        stage=["the boundary.prepare", "the FFN's tensors"],
+        after=[],
+    ),
+}
 
 
-@pytest.fixture
-def stages(monkeypatch):
+def _has(s, step):
+    """Skips the test of a step that the build of the request count in turn does not
+    have."""
+    if step == FFN_COMPILE and step not in s.b.own:
+        pytest.skip("two requests a step: the FFN's launch has no compile of its own")
+
+
+@pytest.fixture(params=sorted(DRAFT_BUILDS))
+def stages(monkeypatch, request):
     """``stages(fails)``: (the group, what each rank did, ``build(rank)`` of the
-    draft's stages on a rank) with the step ``fails`` failing on rank 1."""
+    draft's stages on a rank) with the step ``fails`` failing on rank 1; at each
+    request count in turn (``.requests``, ``.b``: its row of ``DRAFT_BUILDS``)."""
     from sgl_amd_mono.deepseek_v4 import layer_state as ls
+
+    requests = request.param
 
     def make(fails=None, refused=None, everywhere=False, differs=None):
         group = TwoRanks()
@@ -876,9 +1021,19 @@ def stages(monkeypatch):
         copies = {0: {}, 1: {}}
 
         def build(r):
-            return ds.DraftStages(model, NS(), 1.0, copies[r], r, 2, GROUP)
+            rows = DRAFT_BUILDS[requests].rows
+            return ds.DraftStages(model, NS(), 1.0, copies[r], r, 2, GROUP, rows)
 
-        return NS(group=group, events=events, build=build, copies=copies, model=model)
+        return NS(
+            group=group,
+            events=events,
+            build=build,
+            copies=copies,
+            model=model,
+            requests=requests,
+            b=DRAFT_BUILDS[requests],
+            ds=ds,
+        )
 
     yield make
     GROUPS.clear()
@@ -893,30 +1048,39 @@ def test_two_healthy_ranks_build_the_draft_stages_in_one_order(stages):
     for r in (0, 1):
         did = s.events[r]
         # everything a rank does by itself comes before the first exchange ...
-        assert did[: len(LOCAL)] == LOCAL
+        alone = LOCAL + s.b.own
+        assert did[: len(alone)] == alone
         before = did[: did.index(EXCHANGES[0])]
-        assert before[len(LOCAL) :] == ["the boundary.prepare"] * 3
-        # ... the set-ups in one order, and after them the FFN's handles alone
+        assert before[len(alone) :] == s.b.stage * 3
+        # ... the set-ups in one order, and after them what the build leaves for
+        # then (one request: the FFN's handles alone; two: nothing)
         assert [e for e in did if e in EXCHANGES] == EXCHANGES
-        assert did[did.index(EXCHANGES[-1]) + 1 :] == ["the FFN.prepare"] * 3
+        assert did[did.index(EXCHANGES[-1]) + 1 :] == s.b.after
         # the build hears of the stages' copies -- the boundaries' weights in another
         # precision, the MoE's -- once the ranks agreed
         kept = set(s.copies[r])
         assert {k for k in kept if "MoE" in k[0]} == {
-            ("a copy of the MoE's", 1000 + i) for i in range(3)
+            ("a copy of the MoE's", s.b.moe + i) for i in range(3)
         }
         assert {k[:2] for k in kept if "MoE" not in k[0]} == {
             ("draft stage weight copy", i) for i in range(3)
         }
-        # each stage's FFN launches are held compiled (compiled.Launch): a step
-        # calls them through the layer's own ``run_ffn``
         assert len(built[r].st) == 3
-        for st in built[r].st:
-            launch, layout = st["hf"].rug
-            assert layout == "the route's layout"
-            for held in (launch, st["hf"].down):
-                assert isinstance(held, compiled.Launch)
-                assert held.launch is LAUNCHER
+        if s.requests == 1:
+            # each stage's FFN launches are held compiled (compiled.Launch): a step
+            # calls them through the layer's own ``run_ffn``
+            for st in built[r].st:
+                launch, layout = st["hf"].rug
+                assert layout == "the route's layout"
+                for held in (launch, st["hf"].down):
+                    assert isinstance(held, compiled.Launch)
+                    assert held.launch is LAUNCHER
+        else:
+            # the one FFN launch, built with the rank's own work, is the runtime's,
+            # which was handed the three stages' tensors
+            assert built[r].ffn.k is built[r].ffn_k
+            assert len(built[r].ffn.tensors) == 3
+            assert all("hf" not in st for st in built[r].st)
 
 
 def test_the_stages_resolve_is_the_embedding_launchs_agreement(stages):
@@ -937,7 +1101,8 @@ def test_the_stages_resolve_is_the_embedding_launchs_agreement(stages):
 
 
 @pytest.mark.parametrize(
-    "fails", ["a stage's code path", "a stage's tensors", "a stage's MoE"] + LOCAL
+    "fails",
+    ["a stage's code path", "a stage's tensors", "a stage's MoE"] + EVERY_LOCAL,
 )
 def test_a_draft_stage_that_one_rank_cannot_build_stops_every_rank_before_an_exchange(
     stages, fails
@@ -946,6 +1111,7 @@ def test_a_draft_stage_that_one_rank_cannot_build_stops_every_rank_before_an_exc
     launch's or another launch's compile, a weight copy -- is voted before anything
     is exchanged: no rank enters a peer set-up, and the build is told of no copy."""
     s = stages(fails)
+    _has(s, fails)
     built, failed = s.group.run({r: (lambda r=r: s.build(r)) for r in (0, 1)})
     assert not built and sorted(failed) == [0, 1]
     assert s.group.made == {0: VOTE, 1: VOTE}
@@ -973,7 +1139,8 @@ def test_an_ffn_compile_that_fails_on_every_rank_stops_every_rank_before_an_exch
     other launches are: where no rank can compile them (an AITER or a FlyDSL they do
     not trace on), each rank fails with its own error, the ranks still vote, and no
     rank enters a peer set-up."""
-    s = stages("the FFN's compile", everywhere=True)
+    s = stages(FFN_COMPILE, everywhere=True)
+    _has(s, FFN_COMPILE)
     built, failed = s.group.run({r: (lambda r=r: s.build(r)) for r in (0, 1)})
     assert not built and sorted(failed) == [0, 1]
     assert s.group.made == {0: VOTE, 1: VOTE}
@@ -982,7 +1149,7 @@ def test_an_ffn_compile_that_fails_on_every_rank_stops_every_rank_before_an_exch
         assert type(failed[r]) is RuntimeError
         assert str(failed[r]) == f"rank {r}'s the FFN's compile fails"
         # everything a rank does alone before it was done, the other compiles too
-        assert s.events[r] == LOCAL[:-1]
+        assert s.events[r] == LOCAL
     assert s.copies == {0: {}, 1: {}}
 
 
@@ -995,7 +1162,9 @@ def test_a_peer_buffer_laid_out_otherwise_than_the_ffn_was_compiled_for_is_raise
     (``ExchangeFailed``), not voted on."""
     from sgl_amd_mono.deepseek_v4.peer_setup import ExchangeFailed
 
-    s = stages(differs="the FFN's attach")
+    s = stages(differs=EXCHANGES[-1])
+    if s.requests != 1:
+        pytest.skip("two requests a step: the FFN's set-up is not a layer's attach")
     built, failed = s.group.run({r: (lambda r=r: s.build(r)) for r in (0, 1)})
     assert not built and sorted(failed) == [0, 1]
     for r in (0, 1):
@@ -1075,11 +1244,12 @@ def host(stages, monkeypatch):
 
     def make(fails=None, refused=None, everywhere=False):
         s = stages(fails, refused, everywhere)
-        path = (
-            Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/t1/draft_host.py"
-        )
+        path = Path(sgl_amd_mono.__file__).parent / "deepseek_v4/gfx950/span"
+        # by its file, as a module of the template's package: the package is stood in
+        # for here (``stages``), and ``widths``, which the host imports from it as it
+        # loads, is the template's own beside the stand-ins
         spec = importlib.util.spec_from_file_location(
-            "deepseek_v4_draft_host_ranks", path
+            "sgl_amd_mono.deepseek_v4.gfx950.span.draft_host", path / "draft_host.py"
         )
         dh = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(dh)
@@ -1089,10 +1259,21 @@ def host(stages, monkeypatch):
             tp_rank = property(lambda self: s.group.rank())
 
         monkeypatch.setattr(rc, "get_parallel", Parallel)
+        # what the build's context holds of a rank's copies at the moment that rank's
+        # stages are built (the build is told after the ranks' vote, not then)
+        s.told_early = {}
+
+        class Stages(s.ds.DraftStages):
+            def __init__(self, *args):
+                super().__init__(*args)
+                rank = s.group.rank()
+                s.told_early[rank] = dict(s.copies[rank])
+
+        monkeypatch.setattr(s.ds, "DraftStages", Stages)
 
         def built(r):
             ctx = NS(deadline_s=1.0, copies=s.copies[r])
-            return dh.build(s.model, NS(), ctx, batch=1)
+            return dh.build(s.model, NS(), ctx, batch=s.requests)
 
         s.built, s.DraftHost = built, dh.DraftHost
         return s
@@ -1111,13 +1292,15 @@ def test_two_healthy_ranks_build_the_draft_host(host):
     assert all(isinstance(hosts[r], s.DraftHost) for r in (0, 1))
     # the stages' vote, their three peer set-ups, the build's vote
     assert s.group.made[0] == s.group.made[1] == VOTE + [EXCHANGE] * 3 + VOTE
-    # the ranks agreed: the build's context is told of each rank's copies
+    # the ranks agreed: the build's context is told of each rank's copies -- then,
+    # and not when a rank's stages were built
+    assert s.told_early == {0: {}, 1: {}}
     for r in (0, 1):
         assert {k[:2] for k in s.copies[r] if "MoE" not in k[0]} == {
             ("draft stage weight copy", i) for i in range(3)
         }
         assert {k for k in s.copies[r] if "MoE" in k[0]} == {
-            ("a copy of the MoE's", 1000 + i) for i in range(3)
+            ("a copy of the MoE's", s.b.moe + i) for i in range(3)
         }
 
 
@@ -1135,6 +1318,7 @@ def test_a_launch_that_does_not_compile_is_every_ranks_fallback_before_an_exchan
     Whether one rank fails or every rank does, every rank refuses the draft's stages
     -- the draft's own forward runs -- and no rank enters a peer set-up."""
     s = host(fails, everywhere=everywhere)
+    _has(s, fails)
     hosts, failed = _build(s)
     assert not hosts and sorted(failed) == [0, 1]
     assert s.group.made == {0: VOTE + VOTE, 1: VOTE + VOTE}
@@ -1159,6 +1343,8 @@ def test_a_rank_that_fails_after_the_last_set_up_is_every_ranks_fallback(host):
     and all; the build's context is told of none, on either rank: the copies are
     registered after the vote, not when a rank's stages are built."""
     s = host("the FFN.prepare")
+    if not s.b.after:
+        pytest.skip("two requests a step: nothing is left to do after the last set-up")
     hosts, failed = _build(s)
     assert not hosts and sorted(failed) == [0, 1]
     assert s.group.made[0] == s.group.made[1] == VOTE + [EXCHANGE] * 3 + VOTE
@@ -1279,14 +1465,14 @@ def factory(monkeypatch):
             def precompile(self, b):
                 did("the launch's compile")
 
-        def template(t):
-            if fails == "a template's module that does not import":
+        def markov():
+            if fails == "the launch's module that does not import":
                 if group.rank() == 1:
-                    raise ImportError("rank 1's template does not import")
+                    raise ImportError("rank 1's Markov module does not import")
             return NS(MarkovRunner=Runner)
 
-        monkeypatch.setattr(sampler, "_markov", template)
-        monkeypatch.setattr(sampler._Sampler, "disagrees", lambda self, t, top: None)
+        monkeypatch.setattr(sampler, "_markov", markov)
+        monkeypatch.setattr(sampler._Sampler, "disagrees", lambda self, bs: None)
 
         def made(r):
             w1 = torch.zeros(4, 512, dtype=torch.bfloat16)
@@ -1327,17 +1513,34 @@ def _factories(f, check=True):
     return f.group.run({r: (lambda r=r: f.made(r)) for r in (0, 1)}, check=check)
 
 
-def test_two_healthy_ranks_take_the_markov_launch_at_one_request(factory):
+# the sampler's batches, a runner each (``draft_sampler.BATCHES``: a block of one
+# request, a block of two)
+RUNNERS = 2
+
+
+def test_two_healthy_ranks_take_the_markov_launch_at_one_request_and_at_two(factory):
+    from sgl_amd_mono.deepseek_v4 import draft_sampler as sampler
+
+    assert sampler.BATCHES == (1, 2) and len(sampler.BATCHES) == RUNNERS
     f = factory()
     out, failed = _factories(f)
     assert not failed
     for r in (0, 1):
         one, two = out[r]
-        assert one is not None and two is None  # (two requests: SGLang's block)
-        assert f.events[r] == ["the runner's peer set-up", "the launch's compile"]
-    # the vote on what a rank reads by itself, the runner's set-up, the vote on the
-    # build, the vote on the template's blocks
-    assert f.group.made[0] == f.group.made[1] == VOTE + [EXCHANGE] + VOTE + VOTE
+        assert one is not None and two is not None
+        # the runners' set-ups in batch order, then their launches' compile
+        assert (
+            f.events[r]
+            == ["the runner's peer set-up"] * RUNNERS
+            + ["the launch's compile"] * RUNNERS
+        )
+    # the vote on what a rank reads by itself, the runners' set-ups, the vote on the
+    # build, the vote on each batch's blocks
+    assert (
+        f.group.made[0]
+        == f.group.made[1]
+        == VOTE + [EXCHANGE] * RUNNERS + VOTE + VOTE * RUNNERS
+    )
 
 
 @pytest.mark.parametrize(
@@ -1346,7 +1549,7 @@ def test_two_healthy_ranks_take_the_markov_launch_at_one_request(factory):
         "a weight that is not contiguous",
         "a head that cannot be read",
         "a noise key that cannot be read",
-        "a template's module that does not import",
+        "the launch's module that does not import",
     ],
 )
 def test_a_weight_one_rank_cannot_read_is_every_ranks_fallback_before_a_runner(
@@ -1369,7 +1572,7 @@ def test_a_launch_one_rank_cannot_compile_is_every_ranks_fallback(factory):
     f = factory("the launch's compile")
     out, failed = _factories(f)
     assert not failed and out == {0: (None, None), 1: (None, None)}
-    assert f.group.made[0] == f.group.made[1] == VOTE + [EXCHANGE] + VOTE
+    assert f.group.made[0] == f.group.made[1] == VOTE + [EXCHANGE] * RUNNERS + VOTE
 
 
 def test_a_runner_whose_handshake_is_refused_is_every_ranks_fallback(factory):
@@ -1387,9 +1590,9 @@ def test_the_factory_makes_no_vote_for_a_rank_that_failed_inside_a_runners_set_u
     f = factory("the runner's peer set-up")
     out, failed = _factories(f, check=False)
     assert not out and isinstance(failed[1], ExchangeFailed)
-    assert "the sampled Markov block's peer set-up (t1) failed on this rank" in str(
-        failed[1]
-    )
+    # (the first runner's: the batches' set-ups are made in batch order)
+    said = "the sampled Markov block's peer set-up (batch 1) failed on this rank"
+    assert said in str(failed[1])
     # rank 1 made its first vote and nothing after its failure; rank 0 is in the
     # runner's set-up, with no vote of rank 1 to pair with
     assert f.group.made == {0: VOTE + [EXCHANGE], 1: VOTE}

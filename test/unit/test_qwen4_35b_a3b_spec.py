@@ -10,12 +10,7 @@ from unittest import mock
 
 import pytest
 import torch
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
-
+from sglang.kernels.plugin_kernels.amd import spec as registry
 from test_qwen4_35b_a3b_views import _hc as view_hc  # noqa: E402
 from test_qwen4_35b_a3b_views import _layer as view_layer  # noqa: E402
 
@@ -181,12 +176,9 @@ def _server_args(**changes):
 
 
 def _family_reasons(cfg):
-    try:
-        import sglang.srt.arg_groups.model_override_base as overrides
-        import sglang.srt.kernel_plugins.amd.binding as binding
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        import sglang.srt.arg_groups.overrides as overrides
-        import sglang.srt.monokernels.guards as binding
+    import sglang.srt.arg_groups.model_override_base as overrides
+    import sglang.srt.kernel_plugins.amd.binding as binding
+
     with (
         mock.patch.object(binding, "features_in_use", return_value=set()),
         mock.patch.object(

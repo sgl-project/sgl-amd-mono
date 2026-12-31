@@ -7,13 +7,9 @@ import re
 from unittest import mock
 
 import pytest
+from sglang.kernels.plugin_kernels.amd import spec as registry
 
 import sgl_amd_mono
-
-try:
-    from sglang.kernels.plugin_kernels.amd import spec as registry
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels import spec as registry
 
 ARCH = "FakeMonoForCausalLM"
 

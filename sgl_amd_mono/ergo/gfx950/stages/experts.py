@@ -24,22 +24,23 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.ergo.gfx950 import layout as L
-from sgl_amd_mono.ergo.gfx950.base import BLOCKS, THREADS, WAVES, row_sum
-from sgl_amd_mono.ergo.gfx950.ops import (
+from sgl_amd_mono.common.ops import (
     CM_DEV,
     CM_NT,
     bf2_f32,
     bf16_pair,
     bf16_round,
     hw_rsq,
+    row_sum,
     rsrc,
-    traced,
     uniform,
     wave_sum,
     xred,
     xshfl,
 )
+from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
+from sgl_amd_mono.ergo.gfx950 import layout as L
+from sgl_amd_mono.ergo.gfx950.ops import traced
 from sgl_amd_mono.ergo.gfx950.stages import allreduce as AR
 from sgl_amd_mono.ergo.gfx950.stages.boundary import e8m0, fp8x2
 from sgl_amd_mono.ergo.gfx950.stages.route import pick_weight

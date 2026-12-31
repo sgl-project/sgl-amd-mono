@@ -269,7 +269,7 @@ a warmup builds are the ones its graph capture finds.
 - **CUDA graphs**: captured batches within the checkpoint's request limit run the launches. The wider graphs
   and eager steps outside the covered widths run SGLang's forward.
 - **No SGLang changes**: the plugin uses SGLang's monokernel interface and the SGLang names each module declares in
-  `SGLANG_READS`; it runs with `--enable-amd-monokernel` (`--monokernel-backend amd` before sgl-project/sglang#45389).
+  `SGLANG_READS`; it runs with `--enable-amd-monokernel`.
 
 ## 8. Correctness checks
 

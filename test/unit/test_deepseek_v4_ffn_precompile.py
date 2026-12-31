@@ -1,11 +1,12 @@
-"""The t1 layer's launches with the TP sum (``gfx950/t1/__init__.py``: the draft's FFN),
-compiled before the ranks' vote: ``precompile`` builds the down + sum launch on the
-geometry the device's peer buffer will have -- the row class and the TP size give it
-(``allreduce.sentinel_layout``) -- and compiles it and the router launches without a
-collective; ``attach`` then makes the buffer, holds its geometry to that one and
-compiles nothing. A caller that does not precompile is served as before. No GPU,
-nothing compiled, no peer buffer: the compile, the peer state and the collectives are
-stand-ins. Skipped without FlyDSL; the template's package needs AITER to import."""
+"""The stage layer's launches with the TP sum (``gfx950/span/__init__.py``: the draft's
+FFN at one request a step, 6 rows), compiled before the ranks' vote: ``precompile``
+builds the down + sum launch on the geometry the device's peer buffer will have -- the
+row class and the TP size give it (``allreduce.sentinel_layout``) -- and compiles it
+and the router launches without a collective; ``attach`` then makes the buffer, holds
+its geometry to that one and compiles nothing. A caller that does not precompile is
+served as before. No GPU, nothing compiled, no peer buffer: the compile, the peer state
+and the collectives are stand-ins. Skipped without FlyDSL; the template's kernel
+modules need AITER to import."""
 
 import importlib
 
@@ -17,24 +18,25 @@ pytest.importorskip("flydsl")
 
 # the template and the stage, imported here: a host without AITER cannot collect
 # this file
-T1 = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.t1")
+SPAN = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.span")
 A = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.stages.allreduce")
-DS = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.t1.draft_stage")
+DS = importlib.import_module("sgl_amd_mono.deepseek_v4.gfx950.span.draft_stage")
 GROUP = "the TP group's CPU group"
 TP = 8
+ROWS = 6  # the draft's rows of one request a step: the FFN is the stage layer's
 
 
 @pytest.fixture
 def did(monkeypatch):
     """What a rank did, in order: each compile (the launch itself), the peer state made,
-    the collectives. The t1 layer's state a device is this test's own."""
+    the collectives. The stage layer's state a device is this test's own."""
     from sgl_amd_mono.common import precompile
 
     events = []
     monkeypatch.setattr(
         precompile, "compile_only", lambda launch: events.append(("compile", launch))
     )
-    monkeypatch.setattr(T1, "_AR_STATE", {})
+    monkeypatch.setattr(SPAN, "_AR_STATE", {})
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
     for name in ("barrier", "broadcast_object_list", "all_reduce"):
         monkeypatch.setattr(
@@ -52,7 +54,7 @@ def _state(monkeypatch, events, geometry=None):
             events.append(("state", smax))
             self.geometry = geometry or (*A.sentinel_layout(smax, tp), smax)
 
-    monkeypatch.setattr(T1, "_ArState", State)
+    monkeypatch.setattr(SPAN, "_ArState", State)
 
 
 def _attach(ffn):
@@ -87,7 +89,7 @@ def test_the_layout_is_the_peer_buffers_own(monkeypatch, did, smax):
 
 
 def test_precompile_builds_and_compiles_the_launches_without_a_collective(did):
-    ffn = DS.ffn_launch(TP)
+    ffn = DS.ffn_launch(TP, ROWS)
     assert not ffn._down2 and not ffn._rug
     ffn.precompile(TP)
     geo = (*A.sentinel_layout(9, TP), 9)  # the draft's 6 rows: the class of up to 9
@@ -105,7 +107,7 @@ def test_precompile_builds_and_compiles_the_launches_without_a_collective(did):
 def test_attach_after_precompile_compiles_nothing_and_holds_the_geometry(
     monkeypatch, did
 ):
-    ffn = DS.ffn_launch(TP)
+    ffn = DS.ffn_launch(TP, ROWS)
     ffn.precompile(TP)
     compiled = list(did)
     _state(monkeypatch, did)
@@ -119,7 +121,7 @@ def test_attach_after_precompile_compiles_nothing_and_holds_the_geometry(
 
 
 def test_attach_refuses_a_peer_buffer_laid_out_otherwise(monkeypatch, did):
-    ffn = DS.ffn_launch(TP)
+    ffn = DS.ffn_launch(TP, ROWS)
     ffn.precompile(TP)
     compiled = list(did)
     half, sent_off, flags_offset = A.sentinel_layout(9, TP)
@@ -135,7 +137,7 @@ def test_attach_without_precompile_compiles_as_before(monkeypatch, did):
     """A caller that takes no vote on its build (the kernel checks) attaches without
     ``precompile``: the launches are compiled after the peer state is made and before
     the barrier, the down + sum launch on that state's geometry."""
-    ffn = DS.ffn_launch(TP)
+    ffn = DS.ffn_launch(TP, ROWS)
     _state(monkeypatch, did)
     _attach(ffn)
     geo = (*A.sentinel_layout(9, TP), 9)
@@ -168,7 +170,7 @@ def test_a_layer_without_the_sum_has_nothing_to_precompile_or_attach(did):
 
 
 def test_the_sum_is_built_for_tp8(did):
-    ffn = DS.ffn_launch(TP)
+    ffn = DS.ffn_launch(TP, ROWS)
     with pytest.raises(NotImplementedError, match="built for TP8"):
         ffn.precompile(4)
     assert did == []
