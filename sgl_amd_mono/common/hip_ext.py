@@ -29,20 +29,20 @@ def write_cached_text(path: Path, text: str) -> None:
     """Atomically ensure ``path`` contains ``text`` using a unique temp file
     (safe across containers sharing a cache directory and PID namespace)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file() and path.read_text(encoding="utf-8") == text:
+    payload = text.encode("utf-8")
+    if path.is_file() and path.read_bytes() == payload:
         return
     tmp_name: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=path.parent,
             prefix=f".{path.stem}.",
             suffix=".tmp",
             delete=False,
         ) as f:
             tmp_name = f.name
-            f.write(text)
+            f.write(payload)
         os.replace(tmp_name, path)
         tmp_name = None
     finally:

@@ -36,6 +36,7 @@ in the weekly run, which sweeps every width.
 """
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import importlib
@@ -1222,20 +1223,20 @@ class Run:
             )
         except OSError as e:
             self.log(f"persistent kernel cache disabled: {type(e).__name__}: {e}")
-        else:
-            os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(kernel_cache.flydsl)
-            os.environ["TRITON_CACHE_DIR"] = str(kernel_cache.triton)
-            self.mono_cache_dir = kernel_cache.mono
-            self.log(f"kernel cache: {kernel_cache.root}")
-        self.save()
-        # why the model's server cannot run here, or None
-        why = self.model_ready() if self.key != "common" else None
-        if a.mode != "weekly":
-            # the weekly run sweeps every width
-            os.environ["MONO_CI_QUICK_KERNELS"] = "1"
-        res = self.result["checks"]
-        failed = None
-        try:
+        with kernel_cache or contextlib.nullcontext():
+            if kernel_cache is not None:
+                os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(kernel_cache.flydsl)
+                os.environ["TRITON_CACHE_DIR"] = str(kernel_cache.triton)
+                self.mono_cache_dir = kernel_cache.mono
+                self.log(f"kernel cache: {kernel_cache.root}")
+            self.save()
+            # why the model's server cannot run here, or None
+            why = self.model_ready() if self.key != "common" else None
+            if a.mode != "weekly":
+                # the weekly run sweeps every width
+                os.environ["MONO_CI_QUICK_KERNELS"] = "1"
+            res = self.result["checks"]
+            failed = None
             for name in self.checks:
                 if failed:
                     res[name] = {"state": NOT_RUN, "detail": f"`{failed}` failed"}
@@ -1259,9 +1260,6 @@ class Run:
                     failed = name
             self.image_baked_fixed_on_main()
             self.save()
-        finally:
-            if kernel_cache is not None:
-                kernel_cache.close()
 
     def image_baked_fixed_on_main(self):
         """The image's sgl-amd-mono is an older commit: a unit test that fails there

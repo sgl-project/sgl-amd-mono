@@ -537,13 +537,14 @@ def test_setup_kernel_cache_enforces_size_cap_atomically_and_protects_fresh(tmp_
         assert (active / "triton" / "old_k" / "k.hsaco").is_file()
         assert (fresh / "k.hsaco").is_file()
 
-    # Second pass (max_bytes=600): drains active's >24h old_k, while <24h fresh_k stays.
+    # Second pass (max_bytes=400): total after evicting old_k is 550 > 400, proving
+    # <24h fresh_k survives specifically because of the grace check.
     with run_model.setup_kernel_cache(
         tmp_path,
         "rocm/sgl-dev:active",
         max_image_dirs=5,
         max_age_days=30,
-        max_bytes=600,
+        max_bytes=400,
         now=now,
     ):
         assert not (active / "triton" / "old_k").exists()
@@ -690,11 +691,11 @@ def test_setup_kernel_cache_survives_prune_oserror(tmp_path):
 def test_write_cached_text_replaces_corrupt_file_and_leaves_no_tmp(tmp_path):
     target = tmp_path / "py" / "gen_abc.py"
     target.parent.mkdir(parents=True)
-    target.write_text("", encoding="utf-8")
-
-    write_cached_text(target, "VALUE = 1\n")
-    assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert [p.name for p in target.parent.iterdir()] == ["gen_abc.py"]
+    for bad in (b"", b"\xff\xfe\x00corrupt"):
+        target.write_bytes(bad)
+        write_cached_text(target, "VALUE = 1\n")
+        assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert [p.name for p in target.parent.iterdir()] == ["gen_abc.py"]
 
 
 def test_run_install_uses_persistent_mono_cache_while_image_baked_stays_isolated(
