@@ -146,7 +146,7 @@ def test_gpu_test_only_pr_still_runs_its_model(tmp_path):
     assert models_out["ergo"][1:] == (False, False)
 
 
-def test_shared_e2e_helper_runs_consuming_suites():
+def test_shared_e2e_helper_runs_consuming_suites(tmp_path):
     files = [{"filename": "test/e2e/e2e_utils.py"}]
     default_out = scope.models_for(files, ROOT)
     assert set(default_out) == {"deepseek_v41", "glm53"}
@@ -171,6 +171,21 @@ def test_shared_e2e_helper_runs_consuming_suites():
         [{"filename": "test/e2e/test_qwen35_a17b_fp8_server.py"}], ROOT
     )
     assert set(retired_out) == {"common"}
+
+    # An unimported test/e2e file (e.g. a brand-new model not yet in base MODELS)
+    # must not trigger unrelated canary models once existing suites were inspected.
+    new_model_out = scope.models_for(
+        [
+            {"filename": "test/e2e/new_model_server.py"},
+            {"filename": "test/e2e/test_new_model_server.py"},
+        ],
+        ROOT,
+    )
+    assert set(new_model_out) == {"common"}
+
+    # When the checkout lacks test/e2e files altogether, fall back to canary models.
+    fallback_out = scope.models_for(files, tmp_path)
+    assert set(fallback_out) == set(scope.CANARY_MODELS)
 
 
 def test_shared_path_uses_canary_gate_and_keeps_touched_model(tmp_path):

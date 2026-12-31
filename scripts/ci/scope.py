@@ -155,6 +155,7 @@ def _shared_e2e_models(
         if m.get("e2e_tests") and m.get("paths") and not m.get("blocked")
     }
     matched: list[str] = []
+    inspected = False
     for k, m in e2e_pr.items():
         for rel in m["e2e_tests"]:
             path = pr_dir / rel
@@ -164,6 +165,7 @@ def _shared_e2e_models(
                 tree = ast.parse(path.read_text(encoding="utf-8"))
             except (OSError, SyntaxError):
                 continue
+            inspected = True
             if any(
                 (isinstance(node, ast.ImportFrom) and node.module in stems)
                 or (
@@ -174,7 +176,7 @@ def _shared_e2e_models(
             ):
                 matched.append(k)
                 break
-    candidates = matched or list(e2e_pr)
+    candidates = matched if (matched or inspected) else list(e2e_pr)
     return candidates if run_all else _canary_subset(candidates)
 
 
