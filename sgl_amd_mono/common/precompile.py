@@ -8,10 +8,8 @@ or run one rank per process.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import inspect
-import os
 from typing import Any
 
 _COMPILED_ATTR = "_mono_compiled"
@@ -59,20 +57,6 @@ def _check_device_owner(target: Any) -> None:
         )
     if home is None and dev is not None:
         setattr(target, _COMPILED_DEVICE_ATTR, dev)
-
-
-@contextlib.contextmanager
-def compile_only_mode(enabled: bool):
-    """Set FlyDSL's process-wide ``COMPILE_ONLY`` switch for one block."""
-    old = os.environ.get("COMPILE_ONLY")
-    os.environ["COMPILE_ONLY"] = "1" if enabled else "0"
-    try:
-        yield
-    finally:
-        if old is None:
-            os.environ.pop("COMPILE_ONLY", None)
-        else:
-            os.environ["COMPILE_ONLY"] = old
 
 
 def compile_only(launch: Any) -> Any:

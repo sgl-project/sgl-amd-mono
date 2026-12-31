@@ -11,14 +11,14 @@ An entry supplies three callbacks.
 - ``inputs(mode, n, *args, **kwargs)``: ``(args, kwargs)`` of one call at ``n`` tokens, built from the triggering
   call's arguments (zeros: the dispatch depends on shapes only).
 
-The recorder intercepts FlyDSL compiles during a compile-only pass. Workers
+The recorder intercepts FlyDSL compiles during a pass that launches nothing. Workers
 rebuild launchers from their factories and compile with CPU placeholders into
-the shared disk cache. The parent then traces each size to obtain the handles.
+the shared disk cache. The parent then traces each size and keeps the handles.
 Unsupported inputs or a worker failure fall back to compiling in the parent.
 
-Run during serialized model initialization. FlyDSL's compile-only mode is
-process-wide. A first call during graph capture skips the warm-up to avoid
-capturing temporary allocations.
+Run during serialized model initialization: the pass replaces ``flyc.compile``
+for the whole process. A first call during graph capture skips the warm-up to
+avoid capturing temporary allocations.
 """
 
 import contextlib
@@ -32,8 +32,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
-
-from sgl_amd_mono.common.precompile import compile_only_mode
 
 log = logging.getLogger(__name__)
 
@@ -111,25 +109,28 @@ def entry(name: str, *, mode: Callable, sizes: Callable, inputs: Callable):
 
 
 @contextlib.contextmanager
-def _compile_only():
+def _no_launch():
+    """Every compile gives its caller a handle that has not launched, and calling a handle does nothing."""
+    import flydsl.compiler as flyc
     from flydsl.compiler.jit_function import CompiledFunction
+    from flydsl.utils import env
 
-    # A CompiledFunction (what flyc.compile returned to an earlier real call, ``run_compiled``'s ``exe._cf``) does
-    # not read COMPILE_ONLY: in a warm-up it would launch on buffers whose producer was only compiled (M3.1-Flash TP4 SP
-    # prefill: the compact MoE mode's warm-up at 17 rows runs the GEMM2 that the BF16 mode loaded at 97-128 rows on
-    # a sort it has not, and faults with HSA_STATUS_ERROR_MEMORY_FAULT on every rank). Only the warm-up's own calls
-    # skip: another thread's held handles keep launching.
-    launch = CompiledFunction.__call__
+    # A handle from an earlier real call (``run_compiled``'s ``exe._cf``) would launch on buffers whose producer was
+    # only compiled (M3.1-Flash TP4 SP prefill: the compact MoE mode's warm-up at 17 rows runs the GEMM2 that the BF16
+    # mode loaded at 97-128 rows on a sort it has not, and faults with HSA_STATUS_ERROR_MEMORY_FAULT on every rank).
+    # Only the warm-up's own calls skip: another thread's held handles keep launching.
+    real, launch = flyc.compile, CompiledFunction.__call__
 
     def call(self, *args):
         return None if _in_warm_up.get() else launch(self, *args)
 
     CompiledFunction.__call__ = call
+    if not env.compile.compile_only:  # a COMPILE_ONLY process keeps no handles
+        flyc.compile = _HandleMaker(real)
     try:
-        with compile_only_mode(True):
-            yield
+        yield
     finally:
-        CompiledFunction.__call__ = launch
+        flyc.compile, CompiledFunction.__call__ = real, launch
 
 
 def _warm(spec: Entry, key, args, kwargs) -> None:
@@ -146,15 +147,13 @@ def _warm(spec: Entry, key, args, kwargs) -> None:
         t0 = time.perf_counter()
         sizes = list(spec.sizes(key[1]))
         stats = {}
-        # A process already in compile-only mode keeps no handles.
-        load = not flydsl_env.compile.compile_only
         token = _in_warm_up.set(True)
         try:
-            with _compile_only(), torch.no_grad():
+            with _no_launch(), torch.no_grad():
                 workers = _max_workers()
                 if workers > 1 and flydsl_env.runtime.enable_cache:
                     stats = _compile_in_workers(
-                        spec, key[1], sizes, args, kwargs, workers, load
+                        spec, key[1], sizes, args, kwargs, workers
                     )
                 if not stats.get("complete"):  # compiles here what the workers did not
                     t1 = time.perf_counter()
@@ -196,7 +195,7 @@ def _build(s):
 
 class _Recorder:
     """``flyc.compile`` during the recording pass: notes each (launcher, argument types) compile and compiles
-    nothing (returns None, as in compile-only mode, so a caller keeps no handle)."""
+    nothing (returns None, so a caller keeps no handle)."""
 
     def __init__(self, real, calls, hints=None):
         self.real, self.calls, self.hints = real, calls, hints
@@ -221,19 +220,9 @@ class _Recorder:
         self.calls.append(item)
 
 
-def _placeholder(a):
-    """A CPU stand-in for a launch argument: same dtype, shape and strides (FlyDSL compiles it, never launches)."""
-    if isinstance(a, torch.Tensor):
-        return torch.empty_strided(
-            tuple(a.shape), tuple(a.stride()), dtype=a.dtype, device="cpu"
-        )
-    return a
-
-
 class _HandleMaker:
-    """``flyc.compile`` during the load pass: the real compile on CPU placeholders outside compile-only mode, so
-    FlyDSL traces, takes the binary from the disk cache and returns a ``CompiledFunction`` that has not launched;
-    the host keeps it as it keeps any first-call handle."""
+    """``flyc.compile`` with ``compile_only=True``: traces, takes the binary from the disk cache or compiles it, and
+    returns the handle without launching, whatever the arguments."""
 
     def __init__(self, real, hints=None):
         self.real, self.hints = real, hints
@@ -243,10 +232,7 @@ class _HandleMaker:
 
     def __call__(self, func, *args):
         real = self.real[self.hints] if self.hints else self.real
-        if not args:
-            return real(func)
-        with compile_only_mode(False):
-            return real(func, *[_placeholder(a) for a in args])
+        return real(func, *args, compile_only=True) if args else real(func)
 
 
 def _module_level(func):
@@ -265,9 +251,7 @@ def _module_level(func):
     return None
 
 
-def _compile_in_workers(
-    spec: Entry, mode, sizes, args, kwargs, workers, load=True
-) -> dict:
+def _compile_in_workers(spec: Entry, mode, sizes, args, kwargs, workers) -> dict:
     """Record the mode's compiles, compile them in up to ``workers`` processes into FlyDSL's disk cache, and load
     each size's handles in this process as soon as its items are compiled. ``complete`` in the result: every size
     was loaded so."""
@@ -327,7 +311,7 @@ def _compile_in_workers(
                 continue
             if not need <= done:
                 return
-            loaded.append(load and _load_size(spec, mode, n, args, kwargs, real))
+            loaded.append(_load_size(spec, mode, n, args, kwargs))
 
     if items:
         t1 = time.perf_counter()
@@ -354,17 +338,14 @@ def _compile_in_workers(
     return stats
 
 
-def _load_size(spec: Entry, mode, n, args, kwargs, real) -> bool:
-    """One size's warm-up call with ``flyc.compile`` making handles (``_HandleMaker``): every variant of the size
-    is traced, taken from the disk cache and held by its host. False (logged) where the call fails."""
-    import flydsl.compiler as flyc
-
-    flyc.compile = _HandleMaker(real)
+def _load_size(spec: Entry, mode, n, args, kwargs) -> bool:
+    """One size's warm-up call: every variant of the size is traced, taken from the disk cache and held by its
+    host. False (logged) where the call fails."""
     try:
         a, k = spec.inputs(mode, n, *args, **kwargs)
         spec.fn(*a, **k)
         return True
-    except Exception as e:  # noqa: BLE001 - the final pass compiles this size in compile-only mode
+    except Exception as e:  # noqa: BLE001 - the final pass compiles this size
         log.warning(
             "%s warm-up load at %d tokens failed: %s: %s",
             spec.name,
@@ -373,8 +354,6 @@ def _load_size(spec: Entry, mode, n, args, kwargs, real) -> bool:
             e,
         )
         return False
-    finally:
-        flyc.compile = real
 
 
 def _run_workers(items, workers, on_progress, failed) -> list:
