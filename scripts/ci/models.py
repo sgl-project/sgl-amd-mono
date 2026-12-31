@@ -36,6 +36,7 @@ COMMON_KERNEL_TESTS = [
     "test/kernels/test_guard_hip.py",
     "test/kernels/test_guard_multi_rank.py",
     "test/kernels/test_compiled_dispatch.py",
+    "test/kernels/test_stamps_sqtt.py",
 ]
 # What `common` leaves out of a PR (pytest -k) and runs in the nightly and weekly: the
 # TP4 fault sweep, 8 fault runs in about 9 minutes. The TP2 fault test and the clean

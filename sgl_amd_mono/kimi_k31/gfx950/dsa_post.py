@@ -25,9 +25,9 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
+from sgl_amd_mono.common.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
-from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k31.gfx950 import chain as post
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll
 from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf

@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 import time
 from contextlib import contextmanager
 
@@ -58,6 +57,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.precompile import compile_only
 from sgl_amd_mono.qwen38_a95b_mxfp4.config import HF_CONFIG
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
@@ -412,7 +412,7 @@ class _Built:
         self.widths = {w for w, *_ in k2_keys}
         self.k1_scratch, self.k2_scratch = k1_scratch, k2_scratch
         self.epoch, self.peer = epoch, peer
-        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check_layers = check_enabled()
 
     def forward(
         self,

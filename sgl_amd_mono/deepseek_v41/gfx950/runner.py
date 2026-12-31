@@ -13,6 +13,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
+from sgl_amd_mono.common.hooks import timeline_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.common.precompile import compile_only
 
@@ -276,7 +277,7 @@ class DSV41MonoRunner:
                 f"width), got {ug_groups}"
             )
         self.ug_groups = ug_groups
-        self.timeline_on = os.environ.get("SGLANG_AMD_MONO_TIMELINE") == "1"
+        self.timeline_on = timeline_enabled()
         self.token_par_on = os.environ.get("SGLANG_AMD_MONO_TOKEN_PAR", "1") == "1"
         # K1 / K2 read wqkv, wq_b and wo_b in aiter's (16, 16) preshuffle
         self.shuffled = shuffled

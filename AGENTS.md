@@ -33,7 +33,7 @@ Enforced by `scripts/lint/check_env_vars.py` (pre-commit + Lint CI):
 - **Remove dev/A-B switches before merge.** Settled tuning results become constants or per-shape tables.
 - **No raw `os.environ` / `os.getenv` reads of `SGLANG_*` or `SGL_*`.** Read SGLang settings through `sglang.srt.environ.envs` or declare them in spec `Requirements`.
 - **No runtime or import-time env mutation.** Do not write `os.environ[...]`, `os.environ.setdefault(...)`, or `envs.<NAME>.set(...)` outside approved `common/` helpers.
-- **Approved shared hooks only:** `SGLANG_AMD_MONO_CHECK`, `SGLANG_AMD_MONO_FAULT_INJECT`, `SGLANG_AMD_MONO_TIMELINE`, and read-only `FLYDSL_RUNTIME_CACHE_DIR`. Shrink `scripts/lint/env_vars_baseline.json` when removing legacy switches.
+- **Approved shared hooks only (via `common/hooks.py` & `common/cache.py`):** `SGLANG_AMD_MONO_CHECK`, `SGLANG_AMD_MONO_FAULT_INJECT`, `SGLANG_AMD_MONO_TIMELINE`, and read-only `FLYDSL_RUNTIME_CACHE_DIR`. Read debug/test hooks through `sgl_amd_mono.common.hooks`, not raw `os.environ`. Shrink `scripts/lint/env_vars_baseline.json` when removing legacy switches.
 
 ## Kernel Invariants
 
@@ -45,6 +45,7 @@ Enforced by `scripts/lint/check_env_vars.py` (pre-commit + Lint CI):
 - **Peer memory:** Allocate, export and map memory shared between GPUs through `common/peer.py` only. It lives until the process exits.
 - **In-place weights:** Read SGLang's loaded weights directly; log any one-time load-time layout copy.
 - **Declared numerics:** State exact vs. tolerance bounds in `Numerics` and test accordingly; every rank gets identical all-reduce bits.
+- **Profiling instrumentation:** Use FlyDSL 0.6 native `flydsl.expr.ktrace` (`fx.ktrace.mark` / `range` / `capture`) for new standalone `gfx950` kernels; use `common/stamps.py` for zero-`vmcnt` LDS-buffered all-CTA tick matrices (`stamp_begin`/`stamp`/`mark`/`stamp_flush`) and `gfx950` ATT/SQTT markers (`sqtt_stage`/`sqtt_handoff`). Do not add model-local stamp implementations or mid-kernel global timeline stores.
 
 ## PRs & Verification
 

@@ -76,7 +76,7 @@ FINE_MARKS = (
 
 def _fine(c, name):
     if c.get("tl_fine") is not None:
-        from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp
+        from sgl_amd_mono.common.stamps import stamp
 
         stamp(True, c["tl_fine"], c["tid"], FINE_MARKS.index(name))
 

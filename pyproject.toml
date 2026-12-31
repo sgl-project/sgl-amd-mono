@@ -37,6 +37,7 @@ include = [
     "sgl_amd_mono/common/arch.py",
     "sgl_amd_mono/common/cache.py",
     "sgl_amd_mono/common/code_addr.py",
+    "sgl_amd_mono/common/hooks.py",
     "sgl_amd_mono/common/peer.py",
     "sgl_amd_mono/common/plan.py",
     "sgl_amd_mono/common/precompile.py",

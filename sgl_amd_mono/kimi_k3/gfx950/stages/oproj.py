@@ -49,6 +49,11 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.stamps import (
+    stamp,
+    stamp_begin,
+    stamp_flush,
+)
 from sgl_amd_mono.common.sync import (
     Mailbox,
     poll_sent,
@@ -75,11 +80,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_gate,
     stage_mix,
     stage_slice,
-)
-from sgl_amd_mono.kimi_k3.gfx950.stamps import (
-    stamp,
-    stamp_begin,
-    stamp_flush,
 )
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 

@@ -47,6 +47,11 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.stamps import (
+    stamp,
+    stamp_begin,
+    stamp_flush,
+)
 from sgl_amd_mono.common.sync import Mailbox, Space, preg, shift, sreg
 from sgl_amd_mono.kimi_k3.config import MAX_ROWS
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
@@ -55,6 +60,7 @@ from sgl_amd_mono.kimi_k3.gfx950.stages import oproj as k2a
 from sgl_amd_mono.kimi_k3.gfx950.stages import wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, NA
 from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
+    mark,
     slice_loads,
     slice_loads_split,
     stage_gate,
@@ -62,12 +68,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_slice,
     stage_slice_blocks,
     stage_slice_prefix,
-)
-from sgl_amd_mono.kimi_k3.gfx950.stamps import (
-    mark,
-    stamp,
-    stamp_begin,
-    stamp_flush,
 )
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 

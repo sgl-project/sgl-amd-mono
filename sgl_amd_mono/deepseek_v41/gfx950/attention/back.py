@@ -39,7 +39,7 @@ from sgl_amd_mono.common.plan import (
     WAVES,
     first_task,
 )
-from sgl_amd_mono.common.stamps import stamp
+from sgl_amd_mono.common.stamps import mark
 from sgl_amd_mono.deepseek_v41.gfx950.stages.gemv import (
     ld_f32,
     lds_row,
@@ -252,7 +252,7 @@ def stage_split(c, unit):
             if g == 0:
                 fx.ptr_store(scw, rawb + DATA // 4)
         gpu.barrier()
-        stamp(c, 5)
+        mark(c, 5)
         # QK: MFMA K chunk 2 c + h is nope dims 64 c + 16 g + 8 h .., q read in the same order
         scale = a["qk_scale"].bitcast(fx.Float32)
         st = sl["st"]
@@ -385,7 +385,7 @@ def stage_split(c, unit):
                             T.vec(4, T.f32), [av, pb, accs[ht2][dt]]
                         )
                     )
-        stamp(c, 6)
+        mark(c, 6)
         # partial[t][ch][head][dim] bf16: lane (r16, g) owns 32 contiguous B, dims 64 w + 16 g ..
         for ht2 in range_constexpr(d.head_tiles):
             hh = ht2 * HEAD_TILE + r16
@@ -405,7 +405,7 @@ def stage_split(c, unit):
                     cache_modifier=CM_DEV,
                 )
         publish(c, c["srdy"], t * nchunk + ch)
-        stamp(c, 7)
+        mark(c, 7)
 
 
 # ---------------------------------------------------------------- combine
@@ -571,7 +571,7 @@ def _wob_store(a, t, col, v0, v1):
 
 
 @flyc.jit
-def stage_wob(c, task, ops, task2, ops2, has2, t0, n, mark=False):
+def stage_wob(c, task, ops, task2, ops2, has2, t0, n, stamp_end=False):
     """Rows 16 task .. (and 16 task2 .., ``has2``) of wo_b -> bf16 -> out, or
     (``c["wob_out"]``, the mono layer) the caller's hook with each bf16 pair."""
     tid, red = c["tid"], c["red"]
@@ -580,8 +580,8 @@ def stage_wob(c, task, ops, task2, ops2, has2, t0, n, mark=False):
     gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red, ops, rows=n)
     gemv_mfmas(c, o_rows, c["xl"], c["xsl"], red + RED, ops2, rows=n)
     gpu.barrier()
-    if const_expr(mark):
-        stamp(c, 15)
+    if const_expr(stamp_end):
+        mark(c, 15)
     per = ROWS * n // 2  # bf16 pairs a task
     k = tid // per
     emit = c.get("wob_out") or (lambda t, col, v0, v1: _wob_store(a, t, col, v0, v1))
@@ -707,14 +707,14 @@ def run_back(c, key, bid):
     a = c["args"]
     tiles = token_tiles(s)
     _, n_split, n_comb, COMB0, WOA0, WOB0, early_wob = back_plan(key)
-    stamp(c, 0)
+    mark(c, 0)
     for unit in range(first_task(bid, 0), n_split, BLOCKS):
         stage_split(c, unit)
-    stamp(c, 1)
+    mark(c, 1)
     for unit in range(first_task(bid, COMB0), n_comb, BLOCKS):
         stage_combine(c, unit)
     gpu.barrier()
-    stamp(c, 2)
+    mark(c, 2)
     # the GEMV weights right after the attention work: the wo_a unit's (if any), then wo_b's
     nt = len(tiles)
     units = woa_units(s, dd)
@@ -748,10 +748,10 @@ def run_back(c, key, bid):
 
     if const_expr(early_wob):
         wops = wob_weights()
-    if const_expr(c.get("tl") is not None):
+    if const_expr(c.get("tls") is not None):
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
-    stamp(c, 8)
+    mark(c, 8)
     half_w = group_k // 4
 
     def woa_tile(ti, n_tokens):
@@ -764,7 +764,7 @@ def run_back(c, key, bid):
             n_tokens,
             lambda u: (t0 + u) * (heads // COMB_HEADS) + grp,
         )
-        stamp(c, 9)
+        mark(c, 9)
         # the group's XO rows a K half at a time, the next half's loads in flight
         off = [(grp * group_k + h * group_k // 2) // 2 for h in range(2)]
         regs = words_loads(c, c["xo"], q_rows // 2, off[0], half_w, t0, n)
@@ -783,24 +783,24 @@ def run_back(c, key, bid):
             for ti in range_constexpr(nt):
                 if woa_unit // woa_tasks == ti:
                     woa_tile(ti, tiles[ti][1])
-            stamp(c, 10)
+            mark(c, 10)
             publish(c, c["ardy"], woa_unit)
         else:
             # every token tile in turn, the first waiting on every row's flags
             for ti in range_constexpr(nt):
                 woa_tile(ti, s if ti == 0 else 0)
-            stamp(c, 10)
+            mark(c, 10)
             publish(c, c["ardy"], woa_t)
-    stamp(c, 3)
+    mark(c, 3)
     if const_expr(not early_wob):
         wops = wob_weights()
-    stamp(c, 11)
+    mark(c, 11)
     if const_expr(woa_spread):
         # this tile's wo_a units
         await_flags(c, c["ardy"], woa_tasks, lambda u: wob_tile * woa_tasks + u)
     else:
         await_flags(c, c["ardy"], woa_tasks, lambda u: u)
-    stamp(c, 12)
+    mark(c, 12)
     x8b = (
         c["x8b"],
         c["x8bs"],
@@ -824,7 +824,7 @@ def run_back(c, key, bid):
             c["xsl"],
             n,
         )
-        stamp(c, 14)
+        mark(c, 14)
         for k in range_constexpr(0, len(wob_ts), 2):
             k2 = min(k + 1, len(wob_ts) - 1)
             # an odd last task runs alone: its pair is itself, masked off
@@ -840,13 +840,13 @@ def run_back(c, key, bid):
                 n,
             )
             if const_expr(nt == 1 and k == 0):
-                stage_wob(*run, mark=True)
+                stage_wob(*run, stamp_end=True)
             else:
                 if wob_ts[k] < wob_tasks:
-                    stage_wob(*run, mark=k == 0)
-        stamp(c, 13)
+                    stage_wob(*run, stamp_end=k == 0)
+        mark(c, 13)
 
     for ti in range_constexpr(nt):
         if wob_tile == ti:
             wob_tile_run(ti)
-    stamp(c, 4)
+    mark(c, 4)

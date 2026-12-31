@@ -79,6 +79,7 @@ from sgl_amd_mono.common.plan import (
     key_tuple,
     pair_layout,
 )
+from sgl_amd_mono.common.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import Mailbox, sreg
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv, wfmt
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import COLS, HIDDEN, LDS_PAD, NA, ROWS
@@ -89,7 +90,6 @@ from sgl_amd_mono.kimi_k3.gfx950.stages.seam import (
     stage_mix,
     stage_slice,
 )
-from sgl_amd_mono.kimi_k3.gfx950.stamps import stamp, stamp_begin, stamp_flush
 from sgl_amd_mono.kimi_k3.gfx950.tag import step_tag
 
 SOURCES = kernel_sources(__name__)

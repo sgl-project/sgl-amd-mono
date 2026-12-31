@@ -31,7 +31,7 @@ from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.plan import kernel_sources, key_tuple
-from sgl_amd_mono.common.stamps import TL_POINTS, stamp, timeline_row
+from sgl_amd_mono.common.stamps import TL_POINTS, mark, stamp_begin, stamp_flush
 from sgl_amd_mono.common.sync import (
     Mailbox,
     preg,
@@ -320,6 +320,10 @@ def build_layer(key: LayerBuild):
         rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
         stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
 
+    @fx.struct
+    class TlLds:
+        v: fx.Array[fx.Int64, TL_POINTS, 16]
+
     keyed = key_tuple(key, SOURCES)
     fault_site = key.fault_site or None
     name = (
@@ -387,6 +391,8 @@ def build_layer(key: LayerBuild):
         alloc = fx.SharedAllocator()
         lds = alloc.allocate(Smem).peek()
         st_lds = alloc.allocate(StageLds)
+        tls = alloc.allocate(TlLds).peek().v.ptr if key.timeline else None
+        stamp_begin(key.timeline, tls, tid, TL_POINTS, mark0=False)
         mb = Mailbox(step_tag(epoch, layer))
         own = ld_ptr64(peers, rank)
         with guard.scope(
@@ -494,8 +500,8 @@ def build_layer(key: LayerBuild):
             for buf in BUFFERS:
                 c[buf] = scratch + fx.Int64(scr[buf][0])
             if const_expr(key.timeline):
-                c["tl"] = timeline_row(scratch, scr["tl"][0], bid)
-            stamp(c, 0)
+                c["tls"] = tls
+            mark(c, 0)
             if const_expr(key.swa_attn):
                 SWA.run_swa_attn(c)
                 c["args"]["core"] = c["corebuf"]
@@ -510,59 +516,59 @@ def build_layer(key: LayerBuild):
                 issued = B.o_issue(c)
                 rops = R.router_loads(c, bid - R0)
                 B.run_oproj(c, issued)
-                stamp(c, 17)
+                mark(c, 17)
                 B.wait_x(c)
-                stamp(c, 5)
+                mark(c, 5)
                 R.stage_router(c, bid - R0, rops)
-                stamp(c, 6)
+                mark(c, 6)
             if is_u:
                 issued = B.o_issue(c)
                 uops = SH.up_loads(c, bid - U0)
                 B.run_oproj(c, issued)
-                stamp(c, 17)
+                mark(c, 17)
                 B.wait_x(c)
-                stamp(c, 5)
+                mark(c, 5)
                 SH.stage_up(c, bid - U0, uops)
-                stamp(c, 6)
+                mark(c, 6)
             if ~(is_r | is_u):
                 B.run_oproj(c, B.o_issue(c))
-                stamp(c, 17)
-            stamp(c, 1)
+                mark(c, 17)
+            mark(c, 1)
             if bid < NRED:
                 B.stage_attn_boundary(c, bid)
-                stamp(c, 4)
+                mark(c, 4)
             if const_expr(upto >= STAGES.index("route")):
                 # ---- the route and routed experts start immediately without
                 # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
                 # shared_up); shared_down runs after run_down / stage_enorm so
                 # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
                 B.wait_x(c)
-                stamp(c, 7)
+                mark(c, 7)
                 R.local_route(c)
                 nu = R.load_union(c)
-                stamp(c, 8)
+                mark(c, 8)
                 if const_expr(upto >= STAGES.index("ug")):
                     E.run_ug(c, nu)
-                    stamp(c, 11)
+                    mark(c, 11)
                     if const_expr(upto == STAGES.index("ug")):
                         E.wait_ug(c, nu)
-                        stamp(c, 12)
+                        mark(c, 12)
                 if const_expr(upto >= STAGES.index("down")):
                     E.run_down(c, nu)
-                    stamp(c, 13)
+                    mark(c, 13)
                 if const_expr(upto >= STAGES.index("experts")):
                     dops = [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)]
                     E.stage_enorm(c)
-                    stamp(c, 14)
+                    mark(c, 14)
                     SH.wait_hs(c)
                     SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
-                    stamp(c, 9)
+                    mark(c, 9)
                     E.stage_combine(c)
-                    stamp(c, 15)
+                    mark(c, 15)
             if const_expr(upto >= STAGES.index("all")):
                 if bid < NRED:
                     B.stage_ffn_boundary(c, bid)
-                    stamp(c, 16)
+                    mark(c, 16)
                 # ---- the next layer's attention front (`front` != 0)
                 if front != 0:
                     if bid < NRED:
@@ -576,10 +582,19 @@ def build_layer(key: LayerBuild):
                             F.stage_gemv(c, bid - F.F0 + F.GEMV_CTAS, fops2)
                         else:
                             F.stage_gemv(c, bid - F.F0, fops)
-                        stamp(c, 20)
+                        mark(c, 20)
                     if (bid >= F.N0) & (bid < F.N0 + F.heads(tp)):
                         F.stage_head(c, bid - F.N0)
-                        stamp(c, 21)
+                        mark(c, 21)
+            if const_expr(key.timeline):
+                stamp_flush(
+                    True,
+                    tls,
+                    scratch + fx.Int64(scr["tl"][0]),
+                    tid,
+                    bid,
+                    TL_POINTS,
+                )
 
     @flyc.jit
     def launch(

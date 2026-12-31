@@ -73,6 +73,8 @@ import os
 
 import torch
 
+from sgl_amd_mono.common.hooks import check_enabled
+from sgl_amd_mono.common.hooks import fault_injection as _fault_injection
 from sgl_amd_mono.muse_spark.muse_tlx.config import DEFAULT_RETRIES
 from sgl_amd_mono.muse_spark.muse_tlx.setup import setup_phase
 
@@ -178,28 +180,24 @@ def sglang_reads_stored_experts() -> bool:
     return os.environ.get("SGLANG_TLX_MOE_A16W4", "0") == "1"
 
 
-CHECK = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
+CHECK = check_enabled()
 
 # SGLANG_AMD_MONO_FAULT_INJECT's one site in the TLX runner: the armed rank skips a launch
 FAULT_SKIP_LAUNCH = 1
 
 
 def fault_injection(rank: int) -> tuple[int, int] | None:
-    """This rank's test fault injection from ``SGLANG_AMD_MONO_FAULT_INJECT``
-    (``rank:site[:after]``): (site, after), or None. ``common/guard.fault_injection``'s
-    parse, repeated here because guard imports FlyDSL, which a TLX image may not have."""
-    spec = os.environ.get("SGLANG_AMD_MONO_FAULT_INJECT", "")
-    if not spec:
+    """Return ``(site, after)`` for ``rank``, refusing sites other than ``FAULT_SKIP_LAUNCH``."""
+    parsed = _fault_injection(rank)
+    if parsed is None:
         return None
-    r, site, after = (spec.split(":") + ["0", "0"])[:3]
-    if int(r) != rank:
-        return None
-    if int(site or 0) != FAULT_SKIP_LAUNCH:
+    site, after = parsed
+    if site != FAULT_SKIP_LAUNCH:
         raise ValueError(
-            f"SGLANG_AMD_MONO_FAULT_INJECT={spec}: the TLX runner's one site is "
+            f"SGLANG_AMD_MONO_FAULT_INJECT={rank}:{site}:{after}: the TLX runner's one site is "
             f"{FAULT_SKIP_LAUNCH} (skip a launch)"
         )
-    return int(site), int(after or 0)
+    return site, after
 
 
 def capturing() -> bool:
