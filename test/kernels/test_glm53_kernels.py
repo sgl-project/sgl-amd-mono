@@ -35,6 +35,7 @@ import time
 import unittest
 from pathlib import Path
 
+import psutil
 import torch
 from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
@@ -64,24 +65,62 @@ def _visible_gpus(count: int) -> list[str]:
     return [str(i) for i in range(count)]
 
 
+def _track_descendants(
+    proc: subprocess.Popen, tracked: dict[int, psutil.Process]
+) -> None:
+    """Record live child/descendant handles (bound by PID+create_time) while ``proc`` runs,
+    so separate-session elastic workers can still be reaped if ``proc`` exits abruptly."""
+    try:
+        children = psutil.Process(proc.pid).children(recursive=True)
+    except psutil.Error:
+        return
+    for child in children:
+        tracked.setdefault(child.pid, child)
+
+
+def _kill_tracked(tracked: dict[int, psutil.Process], wait_s: float = 5.0) -> None:
+    alive = []
+    for child in tracked.values():
+        try:
+            if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                child.kill()
+                alive.append(child)
+        except psutil.Error:
+            continue
+    if alive:
+        psutil.wait_procs(alive, timeout=wait_s)
+
+
 def _kill_proc_group_and_wait(proc: subprocess.Popen, wait_s: float = 5.0) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         try:
             os.killpg(proc.pid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             return
         time.sleep(0.05)
 
 
-def _stop_torchrun(proc: subprocess.Popen, *, terminate_timeout: float = 10.0) -> None:
-    """Terminate a live torchrun agent and its elastic worker tree before releasing GPUs."""
+def _stop_torchrun(
+    proc: subprocess.Popen,
+    tracked: dict[int, psutil.Process],
+    *,
+    terminate_timeout: float = 10.0,
+) -> None:
+    """Terminate a torchrun agent and any detached elastic workers before releasing GPUs."""
+    _track_descendants(proc, tracked)
     if proc.poll() is None:
         terminate_and_kill_process_tree(proc, terminate_timeout=terminate_timeout)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+    _kill_tracked(tracked)
     _kill_proc_group_and_wait(proc)
 
 
@@ -106,7 +145,17 @@ def _run_torchrun_batch(
     pending = [
         (i, tp, script, args, label) for i, (tp, script, args, label) in enumerate(jobs)
     ]
-    active: list[tuple[int, str, list[str], subprocess.Popen, object, float]] = []
+    active: list[
+        tuple[
+            int,
+            str,
+            list[str],
+            subprocess.Popen,
+            object,
+            float,
+            dict[int, psutil.Process],
+        ]
+    ] = []
     results: dict[int, tuple[str, int]] = {}
     base_env = {**os.environ, **(extra_env or {})}
     # Child processes receive explicit HIP_VISIBLE_DEVICES slices; drop inherited
@@ -141,7 +190,11 @@ def _run_torchrun_batch(
             if spool is not None:
                 spool.close()
             raise
-        active.append((idx, label, slice_gpus, proc, spool, time.monotonic() + timeout))
+        tracked: dict[int, psutil.Process] = {}
+        _track_descendants(proc, tracked)
+        active.append(
+            (idx, label, slice_gpus, proc, spool, time.monotonic() + timeout, tracked)
+        )
 
     try:
         while pending or active:
@@ -160,19 +213,22 @@ def _run_torchrun_batch(
             still_active = []
             finished_any = False
             now = time.monotonic()
-            for idx, label, slice_gpus, proc, spool, deadline in active:
+            for idx, label, slice_gpus, proc, spool, deadline, tracked in active:
+                _track_descendants(proc, tracked)
                 rc = proc.poll()
                 timed_out = False
                 if rc is None and now >= deadline:
-                    _stop_torchrun(proc, terminate_timeout=10.0)
+                    _stop_torchrun(proc, tracked, terminate_timeout=10.0)
                     rc = 124
                     timed_out = True
                 if rc is None:
-                    still_active.append((idx, label, slice_gpus, proc, spool, deadline))
+                    still_active.append(
+                        (idx, label, slice_gpus, proc, spool, deadline, tracked)
+                    )
                     continue
                 finished_any = True
                 if rc != 0 and not timed_out:
-                    _kill_proc_group_and_wait(proc)
+                    _stop_torchrun(proc, tracked, terminate_timeout=5.0)
                 free_gpus.extend(slice_gpus)
                 if spool is not None:
                     spool.seek(0)
@@ -186,8 +242,8 @@ def _run_torchrun_batch(
             if not finished_any and active:
                 time.sleep(0.2)
     finally:
-        for _, _, _, proc, spool, _ in active:
-            _stop_torchrun(proc, terminate_timeout=5.0)
+        for _, _, _, proc, spool, _, tracked in active:
+            _stop_torchrun(proc, tracked, terminate_timeout=5.0)
             if spool is not None:
                 spool.close()
 

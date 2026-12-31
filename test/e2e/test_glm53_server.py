@@ -348,10 +348,10 @@ class _MonokernelCheckDecode:
         stack = contextlib.ExitStack()
         try:
             cls.out = stack.enter_context(
-                tempfile.NamedTemporaryFile("w+b", suffix=".out")
+                tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".out")
             )
             cls.err = stack.enter_context(
-                tempfile.NamedTemporaryFile("w+b", suffix=".err")
+                tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".err")
             )
             cls.process = _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
@@ -476,8 +476,8 @@ class TestMonokernelCheck(CustomTestCase):
         numbers the draft decode steps from the last extend a launch ran, so after
         one that ran SGLang's forward they count on past the draft's steps."""
         with (
-            tempfile.NamedTemporaryFile("w+b", suffix=".out") as out,
-            tempfile.NamedTemporaryFile("w+b", suffix=".err") as err,
+            tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".out") as out,
+            tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".err") as err,
         ):
             process = _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
