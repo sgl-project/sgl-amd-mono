@@ -50,6 +50,7 @@ from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53.config import HF_CONFIG
 
 if TYPE_CHECKING:
+    from sglang.srt.arg_groups.fields.device import Device
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
@@ -271,7 +272,8 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
 
     if not key.tokens:
         return deadline_s
-    return min(max(deadline_s, 0.5 * get_device().watchdog_timeout), longest_s)
+    watchdog = cast("Device", get_device()).watchdog_timeout
+    return min(max(deadline_s, 0.5 * watchdog), longest_s)
 
 
 def _quant_reason(quant: dict) -> Optional[str]:
@@ -455,7 +457,7 @@ class _Built:
         self.lm, self.model = lm, lm.model
         self._layers, self.runtimes, self.heads = layers, runtimes, heads
         # per width, the guard blocks of its runtimes: a step advances them at once
-        self.epochs = epochs
+        self.epochs: dict = {} if epochs is None else epochs
         self.max_position = context_len - 1
         # the launch widths built, and the rows a step runs on them at most
         self.widths = tuple(sorted({w for w, _ in runtimes}))
@@ -540,7 +542,6 @@ class _Built:
             from sgl_amd_mono.glm53 import check
 
             check.tail(self.lm, h[:S], logits[:S], normed[:S])
-        assert self.epochs is not None
         self.epochs[W].advance()
         clear(forward_batch)
         return normed[:S], logits

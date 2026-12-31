@@ -307,7 +307,7 @@ def experts_reason(moe) -> Optional[str]:
     """Why the kernel cannot read this MoE's experts in place, or None."""
     experts = getattr(moe, "experts", None)
     w13 = getattr(experts, "w13_weight", None)
-    if experts is None or w13 is None:
+    if w13 is None:
         return "no fused experts (w13_weight)"
     if w13.dtype == torch.uint8:
         # MXFP4: AITER's (16, 16) bytes, e8m0_shuffle'd codes, gate | up apart

@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen3.8-Flash-Next model configuration constants."""
 
+NUM_HIDDEN_LAYERS = 48
+
 # Qwen3.8-Flash-Next's text config, which the kernel builds in
 # (amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 config.json, text_config)
 HF_CONFIG = {
     "hidden_size": 2560,
-    "num_hidden_layers": 48,
+    "num_hidden_layers": NUM_HIDDEN_LAYERS,
     "full_attention_interval": 4,
     "num_attention_heads": 24,
     "num_key_value_heads": 2,

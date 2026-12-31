@@ -699,7 +699,7 @@ def _build(model, hf_config, ctx) -> _Built:
     group = p.tp_group.cpu_group
     nbytes = blocks.peer_buffer_bytes() if wide_keys else k2.peer_buffer_bytes()
     peer = PeerBuffer(nbytes, group, rank, tp, device)
-    assert peer.bytes is not None
+    assert peer.bytes is not None, "PeerBuffer.bytes is None before close()"
     peer.bytes.zero_()
     torch.cuda.synchronize()
     torch.distributed.barrier(group=group)  # no peer writes before its owner zeroed

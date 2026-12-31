@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 from sglang.kernels.plugin_kernels.amd.spec import (
@@ -50,6 +50,7 @@ from sgl_amd_mono.qwen4_35b_a3b.config import (
     INDEXER_CONFIG,
     LAYER_PATTERN,
     MAX_CTX,
+    NUM_HIDDEN_LAYERS,
 )
 
 if TYPE_CHECKING:
@@ -102,7 +103,6 @@ SGLANG_READS = {
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "enable_hisparse",
-        "context_length",
     ),
     # NEXTN resolves to EAGLE
     "srt/arg_groups/speculative_hook.py": ('"EAGLE"', '"NEXTN"'),
@@ -247,7 +247,7 @@ def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
         if getattr(t, k, None) != v
     ]
     layer_types = list(getattr(t, "layer_types", None) or ())
-    pattern = list(LAYER_PATTERN) * (cast(int, HF_CONFIG["num_hidden_layers"]) // 4)
+    pattern = list(LAYER_PATTERN) * (NUM_HIDDEN_LAYERS // 4)
     if layer_types != pattern:
         reasons.append(
             "layer_types: the kernel runs 3 linear-attention layers, then a "
@@ -265,8 +265,7 @@ def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
             "reads a bf16 conv state and an f32 or bf16 SSM state"
         )
     reasons += _context_reason(
-        getattr(cfg, "context_length", None)
-        or getattr(t, "max_position_embeddings", None)  # fmt: skip
+        cfg.context_length or getattr(t, "max_position_embeddings", None)
     )
     if not _has_flydsl():
         reasons.append("needs FlyDSL")

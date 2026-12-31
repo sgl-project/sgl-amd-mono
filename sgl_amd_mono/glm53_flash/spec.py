@@ -51,6 +51,7 @@ from sgl_amd_mono.glm53_flash import wide, wide_spec
 from sgl_amd_mono.glm53_flash.config import checkpoint_reasons
 
 if TYPE_CHECKING:
+    from sglang.srt.arg_groups.fields.device import Device
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
         HybridLinearAttnBackend,
@@ -598,12 +599,14 @@ class _Built:
         start(forward_batch)
         S = plan.key.rows
         W = _width(S)
-        owed = None
-        for i in sorted(self._layers):
+        layer_ids = sorted(self._layers)
+        owed = self._layer(
+            self._layers[layer_ids[0]], plan, input_ids, positions, None, forward_batch
+        )
+        for i in layer_ids[1:]:
             owed = self._layer(
                 self._layers[i], plan, input_ids, positions, owed, forward_batch
             )
-        assert owed is not None
         logits = self.heads[W].launch(owed.x, owed.residual, owed.post, owed.comb)
         if self.check_layers and not torch.cuda.is_current_stream_capturing():
             check.tail(self.lm, self._own_logits, owed, logits, forward_batch, S)
@@ -680,13 +683,12 @@ class _Built:
             hidden = self.model.embed_tokens(input_ids[:S]) if L.i == 0 else streams
             ref = check.reference(L, positions, hidden, forward_batch, S, idx[:S])
         if L.kda:
-            self._bind_kda(L, backend.linear_attn_backend, V)
-            assert L.state is not None
-            out = op.launch(*ins, state=L.state, state_idx=idx, step=step)
+            state = self._bind_kda(L, backend.linear_attn_backend, V)
+            out = op.launch(*ins, state=state, state_idx=idx, step=step)
             # a verify step's states are committed after it, with their radix copy
             if V == 1:
                 backend.linear_attn_backend.track_mamba_state_decode(
-                    forward_batch, L.state.conv_state, L.state.rec_state, slots, L.i
+                    forward_batch, state.conv_state, state.rec_state, slots, L.i
                 )
         else:
             self._bind_dsa(L, V, op.rt.key.kv_fp8)
@@ -700,7 +702,7 @@ class _Built:
         return _Owed(*out)
 
     @staticmethod
-    def _bind_kda(L: _Layer, kda, verify: int) -> None:
+    def _bind_kda(L: _Layer, kda, verify: int):
         """The layer's KDA state, and with MTP (``verify`` rows a request) its
         verify scratch."""
         from sgl_amd_mono.glm53_flash.gfx950.runner import (
@@ -726,7 +728,7 @@ class _Built:
                 bound,
             )
         ):
-            return
+            return L.state
         P3, H, D = L.attn.conv_w.shape[0], L.attn.a_log.shape[0], 128
         if not (
             conv.dtype == torch.bfloat16
@@ -764,6 +766,7 @@ class _Built:
         L.state = FlashKdaState(
             conv_state=conv, rec_state=rec, inter_rec=ir, inter_conv=ic
         )
+        return L.state
 
     @staticmethod
     def _bind_dsa(L: _Layer, verify: int, kv_fp8: bool) -> None:
@@ -847,7 +850,8 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
 
     if not key.tokens:
         return deadline_s
-    return min(max(deadline_s, 0.5 * get_device().watchdog_timeout), longest_s)
+    watchdog = cast("Device", get_device()).watchdog_timeout
+    return min(max(deadline_s, 0.5 * watchdog), longest_s)
 
 
 def _build(model, hf_config, ctx) -> _Built:
