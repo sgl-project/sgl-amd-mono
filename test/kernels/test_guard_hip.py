@@ -1,5 +1,5 @@
-"""The HIP monokernel waits under a guard (RFC #43949), on one gfx950 GPU:
-a satisfied wait leaves the error words clean, a wait nobody satisfies stops
+"""The HIP monokernel waits under a guard (RFC #43949), on one gfx950 or gfx942
+GPU: a satisfied wait leaves the error words clean, a wait nobody satisfies stops
 at its deadline with the ``deadline`` word set, later waits stop at once and
 keep a ``peer`` word, the fault injection stalls the named site, and a failed
 wait stops the launch (it never runs on)."""
@@ -15,9 +15,12 @@ pytestmark = pytest.mark.skipif(
     not (
         torch.cuda.is_available()
         and torch.version.hip
-        and "gfx95" in torch.cuda.get_device_properties(0).gcnArchName
+        and any(
+            arch in torch.cuda.get_device_properties(0).gcnArchName
+            for arch in ("gfx95", "gfx942")
+        )
     ),
-    reason="needs a gfx950 GPU",
+    reason="needs a gfx950 or gfx942 GPU",
 )
 
 
@@ -191,7 +194,8 @@ def _compile_flags(npes: int) -> None:
 @pytest.mark.parametrize("npes", [2, 4, 8])
 def test_the_peer_flags_compile_at_every_tp_size(npes):
     """TP 8 is the width ``FLAG_WORDS`` allows, and a single system-scope load
-    that wide has no instruction on gfx950, so the read is split.
+    that wide has no instruction on gfx950, so the read is split. The split read
+    must compile on gfx942 as well, where this test runs too.
 
     Two things about this test. It fails by aborting the process, not by
     failing an assertion, because LLVM aborts when it cannot select a pattern.
