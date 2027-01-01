@@ -47,6 +47,7 @@ include = [
     "sgl_amd_mono/deepseek_v41/config.py",
     "sgl_amd_mono/ergo/spec.py",
     "sgl_amd_mono/glm53/config.py",
+    "sgl_amd_mono/glm53/gfx942/config.py",
     "sgl_amd_mono/glm53/gfx950/config.py",
     "sgl_amd_mono/glm53/spec.py",
     "sgl_amd_mono/glm53_flash/config.py",
