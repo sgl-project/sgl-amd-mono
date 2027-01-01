@@ -153,9 +153,12 @@ PINNED = {
     # SGLang #61552: the condition of the scale on the experts' output gains
     # "not _is_mlu"; on HIP it has the value it had. SGLang #54309: the condition
     # loses "or the experts' method is KTEPWrapperMethod" (KT's CPU experts, which
-    # scale their own sum now); without --kt-weight-path it has the value it had
+    # scale their own sum now); without --kt-weight-path it has the value it had.
+    # SGLang #61415: GLM-5's one-launch MoE front and striped shared slots, behind
+    # SGLANG_HIP_GLM5_MOE_FRONT and SGLANG_HIP_GLM5_SHARED_EP_FUSION, both off by
+    # default; with them off the method runs the statements it ran
     ("srt/models/deepseek_v2.py", "DeepseekV2MoE.forward_normal"): (
-        "3de55a9ba791649e|dcc015421930338e|8b0229e30fda227f",
+        "3de55a9ba791649e|dcc015421930338e|8b0229e30fda227f|81cb28c921cfeba5",
         "the post launch's FFN half (the router, the experts, a hash-routed layer's "
         "scale, then the ranks' sum)",
     ),
@@ -268,8 +271,10 @@ PINNED = {
         "the post launch's router: the rows up to which forward_gate's split-K "
         "router applies (the draft's FFN as well)",
     ),
+    # SGLang #63118: the CPU AMX branches move to the top, behind _is_cpu, and the CUDA
+    # branch's import moves to the module; on HIP the method runs the statements it ran
     ("srt/models/deepseek_v2.py", "MoEGate.forward"): (
-        "10552163574a1320",
+        "10552163574a1320|01b759ef48dfcf2a",
         "the post launch's router logits (the draft's FFN as well)",
     ),
     ("srt/models/deepseek_v2.py", "DeepseekV2MoE._finalize_normal_output"): (
