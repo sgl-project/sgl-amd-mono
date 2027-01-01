@@ -93,7 +93,8 @@ def _build(model: torch.nn.Module, hf_config: Any, ctx: BuildContext):
 
 
 # SGLang routes both models by these limits; test_qwen4_35b_a3b_spec checks they agree.
-# The Flash-Next spec class narrows the widths for a block-FP8 checkpoint.
+# The Flash-Next spec class narrows the widths to the server's own draft tokens a
+# request and, for a block-FP8 checkpoint, to its request limit.
 SPEC = q38._FlashNextMonoSpec(
     name="qwen4_exp_family",
     devices=q38.SPEC.devices,

@@ -166,6 +166,21 @@ MIX_RSTD_SLICE = MIX_KSPLIT - 1
 assert MIX_BRANCH_KSPLIT <= MIX_RSTD_SLICE
 
 
+def mix_branch(T: int, L: int, first_src: str, block_fp8: bool) -> bool:
+    """Whether a launch's mixers run the branch-aligned K split (one K slice a residual branch): MXFP4 at 4, 8 or
+    16 rows, and the target verify with 2 tokens a request also at 2 and 6 rows (1 or 3 requests), on the thread
+    geometry of mix_branch_rows(T) rows with the pad rows masked. The MTP draft keeps the 10 slices at 2 and 6 rows."""
+    if block_fp8:
+        return False
+    return T in (4, 8, 16) or (L == 2 and first_src != "mtp" and T in (2, 6))
+
+
+def mix_branch_rows(T: int) -> int:
+    """Rows of the branch split's thread geometry for T rows (T = 2, 6 run on that of 4, 8); its value matters
+    only where mix_branch holds, so T <= 16."""
+    return 4 if T <= 4 else (8 if T <= 8 else 16)
+
+
 def mix_down_tasks(branch):
     """Down tasks of a mix (branch: the branch-aligned K split)."""
     return MIX_BRANCH_DOWN_TASKS if branch else MIX_DOWN_TASKS

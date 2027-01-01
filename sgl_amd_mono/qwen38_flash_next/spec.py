@@ -3,7 +3,7 @@
 forward (RFC #43949).
 
 SGLang's runtime switches the model's forward at attach: a routed NEXTN verify
-step (4 tokens per request, one draft chain) runs ``_Built.forward`` here,
+step (4 or 2 tokens per request, one draft chain) runs ``_Built.forward`` here,
 which takes and returns what ``Qwen4ExpForConditionalGeneration.forward`` does.
 The whole model runs in 13 launches (``gfx950/runner.py``): layer 0 behind the
 prelude (the token embedding and the PLE n-gram history), layers 1-3 behind layer
@@ -62,10 +62,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_R = 8  # requests a launch takes at most (``gfx950/config.MAX_R``)
-TOKENS = 4  # rows a request: NEXTN's 3 draft steps + 1
+# the verify rows a request the launches serve (the kernels take R requests x L
+# rows): NEXTN's 3 steps and 4 draft tokens, or 1 step and 2. The served count is
+# the server's --speculative-num-draft-tokens
+TOKEN_CHOICES = (2, 4)
 TP = 1
-# the verify widths: whole requests of 4 rows, up to 8 (32 rows)
-WIDTHS = tuple(range(TOKENS, MAX_R * TOKENS + 1, TOKENS))
+
+
+def tokens() -> int:
+    """The verify rows a request of this server: its speculative draft tokens
+    (SGLang's admission refuses a count outside ``TOKEN_CHOICES``)."""
+    from sglang.srt.runtime_context import get_spec
+
+    return int(get_spec().speculative_num_draft_tokens)
+
+
+def _served_tokens() -> int | None:
+    """The draft tokens a request of the server being set up: from the arguments
+    SGLang is resolving (``handle_monokernel``), else from its published spec
+    config; None before either, or without speculative decoding."""
+    from sgl_amd_mono import resolving_config
+
+    cfg = resolving_config()
+    if cfg is None:
+        from sglang.srt.runtime_context import get_spec
+
+        try:
+            cfg = get_spec()
+        except ValueError:  # not published yet
+            return None
+    if cfg.speculative_algorithm is None or cfg.speculative_num_draft_tokens is None:
+        return None
+    return int(cfg.speculative_num_draft_tokens)
+
+
+# the verify widths of every served count: whole requests, up to 8; SPEC.widths()
+# keeps the server's own count's
+WIDTHS = tuple(sorted({r * t for t in TOKEN_CHOICES for r in range(1, MAX_R + 1)}))
 # the kernel's GDN SSM state dtypes (``gfx950/config.MonoBuild.ssm_bf16``)
 SSM_DTYPES = (torch.float32, torch.bfloat16)
 
@@ -77,6 +110,7 @@ SGLANG_READS = {
         "DeviceLimits",
         "Feature",
         "MonoSpec",
+        "MonoSpec.widths(isa)",
         "Numerics",
         "NumericsKind",
         "Requirements",
@@ -149,6 +183,7 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": (
         "get_parallel",
+        "get_spec",
         "process_model_config",
         '"tp_size"',
         '"pp_size"',
@@ -259,7 +294,9 @@ def _serving_max_reqs(hf_config) -> int:
 
 
 class _FlashNextMonoSpec(MonoSpec, frozen=True):
-    """Keep the wider stock graphs while routing only the checkpoint's faster widths."""
+    """Keep the wider stock graphs while routing only the checkpoint's faster widths:
+    whole requests of the server's own draft tokens (as ``kimi_k3``'s spec does), up
+    to the checkpoint's request limit."""
 
     def widths(self, isa: str) -> tuple[int, ...]:
         from sglang.srt.runtime_context import process_model_config
@@ -274,8 +311,14 @@ class _FlashNextMonoSpec(MonoSpec, frozen=True):
                 model_config = process_model_config()
             except ValueError:  # no published config outside a server
                 model_config = None
-        max_rows = _serving_max_reqs(getattr(model_config, "hf_config", None)) * TOKENS
-        return tuple(w for w in super().widths(isa) if w <= max_rows)
+        max_reqs = _serving_max_reqs(getattr(model_config, "hf_config", None))
+        L = _served_tokens()
+        counts = TOKEN_CHOICES if L is None else (L,)
+        return tuple(
+            w
+            for w in super().widths(isa)
+            if any(w % t == 0 and w <= max_reqs * t for t in counts)
+        )
 
 
 def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
@@ -380,17 +423,11 @@ class _Built:
         *_,
         **__,
     ):
-        """``Qwen4ExpForConditionalGeneration.forward`` for a routed verify step."""
-        lm, key = self.lm, plan.key
-        if (
-            key.forward_mode != "target_verify"
-            or key.tokens_per_request != TOKENS
-            or key.batch_size > MAX_R
-        ):
-            # an eager step the launches do not take: SGLang's forward
-            return type(lm).forward(
-                lm, input_ids, positions, forward_batch, get_embedding, pp_proxy_tensors
-            )
+        """``Qwen4ExpForConditionalGeneration.forward`` for a routed verify step:
+        SGLang routes only the keys of ``SPEC.widths()`` (through the Qwen4-Exp
+        family spec), the server's own draft tokens a request, up to the
+        checkpoint's request limit (``_serving_max_reqs``)."""
+        lm = self.lm
         checking = self.check and not torch.cuda.is_current_stream_capturing()
         ref = None
         if checking:
@@ -436,6 +473,7 @@ def _build(model, hf_config, ctx) -> _Built:
     final = weights.mixer_views(m.hyper_connection_mixer, ctx.copies, params)
     ngram = weights.ngram_views(m.layers[1].ple, ctx.copies, params)
     rope = m.layers[3].rotary_emb
+    L = tokens()
     runner = VerifyRunner(
         kinds=kinds,
         layers=layers,
@@ -444,7 +482,7 @@ def _build(model, hf_config, ctx) -> _Built:
         embed_w=m.embed_tokens.weight,
         # SGLang's bf16 cast of its RoPE table, kept while the table is
         cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
-        ntok=TOKENS,
+        ntok=L,
         max_reqs=_serving_max_reqs(hf_config),
         eos_token_id=int(t.eos_token_id),
         device=m.embed_tokens.weight.device,
@@ -465,7 +503,7 @@ def _build(model, hf_config, ctx) -> _Built:
         "of %s compiles at its first forward (minutes on a cold FlyDSL cache)",
         "block-FP8" if block_fp8 else "MXFP4",
         len(runner.plans),
-        sorted(w // TOKENS for w in ctx.widths),
+        sorted(w // L for w in ctx.widths),
     )
     return built
 
@@ -485,11 +523,12 @@ SPEC = _FlashNextMonoSpec(
         attention_backends=frozenset({"triton", "aiter"}),
         server_args={
             # NEXTN (SGLang resolves it to EAGLE): verify steps of one draft chain
-            # of 3 steps, 4 rows a request
+            # of 3 steps, 4 rows a request, or 1 step, 2 rows a request (SGLang
+            # sets the draft tokens to steps + 1 at topk 1)
             "speculative_algorithm": frozenset({"EAGLE"}),
             "speculative_eagle_topk": frozenset({1}),
-            "speculative_num_steps": frozenset({3}),
-            "speculative_num_draft_tokens": frozenset({4}),
+            "speculative_num_steps": frozenset(t - 1 for t in TOKEN_CHOICES),
+            "speculative_num_draft_tokens": frozenset(TOKEN_CHOICES),
             # the launches read the committed GDN state and write every draft
             # token's state to the verify scratch; ReplaySSM keeps neither
             "enable_linear_replayssm": frozenset({False}),

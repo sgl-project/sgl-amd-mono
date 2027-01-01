@@ -249,10 +249,11 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
     # (issued before the activation is staged)
     A8_BATCH = 12 if QB or NT > 16 else POLL_MAX
     G8_PD = 2 if QB else 1
-    # branch-aligned mixer K split: 4 K slices, one 2560-wide slice a residual branch, rstd applied after the GEMV
-    # (T in 4, 8, 16: a thread's quads lie in one row). Other T keep the 10 slices of 1024 (T = 32: a [32][2560]
-    # Hn tile would need the whole LDS).
-    MIX_BRANCH = not block_fp8 and NT in (4, 8, 16)
+    # branch-aligned mixer K split (layout.mix_branch): 4 K slices, one 2560-wide slice a residual branch, rstd
+    # applied after the GEMV, on a thread geometry of NT_BR rows (a thread's quads lie in one row). Other T keep the
+    # 10 slices of 1024 (T = 32: a [32][2560] Hn tile would need the whole LDS).
+    MIX_BRANCH = LY.mix_branch(NT, L, first_src, block_fp8)
+    NT_BR = LY.mix_branch_rows(NT)
     S_HNS = act_stride(2560 if MIX_BRANCH else 1024)  # [S][slice] Hn K-slice of a mix
     S_TACT = act_stride(HC_LOWRANK)  # [S][320]
     SG = LY.dn_sg(NT)  # expert slots per down K-group
@@ -1055,14 +1056,23 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                 NQ = SLICE_Q * NT
                 NIQ = (NQ + THREADS - 1) // THREADS
                 hitems = []
-                # BR: a thread's quads all lie in row bt (THREADS / T threads a row, whole waves)
-                TPT = THREADS // NT
+                # BR: a thread's quads all lie in row bt (THREADS / NT_BR threads a row, whole waves). At T = 2, 6
+                # the threads of the pad rows [T, NT_BR) take row T - 1 (mailbox polls masked by btok and read 0; a
+                # global source is re-read) and store no Hn
+                TPT = THREADS // (NT_BR if BR else NT)
                 # wave partials of a row (T = 16: half a wave a row, one partial)
                 WPT = max(TPT // 64, 1)
+                btok = None
                 if const_expr(BR):
                     assert (TPT % 64 == 0 or TPT == 32) and SLICE_Q % TPT == 0
+                    # pad rows only with whole waves a row: a pad wave's sum-of-squares partial lands in its own
+                    # MIX_OUTS slot, past the slots br_rstd reads
+                    assert NT_BR == NT or TPT % 64 == 0
                     NIQ = SLICE_Q // TPT
                     bt = tid // TPT
+                    if const_expr(NT_BR != NT):
+                        btok = bt < NT
+                        bt = fx.min(bt, NT - 1)
                     hitems = [(bt, tid % TPT + TPT * i) for i in range(NIQ)]
                 for i in range_constexpr(0 if BR else NIQ):
                     # affine in i: the poll addresses share base registers
@@ -1166,6 +1176,7 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                     for g_ in poll(
                                         [
                                             (src[1], t * (HC_DIM // 2) + q * 2, 2)
+                                            + (() if btok is None else (btok,))
                                             for t, q in br_specs
                                         ]
                                     )
@@ -1191,16 +1202,29 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
                                     bf_round(hq[e] * (fx.Float32(1.0) + wv[e]))
                                     for e in range(4)
                                 ]
-                                lds_st(
-                                    xs,
-                                    MIX_HNS + t * S_HNS + j * 2,
-                                    bf16_pair(o[0], o[1]),
-                                )
-                                lds_st(
-                                    xs,
-                                    MIX_HNS + t * S_HNS + j * 2 + 1,
-                                    bf16_pair(o[2], o[3]),
-                                )
+                                if const_expr(btok is None):
+                                    lds_st(
+                                        xs,
+                                        MIX_HNS + t * S_HNS + j * 2,
+                                        bf16_pair(o[0], o[1]),
+                                    )
+                                    lds_st(
+                                        xs,
+                                        MIX_HNS + t * S_HNS + j * 2 + 1,
+                                        bf16_pair(o[2], o[3]),
+                                    )
+                                else:
+                                    if btok:
+                                        lds_st(
+                                            xs,
+                                            MIX_HNS + t * S_HNS + j * 2,
+                                            bf16_pair(o[0], o[1]),
+                                        )
+                                        lds_st(
+                                            xs,
+                                            MIX_HNS + t * S_HNS + j * 2 + 1,
+                                            bf16_pair(o[2], o[3]),
+                                        )
                         if const_expr(TPT >= 64):
                             ws_ = wave_sum(sst)
                             if lane == 0:

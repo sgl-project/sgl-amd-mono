@@ -131,3 +131,18 @@ def test_pack_bf16_tiles_16_rows_by_64_k():
     assert torch.equal(tile[0, 1, 3], w.view(torch.int16)[3, 8:16])
     with pytest.raises(ValueError):
         packing.pack_bf16(torch.zeros(24, 64, dtype=torch.bfloat16))
+
+
+def test_mix_branch_widths():
+    """The branch-aligned mixer K split runs at 4, 8 and 16 rows, and in the target verify with
+    2 tokens a request also at 2 and 6 rows, on the 4 / 8 row thread geometry; the MTP draft
+    and block FP8 keep their widths."""
+
+    def widths(L, src, fp8=False):
+        return {t for t in range(1, 33) if LY.mix_branch(t, L, src, fp8)}
+
+    assert widths(2, "global") == widths(2, "embed") == {2, 4, 6, 8, 16}
+    assert widths(4, "global") == widths(1, "global") == {4, 8, 16}
+    assert widths(2, "mtp") == widths(1, "mtp") == {4, 8, 16}
+    assert widths(2, "global", fp8=True) == set()
+    assert [LY.mix_branch_rows(t) for t in (2, 4, 6, 8, 16)] == [4, 4, 8, 8, 16]

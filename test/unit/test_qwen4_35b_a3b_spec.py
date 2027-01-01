@@ -117,8 +117,21 @@ def test_the_build_names_the_spec_it_selects(monkeypatch, caplog):
 
 
 def test_sglang_routes_both_models_by_the_same_limits():
-    # SGLang reads the widths, TP sizes and grid of the registered family spec
-    assert family.SPEC.devices == a3b.SPEC.devices
+    # SGLang reads the widths, TP sizes and grid of the registered family spec; at
+    # the 4 draft tokens a request Qwen4-35B-A3B serves, its widths are A3B's
+    spec = SimpleNamespace(
+        speculative_algorithm="EAGLE", speculative_num_draft_tokens=4
+    )
+    with mock.patch("sglang.srt.runtime_context.get_spec", return_value=spec):
+        assert family.SPEC.widths("gfx950") == a3b.SPEC.widths("gfx950")
+    # while SGLang resolves the server's arguments too
+    with mock.patch.object(sgl_amd_mono, "resolving_config", return_value=spec):
+        assert family.SPEC.widths("gfx950") == a3b.SPEC.widths("gfx950")
+    ours, a3bs = family.SPEC.devices["gfx950"], a3b.SPEC.devices["gfx950"]
+    assert (ours.tp_sizes, ours.resident_blocks) == (
+        a3bs.tp_sizes,
+        a3bs.resident_blocks,
+    )
     assert a3b.SPEC.widths("gfx950") == (4, 8, 12, 16, 20, 24, 28, 32)
     assert a3b.SPEC.api_version == registry.MONOKERNEL_API_VERSION
     assert registry.Feature.SPECULATIVE_DECODING in family.SPEC.features
