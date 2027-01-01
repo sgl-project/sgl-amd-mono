@@ -21,9 +21,7 @@ from types import SimpleNamespace
 import requests
 from e2e_utils import SKIP_PR_FAST
 from qwen38_flash_next_server import ARGS, ENV, FP8_MODEL, MODEL
-from sglang.test.kl_test_utils import (
-    test_input_output_logprobs_match_helper as assert_logprobs_match,
-)
+from sglang.test.kl_test_utils import compare_kl_divergence, get_input_ids
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
@@ -47,6 +45,11 @@ ACCEPT_LENGTH_BOUND = 2.8
 # Decode against prefill on 8 LongBench-v2 prompts, mean KL over 5 runs (2 servers a
 # path): 0.049 to 0.076 on the normal path, 0.036 to 0.070 with the monokernel
 KL_BOUND = 0.1
+# The normal path's prefill does not repeat on this checkpoint: scoring the same tokens
+# twice differs as much as decode against prefill does, and a prompt now and then scores
+# 0.4 to 1.2 with the monokernels on or off. Such a prompt alone can put one batch of 8
+# over the bound, so the bound is on the average of 4 batches.
+KL_ROUNDS = 4
 PASSKEY_FILLER = (
     "The grass is green. The sky is blue. The sun is yellow. Here we go. There and "
     "back again. A quiet river runs through the old valley, and the farmers count "
@@ -68,6 +71,31 @@ def _launch(extra_env=None, extra_args=(), log=None):
 
 def _logs(files) -> str:
     return "".join(Path(f.name).read_text() for f in files)
+
+
+def _generate(ids, count):
+    """Greedy /generate of ``ids`` from an empty cache: ``count`` new tokens with their
+    logprobs, or with 0 the prompts' own logprobs."""
+    requests.post(
+        DEFAULT_URL_FOR_TEST + "/flush_cache", params={"timeout": 30}, timeout=40
+    ).raise_for_status()
+    response = requests.post(
+        DEFAULT_URL_FOR_TEST + "/generate",
+        json={
+            "input_ids": ids,
+            "return_logprob": True,
+            "return_text_in_logprobs": False,
+            "logprob_start_len": -1 if count else 0,
+            "sampling_params": {
+                "temperature": 0.0,
+                "ignore_eos": True,
+                "max_new_tokens": count,
+            },
+        },
+        timeout=600,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 def _gsm8k(parallel: int, num_examples: int = 200):
@@ -142,14 +170,25 @@ class TestMonokernelVerify(CustomTestCase):
         self.assertGreater(accept, ACCEPT_LENGTH_BOUND)
 
     def test_c_covered_steps_match_prefill(self):
-        # one batch within the largest covered width: every verify step runs the
+        # batches within the largest covered width: every verify step runs the
         # launches, and the prefill that scores the tokens again is the normal path
-        assert_logprobs_match(
-            DEFAULT_URL_FOR_TEST,
-            {MODEL: {"kl_div": KL_BOUND}},
-            MODEL,
-            max_samples=MONO_MAX_R,
-            max_new_tokens=256,
+        prompts = get_input_ids(MODEL)[:MONO_MAX_R]
+        inputs, outputs = [], []
+        for _ in range(KL_ROUNDS):
+            decoded = _generate(prompts, 256)
+            replay = _generate(
+                [p + r["output_ids"] for p, r in zip(prompts, decoded)], 0
+            )
+            for r, t in zip(decoded, replay):
+                q = [x[0] for x in r["meta_info"]["output_token_logprobs"]]
+                z = t["meta_info"]["input_token_logprobs"][-len(q) :]
+                self.assertEqual(len(q), 256)
+                self.assertEqual([x[1] for x in z], r["output_ids"])
+                inputs.append([x[0] for x in z])
+                outputs.append(q)
+        self.assertEqual(len(inputs), KL_ROUNDS * MONO_MAX_R)
+        compare_kl_divergence(
+            inputs, outputs, {MODEL: {"kl_div": KL_BOUND}}, MODEL, "decode vs prefill"
         )
 
     @SKIP_PR_FAST
