@@ -4,6 +4,7 @@
 The CI accuracy job pairs all GSM8K questions with the same server without the flag.
 """
 
+import itertools
 import os
 import tempfile
 from pathlib import Path
@@ -23,6 +24,11 @@ QUESTIONS = (
     "Write a guide to the water cycle for a class of ten year olds, including an experiment with a glass jar.",
     "Prove that a directed acyclic graph has a topological order and implement the algorithm in Python.",
 )
+# One prompt of 256 tokens scores 0.003 to 0.10 with the monokernels on or off (mean
+# 0.014 on and 0.015 off, 144 each), so the bound holds for an average, not for one prompt:
+# every batch size averages 12 prompts or more.
+KL_BOUND = 0.03
+KL_ROUNDS = 6
 
 
 def _generate(ids, count):
@@ -93,13 +99,15 @@ class TestErgoServer(CustomTestCase):
             )
             response.raise_for_status()
             prompts.append(response.json()["tokens"])
-        for bs in (1, 2, 3, 1):
-            ids = prompts[:bs]
+        # batch size -> the prefill's and the decode's logprobs of each prompt
+        scored = {1: ([], []), 2: ([], []), 3: ([], [])}
+        for first, bs in itertools.product(range(KL_ROUNDS), (1, 2, 3, 1)):
+            ids = [prompts[(first + i) % len(prompts)] for i in range(bs)]
             decoded = _generate(ids, 256)
             self.assertEqual(len(decoded), bs)
             replay = _generate([p + r["output_ids"] for p, r in zip(ids, decoded)], 0)
             self.assertEqual(len(replay), bs)
-            inputs, outputs = [], []
+            inputs, outputs = scored[bs]
             for r, t in zip(decoded, replay):
                 mi = r["meta_info"]
                 self.assertGreater(mi["spec_verify_ct"], 0)
@@ -111,6 +119,8 @@ class TestErgoServer(CustomTestCase):
                 self.assertEqual([x[1] for x in q], r["output_ids"])
                 inputs.append([x[0] for x in z])
                 outputs.append([x[0] for x in q])
-            compare_kl_divergence(
-                inputs, outputs, {MODEL: {"kl_div": 0.03}}, MODEL, f"batch {bs}"
-            )
+        for bs, (inputs, outputs) in scored.items():
+            with self.subTest(bs=bs):
+                compare_kl_divergence(
+                    inputs, outputs, {MODEL: {"kl_div": KL_BOUND}}, MODEL, f"batch {bs}"
+                )
