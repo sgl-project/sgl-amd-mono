@@ -434,6 +434,42 @@ MODELS = {
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
     },
+    # The same package's gfx942 launches: MI300X at TP4 with expert parallel across
+    # the cards, the block-FP8 checkpoint, MTP verify steps of 6 rows a request. A
+    # step is mixed there: the 11 sparse-attention layers (3, 7, ..., 43) run SGLang's
+    # own layers between the launches.
+    "glm53_flash_mi300x": {
+        "name": "GLM-5.3-Flash (MI300X)",
+        # Not in the PR test: the CI nodes are MI355X and serve none of it, and a
+        # change to the package runs glm53_flash. The weekly run (Saturdays) and a
+        # dispatch with models=glm53_flash_mi300x run it: of its kernel tests, the
+        # card-less gfx942 compile (the on-card ones skip on the MI355X nodes and are
+        # run by hand on MI300X); its unit tests run in `common`
+        "pr": False,
+        "weekly": True,
+        "packages": ["glm53_flash"],
+        "archs": [
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        ],
+        "tp": 4,
+        # the launches cover MI300X only; the CI nodes are MI355X
+        "gpus": ["mi300x"],
+        "paths": {},
+        "kernel_tests": [
+            "test/kernels/test_glm53_flash_gfx942_compile.py",
+            "test/kernels/test_glm53_flash_gfx942_kernels.py",
+            # the gfx942 forms of the shared helpers, on one MI300X card
+            "test/kernels/test_common_gfx942.py",
+        ],
+        # InferenceX's MI300X recipe (test/e2e/glm53_flash_mi300x_server.py); run by
+        # hand on MI300X, as the kernel tests are
+        "e2e_tests": ["test/e2e/test_glm53_flash_mi300x_server.py"],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
+    },
     "kimi_k3": {
         "name": "Kimi-K3",
         # Deprecated on InferenceX (Kimi-K3.1-Pro replaced it): not in the PR test
@@ -564,6 +600,45 @@ MODELS = {
             "test/kernels/test_minimax_m31_vocab_gather.py",
         ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
+    },
+    # The same package's gfx942 launches: MI300X at TP4, the Quark MXFP4 export,
+    # DSpark verify steps of 8 rows a request (one to four requests) and the DSpark
+    # draft's steps of 7.
+    "minimax_m31_mi300x": {
+        "name": "MiniMax-M3.1-Flash (MI300X)",
+        # Not in the PR test: the CI nodes are MI355X and serve none of it, and a
+        # change to the package runs minimax_m31. The weekly run (Saturdays) and a
+        # dispatch with models=minimax_m31_mi300x run it: of its kernel tests, the
+        # two card-less ones, of the checks' verdict rules and of their guard bytes
+        # (the on-card ones skip on the MI355X nodes and are run by hand on MI300X);
+        # its unit tests run in `common`
+        "pr": False,
+        "weekly": True,
+        "packages": ["minimax_m31"],
+        "archs": [
+            "MiniMaxM3SparseForConditionalGeneration",
+            "MiniMaxM3SparseForCausalLM",
+            "DSparkMiniMaxDraftModel",
+        ],
+        "tp": 4,
+        # the launches cover MI300X only; the CI nodes are MI355X
+        "gpus": ["mi300x"],
+        "paths": {},
+        "recipe": ("minimax_m31_mi300x_server", "ARGS"),
+        "kernel_tests": [
+            "test/kernels/test_minimax_m31_gfx942_judge.py",
+            "test/kernels/test_minimax_m31_gfx942_guard.py",
+            "test/kernels/test_minimax_m31_gfx942_draft.py",
+            "test/kernels/test_minimax_m31_gfx942_four.py",
+            "test/kernels/test_minimax_m31_gfx942_launches.py",
+        ],
+        # the TP4 low-latency cell of InferenceX's MI355X recipe, on MI300X
+        # (test/e2e/minimax_m31_mi300x_server.py); run by hand, as the kernel tests are
+        "e2e_tests": ["test/e2e/test_minimax_m31_mi300x_server.py"],
         "microbench": [],
         "evals": [],
         "concurrency": [],

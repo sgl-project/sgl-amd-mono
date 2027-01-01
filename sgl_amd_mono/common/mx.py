@@ -10,7 +10,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
 
-from sgl_amd_mono.common.ops import CM_NT
+from sgl_amd_mono.common.ops import CM_NT, not_on_gfx942
 
 FP8_MAX = 448.0
 # the f8f6f4 MFMA's operand formats (cbsz / blgp)
@@ -19,7 +19,9 @@ UNIT_SCALE = 127  # the E8M0 code of 1.0
 
 
 def clamp_fp8(v):
-    """``v`` clamped to the E4M3 range."""
+    """``v`` clamped to the E4M3 range. gfx942's FP8 is FNUZ, whose range is another
+    (``ops.FNUZ_MAX``): a gfx942 kernel that asks for this clamp is stopped."""
+    not_on_gfx942("E4M3 clamp (its FP8 is FNUZ)")
     return fx.max(fx.min(v, fx.Float32(FP8_MAX)), fx.Float32(-FP8_MAX))
 
 
@@ -55,6 +57,7 @@ def e8m0_even(amax):
 def fp4x2(a, b, code):
     """The E2M1 byte of f32 ``a`` (low nibble) and ``b`` over the E8M0 scale ``code``,
     rounded to nearest even and saturating, as AITER's MXFP4 quants round."""
+    not_on_gfx942("FP4 conversion (v_cvt_scalef32_pk_fp4_f32)")
     pair = rocdl.cvt_scalef32_pk_fp4_f32(
         T.i32,
         as_ir_value(fx.Int32(0)),
@@ -87,7 +90,9 @@ def fp4_tile_load(r_w, base, rg, k, st, at):
 
 
 def mfma_scaled(a, b, c, sa, sb, a_fmt=FP8, b_fmt=FP8, sa_byte=0, sb_byte=0):
-    """One 16x16x128 scaled MFMA (gfx950 f8f6f4)."""
+    """One 16x16x128 scaled MFMA (gfx950 f8f6f4). gfx942 has none: an FP8 x FP8
+    product without scales is ``ops.mfma_fp8_k128`` there."""
+    not_on_gfx942("scaled MFMA (v_mfma_scale_f32_16x16x128_f8f6f4)")
     return fx.Vector(
         rocdl.mfma_scale_f32_16x16x128_f8f6f4(
             T.vec(4, T.f32), [a, b, c, a_fmt, b_fmt, sa_byte, sa, sb_byte, sb]
