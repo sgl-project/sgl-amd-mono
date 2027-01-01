@@ -69,6 +69,31 @@ def scratch_layout(tokens: int) -> dict[str, tuple[int, int]]:
     return pair_layout(pairs.items())
 
 
+def k1_lds(tokens: int):
+    """K1's seam LDS: the reductions, a slice's rows and its projections."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+
+    return SeamLds
+
+
+def ffn_lds(tokens: int):
+    """The FFN seam's LDS: K1's and the owed post-mix rows a slice folds in (``pend_lds``)."""
+
+    @fx.struct
+    class SeamLds:
+        red: fx.Array[fx.Float32, WAVES * 2 * 64 * 4, 16]
+        rl: fx.Array[fx.Float32, tokens * KT, 16]
+        fl: fx.Array[fx.Float32, MIX * KT, 16]
+        pl: fx.Array[fx.Float32, tokens * COLS, 16]
+
+    return SeamLds
+
+
 def attn_peer_bytes(tokens: int, tp: int) -> int:
     """ATTN: ``[source rank][token][hidden / 2]`` bf16 pairs."""
     return tp * tokens * HIDDEN // 2 * 8
