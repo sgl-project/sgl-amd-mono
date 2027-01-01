@@ -1,6 +1,7 @@
 """The Qwen3.8-Flash-Next server the serving tests launch: one MI355X, TP1,
 NEXTN with 3 draft steps (verify steps of 4 rows a request, 8 requests at the
-largest width: 32 rows).
+largest width: 32 rows), or with 1 step and 2 draft tokens (``ARGS_ONE_STEP``: 2
+rows a request, 16 rows at 8 requests).
 
 The default is the Quark MXFP4 checkpoint. Set QWEN38_FLASH_NEXT_FP8_MODEL_PATH
 to run the same tests against the native FP8 checkpoint."""
@@ -39,3 +40,10 @@ ARGS = [
 ]
 if FP8_MODEL:
     ARGS += ["--moe-runner-backend", "aiter", "--kv-cache-dtype", "bfloat16"]
+# NEXTN with 1 step and 2 draft tokens
+ARGS_ONE_STEP = list(ARGS)
+for flag, value in (
+    ("--speculative-num-steps", "1"),
+    ("--speculative-num-draft-tokens", "2"),
+):
+    ARGS_ONE_STEP[ARGS_ONE_STEP.index(flag) + 1] = value

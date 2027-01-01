@@ -3,10 +3,11 @@ entries (the target and the MTP draft), the configurations it refuses before
 load, the layer views it refuses after load (meta tensors of the real shapes),
 the verify widths it serves on the NEXTN recipe, the draft steps the draft's
 wrapper routes to its launch (and the guards that keep every draft step of up to 8
-requests on it), its build keys and its fallback forward. SGLang checks the
-declared requirements, the same way for every spec."""
+requests on it) and its build keys. SGLang checks the declared requirements, the
+same way for every spec."""
 
 import inspect
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -96,8 +97,67 @@ def test_the_draft_spec_declares_the_drafts_own_backend():
     assert (
         not mtp.SPEC.requires.attention_backends & q38.SPEC.requires.attention_backends
     )
-    assert mtp._tokens_per_request(None) == q38.TOKENS
+    assert mtp._tokens_per_request(None) == 4
     assert registry.Feature.SPECULATIVE_DECODING in mtp.SPEC.features
+
+
+def _spec_args(steps=3, tokens=4):
+    return SimpleNamespace(
+        speculative_algorithm="EAGLE",
+        speculative_num_steps=steps,
+        speculative_num_draft_tokens=tokens,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _nextn_recipe():
+    """The server's speculative arguments: NEXTN, 3 steps, 4 draft tokens."""
+    with mock.patch("sglang.srt.runtime_context.get_spec", return_value=_spec_args()):
+        yield
+
+
+@pytest.mark.parametrize("steps,ntok", [(3, 4), (1, 2)], ids=["3 / 4", "1 / 2"])
+def test_the_verify_rows_follow_the_served_draft_tokens(steps, ntok):
+    with mock.patch(
+        "sglang.srt.runtime_context.get_spec", return_value=_spec_args(steps, ntok)
+    ):
+        assert q38.tokens() == ntok
+        assert mtp._tokens_per_request(None) == ntok
+        # only this count's widths: 1 to 8 requests of ntok rows
+        assert q38.SPEC.widths("gfx950") == tuple(range(ntok, 8 * ntok + 1, ntok))
+    assert len(_config_reasons(cfg=_replace(CFG, **vars(_spec_args(steps, ntok))))) == 0
+
+
+def _admission_reasons(**changes):
+    """The reasons SGLang's admission gives for these server arguments, as the
+    Qwen4-Exp family spec runs it for this checkpoint."""
+    try:
+        import sglang.srt.arg_groups.model_override_base as overrides
+        import sglang.srt.kernel_plugins.amd.binding as binding
+    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
+        import sglang.srt.arg_groups.overrides as overrides
+        import sglang.srt.monokernels.guards as binding
+    args = {arg: next(iter(ok)) for arg, ok in q38.SPEC.requires.server_args.items()}
+    cfg = SimpleNamespace(**{**args, **vars(_spec_args()), **changes})
+    with (
+        mock.patch.object(binding, "features_in_use", return_value=set()),
+        mock.patch.object(
+            overrides, "attention_backends_of", return_value=("aiter", "aiter")
+        ),
+        mock.patch.dict(os.environ, {"SGLANG_USE_AITER": "1"}),
+    ):
+        return family._requirement_reasons(q38.SPEC, cfg, VL)
+
+
+@pytest.mark.parametrize("ntok", [1, 3])
+def test_draft_tokens_the_launches_do_not_serve_are_refused(ntok):
+    # admission names both arguments, before the build reads tokens()
+    assert _admission_reasons() == []
+    assert _admission_reasons(**vars(_spec_args(1, 2))) == []
+    reasons = _admission_reasons(**vars(_spec_args(ntok - 1, ntok)))
+    assert len(reasons) == 2, reasons
+    assert "speculative_num_steps" in reasons[0] + reasons[1]
+    assert "speculative_num_draft_tokens" in reasons[0] + reasons[1]
 
 
 # ---------------------------------------------------------------- draft steps
@@ -115,7 +175,7 @@ def _qsa_steps(monkeypatch):
 class _DraftRunner:
     """A DraftRunner whose launch records the steps it took."""
 
-    L_ext, max_reqs = q38.TOKENS, q38.MAX_R
+    L_ext, max_reqs = 4, q38.MAX_R
     block_fp8 = False
 
     def __init__(self):
@@ -192,6 +252,19 @@ def _wrapped():
     lm, runner = _MtpLm(), _DraftRunner()
     mtp._route_draft_steps(lm, mtp._Draft(lm, runner))
     return lm, runner
+
+
+@pytest.mark.parametrize("L_ext", [4, 2])
+def test_a_draft_extend_is_taken_at_the_served_rows_a_request(L_ext):
+    from sgl_amd_mono.qwen38_flash_next.gfx950.runner import draft_eligible
+
+    def taken(mode, R, rows):
+        fb = _step(mode, R, rows)
+        return draft_eligible(fb, fb.spec_info.hidden_states, L_ext, q38.MAX_R)
+
+    assert taken("DRAFT_EXTEND_V2", 1, L_ext) and taken("DRAFT_EXTEND_V2", 8, 8 * L_ext)
+    assert not taken("DRAFT_EXTEND_V2", 2, 2 * (6 - L_ext))  # the other row count
+    assert taken("DECODE", 3, 3) and not taken("DECODE", 9, 9)
 
 
 def test_the_draft_wrapper_keeps_the_forward_signature():
@@ -329,7 +402,7 @@ def test_fp8_draft_routes_and_passes_shared_buffers(monkeypatch, shared):
     buffers = (state.indices, state.captured_len) if shared else None
     get_state = mock.Mock(return_value=state if shared else None)
     monkeypatch.setattr(mtp, "_mtp_sparse_indices", get_state)
-    for mode, tokens in (("DRAFT_EXTEND_V2", q38.TOKENS), ("DECODE", 1)):
+    for mode, tokens in (("DRAFT_EXTEND_V2", 4), ("DECODE", 1)):
         fb = _step(mode, R, R * tokens)
         lm.forward(fb.input_ids, "p", fb)
         assert runner.mtp_state == buffers
@@ -503,36 +576,68 @@ def test_the_ple_layer_is_one_reason():
 
 
 def test_the_recipe_routes_verify_batches_of_one_to_eight():
-    # NEXTN, 3 steps: 4 verify rows a request, the 4- to 32-row launches
-    assert q38.SPEC.widths("gfx950") == tuple(range(4, 33, 4))
+    # NEXTN, 3 steps: 4 verify rows a request, the 4- to 32-row launches; 1 step:
+    # 2 rows a request, the 2- to 16-row launches. At the build SGLang's spec config
+    # is published
     assert q38.SPEC.devices["gfx950"].tp_sizes == (1,)
-    assert covered_capture_sizes(
-        widths=q38.SPEC.widths("gfx950"), tokens_per_request=4, sizes=[1, 2, 4, 8]
-    ) == list(range(1, 9))
-    # above 8 requests the normal path, at the configured sizes
-    assert covered_capture_sizes(
-        widths=q38.SPEC.widths("gfx950"), tokens_per_request=4, sizes=[1, 2, 4, 16]
-    ) == [*range(1, 9), 16]
+    for steps, tokens in ((3, 4), (1, 2)):
+        with mock.patch(
+            "sglang.srt.runtime_context.get_spec",
+            return_value=_spec_args(steps, tokens),
+        ):
+            widths = q38.SPEC.widths("gfx950")
+        assert widths == tuple(range(tokens, 8 * tokens + 1, tokens))
+        assert covered_capture_sizes(
+            widths=widths, tokens_per_request=tokens, sizes=[1, 2, 4, 8]
+        ) == list(range(1, 9))
+        # above 8 requests the normal path, at the configured sizes
+        assert covered_capture_sizes(
+            widths=widths, tokens_per_request=tokens, sizes=[1, 2, 4, 16]
+        ) == [*range(1, 9), 16]
+    # while SGLang resolves the server's arguments (handle_monokernel aligns the
+    # capture sizes): the ones it resolves
+    with mock.patch.object(
+        sgl_amd_mono, "resolving_config", return_value=_spec_args(1, 2)
+    ):
+        assert q38.SPEC.widths("gfx950") == tuple(range(2, 17, 2))
+        # SGLang reads them off the family spec it registers
+        assert family.SPEC.widths("gfx950") == tuple(range(2, 17, 2))
+    # with neither (no server being set up): every served count's widths
+    with mock.patch(
+        "sglang.srt.runtime_context.get_spec",
+        side_effect=ValueError("config namespace 'spec' not published"),
+    ):
+        assert q38.SPEC.widths("gfx950") == tuple(
+            sorted({*range(2, 17, 2), *range(4, 33, 4)})
+        )
 
 
+@pytest.mark.parametrize("steps,ntok", [(3, 4), (1, 2)], ids=["3 / 4", "1 / 2"])
 @pytest.mark.parametrize("resolving", [True, False], ids=["resolve", "build"])
-def test_fp8_routes_narrow_verify_but_keeps_larger_stock_graphs(monkeypatch, resolving):
+def test_fp8_routes_narrow_verify_but_keeps_larger_stock_graphs(
+    monkeypatch, resolving, steps, ntok
+):
     from sglang.srt import runtime_context
 
     target = SimpleNamespace(hf_config=_replace(VL, quantization_config=FP8_QUANT))
-    cfg = SimpleNamespace(_model_config=target) if resolving else None
+    spec = _spec_args(steps, ntok)
+    cfg = SimpleNamespace(_model_config=target, **vars(spec)) if resolving else None
     monkeypatch.setattr(sgl_amd_mono, "resolving_config", lambda: cfg)
     monkeypatch.setattr(runtime_context, "process_model_config", lambda: target)
+    monkeypatch.setattr(runtime_context, "get_spec", lambda: spec)
 
+    # whole requests of the served draft tokens, up to the FP8 request limit: a
+    # 2-token server is not offered 3 or 4 requests (the kernel takes 2 on FP8)
     widths = q38.SPEC.widths("gfx950")
-    assert widths == tuple(range(4, 4 * q38.FP8_MAX_R + 1, 4))
+    assert widths == tuple(range(ntok, ntok * q38.FP8_MAX_R + 1, ntok))
+    assert max(widths) // ntok == q38.FP8_MAX_R
     # SGLang routes the family spec registered for the architecture
     assert family.SPEC.widths("gfx950") == widths
     assert covered_capture_sizes(
-        widths=widths, tokens_per_request=4, sizes=[1, 4, 8, 16]
+        widths=widths, tokens_per_request=ntok, sizes=[1, 4, 8, 16]
     ) == sorted({*range(1, q38.FP8_MAX_R + 1), 4, 8, 16})
     target.hf_config = VL
-    assert q38.SPEC.widths("gfx950") == q38.WIDTHS
+    assert q38.SPEC.widths("gfx950") == tuple(range(ntok, ntok * q38.MAX_R + 1, ntok))
 
 
 def test_the_requirements_are_declared_sglang_reads():
@@ -542,39 +647,19 @@ def test_the_requirements_are_declared_sglang_reads():
         reads["srt/arg_groups/fields/*.py"]
     )
     assert set(q38.SPEC.requires.env) <= set(reads["srt/environ.py"])
-    # NEXTN resolves to EAGLE; the kernel verifies 4 rows a request of one chain
+    # NEXTN resolves to EAGLE; the kernel verifies 4 or 2 rows a request of one chain
     args = q38.SPEC.requires.server_args
     assert args["speculative_algorithm"] == {"EAGLE"}
-    assert args["speculative_num_draft_tokens"] == {q38.TOKENS}
+    assert args["speculative_num_steps"] == {1, 3}
+    assert args["speculative_num_draft_tokens"] == set(q38.TOKEN_CHOICES)
     assert args["enable_linear_replayssm_spec"] == {False}
 
 
 class _Lm:
-    """A model whose own forward records that it ran."""
+    """The target model, as a routed verify step reads it."""
 
     def __init__(self):
-        self.model, self.ran = SimpleNamespace(), []
-
-    def forward(self, *args):
-        self.ran.append(args)
-        return "the model's forward"
-
-
-@pytest.mark.parametrize(
-    "key",
-    [
-        registry.ShapeKey("target_verify", batch_size=2, tokens_per_request=2),
-        registry.ShapeKey("target_verify", batch_size=9, tokens_per_request=4),
-        registry.ShapeKey("decode", batch_size=4, tokens_per_request=1),
-    ],
-    ids=["two tokens", "nine requests", "decode"],
-)
-def test_a_step_the_launches_do_not_take_runs_the_models_forward(key):
-    lm = _Lm()
-    built = q38._Built(lm, runner=None)
-    out = built.forward(registry.Plan(key=key), "ids", "positions", "batch")
-    assert out == "the model's forward"
-    assert lm.ran == [("ids", "positions", "batch", False, None)]
+        self.model = SimpleNamespace()
 
 
 @pytest.mark.parametrize("mrope", [True, False], ids=["mrope", "text positions"])

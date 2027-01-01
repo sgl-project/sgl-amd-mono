@@ -6,7 +6,9 @@ SGLang's shapes with random state, with an 8-slot and SGLang's 4-slot index-key
 ring (``RINGS``). Verify steps (prelude, PLE, middle, final-mixer
 launches, MRoPE positions) and both draft modes cover 1–8 MXFP4
 requests (1, 2, 4 and 8 in quick CI; 1 and 2 also deep in long contexts) and 1–2
-FP8 requests, with a padded verify case per format. Every step leaves the
+FP8 requests of 4 rows a request (``TOKENS``), with a padded verify case per format;
+at 2 rows a request (1 step / 2 draft tokens) the same batches (the smallest and
+largest in quick CI) and the padded verify case of each format. Every step leaves the
 error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's
 ring, its scratch rows), also from a CUDA graph, which replays an unpadded step
@@ -59,34 +61,49 @@ DEV = "cuda"
 RINGS = (8, 4)
 KINDS = ["qsa" if i % 4 == 3 else "gdn" for i in range(12)]
 EOS, VOCAB = 248044, 248320
-L, MAX_R = 4, 8  # verify rows a request (3 draft steps + 1), requests
+MAX_R = 8  # requests
+# verify rows a request: NEXTN 3 steps / 4 draft tokens and 1 step / 2 draft tokens
+TOKENS = (4, 2)
+L_MAX = max(TOKENS)
 # request r's context: every context % 4, past one 8192-block index segment, and a
 # step crossing the first segment boundary
 CONTEXTS = (60, 1203, 9000, 70001, 32766, 2048, 140003, 60)
 # request r's KV slots start at BASES[r]
-BASES = [64 + sum((c + L + 127) // 64 * 64 for c in CONTEXTS[:r]) for r in range(MAX_R)]
+BASES = [
+    64 + sum((c + L_MAX + 127) // 64 * 64 for c in CONTEXTS[:r]) for r in range(MAX_R)
+]
 
 
-def _requests(max_reqs):
+def _requests(max_reqs, L=4):
     if os.environ.get("MONO_CI_QUICK_KERNELS"):
+        if L != 4:  # 1 step / 2 draft tokens: the smallest and largest batch
+            return sorted({1, max_reqs})
         return (1, 2, 4, max_reqs) if max_reqs == MAX_R else (1, max_reqs)
     return range(1, max_reqs + 1)
 
 
 def _cases(verify):
-    for block_fp8, name, cap in (
-        (False, "mxfp4", MAX_R),
-        (True, "block-fp8", FP8_MAX_R),
-    ):
-        for r in _requests(cap):
-            args = (block_fp8, r, 0, 0) if verify else (block_fp8, r, 0)
-            yield pytest.param(*args, id=f"{name}-R={r}")
-        if verify:
-            yield pytest.param(block_fp8, cap - 1, 1, 0, id=f"{name}-R={cap - 1}+1 pad")
+    """(format and verify rows a request, requests, [pads,] first request) of each
+    case; the target and draft fixtures take the first indirectly."""
+    for L in TOKENS:
+        tag = "" if L == 4 else f"-L={L}"
+        for block_fp8, name, cap in (
+            (False, "mxfp4", MAX_R),
+            (True, "block-fp8", FP8_MAX_R),
+        ):
+            m = (block_fp8, L)
+            for r in _requests(cap, L):
+                args = (m, r, 0, 0) if verify else (m, r, 0)
+                yield pytest.param(*args, id=f"{name}{tag}-R={r}")
+            if verify:
+                yield pytest.param(
+                    m, cap - 1, 1, 0, id=f"{name}{tag}-R={cap - 1}+1 pad"
+                )
     # Long contexts spill the scores onto additional CTAs. A draft at 1203
     # also exercises the one-row launch completing an index-key group.
     for r, first in ((1, 6), (2, 3)) if verify else ((1, 1), (1, 6), (2, 3)):
-        args = (False, r, 0, first) if verify else (False, r, first)
+        m = (False, 4)
+        args = (m, r, 0, first) if verify else (m, r, first)
         yield pytest.param(*args, id=f"mxfp4-R={r}-ctx={CONTEXTS[first]}")
 
 
@@ -236,18 +253,18 @@ class Pools:
     slots BASES[r] + position; the verify scratch rows (request r owns row r) and the
     deduplicated intermediate conv window SGLang allocates on ROCm."""
 
-    def __init__(self, kinds, ring: int, seed: int = 0):
+    def __init__(self, kinds, L: int, ring: int, seed: int = 0):
         g = gen(seed)
         R = MAX_R
         self.ring = ring
         self.reqs = [2 * r + 3 for r in range(R)]
         n_req, n_slot, n_scr = max(self.reqs) + 2, 5 * R + 2, R + 1
-        off = BASES[-1] + (CONTEXTS[-1] + L + 127) // 64 * 64
-        stride = (max(CONTEXTS) + L + 64 + 255) // 256 * 256
+        off = BASES[-1] + (CONTEXTS[-1] + L_MAX + 127) // 64 * 64
+        stride = (max(CONTEXTS) + L_MAX + 64 + 255) // 256 * 256
         self.req_to_token = torch.zeros(n_req, stride, dtype=torch.int32, device=DEV)
         self.req_index_to_mamba_index_mapping = torch.zeros(n_req, dtype=torch.int32, device=DEV)  # fmt: skip
         for r, c in enumerate(CONTEXTS):
-            self.req_to_token[self.reqs[r], : c + L] = BASES[r] + torch.arange(c + L, device=DEV)  # fmt: skip
+            self.req_to_token[self.reqs[r], : c + L_MAX] = BASES[r] + torch.arange(c + L_MAX, device=DEV)  # fmt: skip
             self.req_index_to_mamba_index_mapping[self.reqs[r]] = 5 * R - 2 * r
 
         def rnd(*shape, scale=1.0):
@@ -341,7 +358,7 @@ class Pools:
 
 
 def step_batch(
-    R: int, rows: int = L, seed: int = 1, pads: int = 0, first: int = 0
+    R: int, rows: int, seed: int = 1, pads: int = 0, first: int = 0
 ) -> SimpleNamespace:
     """SGLang's forward batch fields of a step of the R requests from request ``first``
     on, ``rows`` rows each at their next positions, and ``pads`` pad requests as SGLang
@@ -355,7 +372,9 @@ def step_batch(
     reqs = [2 * r + 3 for r in own] + [0] * pads
     pos = torch.tensor(pos + pad, device=DEV)
     # the MRoPE positions [3, S]: a view of SGLang's [3, max tokens] graph buffer
-    mrope = torch.zeros(3, MAX_R * L, dtype=torch.int64, device=DEV)[:, : pos.numel()]
+    mrope = torch.zeros(3, MAX_R * L_MAX, dtype=torch.int64, device=DEV)[
+        :, : pos.numel()
+    ]
     return SimpleNamespace(
         first=first,
         batch_size=R + pads,
@@ -383,7 +402,7 @@ def ring(request) -> int:
 def target(request, ring):
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import VerifyRunner
 
-    block_fp8 = request.param
+    block_fp8, L = request.param
     max_reqs = FP8_MAX_R if block_fp8 else MAX_R
     g, layers, small = gen(0), {}, {}
     for i, kind in enumerate(KINDS):
@@ -401,9 +420,9 @@ def target(request, ring):
                           embed_w=embedding(), cos_sin=cos_sin, ntok=L, max_reqs=max_reqs,
                           eos_token_id=EOS, device=DEV, block_fp8=block_fp8)  # fmt: skip
     runner.set_deadline(30.0)
-    t = SimpleNamespace(ngram=ngram, runner=runner, pools=Pools(KINDS, ring))
+    t = SimpleNamespace(L=L, ngram=ngram, runner=runner, pools=Pools(KINDS, L, ring))
     t.pools.install()
-    steps = [step_batch(R) for R in _requests(max_reqs)]
+    steps = [step_batch(R, L) for R in _requests(max_reqs, L)]
     precompile(k for b in steps for k in runner.prepare_step(b, b.mrope_positions)[1])
     t.snap = t.pools.snapshot()
     t.blocks = {i: (_router(small[i]), layers[i]) for i in layers}
@@ -415,7 +434,7 @@ def target(request, ring):
 def draft(request, ring):
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
 
-    block_fp8 = request.param
+    block_fp8, L = request.param
     max_reqs = FP8_MAX_R if block_fp8 else MAX_R
     g = gen(1)
     lw = {f"layers.0.{k}": v for k, v in _small("qsa", False, g).items()}
@@ -427,9 +446,9 @@ def draft(request, ring):
                          ntok_extend=L, max_reqs=max_reqs, eos_token_id=EOS, device=DEV,
                          block_fp8=block_fp8)  # fmt: skip
     runner.set_deadline(30.0)
-    d = SimpleNamespace(runner=runner, pools=Pools(["qsa"], ring))
+    d = SimpleNamespace(L=L, runner=runner, pools=Pools(["qsa"], L, ring))
     d.pools.install()
-    steps = [step_batch(R, rows) for R in _requests(max_reqs) for rows in (L, 1)]
+    steps = [step_batch(R, rows) for R in _requests(max_reqs, L) for rows in (L, 1)]
     hs = torch.zeros(max_reqs * L, HC_DIM, dtype=torch.bfloat16, device=DEV)
     precompile(runner.prepare_step(b, hs[: b.input_ids.numel()])[1] for b in steps)
     d.snap = d.pools.snapshot()
@@ -582,7 +601,7 @@ def _run_step(m, b, run, check, pads: int = 0) -> None:
 def _check_prelude(t, b) -> None:
     """The n-gram embedding and context as ``Qwen4ExpNGramEmbedding`` computes them,
     bitwise."""
-    R, S = b.batch_size, b.batch_size * L
+    R, S = b.batch_size, b.input_ids.numel()
     pools, ngram = t.pools, t.ngram
     slots = pools.req_index_to_mamba_index_mapping[b.req_pool_indices].long()
     seq = torch.cat([pools.ngram_pool.context[slots], b.input_ids.view(R, -1)], 1)
@@ -701,7 +720,7 @@ def _check_moe(runner, key, tag: int, blocks: list) -> None:
     scope="module",
 )
 def test_verify_step(target, requests, pads, first):
-    b = step_batch(requests, seed=requests, pads=pads, first=first)
+    b = step_batch(requests, target.L, seed=requests, pads=pads, first=first)
     plans = target.runner.plans
 
     def check(key, tag):
@@ -714,11 +733,12 @@ def test_verify_step(target, requests, pads, first):
     _run_step(target, b, run, check, pads)
 
 
-@pytest.mark.parametrize("rows", [L, 1], ids=["extend", "decode"])
+@pytest.mark.parametrize("extend", [True, False], ids=["extend", "decode"])
 @pytest.mark.parametrize(
     "draft,requests,first", _cases(verify=False), indirect=["draft"], scope="module"
 )
-def test_draft_step(draft, requests, first, rows):
+def test_draft_step(draft, requests, first, extend):
+    rows = draft.L if extend else 1
     b = step_batch(requests, rows, seed=10 + requests, first=first)
     hs = torch.randn(requests * rows, HC_DIM, generator=gen(11), device=DEV).bfloat16()
 
@@ -728,7 +748,12 @@ def test_draft_step(draft, requests, first, rows):
     _run_step(draft, b, lambda: draft.runner.launch(b, hs), check)
 
 
-@pytest.mark.parametrize("draft", [True], indirect=True, ids=["block-fp8"])
+@pytest.mark.parametrize(
+    "draft",
+    [(True, L) for L in TOKENS],
+    indirect=True,
+    ids=[f"block-fp8-L={L}" for L in TOKENS],
+)
 @pytest.mark.parametrize("requests", [1, FP8_MAX_R])
 def test_draft_index_share(draft, requests):
     from sglang.srt.layers.attention.qsa.kernel import torch_expand_qsa_block_indices
@@ -737,7 +762,7 @@ def test_draft_index_share(draft, requests):
     )
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    pools, runner = draft.pools, draft.runner
+    pools, runner, L = draft.pools, draft.runner, draft.L
     pools.install()
     pools.restore(draft.snap)
     shared = QSAMTPSharedSparseIndices(
@@ -795,7 +820,7 @@ def test_draft_index_share(draft, requests):
 
 @pytest.mark.parametrize(
     "target,draft",
-    [(False, False), (True, True)],
+    [((False, 4), (False, 4)), ((True, 4), (True, 4))],
     indirect=True,
     ids=["mxfp4", "block-fp8"],
     scope="module",
@@ -810,7 +835,7 @@ def test_warm_launches_skip_the_jit(target, draft, monkeypatch):
         m.pools.restore(m.snap)
         return [t.clone() for t in m.runner.launch(b, hs)]
 
-    v1, v2 = step_batch(1, seed=1), step_batch(1, seed=2)
+    v1, v2 = step_batch(1, target.L, seed=1), step_batch(1, target.L, seed=2)
     d1, d2 = step_batch(1, rows=1, seed=3), step_batch(1, rows=1, seed=4)
     hs1 = torch.randn(1, HC_DIM, generator=gen(1), device=DEV).bfloat16()
     hs2 = torch.randn(1, HC_DIM, generator=gen(2), device=DEV).bfloat16()

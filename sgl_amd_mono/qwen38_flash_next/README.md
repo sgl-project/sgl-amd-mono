@@ -9,8 +9,8 @@ interface is the one of RFC sgl-project/sglang#43949.
 | | target verify (`spec.py`) | MTP draft (`draft.py`) |
 | --- | --- | --- |
 | model class | `Qwen4ExpForConditionalGeneration` | `Qwen4ExpForCausalLMMTP` |
-| SGLang step | NEXTN `TARGET_VERIFY`: topk 1, 3 draft steps, 4 draft tokens | `DRAFT_EXTEND_V2` and the draft `DECODE` steps |
-| rows | R requests x L = 4 tokens | extend: R x 4 rows; decode: R x 1 |
+| SGLang step | NEXTN `TARGET_VERIFY`: topk 1, 3 draft steps and 4 draft tokens, or 1 and 2 | `DRAFT_EXTEND_V2` and the draft `DECODE` steps |
+| rows | R requests x L = 4 or 2 tokens | extend: R x L rows; decode: R x 1 |
 | launches per step | 13 | 1 |
 | other steps | SGLang's forward | SGLang's forward |
 
@@ -235,7 +235,7 @@ One launch per draft step, same grid and mechanisms:
    lm_head only before the draft's graphs are captured, which read the copy by address; a share after a capture
    raises.
 
-Extend runs R x 4 rows, each decode step R x 1. Monokernel API 1 routes a draft model by the target's verify key,
+Extend runs R x L rows, each decode step R x 1. Monokernel API 1 routes a draft model by the target's verify key,
 which the draft never runs, so `draft.py` installs a wrapper in front of the draft model's forward at build. It
 decides by forward mode, batch size, row count and the hidden-state buffer (contiguous bf16 `[rows, 10240]`) only,
 so a captured CUDA graph replays the decision made at capture. It checks the draft's attention backend (`qsa`) once
@@ -299,7 +299,9 @@ a warmup builds are the ones its graph capture finds.
   cover the draft.
 - **E2E** (`test/e2e/test_qwen38_flash_next_server.py`): routing of every verify batch size and of the draft steps,
   GSM8K within and past the checkpoint's request limit with overall accept length, KL of decode against prefill,
-  a passkey deep in a ~126k-token prompt, check mode, and the guarded-wait fault path.
+  a passkey deep in a ~126k-token prompt, check mode, and the guarded-wait fault path; and a server with 1 step and
+  2 draft tokens: its startup widths, routing of every verify batch size and of the draft extend, KL of decode against
+  prefill, GSM8K at 4 and 16 requests.
   Set `QWEN38_FLASH_NEXT_FP8_MODEL_PATH` to the native FP8 checkpoint to use the AITER block-FP8 recipe.
 
 ## 9. Batch size
@@ -311,7 +313,7 @@ of a step grows with it. Stock is faster above 2 native FP8 requests and keeps i
 ## 10. Limitations
 
 - monokernel concurrency: up to 8 for MXFP4 and 2 for block FP8
-- NEXTN with topk = 1, 3 draft steps, 4 draft tokens
+- NEXTN with topk = 1, 3 draft steps and 4 draft tokens, or 1 step and 2 draft tokens
 - TP = 1
 - bf16 KV cache; `triton` or `aiter` attention backend
 - ReplaySSM disabled and full per-token GDN verify snapshots
