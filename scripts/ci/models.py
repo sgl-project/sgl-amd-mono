@@ -569,6 +569,26 @@ MODELS = {
         "concurrency": [],
         "gate_concurrency": [],
     },
+    "mistral_large4": {
+        "name": "Mistral Large 4 (MXFP4 experts)",
+        # SGLang's main cannot serve it yet: not in the PR test; its unit tests run
+        # in static-checks and common-runtime
+        "pr": False,
+        "blocked": "needs SGLang's Mistral Large 4 model (sgl-project/sglang#47271, #53101)",
+        "packages": ["mistral_large4"],
+        "archs": ["PixtralForConditionalGeneration"],
+        "tp": 8,
+        "paths": {
+            "MISTRAL_LARGE4_MODEL_PATH": "amd/Mistral-Large-4-1T-A52B-Quark-MXFP4"
+        },
+        "recipe": ("mistral_large4_server", "TP8_ARGS"),
+        "kernel_tests": [],
+        "e2e_tests": [],
+        "microbench": [],
+        "evals": [],
+        "concurrency": [],
+        "gate_concurrency": [],
+    },
     "qwen35_a17b_fp8": {
         "name": "Qwen3.5-397B-A17B (FP8)",
         # Deprecated on AgentX (replaced by Qwen3.8-Flash-Next): not in the PR test,

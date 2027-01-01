@@ -31,6 +31,7 @@ value.
 | Kimi-K3.1 | MI350X, MI355X | 8 | DSpark and DFLASH target verify | [kimi_k31](sgl_amd_mono/kimi_k31/spec.py) |
 | MiniMax-M3.1-Flash | MI350X | 4 | Decode and DSpark target verify (o_proj and the FFN of the sparse layers) | [minimax_m31](sgl_amd_mono/minimax_m31/spec.py) |
 | MiniMax-M3.1-Flash, full forward (`--model-forward-backend mono`) | MI350X | 4 | Prefill, decode, DSpark-7 target verify and draft | [below](#minimax-m31-flash-on-rocm) |
+| Mistral Large 4 (MXFP4 experts) | MI355X | 4; 8 | Decode of up to 4 rows (the 71 MoE layers); needs SGLang's Mistral Large 4 model (sgl-project/sglang#47271, #53101) | [mistral_large4](sgl_amd_mono/mistral_large4/README.md) |
 | Qwen3.5-397B-A17B-FP8 | MI355X | 4; 8 (MTP verify: 4) | Decode and MTP target verify | [qwen35_a17b](sgl_amd_mono/qwen35_a17b/README.md) |
 | Qwen3.8-2.4T-A95B (MXFP4) | MI355X | 8 | Decode and NEXTN target verify | [qwen38_a95b_mxfp4](sgl_amd_mono/qwen38_a95b_mxfp4/README.md) |
 | Qwen3.8-Flash-Next (MXFP4 or block FP8) | MI355X | 1 | NEXTN target verify and MTP draft | [qwen38_flash_next](sgl_amd_mono/qwen38_flash_next/README.md) |
