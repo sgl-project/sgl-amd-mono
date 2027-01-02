@@ -26,6 +26,7 @@ SGLANG_READS = {
         "state_layer_cache",
     ),
     "srt/layers/layer_boundary/residual/batch.py": (
+        "fold",
         "start",
         "take_output",
         "set_written",
@@ -121,6 +122,7 @@ def reference(L, positions, hidden_in, forward_batch, S: int, state_idx) -> dict
     """The normal layer's outputs on ``hidden_in`` (the written streams, or layer 0's
     embedded tokens); the caches are restored after."""
     from sglang.srt.layers.layer_boundary.residual.batch import (
+        fold,
         set_written,
         start,
         take_output,
@@ -148,7 +150,8 @@ def reference(L, positions, hidden_in, forward_batch, S: int, state_idx) -> dict
     finally:
         if hook is not None:
             hook.remove()
-    ref = {"streams": take_output(out, forward_batch).clone()}
+    # a layer may leave the write-back of its FFN output to the next layer's read
+    ref = {"streams": take_output(fold(out, forward_batch), forward_batch).clone()}
     if mlp_in:
         ref["mlp_in"] = mlp_in[0][:S]
     for name, (t, idx) in regions.items():
