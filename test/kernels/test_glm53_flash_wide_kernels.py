@@ -4,13 +4,15 @@ the request counts of the smallest, a middle and the largest MoE order, at TP4: 
 launch the server builds (a KDA layer's, on its own, on out-of-order state, window
 and ring rows with pad requests, and after a run's first layer
 (``--t1``: the previous MoE's all-reduce and mHC write-back); a DSA layer's seams
-before and after its attention) and a chain of launches eager and replayed in a HIP
-graph. Each script prints PASS or FAIL (``glm53_flash_wide/*.py`` say what each
-compares)."""
+before and after its attention), aiter's block-FP8 experts on the launch's sort, and a
+chain of launches eager and replayed in a HIP graph. Each script prints PASS or FAIL
+(``glm53_flash_wide/*.py`` say what each compares)."""
 
+import re
 import subprocess
 import sys
 import unittest
+import warnings
 from pathlib import Path
 
 import torch
@@ -32,7 +34,7 @@ def _gfx950_gpus() -> int:
 
 @unittest.skipIf(_gfx950_gpus() < wide.TP, f"needs {wide.TP} gfx950 GPUs")
 class TestMonoGlm53FlashWideKernels(CustomTestCase):
-    def _run(self, script: str, *args: str, tp: int = 1) -> None:
+    def _run(self, script: str, *args: str, tp: int = 1) -> str:
         cmd = [sys.executable]
         if tp > 1:
             cmd += [
@@ -48,6 +50,7 @@ class TestMonoGlm53FlashWideKernels(CustomTestCase):
         self.assertEqual(result.returncode, 0, f"{what}:\n{out[-4000:]}")
         self.assertIn("PASS", result.stdout, f"{what}:\n{out[-4000:]}")
         self.assertNotIn("FAIL", result.stdout, f"{what}:\n{out[-4000:]}")
+        return result.stdout
 
     def test_layer_launch(self):
         self._run("layer_bench.py", "--reqs", REQS, tp=wide.TP)
@@ -57,6 +60,15 @@ class TestMonoGlm53FlashWideKernels(CustomTestCase):
 
     def test_layer_launch_after_a_runs_first_layer(self):
         self._run("layer_bench.py", "--reqs", REQS, "--t1", tp=wide.TP)
+
+    def test_block_fp8_experts_on_the_launchs_sort(self):
+        out = self._run("layer_bench.py", "--reqs", REQS, "--t1", "--moe", tp=wide.TP)
+        # the steps aiter sorts itself, as its kernels take another block size
+        own = re.findall(r"(\d+):block size (\d+)", out)
+        own = sorted({(int(rows), int(block)) for rows, block in own})
+        self.assertIn(":launch", out, f"aiter sorts every step itself: {own}")
+        if own:
+            warnings.warn(f"aiter sorts these steps itself (rows, block size): {own}")
 
     def test_chain_eager_and_replayed(self):
         self._run("chain_bench.py", "--reqs", REQS, tp=wide.TP)

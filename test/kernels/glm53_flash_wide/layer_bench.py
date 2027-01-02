@@ -14,8 +14,10 @@ torch and the KDA task alone:
     x_f, post_f, comb_f   ``_mhc_pre_torch`` + RMSNorm of R_mid
     ids, w  top-8 of sigmoid(x_f @ W_r^T) + bias (torch, the launch's x_f): the picked
             set (near-ties excused), weights; every rank the same bits
+    moe_*   (``--moe``) aiter's block-FP8 experts on the launch's sort against aiter's
+            sort (``moe_ab.py``)
 
-    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--t1] [--scatter] [--no-body --stop agate|route] [--time]
+    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--t1] [--scatter] [--no-body --stop agate|route] [--moe] [--time]
 """
 
 import argparse
@@ -430,6 +432,11 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
                 )
         errs["pad_bad"] = pad_bad
         errs["sort_bad"] = bad
+        if a.moe:
+            import moe_ab
+
+            x = x_a if a.no_body else x_f
+            errs.update(moe_ab.check(go, x, ids, wts, sbuf, sly, moe_out, m, tt))
     # repeated launches: the epoch hand-offs, across ranks
     for _ in range(a.launches):
         go()
@@ -471,6 +478,8 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
         "ring_bad": 0,
         "state_bad": 0,
         "pad_bad": 0,
+        "moe_bad": 0,
+        "moe_pad": 0,
     }
     return all(errs[k] <= v for k, v in tol.items() if k in errs)
 
@@ -557,6 +566,11 @@ def main():
         "--no-body",
         action="store_true",
         help="a DSA layer's seam launch (stop agate / route)",
+    )
+    ap.add_argument(
+        "--moe",
+        action="store_true",
+        help="aiter's block-FP8 experts on the launch's sort (stop route)",
     )
     a = ap.parse_args()
     rank = int(os.environ["RANK"])

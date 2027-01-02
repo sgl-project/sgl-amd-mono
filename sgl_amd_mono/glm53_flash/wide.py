@@ -16,8 +16,11 @@ the accepted ones.
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 
+from sgl_amd_mono.glm53_flash import presort
 from sgl_amd_mono.glm53_flash.config import HF_CONFIG, LINEAR_ATTN_CONFIG
 
 # the widths a narrow launch runs: wider steps are the wide launch's
@@ -229,6 +232,7 @@ class Wide:
 
     def __init__(self, model, rank, group, device, L, state_bf16, copies, deadline_s):
         from sgl_amd_mono.common import guard
+        from sgl_amd_mono.glm53_flash.gfx950.weights import experts_fp8
 
         assert L in SUPPORTED_L, L
         self.lm = model
@@ -260,6 +264,11 @@ class Wide:
         self.kda_ready = False
         # whether aiter wrote the launch's buffer, set by the first experts call
         self.moe_out = None
+        # row count -> why its block-FP8 experts did not run on the launch's sort (None:
+        # they did), as logged at the first step
+        self.moe_sorts = {}
+        if any(experts_fp8(bb.layers[i]) for i in idx + didx):
+            presort.install()
         runs, cur = [], []
         for i in range(bb.start_layer, bb.end_layer):
             if i in self.layers or i in self.dsa:
@@ -628,13 +637,15 @@ class Wide:
         """SGLang's routed experts (the fused shared expert at slot 8) on the
         launch's FFN input and (ids, weights): this rank's partial -> cur["moe"], which
         aiter writes directly (published by ``set_moe_output``), from the launch's sort
-        and zeroing (``register_presorted_moe``): only the two GEMMs run. An aiter
-        runner that does not take it zeroes its own output and the partial is copied in."""
+        and zeroing (``register_presorted_moe``; ``presort.injected`` for block-FP8
+        experts): only the two GEMMs run. An aiter runner that does not take it zeroes
+        its own output and the partial is copied in."""
         from aiter.presorted_moe import register_presorted_moe
         from sglang.srt.layers.moe.topk import build_precomputed_topk_output
         from sglang.srt.layers.zero_copy_context import set_moe_output
 
         from sgl_amd_mono.glm53_flash.gfx950.config import N_EXPERTS
+        from sgl_amd_mono.glm53_flash.gfx950.weights import experts_fp8
         from sgl_amd_mono.glm53_flash.gfx950.wide import sort
 
         moe = ly.moe
@@ -642,25 +653,33 @@ class Wide:
         topk = build_precomputed_topk_output(
             cur["wts"][:rows], cur["ids"][:rows], moe.topk.topk_config, ly.i
         )
-        register_presorted_moe(
-            dict(
-                sort.views(bufs["sbuf"], bufs["sly"], rows),
-                topk_ids_ptr=cur["ids"].data_ptr(),
-                topk_weights_ptr=cur["wts"].data_ptr(),
-                M=rows,
-                block_m=sort.BM,
-                num_experts=N_EXPERTS + 1,
-                topk=TOPK_SLOTS,
-                moe_buf_zeroed=True,
-                moe_buf_ptr=out.data_ptr(),
-            )
+        presorted = dict(
+            sort.views(bufs["sbuf"], bufs["sly"], rows),
+            topk_ids_ptr=cur["ids"].data_ptr(),
+            topk_weights_ptr=cur["wts"].data_ptr(),
+            M=rows,
+            block_m=sort.BM,
+            num_experts=N_EXPERTS + 1,
+            topk=TOPK_SLOTS,
+            moe_buf_zeroed=True,
+            moe_buf_ptr=out.data_ptr(),
         )
-        with set_moe_output(out):
+        fp8 = experts_fp8(ly.module)
+        if fp8:
+            handed = presort.injected(presorted)
+        else:
+            register_presorted_moe(presorted)
+            handed = contextlib.nullcontext()
+        with handed as call, set_moe_output(out):
             y = moe.experts(cur["x_f"][:rows], topk)
         direct = y.data_ptr() == out.data_ptr()
         if self.moe_out is None:
             self.moe_out = direct
             _say(f"experts {'write the launch buffer' if direct else 'output copied'}")
+        if fp8 and rows not in self.moe_sorts:
+            self.moe_sorts[rows] = why = call["why"]
+            on = f"not on the launch's sort ({why})" if why else "on the launch's sort"
+            _say(f"experts at {rows} rows {on}")
         if not direct:
             out.copy_(y)
 

@@ -4,6 +4,7 @@
 GEMMs. Follows kimi_k31's ``sort_rows`` "aux16" kind, with GLM-5.3-Flash's 289 experts
 (the fused shared one last), 9 slots, up to 192 tokens, and the token count ``m`` a
 runtime value (the launch is built for its bucket, ``b`` rows; a step routes ``m <= b``).
+The block-FP8 kernels take the same rows through ``glm53_flash/presort.py``.
 
 The buffer of bucket ``b`` (``layout``): ids (slot << 24) | token, pad ``b``; weights f32,
 pad 0; an expert a block of 16; num_valid [blocks x 16, m]; m_indices token, pad ``b``;
