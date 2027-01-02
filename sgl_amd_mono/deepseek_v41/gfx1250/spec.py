@@ -241,6 +241,9 @@ class _Built:
 
     def __init__(self, model, runner=None, serving: bool = False) -> None:
         self.model, self.runner = model, runner
+        # the step kernel's workgroups wait on each other: no kernel of another stream
+        # may take a CU beside it (SGLang's ``NeedsOneStream``)
+        self.needs_one_stream = True
         if serving:
             self.dspark_runtime = RUNTIME
 

@@ -117,6 +117,7 @@ SGLANG_READS = {
         "adopted",
         "published_seq_lens",
         "published_bonus",
+        "published_fresh",
         "output_tokens",
     ),
 }
@@ -702,6 +703,8 @@ class Gfx1250DSparkRuntime:
             )
         if relay is not None:
             relay.published_seq_lens = new_seq_lens
+            # this round's own tensors: the next batch may keep them
+            relay.published_fresh = True
         if not self._commit_in_epilogue:
             self.ngram.update_after_verify(
                 verify_ids_2d=verify_ids,
@@ -928,6 +931,8 @@ class Gfx1250DSparkRuntime:
         )
         if relay is not None:
             relay.published_seq_lens = new_seq_lens
+            # this round's own tensors: the next batch may keep them
+            relay.published_fresh = True
         if on_publish is not None:
             on_publish(new_seq_lens)
         self.served += 1
