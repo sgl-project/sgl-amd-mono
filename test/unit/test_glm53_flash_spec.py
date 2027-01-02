@@ -155,6 +155,11 @@ def _cfg(**kw):
             "enable_linear_replayssm": False,
             "enable_linear_replayssm_spec": False,
             "enable_hisparse": False,
+            "enable_hierarchical_cache": False,
+            "enable_lmcache": False,
+            "enable_flexkv": False,
+            "disaggregation_decode_enable_offload_kvcache": False,
+            "enable_unified_cache_external_linker": False,
             "speculative_algorithm": None,
             "linear_attn_backend": "triton",
             "linear_attn_decode_backend": None,
@@ -184,6 +189,37 @@ def test_the_narrow_launches_refuse_the_args_they_do_not_serve(monkeypatch, arg,
     monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
     reasons = flash.SPEC.config_disable_reasons(_cfg(**{arg: value}), FLASH)
     assert reasons == [f"{arg} {value!r} is not one of {list(flash._NARROW_ARGS[arg])}"]
+
+
+def test_the_narrow_launches_send_hicache_to_the_wide_one(monkeypatch):
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    cfg = _cfg(enable_hierarchical_cache=True)
+    assert flash.SPEC.config_disable_reasons(cfg, FLASH) == [
+        "HiCache needs the wide launch (--enable-linear-replayssm-spec)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "arg",
+    [
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_unified_cache_external_linker",
+    ],
+)
+def test_the_narrow_launches_refuse_the_other_kv_offloads(monkeypatch, arg):
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    reasons = flash.SPEC.config_disable_reasons(_cfg(**{arg: True}), FLASH)
+    assert reasons == [f"KV offload other than HiCache ({arg})"]
 
 
 def test_config_reasons_name_each_mismatch(monkeypatch):

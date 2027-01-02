@@ -257,6 +257,7 @@ class Wide:
         self.last = bb.end_layer - 1
         self.buckets = tuple(L * r for r in REQ_BUCKETS if L * r > NARROW)
         self.bufs, self.runs = {}, {}
+        self.step_rows = set()  # the row counts whose first wide step is logged
         self.kda_ready = False
         # whether aiter wrote the launch's buffer, set by the first experts call
         self.moe_out = None
@@ -734,8 +735,8 @@ class Wide:
         R = rows // L
         b = next(x for x in self.buckets if x >= rows)
         bufs = self._ensure(b)
-        if not getattr(self, "_said", False):
-            self._said = True
+        if rows not in self.step_rows:
+            self.step_rows.add(rows)
             _say(f"first wide step: rows {rows} (bucket {b})")
         start(fb)
         dev = hidden.device

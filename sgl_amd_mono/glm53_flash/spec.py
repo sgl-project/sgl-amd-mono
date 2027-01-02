@@ -106,6 +106,11 @@ SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "enable_hisparse",
         "enable_linear_replayssm",
+        "enable_hierarchical_cache",
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_unified_cache_external_linker",
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "speculative_algorithm",
@@ -293,6 +298,14 @@ _NARROW_ARGS = {
     # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
     "enable_hisparse": (False,),
 }
+# KV offload other than HiCache, which neither launch is tested with. SGLang does not
+# count the external linker as Feature.KV_OFFLOAD, so only this check refuses it
+_OTHER_KV_OFFLOAD = (
+    "enable_lmcache",
+    "enable_flexkv",
+    "disaggregation_decode_enable_offload_kvcache",
+    "enable_unified_cache_external_linker",
+)
 
 
 def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
@@ -300,9 +313,18 @@ def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
         aiter_can_use_preshuffle_paged_mqa,
     )
 
+    reasons = [
+        f"KV offload other than HiCache ({arg})"
+        for arg in _OTHER_KV_OFFLOAD
+        if getattr(cfg, arg)
+    ]
     if cfg.enable_linear_replayssm_spec:
-        return wide_spec.config_disable_reasons(cfg, hf_config)
-    reasons = checkpoint_reasons(hf_config)
+        return reasons + wide_spec.config_disable_reasons(cfg, hf_config)
+    if cfg.enable_hierarchical_cache:
+        # the narrow launches write the KV and index caches HiCache moves pages of, and
+        # are not tested with it; the wide launch leaves both caches to SGLang
+        reasons.append("HiCache needs the wide launch (--enable-linear-replayssm-spec)")
+    reasons += checkpoint_reasons(hf_config)
     reasons += [
         f"{arg} {getattr(cfg, arg)!r} is not one of {list(ok)}"
         for arg, ok in _NARROW_ARGS.items()
@@ -1047,8 +1069,8 @@ SPEC = MonoSpec(
         )
     },
     # decode steps, or the target's verify steps of MTP (the NextN draft runs
-    # SGLang's forward)
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    # SGLang's forward); KV offload: HiCache on the wide launch only (config check)
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),
