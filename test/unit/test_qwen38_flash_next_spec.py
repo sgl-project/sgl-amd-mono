@@ -773,6 +773,37 @@ def _fp8_experts():
     )
 
 
+@pytest.mark.parametrize("with_input_size", [False, True])
+def test_quark_projection_uses_sglangs_preshuffle_decision(
+    monkeypatch, with_input_size
+):
+    from sglang.srt.layers.quantization import fp8_utils
+
+    def current(output_size, input_size):
+        assert input_size == 2560
+        return legacy(output_size)
+
+    def legacy(output_size):
+        return output_size % 64 == 0
+
+    monkeypatch.setattr(
+        fp8_utils, "use_aiter_bpreshuffle_gemm", current if with_input_size else legacy
+    )
+    params = {}
+    for name, n in (("wide", 128), ("narrow", 96)):
+        params[f"{name}.weight"] = torch.empty(n, 2560, dtype=torch.float8_e4m3fn).t()
+        params[f"{name}.weight_scale"] = torch.ones(n)
+    layer = SimpleNamespace(named_parameters=params.items)
+    table = {name: (name, 128, 2560) for name in ("wide", "narrow")}
+    shuffle = mock.Mock()
+    with mock.patch.dict("sys.modules", {"aiter.ops.shuffle": shuffle}):
+        views = weights.proj_params(layer, table)
+    assert views["wide"][0].is_set_to(params["wide.weight"].t())
+    shuffle.shuffle_weight.assert_called_once()
+    assert views["narrow"][0] is shuffle.shuffle_weight.return_value
+    assert views["narrow"][1].shape == (128,)
+
+
 @pytest.mark.parametrize("kind", ["gdn", "qsa"])
 def test_native_fp8_reads_block_scales_and_bf16_projections_in_place(kind):
     table = weights.GDN_PROJ if kind == "gdn" else weights.QSA_PROJ

@@ -13,6 +13,7 @@ another layout would not fault, it would produce plausible garbage.
 
 from __future__ import annotations
 
+import inspect
 from typing import Optional
 
 import torch
@@ -32,7 +33,9 @@ from .config import (
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "srt/layers/quantization/fp8_utils.py": ("use_aiter_bpreshuffle_gemm",),
+    "srt/layers/quantization/fp8_utils.py": (
+        "use_aiter_bpreshuffle_gemm(output_size)",
+    ),
     "srt/layers/quantization/fp8.py": (
         "w13_weight_scale_inv",
         "w2_weight_scale_inv",
@@ -364,6 +367,8 @@ def proj_params(layer, table: dict, *, block_fp8: bool = False) -> dict:
     from aiter.ops.shuffle import shuffle_weight
     from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
 
+    # Older SGLang checks only N; newer versions also check K for shuffle alignment.
+    checks_k = "input_size" in inspect.signature(use_aiter_bpreshuffle_gemm).parameters
     params = dict(layer.named_parameters())
     out = {}
     for key, (name, rows, k) in table.items():
@@ -371,14 +376,19 @@ def proj_params(layer, table: dict, *, block_fp8: bool = False) -> dict:
         n = sc.numel()
         # SGLang keeps the [N, K] weight behind a transposed view
         wt = w.t() if tuple(w.shape) == (k, n) else w
-        if n == rows and use_aiter_bpreshuffle_gemm(n):
-            kw, ks = wt, sc.reshape(-1)
-        else:
-            if use_aiter_bpreshuffle_gemm(n):
+        shuffled = (
+            use_aiter_bpreshuffle_gemm(n, k)
+            if checks_k
+            else use_aiter_bpreshuffle_gemm(n)
+        )
+        if shuffled:
+            if n != rows:
                 raise ValueError(
                     f"Qwen3.8-Flash-Next monokernel: {name} has {n} rows, past the "
                     f"kernel's {rows}"
                 )
+            kw, ks = wt, sc.reshape(-1)
+        else:
             kw = torch.zeros(rows, k, dtype=wt.dtype, device=wt.device)
             kw[:n] = wt
             kw = shuffle_weight(kw, (16, 16))
